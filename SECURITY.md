@@ -6,8 +6,19 @@ an exceptional one. This policy documents the maintained security boundary,
 the controls enforced by the repository, and the limits operators must account
 for.
 
-## Status of 0.11.0 and the releases before it
+## Status of 0.11.1 and the releases before it
 
+- 0.11.1 fixes one miss of 0.11.0 and 0.10.0, with an advisory:
+  [DDF-2026-012](docs/advisories/DDF-2026-012.md) (a commit that a session left without its stop could
+  loosen the policy for itself and for the next fresh session's own work). A stop now judges
+  each unit under the policy at the session's base and under the project's accepted policy,
+  which changes only by `agent policy-accept`; the limits of that convention are under
+  [Residual risks](#residual-risks-and-non-goals). The advisory is published with the release:
+  as a file in `docs/advisories/` of the signed tag `v0.11.1`, which is published on GitLab
+  (the place of release), Gitea and Forgejo with a binary built locally for Linux x86_64 and its
+  `RELEASE-MANIFEST.json` signed beside `SHA256SUMS`, mirrored on GitHub with its release page,
+  and with its crates on crates.io. Its known issues are in its
+  [release notes](docs/release-notes/0.11.1.md).
 - 0.11.0 fixes one miss of 0.10.0 and earlier, with an advisory:
   [DDF-2026-011](docs/advisories/DDF-2026-011.md) (`eval` and `agent doctor --gate` exited 0
   when the reader of their output had gone); and it closes the miss
@@ -110,8 +121,9 @@ Fixes land on `main` first and reach users in the next tagged release.
 | Version | State | Security fixes |
 | --- | --- | --- |
 | `main` | Unreleased work after the newest tag | Land here first. |
-| `v0.11.0` (2026-11-25) | Published | While it is the newest released minor line. |
-| `v0.10.0` (2026-11-23) | Published, superseded | No. `eval` and `agent doctor --gate` with the reader of their output gone ([DDF-2026-011](docs/advisories/DDF-2026-011.md)), and a source file a stray byte makes binary ([DDF-2026-006](docs/advisories/DDF-2026-006.md), the miss it declared); 0.11.0 fixes them. |
+| `v0.11.1` (2026-11-28) | Published | While it is the newest released minor line. |
+| `v0.11.0` (2026-11-25) | Published, superseded | No. A commit left without its stop could loosen the policy for itself and for the next session's own work ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. |
+| `v0.10.0` (2026-11-23) | Published, superseded | No. `eval` and `agent doctor --gate` with the reader of their output gone ([DDF-2026-011](docs/advisories/DDF-2026-011.md)), and a source file a stray byte makes binary ([DDF-2026-006](docs/advisories/DDF-2026-006.md), the miss it declared); 0.11.0 fixes them. The next session's own work judged under a left commit's edit of the policy ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. |
 | `v0.9.0` (2026-11-18) | Published, superseded | No. A journal one fault could block ([DDF-2026-004](docs/advisories/DDF-2026-004.md)), a quoted CI privilege grant ([DDF-2026-005](docs/advisories/DDF-2026-005.md)), a source change an attribute made unreadable ([DDF-2026-006](docs/advisories/DDF-2026-006.md)), GitLab and fine-grained GitHub tokens ([DDF-2026-007](docs/advisories/DDF-2026-007.md)), a judge's leftover process ([DDF-2026-008](docs/advisories/DDF-2026-008.md)) and a findings gate with its reader gone ([DDF-2026-010](docs/advisories/DDF-2026-010.md)); 0.10.0 fixes them. |
 | `v0.8.4` (2026-11-17) | Published, superseded | No. A process spawn cut across two sections of one path, and the cost of one long word or run of secret prefixes ([DDF-2026-003](docs/advisories/DDF-2026-003.md)); 0.9.0 fixes them. |
 | `v0.8.3` (2026-11-11 UTC) | Published, superseded | No. G1/G2 ([DDF-2026-001](docs/advisories/DDF-2026-001.md)) and the Rust code view ([DDF-2026-002](docs/advisories/DDF-2026-002.md)); 0.8.4 fixes them. |
@@ -686,6 +698,11 @@ bounded form.** What it holds to:
   session began from, and that there is no list: the session's commits are UNJUDGED at
   every stop, and the working tree's own changes are judged. The list is never taken
   later in the session: a commit made before then would pass as one that was there.
+  At the cap the start reads two Git processes' worth of each usable tree's history within
+  its 8 s: 2.6 to 2.7 s for 256 trees on Linux, but on GitHub's macos-26 runner such a start
+  ran past 8 s, recorded nothing (`git rev-list` did not finish in the time a hook has), and
+  that session's stops say so (a known issue of 0.11.1: on a slow file system a repository
+  with about 256 linked working trees gets no start record).
 - **No run of the judge can take the time of what the stop owes after it.** A stop owes
   three asks about commits at most (the one whose turn it is, the one with fewer attempts
   asked about longest ago, the oldest never asked about); each leaves five seconds for
