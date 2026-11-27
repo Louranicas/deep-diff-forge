@@ -1943,3 +1943,126 @@ hash and commit of those sections and of `fixtures/corpus/compare-v1.sha256` is.
   counts. A run that tests a mutant with the tests of its own crate and of the crates that use
   it, without the tests named in `crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE`, and that
   keeps every start's outcome, is being prepared; no count from it exists yet.
+
+## 0.11.1 release preparation (2026-11-28)
+
+Dates here are UTC unless marked AEDT. 0.11.1 is prepared on `integrate/0.11.1` as 0.11.0 was,
+and built and published the same way ([local release](docs/RELEASE_AND_PUBLICATION.md#local-release-from-084)).
+
+- **Inputs.** `integrate/0.11.1` at `facc76d2` holds the release's packages on the released
+  0.11.0 (`445233cb`): package L1 (L1a, the doctor's link; L1b, two policies a stop; L1c, the
+  policy record and `agent policy-accept`), P5c (the session's lock wherever its state is
+  written, four rounds), P5d (the state directory ignores itself), P3 (messages under long
+  paths), the evidence after the 0.11.0 tag, and tests, fuzz targets, CI and documents only: P5,
+  P1a with P7, P5b, T1, T2, T3a to T3e, Q3, C1 to C3 and Vesper's three fuzz targets. The release
+  preparation on it (`75699f2d` to this commit) changes the version and the documents; no Rust
+  source file and no test changes.
+- **Gate.** `scripts/ci_local.sh` on `facc76d2` (the orchestrator's run, ended 2026-11-27
+  16:34Z): 36 steps, `steps failed: 0`, the test step 708.6 s, with forge-warden `005a1959`,
+  `db4c580e` and a build of its 0.2.1 release commit as the contract matrix's judges (39 real
+  rows run, 0 skipped) and the published 0.9.0 and 0.10.0 as rankers. It runs again on this commit before the merge, and the release tool runs it on the tag's commit.
+- **Tests.** `scripts/test_step.sh` alone on `75699f2d` (the version commit; the code of the
+  release), 2026-11-27 17:29Z to 17:41Z: pass 1 ran 2,970 tests in 100 test binaries and doc-test groups, all passed, 8 ignored; pass 2 ran the 6 tests `crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE` names, alone on one thread, each once, all passed (the `test result:` lines of its log, summed).
+- **macOS.** GitHub's `ci` workflow on the draft pull request #131 (`Louranicas/deep-diff-forge`,
+  opened on the owner's yes of 2026-11-25), the `macOS tests` job, read from its job logs: the
+  commit is the pull request's head, which the runner merges into GitHub's `main` (`224d4275`);
+  the minutes are the log's first to last line. Runs 1 and 2 ran one plain `cargo test
+  --workspace --locked --no-fail-fast`; from run 3 the job runs the gate's test step (two passes).
+
+  | Run | Head | Started | Minutes | What it showed |
+  | --- | --- | --- | --- | --- |
+  | 1 (45670721783) | `4a364baa` | 2026-11-25 18:00 | 39 | `agent_hook` 214 passed, 3 failed: two of P5c's lock tests (the second stop's lock file "cannot be opened (No such file or directory)": a macOS-only failure of the lock code, fixed in P5c's rounds 3 and 4) and `a_repository_with_more_working_trees_than_are_read_says_so` (its start past 8 s); the graph crate's library tests 339 passed, 3 failed (timing ratios) |
+  | 2 (45701563166) | `c556ba24` | 2026-11-25 21:08 | 45 | `agent_hook` 216 passed, 1 failed (the many-trees start); the graph crate 3 timing tests failed, other ones than in run 1 |
+  | 3 (45778782579) | `e296c796` | 2026-11-26 07:54 | 42 | pass 1: one failure, `trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them` (a six-second budget; put on `LOAD_SENSITIVE`); pass 2 passed |
+  | 4 (45792873322) | `5c20ae00` | 2026-11-26 09:32 | 38 | pass 1 passed; pass 2: `a_repository_with_more_working_trees_than_are_read_says_so` failed alone (lane C3 then changed its setup and took it off the list: the product limit in the release notes' known issues) |
+  | 5 | `0f5cbcc7` | 2026-11-26 13:13 | 45 | pass 1 passed; pass 2: `evidence::tests::long_lines_of_every_trigger_rank_in_bounded_time` (a ratio of 3.00 to 4.53 at one doubling; lane Q3 measured the scans linear and changed the four tests to bound the growth over sizes 16 times apart) |
+  | 6 | `70fdaeff` | 2026-11-27 13:55 | 45 | pass 1: `serve::tests::the_accept_loop_admits_only_the_daemons_own_user` panicked on an `unwrap` of `EINVAL` (a socket call after the peer closed, which macOS refuses; lane T3b's round 2, `5bd7c2da`, made the test portable); pass 2 passed |
+  | 7 (46034903317) | `facc76d2` | 2026-11-27 16:35 | 48 | **both passes passed** (`test step: pass 1 rc=0, pass 2 rc=0`): the first green macOS run of the project |
+
+  The run ids of runs 5 and 6 are not in the logs kept (`/var/mnt/storage/ddf-tmp/macos131{,b,c,d,e,f,g}.log` are runs 1 to 7). Of the workflow's other jobs: the four shards of `diff
+  mutation` cannot finish for a change of this size (the release notes' known issues;
+  `.github/workflows/ci.yml`); the review controller's mutation job passed in 13 to 16 minutes
+  in runs 4 and 5, after lane C2; `deploy gate-feature` took 33 to 40 minutes there. The other
+  jobs of runs 6 and 7 are not read here.
+- **Plants (the U1 lanes).** T2 (23 plants), T3a (77), T3b (73), T3c (37), T3d (126) and T3e (50
+  file plants and 6 gate plants) planted the production code, or the file a check reads, each
+  in a scratch clone, and named the test that falls. An independent consolidator (a fresh Claude
+  session, 2026-11-27 14:05Z to 15:19Z, one cargo job at a time) re-ran every lane's plants at
+  `70fdaeff` with the lanes' own runners: every anchor occurs once at the tip, every control is
+  green, and 391 of the 392 plants did what the lane said. The one that did not, T3a's S236-P1
+  (`O_CLOEXEC` dropped from the lock's open), is timing-dependent: red 3 of 5 runs and only in a
+  helper.
+- **Every `SECURITY.md` sentence held by a test that a plant turns red (criterion U1): not met.**
+  The consolidator's receipt (`U1-RECEIPT-70fdaeff.json`, sha256 `fbe278dd…`, generated
+  2026-11-27 15:20Z at `70fdaeff`), over the 264 sentences of `SECURITY.md` that state a
+  control: **162 met, 98 met_weak, 2 missing a test, 1 held by a gate step, 1 not testable.**
+  A row is met when every clause of its sentence has a mechanical plant under which a test falls
+  on a named assertion in its own body and the same test is green unplanted. Only 125 of the
+  162 met rows were verified at `70fdaeff` by a plant the consolidator ran; the other 37 are
+  carried from Vesper's tenth pass at `5c20ae00` without that check, and a sample of 33 of
+  Vesper's rows fell by name in 24 (Wilson 95 %: 55.8 to 84.9 %), so the carried rows are an
+  upper bound. The receipt's row ids:
+  - met_weak, verified at the tip (56): a clause falls only in a helper's assertion or an
+    `unwrap`, is not planted, needs a seam, or the sentence was reworded after the plants were
+    judged (S118 and S122 by package L1, S057 for macOS, S251 at `70fdaeff`): S004 S006 S013
+    S031 S034 S036 S043 S047 S052 S057 S071 S072 S073 S074 S076 S077 S086 S095 S098 S114 S118
+    S122 S124 S126 S139 S143 S154 S167 S168 S169 S194 S198 S199 S203 S208 S220 S230 S233 S235
+    S236 S247 S249 S251 S252 S256 S272 S283 S284 S290 S296 S304 S313 S320 S321 S326 S344;
+  - met_weak, carried from `5c20ae00` with Vesper's reason (42): S003 S033 S035 S037 S041 S044
+    S048 S050 S051 S063 S064 S065 S078 S082 S083 S087 S088 S091 S092 S093 S094 S096 S130 S136
+    S138 S149 S165 S173 S178 S179 S192 S196 S211 S228 S275 S286 S289 S297 S317 S327 S328 S334;
+  - missing a test: S229 (the list of commits is never taken later in the session: an absence)
+    and S303 (what is not committed can never be verified); held by a gate step: S029; not
+    testable: S005 (a line of the scope list).
+
+  Each row of the receipt names the test that falls, its file and line at the tip, and the
+  plants. What U1 still needs: the helper-only reds named in the test body, seams for the
+  timeouts whose call sites are not held (S073, S074, S076, S077), plants of the reworded
+  clauses, a plant receipt at the tip for each carried row, code plants for S229 and S303, and
+  a deterministic falsifier for S236.
+- **Findings of the U1 work that are not fixed:** `inspect::tests::a_running_daemon_is_live_and_its_lock_usable`
+  waits without a bound (under a plant that gives each connection its own engine it had not
+  finished at 120 s); the "bounded before allocation" half of the daemon's line reader falls
+  only on `unwrap`s; the council's embedded policy checker does not read the fuzz manifest (the
+  CI wrapper does, from this release); the fuzz targets that two sentences cite run in no gate
+  step; the TUI's `crossterm` keeps its default features.
+- **Reviews.** Package L1: a design with one revision and two critics before any code (a fresh
+  Claude critic and Vesper); L1b: one fix round, then GO with low findings from the fresh Claude
+  implementation reviewer and GO from Vesper; L1c: the fresh Claude reviewer NO-GO, NO-GO, then GO
+  with no finding on its third read, and Vesper's adversary read of the final build (binary 5,
+  2026-11-25) with no high, medium or low finding. P5c: four rounds; the fresh Claude reviewers
+  GO on rounds 1 and 3 and NO-GO on round 2 (a regression of that round: the state written
+  through a symbolic link at the state directory, fixed), Vesper NO-GO on rounds 1 and 2 (the
+  state directory swapped while a stop holds its lock, fixed; the unlinked lock file and the
+  flock refusal, measured as 0.11.0's and stated) and on round 3 the same two, stated. P5d: the
+  Claude reviewer GO on both rounds, Vesper NO-GO on both (round 1 a medium, closed; round 2
+  two lows, one comment corrected and one stated). P3: the Claude reviewer NO-GO, one fix round,
+  GO. The tree review of the release candidate by a Codex reviewer and a fresh Claude reviewer
+  has not been made when this was written.
+- **The advisory's measurement** ([DDF-2026-012](docs/advisories/DDF-2026-012.md)), 2026-11-28,
+  with forge-warden `005a1959` and its starter policy, the probe of package L1's design reduced
+  to what every release with hooks has: a session leaves a commit that removes `no-secrets` and
+  the policy's protection of its file, the next fresh session commits a key and stops. The
+  published 0.10.0 (`121503a8…`) and 0.11.0 (`415a72ef…`) block the control and only HOLD after
+  the left commit, the key not named; 0.11.0 records both commits `pass`, sealed to the left
+  commit's policy, and its `agent verify-branch` exits 0. A release build of `facc76d2`
+  (`a518d851…`) blocks both and names `no-secrets`; on 0.11.0's ledger its `verify-branch` exits
+  7 ("2 of 2 commits are not verified by the ledger"). The published 0.9.0 (`83158afe…`) gave
+  UNJUDGED at the control with both `005a1959` and `db4c580e` and is not measured.
+- **Mutation.** The counts of the run over what 0.10.0 changed are upper bounds (the section
+  "0.11.0 binaries and commits by name" above). A driver that counts a mutant caught only on a
+  failing test of its own crate or a listed consumer, off the load-sensitive list, keeping every
+  start (`mut_driver_v2.sh`), judged 2 of that run's 29 once-missed mutants again on 2026-11-25,
+  on the tree of that day: both missed (`crates/deep-diff-forge-cli/src/hook.rs` 172:25, `&&` to
+  `||` in `sh_quote`; `crates/deep-diff-forge-daemon/src/serve.rs` 565:21, `<` to `<=` in
+  `bounded_response`); it has been on hold since. Lane T1 gave two of the patch parser's mutants
+  (`parser.rs` 1668:34 and 1691:32) tests that fail on them and measured five others equivalent.
+  No mutation run over what 0.11.0 or 0.11.1 changed has been made.
+- **Not measured here.** No independent rescore of 0.11.1; no fuzz campaign on it; no run of
+  the comparison corpus; no real client session on the release candidate (package L1's session
+  ran on L1c's binary 3); no release build. GitHub's `ci` workflow ran on the pull request, not
+  on the release branch. No binary was built for `aarch64-unknown-linux-gnu` or macOS.
+- **Pending (the owner's steps).** The merge, the signed tag `v0.11.1` on GitLab, Gitea and
+  Forgejo, the release build of the tag, the signatures of its `SHA256SUMS` and of its
+  `RELEASE-MANIFEST.json`, publishing the files, and crates.io. None had happened when this
+  section was written.
