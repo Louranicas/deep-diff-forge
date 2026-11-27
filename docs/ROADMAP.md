@@ -24,6 +24,11 @@ hardware are under [open items for maintainers](#open-items-for-maintainers).
 
 Release and publication:
 
+- **0.11.1 is released** (the signed tag `v0.11.1`, 2026-11-28): two policies a stop and
+  `agent policy-accept`, the fix of [DDF-2026-012](advisories/DDF-2026-012.md); the session's lock wherever
+  its state is kept; the state directory that ignores itself; messages under long paths; the
+  first green macOS run of the test suite. In its [release notes](release-notes/0.11.1.md),
+  published as 0.11.0 was.
 - **0.11.0 is released** (the signed tag `v0.11.0`, 2026-11-25): the agent loop (the document
   `deep-diff-forge.diagnostics.v0`, engine protocol 3, a stop that judges the project's frontier
   and one-parent commits in the judge's bound mode, one meaning for exit 7) and the fix of

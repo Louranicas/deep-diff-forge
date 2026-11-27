@@ -689,7 +689,10 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `refused: N checks failed (agent doctor)`, also when the reader of stdout has gone. In `--json` the checks are named `git`, `repository`, `policy`, `judge`, `chain`,
   `policy_protects_itself`, `claims_verified`, `patch`, `commits`, `state_directory`, `hooks_enabled`,
   `hooks_registered`,
-  `hook_timeout`, `start_hook_registered` and `advice_hook_registered`,
+  `hook_timeout`, `start_hook_registered`, `advice_hook_registered` and, from 0.11.1,
+  `policy_accepted` (the accepted policy and what supplied it, the bound policy name, and every
+  acceptance record that does not apply or line passed over, with why; ready where an accepted
+  policy exists and nothing of the record was ignored, or where the project has no record yet),
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
   `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time
