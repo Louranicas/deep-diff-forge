@@ -6,6 +6,70 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-11-30
+
+**The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
+session left without its stop could delete the rule against secrets and the policy's protection
+of its own file and then pass, with the next fresh session's own work, under that edit of the
+policy (0.10.0 judged the next session's work the same way): [DDF-2026-012](docs/advisories/DDF-2026-012.md).
+A stop now judges every unit under the policy at the session's base and under the project's
+accepted policy, the stricter answer standing, and the accepted policy changes only by
+`agent policy-accept`, which a person confirms at a terminal. The hooks take a session's lock
+wherever they keep its state, their state directory ignores itself inside a working tree, and
+messages keep their meaning under long paths. The test suite passed on GitHub's macOS runner for
+the first time; the criterion that every `SECURITY.md` sentence is held by a test that a plant
+turns red is not met (the notes' Tests and evidence).
+
+Know before installing: the first hook of a session binds the project's policy name and its
+accepted policy; commits 0.11.0 passed under a policy that was never the accepted one are judged
+again, so a branch that verified can stop verifying; a committed edit of the policy (a new ranker
+pin among them) judges nothing until a person accepts it with `agent policy-accept`. The hook
+state is still v13 and the ledger's form is unchanged. Known issues are under
+[Known issues](docs/release-notes/0.11.1.md#known-issues).
+
+Published as the signed tag `v0.11.1` on GitLab, the place of release, with mirrors on Gitea and
+Forgejo and a Linux x86_64 binary built on the owner's machine, with its `RELEASE-MANIFEST.json`
+signed beside `SHA256SUMS`; GitHub mirrors the release page and crates.io carries the crates from
+the tag, as for 0.11.0.
+
+### Security
+
+- **The stop judges under the project's accepted policy too ([DDF-2026-012](docs/advisories/DDF-2026-012.md))**
+- **`agent policy-accept`: the one way the accepted policy changes**
+- **`agent doctor --gate`'s link `policy_protects_itself` needs a rule**
+- **The session's lock wherever its state is kept**
+- **The hooks' state directory ignores itself inside a working tree**
+- **Three fuzz targets for readers that had none**
+- **`SECURITY.md` follows the code in two places**
+
+### Changed
+
+- **Messages keep their meaning under long paths**
+
+### Tests and the gate
+
+- **The gate's test step runs every test binary, and the load-sensitive tests alone**
+- **The local gate's receipt**
+- **Linear-time tests bound how the cost grows, not seconds**
+- **Scan-cost tests bound the growth over sizes 16 times apart**
+- **The suite no longer assumes Linux or a short temp directory**
+- **The parser's refusal of a symlink Git cannot write, held at its bound**
+- **Security sentences with a test that turns red: the learning store, a council mount, the daemon's request limits (lane T2)**
+- **Security sentences with a test that turns red: the learning store's owners and budgets, the patch reader's budget (lane T3c)**
+- **Security sentences with a test that turns red: the agent hooks (lane T3a)**
+- **Security sentences with a test that turns red: the agent hooks that cited none (lane T3d)**
+- **Security sentences with a test that turns red: the daemon (lane T3b)**
+- **Security sentences with a test that turns red: the supply chain (lane T3e)**
+- **The many-trees hook test no longer walks 256 trees at its first start**
+- **Hook and contract tests do not find the host's installed judge**
+
+### CI
+
+- **The macOS job runs the gate's test step; the diff-mutation timeout comes from its baseline**
+- **The required review-controller mutation check is scoped to the review crate**
+
+Full notes: [docs/release-notes/0.11.1.md](docs/release-notes/0.11.1.md)
+
 ## [0.11.0] - 2026-11-25
 
 **The agent-loop release.** 0.11.0 is built for an agent that works under Deep-Diff-Forge's

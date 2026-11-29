@@ -1,7 +1,7 @@
 # deep-diff-forge (Python client)
 
 A zero-dependency, standard-library Python client (Python ≥ 3.9, version
-`0.11.0`) for [Deep-Diff-Forge](https://github.com/Louranicas/deep-diff-forge)'s
+`0.11.1`) for [Deep-Diff-Forge](https://github.com/Louranicas/deep-diff-forge)'s
 daemon protocol (**JSON-RPC 2.0, engine protocol 3**, one message per line). It
 drives the `deep-diff-forge` binary, which it does not ship: install a release
 binary or build it with Cargo first.

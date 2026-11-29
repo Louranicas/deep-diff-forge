@@ -4,7 +4,7 @@
 > going and what it will refuse to become. Written 2026-11-23, after release 0.10.0. Where a
 > sentence describes something not yet released, it says so. For what the code does today, see
 > the [README](../README.md), the [reference](reference/README.md) and the
-> [0.11.0 release notes](release-notes/0.11.0.md).
+> [0.11.1 release notes](release-notes/0.11.1.md).
 >
 > **History.** The text of 2026-11-01 (four product modes, the north star, the differentiation
 > thesis) is in this file's history at the tag `v0.10.0`. Of its four modes, the terminal review

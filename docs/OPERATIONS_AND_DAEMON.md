@@ -82,7 +82,7 @@ Target design goals for future daemon expansion:
 | --- | --- |
 | Unix with `$XDG_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock` |
 | Unix without `$XDG_RUNTIME_DIR` (unset, empty or relative) | Fails closed with exit 2 — pass `--socket PATH`; there is no `/tmp` fallback |
-| A path of 108 bytes or more | Refused by `daemon path` and `daemon start` with exit 2: Linux holds a socket path and its NUL in 108 bytes (`sun_path`) |
+| A path longer than the system's `sun_path` holds with its NUL (107 bytes on Linux, 103 on macOS) | Refused by `daemon path` and `daemon start`, exit 2 (since 0.10.0; until 0.11.1 the limit was Linux's 107 on every system), with the system's number; `deploy doctor` fails its `socket` check with the same words |
 | Windows | Daemon unsupported; no named-pipe implementation |
 
 ## Daemon Lifecycle (implemented)
@@ -90,7 +90,7 @@ Target design goals for future daemon expansion:
 ```mermaid
 stateDiagram-v2
     [*] --> Resolve
-    Resolve --> Refused: no --socket and no XDG_RUNTIME_DIR, or path >= 108 B (exit 2)
+    Resolve --> Refused: no --socket and no XDG_RUNTIME_DIR, or path >= 108 B on Linux, >= 104 B on macOS (exit 2)
     Resolve --> Bind
     Bind --> Refused: insecure dir, non-socket file, live daemon, lock held, bind error (exit 6)
     Bind --> Serving: start lock held, socket bound, chmod 0600
@@ -152,8 +152,8 @@ stateDiagram-v2
 The implemented daemon refuses startup unless:
 
 - a secure runtime base (`$XDG_RUNTIME_DIR`, absolute) is available or an
-  explicit `--socket PATH` is supplied, and the resolved path is shorter than
-  108 bytes;
+  explicit `--socket PATH` is supplied, and the resolved path fits the system's
+  `sun_path` with its NUL (at most 107 bytes on Linux, 103 on macOS);
 - the socket parent exists as, or can be created as, an effective-user-owned
   non-symlink directory with mode `0700` (`SECURE_DIR_MODE`; an existing parent
   of an explicit `--socket` is validated with `validate_private_dir` and never
@@ -353,7 +353,7 @@ the start lock, which would cause a concurrent start to fail.
 | Check | `ok` | `warn` | `fail` |
 | --- | --- | --- | --- |
 | `binary` | always; names the version | | |
-| `socket` | the socket path resolved | `$XDG_RUNTIME_DIR` unset/relative and no `--socket` (the next three checks are skipped) | |
+| `socket` | the socket path resolved | `$XDG_RUNTIME_DIR` unset/relative and no `--socket` (the next three checks are skipped) | a path longer than the system's `sun_path` holds (107 bytes on Linux, 103 on macOS), in the words `daemon path` and `daemon start` refuse it with |
 | `socket_dir` | absent (a start creates it `0700`), or owner-private | | a symlink, not a directory, another owner, or group/other access |
 | `daemon` | not running, or a daemon of this version answered `daemon.health` with zero trouble counters | a stale socket (next start replaces it), a daemon of another version, or nonzero panics/busy/session_resets in `daemon.metrics` | a daemon this user may not use (`Foreign`), a non-socket file at the path, or no usable answer |
 | `start_lock` | absent, or a regular file owned by this user | | a symlink, not a regular file, or another owner |
