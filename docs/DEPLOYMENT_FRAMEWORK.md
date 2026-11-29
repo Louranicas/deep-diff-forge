@@ -148,7 +148,7 @@ The codebase is at L9 (learning): every engine layer L0-L8 is implemented plus
 the L9 local-only learning loop. `v0.1.0` and `v0.2.0` were tagged and released
 to GitHub (binary + checksums via `release.yml`) and both git remotes. `0.2.1`
 was never tagged; 0.8.3 is tagged `v0.8.3` (2026-11-11 UTC), and 0.8.4 `v0.8.4` (2026-11-17),
-the tag before 0.9.0; 0.9.0 is `v0.9.0` (2026-11-18), 0.10.0 `v0.10.0` (2026-11-23), 0.11.0 `v0.11.0` (2026-11-25) and 0.11.1 `v0.11.1` (2026-11-28). crates.io was on
+the tag before 0.9.0; 0.9.0 is `v0.9.0` (2026-11-18), 0.10.0 `v0.10.0` (2026-11-23), 0.11.0 `v0.11.0` (2026-11-25) and 0.11.1 `v0.11.1` (2026-11-30). crates.io was on
 hold by owner decision until 2026-11-23: 0.9.0's crates were published on 2026-11-23, and from 0.10.0 publishing is a step of the release. The `publish` job of
 `release.yml` runs only when the repository variable `DDF_CRATES_IO` is `open`, and a
 configured `CARGO_REGISTRY_TOKEN` does not open it (corrected 2026-10-28; the earlier text

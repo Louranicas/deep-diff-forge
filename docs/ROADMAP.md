@@ -23,7 +23,7 @@ Items on hold for lack of hardware are under
 
 Release and publication:
 
-- **0.11.1 is released** (the signed tag `v0.11.1`, 2026-11-28): two policies a stop and
+- **0.11.1 is released** (the signed tag `v0.11.1`, 2026-11-30): two policies a stop and
   `agent policy-accept`, the fix of [DDF-2026-012](advisories/DDF-2026-012.md); the session's lock wherever
   its state is kept; the state directory that ignores itself; messages under long paths; the
   first green macOS run of the test suite. In its [release notes](release-notes/0.11.1.md),

@@ -121,7 +121,7 @@ Fixes land on `main` first and reach users in the next tagged release.
 | Version | State | Security fixes |
 | --- | --- | --- |
 | `main` | Unreleased work after the newest tag | Land here first. |
-| `v0.11.1` (2026-11-28) | Published | While it is the newest released minor line. |
+| `v0.11.1` (2026-11-30) | Published | While it is the newest released minor line. |
 | `v0.11.0` (2026-11-25) | Published, superseded | No. A commit left without its stop could loosen the policy for itself and for the next session's own work ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. |
 | `v0.10.0` (2026-11-23) | Published, superseded | No. `eval` and `agent doctor --gate` with the reader of their output gone ([DDF-2026-011](docs/advisories/DDF-2026-011.md)), and a source file a stray byte makes binary ([DDF-2026-006](docs/advisories/DDF-2026-006.md), the miss it declared); 0.11.0 fixes them. The next session's own work judged under a left commit's edit of the policy ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. |
 | `v0.9.0` (2026-11-18) | Published, superseded | No. A journal one fault could block ([DDF-2026-004](docs/advisories/DDF-2026-004.md)), a quoted CI privilege grant ([DDF-2026-005](docs/advisories/DDF-2026-005.md)), a source change an attribute made unreadable ([DDF-2026-006](docs/advisories/DDF-2026-006.md)), GitLab and fine-grained GitHub tokens ([DDF-2026-007](docs/advisories/DDF-2026-007.md)), a judge's leftover process ([DDF-2026-008](docs/advisories/DDF-2026-008.md)) and a findings gate with its reader gone ([DDF-2026-010](docs/advisories/DDF-2026-010.md)); 0.10.0 fixes them. |
@@ -853,7 +853,11 @@ bounded form.** What it holds to:
   hostile same-user process; nothing it does passes a commit. This is as in 0.11.0 (measured:
   the same probe gives the same result on the published binary). A flock refusal other than
   another holder's (a file system without locks, any other errno) lets the hook write without
-  the lock, as in 0.11.0. When the state cannot be kept, a stop
+  the lock, as in 0.11.0 (on a local disk another process cannot make a `flock` fail). A
+  `git clean -xfd` removes the session-lock file alone when a file of the hooks' directory is
+  tracked, and a second stop can then judge at the same time (one judge run; the first stop's
+  writes are lost). Where a same-user process removes the lock file at every attempt, a stop
+  can spend up to 3 s of CPU waiting. When the state cannot be kept, a stop
   says so every time and the advice hook once, marked by an empty file beside the scratch
   directory.
 - **Each directory of the hooks is a directory of its own.** `deep-diff-forge/` under the Git
@@ -1324,7 +1328,9 @@ says when it closed:
   after a person typed the new digest, and which the hooks apply as a compare-and-swap; the same
   file binds the policy name the hooks are given on first use. It is a local convention, not
   authentication: any process running as this user can run the command or write the file. The
-  file joins the list of deliberate same-user acts: writing it (an acceptance record written by
+  file joins the list of deliberate same-user acts, as does the project's lock file
+  (`project.lock`: made a directory, a FIFO or a link, it leaves `agent doctor` saying "ready"
+  while a stop says UNJUDGED with the cause): writing the policy record (an acceptance record written by
   hand that applies takes effect as one the command appended), removing it (the policy of
   the ledger's first record is accepted again, which is never below 0.11.0, since the policy at
   the session's base is still judged by), or truncating it inside a record (the cut line is

@@ -6,7 +6,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
-## [0.11.1] - 2026-11-28
+## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
 session left without its stop could delete the rule against secrets and the policy's protection
