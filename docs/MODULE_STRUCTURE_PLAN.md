@@ -84,12 +84,13 @@ actually ships on `main` at **`v0.11.0`** (verified from `Cargo.toml`,
     (`cli/src/bench.rs`, `bench.v0` receipts) and `scripts/bench_compare.py`.
   - Fixtures live under `fixtures/{corpus,council,diagnostics,eval,eval-refused-by-parser,patch,protocol}`,
     including **73 labelled cases** in `fixtures/eval/MANIFEST.json` scored by `deep-diff-forge eval`.
-  - **18 libFuzzer targets** are defined in `fuzz/Cargo.toml` (`agent_annotation`,
-    `council_report`, `daemon_protocol`, `evidence_scan`, `findings_verify`, `git_raw_stream`,
-    `hook_input`, `journal_recover`, `judge_patch`, `patch_parser`, `review_json`,
-    `rust_code_view`, `rust_hunk_places`, `rust_tokens`, `stdio_mcp`, `stdio_rpc`,
-    `structural_soundness`, `verdict_reader`; `fuzz/fuzz_targets/stdio_invariants.rs` is a shared
-    helper module, making 19 `.rs` files in `fuzz/fuzz_targets/`).
+  - **21 libFuzzer targets** are defined in `fuzz/Cargo.toml` (`agent_annotation`,
+    `council_analysis`, `council_report`, `council_request`, `daemon_protocol`, `evidence_scan`,
+    `findings_verify`, `git_raw_stream`, `hook_input`, `journal_recover`, `judge_patch`,
+    `learning_receipt`, `patch_parser`, `review_json`, `rust_code_view`, `rust_hunk_places`,
+    `rust_tokens`, `stdio_mcp`, `stdio_rpc`, `structural_soundness`, `verdict_reader`;
+    `fuzz/fuzz_targets/stdio_invariants.rs` is a shared helper module, making 22 `.rs` files in
+    `fuzz/fuzz_targets/`).
 
 | Milestone | State at `v0.11.0` |
 | --- | --- |

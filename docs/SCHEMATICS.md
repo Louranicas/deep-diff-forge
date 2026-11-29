@@ -431,7 +431,7 @@ deep-diff-forge/
     deep-diff-forge-cli/         deep-diff-forge binary: CLI, rpc, 9-tool MCP, agent hooks/ledger, eval, bench, deploy.
     deep-diff-forge-testkit/     Dev-only, unpublished Scratch owner-private temp directory helper.
   sdk/python/                    Zero-dependency Python stdlib client (StdioClient, SocketClient, Protocol 3).
-  fuzz/                          18 libFuzzer targets (fuzz/Cargo.toml; 19 .rs files including shared stdio_invariants.rs).
+  fuzz/                          21 libFuzzer targets (fuzz/Cargo.toml; 22 .rs files including shared stdio_invariants.rs).
   fixtures/                      eval (73 cases), eval-refused-by-parser, diagnostics, patch, protocol, council, corpus.
 ```
 

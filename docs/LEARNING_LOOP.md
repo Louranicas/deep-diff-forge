@@ -80,7 +80,7 @@ The learning loop is designed to tune:
 | Benchmarks (`bench`) | Latency (min/median/p95 ns), throughput (B/s), parallel daemon contention | **Shipped & CI-gated** (9 workloads, `bench_compare.py`) |
 | Strategy receipts (`learn`) | Accepted, rejected, skipped, revisited outcomes; fallback reasons; elapsed ms; cache state | **Shipped (manual stdin)** via `learn record\|status` |
 | Agent annotations | Grounded, ungrounded, contradicted, accepted, reviewer override | **Library-implemented** (`learning::annotation`, unwired); live verification via `findings verify` |
-| CI gates | Check, clippy, tests, mutation testing, fuzzing (18 targets), `contract_matrix.sh` | **Shipped** |
+| CI gates | Check, clippy, tests, mutation testing, fuzzing (21 targets), `contract_matrix.sh` | **Shipped** |
 | Runtime telemetry | Daemon metrics (`daemon.metrics`, Prometheus textfile), hook project ledger (`ledger.jsonl`) | **Shipped** |
 | Release receipts | Signed `RELEASE-MANIFEST.json`, `tool.scorer_sha256` provenance | **Shipped** |
 

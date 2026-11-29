@@ -16,7 +16,7 @@
 > ledger, `forge-warden` verdict v2/v3 loop), daemon Engine Protocol 3 (17 JSON-RPC methods),
 > dual-era stdio MCP (9 read-only tools), Rust and Python SDKs, local learning receipts,
 > interactive TUI cockpit, adversarial review council (with append-only `decisions.jsonl`
-> recovery), 73-case `eval` corpus, `bench`, and 18 libFuzzer targets. Planned, unowned: the
+> recovery), 73-case `eval` corpus, `bench`, and 21 libFuzzer targets. Planned, unowned: the
 > `git`, `planner`, `ui-model` and `fixtures` crates, a shared cache, subscriptions, directory
 > pairs. Withdrawn 2026-10-31: the `loom` crate and the `chain`, `cluster` and `loom`
 > subcommands (refused with exit 2).

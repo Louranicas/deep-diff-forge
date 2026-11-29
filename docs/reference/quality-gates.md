@@ -121,7 +121,7 @@ The engine is hardened against:
 - hidden-content patches;
 - attacks on the daemon's transport and filesystem.
 
-Eighteen fuzz targets (`scripts/fuzz_target.sh --list`, in `fuzz/Cargo.toml`) cover the parser
+Twenty-one fuzz targets (`scripts/fuzz_target.sh --list`, in `fuzz/Cargo.toml`) cover the parser
 (`patch_parser`), review JSON (`review_json`), daemon protocol (`daemon_protocol`), agent
 annotations (`agent_annotation`), council reports (`council_report`), the MCP and `rpc` stdio
 servers (`stdio_mcp`, `stdio_rpc`, sharing `stdio_invariants.rs`), the soundness of the
@@ -136,8 +136,11 @@ is refused with the hooks' own "did not run" message, UNJUDGED for a stop, never
 patch the hooks make of a working tree (`judge_patch`, with real Git: the parser reads exactly
 the paths the edits changed, or refuses the patch), forge-warden v2 and v3 verdict documents as
 the stop hook reads them (`verdict_reader`: exit 7 is never taken as a pass or hold), the
-council decision journal and checkpoint recovery under `import-tuicr` (`journal_recover`), and
-`git diff --raw -z --patch` streams and `append_stream` (`git_raw_stream`). See
+council decision journal and checkpoint recovery under `import-tuicr` (`journal_recover`),
+`git diff --raw -z --patch` streams and `append_stream` (`git_raw_stream`), the receipt JSON that
+`learn record --stdin` reads (`learning_receipt`), the council request's parsing and admission
+(`council_request`), and the caller's analysis JSON through `council prepare`'s verification and
+sealing (`council_analysis`). See
 [`SECURITY.md`](../../SECURITY.md) for the threat model.
 
 # Review council and evidence gates
