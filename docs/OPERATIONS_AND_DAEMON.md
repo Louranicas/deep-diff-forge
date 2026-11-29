@@ -90,7 +90,7 @@ Target design goals for future daemon expansion:
 ```mermaid
 stateDiagram-v2
     [*] --> Resolve
-    Resolve --> Refused: no --socket and no XDG_RUNTIME_DIR, or path >= 108 B (exit 2)
+    Resolve --> Refused: no --socket and no XDG_RUNTIME_DIR, or path >= 108 B on Linux, >= 104 B on macOS (exit 2)
     Resolve --> Bind
     Bind --> Refused: insecure dir, non-socket file, live daemon, lock held, bind error (exit 6)
     Bind --> Serving: start lock held, socket bound, chmod 0600

@@ -404,7 +404,7 @@ installable with `python3 -m pip install ./sdk/python`, package
 | --- | --- |
 | Unix with `$XDG_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock` |
 | Unix without `$XDG_RUNTIME_DIR` (unset or relative) | Fails closed with exit 2: pass `--socket PATH`; there is no `/tmp` fallback |
-| Socket path ≥ 108 bytes | Refused by `daemon path` and `daemon start` with exit 2 (`sun_path` limit) |
+| Socket path longer than the system's `sun_path` holds with its NUL (107 bytes on Linux, 103 on macOS) | Refused by `daemon path` and `daemon start` with exit 2 (`sun_path` limit; until 0.11.1 the limit was Linux's 107 on every system) |
 | Windows | Daemon unsupported; no named-pipe or TCP listener |
 
 `deep-diff-forge daemon path` prints the resolved socket. The managed runtime
