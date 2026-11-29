@@ -57,6 +57,9 @@ Release and publication:
 
 Production readiness (2026-10-28 verdict): ready for its declared scope, a local single-user
 review tool (CLI, daemon, `rpc`, `mcp`, SDKs) on Linux and macOS, released as GitHub binaries.
+The last verdict (2026-11-18) found 0.9.0 not production-ready yet; none of 0.8.4 to 0.11.1 has
+had an independent rescore, and 0.11.1's mapping of every `SECURITY.md` sentence to a test a
+plant turns red is not met ([evidence](../EVIDENCE.md)).
 Not claimed at that verdict: crates.io (subsequently published from `v0.9.0` on 2026-11-23; release
 step from `v0.10.0`), a multi-user or shared-host daemon (still out of scope at `v0.11.0`).
 

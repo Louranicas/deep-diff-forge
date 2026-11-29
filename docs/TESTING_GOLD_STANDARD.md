@@ -40,7 +40,7 @@ era) no longer holds. How the standard is enforced at `v0.11.0`:
     rows and the 42 accepted Git header shapes in
     `crates/deep-diff-forge-patch/CONFORMANCE.md` against real `git apply`, and
     verifies `SECURITY.md` pins.
-- **Every pull request** runs the CI jobs in `.github/workflows/ci.yml`:
+- **Every pull request** runs the CI jobs in `.github/workflows/ci.yml` (plus `codeql.yml`):
   the workspace's tests (`scripts/test_step.sh`: `cargo test --workspace
   --locked --no-fail-fast`, with the tests
   `crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE` names run after the
