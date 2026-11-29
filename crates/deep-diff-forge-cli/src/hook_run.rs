@@ -11555,7 +11555,8 @@ fn producer_pins(text: &str) -> Option<BTreeSet<String>> {
 
 /// Whether a policy's `[producer]` table is in the plain form [`producer_pins`] reads: the header
 /// written `[producer]`, its `sha256` list of double-quoted strings, no dotted key or inline table
-/// for it (ruling 10, F7: forms the judge reads, which the line reader would misread).
+/// for it, no quoted key in it (ruling 10, F7, and review A2-L2: forms the judge reads, which the
+/// line reader would misread).
 fn plain_producer(text: &str) -> bool {
     let mut table = false;
     for line in text.lines() {
@@ -11570,6 +11571,7 @@ fn plain_producer(text: &str) -> bool {
             || squeezed.starts_with("producer=")
             || squeezed.starts_with("\"producer\"")
             || (table && line.contains('\''))
+            || (table && squeezed.starts_with('"') && squeezed.contains('='))
         {
             return false;
         }
@@ -18981,6 +18983,30 @@ mod tests {
                 "{form}"
             );
         }
+    }
+
+    /// Review A2-L2: the quoted key `"sha256"` under `[producer]` is the same key to the judge;
+    /// the line reader does not read it, so the change is not summarised (never "no list was
+    /// read"). The control: the bare key, the same pins, is summarised.
+    #[test]
+    fn a_quoted_sha256_key_is_not_summarised_as_no_list() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let old = format!("[producer]\nsha256 = [\"{a}\"]\n");
+        let quoted = format!("[producer]\n\"sha256\" = [\"{b}\", \"{a}\"]\n");
+        let spaced = format!("[producer]\n  \"sha256\"= [\n  \"{b}\",\n  \"{a}\",\n]\n");
+        let bare = format!("[producer]\nsha256 = [\"{b}\", \"{a}\"]\n");
+        for form in [&quoted, &spaced] {
+            let said = pins_change(Some(old.as_bytes()), form.as_bytes());
+            assert!(
+                said.starts_with("not summarised"),
+                "a quoted sha256 key was summarised as: {said}"
+            );
+        }
+        assert_eq!(
+            pins_change(Some(old.as_bytes()), bare.as_bytes()),
+            format!("removed: none; added: {b}"),
+            "the bare-key control"
+        );
     }
 
     /// Ruling 10: a commit the ledger records as waiting is not recorded again while it still
