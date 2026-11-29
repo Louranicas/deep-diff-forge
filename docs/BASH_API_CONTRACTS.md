@@ -11,7 +11,7 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   `--git-staged`, `--git-range A..B`), direct two-file comparison (`<old> <new>`),
   `--diagnostics [--fail-on LIST]`, `--rank [--fail-on LIST]`, `--outline`,
   `--hunks`, `--cluster`, `--jsonl`, `--layout`, `findings verify`,
-  `agent {setup,doctor,check,verify-branch,hook}`, `eval`, `bench`, `explain`,
+  `agent {setup,doctor,check,verify-branch,policy-accept,hook}`, `eval`, `bench`, `explain`,
   `schema`, `envelope`, `rpc`, `mcp`, `daemon`, `review`, `council`, `learn`,
   `deploy`, `semantic`, `highlight`, `structural`, `analyze`.
 - **Withdrawn** (refused with exit `2` and a replacement): `chain`, `cluster`,

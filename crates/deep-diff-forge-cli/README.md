@@ -67,7 +67,7 @@ deep-diff-forge --git-range main..HEAD --diagnostics --fail-on security,integrit
 
 | Surface | Command | What it is |
 | --- | --- | --- |
-| CLI | `deep-diff-forge …` | Review, rank, diagnostics (`--diagnostics`), gates (`--fail-on`), views (`--outline`, `--hunks`), cluster, Git selections, file pairs, `semantic`, `structural`, `highlight`, `analyze`, `findings verify`, `bench`, `eval`, `learn`, `council`, `agent {setup\|doctor\|check\|verify-branch\|hook}`. |
+| CLI | `deep-diff-forge …` | Review, rank, diagnostics (`--diagnostics`), gates (`--fail-on`), views (`--outline`, `--hunks`), cluster, Git selections, file pairs, `semantic`, `structural`, `highlight`, `analyze`, `findings verify`, `bench`, `eval`, `learn`, `council`, `agent {setup\|doctor\|check\|verify-branch\|policy-accept\|hook}`. |
 | Machine contract | `envelope -- <command…>`, `schema [result\|exit-codes\|signals\|diagnostics]`, `explain <code>`, `explain signal <label> [--audience agent\|person]` | Any command's result as one `ddf.result.v1` object; the exit-code registry; the signal vocabulary, `diagnostics.v0` JSON Schema, and per-signal repairs/substitutes. |
 | MCP server | `deep-diff-forge mcp [--allow-repo PATH]...` | Nine read-only MCP tools over stdio: `review_outline`, `review_hunks`, `diagnose_patch`, `review_change`, `review_patch`, `rank_patch`, `verify_findings`, `explain_exit_code`, `exit_code_registry`. |
 | JSON-RPC over stdio | `deep-diff-forge rpc [--allow-repo PATH]...` | The daemon's protocol (JSON-RPC 2.0, protocol 3) with no daemon. |

@@ -70,7 +70,7 @@ errors, and reliable concurrency.
     with exit 3 `recorded_incomplete` and DDF-2026-004 recovery).
   - `deep-diff-forge-sdk`: stable Rust facade (`review`, `rank`, `diagnostics`, Unix `Client` with `ProtocolTooOld`).
   - `deep-diff-forge-cli`: `deep-diff-forge` binary (all CLI modes, 9-tool `mcp`, `rpc`, `envelope`,
-    `schema`, `explain`, `agent {setup,doctor,check,verify-branch,hook}` with state v13 & `.git/deep-diff-forge/`
+    `schema`, `explain`, `agent {setup,doctor,check,verify-branch,policy-accept,hook}` with state v13 & `.git/deep-diff-forge/`
     ledger, `eval`, `bench`, `learn`, `council`, `deploy`, withdrawn command refusals).
   - `deep-diff-forge-testkit` (`publish = false`, dev-only): self-removing `Scratch` directories
     and shared test helpers; never a normal dependency.

@@ -12,7 +12,7 @@ a planned design.
     selections (`--git-working-tree`, `--git-staged`, `--git-range A..B`),
     direct two-file comparison (`deep-diff-forge <old> <new>`), `--diagnostics`,
     `--rank`, `--outline`, `--hunks`, `--fail-on LIST`, `findings verify`,
-    `agent {setup,doctor,check,verify-branch,hook}`, `bench`, `eval`,
+    `agent {setup,doctor,check,verify-branch,policy-accept,hook}`, `bench`, `eval`,
     `envelope`, `schema`, `explain`, `review`, `council`, `learn` and `deploy`.
   - The optional Unix-socket daemon (`deep-diff-forge daemon`) speaking
     newline-delimited JSON-RPC 2.0, **engine protocol 3** (`PROTOCOL_VERSION = 3`;
@@ -162,7 +162,7 @@ deep-diff-forge learn {status|record --stdin} [--json]
 deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]
 deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]
 deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]
-deep-diff-forge agent {setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json] | verify-branch BASE..HEAD [--json] | hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]}
+deep-diff-forge agent {setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json] | verify-branch BASE..HEAD [--json] | policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe] | hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]}
 # internal, started by the stop hook itself: agent hook seal-rankers [--ranker-dir DIR]
 #   prints one JSON list of {"path", "sha256"} or {"path", "refused"} for the candidate rankers
 deep-diff-forge mcp [--allow-repo PATH]...
@@ -204,7 +204,7 @@ regular file is exit 4, and stays so until the input changes.
 | Integration | Status | Contract |
 | --- | --- | --- |
 | CI and scripts | shipped | Exit codes and exit-7 reason classes from the registry (`schema exit-codes`); JSON on stdout; diagnostics on stderr. |
-| Agent tools | shipped | `--json` (`review.v0`, `rank.v0`, `diagnostics.v0`, `cluster.v0`, `findings.v0`), `--outline` / `--hunks`, `--jsonl` (`diff.file` events), `envelope` (`ddf.result.v1`), `mcp` (9 tools), `agent {setup,doctor,check,verify-branch,hook}` (state `hook-state.v13`). |
+| Agent tools | shipped | `--json` (`review.v0`, `rank.v0`, `diagnostics.v0`, `cluster.v0`, `findings.v0`), `--outline` / `--hunks`, `--jsonl` (`diff.file` events), `envelope` (`ddf.result.v1`), `mcp` (9 tools), `agent {setup,doctor,check,verify-branch,policy-accept,hook}` (state `hook-state.v13`). |
 | Claude Code | shipped | `claude-code-contract`; machine commands need no TTY; `agent setup --client claude --hooks`; see [CLAUDE_CODE_BASH_CLI.md](CLAUDE_CODE_BASH_CLI.md). |
 | Bash | shipped | See [BASH_API_CONTRACTS.md](BASH_API_CONTRACTS.md). |
 | Unix filters | partly shipped | Explicit stdin modes (`--stdin-patch`, `learn record --stdin`, `findings verify`). Withdrawn (`chain-contract`): the `rank`, `annotate` and `render` subcommands, served by flags. `ingest` and `plan` are not built and have no owner. |

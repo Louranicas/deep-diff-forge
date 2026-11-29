@@ -20,7 +20,7 @@ Status labels: **shipped** is everything in this list; **planned** (unowned) are
 - **Process modes that exist:** CLI one-shot (`--stdin-patch`, `--git-working-tree`,
   `--git-staged`, `--git-range`, `<old> <new>`, `semantic`, `highlight`, `structural`, `analyze`,
   `findings verify`, `eval`, `bench`, `learn`, `council`, `deploy`, `envelope`, `schema`,
-  `explain`, `agent {setup,doctor,check,verify-branch,hook}`); interactive TUI (`review`,
+  `explain`, `agent {setup,doctor,check,verify-branch,policy-accept,hook}`); interactive TUI (`review`,
   `review --probe`); optional Unix-socket daemon (`daemon path|start|health|status|stop|metrics`,
   Protocol 3, 17 methods); stdio `rpc` and dual-era stdio `mcp` (9 read-only tools); and library
   use via `deep-diff-forge-sdk` (Rust) and `sdk/python/deep_diff_forge.py` (Python stdlib).
