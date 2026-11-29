@@ -93,10 +93,11 @@ pub(crate) fn run(args: &[String]) {
         emitln!(
             "This project's accepted policy cannot be had: acceptances in this tree's history do not follow from the policy reached before them (as after a merge of two branches' acceptances). Accepting here settles it; the policy to accept replaces each of them:"
         );
-        for (commit, digest, _) in &plan.disagreements {
+        for (commit, digest, name, _) in &plan.disagreements {
             emitln!(
-                "  disagreeing acceptance: sha256 {digest} (at commit {})",
-                &commit[..12]
+                "  disagreeing acceptance: sha256 {digest} (at commit {}), policy name {}",
+                &commit[..12],
+                safe(name)
             );
         }
     }
@@ -134,7 +135,7 @@ pub(crate) fn run(args: &[String]) {
     } else {
         emitln!("The whole diff of the policy file, policy reached to policy to accept:");
         crate::emit(&plan.diff);
-        for (commit, _, diff) in &plan.disagreements {
+        for (commit, _, _, diff) in &plan.disagreements {
             emitln!(
                 "The whole diff of the policy file, the disagreeing acceptance at commit {} to policy to accept:",
                 &commit[..12]

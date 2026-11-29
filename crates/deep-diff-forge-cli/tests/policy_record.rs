@@ -1845,3 +1845,107 @@ fn a_long_policy_name_is_accepted_whatever_its_byte_length() {
         "{out}"
     );
 }
+
+impl Project {
+    /// [`Project::accepted_link`] for a doctor given the policy name `policy`.
+    fn accepted_link_as(&self, policy: &str) -> (bool, String) {
+        let out = self
+            .command()
+            .args([
+                "agent", "doctor", "--gate", "--json", "--policy", policy, "--judge",
+            ])
+            .arg(&self.judge)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        let link = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "policy_accepted")
+            .cloned()
+            .unwrap_or_else(|| panic!("no link policy_accepted: {doc}"));
+        (
+            link["ok"].as_bool().unwrap(),
+            link["detail"].as_str().unwrap().to_owned(),
+        )
+    }
+}
+
+/// Review A2-M2: two branches each accept another policy name over the same bytes (a rename on
+/// each); after the merge neither name is silently taken in the record's order: the doctor's
+/// link is not ready under either name, and a stop under either passes nothing, in both orders
+/// of the two records. The owner settles it by accepting at the merge commit, which names the
+/// disagreeing acceptance and its policy name. The control: two renames in one line of history
+/// apply one after the other.
+#[test]
+fn renames_of_two_branches_that_meet_in_a_merge_pass_nothing_until_settled() {
+    for feature_first in [true, false] {
+        let label = format!("renames-{feature_first}");
+        let p = project(&label, STRICT);
+        p.start("k0");
+        git(&p.root, &["branch", "feature"]);
+        let mut steps = vec![("feature", "team-a.toml"), ("main", "team-b.toml")];
+        if !feature_first {
+            steps.reverse();
+        }
+        for &(branch, name) in &steps {
+            git(&p.root, &["checkout", "--quiet", branch]);
+            let at = p.commit(&[(name, STRICT)], &format!("{branch}: {name}"));
+            let (code, out, err) =
+                p.accept(&at, &["--policy", name], &format!("{}\n", sha(STRICT)));
+            assert_eq!(code, 0, "{label} {name}: {out}{err}");
+            let (ok, detail) = p.accepted_link_as(name);
+            assert!(
+                ok,
+                "{label}: before the merge, {name} on {branch}: {detail}"
+            );
+        }
+        git(&p.root, &["checkout", "--quiet", "main"]);
+        git(&p.root, &["merge", "--quiet", "--no-edit", "feature"]);
+        for (at, name) in ["team-a.toml", "team-b.toml"].into_iter().enumerate() {
+            let (ok, detail) = p.accepted_link_as(name);
+            assert!(
+                !ok,
+                "{label}: after the merge the record's order silently took {name}: {detail}"
+            );
+            let session = format!("k-{at}");
+            p.start_with(&session, Some(name));
+            let file = format!("m{at}.md");
+            let m = p.commit(&[(file.as_str(), "fn m() {}\n")], "M");
+            p.stop_with(&session, Some(name));
+            let records = p.records_of(&m);
+            assert!(
+                !records.is_empty() && records.iter().all(|r| r.0 != "pass"),
+                "{label}: a stop given {name} passed a commit after the merge: {records:?}"
+            );
+        }
+        // settled at the merge's line, naming the disagreeing acceptance and its name
+        let later = steps[1].1;
+        let head = p.head();
+        let (code, out, err) = p.accept(
+            &head,
+            &["--policy", "team-a.toml"],
+            &format!("{}\n", sha(STRICT)),
+        );
+        assert_eq!(code, 0, "{label}: {out}{err}");
+        assert!(
+            out.contains(&format!("), policy name {later}")),
+            "{label}: the command did not name the disagreeing policy name {later}: {out}"
+        );
+        let (ok, detail) = p.accepted_link_as("team-a.toml");
+        assert!(ok, "{label}: after the settle: {detail}");
+    }
+    // the control: two renames in one line of history
+    let p = project("renames-line", STRICT);
+    p.start("k0");
+    for name in ["team-a.toml", "team-b.toml"] {
+        let at = p.commit(&[(name, STRICT)], name);
+        let (code, out, err) = p.accept(&at, &["--policy", name], &format!("{}\n", sha(STRICT)));
+        assert_eq!(code, 0, "{name}: {out}{err}");
+    }
+    let (ok, detail) = p.accepted_link_as("team-b.toml");
+    assert!(ok, "sequential renames: {detail}");
+}

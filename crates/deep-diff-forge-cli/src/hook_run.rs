@@ -6489,6 +6489,33 @@ fn accepted_policy(
             }
             Err(error) => return (failed(&error), derived),
         }
+        // Another name than the one reached, accepted where the acceptance that supplied the
+        // policy reached is not in its history and it is not in that one's (two branches' renames
+        // met in a merge): a disagreement too, even over the same bytes, for the name is part of
+        // the project's authority (review A2-M2). A rename in a line of history applies.
+        if acceptance.policy != bound
+            && let Some(previous) = current.as_ref().and_then(|c| c.3.as_deref())
+        {
+            match deep_diff_forge_patch::merge_base(&place.top, previous, &acceptance.commit, &git)
+            {
+                Ok(Some(base)) if base == previous || base == acceptance.commit => {}
+                Ok(_) => {
+                    derived.ignored.push((
+                        acceptance.clone(),
+                        format!(
+                            "it is in this tree's history and does not follow from the accepted policy reached before it: it binds {} where an acceptance of commit {}, not in its history, bound {}",
+                            hook::shown_path(&acceptance.policy),
+                            &previous[..12],
+                            hook::shown_path(&bound)
+                        ),
+                        false,
+                    ));
+                    disagreeing.push(acceptance.clone());
+                    continue;
+                }
+                Err(error) => return (failed(&error), derived),
+            }
+        }
         if acceptance.from.as_deref() != at {
             if Some(acceptance.to.as_str()) == at {
                 // a repeat of the digest reached: passed over
@@ -11471,9 +11498,10 @@ pub(crate) struct AcceptPlan {
     /// Nothing to accept: the same name and the same bytes are the accepted policy now.
     pub(crate) same: bool,
     /// Where acceptances disagree (ruling 11, N1): each disagreeing acceptance's commit, its `to`
-    /// digest, and the diff of the policy to accept against it; `from` is then the policy reached
-    /// before them, not an accepted policy.
-    pub(crate) disagreements: Vec<(String, String, String)>,
+    /// digest, its policy name (review A2-M2: two names can disagree over the same bytes), and the
+    /// diff of the policy to accept against it; `from` is then the policy reached before them, not
+    /// an accepted policy.
+    pub(crate) disagreements: Vec<(String, String, String, String)>,
     place: Place,
     snapshot: String,
 }
@@ -11827,7 +11855,12 @@ pub(crate) fn policy_accept_plan(
             deadline,
         )
         .map_err(|why| (IO, why))?;
-        disagreements.push((earlier.commit.clone(), earlier.to.clone(), diff));
+        disagreements.push((
+            earlier.commit.clone(),
+            earlier.to.clone(),
+            earlier.policy.clone(),
+            diff,
+        ));
     }
     let pins = pins_change(old, &bytes);
     Ok(AcceptPlan {
