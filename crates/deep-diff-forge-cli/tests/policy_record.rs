@@ -1823,3 +1823,25 @@ fn the_preview_keeps_hunk_lines_that_look_like_file_headers() {
         );
     }
 }
+
+/// Review A2-L1: a policy name whose path components are long in UTF-8 bytes (47 three-byte
+/// characters in each of two components: 141 and 146 bytes, each under the system's 255) is
+/// accepted: the command's scratch copy for the judge has a fixed name, not one derived from the
+/// whole path (which, at 0.11.1's candidate, passed the file-name limit and refused with exit 3).
+#[test]
+fn a_long_policy_name_is_accepted_whatever_its_byte_length() {
+    let (p, _, _) = tightenable("long-name");
+    let name = format!("{}/{}.toml", "棋".repeat(47), "審".repeat(47));
+    std::fs::create_dir(p.root.join("棋".repeat(47))).unwrap();
+    let c = p.commit(&[(name.as_str(), TIGHT)], "the policy under a long name");
+    let (code, out, err) = p.accept(&c, &["--policy", &name], &format!("{}\n", sha(TIGHT)));
+    assert!(
+        !err.contains("could not be written to scratch"),
+        "the scratch copy of a long policy name could not be written: {err}"
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("is now this project's accepted policy"),
+        "{out}"
+    );
+}

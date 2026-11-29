@@ -11774,9 +11774,11 @@ pub(crate) fn policy_accept_plan(
         && projected.derived.reached.is_none()
         && from.as_ref().is_some_and(|(digest, _)| *digest == to);
     let scratch = Scratch::new(&place.own).map_err(|why| (IO, why))?;
+    // a fixed name in a directory of its own: a policy name is a repository path, whose length
+    // as one file name can pass the system's limit (review A2-L1)
     let file = scratch
         .sub("lint")
-        .map(|dir| dir.join(hook::shown_path(&name).replace(['/', '"'], "_")))
+        .map(|dir| dir.join("policy.toml"))
         .map_err(|why| (IO, why))?;
     std::fs::write(&file, &bytes).map_err(|e| {
         (
