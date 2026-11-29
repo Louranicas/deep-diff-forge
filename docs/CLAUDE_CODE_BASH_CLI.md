@@ -196,7 +196,10 @@ deep-diff-forge agent doctor --gate    # verifies MCP/CLI/daemon parity + judge/
     ledger when `--session` is given.
   - `deep-diff-forge agent verify-branch BASE..HEAD [--json]` checks every commit
     in `BASE..HEAD` against the ledger and exits `7` (`branch_unverified`) if
-    any commit lacks a `pass` or `clearance` record. (The ledger is local
+    any commit lacks a `pass` or `clearance` record (from 0.11.1, where the
+    project has an accepted policy, a `pass` counts only when it is sealed to
+    a digest that was the accepted policy, or has no seals: the record of a
+    commit that changes nothing). (The ledger is local
     evidence, not a server-side trust boundary — the PR judge remains the
     boundary.)
 
