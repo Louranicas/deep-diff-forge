@@ -1511,8 +1511,8 @@ each cause, at most three stops" is the rule of the causes that hold once, above
 the codes: a code's meaning never changes, other than to be widened to a cause of the same kind,
 which a release names (0.11.1 widens `place.base_gone` and `place.shallow_parent` to the commit
 the project's ledger first recorded, and `chain.policy_missing` to a policy name the project's
-policy record does not bind, a policy record that cannot be read whole, and an accepted policy
-that changed while the stop judged); codes are added without a version change; a
+policy record does not bind, a policy record or a ledger that cannot be read whole, acceptances
+that disagree after a merge, and an accepted policy that changed while the stop judged); codes are added without a version change; a
 consumer treats an unknown code as not a PASS; removing one is a new ledger version. The codes
 `pass`, `fail.new`, `fail.stands`, `fail.unsaved_continuing`, `hold.rule`, `hold.version_gap`,
 `work.unreadable` and `work.skip_worktree` were written before this table and keep their
