@@ -854,9 +854,14 @@ bounded form.** What it holds to:
   the same probe gives the same result on the published binary). A flock refusal other than
   another holder's (a file system without locks, any other errno) lets the hook write without
   the lock, as in 0.11.0 (on a local disk another process cannot make a `flock` fail). A
-  `git clean -xfd` removes the session-lock file alone when a file of the hooks' directory is
-  tracked, and a second stop can then judge at the same time (one judge run; the first stop's
-  writes are lost). Where a same-user process removes the lock file at every attempt, a stop
+  `git clean -xfd` in a repository whose working tree holds the state directory removes the
+  hooks' untracked files, the session's lock file among them: the whole directory with the key
+  when none of its files is tracked (the default, as its `.gitignore` holds `*`), the session's
+  state with the lock when only the key is tracked, and the lock alone only when every other
+  file of the directory is tracked. A second stop of the session can then judge at the same time
+  as the first instead of waiting for its lock (measured: both block a change the judge fails);
+  a stop whose directory was removed says its state could not be saved. Nothing passes by it,
+  inside the limit above. Where a same-user process removes the lock file at every attempt, a stop
   can spend up to 3 s of CPU waiting. When the state cannot be kept, a stop
   says so every time and the advice hook once, marked by an empty file beside the scratch
   directory.
