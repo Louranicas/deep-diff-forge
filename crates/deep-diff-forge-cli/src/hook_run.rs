@@ -11441,7 +11441,8 @@ fn as_bound(
 /// What `agent verify-branch` takes a `pass` record as (release 0.11.1, ruling 6, F5: the set a
 /// stop's frontier applies, R10): `Ok(None)` where the project has no accepted policy (every pass
 /// counts, as in 0.11.0), `Ok(Some((digests, words)))` where it has one (a pass counts only when
-/// sealed to one of `digests`, the digests that were the accepted policy), `Err(words)` where it
+/// sealed to one of `digests`, the digests that were the accepted policy, or has no seals: the
+/// record of a commit that changes nothing), `Err(words)` where it
 /// exists and cannot be read (no commit verifies). The policy name is the one the project's
 /// policy record binds (after its acceptances), else the default one: `verify-branch` is given
 /// none. `HEAD` of the working tree at `dir` decides which acceptances apply, as for a stop there.
@@ -11459,7 +11460,7 @@ pub(crate) fn accepted_seals(dir: &Path) -> Result<Option<(BTreeSet<String>, Str
         accepted @ Accepted::Policy { commit, by, .. } => Ok(Some((
             accepted.sealed_to().unwrap_or_default(),
             format!(
-                "A pass counts only when it is sealed to a policy that was this project's accepted policy: {} at commit {} ({}), or one accepted before it. The published 0.11.0 reads no policy record and counts every pass.",
+                "A pass counts only when it is sealed to a policy that was this project's accepted policy: {} at commit {} ({}), or one accepted before it; a pass with no seals (a stop's record of a commit that changes nothing, which no policy judges) counts too. The published 0.11.0 reads no policy record and counts every pass.",
                 hook::shown_path(&name),
                 seven(commit),
                 by.as_ref().map_or_else(

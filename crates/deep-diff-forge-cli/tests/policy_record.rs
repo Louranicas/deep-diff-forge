@@ -1949,3 +1949,39 @@ fn renames_of_two_branches_that_meet_in_a_merge_pass_nothing_until_settled() {
     let (ok, detail) = p.accepted_link_as("team-b.toml");
     assert!(ok, "sequential renames: {detail}");
 }
+
+/// Review A2-L3: an empty commit's genuine stop record is a `pass` with no seals (no policy judges
+/// a commit that changes nothing); `agent verify-branch` counts it, and its `accepted_policy`
+/// words say so beside the rule of sealed passes (they said a pass counts only when sealed).
+#[test]
+fn verify_branch_says_a_pass_with_no_seals_counts() {
+    let (p, _, strict) = tightenable("no-seals");
+    p.start("k1");
+    git(
+        &p.root,
+        &["commit", "--quiet", "--allow-empty", "-m", "release marker"],
+    );
+    let marker = p.head();
+    p.stop("k1");
+    let records: Vec<Value> = p
+        .ledger()
+        .into_iter()
+        .filter(|r| r["kind"] == "stop" && r["unit"] == format!("commit:{marker}").as_str())
+        .collect();
+    assert!(
+        !records.is_empty()
+            && records
+                .iter()
+                .all(|r| r["outcome"] == "pass" && r["seals"].is_null()),
+        "the marker's stop records: {records:?}"
+    );
+    let (code, doc) = p.verify(&format!("{strict}..{marker}"));
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["commits"][0]["passes_not_accepted"], 0, "{doc}");
+    let said = doc["accepted_policy"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("A pass counts only when it is sealed to a policy that was this project's accepted policy")
+            && said.contains("a pass with no seals (a stop's record of a commit that changes nothing, which no policy judges) counts too"),
+        "the accepted_policy words do not say a pass with no seals counts: {said}"
+    );
+}
