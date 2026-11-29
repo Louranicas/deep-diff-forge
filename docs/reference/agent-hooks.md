@@ -182,7 +182,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   bytes; renames in one line of history apply), leave the accepted policy unknown: no change passes, naming the disagreeing commits, until the owner
   accepts at a commit that has every disagreeing acceptance in its history (an acceptance made on
   the other branch does not settle it); the command then shows each disagreeing acceptance, with
-  its digest, commit and policy name, and the diff of the policy to accept against each, and refuses a commit that lacks one of them. With 30 applied acceptances a stop took about
+  its digest, commit and policy name, and the diff of the policy to accept against each, and refuses a commit that lacks one of them (for two renames that meet in a merge it checks only the history of the acceptance recorded second: a later acceptance made on one branch alone can settle the disagreement, an owner's act with the digest typed; settle at the merge commit, which has both). With 30 applied acceptances a stop took about
   1.1 s more than with none (linear in their number: Git calls of each derivation). **A ledger
   that exists and cannot be read whole** (larger than the 64 MiB its readers read, not a regular
   file, not text) leaves the accepted policy unknown, as a policy record that cannot be read whole
