@@ -1777,3 +1777,49 @@ fn a_disagreement_is_settled_only_where_the_owner_saw_it() {
         assert!(ok, "{label}: after the settle: {detail}");
     }
 }
+
+/// Review A2-M1 (round 2 of the 0.11.1 tree review): the command's preview is the whole diff of
+/// the policy file. An edit of a multiline string whose old and new lines begin like a diff's
+/// file headers (`-- archived note` removed, `++ current note` added: in the diff they read
+/// `--- archived note` and `+++ current note`) shows both lines, and every line of Git's hunk.
+#[test]
+fn the_preview_keeps_hunk_lines_that_look_like_file_headers() {
+    let policy = |line: &str| format!("{STRICT}why = \"\"\"\nHeading\n{line}\nEnd.\n\"\"\"\n");
+    let p = project("preview-headers", &policy("-- archived note"));
+    let base = p.head();
+    p.start("k0");
+    let text = policy("++ current note");
+    let c = p.commit(
+        &[("warden.toml", &text)],
+        "edit the text of the rationale only",
+    );
+    let (code, out, err) = p.accept(&c, &[], &format!("{}\n", sha(&text)));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("\n--- archived note\n"),
+        "the preview dropped the removed line `--- archived note`: {out}"
+    );
+    assert!(
+        out.contains("\n+++ current note\n"),
+        "the preview dropped the added line `+++ current note`: {out}"
+    );
+    let diff = git(
+        &p.root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "-U3",
+            &base,
+            &c,
+            "--",
+            "warden.toml",
+        ],
+    );
+    for line in diff.lines().skip_while(|line| !line.starts_with("@@")) {
+        assert!(
+            out.lines().any(|shown| shown == line),
+            "a line of Git's hunk is not in the preview: {line:?}\n{out}"
+        );
+    }
+}

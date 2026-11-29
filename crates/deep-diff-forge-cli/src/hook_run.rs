@@ -11612,8 +11612,9 @@ fn pins_change(old: Option<&[u8]>, new: &[u8]) -> String {
 }
 
 /// The policy file's whole diff between the accepted policy (`old`, none: empty) and the one to
-/// accept, from Git (`git diff --no-index`), its own header lines left out, every line made safe
-/// to print.
+/// accept, from Git (`git diff --no-index`), its own header lines before the first hunk left out,
+/// every line from the first hunk on kept (a content line can begin like a header: review A2-M1),
+/// every line made safe to print.
 fn policy_diff(
     scratch: &Scratch,
     (old, new): (Option<&[u8]>, &[u8]),
@@ -11628,19 +11629,22 @@ fn policy_diff(
     let patch = deep_diff_forge_patch::diff_files(&old_path, &new_path, &deadline.git())
         .map_err(|error| git_words(&error))?;
     let text = String::from_utf8_lossy(&patch);
+    let mut hunks = false;
     Ok(text
         .lines()
         .filter(|line| {
-            ![
-                "diff --git ",
-                "index ",
-                "--- ",
-                "+++ ",
-                "new file mode",
-                "deleted file mode",
-            ]
-            .iter()
-            .any(|head| line.starts_with(head))
+            hunks |= line.starts_with("@@");
+            hunks
+                || ![
+                    "diff --git ",
+                    "index ",
+                    "--- ",
+                    "+++ ",
+                    "new file mode",
+                    "deleted file mode",
+                ]
+                .iter()
+                .any(|head| line.starts_with(head))
         })
         .fold(String::new(), |mut out, line| {
             out.push_str(&deep_diff_forge_core::display_safe(line));
