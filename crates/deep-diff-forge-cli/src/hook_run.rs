@@ -1666,10 +1666,11 @@ impl At {
 
     /// The directory's write turn (P5e, V2): an exclusive `flock` on the directory itself, waited
     /// for at most `wait`, held while a hook looks at its lock's name and the state there and
-    /// writes ([`Session::keep`]), so that no two hooks of any session write in it at once.
-    /// `Ok(None)` where the file system has no locks for a directory (over NFS an exclusive
-    /// lock on a directory is refused with EBADF, as it is not open for writing): the hook then
-    /// writes without one, as before.
+    /// writes ([`Session::keep`]), so that no two hooks of any session that take it write in it
+    /// at once. `Ok(None)` where the file system gives no lock on a directory (an answer of
+    /// [`no_locks_here`], or EBADF: over NFS an exclusive lock on a directory is refused, as it
+    /// is not open for writing; not measured on a real NFS): the hook then writes without a
+    /// turn, as before, and two saves can overlap there, the session's lock file locked or not.
     #[expect(
         clippy::disallowed_methods,
         reason = "the write turn: a hook waits a bounded time, in short sleeps, for another hook's write"
@@ -1693,7 +1694,7 @@ impl At {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err((_, Errno::EWOULDBLOCK)) => {
-                    return Err("another hook was writing in the state directory for longer than this one waits; nothing was written".to_owned());
+                    return Err("the state directory's write turn was not free within this hook's wait; nothing was written".to_owned());
                 }
                 Err((_, errno)) if no_locks_here(errno) || errno == Errno::EBADF => {
                     return Ok(None);
@@ -2125,10 +2126,17 @@ impl Session {
     /// ([`ignore_everything_at`], P5d).
     ///
     /// It writes in the state directory's write turn ([`At::write_turn`], waited for at most
-    /// `wait`), and under it only while the lock file's name still names the lock this hook
-    /// holds, and only over the state this hook read (P5e, V2): a cleanup or another process
+    /// `wait`) and, under it, only if at that one look the lock file's name names the lock this
+    /// hook holds, and only over the state this hook read (P5e, V2): a cleanup or another process
     /// that removed or replaced the lock file let a second hook of the session take a lock and
-    /// write, and the first then wrote over it. Nothing is written then, and the hook says why.
+    /// write, and the first then wrote over it. A hook that finds otherwise writes nothing and
+    /// says why. The look is one moment: a removal undone before it (the same file back at the
+    /// name) or a change of the name after it is not seen; that hook is then the one writer, and
+    /// the hook whose lock the name no longer names writes nothing (review of P5e, A1). Nothing
+    /// at the state's name, where this hook read a state, is no other hook's write (hooks do not
+    /// remove a state): the state is written again, as before P5e (review of P5e, B2). Where the
+    /// directory gives no write turn ([`At::write_turn`]), the look and the comparison narrow the
+    /// race and do not close it.
     fn keep(&mut self, writable: &Writable<'_>, wait: Duration) -> Result<(), String> {
         if self.nothing_to_keep() {
             return Ok(());
@@ -2172,8 +2180,12 @@ impl Session {
             Err(StateRefusal::Newer(number)) => {
                 return Err(saved(newer_written(&self.file, number)));
             }
-            // (the state there is the one this hook read, or none where it read none)
-            Ok(there) if there.as_ref().map(|(state, _)| state) == self.kept.as_ref() => {}
+            // (the state there is the one this hook read, or none where it read none; or none,
+            // removed since: no hook removes a state, and its lock is still the one named)
+            Ok(there)
+                if there
+                    .as_ref()
+                    .is_none_or(|(state, _)| Some(state) == self.kept.as_ref()) => {}
             Ok(_) => {
                 return Err(saved(format!(
                     "another hook kept this session's state in {} after this hook read it; nothing was written",
@@ -2245,7 +2257,7 @@ impl Session {
     /// written back from the older copy: that brought a failure back that a stop had seen
     /// repaired and forgotten (seventh independent review of the hooks, HR7-L-4). `Ok(false)`
     /// when the lock could not be had in [`ADVICE_LOCK_WAIT`]: nothing is written.
-    fn keep_advice(&mut self, id: &str) -> Result<bool, String> {
+    fn keep_advice(&mut self, id: &str, deadline: Deadline) -> Result<bool, String> {
         let unchanged = self.tips.is_none()
             && (self.kept.as_ref() == Some(&self.state)
                 || (self.kept.is_none() && self.state == State::default()));
@@ -2300,7 +2312,7 @@ impl Session {
                 self.state.guards.insert(key);
             }
         }
-        self.keep_in(&turn, WRITE_TURN_WAIT).map(|()| true)
+        self.keep_in(&turn, write_wait(deadline)).map(|()| true)
     }
 
     /// The session's tips: the ones this hook recorded and could not write yet, else the ones
@@ -3250,6 +3262,12 @@ const MARKS_KEPT: usize = 256;
 /// confirm a guessed reason without any key, and are removed when one is met: such a reason is
 /// said once more.
 fn said_beside(own: Option<&Path>, session: &str, reason: &str) -> Option<String> {
+    mark_said(own, session, reason).map(|()| hook::notice_output(reason, false))
+}
+
+/// The mark [`said_beside`] makes, by itself: `Some` when it was made now, so that what it
+/// stands for is said now (and not again).
+fn mark_said(own: Option<&Path>, session: &str, reason: &str) -> Option<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let own = own?;
     own_directory(own).ok()?;
@@ -3277,7 +3295,7 @@ fn said_beside(own: Option<&Path>, session: &str, reason: &str) -> Option<String
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(own.join(format!("said-{mark}")))
         .ok()
-        .map(|_| hook::notice_output(reason, false))
+        .map(|_| ())
 }
 
 /// A mark of a build before F6: `said-`, 16 lowercase hex digits, `-`, 16 more.
@@ -3331,23 +3349,28 @@ fn post_tool(input: &Input, args: &[String]) -> Option<String> {
             (Some(work.place.own), advice)
         }
     };
+    let read = advice.is_ok();
     let out = match advice {
         Ok(advice) => advice,
         Err(reason) => notice(&mut session.state, &reason),
     };
-    match session.keep_advice(&input.session) {
+    match session.keep_advice(&input.session, deadline) {
         Ok(true) => out,
         // Another hook of the session holds its state: nothing is written, so nothing is
         // said either. What would have been said is new again after the next tool call.
         Ok(false) => None,
         // What was to be said is not: the state would not remember it, and it would be said
-        // again after every tool call.
-        Err(why) => said_beside(
-            own.or_else(|| own_without_state(input, deadline))
-                .as_deref(),
-            &input.session,
-            &why,
-        ),
+        // again after every tool call. Where the change was read, what was found could not be
+        // recorded (review of P5e, B3): it is said so, not that the change was not read.
+        Err(why) => {
+            let own = own.or_else(|| own_without_state(input, deadline));
+            if read {
+                mark_said(own.as_deref(), &input.session, &why)
+                    .map(|()| hook::unrecorded_output(&why))
+            } else {
+                said_beside(own.as_deref(), &input.session, &why)
+            }
+        }
     }
 }
 
@@ -9983,8 +10006,11 @@ mod lock {
     impl Drop for Held {
         fn drop(&mut self) {
             // still locked here: whoever waits on this file finds another at its path, or
-            // none, and takes that one ([`session_lock`]); only this lock's own file (P5e, V2:
-            // after a cleanup took it, another hook may hold a new one at the name)
+            // none, and takes that one ([`session_lock`]); only where the name names this lock's
+            // own file at the look (P5e, V2: after a cleanup took it, another hook may hold a new
+            // one at the name). A look, then a removal by the name: best effort. A process that
+            // changes the name between the two can have a new lock file removed; the next keep of
+            // the hook that holds it then writes nothing and says so (review of P5e, A1).
             if !self.at.has(&self.state_name) && self.named() {
                 let _ = self.at.remove(&self.file);
             }
@@ -10340,10 +10366,13 @@ const WRITE_TURN_WAIT: Duration = Duration::from_secs(1);
 /// left of its time when that is less, but never under a tenth of a second, so that a stop
 /// whose judging took its time still has its turn after another hook's write.
 fn write_wait(deadline: Deadline) -> Duration {
-    WRITE_TURN_WAIT
-        .min(deadline.left())
-        .max(Duration::from_millis(100))
+    WRITE_TURN_WAIT.min(deadline.left()).max(WRITE_TURN_FLOOR)
 }
+
+/// The least [`write_wait`] gives: a stop past its time still waits this long for its write
+/// turn. With it an advice hook ends within [`ADVICE_LIMIT`], the session lock's
+/// [`ADVICE_LOCK_WAIT`] and this, under the five seconds its client waits (a test holds it).
+const WRITE_TURN_FLOOR: Duration = Duration::from_millis(100);
 
 /// What a stop says in a repository that has no commit: it has no base, so nothing in it is
 /// judged, and its files are in the project all the same. They are said, as everything is
@@ -10583,7 +10612,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
             }
             decision = StopDecision::Allow {
                 message: Some(format!(
-                    "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook cannot keep its own record of what has blocked; it is left for a person. The judge's answer:\n{reason}"
+                    "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. The judge's answer:\n{reason}"
                 )),
             };
         }
@@ -18359,8 +18388,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a state");
     }
 
-    /// P5e, V2: a hook that leaves no state removes its lock file only while that name still
-    /// names the file it holds: after a cleanup removed it and a second hook made and holds a new
+    /// P5e, V2: a hook that leaves no state removes its lock file only where, at its look, that
+    /// name names the file it holds: after a cleanup removed it and a second hook made and holds a new
     /// one, the first hook's end leaves the second's file, and a third is refused.
     #[test]
     fn a_hook_s_end_removes_only_its_own_lock_file() {
@@ -18426,7 +18455,7 @@ mod tests {
         let said = session.keep(&turn.writable().unwrap(), Duration::from_millis(50));
         assert!(
             said.as_ref().is_err_and(|said| said.contains(
-                "another hook was writing in the state directory for longer than this one waits; nothing was written"
+                "the state directory's write turn was not free within this hook's wait; nothing was written"
             )),
             "a state was written while another hook held the directory's write turn: {said:?}"
         );
@@ -18438,12 +18467,77 @@ mod tests {
         assert_eq!(load(&file), Ok(Some(session.state.clone())));
     }
 
+    /// Review of P5e, B2: only the state file removed while a hook holds the session's lock (the
+    /// lock file stays, and is still its own): nothing there is no other hook's write (hooks do
+    /// not remove a state), so the hook writes its state, as 0.11.1 did; it said "another hook
+    /// kept this session's state", which was false, and the session lost its memory. (Control:
+    /// a different state there is still not written over.)
+    #[test]
+    fn a_state_removed_while_its_lock_is_held_is_written_again() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-removed-state");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let turn = lock::lock_in(
+            &Ok(dir.clone()),
+            "s",
+            Duration::ZERO,
+            |_| {},
+            lock::exclusive,
+        );
+        let mut first = fresh_session(&dir, 4);
+        first
+            .keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        let mut again = fresh_session(&dir, 5);
+        again.kept = load(&file).unwrap();
+        let mut other = fresh_session(&dir, 6);
+        other.kept = load(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let said = again.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.is_ok() && load(&file) == Ok(Some(again.state.clone())),
+            "a state removed while its lock was held was not written again: {said:?}"
+        );
+        let said = other.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.as_ref()
+                .is_err_and(|said| said.contains("another hook kept this session's state in")),
+            "(control) a state kept since it was read was written over: {said:?}"
+        );
+    }
+
+    /// Review of P5e, D1: the wait for the write turn is a second, or what is left of the
+    /// hook's time when that is less, but never under [`WRITE_TURN_FLOOR`] (a stop past its time
+    /// still has its turn after another hook's write); and an advice hook still ends within the
+    /// five seconds its client waits (B3).
+    #[test]
+    fn the_write_turn_is_waited_for_within_the_hook_s_time_and_never_under_its_floor() {
+        assert_eq!(
+            write_wait(Deadline::after(Duration::from_secs(30))),
+            WRITE_TURN_WAIT
+        );
+        assert_eq!(
+            write_wait(Deadline::after(Duration::ZERO)),
+            Duration::from_millis(100),
+            "a hook past its time does not wait the floor for its write turn"
+        );
+        let some = write_wait(Deadline::after(Duration::from_millis(500)));
+        assert!(
+            some > Duration::from_millis(100) && some <= Duration::from_millis(500),
+            "{some:?}"
+        );
+        assert!(
+            ADVICE_LIMIT + ADVICE_LOCK_WAIT + WRITE_TURN_FLOOR < Duration::from_secs(5),
+            "an advice hook can outlast the five seconds its client waits"
+        );
+    }
+
     /// Review of P5c round 3, L1 and L2: what is not there each time it is looked for ends the
     /// wait as a lock that cannot be taken, with its cause: the directory removed before its open,
     /// or the lock file taken from its name each time it is locked (that is no other hook's lock:
-    /// it was said as `state.lock_busy`). The wait ends on time (at most 100 ms past it; the
-    /// seam fails the test past a second, so a wait that never ends is a red assertion and not a
-    /// hang) and pauses between looks (at most one look every 25 ms or so), the look again after
+    /// it was said as `state.lock_busy`). The wait ends (the seam fails the test 30 s past it, so
+    /// a wait that never ends is a red assertion and not a hang: a guard, not a margin, review of
+    /// P5e, D3) and pauses between looks (at most one look every 25 ms or so), the look again after
     /// the name check too (P5e, L3: it looked thousands of times in the wait). The bound on
     /// looks is an upper bound: a slow machine only looks fewer times.
     #[test]
@@ -18461,8 +18555,9 @@ mod tests {
             let looks = std::cell::Cell::new(0_u32);
             let seam = |at: Phase| {
                 let spent = Duration::from_secs(60).saturating_sub(clock.left());
+                // (a guard against a wait that never ends, not a margin: review of P5e, D3)
                 assert!(
-                    spent <= wait + Duration::from_secs(1),
+                    spent <= wait + Duration::from_secs(30),
                     "{phase:?}: the looks did not end with the wait ({spent:?})"
                 );
                 if at == phase {
@@ -18481,7 +18576,7 @@ mod tests {
                 turn_words(&turn)
             );
             assert!(
-                spent <= wait + Duration::from_millis(100),
+                spent <= wait + Duration::from_secs(30),
                 "{phase:?}: the wait was {wait:?} and it took {spent:?}"
             );
             assert!(

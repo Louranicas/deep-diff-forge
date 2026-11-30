@@ -4665,7 +4665,9 @@ fn a_state_that_cannot_be_kept_is_said_once_by_advice_and_always_by_a_stop() {
         let none = |_: &mut Command| {};
         let said = system_message(&run("post-tool", "PostToolUse", "6c", &none));
         assert!(
-            said.contains("the hook did not run: its state could not be saved"),
+            said.contains(
+                "no advice was given: the change was read, and what was found could not be recorded: its state could not be saved"
+            ),
             "{said}"
         );
         for _ in 0..2 {
@@ -6161,7 +6163,7 @@ fn a_failing_commit_does_not_block_for_ever_when_the_state_cannot_be_kept() {
             let decision = stop_active(&root, "s", &script, true);
             let said = allowed(&decision);
             assert!(
-                said.starts_with("deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook cannot keep its own record")
+                said.starts_with("deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives")
                     && !said.contains("when it blocked")
                     && said.contains(&format!("Commit {key}: FAIL\n"))
                     && said.contains("The hook could not keep its state ("),
@@ -12754,6 +12756,7 @@ fn a_stop_whose_lock_file_was_removed_writes_nothing_over_another_stop() {
 /// file, and a regular file another process holds are ready.
 #[test]
 fn doctor_gate_says_a_project_lock_no_stop_can_take_is_not_ready() {
+    use std::os::unix::fs::PermissionsExt as _;
     type Make<'a> = Box<dyn Fn(&Path) + 'a>;
     let scratch = Scratch::new("hook-doctor-project-lock");
     let root = repository(&scratch);
@@ -12825,6 +12828,19 @@ fn doctor_gate_says_a_project_lock_no_stop_can_take_is_not_ready() {
     }
     std::fs::write(&lock, "").unwrap();
     ready("a regular file");
+    // (review of P5e, D2) a regular file a stop cannot open as it opens it, read and write:
+    // write-only, mode 0200 (where the user is held to modes, as root is not)
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::File::open(&lock).is_err() {
+        let (ok, said) = link("a write-only file");
+        assert!(
+            !ok && said.contains(
+                "every stop here that the policy would pass is UNJUDGED: the project lock \""
+            ) && said.contains("project.lock\" cannot be opened (EACCES"),
+            "a write-only project lock, which no stop can open, was ready: {said}"
+        );
+    }
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
     let go = scratch.join("project-lock.go");
     let mut holder = hold_lock(&lock, &go);
     ready("a regular file another process holds");
@@ -15441,7 +15457,7 @@ fn fail_unsaved_continuing_is_recorded_and_once_is_per_turn_without_a_state() {
     let said = allowed(&stop_as(&root, "s", &script, true)).to_owned();
     assert!(
         said.starts_with("deep-diff-forge: FAIL STANDS. ")
-            && said.contains("cannot keep its own record"),
+            && said.contains("could not save the session's record of what has blocked"),
         "{said}"
     );
     assert_eq!(
