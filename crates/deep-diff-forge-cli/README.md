@@ -4,13 +4,13 @@ The command-line front door to **Deep-Diff-Forge**, a deterministic code-review
 engine for diffs. It parses a unified or Git patch into a reviewable model,
 ranks the files by review risk, and never changes the patch it shows you.
 
-This crate builds the `deep-diff-forge` binary (version 0.11.0). It is a local,
+This crate builds the `deep-diff-forge` binary (version 0.11.1). It is a local,
 single-user tool for Linux and macOS
 ([supported platforms](https://github.com/Louranicas/deep-diff-forge#supported-platforms)).
 
 ## Install
 
-- **From crates.io** (0.9.0 since 2026-11-23; 0.10.0 and 0.11.0 from their tags):
+- **From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags):
   `cargo install deep-diff-forge-cli --locked`.
 - **Release binaries:** the [GitLab releases](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases),
   the place of release from 0.8.4, ship `deep-diff-forge-<tag>-<target>.tar.gz` archives with
@@ -67,7 +67,7 @@ deep-diff-forge --git-range main..HEAD --diagnostics --fail-on security,integrit
 
 | Surface | Command | What it is |
 | --- | --- | --- |
-| CLI | `deep-diff-forge …` | Review, rank, diagnostics (`--diagnostics`), gates (`--fail-on`), views (`--outline`, `--hunks`), cluster, Git selections, file pairs, `semantic`, `structural`, `highlight`, `analyze`, `findings verify`, `bench`, `eval`, `learn`, `council`, `agent {setup\|doctor\|check\|verify-branch\|hook}`. |
+| CLI | `deep-diff-forge …` | Review, rank, diagnostics (`--diagnostics`), gates (`--fail-on`), views (`--outline`, `--hunks`), cluster, Git selections, file pairs, `semantic`, `structural`, `highlight`, `analyze`, `findings verify`, `bench`, `eval`, `learn`, `council`, `agent {setup\|doctor\|check\|verify-branch\|policy-accept\|hook}`. |
 | Machine contract | `envelope -- <command…>`, `schema [result\|exit-codes\|signals\|diagnostics]`, `explain <code>`, `explain signal <label> [--audience agent\|person]` | Any command's result as one `ddf.result.v1` object; the exit-code registry; the signal vocabulary, `diagnostics.v0` JSON Schema, and per-signal repairs/substitutes. |
 | MCP server | `deep-diff-forge mcp [--allow-repo PATH]...` | Nine read-only MCP tools over stdio: `review_outline`, `review_hunks`, `diagnose_patch`, `review_change`, `review_patch`, `rank_patch`, `verify_findings`, `explain_exit_code`, `exit_code_registry`. |
 | JSON-RPC over stdio | `deep-diff-forge rpc [--allow-repo PATH]...` | The daemon's protocol (JSON-RPC 2.0, protocol 3) with no daemon. |

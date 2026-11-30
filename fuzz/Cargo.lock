@@ -55,7 +55,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "deep-diff-forge-agent"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "deep-diff-forge-core",
  "serde_json",
@@ -63,14 +63,14 @@ dependencies = [
 
 [[package]]
 name = "deep-diff-forge-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "nix",
 ]
 
 [[package]]
 name = "deep-diff-forge-daemon"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "deep-diff-forge-agent",
  "deep-diff-forge-core",
@@ -91,6 +91,7 @@ dependencies = [
  "deep-diff-forge-core",
  "deep-diff-forge-daemon",
  "deep-diff-forge-graph",
+ "deep-diff-forge-learning",
  "deep-diff-forge-patch",
  "deep-diff-forge-review",
  "deep-diff-forge-syntax",
@@ -101,21 +102,30 @@ dependencies = [
 
 [[package]]
 name = "deep-diff-forge-graph"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "deep-diff-forge-core",
 ]
 
 [[package]]
+name = "deep-diff-forge-learning"
+version = "0.11.1"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deep-diff-forge-patch"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "deep-diff-forge-core",
 ]
 
 [[package]]
 name = "deep-diff-forge-review"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "deep-diff-forge-core",
  "nix",
@@ -125,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "deep-diff-forge-syntax"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "deep-diff-forge-core",
  "tree-sitter",

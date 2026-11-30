@@ -11,7 +11,7 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   `--git-staged`, `--git-range A..B`), direct two-file comparison (`<old> <new>`),
   `--diagnostics [--fail-on LIST]`, `--rank [--fail-on LIST]`, `--outline`,
   `--hunks`, `--cluster`, `--jsonl`, `--layout`, `findings verify`,
-  `agent {setup,doctor,check,verify-branch,hook}`, `eval`, `bench`, `explain`,
+  `agent {setup,doctor,check,verify-branch,policy-accept,hook}`, `eval`, `bench`, `explain`,
   `schema`, `envelope`, `rpc`, `mcp`, `daemon`, `review`, `council`, `learn`,
   `deploy`, `semantic`, `highlight`, `structural`, `analyze`.
 - **Withdrawn** (refused with exit `2` and a replacement): `chain`, `cluster`,
@@ -54,7 +54,7 @@ Aligned with `crates/deep-diff-forge-core/src/exit.rs` (`EXIT_CODES`):
 | Code | Name | Meaning | Next (`action`) |
 | --- | --- | --- | --- |
 | `0` | `success` | Success. | `proceed` |
-| `2` | `usage` | CLI usage / argument error (unknown command/option, conflicting modes, withdrawn `chain`/`cluster`/`loom`, daemon socket path ≥ 108 bytes). | `fix_invocation` |
+| `2` | `usage` | CLI usage / argument error (unknown command/option, conflicting modes, withdrawn `chain`/`cluster`/`loom`, daemon socket path longer than the system's `sun_path` holds with its NUL: 107 bytes on Linux, 103 on macOS). | `fix_invocation` |
 | `3` | `io` | I/O or encoding failure: reading input (stdin, a file, Git, the learning store), non-UTF-8 input, or writing output. | `check_environment` |
 | `4` | `invalid_input` | Invalid input: a patch or analysis input that fails to parse or validate, `--stdin-patch` input in which Git finds no patch (`no_patch_in_input`, unless `--allow-empty`), input over the 64 MiB byte budget, an invalid receipt, a named path that is not a regular file, or a refused Git acquisition or file pair. | `change_input` |
 | `6` | `daemon_or_terminal` | Daemon / interactive-terminal failure (for example `review` without a TTY, `daemon status` with no daemon, or a failing `deploy doctor` check). | `check_environment` |
@@ -180,7 +180,7 @@ deep-diff-forge --git-staged --rank --json --require-files --require-hunks --fai
 - **`bench`**: `deep-diff-forge bench [--quick] [--workload NAME]... [--json]` — times hot paths (5 repetitions with `--quick`, 15 default) and prints `deep-diff-forge.bench.v0`.
 - **`agent doctor`**: `deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]` — checks in-process MCP/CLI/daemon parity (including `diagnostics_parity`) and, with `--gate`, hook/judge chain readiness; exits `7` (`chain_not_ready`) if a gate check fails (exit `101` if surfaces disagree).
 - **`agent check`**: `deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` — judges working tree, staged and commit units with the stop hook's judge/policy; `--require-pass` exits `7` (`require_pass_no_unit` or `require_pass_not_pass`).
-- **`agent verify-branch`**: `deep-diff-forge agent verify-branch BASE..HEAD [--json]` — verifies every commit in `BASE..HEAD` against `.git/deep-diff-forge/ledger.jsonl`; exits `7` (`branch_unverified`) if any commit lacks a pass or clearance record.
+- **`agent verify-branch`**: `deep-diff-forge agent verify-branch BASE..HEAD [--json]` — verifies every commit in `BASE..HEAD` against `.git/deep-diff-forge/ledger.jsonl`; exits `7` (`branch_unverified`) if any commit lacks a pass or clearance record (from 0.11.1, where the project has an accepted policy, a `pass` counts only when it is sealed to a digest that was the accepted policy, or has no seals (the record of a commit that changes nothing)).
 
 ## Machine Envelope (shipped)
 

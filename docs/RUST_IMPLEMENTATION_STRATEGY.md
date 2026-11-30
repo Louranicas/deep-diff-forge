@@ -70,7 +70,7 @@ errors, and reliable concurrency.
     with exit 3 `recorded_incomplete` and DDF-2026-004 recovery).
   - `deep-diff-forge-sdk`: stable Rust facade (`review`, `rank`, `diagnostics`, Unix `Client` with `ProtocolTooOld`).
   - `deep-diff-forge-cli`: `deep-diff-forge` binary (all CLI modes, 9-tool `mcp`, `rpc`, `envelope`,
-    `schema`, `explain`, `agent {setup,doctor,check,verify-branch,hook}` with state v13 & `.git/deep-diff-forge/`
+    `schema`, `explain`, `agent {setup,doctor,check,verify-branch,policy-accept,hook}` with state v13 & `.git/deep-diff-forge/`
     ledger, `eval`, `bench`, `learn`, `council`, `deploy`, withdrawn command refusals).
   - `deep-diff-forge-testkit` (`publish = false`, dev-only): self-removing `Scratch` directories
     and shared test helpers; never a normal dependency.
@@ -94,13 +94,14 @@ errors, and reliable concurrency.
   (`scripts/contract_matrix.sh`), and fuzz levels exist, plus a labelled evaluation corpus
   (`fixtures/eval/MANIFEST.json`, scored by `eval`: 11 cases in 0.5.0, 34 in 0.6.0, 35 in 0.8.4,
   56 in 0.9.0/0.10.0, **73 cases** in `v0.11.0` with **155 total declared items** [130 `known_miss`
-  + 25 `known_false_positive`, including 46 non-Rust misses declared on 2026-11-24]). **18**
+  + 25 `known_false_positive`, including 46 non-Rust misses declared on 2026-11-24]). **21**
   libFuzzer binary targets are declared in `fuzz/Cargo.toml` (`scripts/fuzz_target.sh --list`):
   `patch_parser`, `review_json`, `daemon_protocol`, `agent_annotation`, `council_report`,
   `stdio_mcp`, `stdio_rpc`, `structural_soundness`, `findings_verify`, `evidence_scan`,
   `rust_tokens`, `rust_code_view`, `rust_hunk_places`, `hook_input`, `judge_patch`,
-  `verdict_reader`, `journal_recover`, and `git_raw_stream` (plus shared helper
-  `stdio_invariants.rs`, giving 19 `.rs` files in `fuzz/fuzz_targets/`). CI runs diff-scoped
+  `verdict_reader`, `journal_recover`, `git_raw_stream`, `learning_receipt`, `council_request`
+  and `council_analysis` (plus shared helper `stdio_invariants.rs`, giving 22 `.rs` files in
+  `fuzz/fuzz_targets/`). CI runs diff-scoped
   `cargo mutants --no-config --in-diff` on each pull request's changed lines.
 - **First milestone below:** steps 1 to 5 are done; step 6 (loom fixture) is withdrawn with
   the loom (2026-10-31).

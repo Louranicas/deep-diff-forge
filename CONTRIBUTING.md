@@ -89,9 +89,9 @@ What the gates enforce, and what we ask in review:
   lines your change touches, and a surviving mutant fails it; run it before asking for review
   (the GitHub mirror's CI runs it in four shards on its pull requests).
 - **Fuzzed parsers.** A parser, scanner, hook, journal or stdio-protocol change must survive the
-  18 fuzz targets in [`fuzz/`](fuzz/) (`scripts/fuzz_target.sh --list`). The GitHub mirror's CI
+  21 fuzz targets in [`fuzz/`](fuzz/) (`scripts/fuzz_target.sh --list`). The GitHub mirror's CI
   fuzzes each target briefly; run longer locally with `DDF_FUZZ_CORPUS_ROOT=<dir> scripts/fuzz_target.sh patch_parser 60`
-  (or `just fuzz-campaign` across all 18 targets).
+  (or `just fuzz-campaign` across all 21 targets).
 - **Docs move with code.** Contract tests read `README.md` (strictly under 400 lines, links and
   platform table), `docs/SCHEMATICS.md` (`crate-edges` block), `SECURITY.md`,
   `crates/deep-diff-forge-patch/CONFORMANCE.md` and [`docs/reference/`](docs/reference/) (exit
