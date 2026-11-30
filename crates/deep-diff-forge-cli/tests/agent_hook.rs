@@ -12674,6 +12674,78 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
     );
 }
 
+/// P5e, V2 (Vesper's probe of P5c, a held lock file unlinked; the criterion of the design's
+/// section 3.2). A stop holds the session's lock in its judge; the lock file is removed (a
+/// cleanup, another process of the user) and a second stop runs to its end: it takes a lock on
+/// a new file at that name, judges and keeps the session's state (no lock that lives in a name
+/// can keep it out). The first then writes nothing and says why; both block the credential;
+/// the state at its name is the second's, file and bytes: at most one of the two wrote after
+/// the removal. Go-files only: the judge's first call waits until the test takes `judge.held`
+/// away; the bound on reaching it is a guard against a hang, not a margin.
+#[test]
+fn a_stop_whose_lock_file_was_removed_writes_nothing_over_another_stop() {
+    use std::os::unix::fs::MetadataExt as _;
+    let scratch = Scratch::new("hook-lock-removed");
+    let root = repository(&scratch);
+    let (script, _log) = reading_judge(&scratch);
+    start(&root, "s");
+    secret(&root, "k.rs");
+    commit_all(&root, "a key");
+    let state = states_in(&sessions()).remove(0);
+    let lock = state.with_extension("lock");
+    let held = scratch.join("judge.held");
+    std::fs::write(scratch.join("judge.hold"), "").unwrap();
+    let file_of = |path: &Path| {
+        let found = std::fs::symlink_metadata(path).unwrap();
+        (found.ino(), std::fs::read(path).unwrap())
+    };
+    let (first, second, before, after_second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            home_in(&scratch);
+            stop_from(&root, "s", &script)
+        });
+        let asked = std::time::Instant::now();
+        while !held.exists() {
+            assert!(
+                !first.is_finished(),
+                "the first stop ended before its judge waited"
+            );
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(60),
+                "the first stop did not reach its judge in sixty seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let before = file_of(&state);
+        std::fs::remove_file(&lock).unwrap();
+        let second = stop_from(&root, "s", &script);
+        let after_second = file_of(&state);
+        std::fs::remove_file(&held).unwrap();
+        (first.join().unwrap(), second, before, after_second)
+    });
+    let (first, second) = (blocked(&first), blocked(&second));
+    assert!(
+        !second.contains("state.lock_busy"),
+        "(control) the second stop did not take the session's state: {second}"
+    );
+    assert_ne!(
+        before, after_second,
+        "(control) the second stop wrote nothing"
+    );
+    assert!(
+        first.contains("its state could not be saved: the session's lock file in ")
+            && first.contains(
+                " was removed or replaced while this hook held it (a cleanup or another process), and another hook may have kept the session's state since; nothing was written"
+            ),
+        "the first stop did not say why it wrote nothing: {first}"
+    );
+    assert_eq!(
+        file_of(&state),
+        after_second,
+        "the first stop wrote over the second stop's state"
+    );
+}
+
 /// Seventh independent review of the hooks, HR7-L-4. An advice hook read the session's
 /// state, took its time with Git, and wrote the whole state back: with it the list of what
 /// had blocked as it was before a stop, in between, had seen the failure repaired and
