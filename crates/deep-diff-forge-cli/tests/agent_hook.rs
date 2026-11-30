@@ -12746,6 +12746,92 @@ fn a_stop_whose_lock_file_was_removed_writes_nothing_over_another_stop() {
     );
 }
 
+/// P5e (the project lock): the doctor's link `policy_accepted` looks at the project lock
+/// (`deep-diff-forge/project.lock`), which a stop takes before it records a pass. Made a
+/// directory, a FIFO, a link or a link to nothing, no stop can take it, and every stop that the
+/// policy would pass says UNJUDGED; the link said "ready" (measured on 0.11.1). It says not
+/// ready now, with what stands there and that a person removes it. Nothing there, a regular
+/// file, and a regular file another process holds are ready.
+#[test]
+fn doctor_gate_says_a_project_lock_no_stop_can_take_is_not_ready() {
+    type Make<'a> = Box<dyn Fn(&Path) + 'a>;
+    let scratch = Scratch::new("hook-doctor-project-lock");
+    let root = repository(&scratch);
+    let own = root.join(".git/deep-diff-forge");
+    std::fs::create_dir_all(&own).unwrap();
+    let lock = own.join("project.lock");
+    let link = |what: &str| {
+        let (_, doc, _) = doctor_gate(&root, &home(), &[]);
+        let found = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "policy_accepted")
+            .cloned()
+            .unwrap_or_else(|| panic!("{what}: no link policy_accepted: {doc}"));
+        (
+            found["ok"].as_bool().unwrap(),
+            found["detail"].as_str().unwrap().to_owned(),
+        )
+    };
+    let ready = |what: &str| {
+        let (ok, said) = link(what);
+        assert!(ok && !said.contains("UNJUDGED"), "(control) {what}: {said}");
+    };
+    ready("nothing at the project lock");
+    let target = scratch.join("a-file");
+    std::fs::write(&target, "").unwrap();
+    let shapes: Vec<(&str, &str, Make)> = vec![
+        (
+            "a directory",
+            "is a directory; a person removes it",
+            Box::new(|lock: &Path| std::fs::create_dir(lock).unwrap()),
+        ),
+        (
+            "a FIFO",
+            "is a FIFO; a person removes it",
+            Box::new(|lock: &Path| {
+                nix::unistd::mkfifo(lock, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            }),
+        ),
+        (
+            "a link to a file",
+            "is a symbolic link; a person removes it",
+            Box::new(|lock: &Path| std::os::unix::fs::symlink(&target, lock).unwrap()),
+        ),
+        (
+            "a link to nothing",
+            "is a symbolic link; a person removes it",
+            Box::new(|lock: &Path| {
+                std::os::unix::fs::symlink(scratch.join("nothing"), lock).unwrap();
+            }),
+        ),
+    ];
+    for (what, words, make) in shapes {
+        make(&lock);
+        let (ok, said) = link(what);
+        // (the path is said quoted, its middle cut when it is long)
+        assert!(
+            !ok && said.contains(
+                "every stop here that the policy would pass is UNJUDGED: the project lock \""
+            ) && said.contains(&format!("project.lock\" {words}")),
+            "{what}: the doctor did not say that no stop can take the project lock: {said}"
+        );
+        if what == "a directory" {
+            std::fs::remove_dir(&lock).unwrap();
+        } else {
+            std::fs::remove_file(&lock).unwrap();
+        }
+    }
+    std::fs::write(&lock, "").unwrap();
+    ready("a regular file");
+    let go = scratch.join("project-lock.go");
+    let mut holder = hold_lock(&lock, &go);
+    ready("a regular file another process holds");
+    std::fs::remove_file(&go).unwrap();
+    assert!(holder.wait().unwrap().success());
+}
+
 /// Seventh independent review of the hooks, HR7-L-4. An advice hook read the session's
 /// state, took its time with Git, and wrote the whole state back: with it the list of what
 /// had blocked as it was before a stop, in between, had seen the failure repaired and

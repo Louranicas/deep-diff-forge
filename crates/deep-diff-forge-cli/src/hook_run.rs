@@ -12632,7 +12632,81 @@ fn accepted_check(place: &Place, args: &[String], deadline: Deadline) -> GateChe
     facts.push(format!(
         "the binding and the acceptance history are in {path} ({holds}), a file any process running as this user can write: a local convention, not authentication"
     ));
+    if let Some(trouble) = project_lock_trouble(&place.own, lock::exclusive) {
+        ok = false;
+        facts.push(trouble);
+    }
     check("policy_accepted", ok, facts.join("; "))
+}
+
+/// Why no stop in the project whose hooks' own directory is `own` can take the project lock
+/// ([`crate::policy_record::lock`]), for the link `policy_accepted` (P5e): a stop then says
+/// UNJUDGED where the policy would pass, never a pass, and the doctor said "ready". `None` where
+/// a stop can take it: nothing there (a hook makes it), or a regular file that `flock` locks, or
+/// that another holds now. It is opened as a stop opens it, with no link followed and nothing
+/// made, and locked with `flock` (a test puts an errno there). What stands there is left as it
+/// is: it could be a trap.
+fn project_lock_trouble(
+    own: &Path,
+    flock: impl Fn(std::fs::File) -> lock::Flocked,
+) -> Option<String> {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::FileTypeExt as _;
+    let path = own.join(crate::policy_record::LOCK);
+    let unjudged =
+        |why: String| format!("every stop here that the policy would pass is UNJUDGED: {why}");
+    let kind = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(unjudged(format!(
+                "the project lock {} cannot be looked at ({e})",
+                shown(&path)
+            )));
+        }
+        Ok(found) => found.file_type(),
+    };
+    let what = if kind.is_file() {
+        None
+    } else if kind.is_dir() {
+        Some("a directory")
+    } else if kind.is_symlink() {
+        Some("a symbolic link")
+    } else if kind.is_fifo() {
+        Some("a FIFO")
+    } else {
+        Some("not a regular file")
+    };
+    if let Some(what) = what {
+        return Some(unjudged(format!(
+            "the project lock {} is {what}; a person removes it",
+            shown(&path)
+        )));
+    }
+    let opened = nix::fcntl::open(
+        &path,
+        OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    );
+    let file = match opened {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(errno) => {
+            return Some(unjudged(format!(
+                "the project lock {} cannot be opened ({errno})",
+                shown(&path)
+            )));
+        }
+    };
+    match flock(file) {
+        Ok(_) | Err((_, nix::errno::Errno::EWOULDBLOCK)) => None,
+        Err((_, errno)) if no_locks_here(errno) => Some(unjudged(format!(
+            "this file system has no file locks (the project lock {} cannot be locked: {errno})",
+            shown(&path)
+        ))),
+        Err((_, errno)) => Some(unjudged(format!(
+            "the project lock {} cannot be locked ({errno})",
+            shown(&path)
+        ))),
+    }
 }
 
 /// What [`gate_in`] found.
@@ -18415,6 +18489,53 @@ mod tests {
                 "{phase:?}: {} looks in {wait:?}: the looks do not pause",
                 looks.get()
             );
+        }
+    }
+
+    /// P5e (the project lock): what the doctor's link `policy_accepted` says of each answer of
+    /// `flock` for the project lock, put at its `flock`: another holder, or a lock had, is
+    /// nothing to say; the answers of a file system without locks say so; any other answer says
+    /// the lock cannot be taken, with the errno. Every stop that the policy would pass is then
+    /// UNJUDGED, which the link says first. (The shapes: `agent_hook.rs`.)
+    #[test]
+    fn the_doctor_says_why_no_stop_can_take_the_project_lock() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-doctor-project-lock");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert_eq!(
+            project_lock_trouble(&own, lock::exclusive),
+            None,
+            "(control) nothing there"
+        );
+        std::fs::write(own.join(crate::policy_record::LOCK), "").unwrap();
+        assert_eq!(
+            project_lock_trouble(&own, lock::exclusive),
+            None,
+            "(control) a regular file"
+        );
+        let unjudged = "every stop here that the policy would pass is UNJUDGED: ";
+        for (errno, said) in [
+            (Errno::EWOULDBLOCK, None),
+            (Errno::ENOSYS, Some("this file system has no file locks")),
+            (Errno::ENOLCK, Some("this file system has no file locks")),
+            (
+                Errno::EOPNOTSUPP,
+                Some("this file system has no file locks"),
+            ),
+            (Errno::EIO, Some("cannot be locked (EIO")),
+            (Errno::EBADF, Some("cannot be locked (EBADF")),
+        ] {
+            let trouble = project_lock_trouble(&own, |file| Err((file, errno)));
+            match said {
+                None => assert_eq!(trouble, None, "{errno}"),
+                Some(words) => assert!(
+                    trouble
+                        .as_ref()
+                        .is_some_and(|t| t.starts_with(unjudged) && t.contains(words)),
+                    "{errno}: the doctor did not say a stop cannot take the project lock: {trouble:?}"
+                ),
+            }
         }
     }
 
