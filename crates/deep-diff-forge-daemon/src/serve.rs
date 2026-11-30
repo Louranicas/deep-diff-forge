@@ -4073,12 +4073,10 @@ mod tests {
         let mut broke = std::collections::BTreeMap::new();
         for (_, _, _, calls) in &rounds {
             let first = calls.iter().find_map(|call| match call {
-                Call::Failed("write" | "flush", kind, errno) => {
-                    Some(format!(
+                Call::Failed("write" | "flush", kind, errno) => Some(format!(
                     "{kind:?} os {}",
                     errno.map_or_else(|| "none".to_owned(), |n| n.to_string())
-                ))
-                }
+                )),
                 _ => None,
             });
             *broke
