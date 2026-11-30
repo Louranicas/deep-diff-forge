@@ -865,19 +865,19 @@ bounded form.** What it holds to:
   session's lock file in … was removed or replaced while this hook held it"); in 0.11.1 and
   earlier the first hook wrote over the second's state. The look is one moment: a removal
   undone before it (the same file put back at the name) or a change of the name after it is not
-  seen; that hook is then the one writer, and the hook whose lock the name no longer names is
-  the one that writes nothing (a hard link of the old file put back, measured: one writer, a
-  whole state). A hook that leaves no state removes its lock file by a look and then a removal
+  seen. (Measured in one case, a hard link of the first hook's old lock file put back at the
+  name: that hook wrote, the other wrote nothing, and the state was a whole state.) A hook that leaves no state removes its lock file by a look and then a removal
   by the name, best effort: a process that changes the name between the two can have a new lock
   file removed, and the next write of the hook that holds that lock is then refused with words.
   Where the session's lock file can be locked and the state directory cannot (a directory lock
   refused with EBADF, as over NFS, or with an answer of a file system without locks) there is no
   write turn: the look and the comparison narrow the race and do not close it, and two saves can
-  overlap (not measured on a real NFS). The state's file removed alone while a hook holds the
-  lock is no other hook's write: the hook writes its state again, as 0.11.1 did. The limits that
-  remain: the two hooks can judge at the same time
-  (one more run of the judge; its state write is still single); the writes of the hook whose
-  lock was removed are lost, said, and the next stop judges again what it judged; a hostile
+  overlap (not measured on a real NFS). Where the state's file alone has disappeared while a
+  hook holds the lock (no hook removes a state), a pending save can recreate it, as 0.11.1 did;
+  a hook with nothing to save does not look. The limits that remain: the two hooks can judge at
+  the same time (one more run of the judge; its state write is still single); a pending save that
+  finds the lock file's name no longer names its lock is refused and says why, and what it did
+  not record may be judged again; a hostile
   same-user process can still edit the state, the key and the lists, or hold the session's lock
   or the directory's write turn (every write is then refused with words); nothing it does
   passes a commit. A `flock` refusal is taken as a file system without locks only for the
@@ -892,17 +892,20 @@ bounded form.** What it holds to:
   state with the lock when only the key is tracked, and the lock alone only when every other
   file of the directory is tracked. A second stop of the session can then judge at the same time
   as the first instead of waiting for its lock (measured: both block a change the judge fails,
-  except a stop that already follows a block, which says FAIL STANDS); the first writes nothing
-  after it and says why. Nothing passes by it, inside the limit above.
+  except a stop that already follows a block, which says FAIL STANDS; in that measurement the
+  first wrote nothing after the second and said why: a pending save that observes the mismatch
+  writes nothing). Nothing passes by it, inside the limit above.
   Where a same-user process removes the lock file at every attempt, a stop looks again every
   25 ms of its 3 s wait (in 0.11.1 and earlier it spent the 3 s of CPU). A hook killed between
   the lists it writes beside the state and the state itself leaves lists newer than the state,
   as in 0.11.0. When the state cannot be kept, a stop
   says so every time and the advice hook once, marked by an empty file beside the scratch
-  directory; the advice hook then gives no advice while it cannot record it. A stop that already
-  follows a block and cannot keep its state says FAIL STANDS instead of blocking again, whatever
-  the cause; since P5e that includes the refusals above and the errnos that are now a lock that
-  cannot be taken, where 0.11.1 wrote and blocked.
+  directory; the advice hook then gives no advice while it cannot record its session state. A
+  stop that already follows a block, would otherwise block, and whose last save failed says
+  FAIL STANDS instead of blocking again, whatever the cause; since P5e that includes the
+  refusals above and the errnos that are now a lock that cannot be taken, where 0.11.1 wrote and
+  blocked. One holder of the state directory's lock (a same-user act) withholds the saves and the
+  advice of every session that keeps its state there while it holds it.
 - **Each directory of the hooks is a directory of its own.** `deep-diff-forge/` under the Git
   common directory and `deep-diff-forge/hooks` in the state directory are made with mode
   0700; when a symbolic link or a file stands at either the hook does not run and says so. A

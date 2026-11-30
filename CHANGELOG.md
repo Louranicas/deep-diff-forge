@@ -18,11 +18,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   writes), only if at that look the lock file's name names the lock it holds, and only over the
   state it read; otherwise it writes nothing and says why. Under the turn two hooks' writes do
   not interleave and none writes over a state it did not read. The look is one moment: a removal
-  undone before it, or a change of the name after it, is not seen (that hook is then the one
-  writer). Where the directory gives no lock (EBADF, as over NFS, or a file system without locks)
+  undone before it, or a change of the name after it, is not seen. Where the directory gives no lock (EBADF, as over NFS, or a file system without locks)
   there is no turn, and two saves can overlap. A hook's end removes its lock file only where the
-  name names its own at a look before the removal (best effort). The state file removed alone
-  during a stop is written again, as before. Two stops can still judge at the same time after
+  name names its own at a look before the removal (best effort). Where the state file alone has
+  disappeared during a stop, a pending save can recreate it, as before. Two stops can still judge at the same time after
   such a removal (one more run of the judge): no lock that lives in a name can prevent that. No
   pass was possible by it before, nor now.
 - **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
@@ -32,11 +31,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   within the wait.
 - **Changed from 0.11.1: a hook that cannot save its state now gives FAIL STANDS or no advice
   where 0.11.1 wrote.** In the cases above (the lock file found removed or replaced, another
-  hook's state since the read, the write turn not free within the hook's wait or refused with an
-  errno, and the errnos that are now a lock that cannot be taken) a stop that already follows a
-  block says FAIL STANDS, as for every state that cannot be kept, where 0.11.1 wrote and
-  blocked again; and an advice hook gives no advice and says once that what it found could not
-  be recorded, where 0.11.1 gave the advice. Its words no longer say the change was not read.
+  hook's state since the read, the state file become unreadable or invalid since it was read,
+  the write turn not free within the hook's wait or refused with an errno, and the errnos that
+  are now a lock that cannot be taken) a stop that already follows a block, would otherwise
+  block, and whose last save failed says FAIL STANDS, as for every state that cannot be kept,
+  where 0.11.1 wrote and blocked again; and an advice hook gives no advice and says once that
+  it could not record its session state, where 0.11.1 gave the advice. A state file that became
+  unreadable or invalid since it was read is left as it is (0.11.1 wrote over it): later stops
+  read it as `state.damaged` until a person removes it. One holder of the state directory's lock
+  (a same-user act) withholds the saves and the advice of every session that keeps its state
+  there while it holds it. A stop's words and decision about saving follow its last save.
 - **A process that removes the session's lock file at every attempt no longer costs a stop its
   whole wait in CPU**: the look again after the lock file was found gone pauses, as every other
   look does.

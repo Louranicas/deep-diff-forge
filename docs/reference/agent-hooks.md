@@ -1261,21 +1261,24 @@ Stated limits, which the judge on the pull request covers:
   only over the state it read: the first stop then writes nothing and says "its state could not
   be saved: the session's lock file in … was removed or replaced while this hook held it". The
   look is one moment: a removal undone before it (the same file put back at the name), or a
-  change of the name after it, is not seen; that hook is then the one writer and the other
-  writes nothing. Where the session's lock file can be locked and the state directory cannot (a
+  change of the name after it, is not seen. (In the one case measured, a hard link of the first
+  stop's old lock file put back at the name, that stop wrote and the other wrote nothing.) Where the session's lock file can be locked and the state directory cannot (a
   directory lock refused with EBADF, as over NFS, or with an answer of a file system without
   locks) there is no write turn: the look and the comparison narrow the race and do not close
-  it, and two saves can overlap (not measured on a real NFS). The state file removed alone
-  while a stop holds the lock is written again by that stop, as before. A stop that cannot save
-  its state at a stop that already follows a block says FAIL STANDS instead of blocking again,
-  as for every state that cannot be kept; since P5e that includes these refusals and the errnos
-  that are now a lock that cannot be taken, where 0.11.1 wrote and blocked. An advice hook whose
-  save is refused (the lock cannot be taken, the name no longer names its lock, another hook
-  kept the state since it read it, the write turn not free within its wait) gives no advice
-  and says once in the session that what it found could not be recorded ("no advice was given:
-  the change was read, and what was found could not be recorded: …"), where 0.11.1 gave the
-  advice; it waits for the write turn within its own time. An advice hook that cannot have the
-  session's lock in a third of a second writes nothing and says nothing, as before.
+  it, and two saves can overlap (not measured on a real NFS). Where the state's file alone has
+  disappeared while a stop holds the lock, a pending save can recreate it, as before (a hook
+  with nothing to save does not look). A stop that already follows a block, would otherwise
+  block, and whose last save failed says FAIL STANDS instead of blocking again, as for every
+  state that cannot be kept; since P5e that includes these refusals and the errnos that are now
+  a lock that cannot be taken, where 0.11.1 wrote and blocked. What a stop says and decides
+  about saving follows its last save: a later save that writes clears an earlier one's error.
+  An advice hook whose save is refused (the lock cannot be taken, the name no longer names its
+  lock, another hook kept the state since it read it, the write turn not free within its wait)
+  gives no advice and says so once in the session ("deep-diff-forge: no advice was given
+  because this hook could not record its session state: …"), where 0.11.1 gave the advice. Its
+  wait for the write turn is a budget from what is left of its time, with the tenth of a second
+  allowance, not a promise on the clock. An advice hook that cannot have the session's lock in
+  a third of a second writes nothing and says nothing, as before.
 - An entry made with `git add -N` is no staged content; it is in the uncommitted change.
 - A session with only commits the judge cannot judge, and nothing else that gets a
   verdict, asks about up to three of them at a stop and then about the judge's probe: the
@@ -1468,10 +1471,11 @@ Stated limits, which the judge on the pull request covers:
     their write, an advice hook reads again under the lock, and every write reads the file
     once more before its lists, in the state directory's write turn, and again just before
     the state is moved into place, and is abandoned (said as a state that could not be kept)
-    when the file is then newer, or is then another state than the one this hook read
+    when the file then holds a newer state, another state than the one this hook read
     ("another hook kept this session's state in … after this hook read it; nothing was
-    written"), or no state ("… is no longer the state this hook read (…); nothing was
-    written"); nothing there, where the hook read a state, is written again.
+    written"), or something that is not a readable state ("… is no longer the state this hook
+    read (…); nothing was written"). Where the state's file alone has disappeared, a pending
+    save can write it again, when the directory and the lock are still the ones held.
     **Stated limit:** where file locks do not keep two hooks of a session apart (a file
     system with none, a state directory that gives no write turn, or a build that takes none;
     0.11.1 and earlier take no write turn), a
