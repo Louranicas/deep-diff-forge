@@ -4067,7 +4067,7 @@ type SecretPrefix = (&'static str, usize, fn(u8) -> bool);
 
 /// The token prefixes [`looks_like_secret`] knows, each with the least number of bytes of its
 /// kind that must follow it, in the order they are tried.
-const SECRET_PREFIXES: [SecretPrefix; 18] = {
+const SECRET_PREFIXES: [SecretPrefix; 24] = {
     const fn upper_digit(b: u8) -> bool {
         b.is_ascii_uppercase() || b.is_ascii_digit()
     }
@@ -4105,6 +4105,15 @@ const SECRET_PREFIXES: [SecretPrefix; 18] = {
         ("glcbt-", 20, gitlab),
         ("gloas-", 64, gitlab),
         ("github_pat_", 82, word),
+        // Cloud, AI and package-registry credential prefixes: AWS STS temporary access keys,
+        // Google Cloud / Gemini API keys, Anthropic API keys, OpenAI project API keys, PyPI API
+        // tokens and npm access tokens.
+        ("ASIA", 16, upper_digit),
+        ("AIza", 35, gitlab),
+        ("sk-ant-api03-", 40, gitlab),
+        ("sk-proj-", 40, gitlab),
+        ("pypi-AgEI", 40, gitlab),
+        ("npm_", 36, alnum),
     ]
 };
 
@@ -8201,6 +8210,73 @@ mod tests {
             [(S::SecretLike, 2), (S::SecretLike, 4)],
             "one item per token line"
         );
+    }
+
+    /// Cloud, AI and package-registry credential prefixes (`ASIA`, `AIza`, `sk-ant-api03-`,
+    /// `sk-proj-`, `pypi-AgEI`, `npm_`): each is a secret at its least run of its own byte class,
+    /// and a near miss (one byte short, preceded by an ASCII letter or digit, or interrupted by a
+    /// byte outside its class) is not. Built at run time so no token literal appears in source.
+    #[test]
+    fn cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not() {
+        let forms: [(&str, &str, usize, &str, &[&str]); 6] = [
+            ("AS", "IA", 16, "AZ09", &["a", "_", "-", "."]),
+            ("AI", "za", 35, "aZ09_-", &["."]),
+            ("sk-ant-", "api03-", 40, "aZ09_-", &["."]),
+            ("sk-", "proj-", 40, "aZ09_-", &["."]),
+            ("pypi-", "AgEI", 40, "aZ09_-", &["."]),
+            ("np", "m_", 36, "aZ09", &["_", "-", "."]),
+        ];
+        for (head, rest, min, charset, outside) in forms {
+            let prefix = format!("{head}{rest}");
+            let alphabet: Vec<char> = charset.chars().collect();
+            let body: String = (0..min).map(|i| alphabet[i % alphabet.len()]).collect();
+            let positives = [
+                format!("token = \"{prefix}{body}\""),
+                format!("{prefix}{body}"),
+                format!("export T={prefix}{body}{body} # rotated"),
+            ];
+            for line in &positives {
+                let file = added("notes.txt", &[line]);
+                assert_eq!(
+                    signals(&file),
+                    [S::SecretLike],
+                    "{prefix} min {min}: {line}"
+                );
+                let found = format!("{:?}", file_evidence(&file));
+                assert!(
+                    !found.contains(&prefix) && !found.contains(&body),
+                    "a {prefix} token was copied into evidence: {found}"
+                );
+            }
+            let mut negatives = vec![
+                format!("{prefix}{}", &body[..min - 1]),
+                format!("x{prefix}{body}"),
+                format!("my{prefix}{body}"),
+                format!("9{prefix}{body}"),
+                format!("t = \"{prefix}xxxxxxxx\""),
+                format!("Create a key; its value starts with {prefix} and is shown once."),
+            ];
+            for bad in outside {
+                let mut broken = body.clone();
+                broken.replace_range(min - 1.., bad);
+                negatives.push(format!("t = \"{prefix}{broken}\""));
+            }
+            for line in &negatives {
+                assert_eq!(
+                    signals(&added("notes.txt", &[line])),
+                    [],
+                    "near miss of {prefix} min {min}: {line}"
+                );
+            }
+        }
+        // Adversarial repeated prefixes remain bounded by `take(min)`.
+        let aiza = format!("{}{}", "AI", "za");
+        let asia = format!("{}{}", "AS", "IA");
+        let proj = format!("{}{}.", "sk-", "proj-");
+        assert!(looks_like_secret(&aiza.repeat(10_000)));
+        assert!(!looks_like_secret(&format!("x{}", aiza.repeat(10_000))));
+        assert!(!looks_like_secret(&format!("x{}", asia.repeat(10_000))));
+        assert!(!looks_like_secret(&proj.repeat(10_000)));
     }
 
     #[test]
