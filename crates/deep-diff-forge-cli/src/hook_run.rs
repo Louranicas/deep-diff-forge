@@ -762,9 +762,7 @@ impl Scratch {
                 }
                 Ok(_) | Err(Errno::EWOULDBLOCK | Errno::ENOENT) => {}
                 // a file system with no locks: as before 0.11.0, with no owner to tell
-                Err(Errno::ENOLCK | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
-                    return Ok(Self(dir, None));
-                }
+                Err(errno) if no_locks_here(errno) => return Ok(Self(dir, None)),
                 Err(errno) => return Err(made(&errno)),
             }
         }
@@ -9927,9 +9925,9 @@ mod lock {
     pub(super) enum Turn {
         /// It has, for as long as this is held.
         Mine(Held),
-        /// `flock` refused the lock file for another cause than another holder: a file system
-        /// with no locks is the case this is for, and any other refusal is taken the same way.
-        /// The state is written without a lock, as before 0.11.1 (stated).
+        /// `flock` refused the lock file with the answer of a file system that has no locks
+        /// ([`super::no_locks_here`]). The state is written without a lock, as before 0.11.1
+        /// (stated). Until P5e any other refusal was taken the same way.
         NoLocks(NoFlock),
         /// Another hook of the session holds it and did not let go in the time given.
         Taken,
@@ -9938,7 +9936,9 @@ mod lock {
         /// says so too). Why, in the words a hook says of a state it could not keep.
         NoDirectory(String),
         /// The state directory is there, and the lock cannot be taken in it: the directory or
-        /// the session's lock file cannot be opened. No state is written. Why, as a cause.
+        /// the session's lock file cannot be opened, or `flock` refused the file for a cause that
+        /// is neither another holder nor a file system without locks (P5e, L1). No state is
+        /// written. Why, as a cause.
         Unlockable(String),
     }
 
@@ -10030,7 +10030,16 @@ mod lock {
     /// directory is held open from before the lock file is opened ([`At`]), and the lock file
     /// is opened, checked and removed through it: the token it gives writes there.
     pub(super) fn session_lock(session: &str, wait: Duration) -> Turn {
-        lock_in(&super::sessions_dir(), session, wait, |_| {})
+        lock_in(&super::sessions_dir(), session, wait, |_| {}, exclusive)
+    }
+
+    /// What `flock` answered for a file: the lock, or the file back with the errno.
+    pub(super) type Flocked =
+        Result<nix::fcntl::Flock<std::fs::File>, (std::fs::File, nix::errno::Errno)>;
+
+    /// `flock(LOCK_EX | LOCK_NB)` of `file`: the call [`lock_in`] makes in a hook.
+    pub(super) fn exclusive(file: std::fs::File) -> Flocked {
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
     }
 
     /// Where [`lock_in`] stands when it calls its `between`: a seam where a test puts what
@@ -10047,7 +10056,9 @@ mod lock {
         Reopen,
     }
 
-    /// [`session_lock`] in the state directory `named` names; `between` runs at each [`Phase`].
+    /// [`session_lock`] in the state directory `named` names; `between` runs at each [`Phase`],
+    /// and `flock` is the call that locks the lock file ([`exclusive`] in a hook; a test puts an
+    /// errno there, which `between` cannot).
     ///
     /// A directory or a lock file that is not there when it is opened is looked for again, the
     /// directory decided again, until the wait is over: two first stops of a session make the
@@ -10059,7 +10070,10 @@ mod lock {
     /// the wait ends while the lock file taken is no longer at its name and none stands there
     /// (removed each time), that is said as the cause, not as another hook's lock (review of
     /// P5c round 3, L1); only a lock file another holds, or another file at its name, is
-    /// [`Turn::Taken`].
+    /// [`Turn::Taken`]. A lock file taken from its name is opened again after a pause, as every
+    /// other look again is (P5e, L3: a process that removed it at every turn kept the hook
+    /// turning at full speed for its whole wait). `flock` interrupted by a signal is tried again
+    /// within the wait (P5e, L1).
     #[expect(
         clippy::disallowed_methods,
         reason = "the session-lock door: a hook waits a bounded time, in short sleeps, for another hook of its session"
@@ -10069,8 +10083,10 @@ mod lock {
         session: &str,
         wait: Duration,
         between: impl Fn(Phase),
+        flock: impl Fn(std::fs::File) -> Flocked,
     ) -> Turn {
-        use nix::fcntl::{Flock, FlockArg, OFlag};
+        use nix::errno::Errno;
+        use nix::fcntl::OFlag;
         let until = Deadline::after(wait);
         let pause = || std::thread::sleep(Duration::from_millis(25));
         let gone = |error: &std::io::Error| {
@@ -10129,7 +10145,7 @@ mod lock {
             };
             loop {
                 between(Phase::Lock);
-                match Flock::lock(opened, FlockArg::LockExclusiveNonblock) {
+                match flock(opened) {
                     Ok(lock) => {
                         let (same, vanished) = at_its_name(&lock, &at, &file);
                         if same {
@@ -10145,6 +10161,7 @@ mod lock {
                         if until.left().is_zero() {
                             return vanished.map_or(Turn::Taken, Turn::Unlockable);
                         }
+                        pause();
                         between(Phase::Reopen);
                         opened = match open() {
                             Ok(again) => again,
@@ -10155,15 +10172,29 @@ mod lock {
                             Err(error) => return unopened(error),
                         };
                     }
-                    Err((back, nix::errno::Errno::EWOULDBLOCK)) if !until.left().is_zero() => {
+                    Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) if !until.left().is_zero() => {
                         opened = back;
                         pause();
                     }
-                    Err((_, nix::errno::Errno::EWOULDBLOCK)) => return Turn::Taken,
-                    // a file system with no locks: as before
-                    Err(_) => return Turn::NoLocks(NoFlock { at, state }),
+                    Err((_, Errno::EWOULDBLOCK)) => return Turn::Taken,
+                    Err((_, errno)) => return refused(errno, at, &file, state),
                 }
             }
+        }
+    }
+
+    /// What a hook has where `flock` refused the session's lock file `file` in `at` with
+    /// `errno`, another holder aside (P5e, L1): a file system that has no locks, where the state
+    /// is written without one as before; for any other answer a lock that cannot be taken, with
+    /// the errno in the words (0.11.0 and 0.11.1 took every answer as no locks, and wrote).
+    fn refused(errno: nix::errno::Errno, at: At, file: &Path, state: PathBuf) -> Turn {
+        if super::no_locks_here(errno) {
+            Turn::NoLocks(NoFlock { at, state })
+        } else {
+            Turn::Unlockable(format!(
+                "the session's lock file {} cannot be locked ({errno})",
+                super::shown(&at.path(file))
+            ))
         }
     }
 
@@ -10195,6 +10226,20 @@ mod lock {
     }
 }
 use lock::{Turn, Writable, session_lock};
+
+/// Whether `flock` answered `errno` because the file system has no locks (P5e, L1): NFS
+/// without a lock manager (ENOLCK), a file system that does not support them (EOPNOTSUPP; on
+/// macOS also ENOTSUP, another number there), a FUSE file system (the document portal answers
+/// ENOSYS, measured). Any other answer is a refusal, not a file system without locks.
+fn no_locks_here(errno: nix::errno::Errno) -> bool {
+    use nix::errno::Errno;
+    // (on Linux ENOTSUP is EOPNOTSUPP)
+    #[cfg(target_vendor = "apple")]
+    if errno == Errno::ENOTSUP {
+        return true;
+    }
+    matches!(errno, Errno::ENOLCK | Errno::EOPNOTSUPP | Errno::ENOSYS)
+}
 
 /// What a stop says in a repository that has no commit: it has no base, so nothing in it is
 /// judged, and its files are in the project all the same. They are said, as everything is
@@ -17966,17 +18011,23 @@ mod tests {
             (Phase::Reopen, "the open again after the name check"),
         ] {
             let (once, taken_away) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
-            let turn = lock::lock_in(&Ok(dir.clone()), "s", Duration::from_secs(2), |at| {
-                if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true) {
-                    std::fs::remove_file(&lock_file).unwrap();
-                }
-                if at == phase && once.replace(false) {
-                    std::fs::remove_dir(&dir).unwrap();
-                    if phase != Phase::Directory {
-                        std::fs::create_dir(&dir).unwrap();
+            let turn = lock::lock_in(
+                &Ok(dir.clone()),
+                "s",
+                Duration::from_secs(2),
+                |at| {
+                    if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true) {
+                        std::fs::remove_file(&lock_file).unwrap();
                     }
-                }
-            });
+                    if at == phase && once.replace(false) {
+                        std::fs::remove_dir(&dir).unwrap();
+                        if phase != Phase::Directory {
+                            std::fs::create_dir(&dir).unwrap();
+                        }
+                    }
+                },
+                lock::exclusive,
+            );
             assert!(!once.get(), "{what}: the moment was never reached");
             assert!(
                 matches!(turn, Turn::Mine(_)) && lock_file.is_file(),
@@ -18002,8 +18053,9 @@ mod tests {
     /// or the lock file taken from its name each time it is locked (that is no other hook's lock:
     /// it was said as `state.lock_busy`). The wait ends on time (at most 100 ms past it; the
     /// seam fails the test past a second, so a wait that never ends is a red assertion and not a
-    /// hang) and, where a directory is missing, pauses between looks (at most one look every
-    /// 25 ms or so).
+    /// hang) and pauses between looks (at most one look every 25 ms or so), the look again after
+    /// the name check too (P5e, L3: it looked thousands of times in the wait). The bound on
+    /// looks is an upper bound: a slow machine only looks fewer times.
     #[test]
     fn what_is_gone_each_time_ends_the_wait_with_its_cause() {
         use lock::Phase;
@@ -18017,7 +18069,7 @@ mod tests {
         ] {
             let clock = Deadline::after(Duration::from_secs(60));
             let looks = std::cell::Cell::new(0_u32);
-            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, |at| {
+            let seam = |at: Phase| {
                 let spent = Duration::from_secs(60).saturating_sub(clock.left());
                 assert!(
                     spent <= wait + Duration::from_secs(1),
@@ -18030,7 +18082,8 @@ mod tests {
                         _ => std::fs::remove_file(&lock_file).unwrap(),
                     }
                 }
-            });
+            };
+            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, seam, lock::exclusive);
             let spent = Duration::from_secs(60).saturating_sub(clock.left());
             assert!(
                 matches!(&turn, Turn::Unlockable(why) if why.contains(cause)),
@@ -18041,12 +18094,65 @@ mod tests {
                 spent <= wait + Duration::from_millis(100),
                 "{phase:?}: the wait was {wait:?} and it took {spent:?}"
             );
-            // (the look again after the name check does not pause: a busy loop as in 0.11.0,
-            // left for the follow-up P5e by the orchestrator's ruling of round 4)
             assert!(
-                phase != Phase::Directory || looks.get() <= 30,
+                looks.get() <= 30,
                 "{phase:?}: {} looks in {wait:?}: the looks do not pause",
                 looks.get()
+            );
+        }
+    }
+
+    /// P5e, L1: what each answer of `flock` for the session's lock file makes of the turn,
+    /// through [`lock::lock_in`] with the answer put at its `flock`. Interrupted once, it is tried
+    /// again and the lock is had; interrupted at the end of the wait, it is a lock that cannot be
+    /// taken. The answers of a file system without locks are [`Turn::NoLocks`]; every other answer
+    /// is a lock that cannot be taken, with the errno in the words (0.11.0 and 0.11.1 took every
+    /// answer as no locks and wrote).
+    #[test]
+    fn each_answer_of_flock_makes_the_turn_it_means() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-lock-errno");
+        let dir = scratch.join("hooks");
+        #[cfg_attr(
+            not(target_vendor = "apple"),
+            expect(unused_mut, reason = "one row more on macOS")
+        )]
+        let mut rows = vec![
+            (Errno::EINTR, true, "Mine"),
+            (Errno::EINTR, false, "Unlockable"),
+            (Errno::ENOLCK, false, "NoLocks"),
+            (Errno::EOPNOTSUPP, false, "NoLocks"),
+            (Errno::ENOSYS, false, "NoLocks"),
+            (Errno::EIO, false, "Unlockable"),
+            (Errno::EBADF, false, "Unlockable"),
+            (Errno::EINVAL, false, "Unlockable"),
+        ];
+        #[cfg(target_vendor = "apple")]
+        rows.push((Errno::ENOTSUP, false, "NoLocks"));
+        for (errno, once, meant) in rows {
+            let calls = std::cell::Cell::new(0_u32);
+            let flock = |file: std::fs::File| {
+                calls.set(calls.get() + 1);
+                if once && calls.get() > 1 {
+                    lock::exclusive(file)
+                } else {
+                    Err((file, errno))
+                }
+            };
+            // (once: a wait to try again in; every time: none, so the first answer is the end)
+            let wait = if once {
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            };
+            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, |_| {}, flock);
+            let words = turn_words(&turn);
+            assert!(calls.get() >= 1, "(control) {errno}: flock was not reached");
+            assert!(
+                words.starts_with(meant)
+                    && (meant != "Unlockable"
+                        || words.contains(&format!("cannot be locked ({errno})"))),
+                "{errno} (once: {once}): the turn is {words}, not {meant}"
             );
         }
     }
