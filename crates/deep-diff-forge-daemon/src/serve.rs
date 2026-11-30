@@ -1408,17 +1408,18 @@ pub fn request(location: &SocketLocation, line: &str) -> std::io::Result<String>
     converse(stream, line)
 }
 
-/// The kinds a write or a read on the daemon's connection fails with when the daemon has closed its
-/// end: a broken pipe, a reset (Linux, when it closed with bytes unread), or "not connected"
-/// (macOS, GitHub run 46416719514). Declared right after [`request`], whose exchange
-/// ([`converse`]) uses it: the CLI's contract test `broken_pipe_is_handled_only_by_the_refusal_door`
-/// lists `request` as this file's one site that may name the broken pipe, and reads a line as
-/// part of the nearest function before it.
-const CLOSED_BY_DAEMON: [std::io::ErrorKind; 3] = [
-    std::io::ErrorKind::BrokenPipe,
-    std::io::ErrorKind::ConnectionReset,
-    std::io::ErrorKind::NotConnected,
-];
+/// Whether a write to the daemon failed as `kind` because the daemon closed its end of the
+/// connection: a broken pipe (the daemon had closed); a reset (Linux, when the write was waiting
+/// with nothing sent as the daemon closed with bytes unread: G-DAEMON-2); or "not connected"
+/// (macOS, ENOTCONN: GitHub run 46416719514).
+fn closed_by_daemon(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::NotConnected
+    )
+}
 
 /// The exchange of [`request`] over a connected stream: send `line`, read the answer line (as the
 /// Python `SocketClient._converse` does).
@@ -1430,7 +1431,7 @@ fn converse(mut stream: impl ReadDeadline + std::io::Write, line: &str) -> std::
     // connected" (macOS); before, a reset (G-DAEMON-2) and then "not connected" lost the answer.
     let sent = writeln!(stream, "{line}").and_then(|()| stream.flush());
     if let Err(err) = &sent
-        && !CLOSED_BY_DAEMON.contains(&err.kind())
+        && !closed_by_daemon(err.kind())
     {
         return Err(sent.unwrap_err());
     }
@@ -1442,10 +1443,13 @@ fn converse(mut stream: impl ReadDeadline + std::io::Write, line: &str) -> std::
         MAX_RESPONSE_BYTES,
         CLIENT_READ_TIMEOUT,
     ) {
-        // After a broken write, a read that finds the daemon gone with nothing read is the same
-        // close seen again: the write's error, the first cause, is reported.
+        // After a broken write, a read that fails as "not connected" with nothing read is the
+        // same close seen again (macOS): the write's error, the first cause, is reported. A read
+        // that fails as a reset reports its own error, as 0.11.1 did, so Linux is unchanged.
         Err(err)
-            if sent.is_err() && response.is_empty() && CLOSED_BY_DAEMON.contains(&err.kind()) =>
+            if sent.is_err()
+                && response.is_empty()
+                && err.kind() == std::io::ErrorKind::NotConnected =>
         {
             return Err(sent.unwrap_err());
         }
@@ -4010,12 +4014,14 @@ mod tests {
     /// several broke as "not connected" and failed the call with the answer waiting.
     ///
     /// Ten rounds, so that one run is a measurement. Each round records every call the client
-    /// made (`Call`) and whether the daemon's write of its answer succeeded. One line goes to the
-    /// test's stderr past libtest's capture, also when the test passes, of the form
+    /// made (`Call`) and whether the daemon's write of its answer succeeded. On every run, passing
+    /// or failing, one line goes to the test's stderr past libtest's capture, of the form
     /// `S1-MEASURE broken-write: rounds 10 read 10 lost 0 other 0; write broke as
-    /// [ConnectionReset os 104 x10]`. A round is "lost" when the daemon wrote its answer without
-    /// error and the client still did not read it (the kernel dropped it: a stated limit, not a
-    /// client fault); "other" when the daemon itself failed. A failure prints every round.
+    /// [ConnectionReset os 104 x10]`: the "not connected" break is timing-dependent on macOS, so
+    /// whether a run reached it, and kept the answer, is read from every CI job's log, passing
+    /// ones included, not only from a failure. A round is "lost" when the daemon wrote its answer
+    /// without error and the client still did not read it (the kernel dropped it: a stated limit,
+    /// not a client fault); "other" when the daemon itself failed. A failure prints every round.
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -4088,7 +4094,8 @@ mod tests {
             .map(|(how, n)| format!("{how} x{n}"))
             .collect::<Vec<_>>()
             .join(", ");
-        // Past the capture on purpose: the measurement is read from a passing run's log too.
+        // Past the capture on purpose, on every run: the measurement is read from every CI job's
+        // log, a passing run's included (see the doc above).
         let _ = std::io::Write::write_all(
             &mut std::io::stderr(),
             format!(
@@ -4177,9 +4184,9 @@ mod tests {
     }
 
     /// The rows of part A of lane S1 through the client's own exchange: a write broken as a
-    /// broken pipe, a reset or "not connected" reads the answer waiting; with none, the write's
-    /// own error is reported, also when the read then fails as a reset or "not connected" with
-    /// nothing read (the same close seen again).
+    /// broken pipe, a reset or "not connected" reads the answer waiting. With none: the read ends
+    /// at end of file, or fails as "not connected" with nothing read -> the write's own error;
+    /// the read fails as a reset with nothing read -> the read's own error, as in 0.11.1.
     #[test]
     fn a_write_the_daemon_broke_reads_the_answer_waiting_or_reports_the_write() {
         use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
@@ -4193,7 +4200,7 @@ mod tests {
                     "a write broken as {broke:?} lost the answer waiting: {got:?}"
                 ));
             }
-            for then in [None, Some(ConnectionReset), Some(NotConnected)] {
+            for then in [None, Some(NotConnected)] {
                 let (got, read) = converse_closed(Some(broke), "", then);
                 if !read || got != Err((broke, "the write broke".to_owned())) {
                     failed.push(format!(
@@ -4201,6 +4208,13 @@ mod tests {
                          nothing read, did not report the write's own error: {got:?} (read: {read})"
                     ));
                 }
+            }
+            let (got, read) = converse_closed(Some(broke), "", Some(ConnectionReset));
+            if !read || got != Err((ConnectionReset, "the read failed".to_owned())) {
+                failed.push(format!(
+                    "a write broken as {broke:?}, then a read that failed as a reset with nothing \
+                     read, did not report the read's own error: {got:?} (read: {read})"
+                ));
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");

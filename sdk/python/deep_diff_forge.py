@@ -494,9 +494,9 @@ class StdioClient(_Client):
 
 
 def _closed_by_daemon(error):
-    """Whether a failed send or receive means the daemon closed its end: a broken pipe, a reset
-    (Linux, when it closed with bytes unread) or "not connected" (macOS, which Python raises as a
-    plain ``OSError`` with ``errno.ENOTCONN``)."""
+    """Whether a failed send means the daemon closed its end: a broken pipe, a reset (Linux, when
+    it closed with bytes unread) or "not connected" (macOS, which Python raises as a plain
+    ``OSError`` with ``errno.ENOTCONN``)."""
     return isinstance(error, (BrokenPipeError, ConnectionResetError)) or error.errno == errno.ENOTCONN
 
 
@@ -580,9 +580,10 @@ class SocketClient(_Client):
             try:
                 chunk = connection.recv(1 << 16)
             except OSError as error:
-                # After a broken send, a receive that finds the daemon gone with nothing read is the
-                # same close seen again: the send's error, the first cause, is reported.
-                if broken is not None and not answer and _closed_by_daemon(error):
+                # After a broken send, a receive that fails as "not connected" with nothing read is
+                # the same close seen again (macOS): the send's error, the first cause, is raised.
+                # A reset is raised as itself, as in 0.11.1.
+                if broken is not None and not answer and error.errno == errno.ENOTCONN:
                     raise broken
                 raise
             if not chunk:

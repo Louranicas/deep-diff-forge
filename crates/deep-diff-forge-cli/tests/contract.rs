@@ -2004,8 +2004,8 @@ const BROKEN_PIPE_SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "deep-diff-forge-daemon/src/serve.rs",
-        "request",
-        "the daemon serving a peer",
+        "closed_by_daemon",
+        "classifies a daemon connection the daemon closed, not stdout",
     ),
 ];
 

@@ -12,8 +12,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `deep_diff_forge_daemon::request` (the `daemon` commands, `doctor`, the TUI and the Rust SDK's
   `Client`) and the Python `SocketClient` read the answer a daemon sent before it closed when the
   write breaks as "not connected" (ENOTCONN, seen on GitHub's macOS runner), as they did for a
-  broken pipe or a reset, and report the broken write only when no answer came. A read that then
-  finds the daemon gone with nothing read reports the write's error, the first cause.
+  broken pipe or a reset, and report the broken write only when no answer came. After such a
+  broken write, a read that fails as "not connected" with nothing read reports the write's own
+  error, the first cause; a read that fails as a reset reports its own error, as 0.11.1 did.
 
 ### Tests and the gate
 

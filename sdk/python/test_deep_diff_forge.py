@@ -750,8 +750,9 @@ def _broken(kind):
 
 class BrokenSend(unittest.TestCase):
     """Lane S1: a send the daemon broke (a broken pipe, a reset, or "not connected" as macOS
-    raises it) reads the answer waiting; with none, the send's own error is raised, also when the
-    receive then fails as a reset or "not connected" with nothing read."""
+    raises it) reads the answer waiting. With none: the receive ends at end of file, or fails as
+    "not connected" with nothing read -> the send's own error is raised; it fails as a reset with
+    nothing read -> that reset is raised, as in 0.11.1."""
 
     ANSWER = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"busy"}}\n'
 
@@ -760,14 +761,18 @@ class BrokenSend(unittest.TestCase):
             with self.subTest(send=kind, answer="waiting"):
                 got, _ = _converse_closed(_broken(kind), self.ANSWER, None)
                 self.assertEqual(got, self.ANSWER, f"a send broken as {kind} lost the answer waiting")
-            for then in (None, ConnectionResetError(errno.ECONNRESET, "the receive failed"),
-                         OSError(errno.ENOTCONN, "the receive failed")):
+            for then in (None, OSError(errno.ENOTCONN, "the receive failed")):
                 with self.subTest(send=kind, answer="none", then=repr(then)):
                     broke = _broken(kind)
                     got, received = _converse_closed(broke, b"", then)
                     self.assertTrue(received, f"a send broken as {kind} did not look for an answer")
                     self.assertIs(got, broke, f"a send broken as {kind}, then a receive that ended as {then!r} "
                                               f"with nothing read, did not raise the send's own error: {got!r}")
+            with self.subTest(send=kind, answer="none", then="ECONNRESET"):
+                then = ConnectionResetError(errno.ECONNRESET, "the receive failed")
+                got, _ = _converse_closed(_broken(kind), b"", then)
+                self.assertIs(got, then, f"a send broken as {kind}, then a receive that failed as a reset "
+                                         f"with nothing read, did not raise the reset itself: {got!r}")
 
     def test_other_failures_of_the_exchange_raise_their_own_error(self):
         for error in (PermissionError(errno.EACCES, "the send failed"), OSError(errno.EIO, "the send failed")):
