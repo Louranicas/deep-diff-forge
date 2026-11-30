@@ -1476,23 +1476,11 @@ fn converse(mut stream: impl ReadDeadline + std::io::Write, line: &str) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_wait::{BOUND, bound_reads, finished, joined, line as bounded_line, within};
     use deep_diff_forge_testkit::Scratch;
     use serde_json::Value;
     use std::thread;
     use std::time::Duration;
-
-    /// Join a server or connection thread, failing the test rather than hanging it when the
-    /// thread never finishes (as under a mutant that never stops serving): after 10 s the join
-    /// is an error, like a thread that panicked.
-    fn joined<T>(handle: thread::JoinHandle<T>) -> thread::Result<T> {
-        for _ in 0..1000 {
-            if handle.is_finished() {
-                return handle.join();
-            }
-            thread::park_timeout(Duration::from_millis(10));
-        }
-        Err(Box::new("the thread did not finish within 10 s"))
-    }
 
     fn engine() -> Engine {
         Engine::new()
@@ -1979,49 +1967,55 @@ mod tests {
     /// Before, every request held one engine mutex, so `daemon.health` waited for the first.
     #[test]
     fn a_running_request_does_not_block_another() {
-        let e = engine();
-        thread::scope(|scope| {
-            let held = scope.spawn(|| process_line(r#"{"id":1,"method":"test.hold"}"#, &e));
-            let mut holding = false;
-            for _ in 0..1000 {
-                holding = e.admission().running() == 1;
-                if holding {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(10));
-            }
-            let (answered, rx) = std::sync::mpsc::channel();
-            let e = &e;
-            scope.spawn(move || {
-                let health = process_line(r#"{"id":2,"method":"daemon.health"}"#, e);
-                answered.send(health).unwrap();
-            });
-            let health = rx.recv_timeout(Duration::from_secs(10));
-            // Read before the hold is released: `daemon.health` gives its admission back before it
-            // answers, so 1 is the held request, still running when the answer came. Requests run
-            // one at a time answer it only once the hold has given up (after the hook's own 10 s)
-            // and ended: 0, whatever the timing. Before lane T3b this test only waited for the
-            // answer, and that 10 s wait outlasted the hook's, so a serialized engine passed.
-            let running_when_answered = e.admission().running();
-            // Released before any assertion, so a failing assertion cannot leave it waiting.
-            test_hooks::release("test.hold");
-            assert!(holding, "the held request was never admitted");
-            // Asserted, not unwrapped (U1, lane T3b): requests serialized behind one lock fail
-            // here by name.
-            assert!(
-                health.is_ok(),
-                "daemon.health waited for a request that was still running"
-            );
-            assert_eq!(
-                running_when_answered, 1,
-                "daemon.health was answered only after the running request had ended: requests ran one at a time"
-            );
-            let health: Value = serde_json::from_str(&health.unwrap()).unwrap();
-            assert_eq!(health["result"]["status"], "ok");
-            let held: Value = serde_json::from_str(&held.join().unwrap()).unwrap();
-            assert_eq!(held["error"]["code"], crate::protocol::METHOD_NOT_FOUND);
-        });
-        assert_eq!(e.admission().running(), 0);
+        within(
+            BOUND * 6,
+            "the end of the held request and of daemon.health",
+            || {
+                let e = engine();
+                thread::scope(|scope| {
+                    let held = scope.spawn(|| process_line(r#"{"id":1,"method":"test.hold"}"#, &e));
+                    let mut holding = false;
+                    for _ in 0..1000 {
+                        holding = e.admission().running() == 1;
+                        if holding {
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(10));
+                    }
+                    let (answered, rx) = std::sync::mpsc::channel();
+                    let e = &e;
+                    scope.spawn(move || {
+                        let health = process_line(r#"{"id":2,"method":"daemon.health"}"#, e);
+                        answered.send(health).unwrap();
+                    });
+                    let health = rx.recv_timeout(Duration::from_secs(10));
+                    // Read before the hold is released: `daemon.health` gives its admission back before it
+                    // answers, so 1 is the held request, still running when the answer came. Requests run
+                    // one at a time answer it only once the hold has given up (after the hook's own 10 s)
+                    // and ended: 0, whatever the timing. Before lane T3b this test only waited for the
+                    // answer, and that 10 s wait outlasted the hook's, so a serialized engine passed.
+                    let running_when_answered = e.admission().running();
+                    // Released before any assertion, so a failing assertion cannot leave it waiting.
+                    test_hooks::release("test.hold");
+                    assert!(holding, "the held request was never admitted");
+                    // Asserted, not unwrapped (U1, lane T3b): requests serialized behind one lock fail
+                    // here by name.
+                    assert!(
+                        health.is_ok(),
+                        "daemon.health waited for a request that was still running"
+                    );
+                    assert_eq!(
+                        running_when_answered, 1,
+                        "daemon.health was answered only after the running request had ended: requests ran one at a time"
+                    );
+                    let health: Value = serde_json::from_str(&health.unwrap()).unwrap();
+                    assert_eq!(health["result"]["status"], "ok");
+                    let held: Value = serde_json::from_str(&held.join().unwrap()).unwrap();
+                    assert_eq!(held["error"]["code"], crate::protocol::METHOD_NOT_FOUND);
+                });
+                assert_eq!(e.admission().running(), 0);
+            },
+        );
     }
 
     /// SECURITY.md (daemon): "A dispatch panic is caught per request." The connection that saw
@@ -2120,7 +2114,12 @@ mod tests {
         writer.flush().unwrap();
         writer.shutdown(std::net::Shutdown::Write).unwrap();
         let mut text = String::new();
-        std::io::Read::read_to_string(&mut BufReader::new(client), &mut text).unwrap();
+        bound_reads(&client);
+        if let Err(err) = std::io::Read::read_to_string(&mut BufReader::new(client), &mut text) {
+            panic!(
+                "the answer and the end of the connection did not arrive: {err} (read {text:?})"
+            );
+        }
         joined(handle).unwrap().unwrap();
         assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text}");
         assert_eq!(text.lines().count(), 1, "{text}");
@@ -2145,9 +2144,9 @@ mod tests {
         let mut writer = client.try_clone().unwrap();
         writeln!(writer, r#"{{"id":9,"method":"daemon.health"}}"#).unwrap();
         writer.flush().unwrap();
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let line = bounded_line(&mut reader, "the answer to daemon.health");
         drop(writer);
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");
@@ -2164,11 +2163,10 @@ mod tests {
         writeln!(writer, r#"{{"id":1,"method":"daemon.health"}}"#).unwrap();
         writeln!(writer, r#"{{"id":2,"method":"engine.initialize"}}"#).unwrap();
         writer.flush().unwrap();
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut first = String::new();
-        let mut second = String::new();
-        reader.read_line(&mut first).unwrap();
-        reader.read_line(&mut second).unwrap();
+        let first = bounded_line(&mut reader, "the answer to daemon.health");
+        let second = bounded_line(&mut reader, "the answer to engine.initialize");
         drop(writer);
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");
@@ -2630,7 +2628,11 @@ mod tests {
             metrics["result"]["connections"]["errors"], 1,
             "the trickling client's answer was not abandoned at the write limit: {metrics}"
         );
-        let got = trickle.join().unwrap();
+        let got = finished(
+            trickle,
+            BOUND,
+            "the trickling client's reads ended (the daemon cut its answer off)",
+        );
         assert!(
             got < second.len(),
             "the trickling client got all {got} bytes"
@@ -2673,7 +2675,11 @@ mod tests {
         let written = write_line_within(&mut daemon_end, &line, limit);
         let took = started.elapsed();
         drop(daemon_end);
-        let got = reader.join().unwrap();
+        let got = finished(
+            reader,
+            BOUND * 3,
+            "the reader ended after the writer's end was closed",
+        );
         let Err(error) = written else {
             panic!("all {got} bytes were written within {limit:?}");
         };
@@ -2952,39 +2958,45 @@ mod tests {
     /// connection does not count.
     #[test]
     fn a_request_counts_from_its_first_byte() {
-        let e = engine();
-        let (client, server) = UnixStream::pair().expect("socketpair");
-        thread::scope(|scope| {
-            let connection = scope.spawn(|| handle_connection(server, &e));
-            let mut idle = true;
-            for _ in 0..20 {
-                idle &= e.answering().count() == 0;
-                thread::park_timeout(Duration::from_millis(5));
-            }
-            let mut writer = client.try_clone().unwrap();
-            write!(writer, r#"{{"id":1,"method":"daemon.he"#).unwrap();
-            writer.flush().unwrap();
-            let mut counted = false;
-            for _ in 0..1000 {
-                counted = e.answering().count() == 1;
-                if counted {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(10));
-            }
-            writeln!(writer, r#"alth"}}"#).unwrap();
-            writer.flush().unwrap();
-            let mut response = String::new();
-            BufReader::new(client.try_clone().unwrap())
-                .read_line(&mut response)
-                .unwrap();
-            writer.shutdown(std::net::Shutdown::Write).unwrap();
-            assert!(connection.join().unwrap().is_ok());
-            assert!(idle, "an idle connection was counted");
-            assert!(counted, "half a request was not counted");
-            assert!(response.contains("\"status\":\"ok\""), "{response}");
-        });
-        assert_eq!(e.answering().count(), 0);
+        within(
+            BOUND * 3,
+            "the answer to a request sent in two parts, and the end of its connection",
+            || {
+                let e = engine();
+                let (client, server) = UnixStream::pair().expect("socketpair");
+                thread::scope(|scope| {
+                    let connection = scope.spawn(|| handle_connection(server, &e));
+                    let mut idle = true;
+                    for _ in 0..20 {
+                        idle &= e.answering().count() == 0;
+                        thread::park_timeout(Duration::from_millis(5));
+                    }
+                    let mut writer = client.try_clone().unwrap();
+                    write!(writer, r#"{{"id":1,"method":"daemon.he"#).unwrap();
+                    writer.flush().unwrap();
+                    let mut counted = false;
+                    for _ in 0..1000 {
+                        counted = e.answering().count() == 1;
+                        if counted {
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(10));
+                    }
+                    writeln!(writer, r#"alth"}}"#).unwrap();
+                    writer.flush().unwrap();
+                    let mut response = String::new();
+                    BufReader::new(client.try_clone().unwrap())
+                        .read_line(&mut response)
+                        .unwrap();
+                    writer.shutdown(std::net::Shutdown::Write).unwrap();
+                    assert!(connection.join().unwrap().is_ok());
+                    assert!(idle, "an idle connection was counted");
+                    assert!(counted, "half a request was not counted");
+                    assert!(response.contains("\"status\":\"ok\""), "{response}");
+                });
+                assert_eq!(e.answering().count(), 0);
+            },
+        );
     }
 
     /// A stop waiter resolves a symlinked socket path to the lock the daemon took, beside the
@@ -3007,32 +3019,38 @@ mod tests {
     /// The stop wait sees a held start lock as running and a free or absent one as stopped.
     #[test]
     fn wait_stopped_follows_the_start_lock() {
-        let (_scratch, sock) = scratch_socket_with_parent("waitstop", 0o700);
-        let location = SocketLocation::at(sock.clone());
-        assert!(
-            location.wait_stopped(Duration::ZERO).unwrap(),
-            "no lock file yet: nothing runs"
+        within(
+            BOUND * 6,
+            "the stop waiter's answer once the start lock was released",
+            || {
+                let (_scratch, sock) = scratch_socket_with_parent("waitstop", 0o700);
+                let location = SocketLocation::at(sock.clone());
+                assert!(
+                    location.wait_stopped(Duration::ZERO).unwrap(),
+                    "no lock file yet: nothing runs"
+                );
+                let bound = location.bind().unwrap();
+                assert!(
+                    !location.wait_stopped(Duration::from_millis(50)).unwrap(),
+                    "a held lock is a daemon still running"
+                );
+                thread::scope(|scope| {
+                    let waiter = scope.spawn(|| location.wait_stopped(Duration::from_secs(10)));
+                    thread::park_timeout(Duration::from_millis(20));
+                    drop(bound);
+                    assert!(waiter.join().unwrap().unwrap(), "released: stopped");
+                });
+                // The waiter has let go of its own shared lock when it reports: a start can bind now.
+                let rebound = rebind(|| location.bind());
+                assert!(rebound.is_ok(), "{rebound:?}");
+                drop(rebound);
+                assert!(
+                    location.wait_stopped(Duration::from_secs(10)).unwrap(),
+                    "a free lock file: nothing runs"
+                );
+                assert_eq!(STOP_WAIT, Duration::from_secs(35));
+            },
         );
-        let bound = location.bind().unwrap();
-        assert!(
-            !location.wait_stopped(Duration::from_millis(50)).unwrap(),
-            "a held lock is a daemon still running"
-        );
-        thread::scope(|scope| {
-            let waiter = scope.spawn(|| location.wait_stopped(Duration::from_secs(10)));
-            thread::park_timeout(Duration::from_millis(20));
-            drop(bound);
-            assert!(waiter.join().unwrap().unwrap(), "released: stopped");
-        });
-        // The waiter has let go of its own shared lock when it reports: a start can bind now.
-        let rebound = rebind(|| location.bind());
-        assert!(rebound.is_ok(), "{rebound:?}");
-        drop(rebound);
-        assert!(
-            location.wait_stopped(Duration::from_secs(10)).unwrap(),
-            "a free lock file: nothing runs"
-        );
-        assert_eq!(STOP_WAIT, Duration::from_secs(35));
     }
 
     #[test]
@@ -3062,10 +3080,11 @@ mod tests {
     fn exchange(stream: &mut UnixStream, line: &str) -> Value {
         writeln!(stream, "{line}").unwrap();
         stream.flush().unwrap();
-        let mut response = String::new();
-        BufReader::new(stream.try_clone().unwrap())
-            .read_line(&mut response)
-            .unwrap();
+        bound_reads(stream);
+        let response = bounded_line(
+            &mut BufReader::new(stream.try_clone().unwrap()),
+            "the answer to a request over an open connection",
+        );
         serde_json::from_str(&response).unwrap()
     }
 
@@ -3122,7 +3141,12 @@ mod tests {
                 .unwrap()
                 .contains("shutting down")
         );
-        let held: Value = serde_json::from_str(&held.join().unwrap().unwrap()).unwrap();
+        let held = finished(
+            held,
+            BOUND,
+            "the request held through the stop was answered",
+        );
+        let held: Value = serde_json::from_str(&held.unwrap()).unwrap();
         assert_eq!(
             held["id"], 2,
             "the request in progress was answered: {held}"
@@ -3193,9 +3217,9 @@ mod tests {
         writeln!(writer).unwrap();
         writeln!(writer, r#"{{"id":1,"method":"daemon.health"}}"#).unwrap();
         writer.flush().unwrap();
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let line = bounded_line(&mut reader, "the answer after an empty line");
         drop(writer);
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");
@@ -3645,35 +3669,41 @@ mod tests {
     /// Before, they were answered and never counted.
     #[test]
     fn refusals_a_connection_answers_itself_are_counted() {
-        let e = engine();
-        let exchange = |sent: &[u8]| -> Vec<Value> {
-            let (client, server) = UnixStream::pair().expect("socketpair");
-            let mut writer = client.try_clone().unwrap();
-            writer.write_all(sent).unwrap();
-            writer.shutdown(std::net::Shutdown::Write).unwrap();
-            thread::scope(|scope| {
-                let worker = scope.spawn(|| handle_connection(server, &e));
-                let lines = BufReader::new(client)
-                    .lines()
-                    .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
-                    .collect();
-                worker.join().unwrap().unwrap();
-                lines
-            })
-        };
-        let refused = exchange(b"\xff\n\xff\n\xff\n");
-        assert_eq!(refused.len(), 3);
-        assert!(refused.iter().all(|r| r["error"]["code"] == PARSE_ERROR));
-        let _ = process_line(r#"{"method":"daemon.shutdown"}"#, &e);
-        let late = exchange(b"{\"method\":\"daemon.health\"}\n");
-        assert_eq!(late[0]["error"]["code"], RESOURCE_EXHAUSTED);
-        let m = e.metrics().document(Duration::ZERO, "test");
-        assert_eq!(m["methods"]["(unknown)"]["requests"], 4);
-        assert_eq!(
-            m["methods"]["(unknown)"]["errors"],
-            serde_json::json!({"parse_error": 3, "resource_exhausted": 1})
+        within(
+            BOUND * 3,
+            "the end of each connection that answers its own refusals",
+            || {
+                let e = engine();
+                let exchange = |sent: &[u8]| -> Vec<Value> {
+                    let (client, server) = UnixStream::pair().expect("socketpair");
+                    let mut writer = client.try_clone().unwrap();
+                    writer.write_all(sent).unwrap();
+                    writer.shutdown(std::net::Shutdown::Write).unwrap();
+                    thread::scope(|scope| {
+                        let worker = scope.spawn(|| handle_connection(server, &e));
+                        let lines = BufReader::new(client)
+                            .lines()
+                            .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+                            .collect();
+                        worker.join().unwrap().unwrap();
+                        lines
+                    })
+                };
+                let refused = exchange(b"\xff\n\xff\n\xff\n");
+                assert_eq!(refused.len(), 3);
+                assert!(refused.iter().all(|r| r["error"]["code"] == PARSE_ERROR));
+                let _ = process_line(r#"{"method":"daemon.shutdown"}"#, &e);
+                let late = exchange(b"{\"method\":\"daemon.health\"}\n");
+                assert_eq!(late[0]["error"]["code"], RESOURCE_EXHAUSTED);
+                let m = e.metrics().document(Duration::ZERO, "test");
+                assert_eq!(m["methods"]["(unknown)"]["requests"], 4);
+                assert_eq!(
+                    m["methods"]["(unknown)"]["errors"],
+                    serde_json::json!({"parse_error": 3, "resource_exhausted": 1})
+                );
+                assert_eq!(m["methods"]["daemon.shutdown"]["requests"], 1);
+            },
         );
-        assert_eq!(m["methods"]["daemon.shutdown"]["requests"], 1);
     }
 
     #[test]
@@ -3788,9 +3818,9 @@ mod tests {
             let _ = writer.write_all(&request);
             let _ = writer.flush();
         });
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let line = bounded_line(&mut reader, "the answer to the raw request");
         joined(send).unwrap();
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");

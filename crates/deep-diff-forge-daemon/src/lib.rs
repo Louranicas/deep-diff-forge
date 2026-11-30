@@ -39,6 +39,8 @@ pub mod pages;
 mod protocol;
 mod security;
 mod serve;
+#[cfg(test)]
+mod test_wait;
 pub mod views;
 
 pub use admission::{

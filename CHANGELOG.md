@@ -15,6 +15,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   broken pipe or a reset, and report the broken write only when no answer came. A read that then
   finds the daemon gone with nothing read reports the write's error, the first cause.
 
+### Tests and the gate
+
+- **The daemon crate's tests wait with a bound**: every join of a server, connection or helper
+  thread, every scope of threads, every read of a daemon's answer and every walk of pages by
+  `next_cursor` in the crate's tests ends within its bound and fails with a sentence naming what
+  did not happen (one helper, `test_wait.rs`). Under an engine per connection (lane T3b's plant)
+  `inspect`'s live-daemon test had waited past 900 s for a daemon that never stopped.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
