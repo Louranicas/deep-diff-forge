@@ -92,6 +92,20 @@ pub fn default_socket_path() -> Option<PathBuf> {
     runtime_dir().map(|d| d.join("deep-diff-forge.sock"))
 }
 
+/// The default hardened MCP Unix domain socket path (`<runtime-dir>/deep-diff-forge-mcp.sock`),
+/// bound `0o600` inside the `0o700` `$XDG_RUNTIME_DIR/deep-diff-forge` directory, or `None` when
+/// no secure runtime directory is available (deliberately zero `/tmp` fallback).
+#[must_use]
+pub fn default_mcp_socket_path() -> Option<PathBuf> {
+    runtime_dir().map(|dir| dir.join("deep-diff-forge-mcp.sock"))
+}
+
+/// The effective user ID of the running process.
+#[must_use]
+pub fn current_euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
 /// Validate that `dir` is an existing, owner-private, non-symlink directory.
 ///
 /// Symlinks are rejected outright (via `symlink_metadata`) so an attacker cannot
@@ -413,8 +427,31 @@ mod tests {
         assert_eq!(runtime_dir(), expected_dir);
         assert_eq!(
             default_socket_path(),
-            expected_dir.map(|dir| dir.join("deep-diff-forge.sock"))
+            expected_dir
+                .as_ref()
+                .map(|dir| dir.join("deep-diff-forge.sock"))
         );
+        assert_eq!(
+            default_mcp_socket_path(),
+            expected_dir.map(|dir| dir.join("deep-diff-forge-mcp.sock"))
+        );
+    }
+
+    #[test]
+    fn default_mcp_socket_path_uses_mcp_socket_filename() {
+        if let Some(path) = default_mcp_socket_path() {
+            assert_eq!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("deep-diff-forge-mcp.sock")
+            );
+            assert_eq!(
+                path.parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str()),
+                Some("deep-diff-forge")
+            );
+        }
+        assert_eq!(current_euid(), rustix::process::geteuid().as_raw());
     }
 
     #[test]

@@ -23,6 +23,8 @@ mod fail_on;
 mod file_pair;
 mod git_input;
 mod mcp;
+#[cfg(unix)]
+mod mcp_uds;
 mod refusal;
 mod regular;
 mod rpc;
