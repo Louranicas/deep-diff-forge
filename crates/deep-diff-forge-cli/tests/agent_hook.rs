@@ -3264,7 +3264,7 @@ fn a_new_item_blocks_again_and_a_state_that_cannot_be_kept_is_said() {
         let said = allowed(&decision);
         assert!(
             said.starts_with(
-                "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says"
+                "deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked, because the client says"
             ) && said.contains(not_kept)
                 && said.contains("check_suppressed in \"a.rs\""),
             "{said}"
@@ -4666,13 +4666,18 @@ fn a_state_that_cannot_be_kept_is_said_once_by_advice_and_always_by_a_stop() {
         let said = system_message(&run("post-tool", "PostToolUse", "6c", &none));
         assert!(
             said.contains(
-                "no advice was given: the change was read, and what was found could not be recorded: its state could not be saved"
+                "deep-diff-forge: no advice was given because this hook could not record its session state: its state could not be saved"
             ),
             "{said}"
         );
         for _ in 0..2 {
             assert_eq!(run("post-tool", "PostToolUse", "6c", &none), "");
         }
+    } else {
+        // (review of P5e, E4: a row that file modes decide is named when it cannot run)
+        eprintln!(
+            "row 6c skipped: a state directory of mode 0500 can be written here (as root), so the advice hook's save does not fail"
+        );
     }
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -6163,7 +6168,7 @@ fn a_failing_commit_does_not_block_for_ever_when_the_state_cannot_be_kept() {
             let decision = stop_active(&root, "s", &script, true);
             let said = allowed(&decision);
             assert!(
-                said.starts_with("deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives")
+                said.starts_with("deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives")
                     && !said.contains("when it blocked")
                     && said.contains(&format!("Commit {key}: FAIL\n"))
                     && said.contains("The hook could not keep its state ("),
@@ -12748,6 +12753,78 @@ fn a_stop_whose_lock_file_was_removed_writes_nothing_over_another_stop() {
     );
 }
 
+/// Review of P5e, E1: what a stop says and decides about saving follows its last keep. The
+/// session's first hook is a stop (so its first keep has the project to record) while another
+/// process holds the state directory's write turn: the first keep finds the turn not free. The
+/// holder lets go while the stop judges (go-files: the judge's first call waits for the test),
+/// and the second keep writes the whole state. The stop then blocks the credential, a stop that
+/// follows a block too, says nothing of a state it could not keep, and the state holds the
+/// block. (Before: "The hook could not keep its state", and FAIL STANDS on a continuing stop.)
+#[test]
+fn a_stop_whose_last_keep_saved_says_nothing_of_an_earlier_keep_that_could_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("hook-transient-turn");
+    let root = repository(&scratch);
+    let (script, _log) = reading_judge(&scratch);
+    secret(&root, "k.rs");
+    let dir = sessions();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let held = scratch.join("judge.held");
+    for (session, active) in [("transient", false), ("transient-active", true)] {
+        let turn = nix::fcntl::Flock::lock(
+            std::fs::File::open(&dir).unwrap(),
+            nix::fcntl::FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap_or_else(|(_, errno)| panic!("(control) the write turn was not had: {errno}"));
+        std::fs::write(scratch.join("judge.hold"), "").unwrap();
+        let said = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                home_in(&scratch);
+                stop_as(&root, session, &script, active)
+            });
+            // (a guard against a hang, not a margin)
+            let asked = std::time::Instant::now();
+            while !held.exists() {
+                assert!(
+                    !stop.is_finished(),
+                    "{session}: the stop ended before its judge waited"
+                );
+                assert!(
+                    asked.elapsed() < std::time::Duration::from_secs(60),
+                    "{session}: the stop did not reach its judge in sixty seconds"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            drop(turn);
+            std::fs::remove_file(&held).unwrap();
+            stop.join().unwrap()
+        });
+        assert_eq!(
+            said["decision"], "block",
+            "{session}: a stop whose last keep saved its state did not block: {said}"
+        );
+        let words = said["reason"].as_str().unwrap();
+        assert!(
+            !words.contains("could not keep its state") && !words.contains("FAIL STANDS"),
+            "{session}: a stop whose last keep saved its state said it could not: {words}"
+        );
+        let state = dir.join(format!(
+            "session-{}.json",
+            &deep_diff_forge_core::sha256_hex(session.as_bytes())[..32]
+        ));
+        let kept: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        assert!(
+            kept["blocked"]
+                .as_array()
+                .is_some_and(|blocked| !blocked.is_empty()),
+            "{session}: the state does not hold the block: {kept}"
+        );
+    }
+}
+
 /// P5e (the project lock): the doctor's link `policy_accepted` looks at the project lock
 /// (`deep-diff-forge/project.lock`), which a stop takes before it records a pass. Made a
 /// directory, a FIFO, a link or a link to nothing, no stop can take it, and every stop that the
@@ -12838,6 +12915,11 @@ fn doctor_gate_says_a_project_lock_no_stop_can_take_is_not_ready() {
                 "every stop here that the policy would pass is UNJUDGED: the project lock \""
             ) && said.contains("project.lock\" cannot be opened (EACCES"),
             "a write-only project lock, which no stop can open, was ready: {said}"
+        );
+    } else {
+        // (review of P5e, E4: a row that file modes decide is named when it cannot run)
+        eprintln!(
+            "row \"a write-only file\" skipped: a project lock of mode 0200 can be read here (as root)"
         );
     }
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();

@@ -3349,7 +3349,6 @@ fn post_tool(input: &Input, args: &[String]) -> Option<String> {
             (Some(work.place.own), advice)
         }
     };
-    let read = advice.is_ok();
     let out = match advice {
         Ok(advice) => advice,
         Err(reason) => notice(&mut session.state, &reason),
@@ -3360,17 +3359,16 @@ fn post_tool(input: &Input, args: &[String]) -> Option<String> {
         // said either. What would have been said is new again after the next tool call.
         Ok(false) => None,
         // What was to be said is not: the state would not remember it, and it would be said
-        // again after every tool call. Where the change was read, what was found could not be
-        // recorded (review of P5e, B3): it is said so, not that the change was not read.
-        Err(why) => {
-            let own = own.or_else(|| own_without_state(input, deadline));
-            if read {
-                mark_said(own.as_deref(), &input.session, &why)
-                    .map(|()| hook::unrecorded_output(&why))
-            } else {
-                said_beside(own.as_deref(), &input.session, &why)
-            }
-        }
+        // again after every tool call. It is said that no advice was given because the session's
+        // state could not be recorded, and why: no more than the hook knows (review of P5e, B3,
+        // E2: the change may not have been read, nothing may have been found).
+        Err(why) => mark_said(
+            own.or_else(|| own_without_state(input, deadline))
+                .as_deref(),
+            &input.session,
+            &why,
+        )
+        .map(|()| hook::unrecorded_output(&why)),
     }
 }
 
@@ -10366,7 +10364,12 @@ const WRITE_TURN_WAIT: Duration = Duration::from_secs(1);
 /// left of its time when that is less, but never under a tenth of a second, so that a stop
 /// whose judging took its time still has its turn after another hook's write.
 fn write_wait(deadline: Deadline) -> Duration {
-    WRITE_TURN_WAIT.min(deadline.left()).max(WRITE_TURN_FLOOR)
+    turn_wait(deadline.left())
+}
+
+/// [`write_wait`] of a hook with `left` of its time.
+fn turn_wait(left: Duration) -> Duration {
+    WRITE_TURN_WAIT.min(left).max(WRITE_TURN_FLOOR)
 }
 
 /// The least [`write_wait`] gives: a stop past its time still waits this long for its write
@@ -10591,8 +10594,14 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         hook::room_beside(&decision).saturating_sub(lines_taken(&memory)),
     );
     notes.append(&mut memory);
-    if let Err(why) = session.keep_in(&turn, write_wait(deadline)) {
-        unsaved = Some(why);
+    // What a stop says and decides about saving follows its last keep (review of P5e, E1): a
+    // keep that writes writes the whole state, so it clears an earlier keep's error (a write turn
+    // busy only at the first keep). One with nothing to write leaves that error as it is.
+    let pending = !session.nothing_to_keep();
+    match session.keep_in(&turn, write_wait(deadline)) {
+        Ok(()) if pending => unsaved = None,
+        Ok(()) => {}
+        Err(why) => unsaved = Some(why),
     }
     // A state that cannot be saved must not hide the decision, and is said with it: the same
     // failure then blocks at every stop, which used to happen with no word of why
@@ -10612,7 +10621,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
             }
             decision = StopDecision::Allow {
                 message: Some(format!(
-                    "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. The judge's answer:\n{reason}"
+                    "deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. The judge's answer:\n{reason}"
                 )),
             };
         }
@@ -18521,10 +18530,11 @@ mod tests {
             Duration::from_millis(100),
             "a hook past its time does not wait the floor for its write turn"
         );
-        let some = write_wait(Deadline::after(Duration::from_millis(500)));
-        assert!(
-            some > Duration::from_millis(100) && some <= Duration::from_millis(500),
-            "{some:?}"
+        // (a wait between the floor and a second, from a fixed time left, not from a clock that
+        // may run on before it is read: review of P5e, E4)
+        assert_eq!(
+            turn_wait(Duration::from_millis(500)),
+            Duration::from_millis(500)
         );
         assert!(
             ADVICE_LIMIT + ADVICE_LOCK_WAIT + WRITE_TURN_FLOOR < Duration::from_secs(5),
