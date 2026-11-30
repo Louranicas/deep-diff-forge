@@ -6,6 +6,30 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Security
+
+- **A hook whose session lock file was removed writes nothing over another hook's state**
+  (package P5e, the limit 0.11.1 stated). A cleanup that removes the hooks' lock files one by
+  one (`git clean -xfd` when a file of the hooks' directory is tracked, a `find … -delete`), or
+  another process of the user, let a second stop of the session take a lock on a new file and
+  write, and the first then wrote over it. A hook now writes a session's state only in the state
+  directory's write turn (a `flock` on the directory itself, held for its last look and its
+  writes), only while the lock file's name still names the lock it holds, and only over the state
+  it read; otherwise it writes nothing and says why. A hook's end removes only its own lock file.
+  Two stops can still judge at the same time after such a removal (one more run of the judge):
+  no lock that lives in a name can prevent that. No pass was possible by it before, nor now.
+- **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
+  Only ENOLCK, EOPNOTSUPP and ENOSYS (and ENOTSUP on macOS) are; the hook then writes without
+  the lock as before. Any other answer is a lock that cannot be taken, said with its errno, and
+  the stop judges without the state. An interrupted `flock` is tried again within the wait.
+- **A process that removes the session's lock file at every attempt no longer costs a stop its
+  whole wait in CPU**: the look again after the lock file was found gone pauses, as every other
+  look does.
+- **`agent doctor`'s link `policy_accepted` looks at the project lock.** Where a directory, a
+  FIFO or a link stands at `deep-diff-forge/project.lock`, or its file system has no file locks,
+  every stop that the policy would pass is UNJUDGED; the link said "ready" there and says not
+  ready now, with the cause.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

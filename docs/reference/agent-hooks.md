@@ -203,8 +203,9 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   applied acceptances changed meanwhile, every `pass` of that stop is recorded `unjudged`
   (`chain.policy_missing`), the session does not keep the commit as passed, and the stop says so;
   the lock is held through the ledger's append. The lock order is the session's lock, then the
-  project lock, then the ledger's own; `agent policy-accept` takes the project lock alone, and every
-  wait is bounded. **What this is not:** the policy record is a local convention, not
+  project lock, then the ledger's own; the state directory's write turn, held for a write of a
+  session's state alone, is taken last and waits for no other; `agent policy-accept` takes the
+  project lock alone, and every wait is bounded. **What this is not:** the policy record is a local convention, not
   authentication. Any process running as this user can run `agent policy-accept` or write the
   file. An acceptance record that a process of this user writes by hand, and that applies, takes
   effect as one the command appended: the policy record is a local convention, not authentication.
@@ -694,7 +695,10 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `hook_timeout`, `start_hook_registered`, `advice_hook_registered` and, from 0.11.1,
   `policy_accepted` (the accepted policy and what supplied it, the bound policy name, and every
   acceptance record that does not apply or line passed over, with why; ready where an accepted
-  policy exists and nothing of the record was ignored, or where the project has no record yet),
+  policy exists and nothing of the record was ignored, or where the project has no record yet,
+  and only where a stop can take the project lock `deep-diff-forge/project.lock`: a directory,
+  a FIFO or a link there, or a file system without file locks, is not ready, "every stop here
+  that the policy would pass is UNJUDGED: …"),
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
   `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time
@@ -1240,10 +1244,18 @@ Stated limits, which the judge on the pull request covers:
   nothing; the advice is new again after the next tool call. The lock ends with the
   process that holds it, so a hook that is killed holds nothing, and a stop that is cut off
   in the middle (an outage, a kill) has written nothing and makes nothing final: only a
-  verdict is written down as one. On a file system with no locks, and where no state
+  verdict is written down as one. On a file system with no locks (`flock` answers ENOLCK,
+  EOPNOTSUPP or ENOSYS, or ENOTSUP on macOS), and where no state
   directory can be made, the hooks run as they did without one: two that overlap can each
   write what the other did not see, and a commit is then judged again or a failure blocks
-  again; nothing becomes a pass by it.
+  again; nothing becomes a pass by it. Any other refusal of `flock` is a lock that cannot be
+  taken: the stop judges without the state, writes none, and says so with the errno. Where
+  the lock file is removed while a stop holds it (a cleanup, another process), a second stop
+  of the session takes a lock on a new file and runs at the same time; a hook writes the state
+  only while the lock file's name still names the lock it holds and only over the state it
+  read (in the state directory's write turn, a `flock` on the directory, which every hook
+  takes for its writes), so the first one writes nothing then and says "its state could not
+  be saved: the session's lock file in … was removed or replaced while this hook held it".
 - An entry made with `git add -N` is no staged content; it is in the uncommitted change.
 - A session with only commits the judge cannot judge, and nothing else that gets a
   verdict, asks about up to three of them at a stop and then about the judge's probe: the
@@ -1434,10 +1446,13 @@ Stated limits, which the judge on the pull request covers:
     directory and leaves the newer file byte for byte. A hook writes a state only after reading
     what is there: a stop and a session's start hold the session's lock from their read to
     their write, an advice hook reads again under the lock, and every write reads the file
-    once more before its lists and again just before the state is moved into place, and
-    is abandoned (said as a state that could not be kept) when the file is then newer.
+    once more before its lists, in the state directory's write turn, and again just before
+    the state is moved into place, and is abandoned (said as a state that could not be kept)
+    when the file is then newer, or is then not the state this hook read ("another hook kept
+    this session's state in … after this hook read it; nothing was written").
     **Stated limit:** where file locks do not keep two hooks of a session apart (a file
-    system with none, or a build that takes none), a newer build that writes between those
+    system with none, or a build that takes none; 0.11.1 and earlier take no write turn), a
+    newer build that writes between those
     reads and this hook's writes is not seen, and its state or the lists beside it are
     replaced: the reads narrow that race and do not close it.
   - Why v11, and what it means for two builds on one session. F12's lines in `blocked` (a

@@ -721,7 +721,8 @@ bounded form.** What it holds to:
   its whole older copy, and with it a failure that a stop had meanwhile seen repaired and
   forgotten, which then did not block when it came back. The lock ends with its process:
   a hook that is killed holds nothing. A hook that leaves its session with no state (no
-  repository) takes its lock file away again.
+  repository) takes its lock file away again, only while its name still names the file it
+  holds: after a cleanup removed it, the new one another hook holds is left.
 - **The project is a repository at a path.** It is recorded with the inode of its Git common
   directory and its top level. What stands at that path with another inode is not the
   project (a clean clone put there used to be judged in its place, in silence), and neither
@@ -846,23 +847,41 @@ bounded form.** What it holds to:
   open: a process that moves the state directory away and puts another at its name while a
   hook holds the lock gets nothing written into the other, and the hook says that its state
   could not be saved. Where the lock cannot be taken in the state directory (its lock file
-  cannot be opened), no state is written and a stop says that cause first. The lock may be taken
+  cannot be opened, or `flock` refuses it for a cause that is neither another holder nor a file
+  system without locks: the errno is said), no state is written and a stop says that cause
+  first. The lock may be taken
   through a symbolic link at the state directory's name, as in 0.11.0; the state is never
   written through one. A process of the same user that unlinks or replaces a held session-lock
-  file can start a second writer for that session; the lock excludes hooks that behave, not a
-  hostile same-user process; nothing it does passes a commit. This is as in 0.11.0 (measured:
-  the same probe gives the same result on the published binary). A flock refusal other than
-  another holder's (a file system without locks, any other errno) lets the hook write without
-  the lock, as in 0.11.0 (on a local disk another process cannot make a `flock` fail). A
+  file, or a cleanup that removes it, lets a second hook of that session take a lock on a new
+  file at the name and run while the first runs (no lock that lives in a name can keep it out;
+  so in 0.11.0 and 0.11.1, measured with the same probe). Their writes no longer cross: a hook
+  writes the state only in the state directory's write turn (a `flock` on the directory itself,
+  held for its last look and its writes), only while the lock file's name still names the lock
+  it holds, and only over the state it read. So the state at its name is always a whole state
+  that one hook wrote over the state it read, and a hook whose lock file was removed while it ran
+  writes nothing and says so ("its state could not be saved: the session's lock file in … was
+  removed or replaced while this hook held it"); in 0.11.1 and earlier the first hook wrote
+  over the second's state. The limits that remain: the two hooks can judge at the same time
+  (one more run of the judge; its state write is still single); the writes of the hook whose
+  lock was removed are lost, said, and the next stop judges again what it judged; a hostile
+  same-user process can still edit the state, the key and the lists, or hold the session's lock
+  or the directory's write turn (every write is then refused with words); nothing it does
+  passes a commit. A `flock` refusal is taken as a file system without locks only for the
+  answers of one (ENOLCK, EOPNOTSUPP, ENOSYS; ENOTSUP on macOS), where the hook writes without
+  the lock as before and neither lock keeps two hooks apart: the reads before a write narrow
+  that race and do not close it. Any other answer is a lock that cannot be taken (in 0.11.1 and
+  earlier every refusal let the hook write without the lock). A
   `git clean -xfd` in a repository whose working tree holds the state directory removes the
   hooks' untracked files, the session's lock file among them: the whole directory with the key
   when none of its files is tracked (the default, as its `.gitignore` holds `*`), the session's
   state with the lock when only the key is tracked, and the lock alone only when every other
   file of the directory is tracked. A second stop of the session can then judge at the same time
   as the first instead of waiting for its lock (measured: both block a change the judge fails);
-  a stop whose directory was removed says its state could not be saved. Nothing passes by it,
-  inside the limit above. Where a same-user process removes the lock file at every attempt, a stop
-  can spend up to 3 s of CPU waiting. When the state cannot be kept, a stop
+  the first writes nothing after it and says why. Nothing passes by it, inside the limit above.
+  Where a same-user process removes the lock file at every attempt, a stop looks again every
+  25 ms of its 3 s wait (in 0.11.1 and earlier it spent the 3 s of CPU). A hook killed between
+  the lists it writes beside the state and the state itself leaves lists newer than the state,
+  as in 0.11.0. When the state cannot be kept, a stop
   says so every time and the advice hook once, marked by an empty file beside the scratch
   directory.
 - **Each directory of the hooks is a directory of its own.** `deep-diff-forge/` under the Git
@@ -1334,8 +1353,9 @@ says when it closed:
   file binds the policy name the hooks are given on first use. It is a local convention, not
   authentication: any process running as this user can run the command or write the file. The
   file joins the list of deliberate same-user acts, as does the project's lock file
-  (`project.lock`: made a directory, a FIFO or a link, it leaves `agent doctor` saying "ready"
-  while a stop says UNJUDGED with the cause): writing the policy record (an acceptance record written by
+  (`project.lock`: made a directory, a FIFO or a link, every stop that the policy would pass says
+  UNJUDGED with the cause, never a pass, and so on a file system without file locks; `agent
+  doctor`'s link `policy_accepted` says not ready and why, where 0.11.1 said "ready"): writing the policy record (an acceptance record written by
   hand that applies takes effect as one the command appended), removing it (the policy of
   the ledger's first record is accepted again, which is never below 0.11.0, since the policy at
   the session's base is still judged by), or truncating it inside a record (the cut line is
