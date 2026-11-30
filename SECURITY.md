@@ -721,8 +721,8 @@ bounded form.** What it holds to:
   its whole older copy, and with it a failure that a stop had meanwhile seen repaired and
   forgotten, which then did not block when it came back. The lock ends with its process:
   a hook that is killed holds nothing. A hook that leaves its session with no state (no
-  repository) takes its lock file away again, only while its name still names the file it
-  holds: after a cleanup removed it, the new one another hook holds is left.
+  repository) takes its lock file away again, only where, at its look, the name still names the
+  file it holds (best effort: the removal is by the name, after the look).
 - **The project is a repository at a path.** It is recorded with the inode of its Git common
   directory and its top level. What stands at that path with another inode is not the
   project (a clean clone put there used to be judged in its place, in silence), and neither
@@ -854,14 +854,28 @@ bounded form.** What it holds to:
   written through one. A process of the same user that unlinks or replaces a held session-lock
   file, or a cleanup that removes it, lets a second hook of that session take a lock on a new
   file at the name and run while the first runs (no lock that lives in a name can keep it out;
-  so in 0.11.0 and 0.11.1, measured with the same probe). Their writes no longer cross: a hook
-  writes the state only in the state directory's write turn (a `flock` on the directory itself,
-  held for its last look and its writes), only while the lock file's name still names the lock
-  it holds, and only over the state it read. So the state at its name is always a whole state
-  that one hook wrote over the state it read, and a hook whose lock file was removed while it ran
-  writes nothing and says so ("its state could not be saved: the session's lock file in … was
-  removed or replaced while this hook held it"); in 0.11.1 and earlier the first hook wrote
-  over the second's state. The limits that remain: the two hooks can judge at the same time
+  so in 0.11.0 and 0.11.1, measured with the same probe). Their writes no longer cross where
+  both the session's lock file and the state directory can be locked: a hook writes the state
+  only in the state directory's write turn (a `flock` on the directory itself, held for its
+  last look and its writes), only if at that look the lock file's name names the lock it holds,
+  and only over the state it read. So, under the write turn, two hooks' writes do not
+  interleave and no hook writes over a state it did not read: the state at its name is a whole
+  state that one hook wrote over the state it read. A hook that finds at that look that the
+  name no longer names its lock writes nothing and says so ("its state could not be saved: the
+  session's lock file in … was removed or replaced while this hook held it"); in 0.11.1 and
+  earlier the first hook wrote over the second's state. The look is one moment: a removal
+  undone before it (the same file put back at the name) or a change of the name after it is not
+  seen; that hook is then the one writer, and the hook whose lock the name no longer names is
+  the one that writes nothing (a hard link of the old file put back, measured: one writer, a
+  whole state). A hook that leaves no state removes its lock file by a look and then a removal
+  by the name, best effort: a process that changes the name between the two can have a new lock
+  file removed, and the next write of the hook that holds that lock is then refused with words.
+  Where the session's lock file can be locked and the state directory cannot (a directory lock
+  refused with EBADF, as over NFS, or with an answer of a file system without locks) there is no
+  write turn: the look and the comparison narrow the race and do not close it, and two saves can
+  overlap (not measured on a real NFS). The state's file removed alone while a hook holds the
+  lock is no other hook's write: the hook writes its state again, as 0.11.1 did. The limits that
+  remain: the two hooks can judge at the same time
   (one more run of the judge; its state write is still single); the writes of the hook whose
   lock was removed are lost, said, and the next stop judges again what it judged; a hostile
   same-user process can still edit the state, the key and the lists, or hold the session's lock
@@ -869,21 +883,26 @@ bounded form.** What it holds to:
   passes a commit. A `flock` refusal is taken as a file system without locks only for the
   answers of one (ENOLCK, EOPNOTSUPP, ENOSYS; ENOTSUP on macOS), where the hook writes without
   the lock as before and neither lock keeps two hooks apart: the reads before a write narrow
-  that race and do not close it. Any other answer is a lock that cannot be taken (in 0.11.1 and
-  earlier every refusal let the hook write without the lock). A
+  that race and do not close it. Any other answer is a lock that cannot be taken: the stop
+  judges with the state it read and writes none (in 0.11.1 and earlier every refusal let the
+  hook write without the lock). A
   `git clean -xfd` in a repository whose working tree holds the state directory removes the
   hooks' untracked files, the session's lock file among them: the whole directory with the key
   when none of its files is tracked (the default, as its `.gitignore` holds `*`), the session's
   state with the lock when only the key is tracked, and the lock alone only when every other
   file of the directory is tracked. A second stop of the session can then judge at the same time
-  as the first instead of waiting for its lock (measured: both block a change the judge fails);
-  the first writes nothing after it and says why. Nothing passes by it, inside the limit above.
+  as the first instead of waiting for its lock (measured: both block a change the judge fails,
+  except a stop that already follows a block, which says FAIL STANDS); the first writes nothing
+  after it and says why. Nothing passes by it, inside the limit above.
   Where a same-user process removes the lock file at every attempt, a stop looks again every
   25 ms of its 3 s wait (in 0.11.1 and earlier it spent the 3 s of CPU). A hook killed between
   the lists it writes beside the state and the state itself leaves lists newer than the state,
   as in 0.11.0. When the state cannot be kept, a stop
   says so every time and the advice hook once, marked by an empty file beside the scratch
-  directory.
+  directory; the advice hook then gives no advice while it cannot record it. A stop that already
+  follows a block and cannot keep its state says FAIL STANDS instead of blocking again, whatever
+  the cause; since P5e that includes the refusals above and the errnos that are now a lock that
+  cannot be taken, where 0.11.1 wrote and blocked.
 - **Each directory of the hooks is a directory of its own.** `deep-diff-forge/` under the Git
   common directory and `deep-diff-forge/hooks` in the state directory are made with mode
   0700; when a symbolic link or a file stands at either the hook does not run and says so. A
@@ -1355,7 +1374,9 @@ says when it closed:
   file joins the list of deliberate same-user acts, as does the project's lock file
   (`project.lock`: made a directory, a FIFO or a link, every stop that the policy would pass says
   UNJUDGED with the cause, never a pass, and so on a file system without file locks; `agent
-  doctor`'s link `policy_accepted` says not ready and why, where 0.11.1 said "ready"): writing the policy record (an acceptance record written by
+  doctor`'s link `policy_accepted` says not ready and why, where 0.11.1 said "ready"; it looks at
+  what stands at that name, and a lock file that is not there yet is not tested for whether a stop
+  could make it): writing the policy record (an acceptance record written by
   hand that applies takes effect as one the command appended), removing it (the policy of
   the ledger's first record is accepted again, which is never below 0.11.0, since the policy at
   the session's base is still judged by), or truncating it inside a record (the cut line is

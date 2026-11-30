@@ -696,9 +696,11 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `policy_accepted` (the accepted policy and what supplied it, the bound policy name, and every
   acceptance record that does not apply or line passed over, with why; ready where an accepted
   policy exists and nothing of the record was ignored, or where the project has no record yet,
-  and only where a stop can take the project lock `deep-diff-forge/project.lock`: a directory,
-  a FIFO or a link there, or a file system without file locks, is not ready, "every stop here
-  that the policy would pass is UNJUDGED: …"),
+  and only where what stands at the project lock's name `deep-diff-forge/project.lock` does not
+  keep a stop from it: a directory, a FIFO or a link there, a regular file a stop cannot open
+  read and write, or a file system without file locks, is not ready, "every stop here that the
+  policy would pass is UNJUDGED: …"; nothing there is ready, and whether a stop could make the
+  file is not tested),
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
   `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time
@@ -1249,13 +1251,31 @@ Stated limits, which the judge on the pull request covers:
   directory can be made, the hooks run as they did without one: two that overlap can each
   write what the other did not see, and a commit is then judged again or a failure blocks
   again; nothing becomes a pass by it. Any other refusal of `flock` is a lock that cannot be
-  taken: the stop judges without the state, writes none, and says so with the errno. Where
+  taken: the stop judges with the state it read, writes none, and says so with the errno. Where
   the lock file is removed while a stop holds it (a cleanup, another process), a second stop
-  of the session takes a lock on a new file and runs at the same time; a hook writes the state
-  only while the lock file's name still names the lock it holds and only over the state it
-  read (in the state directory's write turn, a `flock` on the directory, which every hook
-  takes for its writes), so the first one writes nothing then and says "its state could not
-  be saved: the session's lock file in … was removed or replaced while this hook held it".
+  of the session takes a lock on a new file and runs at the same time. A hook writes the state
+  in the state directory's write turn (a `flock` on the directory, which every hook takes for
+  its writes; it waits a second at most, or what is left of the hook's time, but never under a
+  tenth of a second, so that a stop past its time still has its turn after another hook's
+  write), only if at its look under that turn the lock file's name names the lock it holds, and
+  only over the state it read: the first stop then writes nothing and says "its state could not
+  be saved: the session's lock file in … was removed or replaced while this hook held it". The
+  look is one moment: a removal undone before it (the same file put back at the name), or a
+  change of the name after it, is not seen; that hook is then the one writer and the other
+  writes nothing. Where the session's lock file can be locked and the state directory cannot (a
+  directory lock refused with EBADF, as over NFS, or with an answer of a file system without
+  locks) there is no write turn: the look and the comparison narrow the race and do not close
+  it, and two saves can overlap (not measured on a real NFS). The state file removed alone
+  while a stop holds the lock is written again by that stop, as before. A stop that cannot save
+  its state at a stop that already follows a block says FAIL STANDS instead of blocking again,
+  as for every state that cannot be kept; since P5e that includes these refusals and the errnos
+  that are now a lock that cannot be taken, where 0.11.1 wrote and blocked. An advice hook whose
+  save is refused (the lock cannot be taken, the name no longer names its lock, another hook
+  kept the state since it read it, the write turn not free within its wait) gives no advice
+  and says once in the session that what it found could not be recorded ("no advice was given:
+  the change was read, and what was found could not be recorded: …"), where 0.11.1 gave the
+  advice; it waits for the write turn within its own time. An advice hook that cannot have the
+  session's lock in a third of a second writes nothing and says nothing, as before.
 - An entry made with `git add -N` is no staged content; it is in the uncommitted change.
 - A session with only commits the judge cannot judge, and nothing else that gets a
   verdict, asks about up to three of them at a stop and then about the judge's probe: the
@@ -1448,10 +1468,13 @@ Stated limits, which the judge on the pull request covers:
     their write, an advice hook reads again under the lock, and every write reads the file
     once more before its lists, in the state directory's write turn, and again just before
     the state is moved into place, and is abandoned (said as a state that could not be kept)
-    when the file is then newer, or is then not the state this hook read ("another hook kept
-    this session's state in … after this hook read it; nothing was written").
+    when the file is then newer, or is then another state than the one this hook read
+    ("another hook kept this session's state in … after this hook read it; nothing was
+    written"), or no state ("… is no longer the state this hook read (…); nothing was
+    written"); nothing there, where the hook read a state, is written again.
     **Stated limit:** where file locks do not keep two hooks of a session apart (a file
-    system with none, or a build that takes none; 0.11.1 and earlier take no write turn), a
+    system with none, a state directory that gives no write turn, or a build that takes none;
+    0.11.1 and earlier take no write turn), a
     newer build that writes between those
     reads and this hook's writes is not seen, and its state or the lists beside it are
     replaced: the reads narrow that race and do not close it.
@@ -1541,7 +1564,7 @@ recorded with the class their kept words say; a reason kept with no words this b
 | `pass` | nothing, or a note | never |
 | `fail.new` | block | once for each failing line |
 | `fail.stands` | FAIL STANDS | never |
-| `fail.unsaved_continuing` | FAIL STANDS (the hook cannot keep its own record) | never |
+| `fail.unsaved_continuing` | FAIL STANDS (this stop could not save its record) | never |
 | `hold.rule` | HOLD | never |
 | `hold.claims_unverified` | HOLD | never |
 | `hold.notes` | HOLD | never |

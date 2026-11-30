@@ -8,27 +8,43 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Security
 
-- **A hook whose session lock file was removed writes nothing over another hook's state**
-  (package P5e, the limit 0.11.1 stated). A cleanup that removes the hooks' lock files one by
-  one (`git clean -xfd` when a file of the hooks' directory is tracked, a `find … -delete`), or
-  another process of the user, let a second stop of the session take a lock on a new file and
-  write, and the first then wrote over it. A hook now writes a session's state only in the state
+- **A hook whose session lock file was found removed or replaced writes nothing over another
+  hook's state** (package P5e, the limit 0.11.1 stated). A cleanup that removes the hooks' lock
+  files one by one (`git clean -xfd` when a file of the hooks' directory is tracked, a
+  `find … -delete`), or another process of the user, let a second stop of the session take a lock
+  on a new file and write, and the first then wrote over it. Where the session's lock file and
+  the state directory can be locked, a hook now writes a session's state only in the state
   directory's write turn (a `flock` on the directory itself, held for its last look and its
-  writes), only while the lock file's name still names the lock it holds, and only over the state
-  it read; otherwise it writes nothing and says why. A hook's end removes only its own lock file.
-  Two stops can still judge at the same time after such a removal (one more run of the judge):
-  no lock that lives in a name can prevent that. No pass was possible by it before, nor now.
+  writes), only if at that look the lock file's name names the lock it holds, and only over the
+  state it read; otherwise it writes nothing and says why. Under the turn two hooks' writes do
+  not interleave and none writes over a state it did not read. The look is one moment: a removal
+  undone before it, or a change of the name after it, is not seen (that hook is then the one
+  writer). Where the directory gives no lock (EBADF, as over NFS, or a file system without locks)
+  there is no turn, and two saves can overlap. A hook's end removes its lock file only where the
+  name names its own at a look before the removal (best effort). The state file removed alone
+  during a stop is written again, as before. Two stops can still judge at the same time after
+  such a removal (one more run of the judge): no lock that lives in a name can prevent that. No
+  pass was possible by it before, nor now.
 - **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
   Only ENOLCK, EOPNOTSUPP and ENOSYS (and ENOTSUP on macOS) are; the hook then writes without
   the lock as before. Any other answer is a lock that cannot be taken, said with its errno, and
-  the stop judges without the state. An interrupted `flock` is tried again within the wait.
+  the stop judges with the state it read and writes none. An interrupted `flock` is tried again
+  within the wait.
+- **Changed from 0.11.1: a hook that cannot save its state now gives FAIL STANDS or no advice
+  where 0.11.1 wrote.** In the cases above (the lock file found removed or replaced, another
+  hook's state since the read, the write turn not free within the hook's wait or refused with an
+  errno, and the errnos that are now a lock that cannot be taken) a stop that already follows a
+  block says FAIL STANDS, as for every state that cannot be kept, where 0.11.1 wrote and
+  blocked again; and an advice hook gives no advice and says once that what it found could not
+  be recorded, where 0.11.1 gave the advice. Its words no longer say the change was not read.
 - **A process that removes the session's lock file at every attempt no longer costs a stop its
   whole wait in CPU**: the look again after the lock file was found gone pauses, as every other
   look does.
 - **`agent doctor`'s link `policy_accepted` looks at the project lock.** Where a directory, a
-  FIFO or a link stands at `deep-diff-forge/project.lock`, or its file system has no file locks,
-  every stop that the policy would pass is UNJUDGED; the link said "ready" there and says not
-  ready now, with the cause.
+  FIFO or a link stands at `deep-diff-forge/project.lock`, a regular file there cannot be opened
+  read and write, or its file system has no file locks, every stop that the policy would pass is
+  UNJUDGED; the link said "ready" there and says not ready now, with the cause. A lock file that
+  is not there is ready, and whether a stop could make it is not tested.
 
 ## [0.11.1] - 2026-11-30
 
