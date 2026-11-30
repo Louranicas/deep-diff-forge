@@ -1403,30 +1403,54 @@ pub fn request(location: &SocketLocation, line: &str) -> std::io::Result<String>
             "request must be exactly one line",
         ));
     }
-    let mut stream = location.connect()?;
+    let stream = location.connect()?;
     settle_write_timeout(stream.set_write_timeout(Some(WRITE_TIMEOUT)))?;
+    converse(stream, line)
+}
+
+/// The kinds a write or a read on the daemon's connection fails with when the daemon has closed its
+/// end: a broken pipe, a reset (Linux, when it closed with bytes unread), or "not connected"
+/// (macOS, GitHub run 46416719514). Declared right after [`request`], whose exchange
+/// ([`converse`]) uses it: the CLI's contract test `broken_pipe_is_handled_only_by_the_refusal_door`
+/// lists `request` as this file's one site that may name the broken pipe, and reads a line as
+/// part of the nearest function before it.
+const CLOSED_BY_DAEMON: [std::io::ErrorKind; 3] = [
+    std::io::ErrorKind::BrokenPipe,
+    std::io::ErrorKind::ConnectionReset,
+    std::io::ErrorKind::NotConnected,
+];
+
+/// The exchange of [`request`] over a connected stream: send `line`, read the answer line (as the
+/// Python `SocketClient._converse` does).
+fn converse(mut stream: impl ReadDeadline + std::io::Write, line: &str) -> std::io::Result<String> {
     // A daemon that refuses a line early (its read budget is full) answers and closes before the
     // rest arrives, so the write breaks with the answer already waiting: read it, and report the
-    // broken write only when there is none. It breaks as a broken pipe, or as a reset when it was
-    // waiting with nothing sent as the daemon closed with bytes unread (Linux); before, a reset
-    // lost the answer (G-DAEMON-2).
+    // broken write only when there is none. It breaks as a broken pipe, as a reset when it was
+    // waiting with nothing sent as the daemon closed with bytes unread (Linux), or as "not
+    // connected" (macOS); before, a reset (G-DAEMON-2) and then "not connected" lost the answer.
     let sent = writeln!(stream, "{line}").and_then(|()| stream.flush());
     if let Err(err) = &sent
-        && !matches!(
-            err.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        )
+        && !CLOSED_BY_DAEMON.contains(&err.kind())
     {
         return Err(sent.unwrap_err());
     }
     let mut reader = BufReader::new(stream);
     let mut response = Vec::new();
-    let read = read_capped_line_deadline(
+    let read = match read_capped_line_deadline(
         &mut reader,
         &mut response,
         MAX_RESPONSE_BYTES,
         CLIENT_READ_TIMEOUT,
-    )?;
+    ) {
+        // After a broken write, a read that finds the daemon gone with nothing read is the same
+        // close seen again: the write's error, the first cause, is reported.
+        Err(err)
+            if sent.is_err() && response.is_empty() && CLOSED_BY_DAEMON.contains(&err.kind()) =>
+        {
+            return Err(sent.unwrap_err());
+        }
+        read => read?,
+    };
     if read == 0 {
         sent?;
         return Err(std::io::Error::new(
@@ -3878,11 +3902,90 @@ mod tests {
         ));
     }
 
-    /// G-DAEMON-2: a daemon that takes 16 bytes of a request, answers and closes with the rest
-    /// unread resets the connection. The line fills the client's send buffer, so the newline's
-    /// write waits with nothing sent and breaks as a reset (Linux), not a broken pipe; the answer
-    /// already waiting is still read. Before, only a broken pipe was tolerated and the call failed
-    /// with `ConnectionReset`.
+    /// What one call `converse` made on the client's end of a real connection returned.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        /// Bytes accepted, summed over consecutive successful writes.
+        Wrote(usize),
+        Flushed,
+        /// Bytes read, summed over consecutive successful reads (0 alone is end of file).
+        Read(usize),
+        /// The call, its error kind and its errno.
+        Failed(&'static str, std::io::ErrorKind, Option<i32>),
+    }
+
+    /// The client's end of a real connection, recording each call `converse` makes on it, so a
+    /// failing round says which call failed and how (write, flush, read, arming a read deadline).
+    struct Recorded {
+        stream: UnixStream,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<Call>>>,
+    }
+
+    impl Recorded {
+        fn note<T>(
+            &self,
+            call: &'static str,
+            outcome: &std::io::Result<T>,
+            ok: impl Fn(&T) -> Call,
+        ) {
+            let mut calls = self.calls.borrow_mut();
+            let next = match outcome {
+                Ok(value) => ok(value),
+                Err(err) => Call::Failed(call, err.kind(), err.raw_os_error()),
+            };
+            match (calls.last_mut(), next) {
+                (Some(Call::Wrote(sum)), Call::Wrote(more)) => *sum += more,
+                (Some(Call::Read(sum)), Call::Read(more)) if *sum > 0 && more > 0 => *sum += more,
+                _ => calls.push(next),
+            }
+        }
+    }
+
+    impl std::io::Write for Recorded {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let wrote = self.stream.write(buf);
+            self.note("write", &wrote, |n| Call::Wrote(*n));
+            wrote
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let flushed = self.stream.flush();
+            self.note("flush", &flushed, |()| Call::Flushed);
+            flushed
+        }
+    }
+
+    impl std::io::Read for Recorded {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.stream.read(buf);
+            self.note("read", &read, |n| Call::Read(*n));
+            read
+        }
+    }
+
+    impl ReadDeadline for Recorded {
+        fn set_read_deadline(&self, timeout: Duration) -> std::io::Result<()> {
+            let armed = self.stream.set_read_deadline(timeout);
+            if armed.is_err() {
+                self.note("set_read_timeout", &armed, |()| Call::Flushed);
+            }
+            armed
+        }
+    }
+
+    /// G-DAEMON-2, and its macOS form (GitHub run 46416719514): a daemon that takes 16 bytes of a
+    /// request, answers and closes with the rest unread. The line fills the client's send buffer,
+    /// so the newline's write waits with nothing sent and breaks: as a reset on Linux, as a broken
+    /// pipe or "not connected" elsewhere; the answer already waiting is still read. Before, only
+    /// a broken pipe was tolerated (a reset failed the call), then a reset; on macOS one run in
+    /// several broke as "not connected" and failed the call with the answer waiting.
+    ///
+    /// Ten rounds, so that one run is a measurement. Each round records every call the client
+    /// made (`Call`) and whether the daemon's write of its answer succeeded. One line goes to the
+    /// test's stderr past libtest's capture, also when the test passes, of the form
+    /// `S1-MEASURE broken-write: rounds 10 read 10 lost 0 other 0; write broke as
+    /// [ConnectionReset os 104 x10]`. A round is "lost" when the daemon wrote its answer without
+    /// error and the client still did not read it (the kernel dropped it: a stated limit, not a
+    /// client fault); "other" when the daemon itself failed. A failure prints every round.
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -3890,25 +3993,231 @@ mod tests {
     )]
     fn client_reads_the_answer_after_a_connection_reset() {
         use std::io::Read as _;
+        const ROUNDS: usize = 10;
         let answer = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"busy"}}"#;
         let (_parent, sock) = explicit_scratch("reset", 0o700);
         let listener = UnixListener::bind(&sock).expect("bind fake daemon");
+        let (done, daemon_said) = std::sync::mpsc::channel();
         let daemon = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            // Time for the client to fill its send buffer and wait on the newline's write.
-            thread::sleep(Duration::from_millis(200));
-            let mut first = [0_u8; 16];
-            stream
-                .read_exact(&mut first)
-                .expect("the request's first bytes");
-            let _ = writeln!(stream, "{answer}");
+            for _ in 0..ROUNDS {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // Time for the client to fill its send buffer and wait on the newline's write.
+                thread::sleep(Duration::from_millis(200));
+                let mut first = [0_u8; 16];
+                let took = stream.read_exact(&mut first).map_err(|e| e.kind());
+                let wrote = writeln!(stream, "{answer}").map_err(|e| e.kind());
+                drop(stream);
+                if done.send((took, wrote)).is_err() {
+                    return;
+                }
+            }
         });
         let (probe, _) = UnixStream::pair().expect("socketpair");
         let fill = rustix::net::sockopt::socket_send_buffer_size(&probe).expect("send buffer");
-        let got = request(&SocketLocation::at(sock), &"x".repeat(fill))
-            .expect("the answer waiting after the reset is read");
-        assert_eq!(got, answer);
-        joined(daemon).unwrap();
+        let line = "x".repeat(fill);
+        let mut rounds = Vec::new();
+        for _ in 0..ROUNDS {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            // As `request` does, through the same `converse`.
+            let got = SocketLocation::at(&sock).connect().and_then(|stream| {
+                settle_write_timeout(stream.set_write_timeout(Some(WRITE_TIMEOUT)))?;
+                converse(
+                    Recorded {
+                        stream,
+                        calls: std::rc::Rc::clone(&calls),
+                    },
+                    &line,
+                )
+            });
+            let daemon = daemon_said.recv_timeout(Duration::from_secs(10));
+            let outcome = match (&got, &daemon) {
+                (Ok(read), _) if read == answer => "read",
+                (Err(_), Ok((Ok(()), Ok(())))) => "lost",
+                _ => "other",
+            };
+            rounds.push((outcome, got, daemon, calls.take()));
+        }
+        let count = |what: &str| rounds.iter().filter(|round| round.0 == what).count();
+        let mut broke = std::collections::BTreeMap::new();
+        for (_, _, _, calls) in &rounds {
+            let first = calls.iter().find_map(|call| match call {
+                Call::Failed("write" | "flush", kind, errno) => {
+                    Some(format!("{kind:?} os {errno:?}"))
+                }
+                _ => None,
+            });
+            *broke
+                .entry(first.unwrap_or_else(|| "did not break".to_owned()))
+                .or_insert(0) += 1;
+        }
+        let broke = broke
+            .iter()
+            .map(|(how, n)| format!("{how} x{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Past the capture on purpose: the measurement is read from a passing run's log too.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "S1-MEASURE broken-write: rounds {ROUNDS} read {} lost {} other {}; write broke as [{broke}]\n",
+                count("read"),
+                count("lost"),
+                count("other")
+            )
+            .as_bytes(),
+        );
+        let detail = rounds
+            .iter()
+            .enumerate()
+            .map(|(i, (outcome, got, daemon, calls))| {
+                format!(
+                    "round {}: {outcome}; client {:?}; daemon (took 16 bytes, wrote its answer) {daemon:?}; client calls {calls:?}",
+                    i + 1,
+                    got.as_ref().map_err(|e| (e.kind(), e.raw_os_error(), e.to_string()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            count("read"),
+            ROUNDS,
+            "the answer waiting after a broken write was not read in every round:\n{detail}"
+        );
+        assert!(joined(daemon).is_ok(), "the fake daemon did not finish");
+    }
+
+    /// The client's view of a daemon that answered and closed early, without a socket: every
+    /// write fails as `write`, or succeeds when it is `None`; the reads hand out `answer` and then
+    /// end as `then` (end of file when `None`). `read` is set once anything is read.
+    struct Closed {
+        write: Option<std::io::ErrorKind>,
+        answer: std::io::Cursor<Vec<u8>>,
+        then: Option<std::io::ErrorKind>,
+        read: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write.map_or(Ok(buf.len()), |kind| {
+                Err(std::io::Error::new(kind, "the write broke"))
+            })
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Read for Closed {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read.set(true);
+            match self.answer.read(buf)? {
+                0 => self.then.map_or(Ok(0), |kind| {
+                    Err(std::io::Error::new(kind, "the read failed"))
+                }),
+                n => Ok(n),
+            }
+        }
+    }
+
+    impl ReadDeadline for Closed {
+        fn set_read_deadline(&self, _: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `converse` over a [`Closed`] stream: its answer and whether it read at all.
+    fn converse_closed(
+        write: Option<std::io::ErrorKind>,
+        answer: &str,
+        then: Option<std::io::ErrorKind>,
+    ) -> (Result<String, (std::io::ErrorKind, String)>, bool) {
+        let read = std::rc::Rc::new(std::cell::Cell::new(false));
+        let stream = Closed {
+            write,
+            answer: std::io::Cursor::new(answer.as_bytes().to_vec()),
+            then,
+            read: std::rc::Rc::clone(&read),
+        };
+        let got = converse(stream, r#"{"id":1,"method":"daemon.health"}"#)
+            .map_err(|err| (err.kind(), err.to_string()));
+        (got, read.get())
+    }
+
+    /// The rows of part A of lane S1 through the client's own exchange: a write broken as a
+    /// broken pipe, a reset or "not connected" reads the answer waiting; with none, the write's
+    /// own error is reported, also when the read then fails as a reset or "not connected" with
+    /// nothing read (the same close seen again).
+    #[test]
+    fn a_write_the_daemon_broke_reads_the_answer_waiting_or_reports_the_write() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+        let answer = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"busy"}}"#;
+        // Every row is run and every failing row named, so a plant shows all it breaks.
+        let mut failed = Vec::new();
+        for broke in [BrokenPipe, ConnectionReset, NotConnected] {
+            let (got, _) = converse_closed(Some(broke), &format!("{answer}\n"), None);
+            if got != Ok(answer.to_owned()) {
+                failed.push(format!(
+                    "a write broken as {broke:?} lost the answer waiting: {got:?}"
+                ));
+            }
+            for then in [None, Some(ConnectionReset), Some(NotConnected)] {
+                let (got, read) = converse_closed(Some(broke), "", then);
+                if !read || got != Err((broke, "the write broke".to_owned())) {
+                    failed.push(format!(
+                        "a write broken as {broke:?}, then a read that ended as {then:?} with \
+                         nothing read, did not report the write's own error: {got:?} (read: {read})"
+                    ));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The edges of those rows: a write that fails otherwise is reported at once, unread; a read
+    /// that fails after a whole write, after part of an answer, or by its deadline reports its
+    /// own error, as before lane S1.
+    #[test]
+    fn other_failures_of_the_exchange_report_their_own_error() {
+        use std::io::ErrorKind::{
+            BrokenPipe, ConnectionReset, NotConnected, Other, PermissionDenied, TimedOut,
+            UnexpectedEof,
+        };
+        for kind in [PermissionDenied, TimedOut, Other] {
+            let (got, read) = converse_closed(Some(kind), "{}\n", None);
+            assert_eq!(
+                (got, read),
+                (Err((kind, "the write broke".to_owned())), false),
+                "a write that failed as {kind:?} was not reported at once"
+            );
+        }
+        for then in [ConnectionReset, NotConnected] {
+            let (got, _) = converse_closed(None, "", Some(then));
+            assert_eq!(
+                got,
+                Err((then, "the read failed".to_owned())),
+                "after a whole write, a read that failed as {then:?} was not reported as itself"
+            );
+            let (got, _) = converse_closed(Some(BrokenPipe), r#"{"jsonrpc""#, Some(then));
+            assert_eq!(
+                got,
+                Err((then, "the read failed".to_owned())),
+                "a read that failed as {then:?} after part of an answer was not reported as itself"
+            );
+        }
+        let (got, _) = converse_closed(Some(BrokenPipe), "", Some(TimedOut));
+        assert_eq!(
+            got.map_err(|(kind, _)| kind),
+            Err(TimedOut),
+            "a read that timed out after a broken write was not reported as a timeout"
+        );
+        let (got, _) = converse_closed(None, "", None);
+        assert_eq!(
+            got.map_err(|(kind, _)| kind),
+            Err(UnexpectedEof),
+            "a daemon that closed without an answer after a whole write was not end of file"
+        );
     }
 
     /// A socket a daemon still listens on is never removed; one nothing listens on is.

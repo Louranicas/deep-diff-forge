@@ -6,6 +6,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A daemon's early answer is read when the client's write breaks as "not connected"**:
+  `deep_diff_forge_daemon::request` (the `daemon` commands, `doctor`, the TUI and the Rust SDK's
+  `Client`) and the Python `SocketClient` read the answer a daemon sent before it closed when the
+  write breaks as "not connected" (ENOTCONN, seen on GitHub's macOS runner), as they did for a
+  broken pipe or a reset, and report the broken write only when no answer came. A read that then
+  finds the daemon gone with nothing read reports the write's error, the first cause.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
