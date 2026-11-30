@@ -19,15 +19,15 @@ members = [
   "crates/deep-diff-forge-sdk",
   "crates/deep-diff-forge-testkit",
 ]
-resolver = "2"
+resolver = "3"
 exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.11.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Louranicas/deep-diff-forge"
-homepage = "https://github.com/Louranicas/deep-diff-forge"
+repository = "https://gitlab.com/lukeomahoney/deep-diff-forge"
+homepage = "https://gitlab.com/lukeomahoney/deep-diff-forge"
 rust-version = "1.88"
 keywords = ["diff", "code-review", "patch", "git", "tui"]
 categories = ["development-tools", "command-line-utilities"]
@@ -38,6 +38,8 @@ categories = ["development-tools", "command-line-utilities"]
 # block fails the build.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+non_ascii_idents = "forbid"
+text_direction_codepoint_in_literal = "forbid"
 
 # Clippy restriction lints that enforce panic-discipline in production code.
 # `unwrap_in_result` fires only when `.unwrap()`/`.expect()` appears in a function
@@ -51,6 +53,10 @@ panic_in_result_fn = "deny"
 # reviewed, and an expectation that stops firing fails the build, so it cannot go stale.
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+assertions_on_constants = "deny"
 
 # Internal crates are declared once here with paired path + version — the
 # publishable-workspace pattern (cargo-deny `wildcards = "deny"` requires a

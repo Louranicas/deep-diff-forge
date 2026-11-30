@@ -6,23 +6,21 @@ ranks the files by review risk, and never changes the patch it shows you.
 
 This crate builds the `deep-diff-forge` binary (version 0.11.1). It is a local,
 single-user tool for Linux and macOS
-([supported platforms](https://github.com/Louranicas/deep-diff-forge#supported-platforms)).
+([supported platforms](https://gitlab.com/lukeomahoney/deep-diff-forge#supported-platforms)).
 
 ## Install
 
 - **From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags):
   `cargo install deep-diff-forge-cli --locked`.
-- **Release binaries:** the [GitLab releases](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases),
-  the place of release from 0.8.4, ship `deep-diff-forge-<tag>-<target>.tar.gz` archives with
-  `.sha256` files; from 0.8.4 only for `x86_64-unknown-linux-gnu`, built on the owner's machine,
-  with a signed `SHA256SUMS`. The [GitHub releases](https://github.com/Louranicas/deep-diff-forge/releases)
-  mirror them from 0.8.4 and, up to v0.8.3 (2026-11-11 UTC), were built by `release.yml` for
-  `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` and `x86_64-apple-darwin`, and
-  `aarch64-unknown-linux-gnu` since v0.6.0.
+- **Release binaries:** the [GitLab releases](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases)
+  (with Gitea and Forgejo mirrors), the place of release from 0.8.4, ship
+  `deep-diff-forge-<tag>-<target>.tar.gz` archives with `.sha256` files; from 0.8.4 only for
+  `x86_64-unknown-linux-gnu`, built on the owner's machine, with a signed `SHA256SUMS` (and from
+  0.11.0 a signed `RELEASE-MANIFEST.json`).
 - **From source** (Rust 1.88 or newer):
 
   ```bash
-  git clone https://github.com/Louranicas/deep-diff-forge.git
+  git clone https://gitlab.com/lukeomahoney/deep-diff-forge.git
   cd deep-diff-forge
   CARGO_TARGET_DIR=target cargo build --release --locked -p deep-diff-forge-cli
   target/release/deep-diff-forge --version
@@ -102,11 +100,11 @@ subcommands were withdrawn; each is refused with exit 2 and names its replacemen
 
 - [Reference documents](https://gitlab.com/lukeomahoney/deep-diff-forge/-/tree/main/docs/reference): command
   reference, output schemas, diagnostics, agent hooks, MCP server, SDKs and the daemon.
-- [API and IPC](https://github.com/Louranicas/deep-diff-forge/blob/main/docs/API_AND_IPC.md):
+- [API and IPC](https://gitlab.com/lukeomahoney/deep-diff-forge/-/blob/main/docs/API_AND_IPC.md):
   JSON-RPC methods, MCP tools and socket rules.
-- [Algorithms and heuristics](https://github.com/Louranicas/deep-diff-forge/blob/main/docs/ALGORITHMS_AND_HEURISTICS.md):
+- [Algorithms and heuristics](https://gitlab.com/lukeomahoney/deep-diff-forge/-/blob/main/docs/ALGORITHMS_AND_HEURISTICS.md):
   parser conformance, dual-reader risk scoring, diagnostics paging, hooks and learning.
-- [Security](https://github.com/Louranicas/deep-diff-forge/blob/main/SECURITY.md):
+- [Security](https://gitlab.com/lukeomahoney/deep-diff-forge/-/blob/main/SECURITY.md):
   threat model and residual risks.
 
 This crate is the binary over the workspace's engine crates (`-core`, `-patch`,
