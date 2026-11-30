@@ -4834,26 +4834,47 @@ mod tests {
         assert!(found > 200, "{found} items found by the released reading");
     }
 
-    /// The forms 0.10.0 adds (DDF-2026-007): prefix, least run, and whether `-` is a body byte
-    /// (GitLab's bodies are letters, digits, `_` and `-`; GitHub's are letters, digits and `_`).
-    const ADDED_SECRETS: [(&str, usize, bool); 7] = [
-        ("glpat-", 20, true),
-        ("gldt-", 20, true),
-        ("glrt-", 20, true),
-        ("glptt-", 40, true),
-        ("glcbt-", 20, true),
-        ("gloas-", 64, true),
-        ("github_pat_", 82, false),
-    ];
+    /// The forms added after 0.8.3: 0.10.0 (`DDF-2026-007`, GitLab and fine-grained GitHub
+    /// tokens) and post-0.11.1 hardening (AWS STS `ASIA`, Google/Gemini `AIza`, Anthropic
+    /// `sk-ant-api03-`, OpenAI `sk-proj-`, PyPI `pypi-AgEI`, and `npm_`).
+    const ADDED_SECRETS: [SecretPrefix; 13] = {
+        const fn upper_digit(b: u8) -> bool {
+            b.is_ascii_uppercase() || b.is_ascii_digit()
+        }
+        const fn alnum(b: u8) -> bool {
+            b.is_ascii_alphanumeric()
+        }
+        const fn word(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_'
+        }
+        const fn gitlab(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+        }
+        [
+            ("glpat-", 20, gitlab),
+            ("gldt-", 20, gitlab),
+            ("glrt-", 20, gitlab),
+            ("glptt-", 40, gitlab),
+            ("glcbt-", 20, gitlab),
+            ("gloas-", 64, gitlab),
+            ("github_pat_", 82, word),
+            ("ASIA", 16, upper_digit),
+            ("AIza", 35, gitlab),
+            ("sk-ant-api03-", 40, gitlab),
+            ("sk-proj-", 40, gitlab),
+            ("pypi-AgEI", 40, gitlab),
+            ("npm_", 36, alnum),
+        ]
+    };
 
-    /// Whether `text` holds the added form `(prefix, min, dash)`, its run walked to the end.
-    fn added_secret(text: &str, (prefix, min, dash): (&str, usize, bool)) -> bool {
+    /// Whether `text` holds the added form `(prefix, min, ok)`, its run walked to the end.
+    fn added_secret(text: &str, (prefix, min, ok): SecretPrefix) -> bool {
         text.match_indices(prefix).any(|(i, _)| {
             let before = i.checked_sub(1).map(|j| text.as_bytes()[j]);
             let boundary = before.is_none_or(|b| !b.is_ascii_alphanumeric());
             let run = text.as_bytes()[i + prefix.len()..]
                 .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || (dash && **b == b'-'))
+                .take_while(|b| ok(**b))
                 .count();
             boundary && run >= min
         })
@@ -4894,7 +4915,7 @@ mod tests {
                     .any(|p| tail(p, 10, slack))
                 || tail("sk_live_", 16, alnum)
         }
-        const ATOMS: [&str; 25] = [
+        const ATOMS: [&str; 31] = [
             "AKIA",
             "ghp_",
             "ghr_",
@@ -4918,6 +4939,12 @@ mod tests {
             "glcbt-",
             "gloas-",
             "github_pat_",
+            "ASIA",
+            "AIza",
+            "sk-ant-api03-",
+            "sk-proj-",
+            "pypi-AgEI",
+            "npm_",
             "gl",
             "github",
         ];

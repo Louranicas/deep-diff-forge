@@ -6,6 +6,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Security
+
+- **System gitattributes isolation (`GIT_ATTR_NOSYSTEM=1`):** `deep_diff_forge_core::git::ENV_SET` now sets `GIT_ATTR_NOSYSTEM=1` on every child Git invocation so host-wide `/etc/gitattributes` cannot alter captured diffs (matching `forge-warden` and `judge_patch`).
+- **Expanded `secret_like` detection (18 -> 24 prefixes):** `deep-diff-forge-graph` now detects AWS STS temporary keys (`ASIA`), Google/Gemini API keys (`AIza`), Anthropic (`sk-ant-api03-`), OpenAI project (`sk-proj-`), PyPI (`pypi-AgEI`), and npm (`npm_`) tokens in linear `O(n)` time without copying token text into evidence.
+
+### Changed
+
+- **Edition 2024 `resolver = "3"`, tightened lint wall, and sovereign GitLab metadata:** upgraded workspace `resolver = "3"`, enabled `non_ascii_idents = "forbid"`, `text_direction_codepoint_in_literal = "forbid"`, `todo = "deny"`, `unimplemented = "deny"`, `dbg_macro = "deny"`, and `assertions_on_constants = "deny"` across workspace and `fuzz/`, and migrated `Cargo.toml`, `crates/deep-diff-forge-cli/README.md`, and `contract.rs` schema `$id` URIs to `https://gitlab.com/lukeomahoney/deep-diff-forge`.
+
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

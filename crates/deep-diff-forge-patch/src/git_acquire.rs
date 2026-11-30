@@ -1545,7 +1545,7 @@ mod runner_tests {
                 _ => break,
             }
         }
-        assert_eq!(seen.unwrap(), b"1");
+        assert_eq!(seen, Ok(b"1".to_vec()));
     }
 
     #[test]
