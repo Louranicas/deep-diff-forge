@@ -2573,6 +2573,28 @@ const THREAT_ROWS: [[&str; 9]; 12] = [
     ],
 ];
 
+/// The stated limits under that table, each item whole (its lines joined by one space), as the
+/// document must have them (review of C2 part one, Astra M4 and C2-CL-M3: only ids and rows were
+/// read, and a limit's prose could change unseen).
+const THREAT_LIMITS: [&str; 16] = [
+    "- **L2a** (row 2): files the repository's configuration names outside the root (`include.path`, `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are not in an answer, and they can influence it. Open until Git is confined.",
+    "- **L2b** (row 2): the static look refuses a link or a special file under the Git directory and the common directory, a `.git` that is a link, and a `reftable` (the enumerated layouts; \"Repository reads are opt-in\", below). Before it, the server's first Git process reads the repository's control files (`.git`, `HEAD`, `commondir`, `config` with its includes, `config.worktree`) through such a link; its answer is three directories, each checked. Layouts the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs` as links to a repository outside the root put its history in a range and a working-tree answer, and an `index` that is a link had a working-tree read refresh the file outside (measured).",
+    "- **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a file that also has a name outside the roots is read (measured).",
+    "- **L2d** (row 2): a working-tree read can have Git refresh the cached stat data of the repository's index, as a plain `git diff` does (\"Repository reads are opt-in\", below).",
+    "- **L3a** (row 3): a filter written into the repository's configuration after the server listed its filters runs (measured).",
+    "- **L3b** (row 3): a checked path replaced by a link during a call is read, the answer naming the path under the root (measured).",
+    "- **L4a** (row 4): the roots are the only grant: any client of the server reads every change under them.",
+    "- **L4b** (row 4): over stdio a request has no deadline of its own; each Git call of a `review_change` has 30 s.",
+    "- **L5a** (row 5): a confined agent that can write under a root can use rows 2 and 3 to have the server read or run what the agent itself cannot.",
+    "- **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git.",
+    "- **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on what stands there.",
+    "- **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory, where a writer of that directory can add a filter to its configuration.",
+    "- **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can have its filter run by the hook's Git.",
+    "- **L7a** (row 7): an agent that runs as the user can edit everything the hooks read and keep; the hooks guard against honest mistakes (\"Not a boundary\", under Agent hooks).",
+    "- **L8a** (row 8): another process of the same user is not isolated from the daemon, the hooks, their state or the repository.",
+    "- **L12a** (row 12): a program that decodes the JSON strings must make them safe to show.",
+];
+
 /// Lane C2 of 0.11.2 (C2.5): `SECURITY.md`'s table of deployments and adversaries is held word for
 /// word, every row of it read (not a prefix); each stated limit under it (`- **L<id>** (row <n>):`)
 /// is named in the "Ways out" cell of the row it names, every limit a cell names is listed, and
@@ -2602,6 +2624,24 @@ fn the_threat_table_is_held_word_for_word() {
         })
         .collect();
     assert!(limits.len() >= 10, "{limits:?}");
+    let whole: Vec<String> = list
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with("- **L") || line.starts_with("  "))
+        .fold(Vec::new(), |mut items: Vec<String>, line| {
+            if line.starts_with("- **L") {
+                items.push(line.trim().to_owned());
+            } else if let Some(last) = items.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+            items
+        });
+    assert_eq!(
+        whole,
+        THREAT_LIMITS.map(str::to_owned).to_vec(),
+        "a stated limit of SECURITY.md is not the one the contract holds"
+    );
     let named = |cell: &str| -> Vec<String> {
         cell.split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|word| {
