@@ -12,11 +12,12 @@
 # `skipped: <why>` of its output, which its PASS line carries. check_glibc_floor.sh is not a step
 # of its own: the test step runs it on the test binary (crate_edges.rs), the release-script
 # self-test on the release binary.
-# Two modes. Per commit (the default) the release-script self-test runs only when a file it
+# Two modes. Per commit (the default) the test step runs the generated differential's 8 fixed
+# seeds (scripts/test_step.sh), and the release-script self-test runs only when a file it
 # exercises differs from the last release tag (release_self_test_why, below); a step not run is a
 # line `SKIP <name>`, recorded as SKIP in the receipt and counted apart from PASS and FAIL in the
-# line `steps passed: …`. DDF_GATE_FULL=1, which the owner's release tool sets, runs every step.
-# The gate's second line says which mode ran.
+# line `steps passed: …`. DDF_GATE_FULL=1, which the owner's release tool sets, runs every step
+# in full (the differential's seeds 1 to 64). The gate's second line says which mode ran.
 # The test step runs under a temp directory as long and as indirect as macOS's (P3 of 0.11.1), made
 # by scripts/long_tmpdir.sh in the gate's scratch directory: under /tmp the product's bounds met no
 # long path, and tests that fail on macOS passed here. The other steps keep the gate's TMPDIR.
@@ -185,8 +186,8 @@ def main():
             if "env!(" in added:
                 hits.append(path + " (an added line with env!)")
     if hits:
-        run(f"{', '.join(hits)} differ from {tag}")
-    print(f"no file it exercises differs from {tag}; DDF_GATE_FULL=1 runs it")
+        run(f"{', '.join(hits)} changed since {tag}")
+    print(f"no file it exercises changed since {tag}; DDF_GATE_FULL=1 runs it")
     sys.exit(3)
 
 
@@ -206,9 +207,9 @@ skip_step() {
 }
 echo "gate on $(git rev-parse HEAD 2>/dev/null || echo unknown)$(git status --porcelain 2>/dev/null | grep -q . && echo ' (uncommitted changes)')"
 if [ "${DDF_GATE_FULL:-}" = 1 ]; then
-  echo "gate mode: full (DDF_GATE_FULL=1): the release-script self-test runs"
+  echo "gate mode: full (DDF_GATE_FULL=1): the generated differential's seeds 1 to 64 and the release-script self-test run"
 else
-  echo "gate mode: per commit (DDF_GATE_FULL=1 runs the release set): the release-script self-test only when a file it exercises differs from the last release tag"
+  echo "gate mode: per commit (DDF_GATE_FULL=1 runs the release set): the generated differential's 8 fixed seeds; the release-script self-test only when a file it exercises changed since the last release tag"
 fi
 step "gitleaks (pinned release, checksum-verified)" "$gitleaks" git --no-banner --redact --exit-code 1 .
 step "check on Rust 1.88" cargo +1.88.0 check --workspace --all-targets --locked

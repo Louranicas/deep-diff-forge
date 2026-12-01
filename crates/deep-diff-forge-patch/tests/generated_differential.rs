@@ -15,9 +15,10 @@
 //! names), and when DDF refuses a patch made of Git's own sections on distinct paths with no
 //! move. It counts and prints the patches Git applies and DDF refuses.
 //!
-//! The seeds are fixed. `DDF_DIFFERENTIAL_SEEDS=N` runs seeds 1 to N instead (a campaign:
+//! The seeds are fixed ([`SEEDS`]). `DDF_DIFFERENTIAL_SEEDS=N` runs seeds 1 to N instead: the
+//! gate's release mode runs 64 (`DDF_GATE_FULL=1`, `scripts/test_step.sh`), and a campaign more:
 //! `DDF_DIFFERENTIAL_SEEDS=2000 cargo test -p deep-diff-forge-patch --test generated_differential
-//! -- --nocapture`).
+//! -- --nocapture`.
 #![cfg(unix)]
 #![expect(
     clippy::disallowed_methods,
@@ -30,8 +31,14 @@ use deep_diff_forge_patch::{ParseOptions, PatchParseError, decode, parse_decoded
 use std::collections::BTreeMap;
 use support::{Repo, Tree, agree, regular, reviewed_tree};
 
-/// The seeds the gate runs, and the patches made from each.
-const SEEDS: u64 = 64;
+/// The seeds the gate runs on every commit, and the patches made from each. Seed `s` runs on
+/// thread `s % THREADS` (odd threads: SHA-256 repositories). 8, 10, 16 and 24 are every seed the
+/// repository records as the first failure of a planted parser change (0.10.0's notes); 11, 13,
+/// 23 and 41, on the SHA-256 threads, give each parser plant of lane S3a a second seed, measured on
+/// seeds 1 to 64 at `608f15b0`: `Files … differ` as text (13, 24), a bare header's name carried
+/// over (all 64), `new mode` after `new file mode` (2, 11, 41, 56), a binary marker's carriage
+/// return (4, 8, 23, 28, 35, 40, 42). Seeds 1 to 64 run at the release.
+const SEEDS: [u64; 8] = [8, 10, 11, 13, 16, 23, 24, 41];
 const PER_SEED: usize = 375;
 /// Threads, each with its own repository.
 const THREADS: u64 = 8;
@@ -689,7 +696,7 @@ fn every_shape_is_applied_as_reviewed(shapes: &BTreeMap<&str, usize>) {
 fn every_generated_patch_ddf_reads_is_applied_by_git_as_reviewed() {
     let seeds: Vec<u64> = match std::env::var("DDF_DIFFERENTIAL_SEEDS") {
         Ok(n) => (1..=n.parse::<u64>().expect("DDF_DIFFERENTIAL_SEEDS is a count")).collect(),
-        Err(_) => (1..=SEEDS).collect(),
+        Err(_) => SEEDS.to_vec(),
     };
     let started = std::time::Instant::now();
     let tallies: Vec<Tally> = std::thread::scope(|scope| {

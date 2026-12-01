@@ -30,7 +30,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   configuration beyond the version and the dev and test profiles, an added `env!` line in a
   crate's source), and always with `DDF_GATE_FULL=1`, which the owner's release tool sets; no
   reachable tag runs it. A step not run is a `SKIP` line with its reason, recorded as `SKIP` in
-  the receipt and counted apart in a new line before `steps failed:`, which keeps its form.
+  the receipt and counted apart in a new line before `steps failed:`, which keeps its form. The
+  generated differential runs 8 fixed seeds per commit (`scripts/test_step.sh`; 10.8 s against
+  51 to 70 s for seeds 1 to 64 here): every seed the repository records as a first failure (8,
+  10, 16, 24) and four more, so that each parser plant of lane S3a fails on at least two of them;
+  `DDF_GATE_FULL=1` runs seeds 1 to 64, and the test step's `skipped:` names the 56 it left out.
 
 ### Security
 

@@ -59,7 +59,9 @@ Across the tree:
   and in every gate with `DDF_GATE_FULL=1`, which the owner's release tool sets; the gate's second
   line names the mode. A step not run is a line `SKIP <name>` with its reason, counted apart from
   passed and failed steps in the line before `steps failed:` (for example
-  `steps passed: 35, skipped: 1 (release-script self-test), failed: 0`). Four steps run only there; they are listed as
+  `steps passed: 35, skipped: 1 (release-script self-test), failed: 0`). Per commit the test step
+  runs the generated differential's 8 fixed seeds instead of seeds 1 to 64 (`DDF_GATE_FULL=1`
+  runs all 64) and names the 56 it left out in its `skipped:`. Four steps run only there; they are listed as
   `LOCAL_ONLY` in `crates/deep-diff-forge-cli/tests/ci_replica.rs`, since GitHub's workflow is a
   mirror and is not changed for them (every step is a `ci.yml` step or a member of the list, and
   every member is a step): the **release-script self-test** (`scripts/test_release_local.sh`: a
