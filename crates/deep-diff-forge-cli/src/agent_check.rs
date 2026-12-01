@@ -145,7 +145,7 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
     let same_inputs = differs.is_empty();
     let tips = lists
         .as_ref()
-        .and_then(|(tips, _, _)| tips.as_ref().ok())
+        .and_then(|seen: &Lists| seen.tips.as_ref().ok())
         .map(Vec::as_slice);
     let range = crate::flag_value(args, "--range");
     let checked = match crate::hook_run::check_units(
@@ -173,9 +173,19 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         })
         .collect();
     // The units a stop of the session answers for that were not judged here.
-    if let Some((Err(why), _, _)) = &lists {
+    if let Some(Lists { tips: Err(why), .. }) = &lists {
         differs.push(format!(
             "a stop of this session tells none of its commits from the others, so it judges none ({})",
+            display_safe(why)
+        ));
+    }
+    if let Some(Lists {
+        unusable: Some(why),
+        ..
+    }) = &lists
+    {
+        differs.push(format!(
+            "a stop of this session cannot use its state ({}): it judges as a stateless stop does (the working tree, and the commits the project's ledger has no verdict for), which this check does not",
             display_safe(why)
         ));
     }
@@ -200,31 +210,39 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
             checked.session_commits.as_deref(),
             &bench,
         ));
-        // (release 0.11.1: a stop also judges under the project's accepted policy)
+        // (release 0.11.1: a stop also judges under the project's accepted policy; and what a stop
+        // reads of the project first: the project lock, the edge of a shallow clone)
+        let commits: Vec<String> = checked
+            .units
+            .iter()
+            .filter_map(|(_, id, _, _)| id.clone())
+            .collect();
         differs.extend(crate::hook_run::accepted_differs(
             &top,
             &checked.base,
             &bench,
+            &commits,
         ));
     }
-    // (an earlier stop's answer stands at a stop: one that is not a pass, for a unit passed here)
-    if let Some((_, _, stood)) = &lists {
+    // (an earlier stop's answer that is not a pass, for a unit passed here: a final one is reported
+    // as it was; a no-verdict is asked about again only in its turn)
+    if let Some(seen) = &lists {
         let stands = checked
             .units
             .iter()
             .filter(|(_, id, judged, _)| {
-                *judged == Judged::Pass && id.as_ref().is_some_and(|id| stood.contains(id))
+                *judged == Judged::Pass && id.as_ref().is_some_and(|id| seen.not_pass.contains(id))
             })
             .count();
         if stands > 0 {
-            differs.push(format!("{stands} of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass: a stop reports that answer and does not ask the judge again"));
+            differs.push(format!("{stands} of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass (a hold, a fail, a final UNJUDGED, or no verdict yet): a stop reports a final answer without asking the judge again, and asks about a commit with no verdict again only in its turn, so it can be UNJUDGED at the next stop"));
         }
     }
     if checked.linked {
         differs.push("the project has linked working trees: a stop from inside one also judges that tree's changes, which this check does not".to_owned());
     }
     let whole = same_inputs && differs.is_empty() && session.is_some();
-    let answered = lists.as_ref().map(|(_, answered, _)| answered.as_slice());
+    let answered = lists.as_ref().map(|seen| seen.answered.as_slice());
     doc["stop"]["same_inputs"] = json!(same_inputs);
     doc["stop"]["whole_answer"] = json!(whole);
     doc["stop"]["said"] = json!(if whole { EQUAL } else { NOT_WHOLE });
@@ -261,29 +279,27 @@ fn may_differ(checked: &crate::hook_run::Checked, answered: Option<&[String]>) -
         .filter(|(_, id, _, _)| id.as_ref().is_some_and(recorded))
         .count();
     if known > 0 {
-        said.push(format!("{known} of these commits have an answer an earlier stop recorded: the stop reports that answer and does not ask the judge again"));
+        said.push(format!("{known} of these commits have an answer an earlier stop recorded: a final answer is reported as it was, without asking the judge again; a commit with no verdict yet is asked about again in its turn and can be UNJUDGED at this stop"));
     }
     said.push("a stop has 45 seconds for all it does and 30 for one run of the judge, keeps time back for what it asks after, and judges in its own order: what it does not reach is UNJUDGED at that stop".to_owned());
     said
 }
 
+/// What the check reads of a session's state besides its project and base.
+struct Lists {
+    /// The commits that were there when the session began, or why they cannot be read.
+    tips: Result<Vec<String>, String>,
+    /// The session's commits that have an answer an earlier stop recorded.
+    answered: Vec<String>,
+    /// Those of them whose answer is not a pass.
+    not_pass: Vec<String>,
+    /// Why a stop cannot use the session's state, if it cannot.
+    unusable: Option<String>,
+}
+
 /// The session's project, the base it recorded and where that base is from, read from the
 /// session's state without writing it ([`crate::hook_run::session_seen`]).
-#[expect(
-    clippy::type_complexity,
-    reason = "the project, the base, and the session's three lists (its first commits, its answered commits, and those answered with no pass)"
-)]
-fn from_session(
-    id: &str,
-    doc: &mut Value,
-) -> Result<
-    (
-        std::path::PathBuf,
-        String,
-        (Result<Vec<String>, String>, Vec<String>, Vec<String>),
-    ),
-    String,
-> {
+fn from_session(id: &str, doc: &mut Value) -> Result<(std::path::PathBuf, String, Lists), String> {
     let seen = crate::hook_run::session_seen(id)
         .map_err(|why| format!("the session {}: {why}", display_safe(id)))?;
     // (a base its first hook recorded is the stop's base all the same)
@@ -302,11 +318,13 @@ fn from_session(
             hook::shown_path(&seen.top.to_string_lossy())
         ));
     }
-    Ok((
-        top,
-        base,
-        (seen.tips, seen.answered, seen.answered_not_pass),
-    ))
+    let lists = Lists {
+        tips: seen.tips,
+        answered: seen.answered,
+        not_pass: seen.answered_not_pass,
+        unusable: seen.unusable,
+    };
+    Ok((top, base, lists))
 }
 
 fn unjudged(mut doc: Value, differs: &[String], why: &str) -> Value {
