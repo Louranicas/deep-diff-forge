@@ -275,7 +275,7 @@ pub(crate) struct Runner<'a> {
 /// ran during working-tree acquisition, so reviewing a repository someone handed you ran their
 /// code (bug hunt 2026-10-28, H2-01). The entries are numbered from `first`, after the caller's
 /// own (see [`caller_config_count`]), so they add to the caller's configuration, not replace it.
-fn neutral_filters(
+pub(crate) fn neutral_filters(
     names: &[Vec<u8>],
     first: usize,
 ) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
@@ -391,7 +391,7 @@ pub(crate) fn repository_filters_off(
 /// The filter names, as raw bytes, in `git config --list --show-scope --null --name-only` output
 /// (`<scope>\0<key>\0` pairs; filter keys are `filter.<name>.<key>`) that any unprotected scope
 /// defines. Keys outside `filter.` are skipped.
-fn unprotected_filter_names(listing: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn unprotected_filter_names(listing: &[u8]) -> Vec<Vec<u8>> {
     let mut names: Vec<Vec<u8>> = Vec::new();
     let mut records = listing.split(|&b| b == 0);
     while let (Some(scope), Some(record)) = (records.next(), records.next()) {

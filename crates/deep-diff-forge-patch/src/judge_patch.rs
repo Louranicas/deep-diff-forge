@@ -46,7 +46,10 @@
 //! (`core.autocrlf`, `core.fileMode=false`, a filter), this tree is the working tree's bytes
 //! and modes, not that commit's.
 
-use crate::git_acquire::{Runner, deadline_after, path_from_bytes, repository_filters_off};
+use crate::git_acquire::{
+    Runner, deadline_after, neutral_filters, path_from_bytes, repository_filters_off,
+    unprotected_filter_names,
+};
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -232,6 +235,8 @@ struct Source {
     /// The user's own ignore file (`core.excludesFile` in the user's configuration), when it is
     /// set to an absolute path.
     user_excludes: Option<std::path::PathBuf>,
+    /// The filters the checked-out submodules' own configuration defines ([`submodule_filters`]).
+    submodule_filters: Vec<Vec<u8>>,
 }
 
 /// Git's answer to `args`, a path on one line, without its newline.
@@ -347,6 +352,7 @@ fn source(
         Err(other) => return Err(other.into()),
     };
     Ok(Source {
+        submodule_filters: submodule_filters(&root, options, deadline)?,
         root,
         base,
         store: store(&inside)?,
@@ -428,17 +434,14 @@ fn empty_repository(
 /// The environment of the commands that stage the working tree: the scratch repository as the
 /// Git directory, the reviewed repository's top level as the work tree, and no configuration.
 /// The system's and the user's files are off ([`ISOLATED`]), so no filter either defines
-/// exists; the user's attributes file is off; Git does not enter a submodule to see whether it
-/// is dirty; and the one value kept is the user's own ignore file, passed by hand.
-fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
-    // `diff.ignoreSubmodules=dirty`: `git add --all` asks whether each submodule is dirty by
-    // running `git status` inside it, under the submodule's own configuration, which ran its
-    // clean filter (lane C2 of 0.11.2, C2.3; measured). The staged tree records a submodule's
-    // commit alone, so it is the same tree (measured: one tree id with and without).
-    let mut config = vec![
-        ("core.attributesFile", OsString::from("/dev/null")),
-        ("diff.ignoreSubmodules", OsString::from("dirty")),
-    ];
+/// exists; the user's attributes file is off; the filters each checked-out submodule's own
+/// configuration defines are off as well, for the `git status` Git runs inside a submodule
+/// ([`submodule_filters`]); and the one value kept is the user's own ignore file, passed by hand.
+fn staging_env(
+    from: &Source,
+    repository: &Path,
+) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
+    let mut config = vec![("core.attributesFile", OsString::from("/dev/null"))];
     if let Some(excludes) = &from.user_excludes {
         config.push(("core.excludesFile", excludes.clone().into_os_string()));
     }
@@ -451,12 +454,40 @@ fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
         env.push(pair(&format!("GIT_CONFIG_KEY_{at}"), *key));
         env.push(pair(&format!("GIT_CONFIG_VALUE_{at}"), value.clone()));
     }
-    env.push(pair("GIT_CONFIG_COUNT", config.len().to_string()));
+    // (numbered after them, with the `GIT_CONFIG_COUNT` of all)
+    env.extend(neutral_filters(&from.submodule_filters, config.len())?);
     env.extend([
         pair("GIT_DIR", repository.to_path_buf()),
         pair("GIT_WORK_TREE", from.root.clone()),
     ]);
-    env
+    Ok(env)
+}
+
+/// The filters the configuration of each checked-out submodule of the tree at `top`, at every
+/// depth, defines in a scope that is not protected, by name (lane C2 of 0.11.2, C2.3d). `git add
+/// --all` asks whether a submodule is dirty by running `git status` inside it under the
+/// submodule's own configuration (no option of `git add` and no configuration turns that off:
+/// it overrides `diff.ignoreSubmodules`), and that ran a submodule's clean filter (measured).
+/// The child Git is given the parent's command-scope configuration, so these names switched off
+/// in the staging's environment ([`staging_env`]) are off there too (measured: the canary ran
+/// once without and never with them, the staged tree the same). Nothing is asked where the tree
+/// has no `.gitmodules`.
+fn submodule_filters(
+    top: &Path,
+    options: &GitAcquireOptions,
+    deadline: std::time::Instant,
+) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+    if matches!(top.join(".gitmodules").try_exists(), Ok(false)) {
+        return Ok(Vec::new());
+    }
+    let mut look = SubmoduleLook {
+        options,
+        deadline,
+        left: SUBMODULES_CAP,
+    };
+    let mut names = Vec::new();
+    look.filters(top, 1, &mut names)?;
+    Ok(names)
 }
 
 /// The paths the repository's own index lists that the scratch index does not hold although the
@@ -493,7 +524,7 @@ fn working_tree(
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(from, repository),
+        config_env: staging_env(from, repository)?,
     };
     staging.run(
         "git read-tree",
@@ -916,7 +947,7 @@ pub fn staged_patch(
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(&from, &repository),
+        config_env: staging_env(&from, &repository)?,
     };
     staging.run_reading(
         "git update-index",
@@ -1528,12 +1559,51 @@ impl SubmoduleLook<'_> {
             .collect())
     }
 
-    /// Whether the submodule checked out at `dir` has changes that are not committed in it, or a
-    /// submodule of its own that has.
-    fn changed(&mut self, dir: &Path, depth: usize) -> Result<bool, GitAcquireError> {
-        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
-            return Ok(false);
+    /// The filter names of the submodules checked out under `top` (and of theirs), each defined
+    /// in a scope of the submodule's configuration that is not protected, added to `names`.
+    fn filters(
+        &mut self,
+        top: &Path,
+        depth: usize,
+        names: &mut Vec<Vec<u8>>,
+    ) -> Result<(), GitAcquireError> {
+        for path in self.gitlinks(top)? {
+            let dir = top.join(path_from_bytes(path));
+            if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+                continue;
+            }
+            self.counted(depth)?;
+            let listing = Runner {
+                options: self.options,
+                cwd: dir.clone(),
+                deadline: self.deadline,
+                config_env: Vec::new(),
+            }
+            .run(
+                "git config",
+                &[
+                    OsStr::new("config"),
+                    OsStr::new("--list"),
+                    OsStr::new("--includes"),
+                    OsStr::new("--show-scope"),
+                    OsStr::new("--null"),
+                    OsStr::new("--name-only"),
+                ],
+                &[0],
+                1024 * 1024,
+            )?;
+            for name in unprotected_filter_names(&listing) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            self.filters(&dir, depth + 1, names)?;
         }
+        Ok(())
+    }
+
+    /// One more submodule at `depth`, within [`SUBMODULES_CAP`] and [`SUBMODULE_DEPTH`].
+    fn counted(&mut self, depth: usize) -> Result<(), GitAcquireError> {
         self.left = self.left.checked_sub(1).ok_or_else(|| {
             refused("the project has more submodules than a hook looks into (256 at most)")
         })?;
@@ -1542,6 +1612,16 @@ impl SubmoduleLook<'_> {
                 "the project's submodules are nested deeper than a hook looks into (8 at most)",
             ));
         }
+        Ok(())
+    }
+
+    /// Whether the submodule checked out at `dir` has changes that are not committed in it, or a
+    /// submodule of its own that has.
+    fn changed(&mut self, dir: &Path, depth: usize) -> Result<bool, GitAcquireError> {
+        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+            return Ok(false);
+        }
+        self.counted(depth)?;
         let status = Runner {
             options: self.options,
             cwd: dir.to_path_buf(),
