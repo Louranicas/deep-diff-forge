@@ -467,6 +467,19 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `.gitattributes` file in the working tree does convert content, and is itself in the
   patch. Where configuration would make a commit differ (`core.autocrlf`,
   `core.fileMode=false`, a filter), the judged tree is the working tree's bytes and modes.
+  So a filter driver's files are judged as changed (stated; changed by PRD5 in 0.12.0): in a
+  repository whose `.gitattributes` names a clean/smudge filter driver (Git LFS, git-crypt), the
+  patch a stop and `agent check` give the judge holds each untouched file of that driver as a
+  change from its committed blob (the cleaned form: an LFS pointer, a ciphertext) to its
+  working-tree content (the smudged form: the large file, the plaintext) when another file of the
+  tree has changed, while plain `git status` and `git diff` report only that other file. It is
+  so whether the driver is defined in the repository's configuration or the user's (staging
+  reads neither). Measured with a rot13 driver and with Git LFS 3.8.1 on a clone of a local bare
+  repository: beside a one-line change, an untouched LFS file of 729 KB made a patch of 749 KB.
+  The judge then judges a change the user did not make, and with git-crypt it would be given the
+  plaintext (git-crypt itself was not measured). The patch lies in the scratch directory
+  `.git/deep-diff-forge/tmp-r<16 hex digits>` under the Git common directory while the stop or
+  the check runs, and is removed when it ends.
   Making the patch stages nothing in the repository: the index and the objects are in a
   scratch directory under the Git directory, removed afterwards. Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
@@ -716,10 +729,11 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   it has and says "stops will be judged" only when every one of them is ready, or when the
   only ones that are not are `policy_protects_itself` and `claims_verified`, which it then
   names as weak.
-- **`agent check` judges, on demand, the units a stop judges, with a stop's judge and
-  policy** (0.11.0). `deep-diff-forge agent check [--session ID | --base REV] [--range A..B]
-  [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` judges, in the stop's order
-  and each by the patch a stop makes for it: the uncommitted change of the working tree around
+- **`agent check` judges, on demand, the working-tree, staged and selected commit units the
+  check reconstructs, with a stop's judge and the policy at the session's base** (0.11.0).
+  `deep-diff-forge agent check [--session ID | --base REV] [--range A..B]
+  [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` judges, in a stop's order:
+  the uncommitted change of the working tree around
   the current directory against the commit its `HEAD` names; the staged change, when it is
   another change than the tree's; then each commit by its own patch, from its first parent, in
   bound mode where a stop's is (above):
@@ -756,28 +770,45 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   exits other than 0 or prints no rank document leaves `advice_only` null and says why in
   `advice_unread`: what is advice only is then not known, which is never an empty list.
   **What it says about a stop.** `stop.same_inputs` is `true` only with a session whose base
-  was read, a registered `Stop` hook that runs this binary by its own path and names a judge,
-  and no option that replaces its judge, policy or ranker directory. `stop.whole_answer` is
-  `true` only when, besides, every unit a stop of the session answers for was judged: the
-  session's commits could be told (its list of the commits there when it began was read), no
-  session commit was left out by `--range`, and the project has no linked working tree (a
-  stop from inside one also judges that tree). Only then does the answer end with "Equal to
-  the stop in its units and inputs: every unit a stop of this session answers for (the
-  uncommitted change, the staged change where it is another, and each commit of the session
-  by its own patch) was judged here with the stop's patch, the policy at the base the session
-  recorded, and the judge and rankers of the registered Stop hook. What the stop then decides
-  can still differ: the lines "The stop may differ" say where." Otherwise it ends with "This
-  is not the stop's whole answer: not every unit a stop of this session answers for was judged
-  here with the stop's inputs (the lines "Not as the stop" say what differs).", each
-  difference is in `stop.differences` and said as "Not as the stop: …", and with the same
-  inputs the text form says "Judged with what a stop of this session judges these units with:
-  …". Equal units and inputs are not an equal decision, and `stop.may_differ` lists, where
-  they apply: a failure blocks a stop once (what has blocked stands and does not block again;
-  the session's memory of it is not read); a commit an earlier stop answered is reported from
-  that answer and not asked again; and a stop's time (45 seconds in all, 30 for one run of
-  the judge, time kept back for what it asks after, its own order). Neither a stop nor a check
-  sees what Git does not list (the six ways in the limits below), and a judge whose verdict
-  changes between two runs on the same inputs can answer otherwise at the stop.
+  was read, a registered `Stop` hook that runs this binary (by its own path, or by an absolute
+  path that resolves to it; a program named by a bare word is compared as written) and names a
+  judge, and no option that replaces its judge, policy or ranker directory. `stop.whole_answer`
+  is `true` only when, besides, the check found none of the differences it tracks between itself
+  and a stop of the session: the session's commits could be told (its list of the commits there
+  when it began was read); no session commit was left out by `--range`; a stop judges no commit
+  by the project's frontier that the check does not; the project's accepted policy is the
+  policy at the session's base and can be read (from 0.11.1); and, from 0.11.2: no recognised
+  fault keeps a stop from the project lock (its name a directory, a link, a FIFO, or a file a
+  stop cannot open or lock) and no other process holds it when the check looks (a stop waits 3
+  seconds for it, then leaves what passes UNJUDGED; whether a stop could create a lock that is
+  not there is not tested); a stop can use the session's state (the state directory is the
+  user's own and the hooks' key is a usable key; otherwise a stop judges as a stateless stop
+  does); no commit that passes here has an answer an earlier stop of the session recorded that
+  is not a pass (a hold, a fail or a final UNJUDGED, reported as it was, or no verdict yet,
+  asked about again only in its turn); no commit judged here is at the edge of a shallow clone
+  (a stop gives it no verdict; a true root commit is no such commit); and the project has no
+  linked working tree (a stop from inside one also judges that tree). Then the answer ends with
+  "The check found no tracked difference between its units and inputs and those of a stop of
+  this session. The next stop can still decide differently." Otherwise it ends with "The check
+  could not establish that its units and inputs match a stop of this session. See the listed
+  differences.", each difference is in `stop.differences` and said as "Not as the stop: …", and
+  with the same inputs the text form says "Judged with what a stop of this session judges these
+  units with: …". The unit outcomes stand beside either sentence. No tracked difference is not
+  an equal decision, and `stop.may_differ` lists, where they apply: a failure blocks a stop once
+  (what has blocked stands and does not block again; the session's memory of it is not read); a
+  working-tree cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot
+  read, a hold whose only cause is a label the judge does not know), which the check answers
+  UNJUDGED or HOLD, can block the first stop of a turn that encounters it; if it first appears
+  on a stop already following a block, it waits for a fresh turn; a later turn's first stop
+  blocks again only when the cause's state has changed, at most three stops of the session, and
+  otherwise it is UNJUDGED, or HOLD for the label; a commit held only for such a label blocks the
+  stop that first judges it, and each further such commit can block a later stop (from 0.11.2);
+  a commit an earlier stop answered with a final answer is reported from that answer and not
+  asked again, and one with no verdict yet is asked about again in its turn and can be UNJUDGED
+  at that stop; and a stop's time (45 seconds in all, 30 for one run of the judge, time kept back
+  for what it asks after, its own order). Neither a stop nor a check sees what Git does not list
+  (the six ways in the limits below), and a judge whose verdict changes between two runs on the
+  same inputs can answer otherwise at the stop.
   **What a check writes.** With no judge it stages nothing and writes nothing (the answer is
   UNJUDGED with the reason). With a judge it writes one scratch directory,
   `.git/deep-diff-forge/tmp-r<16 hex digits>` under the repository's Git common directory,
@@ -799,10 +830,24 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   counted. Exit 0 with the document, 2 for a usage
   error. With `--require-pass` it exits 7 after the document when there is no unit (nothing
   to judge, or nothing could be judged: `refused: there is no unit to judge (--require-pass
-  no_unit)`) or when any unit is not a pass (`refused: N of M units did not pass
-  (--require-pass not_pass)`): a clean CI checkout is no pass. Without a session and without
-  `--range` a check judges no commits, so a CI job names its range (`--range origin/main..HEAD`
-  or the like) to cover them. The refusal is decided before
+  no_unit)`), when any unit is not a pass (`refused: N of M units did not pass
+  (--require-pass not_pass)`), and, from 0.11.2, when every unit passed but the check found a
+  difference it tracks between itself and a stop of the session (`stop.whole_answer` false:
+  `refused: N of N units passed here, but the check could not establish that a stop of this
+  session judges the same, for K reason(s), listed in stop.differences (--require-pass
+  not_pass)`; 0.11.1 exited 0 there). Exit 0 means that at least one unit was judged, every
+  unit passed, and the check found none of the differences it tracks between itself and a stop
+  of that session. It is not a promise of what the next stop decides: a stop's time, a judge
+  whose verdict changes, a change between the check and the stop, the directory the stop runs
+  in, and causes the check does not track remain. The ones known: whether a stop can create a
+  project lock that is not there; a listing of the commits a stop judges by the frontier, or of
+  the linked working trees, that fails and is read as none; a Stop hook other than the first in
+  the form `agent setup --hooks` prints (a second Stop hook, or one registered in settings the
+  check does not read, as an administrator's); and the directory the stop runs in (the Git
+  directory, a nested repository). A clean CI checkout is no pass, and without `--session`
+  `--require-pass` never exits 0: a CI job gates on `agent verify-branch BASE..HEAD` (what stops
+  decided), and `agent check` without a session is advice (its policy is read at `--base`, else
+  at `HEAD`, which the branch under review can change). The refusal is decided before
   the document is written, so a reader that has gone, or a full disk, still gets exit 7 and the
   reason.
 - **The project's ledger records what each stop decided** (0.11.0). Every stop that has a

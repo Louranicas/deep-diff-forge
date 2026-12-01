@@ -387,6 +387,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `diagnostics` (-32602), MCP's `review_change` the reverse. The Python package's install line
   names `@v0.11.1` in the reference and in `sdk/python/pyproject.toml` (they named `@v0.11.0`
   and `@v0.8.3`).
+- **`agent-hooks.md` says what `agent check` establishes** (lane C3's carried texts, register
+  KI-114): it judges the working-tree, staged and selected commit units the check
+  reconstructs, with a stop's judge and the policy at the session's base; `stop.whole_answer`
+  and the closing sentences list each tracked difference; exit 0 of `--require-pass` is not a
+  promise of what the next stop decides; without `--session` it never exits 0 and a CI job gates
+  on `agent verify-branch`. It said the check judged "the units a stop judges, with a stop's judge
+  and policy" and quoted the sentences lane C3 replaced.
+- **`agent-hooks.md` states what a filter driver does to a stop's patch** (register KI-063, the
+  statement; PRD5 changes the behaviour in 0.12.0): each untouched file of a clean/smudge driver
+  (Git LFS, git-crypt) is in the judge's patch as a change from its committed form to its
+  working-tree content when another file changed, while plain Git reports only that file
+  (measured with a rot13 driver and with Git LFS 3.8.1).
 
 ## [0.11.1] - 2026-11-30
 
