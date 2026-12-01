@@ -907,9 +907,9 @@ impl Look {
 /// Which submodules: the index's gitlinks (mode 160000, at any stage), listed by one `git
 /// ls-files --stage` of the whole index, run with the checked `GIT_DIR` and `GIT_WORK_TREE`
 /// (a listing over 64 MiB is refused). For each with a `<path>/.git` entry: that entry is a
-/// directory, a link (followed), or a regular file in the one form [`exact_name`] reads; the Git
+/// directory, a link (followed), or a regular file in the one form `exact_name` reads; the Git
 /// directory it names must satisfy `allowed` before anything in it is opened; its `commondir`,
-/// where there is one, must be a regular file [`exact_name`] reads and name a directory that
+/// where there is one, must be a regular file `exact_name` reads and name a directory that
 /// satisfies `allowed`; each is then walked as [`look_inside`] walks (no symbolic link, FIFO or
 /// device; nothing passed by name; no `reftable/tables.list`), unless it lies at or under a
 /// directory already walked. Anything else refuses. The entry and depth bounds hold per walked
