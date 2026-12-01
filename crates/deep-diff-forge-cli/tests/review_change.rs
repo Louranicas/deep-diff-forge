@@ -1440,6 +1440,68 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
     );
 }
 
+/// A repository under its own root whose index records `count` stage-0 gitlinks on long paths
+/// (16 components of 240 bytes each), each with an empty directory checked out where it lies:
+/// `git ls-files --stage` lists about 3,900 bytes per gitlink. Built with `update-index
+/// --index-info` (Vesper's fixture, review of part two round 2, M1).
+fn many_gitlinks(name: &str, count: usize) -> Dir {
+    use std::io::Write as _;
+    let r = repo(name);
+    git(&r.0, &["commit", "-qm", "staged"]);
+    let out = Command::new("git")
+        .current_dir(&r.0)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let prefix = vec!["x".repeat(240); 16].join("/");
+    let mut records = Vec::new();
+    for n in 0..count {
+        records.extend_from_slice(format!("160000 {id}\t{prefix}/m{n:05}").as_bytes());
+        records.push(0);
+    }
+    let mut child = Command::new("git")
+        .current_dir(&r.0)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&records).unwrap();
+    assert!(child.wait().unwrap().success());
+    git(&r.0, &["commit", "-qm", "many gitlinks"]);
+    let base = r.0.join(&prefix);
+    for n in 0..count {
+        std::fs::create_dir_all(base.join(format!("m{n:05}"))).unwrap();
+    }
+    r
+}
+
+/// Review of part two round 2, Vesper M1 (ruling 4 row 1): a working-tree read lists the whole
+/// index with C2.8's `git ls-files --stage`, whose output budget is 64 MiB. 18,000 long-path
+/// gitlinks (a listing just over the budget) are refused with the budget's words; 16,000 of the
+/// same shape (under it) are answered. 0.11.1 and part one answered both.
+#[test]
+fn a_working_tree_index_listing_over_64_mib_is_refused() {
+    let under = many_gitlinks("listing-under", 16_000);
+    let engine = allowing(&[&under.0]);
+    call(&engine, &json!({"repo": under.0, "selection": "working_tree"})).unwrap_or_else(|e| {
+        panic!("the under-budget listing was refused: {}", e.message)
+    });
+    drop(under);
+    let over = many_gitlinks("listing-over", 18_000);
+    let engine = allowing(&[&over.0]);
+    let refused = call(&engine, &json!({"repo": over.0, "selection": "working_tree"}))
+        .err()
+        .unwrap_or_else(|| panic!("the over-budget listing was answered"));
+    assert!(
+        refused
+            .message
+            .contains("Git output exceeds the 67108864-byte budget"),
+        "the over-budget listing was refused for another reason: {}",
+        refused.message
+    );
+}
+
 /// What `review.change` says of a repository with a submodule whose Git directory it could not
 /// verify (lane C2 of 0.11.2, C2.8; rule 4, review of part two, ruling 3 row 4: old "a
 /// checked-out submodule's Git directory lies outside the allowed roots, holds a symbolic link, a
