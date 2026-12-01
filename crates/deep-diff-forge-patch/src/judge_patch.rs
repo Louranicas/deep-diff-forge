@@ -834,11 +834,14 @@ pub fn staged_patch(
     let deadline = deadline_after(options.time_limit);
     let from = source(repo, base, options, deadline)?;
     let repository = empty_repository(&from.store, scratch, options, deadline)?;
+    // The repository's own filters stay off here too: the listing of intent-to-add entries
+    // compares the index with the working tree, and Git ran the repository's clean filter on a
+    // tracked file whose time had changed (measured on 0.11.1 and the base of lane C1, round 2).
     let inside = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: Vec::new(),
+        config_env: repository_filters_off(options, &from.root, deadline)?,
     };
     let entries = inside.run(
         "git ls-files",

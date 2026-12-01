@@ -1478,6 +1478,55 @@ fn a_missing_ignore_file_is_no_rule_and_an_unreadable_one_is_refused() {
     );
 }
 
+/// Lane C1, round 2: the listing of intent-to-add entries in `staged_patch` (the index against
+/// the working tree, in the repository) ran the repository's own clean filter on a tracked file
+/// whose time had changed and whose content had not (a session-start hook and a stop ran it on
+/// 0.11.1). The repository's filters are off for it, as for everything else read from the
+/// repository; a plain `git diff` in the same repository runs it (the control).
+#[test]
+fn the_staged_change_runs_no_filter_of_the_repository() {
+    use deep_diff_forge_patch::staged_patch;
+    let scratch = Scratch::new("judge-patch-staged-filter");
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("t.txt"), "a\n").unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let marker = scratch.join("filter-ran");
+    git(
+        &root,
+        &[
+            "config",
+            "--local",
+            "filter.evil.clean",
+            &format!("sh -c 'touch {}; cat'", marker.display()),
+        ],
+    );
+    std::fs::write(root.join(".git/info/attributes"), "*.txt filter=evil\n").unwrap();
+    // (a time the index did not record, so Git compares the content: before each run)
+    let touch = |seconds: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("t.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    touch(978_307_200);
+    staged_patch(&root, "HEAD", &fresh(&scratch, "staged"), &options()).unwrap();
+    assert!(
+        !marker.exists(),
+        "the staged change ran a filter the repository's configuration defines"
+    );
+    touch(1_009_843_200);
+    git(&root, &["diff", "--name-only"]);
+    assert!(
+        marker.exists(),
+        "(control) plain Git did not run the filter"
+    );
+}
+
 /// Fourth independent review of the hooks, HR4-H-1. `staged_patch` is the change the index
 /// holds against a commit: what a plain `git commit` would record, whatever the working tree
 /// holds now. With everything staged and nothing changed since, it is the working tree's
