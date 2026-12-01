@@ -1034,7 +1034,7 @@ fn acquire_change(
     if !allowed.iter().any(|root| canonical.starts_with(root)) {
         return Err(RpcError::invalid_params(format!(
             "repo {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&canonical.to_string_lossy(), ECHO_BYTES)
+            deep_diff_forge_core::display_safe_bounded(&repo.to_string_lossy(), ECHO_BYTES)
         )));
     }
     let options = change_options(bool_param(params, "include_untracked")?);
@@ -1063,10 +1063,9 @@ fn acquire_change(
     let top =
         std::fs::canonicalize(acquisition.root()).unwrap_or_else(|_| acquisition.root().into());
     if !allowed.iter().any(|root| top.starts_with(root)) {
-        return Err(RpcError::invalid_params(format!(
-            "the repository's top level {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&top.to_string_lossy(), ECHO_BYTES)
-        )));
+        return Err(RpcError::invalid_params(
+            "the repository's top level is outside the roots this server may read (--allow-repo)",
+        ));
     }
     let captured = acquisition
         .diff()
@@ -1137,16 +1136,62 @@ fn refuse_foreign_git_dirs(
         ("common Git directory", &dirs.common_dir),
     ] {
         if !allowed.iter().any(|root| dir.starts_with(root)) {
+            // The resolved path is not echoed: it can be a foreign symlink target the caller
+            // could not otherwise see.
             return Err(RpcError::invalid_params(format!(
-                "the repository's {what} {} is outside the roots this server may read (--allow-repo)",
-                deep_diff_forge_core::display_safe_bounded(&dir.to_string_lossy(), ECHO_BYTES)
+                "the repository's {what} is outside the roots this server may read (--allow-repo)"
             )));
         }
     }
+    refuse_foreign_git_entries(
+        &[dirs.git_dir.as_path(), dirs.common_dir.as_path()],
+        allowed,
+    )?;
     if dirs.has_alternates {
         return Err(RpcError::invalid_params(
             "the repository borrows objects from another (objects/info/alternates), which this server does not read",
         ));
+    }
+    Ok(())
+}
+
+/// The entries inside a Git directory that Git follows into the object store, the references,
+/// the head, the index and the common directory.
+const INTERNAL_GIT_PATHS: &[&str] = &[
+    "objects",
+    "objects/pack",
+    "objects/info",
+    "refs",
+    "HEAD",
+    "index",
+    "commondir",
+];
+
+/// An entry of a Git directory may be a symlink: it must resolve, and inside an allowed root, or
+/// Git would read (or write) outside the roots through a directory that itself lies inside one.
+/// An entry that is absent is not refused; one that cannot be resolved (a dangling link) is. The
+/// resolved target is never echoed.
+fn refuse_foreign_git_entries(
+    bases: &[&std::path::Path],
+    allowed: &[std::path::PathBuf],
+) -> Result<(), RpcError> {
+    for base in bases {
+        for sub in INTERNAL_GIT_PATHS {
+            let entry = base.join(sub);
+            if std::fs::symlink_metadata(&entry).is_err() {
+                continue;
+            }
+            let inside = std::fs::canonicalize(&entry)
+                .is_ok_and(|resolved| allowed.iter().any(|root| resolved.starts_with(root)));
+            if !inside {
+                return Err(RpcError::new(
+                    INPUT_CONTRACT_REFUSED,
+                    format!(
+                        "the repository's Git entry {sub} is outside the roots this server is allowed to read, or cannot be resolved"
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1458,6 +1503,141 @@ mod tests {
         let params =
             serde_json::json!({"repo": root.to_str().unwrap(), "selection": "working_tree"});
         refused(&root, &params);
+    }
+
+    /// A repository with one staged change in a self-removing scratch directory: the scratch
+    /// (kept alive by the caller) and its canonical root.
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn change_repo(name: &str) -> (deep_diff_forge_testkit::Scratch, std::path::PathBuf) {
+        let scratch = deep_diff_forge_testkit::Scratch::new(name);
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        git(&["add", "a.rs"]);
+        (scratch, root)
+    }
+
+    fn change_params(root: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({"repo": root.to_str().unwrap(), "selection": "staged"})
+    }
+
+    /// A clean repository inside the allowed root is still read.
+    #[test]
+    fn a_clean_repository_inside_the_root_is_read() {
+        let (_scratch, root) = change_repo("change-clean");
+        let allowed = [root.clone()];
+        let answer = review_change(&change_params(&root), &allowed, Wording::Released).unwrap();
+        assert_eq!(answer["files"][0]["path"], "a.rs");
+    }
+
+    /// P0-1: `.git/objects`, `.git/refs` or `.git/HEAD` replaced by a symlink to a place outside
+    /// the allowed root is refused before Git reads through it, and the refusal does not name
+    /// the foreign target (P2-3).
+    #[test]
+    fn a_git_entry_linked_outside_the_root_is_refused_without_its_target() {
+        for entry in [
+            "objects",
+            "objects/pack",
+            "objects/info",
+            "refs",
+            "index",
+            "HEAD",
+        ] {
+            let (_scratch, root) = change_repo(&format!("change-link-{}", entry.replace('/', "-")));
+            let foreign = deep_diff_forge_testkit::Scratch::new("change-link-foreign");
+            let foreign_root = std::fs::canonicalize(foreign.path()).unwrap();
+            let target = foreign_root.join("foreign-target-marker");
+            let real = root.join(".git").join(entry);
+            std::fs::rename(&real, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &real).unwrap();
+            let allowed = [root.clone()];
+            let error =
+                review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+            // Git itself will not open a `HEAD` that is a link to a file: refused either way.
+            let expected: &[i64] = if entry == "HEAD" {
+                &[INPUT_CONTRACT_REFUSED, crate::protocol::GIT_FAILED]
+            } else {
+                &[INPUT_CONTRACT_REFUSED]
+            };
+            assert!(
+                expected.contains(&error.code),
+                "{entry}: {} {}",
+                error.code,
+                error.message
+            );
+            for leaked in [
+                foreign_root.to_string_lossy().as_ref(),
+                "foreign-target-marker",
+            ] {
+                assert!(
+                    !error.message.contains(leaked),
+                    "{entry} leaks {leaked}: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    /// A dangling symlink at `.git/objects/pack` cannot be shown to stay inside the root: refused.
+    #[test]
+    fn a_dangling_git_entry_is_refused() {
+        let (_scratch, root) = change_repo("change-dangling");
+        let pack = root.join(".git/objects/pack");
+        std::fs::remove_dir_all(&pack).unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), &pack).unwrap();
+        let allowed = [root.clone()];
+        let error = review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+        assert_eq!(error.code, INPUT_CONTRACT_REFUSED, "{}", error.message);
+        assert!(error.message.contains("objects/pack"), "{}", error.message);
+    }
+
+    /// A symlink that stays inside the allowed root is not refused.
+    #[test]
+    fn a_git_entry_linked_inside_the_root_is_read() {
+        let (_scratch, root) = change_repo("change-link-inside");
+        let moved = root.join("moved-refs");
+        std::fs::rename(root.join(".git/refs"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, root.join(".git/refs")).unwrap();
+        let allowed = [root.clone()];
+        let answer = review_change(&change_params(&root), &allowed, Wording::Released).unwrap();
+        assert_eq!(answer["files"][0]["path"], "a.rs");
+    }
+
+    /// A repository path that resolves outside the roots is refused, naming the path the caller
+    /// gave and not the one it resolved to.
+    #[test]
+    fn a_foreign_repo_target_is_not_echoed() {
+        let (_scratch, outside) = change_repo("change-foreign-repo");
+        let (_inside_scratch, inside) = change_repo("change-foreign-home");
+        let link = inside.join("escape-link-name");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let allowed = [inside.clone()];
+        let error = review_change(&change_params(&link), &allowed, Wording::Released).unwrap_err();
+        assert!(error.message.contains("outside"), "{}", error.message);
+        assert!(
+            error.message.contains("escape-link-name"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains(outside.to_string_lossy().as_ref()),
+            "{}",
+            error.message
+        );
     }
 
     /// `review.change` stops Git after 30 s and reads untracked files only when asked.
