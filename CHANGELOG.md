@@ -421,6 +421,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   answer and no hook message carries an outside marker or Git's `fatal:`. The same members on
   the published 0.11.1 put one in 23 of the 33 answers and messages. Beside it, the limit test
   `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated` (threat table, L6a).
+- **The 64 MiB index-listing member runs on macOS** (register KI-251): its fixture made paths of
+  about 3,900 bytes, which macOS refuses (1,024 bytes a path); every path is now at most 1,000
+  bytes, the temporary root included, with more gitlinks on shorter paths, counted from the
+  bytes the listing holds (the control 7 % under the budget, the member 5 % over).
 
 ## [0.11.1] - 2026-11-30
 
