@@ -18838,17 +18838,6 @@ mod tests {
         }
     }
 
-    /// A write of a state of session `s` in the directory `dir` (a fresh `stops`, with a new key
-    /// or none), through that directory held open; the state is kept (tests of P5d).
-    fn keep_a_state(row: &str, dir: &Path, stops: u64, new_key: Option<[u8; 32]>) {
-        let file = state_file(dir, "s");
-        let mut session = Session {
-            dir: dir.to_path_buf(),
-            file: file.clone(),
-            state: State {
-                stops,
-                ..State::default()
-            },
     /// Review of C1, Astra M1: a keep whose pending key is not the key in place (another hook of
     /// any session put its own there first) writes no state, says so, and leaves that key as it
     /// is; the key stays pending, so a later keep says so again. With no key there (the control)
@@ -18902,6 +18891,17 @@ mod tests {
         }
     }
 
+    /// A write of a state of session `s` in the directory `dir` (a fresh `stops`, with a new key
+    /// or none), through that directory held open; the state is kept (tests of P5d).
+    fn keep_a_state(row: &str, dir: &Path, stops: u64, new_key: Option<[u8; 32]>) {
+        let file = state_file(dir, "s");
+        let mut session = Session {
+            dir: dir.to_path_buf(),
+            file: file.clone(),
+            state: State {
+                stops,
+                ..State::default()
+            },
             // (a writer writes over the state it read: P5e, V2)
             kept: load(&file).ok().flatten(),
             upgrade: false,
