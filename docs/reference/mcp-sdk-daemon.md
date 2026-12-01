@@ -130,8 +130,9 @@ server on an owner-private Unix domain socket.
 - **Bounded sessions.** Sessions are capped at 64 sessions (LRU) and 128 MiB of total payload.
   The payload count leaves out the body of a binary patch, so sessions of binary patches can
   hold more. Sessions belong to the account, not to a connection: any client reads or closes a
-  session another opened, and one client's 64 opens evict the others' ([`SECURITY.md`,
-  local daemon](../../SECURITY.md#local-daemon)).
+  session another opened, and 64 successful opens by one client can evict every session other
+  clients hold and have not used since ([`SECURITY.md`, local
+  daemon](../../SECURITY.md#local-daemon)).
 - **Bounded connections and work.** At most eight data connections are admitted (two control
   slots beyond them answer only the `daemon.*` control methods), and their requests run in
   parallel. A connection keeps its slot while it keeps sending, so one client can hold all
@@ -139,10 +140,10 @@ server on an owner-private Unix domain socket.
   heavy request waits rather than multiplying peak memory, and a waiting request is never
   overtaken. The parse of a request line is bounded by none of these budgets: it can take many
   times the line's size. A client that disconnects does not end its request's work, which runs
-  until it is done or its 30-second deadline.
-- **Bounded I/O.** Each request line has an absolute read deadline, each response 30 seconds
-  from its first byte to be read whole (`RESPONSE_WRITE_LIMIT`), and both are held to the line
-  cap. A response over the cap becomes a
+  until it is done or the first check after its 30-second deadline.
+- **Bounded I/O.** Each request line has an absolute read deadline, each response a bound on
+  its write (`RESPONSE_WRITE_LIMIT`, as [`SECURITY.md`](../../SECURITY.md#local-daemon) states
+  it), and both are held to the line cap. A response over the cap becomes a
   `RESOURCE_EXHAUSTED` (8) error for the same id.
 - **One line cap.** A line, request or answer, is at most 80 MiB (83,886,080 bytes,
   `MAX_REQUEST_BYTES`) counting its newline. The daemon and `deep-diff-forge rpc` refuse a
