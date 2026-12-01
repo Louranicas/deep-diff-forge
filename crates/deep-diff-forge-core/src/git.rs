@@ -1,6 +1,7 @@
 // DDF anchor A-02: one hardening set for every Git invocation. Design/status: vault
 // Strategy/Anchor Task List 2026-10-27.md (A-02).
-//! The hardening every DDF Git invocation applies, as data (`core` runs no processes).
+//! The hardening every DDF Git invocation applies, as data (this module runs no process; the
+//! crate's [`crate::process`] runs bounded processes for its callers).
 //!
 //! DDF spawns Git from two crates (`patch` for acquisition, `review` for council storage), and
 //! their hardening had drifted apart. Measured on 2026-10-27: acquisition in a partial clone ran

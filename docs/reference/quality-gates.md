@@ -112,7 +112,7 @@ Across the tree:
   | `fw-empty-patch-this-ranker`, `-ranker-0.9.0`, `-ranker-0.10.0` | each forge-warden, the published binaries | an empty patch: `005a1959` passes `--allow-empty` to its ranker and holds (`empty_ranking`) with this build and 0.10.0, and gets "the ranker exited 2" from 0.9.0; `db4c580e` and `0.2.1-build` get "the ranker exited 4" from this build and 0.10.0, and hold with 0.9.0 |
   | `fw-an-older-ranker-is-admitted-0.9.0`, `-0.10.0` | each forge-warden, the published binaries | a policy that admits only a published ranker: the stop finds it in `--ranker-dir`, gives it to the judge as `--ranker`, and the commit passes |
   | `fw-the-frontier-judges-a-commit-left-behind` | each forge-warden | a commit left by a session that never stopped blocks the next session's stop with the real judge's FAIL, marked as not this session's |
-  | `fw-agent-check-equals-the-stop` | each forge-warden | `agent check --session` after a stop says it equals the stop in its units and inputs, and each unit has the stop's outcome |
+  | `fw-agent-check-equals-the-stop` | each forge-warden | `agent check --session` after a stop finds no tracked difference from it (its sentence and `whole_answer`), and each unit has the stop's outcome |
   | `fw-given[<name>]` | `--require-real` | every forge-warden `binaries.tsv` records was given |
 
   Rows that would only repeat a test of `tests/agent_hook.rs` on its stand-in are left to the

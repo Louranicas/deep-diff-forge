@@ -1,13 +1,13 @@
 # Deployment Evidence — L0 → L9 (… + Daemon + Release + Learning)
 
-## Status 2026-10-31 (0.5.0)
+## Status 2026-12-02 (0.11.1 released; 0.11.2 being prepared)
 
-**Kind:** append-only evidence log. Each section is dated or session-tagged and records what was measured then. Sections are not rewritten. Later sections correct earlier ones.
+**Kind:** append-only evidence log. Each section is dated or session-tagged and records what was measured then. Sections are not rewritten. Later sections correct earlier ones. This status block is the one exception: it is replaced when it goes stale (it said "Status 2026-10-31 (0.5.0)" until 2026-12-02 and named `v0.5.0` as the newest release, six releases late).
 
-**Current at 0.5.0:**
+**Current at 0.11.1:**
 
-- The newest evidence is at the end of this file: [v0.5.0 release readiness (2026-10-31)](#v050-release-readiness-2026-10-31); before it, [v0.4.0 release readiness (2026-10-30)](#v040-release-readiness-2026-10-30), then [daemon metrics overhead](#daemon-metrics-overhead-2026-10-30) and [findings verification by address](#findings-verification-by-address-2026-10-30). The fuzz numbers in [v0.3.0 release readiness (2026-10-29)](#v030-release-readiness-2026-10-29) supersede the 2026-10-28 ones, which predate the last parser change.
-- Published GitHub releases are `v0.1.0`, `v0.2.0`, `v0.3.0` (2026-10-29), `v0.4.0` (2026-10-30) and `v0.5.0` (2026-10-31), each by owner decision. `v0.2.1` was never tagged.
+- The newest evidence is at the end of this file: [0.11.1 release preparation (2026-11-28)](#0111-release-preparation-2026-11-28); before it, [0.11.0 binaries and commits by name (2026-11-25, after the tag)](#0110-binaries-and-commits-by-name-2026-11-25-after-the-tag) and [0.11.0 release commit (2026-11-25)](#0110-release-commit-2026-11-25). 0.11.1 has no section written after its tag (`v0.11.1`, 2026-11-29); what it shipped is in [its release notes](docs/release-notes/0.11.1.md).
+- Released versions are the tags `v0.1.0` to `v0.11.1` (`git tag`), each by owner decision; `v0.2.1` was never tagged. To v0.8.3 they were built and published by GitHub's release workflow; from 0.8.4 they are built on the owner's machine and published as [the release document](docs/RELEASE_AND_PUBLICATION.md) says.
 - crates.io was on hold by owner decision until 2026-11-23, when the owner lifted the hold: 0.9.0's crates were published on 2026-11-23, and from 0.10.0 publishing is a step of the release ([release document](docs/RELEASE_AND_PUBLICATION.md)). That wording replaced the older "token-gated" wording in the L8 and L9 sections. A configured token alone publishes nothing: the publish job in `.github/workflows/release.yml` runs only on a `v*` tag **and** when the repository variable `DDF_CRATES_IO` is `open`. `deep-diff-forge deploy release` reported `crates.io blocked` up to 0.9.0 (measured with the binary); from 0.10.0 it reports every target `published`.
 - The 2026-10-26 section ends with "Nothing is tagged or published". That refers to the council stack only. The `v0.1.0` and `v0.2.0` GitHub releases already existed.
 - Test counts in older sections (568, 765, 794) are counts at that time and are not current.

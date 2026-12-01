@@ -399,6 +399,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (Git LFS, git-crypt) is in the judge's patch as a change from its committed form to its
   working-tree content when another file changed, while plain Git reports only that file
   (measured with a rot13 driver and with Git LFS 3.8.1).
+- **Smaller texts made true** (register KI-114 to KI-117, KI-143; contracts RC-04, RC-11):
+  `BASH_API_CONTRACTS.md` names `agent policy-accept` beside `review` as the commands that
+  prompt (since 0.11.1) and gives its range examples from the merge base
+  (`"$(git merge-base main HEAD)..HEAD"`: `main..HEAD` also showed, reversed, what main gained
+  after the branch); `commands.md`, the exit-code table's `require_pass_not_pass` row and the
+  contract matrix's `fw-agent-check-equals-the-stop` row say what lane C3 made `agent check`
+  say; code comments no longer say that `core` runs no processes or that a Git acquisition
+  refuses a non-UTF-8 file name with exit 3 (it is 4), and `check_units`' comment says it
+  judges under the policy at the base alone; `EVIDENCE.md`'s status block, six releases stale,
+  names 0.11.1.
 
 ## [0.11.1] - 2026-11-30
 
