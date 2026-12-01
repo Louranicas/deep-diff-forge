@@ -607,7 +607,9 @@ fn links_inside_the_git_directory_to_another_repository_are_refused() {
         for (n, answer) in every_selection(&engine, &x1.0).into_iter().enumerate() {
             if link {
                 let refused = answer.err().unwrap_or_else(|| {
-                    panic!("X1 selection {n}: a common directory under hooks was followed and answered")
+                    panic!(
+                        "X1 selection {n}: a common directory under hooks was followed and answered"
+                    )
                 });
                 assert_eq!(refused.message, link_refusal(&x1.0), "X1 selection {n}");
             } else {
