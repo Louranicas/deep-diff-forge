@@ -15823,6 +15823,47 @@ fn an_unknown_label_hold_on_a_commit_holds_once() {
     assert_eq!(turns_of(&root, "s", "hold.version_gap", "hold")[0], 1);
 }
 
+/// Review of P5e, R3-L1: a stop that follows a block, whose state cannot be saved, and whose
+/// only block would be a commit's hold for a label the judge does not know, lets the agent stop
+/// and says it as a hold, not as a failure that stands; the ledger records the hold with no
+/// blocked turn, as the stop blocked nothing. (Before: "FAIL STANDS.", and a blocked turn.)
+#[test]
+fn a_hold_let_through_at_a_continuing_stop_that_cannot_save_is_said_as_a_hold() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("hook-gap-unsaved");
+    let root = repository(&scratch);
+    let (script, log, exit_file) = judge(&scratch, &unknown_label_hold("diff_suppressed"));
+    std::fs::write(&exit_file, "8").unwrap();
+    start(&root, "s");
+    silence_a_lint(&root);
+    git(&root, &["commit", "--quiet", "-am", "held for a label"]);
+    let sessions = sessions();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(sessions.join("probe"), "x").is_ok() {
+        eprintln!("skipped: a state directory of mode 0500 can be written here (as root)");
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let said = stop_as(&root, "s", &script, true);
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        runs(&log),
+        1,
+        "(control) the commit was not judged at this stop"
+    );
+    let said = allowed(&said);
+    assert!(
+        said.starts_with("deep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked")
+            && said.contains("the judge does not know the label diff_suppressed"),
+        "a hold let through at a continuing stop was not said as a hold: {said}"
+    );
+    assert_eq!(
+        turns_of(&root, "s", "hold.version_gap", "hold"),
+        [0],
+        "a stop that blocked nothing recorded a blocked turn"
+    );
+}
+
 /// F12.c: a second stop on an unchanged failing unit is allowed and recorded as FAIL STANDS,
 /// with no blocked turn; the first was recorded as the fail that blocked.
 #[test]

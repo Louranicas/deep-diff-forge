@@ -1271,11 +1271,14 @@ Stated limits, which the judge on the pull request covers:
   with nothing to save does not look). A stop that already follows a block, would otherwise
   block, and whose last save failed says FAIL STANDS instead of blocking again, as for every
   state that cannot be kept; since P5e that includes these refusals and the errnos that are now
-  a lock that cannot be taken, where 0.11.1 wrote and blocked. What a stop says and decides
-  about saving follows its last save: a later save that writes the session's state clears an
-  earlier one's error. A new key the first save could not put in place (a session's first save
-  in a state directory without a key) stays pending: the later save puts it in place before the
-  state, or fails with that cause and writes no state.
+  a lock that cannot be taken, where 0.11.1 wrote and blocked. Where what it would have blocked
+  is only a commit's hold for a label the judge does not know, it says HOLD ("What this stop
+  would have held is not held"; 0.11.1 said FAIL STANDS), and the ledger records no blocked
+  turn for any unit of such a stop. What a stop says and decides about saving follows its last
+  save: a later save that writes the session's state clears an earlier one's error. A new key
+  the first save could not put in place (a session's first save in a state directory without
+  a key) stays pending: the later save puts it in place before the state, or fails with that
+  cause and writes no state.
   An advice hook whose save is refused (the lock cannot be taken, the name no longer names its
   lock, another hook kept the state since it read it, the write turn not free within its wait)
   gives no advice and says so once in the session for that cause, where it can make its marker

@@ -908,7 +908,8 @@ bounded form.** What it holds to:
   state clears an earlier one's error; a new key the earlier one could not put in place stays
   pending, and the later save puts it in place before the state or fails with that cause. A
   stop that already follows a block, would otherwise block, and whose last save failed says
-  FAIL STANDS instead of blocking again, whatever the cause; since P5e that includes the
+  FAIL STANDS instead of blocking again (HOLD where it would have blocked only for a commit's
+  hold for a label the judge does not know), whatever the cause; since P5e that includes the
   refusals above and the errnos that are now a lock that cannot be taken, where 0.11.1 wrote and
   blocked. A holder of the state directory's lock (a same-user act) that outlasts a hook's wait
   prevents the pending saves of every session that keeps its state there, and the advice that

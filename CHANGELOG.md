@@ -63,6 +63,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   state clears an earlier one's error. A new key the first save could not put in place stays
   pending: the later save puts it in place before the state, or fails with that cause and
   writes no state.
+- **A hold let through at a stop that cannot save is said as a hold.** A stop that already
+  follows a block, whose last save failed, and whose only block would be a commit's hold for a
+  label the judge does not know (`hold.version_gap`) said "FAIL STANDS." and the ledger counted
+  a blocked turn for it (0.11.1 too, with a read-only state directory). It says "HOLD. What this
+  stop would have held is not held", and no unit of a stop that blocked nothing has a blocked
+  turn in the ledger.
 - **A process that removes the session's lock file at every attempt no longer costs a stop its
   whole wait in CPU**: the look again after the lock file was found gone pauses, as every other
   look does.

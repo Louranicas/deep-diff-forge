@@ -10618,14 +10618,32 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         if input.stop_hook_active
             && let StopDecision::Block { reason } = &decision
         {
-            // (recorded as standing, with no blocked turn: F11)
-            for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-                (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
+            // (a failure recorded as standing; every unit with no blocked turn, as this stop
+            // blocks nothing: F11. A block with no failure is a commit's hold for a label the
+            // judge does not know, said as a hold (review of P5e, R3-L1): a cause of the working
+            // tree that holds once never holds a stop that follows a block, [`hook::once_lines`])
+            let failed = records.iter().any(|unit| unit.outcome == "fail");
+            for unit in &mut records {
+                if unit.outcome == "fail" {
+                    (unit.outcome, unit.class) =
+                        ("fail_stands", ReasonClass::FailUnsavedContinuing);
+                }
                 unit.blocked = false;
             }
+            let (head, answer) = if failed {
+                (
+                    "FAIL STANDS. What this stop would have blocked is not blocked",
+                    "The judge's answer",
+                )
+            } else {
+                (
+                    "HOLD. What this stop would have held is not held",
+                    "What it would have said",
+                )
+            };
             decision = StopDecision::Allow {
                 message: Some(format!(
-                    "deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. The judge's answer:\n{reason}"
+                    "deep-diff-forge: {head}, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. {answer}:\n{reason}"
                 )),
             };
         }
