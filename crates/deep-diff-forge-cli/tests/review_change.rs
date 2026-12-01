@@ -820,8 +820,8 @@ fn each_link_fifo_or_device_git_reads_is_refused() {
 /// positive control (a Git directory made apart with `--separate-git-dir` under the root, a
 /// linked working tree under it, an absorbed submodule); a `git-new-workdir` layout, whose
 /// entries are links, is refused also when every link leads under the root (a compatibility
-/// cut, in the CHANGELOG); a repository that keeps its refs in a `reftable` is refused by its own
-/// sentence.
+/// cut, in the CHANGELOG); a Git directory that contains a `reftable/tables.list` entry (a reftable
+/// repository, or an ordinary file there) is refused by its own sentence.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -938,10 +938,34 @@ fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
     assert_eq!(
         refused.message,
         format!(
-            "repo {}: the repository keeps its refs in a storage this server does not look into (reftable)",
+            "repo {}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect",
             table.display()
         )
     );
+    // (closing ruling row 3, Astra's member; rule 4: old words "the repository keeps its refs in
+    // a storage this server does not look into (reftable)", which this member showed untrue: an
+    // ordinary file at `.git/reftable/tables.list` in a repository whose refs are in the files
+    // backend is refused for the entry, and the words now say only that)
+    let marker = root.join("marker");
+    std::fs::create_dir(&marker).unwrap();
+    git(&marker, &["init", "-q"]);
+    std::fs::write(marker.join("m.txt"), "m\n").unwrap();
+    git(&marker, &["add", "m.txt"]);
+    git(&marker, &["commit", "-qm", "m"]);
+    std::fs::create_dir(marker.join(".git/reftable")).unwrap();
+    std::fs::write(marker.join(".git/reftable/tables.list"), "").unwrap();
+    for selection in ["working_tree", "staged"] {
+        let refused = ask(&marker, selection)
+            .err()
+            .unwrap_or_else(|| panic!("{selection}: a tables.list entry was answered"));
+        assert_eq!(
+            refused.message,
+            format!(
+                "repo {}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect",
+                marker.display()
+            )
+        );
+    }
 }
 
 /// A socket at `path`: bound in a scratch directory of a short name and moved there, since a

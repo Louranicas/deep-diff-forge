@@ -143,12 +143,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   repository's history, for a range and a working-tree selection (measured on 0.11.1). Before the
   first Git command that reads content, the server now looks at the repository's directories by
   `lstat`, following no link, and refuses a symbolic link, a FIFO or a device anywhere under the
-  Git directory and the common directory, a `.git` that is a link, and a `reftable` ref storage (a directory
-  `reftable` with Git's `tables.list`), each with one sentence that names only the path as sent;
+  Git directory and the common directory, a `.git` that is a link, and a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"), each with one sentence that names only the path as sent;
   the look comes before the alternates test, so the sentence does not depend on a file outside
-  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system
-  monitor is switched off (measured: a socket at `index` makes Git fail with its own status; a
-  socket elsewhere changes nothing). A look past 250,000 entries, 24 levels or the time limit
+  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries, 24 levels or the time limit
   refuses too (the deadline is checked on entry, every 1,024 entries and before the answer: the
   look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers
   the repository's own Git directories. A checked-out submodule's own Git directory (a `.git`
@@ -156,7 +153,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   commit id of that submodule's HEAD, also where its Git directory lies outside the allowed
   roots (measured on 0.9.0 to 0.11.1 and this build). **Changed from 0.11.1** (each measured on
   0.11.1, the lane's base and this build): a `git-new-workdir` checkout is refused, also when
-  every link leads under the root; so is a repository that keeps its refs in a `reftable`; a
+  every link leads under the root; so is one whose Git directory contains a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"); a
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
   (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
   private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS

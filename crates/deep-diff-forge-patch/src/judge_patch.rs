@@ -1486,8 +1486,9 @@ pub fn merge_base(
 /// --ignore-submodules=none` of the outer repository had Git run a status inside each
 /// submodule under that submodule's own configuration, which no listing taken in the outer
 /// repository names: a stop ran a clean filter a submodule's configuration defines (lane C2 of
-/// 0.11.2, C2.3b; measured on 0.11.1 and the lane's base, nested submodules too). The user's own
-/// filters run. A submodule that is not checked out (no `.git` in its directory) has nothing
+/// 0.11.2, C2.3b; measured on 0.11.1 and the lane's base, nested submodules too). A protected
+/// filter can run unless the submodule's unprotected configuration names the same driver. A
+/// submodule that is not checked out (no `.git` in its directory) has nothing
 /// that is not committed.
 ///
 /// # Errors

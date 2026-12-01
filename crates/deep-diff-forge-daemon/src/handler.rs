@@ -1080,7 +1080,7 @@ fn acquire_change(
         )),
         Foreign::Inside(deep_diff_forge_patch::Indirection::RefStorage) => {
             RpcError::invalid_params(format!(
-                "repo {sent}: the repository keeps its refs in a storage this server does not look into (reftable)"
+                "repo {sent}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"
             ))
         }
         Foreign::Inside(deep_diff_forge_patch::Indirection::Unlooked) => {

@@ -211,10 +211,8 @@ Stated limits by row:
   `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are
   not in an answer, and they can influence it. Open until Git is confined.
 - **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git
-  directory and the common directory, a `.git` that is a link, and a `reftable` ref storage (the enumerated
-  layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
-  a file, and Git's file-system monitor is switched off (measured: a socket at `index` makes Git
-  fail with its own status; a socket elsewhere changes nothing). The look covers the repository's
+  directory and the common directory, a `.git` that is a link, and a Git directory that contains a `reftable/tables.list` entry (the enumerated layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
+  a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. The look covers the repository's
   own Git directories. A checked-out submodule's own Git directory (a `.git` file or link there,
   or links inside it) is not looked at: a working-tree answer carries the commit id of that
   submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on 0.9.0
@@ -1447,13 +1445,9 @@ says when it closed:
   directory or a file, and every entry under the Git directory and the common directory a
   directory, a regular file or a socket; nothing is passed by name. A symbolic link, a
   FIFO or a device there (as `git-new-workdir` makes, also when every link leads under the
-  root), and a `reftable` ref storage (a directory `reftable` holding Git's `tables.list`; a
-  regular file or an empty directory of that name is an entry like any other), refuse the
-  repository with one sentence that names only the path as sent, and the look comes before the
+  root), and a `reftable/tables.list` entry (refused with "the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"; a regular file or an empty directory named `reftable` is an entry like any other), refuse the repository with one sentence that names only the path as sent, and the look comes before the
   alternates test, so which sentence a client gets does not depend on a file outside the roots.
-  A socket is let through: it cannot be opened as a file, and Git's file-system monitor is
-  switched off (measured: a socket at `index` makes Git fail with its own status; a socket
-  elsewhere changes nothing). A look past 250,000 entries or 24 levels refuses too, and so does
+  A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries or 24 levels refuses too, and so does
   one past the Git time limit: the deadline is checked on entry, every 1,024 entries and before
   the answer, so the look refuses at a checkpoint, and one file-system call can itself outlast
   the deadline (`look_inside`, tests

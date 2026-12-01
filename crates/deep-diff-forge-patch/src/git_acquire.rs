@@ -763,8 +763,8 @@ pub enum Indirection {
     /// is a symbolic link, a FIFO or a device: the layout `git-new-workdir`
     /// makes, and one that sends Git to another repository's objects, refs or index.
     Link,
-    /// The repository keeps its refs in a storage the look does not know (a `reftable`
-    /// directory holding Git's `tables.list`), so what Git reads for them is not looked at.
+    /// The Git directory contains a `reftable/tables.list` entry (what Git's reftable backend
+    /// writes; an ordinary file there too), which the look does not inspect.
     RefStorage,
     /// The directories hold more entries than [`LOOK_ENTRIES`] or are deeper than
     /// [`LOOK_DEPTH`], an entry could not be read, or the time limit ran out.
