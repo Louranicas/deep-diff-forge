@@ -1535,3 +1535,90 @@ fn require_pass_refuses_when_the_inputs_are_not_the_stop_s() {
         "no settings file Claude Code reads for this project registers a Stop hook",
     );
 }
+
+/// A stand-in judge that holds with one note only, `unknown_signal` (a version gap), when the
+/// patch adds a line `frobnicate`, and passes anything else.
+const GAP_JUDGE: &str = r#"#!/bin/sh
+if [ "$1" = check ] && [ "$2" = --help ]; then echo 'usage: forge-warden check --policy P --patch F --ranker R --json'; exit 0; fi
+policy=; patch=; ranker=
+while [ $# -gt 0 ]; do case "$1" in --policy) policy="$2";; --patch) patch="$2";; --ranker) ranker="$2";; esac; shift; done
+sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d' ' -f1; }
+p="$(sum "$policy")"; f="$(sum "$patch")"; r="$(sum "$ranker")"
+seals="{\"policy_sha256\":\"$p\",\"rank_sha256\":\"$f\",\"patch_sha256\":\"$f\",\"patch_facts_sha256\":null,\"provenance\":\"produced\",\"ranked_by\":{\"version\":\"stand-in\",\"sha256\":\"$r\"},\"git\":{\"path\":\"/usr/bin/git\",\"version\":\"git version 2.56.0\",\"sha256\":\"$p\",\"admission\":\"approved\",\"allowlist_sha256\":\"$f\"}}"
+if grep -q '^+frobnicate' "$patch"; then verdict=hold; code=8; name=policy_hold; action=review_evidence
+  notes='[{"code":"unknown_signal","detail":"the signal `frobnicate` is not known to this build","path":"p"}]'
+else verdict=pass; code=0; name=pass; action=proceed; notes='[]'; fi
+printf '{"schema":"forge-warden.verdict.v2","tool":{"name":"forge-warden","version":"0.2.0"},"evaluated_on":"2026-11-14","seals":%s,"verdict":"%s","exit":{"code":%s,"name":"%s","action":"%s"},"summary":{"files":1,"rules":1,"passed":1,"waived":0,"held":0,"failed":0},"rules":[{"id":"quiet","kind":"forbid_signal","severity":"hold","outcome":"pass","why":"w","violations":[]}],"expired_waivers":[],"unused_waivers":[],"notes":%s}\n' "$seals" "$verdict" "$code" "$name" "$action" "$notes"
+exit "$code"
+"#;
+
+/// Lane C3, part 2 (F12): a cause that a stop holds once for (paths marked skip-worktree, a file
+/// this account cannot read, a hold whose only cause is a label the judge does not know) is
+/// UNJUDGED or HOLD in the check, and the first stop that meets it blocks: the check says so in a
+/// line "The stop may differ", as it does for a failure, and `--require-pass` exits 7. A hold of
+/// a rule is not such a cause, and that line is not said for it.
+#[test]
+fn a_cause_a_stop_holds_once_is_said_to_block_the_first_stop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const ONCE: &str = "The stop may differ: a cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop of a turn that meets it, at most three stops of the session, and is then UNJUDGED, or HOLD for the label (the session's memory of it is not read here)";
+    let skip = |root: &Path| {
+        git(root, &["update-index", "--skip-worktree", "a.rs"]);
+        silence_a_lint(root);
+    };
+    let unreadable = |root: &Path| {
+        let file = root.join("secret.txt");
+        std::fs::write(&file, "x\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+    };
+    let gap = |root: &Path| {
+        std::fs::write(root.join("a.rs"), "fn a() {}\nfrobnicate\nfn b() {}\n").unwrap()
+    };
+    let rule_hold =
+        |root: &Path| std::fs::write(root.join("a.rs"), "fn a() {}\nheld\nfn b() {}\n").unwrap();
+    let cases: [(&str, &dyn Fn(&Path), bool); 4] = [
+        ("skip-worktree", &skip, true),
+        ("unreadable", &unreadable, true),
+        ("version gap", &gap, true),
+        ("a rule's hold", &rule_hold, false),
+    ];
+    for (name, change, once) in cases {
+        let scratch = Scratch::new("agent-check-once");
+        let (home, root) = repository(&scratch);
+        let judge_path = scratch.join("judge");
+        if name == "a rule's hold" {
+            judge(&judge_path, "hold", None);
+        } else {
+            write_program(&judge_path, GAP_JUDGE);
+        }
+        install(&home, &judge_path);
+        let (code, _, _) = hook(
+            &home,
+            "session-start",
+            &[],
+            &input("SessionStart", &root, "s1"),
+        );
+        assert_eq!(code, 0);
+        change(&root);
+        if name == "unreadable" && std::fs::read(root.join("secret.txt")).is_ok() {
+            continue; // (an account that reads every file: nothing to hold)
+        }
+        let (code, text, _) = check(&home, &root, &["--session", "s1", "--require-pass"], None);
+        assert_eq!(code, 7, "{name}: {text}");
+        assert_eq!(
+            text.contains(ONCE),
+            once,
+            "{name}: the check does not say whether a first stop blocks for this cause: {text}"
+        );
+        let (_, stop, _) = hook(
+            &home,
+            "stop",
+            &["--judge", judge_path.to_str().unwrap()],
+            &input("Stop", &root, "s1"),
+        );
+        assert_eq!(
+            stop.contains("\"decision\":\"block\""),
+            once,
+            "{name}: the first stop: {stop}"
+        );
+    }
+}

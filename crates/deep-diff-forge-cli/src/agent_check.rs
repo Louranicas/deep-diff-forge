@@ -233,6 +233,14 @@ fn may_differ(checked: &crate::hook_run::Checked, answered: Option<&[String]>) -
     {
         said.push("a failure blocks a stop once: what has blocked before stands at the stop and does not block again (the session's memory of it is not read here)".to_owned());
     }
+    // (F12: what a stop holds once for, said here as UNJUDGED or HOLD, blocks the first stop)
+    if checked
+        .units
+        .iter()
+        .any(|(_, _, judged, _)| matches!(judged, Judged::Refused { .. }))
+    {
+        said.push("a cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop of a turn that meets it, at most three stops of the session, and is then UNJUDGED, or HOLD for the label (the session's memory of it is not read here)".to_owned());
+    }
     let recorded = |id: &String| answered.is_some_and(|list| list.contains(id));
     let known = checked
         .units
