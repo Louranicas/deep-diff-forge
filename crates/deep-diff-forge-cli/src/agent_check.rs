@@ -59,19 +59,31 @@ pub(crate) fn run(args: &[String]) {
         refuse("--session and --base exclude each other: a session names its own base");
     }
     let document = check(session.as_deref(), base.as_deref(), args);
-    // --require-pass: decided before the document is written, so a closed or full stdout keeps it
+    // --require-pass: decided before the document is written, so a closed or full stdout keeps it.
+    // Exit 0 says a stop of this session on this state would let every unit through, so it needs
+    // the stop's whole answer: where a stop judges a unit this check did not, or with other
+    // inputs (each line of `stop.differences`), it can block, hold or leave one UNJUDGED.
     if args.iter().any(|a| a == "--require-pass") {
         let units = document["units"].as_array().map_or(&[][..], Vec::as_slice);
         let failed = units
             .iter()
             .filter(|unit| unit["outcome"] != "pass")
             .count();
+        let class = exit::refusal("require_pass_not_pass");
         if units.is_empty() {
             let class = exit::refusal("require_pass_no_unit");
             crate::refusal::pending(&[(class, "there is no unit to judge".to_owned())]);
         } else if failed > 0 {
-            let class = exit::refusal("require_pass_not_pass");
             let text = format!("{failed} of {} units did not pass", units.len());
+            crate::refusal::pending(&[(class, text)]);
+        } else if document["stop"]["whole_answer"] != true {
+            let differs = document["stop"]["differences"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let text = format!(
+                "{0} of {0} units passed here, but this is not the stop's whole answer ({differs} ways a stop of this session judges otherwise, in stop.differences), so a stop can still block, hold or leave a unit UNJUDGED",
+                units.len()
+            );
             crate::refusal::pending(&[(class, text)]);
         }
     }
