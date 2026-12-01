@@ -470,16 +470,15 @@ fn staging_env(
 /// it overrides `diff.ignoreSubmodules`), and that ran a submodule's clean filter (measured).
 /// The child Git is given the parent's command-scope configuration, so these names switched off
 /// in the staging's environment ([`staging_env`]) are off there too (measured: the canary ran
-/// once without and never with them, the staged tree the same). Nothing is asked where the tree
-/// has no `.gitmodules`.
+/// once without and never with them, the staged tree the same). Which submodules there are is
+/// read from the index's gitlinks (mode 160000), never from `.gitmodules`, a file the
+/// repository's author controls: a repository added with `git add` and no `.gitmodules` line
+/// ran its filter here (review of C2 part one, C2-CL-H1, measured).
 fn submodule_filters(
     top: &Path,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
 ) -> Result<Vec<Vec<u8>>, GitAcquireError> {
-    if matches!(top.join(".gitmodules").try_exists(), Ok(false)) {
-        return Ok(Vec::new());
-    }
     let mut look = SubmoduleLook {
         options,
         deadline,
@@ -1197,8 +1196,9 @@ pub fn worktrees(
 /// repository with no commit and for another tree (lane C2 of 0.11.2, C2.3a; measured on 0.11.1
 /// and the lane's base). `--ignore-submodules=dirty`: to see whether a submodule is dirty Git
 /// ran `git status` inside it under the submodule's own configuration, which ran its filter
-/// (C2.3c, measured); where the tree has a `.gitmodules`, its submodules are asked by
-/// [`dirty_submodules`] instead, each with its own filters off. The user's own filters (global,
+/// (C2.3c, measured); its submodules are asked by
+/// [`dirty_submodules`] instead (by the index's gitlinks, whether or not `.gitmodules` names
+/// them), each with its own filters off. The user's own filters (global,
 /// system, command) run. With a split index, Git can still update the shared index file's
 /// modification time.
 ///
@@ -1232,10 +1232,7 @@ pub fn has_uncommitted_changes(
     if !status.is_empty() {
         return Ok(true);
     }
-    // (no such file: no submodules; one that cannot be looked at is not "no file")
-    if matches!(tree.join(".gitmodules").try_exists(), Ok(false)) {
-        return Ok(false);
-    }
+    // (the index's gitlinks say which submodules there are, `.gitmodules` or not: C2-CL-H1)
     Ok(!dirty_submodules(tree, options)?.is_empty())
 }
 
@@ -1514,6 +1511,22 @@ pub fn dirty_submodules(
         }
     }
     Ok(dirty)
+}
+
+/// Whether the index of the working tree at `top` records any submodule (a gitlink, mode
+/// 160000, stage 0): what the hooks ask before they set time aside for the submodules, in place
+/// of the existence of `.gitmodules`, a file the repository's author controls (review of C2 part
+/// one, C2-CL-H1). `git ls-files` reads no working-tree content and runs no filter.
+///
+/// # Errors
+/// Any [`GitAcquireError`] from running Git.
+pub fn has_gitlinks(top: &Path, options: &GitAcquireOptions) -> Result<bool, GitAcquireError> {
+    let look = SubmoduleLook {
+        options,
+        deadline: deadline_after(options.time_limit),
+        left: SUBMODULES_CAP,
+    };
+    Ok(!look.gitlinks(top)?.is_empty())
 }
 
 /// The most submodules, at every depth together, that [`dirty_submodules`] asks about.

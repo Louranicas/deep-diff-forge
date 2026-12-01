@@ -3152,6 +3152,59 @@ fn a_hook_repeats_none_of_gits_words() {
     );
 }
 
+/// Review of C2 part one, C2-CL-H1 (high), ruling 1 row 1, at the hooks: a repository added to
+/// the project with `git add` (a gitlink, no `.gitmodules`) whose own configuration defines a
+/// clean filter. The start and the stop run no filter it defines (0.11.1 ran it at both), and a
+/// change not committed in it is named at the stop as a submodule's, as for a declared one
+/// (before, with no `.gitmodules` nothing was asked).
+#[test]
+fn a_gitlink_without_gitmodules_runs_no_filter_and_its_changes_are_named() {
+    let scratch = Scratch::new("hook-embedded-gitlink");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let inner = root.join("e");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("t.txt"), "t\n").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "*.txt filter=embedevil\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "e"]);
+    let ran = scratch.join("ran-embedded");
+    git(
+        &inner,
+        &[
+            "config",
+            "filter.embedevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    git(&root, &["add", "e"]);
+    git(&root, &["commit", "--quiet", "-m", "embedded"]);
+    assert!(!root.join(".gitmodules").exists());
+    std::fs::File::options()
+        .write(true)
+        .open(inner.join("t.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    start(&root, "s");
+    std::fs::write(
+        inner.join("new.txt"),
+        "untracked in the embedded repository\n",
+    )
+    .unwrap();
+    let said = stop_words(&stop_from(&root, "s", &script)).to_owned();
+    assert!(
+        !ran.exists(),
+        "a hook ran a filter the configuration of a gitlink's repository defines"
+    );
+    assert!(
+        said.contains("The submodule \"e\" of ")
+            && said.contains("has changes that are not committed in it"),
+        "a gitlink without .gitmodules with changes in it was not named: {said}"
+    );
+}
+
 /// Independent review of the hooks, HR-M-2, at the hook. A file under an ignore rule that was
 /// added to the index with `git add -f` is in the next commit; the patch left it out, so a
 /// stop passed in silence. Both of the reviewer's cases: a rule in `.gitignore`, and one

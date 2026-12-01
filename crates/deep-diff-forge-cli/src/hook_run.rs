@@ -4830,6 +4830,9 @@ struct Stopping<'a> {
     deadline: Deadline,
     /// When that looking must be done: [`STOP_RESERVE`] before the stop's own deadline.
     look: Deadline,
+    /// The project has something a stop only looks at ([`has_more_to_look_at`]); without it the
+    /// submodules are not asked (no gitlink in the index, no `.gitmodules`).
+    more: bool,
     /// Which stop of the session this is, counted from one: what a commit that is asked about
     /// is marked with, so that the one asked about least recently can be found.
     number: u64,
@@ -7876,15 +7879,21 @@ const LOOK_SHARE: Duration = Duration::from_millis(200);
 
 /// When a stop's judging must be done, and when its looking at what it only names: the
 /// second is [`STOP_RESERVE`] before the stop's own deadline, the first [`LOOK_TIME`] before
-/// that when the project has something to look at.
-fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline) {
+/// that when the project has something to look at; and whether it has ([`Stopping::more`]).
+/// Whether the index records a submodule is asked of Git, within [`LOOK_SHARE`]; an answer
+/// that cannot be had counts as yes.
+fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline, bool) {
     let look = deadline.sooner_by(STOP_RESERVE);
-    let judging = if has_more_to_look_at(place) {
+    let more = has_more_to_look_at(place, || {
+        deep_diff_forge_patch::has_gitlinks(&place.top, &look.within(LOOK_SHARE).git())
+            .unwrap_or(true)
+    });
+    let judging = if more {
         look.sooner_by(LOOK_TIME)
     } else {
         look
     };
-    (judging, look)
+    (judging, look, more)
 }
 
 /// The time one working tree's `git status` may take when `left` is left for looking and
@@ -7898,11 +7907,15 @@ fn look_share(left: Duration, trees: usize) -> Duration {
 }
 
 /// Whether the project has anything a stop only looks at ([`LOOK_TIME`]): a linked working
-/// tree, or submodules.
-fn has_more_to_look_at(place: &Place) -> bool {
-    place.top.join(".gitmodules").exists()
-        || std::fs::read_dir(place.common.join("worktrees"))
-            .is_ok_and(|mut entries| entries.next().is_some())
+/// tree, or submodules: a `.gitmodules`, or else a gitlink in the index (`gitlinks`, asked
+/// last). This only sets aside time and decides whether the submodules are asked at all; which
+/// submodules there are, and with what filters, is read from the index's gitlinks (review of C2
+/// part one, C2-CL-H1: `.gitmodules` alone passed a repository added with `git add` over).
+fn has_more_to_look_at(place: &Place, gitlinks: impl FnOnce() -> bool) -> bool {
+    std::fs::read_dir(place.common.join("worktrees"))
+        .is_ok_and(|mut entries| entries.next().is_some())
+        || place.top.join(".gitmodules").exists()
+        || gitlinks()
 }
 
 /// A number of working trees, as a note names them.
@@ -9123,8 +9136,10 @@ fn judge_units(
     }
     // Last, in a time of its own: what is only looked at and named.
     let end = stopping.look.within(LOOK_TIME);
-    out.beside
-        .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    if stopping.more {
+        out.beside
+            .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    }
     let others = other_trees(
         stopping,
         (&judged, unfound.as_ref()),
@@ -9676,14 +9691,10 @@ fn shown_tree(top: &Path) -> String {
 
 /// What to say of the project's submodules that have changes not committed in them: the
 /// project's patch shows a submodule only as the commit it is at, so those changes are in no
-/// patch (second independent review of the hooks, HR2-M-3). Nothing is asked of Git when the
-/// project has no `.gitmodules` file.
+/// patch (second independent review of the hooks, HR2-M-3). Which submodules there are is read
+/// from the index's gitlinks by [`dirty_submodules`], `.gitmodules` or not: a repository added
+/// with `git add` and no `.gitmodules` line was passed over (review of C2 part one, C2-CL-H1).
 fn submodules_with_changes(place: &Place, deadline: Deadline) -> Vec<Note> {
-    // (no such file: no submodules. A file that cannot be looked at is not "no file": Git
-    // is asked, and says)
-    if matches!(place.top.join(".gitmodules").try_exists(), Ok(false)) {
-        return Vec::new();
-    }
     match dirty_submodules(&place.top, &deadline.git()) {
         Ok(paths) => paths
             .iter()
@@ -10556,7 +10567,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     let second = accepted.second_half(&work.place, &base, &name, deadline);
                     let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
                     let number = session.state.stops.saturating_add(1);
-                    let (judging, look) = stop_deadlines(&work.place, deadline);
+                    let (judging, look, more) = stop_deadlines(&work.place, deadline);
                     let stopping = Stopping {
                         work: &work,
                         cwd: &input.cwd,
@@ -10568,6 +10579,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         args,
                         deadline: judging,
                         look,
+                        more,
                         number,
                         recorded: &session.state.trees,
                         active: input.stop_hook_active,
@@ -11028,7 +11040,7 @@ fn stateless_stop(
     let two = matches!(second, Some(SecondHalf::Policy { .. }));
     let head = stateless_head(why, (accepted, two, &name), commits);
     let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
-    let (judging, look) = stop_deadlines(&work.place, deadline);
+    let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
     let no_commits = crate::ledger::Frontier::default();
     let stopping = Stopping {
@@ -11046,6 +11058,7 @@ fn stateless_stop(
         args,
         deadline: judging,
         look,
+        more,
         number: 1,
         recorded: &none,
         active: input.stop_hook_active,
@@ -16647,18 +16660,27 @@ mod tests {
         };
         let (top, git) = (root.join("p2"), root.join("p2/.git"));
         std::fs::create_dir_all(&git).unwrap();
-        assert!(!has_more_to_look_at(&place(&top, &git)));
+        let none = || false;
+        assert!(!has_more_to_look_at(&place(&top, &git), none));
         std::fs::create_dir(git.join("worktrees")).unwrap();
         assert!(
-            !has_more_to_look_at(&place(&top, &git)),
+            !has_more_to_look_at(&place(&top, &git), none),
             "an empty directory"
         );
         std::fs::write(top.join(".gitmodules"), "").unwrap();
-        assert!(has_more_to_look_at(&place(&top, &git)), "submodules alone");
+        assert!(
+            has_more_to_look_at(&place(&top, &git), none),
+            "submodules alone"
+        );
         std::fs::remove_file(top.join(".gitmodules")).unwrap();
+        // (review of C2 part one, C2-CL-H1: a gitlink with no `.gitmodules`)
+        assert!(
+            has_more_to_look_at(&place(&top, &git), || true),
+            "a gitlink alone"
+        );
         std::fs::create_dir(git.join("worktrees/t")).unwrap();
         assert!(
-            has_more_to_look_at(&place(&top, &git)),
+            has_more_to_look_at(&place(&top, &git), none),
             "a linked tree alone"
         );
     }

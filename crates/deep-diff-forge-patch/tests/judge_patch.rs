@@ -1373,6 +1373,136 @@ fn the_other_looks_at_a_tree_run_no_filter_of_a_submodule() {
     );
 }
 
+/// A repository at `dir` with one commit of `t.txt`, whose `.gitattributes` gives `*.txt` the
+/// filter `name` and whose own configuration defines it: a program that touches `ran`.
+fn filtered_repository(dir: &Path, name: &str, ran: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "--quiet"]);
+    std::fs::write(dir.join("t.txt"), "t\n").unwrap();
+    std::fs::write(dir.join(".gitattributes"), format!("*.txt filter={name}\n")).unwrap();
+    git(dir, &["add", "--all"]);
+    git(dir, &["commit", "--quiet", "-m", name]);
+    git(
+        dir,
+        &[
+            "config",
+            &format!("filter.{name}.clean"),
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+}
+
+/// Give `file` a modification time no index has recorded, so that Git hashes it again.
+fn touch_at(file: &Path, seconds: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        .unwrap();
+}
+
+/// Review of C2 part one, C2-CL-H1 (high), ruling 1 row 1: which submodules there are is read
+/// from the index's gitlinks, not from `.gitmodules`. A repository added with `git add` (a gitlink
+/// with no `.gitmodules`), one nested inside a declared submodule, and one beside a `.gitmodules`
+/// that does not name it: the look at the tree, the staged change, the patch for the judge and
+/// the look at the submodules run no filter its own configuration defines, and a change in it is
+/// still a change of the tree. Control: plain `git status` runs each.
+#[test]
+fn a_gitlink_runs_no_filter_with_or_without_gitmodules() {
+    use deep_diff_forge_patch::{dirty_submodules, has_uncommitted_changes, staged_patch};
+    let scratch = Scratch::new("judge-patch-gitlinks");
+    let mut seconds = 978_307_200;
+    for member in ["embedded", "nested", "unnamed"] {
+        let root = scratch.join(member);
+        let ran = scratch.join(format!("ran-{member}"));
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "--quiet"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        let inner = match member {
+            "embedded" | "unnamed" => {
+                if member == "unnamed" {
+                    std::fs::write(
+                        root.join(".gitmodules"),
+                        "[submodule \"other\"]\n\tpath = other\n",
+                    )
+                    .unwrap();
+                }
+                filtered_repository(&root.join("e"), "embedevil", &ran);
+                root.join("e/t.txt")
+            }
+            _ => {
+                let declared = scratch.join("declared-src");
+                std::fs::create_dir(&declared).unwrap();
+                git(&declared, &["init", "--quiet"]);
+                std::fs::write(declared.join("d.txt"), "d\n").unwrap();
+                git(&declared, &["add", "--all"]);
+                git(&declared, &["commit", "--quiet", "-m", "d"]);
+                git(
+                    &root,
+                    &[
+                        "-c",
+                        "protocol.file.allow=always",
+                        "submodule",
+                        "--quiet",
+                        "add",
+                        declared.to_str().unwrap(),
+                        "s",
+                    ],
+                );
+                filtered_repository(&root.join("s/n"), "nestevil", &ran);
+                git(&root.join("s"), &["add", "n"]);
+                git(&root.join("s"), &["commit", "--quiet", "-m", "n"]);
+                root.join("s/n/t.txt")
+            }
+        };
+        git(&root, &["add", "--all"]);
+        git(&root, &["commit", "--quiet", "-m", "base"]);
+        seconds += 86_400;
+        touch_at(&inner, seconds);
+        assert!(
+            !has_uncommitted_changes(&root, &options()).unwrap(),
+            "{member}"
+        );
+        staged_patch(
+            &root,
+            "HEAD",
+            &fresh(&scratch, &format!("{member}-staged")),
+            &options(),
+        )
+        .unwrap();
+        judge_patch(
+            &root,
+            "HEAD",
+            &fresh(&scratch, &format!("{member}-tree")),
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(
+            dirty_submodules(&root, &options()).unwrap(),
+            Vec::<String>::new(),
+            "{member}"
+        );
+        assert!(
+            !ran.exists(),
+            "{member}: a look ran a filter the configuration of a gitlink's repository defines"
+        );
+        std::fs::write(&inner, "t\nchanged\n").unwrap();
+        assert!(
+            has_uncommitted_changes(&root, &options()).unwrap(),
+            "{member}: a change in the gitlink's repository was not a change of the tree"
+        );
+        std::fs::write(&inner, "t\n").unwrap();
+        seconds += 86_400;
+        touch_at(&inner, seconds);
+        git(&root, &["status", "--porcelain"]);
+        assert!(
+            ran.exists(),
+            "{member}: (control) plain Git did not run the filter"
+        );
+    }
+}
+
 /// A repository in which commits are named in every way a session's commits can be, with
 /// the id of each.
 struct NamedCommits {
