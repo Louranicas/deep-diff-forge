@@ -370,18 +370,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   release measures and records it): whether Podman runs rootless, and whether the gates' IDs are
   root's, is the operator's setup and not checked, and Podman's default `--http-proxy=true`
   passes the host's proxy variables into each gate container.
-- **"A repository's own filters never run" is narrowed** (register KI-111): they are switched
-  off as listed when a call begins; one written into the configuration while the call runs does
-  run (threat table, L3a and L6f).
+- **"A repository's own filters never run" is narrowed** (register KI-111): the Git call
+  disables the repository-defined driver names found during its listing; a driver not covered
+  by the listing may run if subsequently selected (threat table, L3a and L6f).
 - **Threat table, row 6 and L6a, say what the hooks do with links inside the Git directory**:
   with `objects` and `refs` linked to a repository outside the workspace, a start and a stop
-  name its commits by their ids, the project's records keep those ids, and the judge is given
-  its content in the patch, which lies in the stop's scratch directory until the stop ends
-  (measured on 0.11.1 and this release; held by
+  name its commits by their ids, the project's records keep those ids, the judge is given its
+  content in the patch and the policy at its commit, and staging refreshes the modification
+  times of existing objects there; a checked-out submodule whose `.git` names an outside Git
+  directory puts that directory's `HEAD` into the judge's patch (register KI-252). The patch
+  lies in the stop's scratch directory and is removed when the stop ends normally; a killed
+  stop, or a failed cleanup, leaves it until a later hook removes stale scratch (measured on
+  0.11.1 and this release; held by
   `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`).
 - **The daemon's reference and operations documents say the same** (KI-113): the reference's
   bounded sessions, connections and I/O, and the operations document's "Worker ends on
-  disconnect" (it does not: the request runs to its end or its deadline) and memory sizing.
+  disconnect" (it does not: the request runs until it is done or the first check after its
+  deadline) and memory sizing.
 - **The reference says that the views of a Git change differ by surface** (contracts RC-12,
   KI-117): the daemon's and `rpc`'s `review.change` takes `review` and `rank` and refuses
   `diagnostics` (-32602), MCP's `review_change` the reverse. The Python package's install line
