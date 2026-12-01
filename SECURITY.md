@@ -324,7 +324,9 @@ flowchart LR
   answer is held to the same cap, measured after `json_line_safe`, and an error
   message is cut at 4 KiB (`MAX_ERROR_MESSAGE_BYTES`) where it is built, so request
   text an error repeats cannot push it past the cap; the MCP server's tool and
-  protocol errors are cut the same way. `deep-diff-forge rpc`
+  protocol errors are cut the same way, and so is the `requested` value of its
+  unsupported-version error (1,024 rendered bytes, hidden characters as escapes, a value that is
+  not a string named by its JSON type; 0.11.1 repeated it whole). `deep-diff-forge rpc`
   uses the same `process_line` and caps over stdio.
 - Each line read has a 30-second absolute deadline (`READ_TIMEOUT`), applied as
   the remaining time before every read, so slow byte-drip traffic cannot renew

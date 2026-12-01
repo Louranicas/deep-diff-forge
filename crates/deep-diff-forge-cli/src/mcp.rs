@@ -222,7 +222,17 @@ fn era_of(params: &Value, legacy: Option<&str>) -> Result<Era, Reject> {
             }
         }
         Some(requested) => {
-            let requested = requested.clone();
+            // Repeated as the other echoes are (MCP security assessment of 2026-12-01, F3: it came
+            // back whole, 1 MiB in, 1 MiB out): a string bounded with its hidden characters shown
+            // as escapes, anything else named by its JSON type.
+            let requested = match requested {
+                Value::String(text) => deep_diff_forge_core::display_safe_bounded(text, ECHO_BYTES),
+                Value::Null => "(a JSON null)".to_owned(),
+                Value::Bool(_) => "(a JSON boolean)".to_owned(),
+                Value::Number(_) => "(a JSON number)".to_owned(),
+                Value::Array(_) => "(a JSON array)".to_owned(),
+                Value::Object(_) => "(a JSON object)".to_owned(),
+            };
             Err(Box::new(move |id: &Value| {
                 let mut supported = vec![MODERN];
                 supported.extend(LEGACY);
@@ -1551,6 +1561,33 @@ mod tests {
         );
         assert_eq!(v["error"]["data"]["supported"][0], MODERN);
         assert_eq!(v["error"]["data"]["requested"], "1900-01-01");
+        // (MCP security assessment of 2026-12-01, F3) a long version comes back bounded, its
+        // hidden characters as escapes; a value that is not a string is named by its JSON type
+        let long = format!("\u{202e}{}", "9".repeat(1 << 20));
+        for (sent, back) in [
+            (json!(long), None),
+            (json!(19_000_101), Some("(a JSON number)")),
+            (json!(["2025-06-18"]), Some("(a JSON array)")),
+            (json!({"v": "x"}), Some("(a JSON object)")),
+            (json!(null), Some("(a JSON null)")),
+            (json!(true), Some("(a JSON boolean)")),
+        ] {
+            let asked = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {"_meta": {PROTOCOL_VERSION_KEY: sent, CLIENT_CAPABILITIES_KEY: {}}}});
+            let v = server.handle_line(&asked.to_string()).unwrap();
+            assert_eq!(v["error"]["code"], -32022, "{sent:.40}");
+            let requested = v["error"]["data"]["requested"].as_str().unwrap_or_default();
+            match back {
+                Some(back) => assert_eq!(requested, back, "{sent}"),
+                None => assert!(
+                    requested.starts_with("\\u{202e}9")
+                        && requested.ends_with(" bytes omitted]")
+                        && requested.len() <= ECHO_BYTES + 32,
+                    "a long version came back whole: {:.80} ({} bytes)",
+                    requested,
+                    requested.len()
+                ),
+            }
+        }
         let bare = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
         assert_eq!(
             server.handle_line(&bare.to_string()).unwrap()["error"]["code"],

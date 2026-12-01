@@ -85,6 +85,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   with any root could ask about every path. A repository whose top level, Git directory or common
   Git directory is outside the roots is named by the path as sent and that kind, no longer by the
   path Git resolved.
+- **MCP's unsupported-version error repeats the client's value within a bound**:
+  `error.data.requested` is cut to 1,024 rendered bytes with hidden characters shown as escapes,
+  as the server's other echoes are, and a value that is not a string is named by its JSON type
+  ("(a JSON number)"); before, it came back whole.
 
 ## [0.11.1] - 2026-11-30
 
