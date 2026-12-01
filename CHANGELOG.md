@@ -140,10 +140,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   and without a session `--range` read the policy at `HEAD`, which the branch under review can
   loosen. **Changed behaviour:** every such check now exits 7, among them every `--require-pass`
   without `--session` (the CI form `--range origin/main..HEAD` included: a CI gate on what stops
-  decided is `agent verify-branch BASE..HEAD`). Not closed: a stop that cannot take the project
-  lock (it is UNJUDGED), and a commit an earlier stop of the session failed that the check now
-  passes (after a looser policy was accepted, the stop reports the failure), are not seen by the
-  check, whose answer stays whole there.
+  decided is `agent verify-branch BASE..HEAD`; `agent check` without a session is advice). Two
+  causes the check did not see before are now among its differences: a project lock no stop can
+  take (its name a directory, a link, a FIFO, or a file a stop cannot open or lock: the stop is
+  UNJUDGED; the check uses the look of `agent doctor --gate`, which makes nothing), and a commit
+  that an earlier stop of the session answered with a hold, a fail or a final UNJUDGED while the
+  check now passes it (measured after a looser policy was accepted: the stop said FAIL STANDS). A
+  commit an earlier stop passed is unchanged. Among the newly refused, three where the stop lets
+  the change through: the CI form above over a passing range, a project with a clean linked
+  working tree, and a recorded pass after a stricter policy was accepted.
 - **`agent check` says that the first stop blocks for a cause a stop holds once** (lane C3, part
   2): paths marked skip-worktree, a file a stop cannot read, and a hold whose only cause is a label
   the judge does not know, which the check answers UNJUDGED or HOLD, now come with the line "The
