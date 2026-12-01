@@ -1002,8 +1002,9 @@ fn socket_at(path: &Path) {
 /// repository with a regular file, or an empty directory, named `reftable` in its Git directory
 /// is read, as 0.11.1 reads it (only a directory with Git's `tables.list` is the reftable
 /// storage). `hooks` as a link to a directory outside the roots, and links inside a real
-/// `hooks`, are refused with the link sentence (round 2 answered them; the closing ruling took
-/// that exemption out), and no hook runs.
+/// `hooks`, are answered again (C2.9: the common directory's `hooks` is passed where no looked
+/// directory lies under it), and no hook runs; a linked tree whose Git directory lies under
+/// `hooks` is looked at as any other.
 /// Row 3 (Vesper M1): a socket is let through: at `index` Git fails and the answer is Git's
 /// failure in DDF's words, no outside byte; elsewhere the repository is read. Row 13
 /// (C2-CL-L1): `objects` as a link outside gets the link sentence whether or not the store it
@@ -1042,30 +1043,49 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     answered("an empty directory named reftable", &|r| {
         std::fs::create_dir(r.join(".git/reftable")).unwrap();
     });
-    // (closing ruling row 1; rule 4: round 2 answered these two, by its `hooks` exemption, now
-    // taken out; 0.11.1 answered them, round 1 refused them, as now)
-    let refused = |what: &str, layout: &dyn Fn(&Path)| {
-        let r = two_commits(&format!("refused-{}", what.replace(' ', "-")));
-        layout(&r.0);
-        let engine = allowing(&[&r.0]);
-        for (n, answer) in every_selection(&engine, &r.0).into_iter().enumerate() {
-            let error = answer
-                .err()
-                .unwrap_or_else(|| panic!("{what}: selection {n} was answered"));
-            assert_eq!(error.message, link_refusal(&r.0), "{what}: selection {n}");
-        }
-    };
-    refused("hooks as a link outside the roots", &|r| {
+    // (C2.9; rule 4: round 2 answered these two, the closing of part one refused them, C2.9
+    // answers them again: the common directory's `hooks`, with nothing looked under it, is passed)
+    answered("hooks as a link outside the roots", &|r| {
         let _ = std::fs::remove_dir_all(r.join(".git/hooks"));
         std::os::unix::fs::symlink(&outside, r.join(".git/hooks")).unwrap();
     });
-    refused("links inside hooks", &|r| {
+    answered("links inside hooks", &|r| {
         std::fs::create_dir_all(r.join(".git/hooks")).unwrap();
         std::os::unix::fs::symlink(outside.join("pre-commit"), r.join(".git/hooks/pre-commit"))
             .unwrap();
         std::os::unix::fs::symlink(r.join("src/lib.rs"), r.join(".git/hooks/post-index-change"))
             .unwrap();
     });
+    // (C2.9: a linked tree whose own Git directory lies under the common directory's `hooks`:
+    // `hooks` is not passed there, and a link in that Git directory refuses; control: answered)
+    for link in [false, true] {
+        let main = two_commits(&format!("hooks-linked-tree-{link}"));
+        let tree = main.0.join("wt");
+        git(&main.0, &["worktree", "add", "-q", "-b", "side", tree.to_str().unwrap()]);
+        let common = main.0.join(".git");
+        std::fs::create_dir_all(common.join("hooks")).unwrap();
+        std::fs::rename(common.join("worktrees/wt"), common.join("hooks/wt")).unwrap();
+        std::fs::write(
+            tree.join(".git"),
+            format!("gitdir: {}\n", common.join("hooks/wt").display()),
+        )
+        .unwrap();
+        if link {
+            std::os::unix::fs::symlink(&outside, common.join("hooks/wt/extra")).unwrap();
+        }
+        let engine = allowing(&[&main.0]);
+        let answer = call(&engine, &json!({"repo": tree, "selection": "working_tree"}));
+        if link {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("a link in a linked tree's Git directory under hooks was passed"));
+            assert_eq!(error.message, link_refusal(&tree));
+        } else {
+            answer.unwrap_or_else(|e| {
+                panic!("(control) a linked tree under hooks was refused: {}", e.message)
+            });
+        }
+    }
     assert!(!ran.exists(), "a hook ran");
     answered("a socket elsewhere", &|r| {
         socket_at(&r.join(".git/monitor.sock"));

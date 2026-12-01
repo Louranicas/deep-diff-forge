@@ -158,9 +158,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
   (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
   private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS
-  object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory): refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
+  object store under `.git/lfs` counts). Still open, and stated (`SECURITY.md`, threat table): a
   hard link, a path replaced after the look, files the repository's configuration names outside
   the roots, and layouts the look does not enumerate.
+
+- **A linked `hooks` is answered again, and only where nothing looked lies under it** (lane C2,
+  C2.9). Part one refused a repository whose common directory's `hooks` is a link or holds one (a
+  hook linked into the tree, `hooks` linked to a tracked directory), which 0.11.1 answered; a
+  fix round passed `hooks` by name and so skipped a whole common directory that `commondir` set
+  under `hooks/c`, whose links to another repository were then followed (review of round 2,
+  C2-CL-R2-H1; taken out at the closing). The look now passes the common directory's `hooks`,
+  by its whole path, only where neither the Git directory nor the common directory lies at or
+  under it; a submodule's own `hooks` likewise. Git runs no hook there, but a file under it is
+  read where the repository's configuration names it (stated, L2a).
 
 - **`review_change` looks at each checked-out submodule's Git directory before a working-tree
   read** (lane C2, C2.8; review of part one, C2-CL-H2). A working-tree read carries the commit id
