@@ -126,6 +126,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   also makes such a file a raw record with no patch block, which the pairing refuses, so it is
   not used; the documents that said nothing is written now say this.
 
+### Security (lane C2)
+
+- **Changed from 0.11.1: a hook names a failing Git command with its exit status and a fixed
+  sentence, and repeats none of Git's words.** The hooks repeated Git's last `fatal:` or `error:`
+  line in their messages to the agent; with the repository's configuration including a file
+  outside the working tree, that line quoted the file's value (measured on 0.11.1: the start and
+  the stop repeated it). `review_change` has said the command and its status since lane C1; the
+  hooks, `agent check` and `agent doctor --gate` now do the same ("`git diff` exited with status
+  128 (Git's words are not repeated here: run the command in the repository to see them)"). The
+  reasons that put Git's words first so that a cut kept them now put the failing command first.
+
 ### Documentation
 
 - **`SECURITY.md` has one table of deployments and adversaries** ("Scope and trust boundaries"):

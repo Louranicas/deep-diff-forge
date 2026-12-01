@@ -251,27 +251,33 @@ fn ceiling_without(ceiling: &OsStr, trees: &[PathBuf]) -> OsString {
 /// A Git failure in words that do not change from one hook to the next: the time limit of a
 /// call is whatever its hook had left, and a reason that named it would be a new reason at
 /// every tool call ([`notice`] tells each reason once).
+///
+/// A failing Git command is named with its exit status and a fixed sentence, never with Git's
+/// own words (lane C2 of 0.11.2, `SECURITY.md`'s threat table, row 6): its last `fatal:` or
+/// `error:` line was repeated, and it can quote a value of a file the repository's configuration
+/// includes from outside the agent's workspace (Vesper's M3 input, measured in C1 for
+/// `review.change`). `review.change` says the same since C1.
 fn git_words(error: &GitAcquireError) -> String {
     match error {
         GitAcquireError::TimedOut { command, .. } => {
             format!("`{command}` did not finish in the time a hook has and was stopped")
         }
-        // Git's reason is its `fatal:` or `error:` line; a hint it prints first used to be all
-        // that a message had room for (fifth independent review of the hooks, HR5-L-4).
         GitAcquireError::CommandFailed {
-            command, stderr, ..
+            command,
+            code,
+            stderr,
         } => {
-            let lines = || {
-                stderr
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
+            let ended = code.map_or_else(
+                || "was stopped by a signal".to_owned(),
+                |code| format!("exited with status {code}"),
+            );
+            // (one cause is said in DDF's own words, found in Git's: what a person can repair)
+            let owner = if stderr.contains("detected dubious ownership") {
+                ": Git refuses a repository of dubious ownership (another user owns it; see `git config safe.directory`)"
+            } else {
+                ""
             };
-            let reason = lines()
-                .rfind(|line| line.starts_with("fatal:") || line.starts_with("error:"))
-                .or_else(|| lines().next_back())
-                .unwrap_or("it wrote no reason");
-            format!("`{command}` failed: {reason}")
+            format!("`{command}` {ended}{owner} ({GIT_WORDS_KEPT})")
         }
         // (a refusal of the hooks' own, with its reason: "invalid Git selection:" in front
         // of it said nothing of it)
@@ -279,6 +285,21 @@ fn git_words(error: &GitAcquireError) -> String {
         other => other.to_string(),
     }
 }
+
+/// [`git_words`] for a patch that could not be made: a Git failure as [`git_words`] says it, the
+/// other causes in their own words.
+fn patch_words(error: &JudgePatchError) -> String {
+    match error {
+        JudgePatchError::Failed(error) | JudgePatchError::Unreadable { error, .. } => {
+            git_words(error)
+        }
+        other => other.to_string(),
+    }
+}
+
+/// What [`git_words`] says in place of Git's own words.
+const GIT_WORDS_KEPT: &str =
+    "Git's words are not repeated here: run the command in the repository to see them";
 
 /// `agent hook <event> --client claude […]`.
 pub(crate) fn run(args: &[String]) {
@@ -12385,7 +12406,7 @@ pub(crate) fn check_units(
                         None,
                         unjudged(Why::new(
                             patch_error_class(&e),
-                            format!("what is staged cannot be judged: {e}"),
+                            format!("what is staged cannot be judged: {}", patch_words(&e)),
                         )),
                     )),
                 }
@@ -12407,7 +12428,7 @@ pub(crate) fn check_units(
                     Ok(bytes) => judge(&bytes, bound.as_ref()),
                     Err(e) => unjudged(Why::new(
                         patch_error_class(&e),
-                        format!("the commit could not be read from Git: {e}"),
+                        format!("the commit could not be read from Git: {}", patch_words(&e)),
                     )),
                 };
             units.push(("commit", Some(id.clone()), judged));
@@ -19266,6 +19287,38 @@ mod tests {
         assert!(git_words(&timed_out(1)).contains("`git add` did not finish"));
         let other = GitAcquireError::BudgetExceeded { limit_bytes: 9 };
         assert_eq!(git_words(&other), other.to_string());
+    }
+
+    /// Lane C2 of 0.11.2 (threat table, row 6): a failing Git command is named with its exit
+    /// status, or the signal that stopped it, and a fixed sentence; none of Git's words.
+    #[test]
+    fn a_failing_git_command_is_named_without_gits_words() {
+        let failed = |code| GitAcquireError::CommandFailed {
+            command: "git diff",
+            code,
+            stderr: "hint: x\nfatal: bad numeric config value 'SECRET_7719' for 'diff.renamelimit'"
+                .to_owned(),
+        };
+        assert_eq!(
+            git_words(&failed(Some(128))),
+            format!("`git diff` exited with status 128 ({GIT_WORDS_KEPT})"),
+            "a hook repeated Git's words"
+        );
+        assert_eq!(
+            git_words(&failed(None)),
+            format!("`git diff` was stopped by a signal ({GIT_WORDS_KEPT})")
+        );
+        let owner = GitAcquireError::CommandFailed {
+            command: "git rev-parse",
+            code: Some(128),
+            stderr: "fatal: detected dubious ownership in repository at '/SECRET_PATH'".to_owned(),
+        };
+        let said = git_words(&owner);
+        assert!(
+            said.contains("Git refuses a repository of dubious ownership")
+                && !said.contains("SECRET"),
+            "{said}"
+        );
     }
 
     /// Independent review of the hooks, HR-L-1: the scratch directory of a process that is

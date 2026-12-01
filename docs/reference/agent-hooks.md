@@ -643,7 +643,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   counts (180), the paths the hook quoted in it give way first, each cut in its middle with
   its first and last characters kept, so that the words that say what happened and what to
   do stay whole (since 0.11.1: under a long path the cut took the words at the end). Only the
-  hook's own paths give way: a judge's or Git's words, with any path or quote in them, are
+  hook's own paths give way: a judge's words, with any path or quote in them, are
   words, and a text whose words do not fit is cut at its end, with "…". So is a judge's own
   message past 300 characters. Not under this rule: a unit's name with the judge's words
   (240 characters), which is cut at its end; and reasons whose own words pass their bound
@@ -1034,8 +1034,9 @@ project and not judged at every stop while it is true, as stated above):
   `git worktree add` makes a tree under any name in the Git directory, also under the
   names Git uses itself (`repo.git/hooks/feature`, `repo.git/logs/feat`, `repo.git/svn`).
   Where Git fails or does not answer for the directory the session is in, the stop is
-  UNJUDGED with Git's words, which come first in its reason so that a cut for room keeps
-  them. So is a stop made from inside a Git directory (`.git`, `.git/hooks`,
+  UNJUDGED with the failing Git command and its exit status (since 0.11.2 a hook repeats none
+  of Git's own words, which can quote a value of a file outside the workspace), which come first
+  in its reason so that a cut for room keeps them. So is a stop made from inside a Git directory (`.git`, `.git/hooks`,
   `.git/NOTES_MERGE_WORKTREE` while `git notes merge` waits there, what other programs
   keep in it such as `.git/lfs`, a bare repository's own directory): its reason says that
   the session's directory is inside the Git directory and that Git cannot say which
@@ -1112,7 +1113,7 @@ project and not judged at every stop while it is true, as stated above):
 - `GIT_DISCOVERY_ACROSS_FILESYSTEM` is as the session has it. Unset, Git stops at a file
   system boundary (a mount, or a btrfs subvolume, which one unprivileged command makes):
   where a linked tree of the project lies across the boundary Git stopped at, the stop is
-  UNJUDGED with Git's words and that tree is one the session's directory may be in. A
+  UNJUDGED with the failing Git command and that tree is one the session's directory may be in. A
   boundary no linked tree lies across is Git's "no repository", as before (on many systems
   every directory under `/var` is below one).
 - A linked tree a failure is remembered of stays remembered while its directory stands,

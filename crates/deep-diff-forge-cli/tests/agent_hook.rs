@@ -2233,7 +2233,7 @@ fn allowed(decision: &Value) -> &str {
 /// another repository, a directory outside any, or one that was gone, the project's change
 /// was not judged and the stop passed with no output. The project is fixed by the session's
 /// first hook now (or named by the client), and is judged wherever the session has gone.
-/// (From inside the Git directory, which Git cannot place: `gits_words_are_never_cut_away`.)
+/// (From inside the Git directory, which Git cannot place: `the_failing_git_command_is_never_cut_away`.)
 #[test]
 fn the_project_is_judged_wherever_the_session_has_gone() {
     let scratch = Scratch::new("hook-project");
@@ -3102,6 +3102,54 @@ fn a_patch_that_cannot_be_made_is_unjudged_at_a_stop_and_told_once_as_advice() {
         assert!(advice("unreadable").contains("check_suppressed"));
     }
     assert!(!log.exists(), "the judge was run without a patch");
+}
+
+/// Lane C2 of 0.11.2 (`SECURITY.md`'s threat table, row 6): a hook message names a failing Git
+/// command with its exit status and a fixed sentence, and repeats none of Git's words. With the
+/// repository's configuration including a file outside the working tree whose value Git refuses
+/// (Vesper's M3 input), the start and the stop repeated Git's `fatal:` line, which quotes that
+/// value (0.11.1 and the base of this lane, measured); a plain `git diff` still shows it (the
+/// control that Git read the value).
+#[test]
+fn a_hook_repeats_none_of_gits_words() {
+    let scratch = Scratch::new("hook-git-words");
+    let root = repository(&scratch);
+    let (script, _, _) = failing_judge(&scratch);
+    let marker = "SECRET_OUTSIDE_WORDS_4471";
+    let leak = scratch.join("leak.cfg");
+    std::fs::write(&leak, format!("[diff]\n\trenameLimit = {marker}\n")).unwrap();
+    git(&root, &["config", "include.path", leak.to_str().unwrap()]);
+    silence_a_lint(&root);
+    let (code, started, _) = hook(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "words", false),
+    );
+    assert_eq!(code, 0);
+    let stopped = stop_from(&root, "words", &script).to_string();
+    for (what, said) in [("start", &started), ("stop", &stopped)] {
+        assert!(
+            !said.contains(marker),
+            "a hook's {what} repeated Git's words: {said}"
+        );
+        assert!(
+            said.contains(
+                "`git diff` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them)"
+            ),
+            "the {what} did not name the failing command with its status: {said}"
+        );
+    }
+    let control = Command::new("git")
+        .current_dir(&root)
+        .args(["diff"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", home())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&control.stderr).contains(marker),
+        "(control) Git did not read the included value"
+    );
 }
 
 /// Independent review of the hooks, HR-M-2, at the hook. A file under an ignore rule that was
@@ -8743,7 +8791,7 @@ fn a_tree_git_cannot_place_is_unjudged_and_never_taken_for_gits_own_files() {
         let said = allowed(&stop_with_path(&failing, &inside, "s", &script)).to_owned();
         assert!(
             said.starts_with("deep-diff-forge: UNJUDGED. ")
-                && said.contains("fatal: made to fail by the test. Whether the session's directory is another working tree could not be found out: it is inside the Git directory")
+                && said.contains("`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them). Whether the session's directory is another working tree could not be found out: it is inside the Git directory")
                 && said.contains("(a failure stands there)"),
             "{}: {said}",
             inside.display()
@@ -8780,14 +8828,15 @@ fn remove_both_records(tree: &Path) {
 }
 
 /// A stop from `cwd`, a directory Git cannot place as a working tree ("must be run in a work
-/// tree"): UNJUDGED, Git's words first, never "Git's own", and nothing remembered forgotten.
+/// tree"): UNJUDGED, the failing Git command first (named by its status since lane C2 of
+/// 0.11.2; before, by Git's `fatal:` line), never "Git's own", and nothing remembered forgotten.
 fn unplaced_stop(cwd: &Path, session: &str, script: &Path, inside_git_dir: bool) -> String {
     let before = remembered_lines();
     let said = allowed(&stop_from(cwd, session, script)).to_owned();
     assert!(
         said.starts_with("deep-diff-forge: UNJUDGED. ")
             && said.contains(
-                "`git rev-parse` failed: fatal: this operation must be run in a work tree. "
+                "`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them). "
             )
             && said.contains("could not be found out")
             && !said.contains("Git's own"),
@@ -8894,9 +8943,11 @@ fn a_tree_under_a_name_git_uses_whose_records_were_removed_is_unjudged() {
 /// directory inside the Git directory (`.git/NOTES_MERGE_WORKTREE`, where `git notes merge`
 /// has a person resolve a conflict) with a long path. Its reason gave the path first and
 /// Git's words after it, and a message shows a reason up to 300 characters: "…: fatal: this
-/// operation must b…" was all that could be read. Git's words come first.
+/// operation must b…" was all that could be read. The failure comes first. Old outcome (0.11.1):
+/// Git's `fatal:` line first; new (lane C2 of 0.11.2, threat table row 6): the failing command
+/// with its exit status and a fixed sentence first, none of Git's words.
 #[test]
-fn gits_words_are_never_cut_away() {
+fn the_failing_git_command_is_never_cut_away() {
     let scratch = Scratch::new("hook-git-words-first");
     let root = repository(&scratch);
     let (script, _) = reading_judge(&scratch);
@@ -8912,7 +8963,7 @@ fn gits_words_are_never_cut_away() {
         .find(|line| line.trim_start().starts_with("not judged: "))
         .unwrap_or_else(|| panic!("{said}"));
     assert!(
-        line.contains("fatal: this operation must be run in a work tree."),
+        line.contains("`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them).") && !line.contains("fatal:"),
         "{line}"
     );
     // the project is judged wherever the session is, also from the Git directory itself

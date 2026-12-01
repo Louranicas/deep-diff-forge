@@ -2501,9 +2501,9 @@ const THREAT_ROWS: [[&str; 9]; 12] = [
         "the project's Git directory, object store and `info/exclude` (L6a, L6b)",
         "the hooks' Git calls that compare a working tree with the repository's filters on (L6c); a filter written into the hooks' scratch configuration under the Git common directory (L6d)",
         "the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data",
-        "the hooks' messages to the agent, which repeat Git's last failure line (L6e)",
+        "the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it",
         "the judge on the pull request; the hooks are advice",
-        "the decision of row 5: stated limits L6a, L6b, L6c, L6d, L6e, L6f",
+        "the decision of row 5: stated limits L6a, L6b, L6c, L6d, L6f",
     ],
     [
         "7",
