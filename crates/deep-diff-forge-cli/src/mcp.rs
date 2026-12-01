@@ -4,7 +4,9 @@
 //! A dual-era MCP server (specification 2026-07-28, with the 2025-11-25 `initialize` handshake for
 //! legacy clients) whose tools are the daemon's own methods, so an MCP client gets exactly what the
 //! CLI and the daemon give: `review_patch` is `diff.compute`, `rank_patch` is `diff.rank`. Every
-//! tool is read-only; nothing it does writes a file, a store or a session.
+//! tool is read-only: nothing it does writes a file, a store or a session, except that the Git
+//! that `review_change` runs for a working-tree read can refresh the timestamp cache of the
+//! repository's index, as a plain `git diff` does (SECURITY.md, "Repository reads are opt-in").
 //!
 //! Framing is the stdio binding's: one JSON-RPC message per line, nothing else on stdout. A line
 //! longer than [`LINE_CAP`] is refused and skipped, so input can never grow memory past the cap.

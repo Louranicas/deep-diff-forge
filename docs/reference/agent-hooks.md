@@ -465,7 +465,12 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   patch. Where configuration would make a commit differ (`core.autocrlf`,
   `core.fileMode=false`, a filter), the judged tree is the working tree's bytes and modes.
   Making the patch writes nothing in the repository: the index and the objects are in a
-  scratch directory under the Git directory, removed afterwards. A working tree with paths
+  scratch directory under the Git directory, removed afterwards. Stated: the listing of
+  intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
+  the session-start hook and a stop, can have Git refresh the timestamp cache in the
+  repository's index when a tracked file's time changed and its content did not, as a plain
+  `git diff` does (no content, nothing staged; it takes `index.lock` for that moment, so a Git
+  command of the user's at the same instant can fail on the lock). A working tree with paths
   marked skip-worktree (a sparse checkout) is not judged: its absent files would read as
   deletions, so a stop is UNJUDGED with that reason and advice says so once; from 0.11.0 the
   marks first hold one stop (see "Causes that hold a stop once" below).

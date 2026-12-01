@@ -966,7 +966,9 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
 
 /// `review.change`: acquire a change from Git in an allowed repository, seal it, and answer with
 /// the chosen view. Git runs with the acquisition crate's fixed argv and a 30 s limit; nothing
-/// is written. A repository outside every allowed root is refused before Git runs.
+/// is written by DDF (Git, for a working-tree selection, can refresh the timestamp cache of the
+/// repository's index, as a plain `git diff` does). A repository outside every allowed root is
+/// refused before Git runs.
 fn review_change(
     params: &Value,
     allowed: &[std::path::PathBuf],

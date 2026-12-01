@@ -813,7 +813,10 @@ fn made(
 ///
 /// The entries of the repository's index are read (`git ls-files --stage`) and written into
 /// an index of the scratch repository, which borrows the object store; the tree is written
-/// there and diffed like a commit's. Nothing in the reviewed repository is written.
+/// there and diffed like a commit's. Nothing in the reviewed repository is written by DDF; the
+/// listing of intent-to-add entries (`git diff --name-only`, the index against the working tree)
+/// can have Git refresh the timestamp cache of the repository's index, as a plain `git diff`
+/// does ([`deep_diff_forge_core::git::ARGS`]).
 ///
 /// A stop judged the working tree and the commits. What was staged and then taken out of the
 /// working tree again without `git add` was in neither, and the next plain `git commit`

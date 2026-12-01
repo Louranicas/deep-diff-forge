@@ -31,7 +31,9 @@
 //! are listed with `git ls-files --others --exclude-standard -z` and each is
 //! diffed with `git diff --no-index … -- /dev/null <path>` (same flags). That
 //! command reads the file directly and never writes the index or object
-//! database, so acquisition does not mutate the repository (no `git add -N`).
+//! database (no `git add -N`). The `git diff` of the tracked working tree can: Git refreshes the
+//! timestamp cache of the index when a tracked file's time changed and its content did not, as a
+//! plain `git diff` does ([`deep_diff_forge_core::git::ARGS`] says why that is not turned off).
 //! Untracked entries Git lists as directories (nested repositories, shown with
 //! a trailing `/`) cannot be diffed as a file and are reported in
 //! [`GitAcquisition::omitted_untracked`] instead of being silently dropped.
@@ -756,8 +758,12 @@ pub fn repository_dirs(
 
 /// Acquire `selection` from the repository containing `repo`.
 ///
-/// Read-only: no index refresh (`--no-optional-locks`), no `git add -N`, no
-/// hooks, no external diff drivers.
+/// DDF writes nothing: no `git add -N`, no hooks, no external diff drivers. Git itself, for a
+/// working-tree selection, can refresh the timestamp cache of the repository's index when a
+/// tracked file's time changed and its content did not, as a plain `git diff` does (no content,
+/// nothing staged, no ref; it takes `index.lock` for that moment). `--no-optional-locks` does
+/// not stop it, and the setting that does is not used ([`deep_diff_forge_core::git::ARGS`]).
+/// The staged and range selections and the untracked listing do not write.
 ///
 /// # Errors
 /// Any [`GitAcquireError`]; nothing partial is returned.

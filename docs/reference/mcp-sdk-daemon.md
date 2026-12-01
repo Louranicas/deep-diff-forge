@@ -18,7 +18,11 @@ tools over stdio, one JSON-RPC message per line.
 | `verify_findings` | `deep-diff-forge.findings.v0`: each agent finding in `findings` checked against `patch` (address, line, path, freshness, size, duplicates) and accepted with its anchor normalised, or refused with a reason; `claim_verified` is always `false` |
 | `exit_code_registry` | Every documented exit code |
 
-Every tool is annotated `readOnlyHint: true`, and none writes anything. Every tool declares an
+Every tool is annotated `readOnlyHint: true`, and none writes anything, except that the Git
+`review_change` runs for a `working_tree` read can refresh the timestamp cache in the
+repository's index when a tracked file's time changed and its content did not, as a plain
+`git diff` does (no content, nothing staged, no ref; a Git command of the user's at the same
+instant can fail on `index.lock`). The `staged` and `range` reads do not write. Every tool declares an
 `outputSchema`. The patch tools' results always carry `schema`, `input_sha256` and `tool`, so an
 agent can check which bytes an answer is about. A full result arrives twice, as
 `structuredContent` and as a text copy, because the MCP specification asks servers to keep the

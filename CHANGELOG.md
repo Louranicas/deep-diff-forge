@@ -95,6 +95,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   had followed it and compared `/dev/null` with the file `null` in the directory it points at;
   nothing of that directory is read now. A link that becomes one after the look still fails the
   acquisition, as before.
+- **Stated: a working-tree read can have Git refresh the index's timestamp cache.** The
+  `git diff` that DDF runs for a working-tree read (`--git-working-tree`, `review_change`'s
+  `working_tree`, the hooks' listing of intent-to-add entries at the session start and a stop)
+  refreshes the timestamp cache in the repository's index when a tracked file's time changed
+  and its content did not, as a plain `git diff` does, and takes `index.lock` for that moment
+  (0.11.1 too; measured with Git 2.56.1: `--no-optional-locks` does not stop it). No content,
+  nothing staged and no ref is written. The setting that stops it, `diff.autoRefreshIndex=false`,
+  also makes such a file a raw record with no patch block, which the pairing refuses, so it is
+  not used; the documents that said nothing is written now say this.
 
 ## [0.11.1] - 2026-11-30
 

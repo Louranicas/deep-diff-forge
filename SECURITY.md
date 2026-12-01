@@ -458,7 +458,8 @@ bounded form.** What it holds to:
   `git commit` recorded it. The change the index holds against the tree's `HEAD` is a unit
   now ("Staged changes in" the path), judged when it is another change than the working
   tree's. Its entries are read with `git ls-files --stage` and written into an index of the
-  scratch repository; the repository's own index is not written.
+  scratch repository; no command of DDF's writes the repository's own index (Git's refresh of
+  its timestamp cache: "Nothing in the repository is written by the hooks' Git work", below).
 - **Which commits of others are judged.** A commit that was in the repository when the
   session began, named by any ref (remote-tracking ones included) or reflog, is not the
   session's, also when the session pulls it, merges it by fast-forward, rebases onto it or
@@ -790,10 +791,15 @@ bounded form.** What it holds to:
   configuration, an attribute that hides source as binary, a filter of the repository and
   one of the user, an `info/attributes` line and `core.autocrlf`, and require the same bytes
   and no run.
-- **Nothing in the repository is written.** The index that is filled and the objects that are
-  written are in a scratch directory under the Git common directory (`deep-diff-forge/`),
-  removed when the hook ends; the repository's index, object store and configuration are only
-  read. A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
+- **Nothing in the repository is written by the hooks' Git work.** The index that is filled and
+  the objects that are written are in a scratch directory under the Git common directory
+  (`deep-diff-forge/`), removed when the hook ends; the repository's object store and
+  configuration are only read, and its index is written by no command of DDF's. Stated: the
+  listing of intent-to-add entries (`git diff --name-only`, the index against the working
+  tree), run by the session-start hook and a stop, can have Git refresh the timestamp cache in
+  the repository's index when a tracked file's time changed and its content did not, as a
+  plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
+  moment, so a Git command of the user's at the same instant can fail on the lock). A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
   once `/proc` says its process is gone: only a directory directly under `deep-diff-forge/`,
   never what a link of that name points at. Two hooks in different process-id namespaces
   that share one repository can take each other's process for gone; the hook that loses its
@@ -1311,7 +1317,12 @@ says when it closed:
   root are passed on as before, and can name where that repository's `.git` file points. An
   untracked link to a directory is listed in `omitted_untracked` and not followed.
   The roots are an operator decision: any client of that daemon or MCP server can
-  read every change under them, though never write anything.
+  read every change under them. DDF itself writes nothing in the repository. Stated: Git, run
+  for a working-tree read, can refresh the timestamp cache in the repository's index when a
+  tracked file's time changed and its content did not, as a plain `git diff` does (no content,
+  nothing staged, no ref; it takes `index.lock` for that moment, so a Git command of the user's
+  at the same instant can fail on the lock). The staged and range reads and the untracked
+  listing do not write (measured with Git 2.56.1).
 - **Closed in 0.4.0: two `daemon start`s cannot race.** Before, between
   `remove_stale_socket`'s probe and the bind, a second start could remove the
   first's fresh socket and bind its own, leaving the first running but
