@@ -209,8 +209,8 @@ if hookrun session-start SessionStart left "$fw" && printf 'fn a() {}\n// \342\2
 then pass "$id"; else fail "$id" "$why"; fi
 
 # F4.d, `agent check` says what the stop says: with the Stop hook registered for this judge,
-# `agent check --session` after a stop judges the same units with the stop's inputs, says so
-# (its equality sentence), and gives each unit the stop's outcome.
+# `agent check --session` after a stop finds no tracked difference from it, says so (its sentence
+# and `whole_answer`), and gives each unit the stop's outcome.
 id="fw-agent-check-equals-the-stop[$fwn]"
 row "$id" '{}'
 policy "$d/repo/warden.toml" "$(sum "$ddf")"
@@ -224,7 +224,7 @@ d = json.load(open(sys.argv[1]))
 said = sys.argv[2]
 outcomes = sorted(u["outcome"] for u in d["units"])
 held = "HOLD" in said
-ok = d["stop"]["said"].startswith("Equal to the stop in its units and inputs: ") and len(outcomes) == 2
+ok = d["stop"]["said"].startswith("The check found no tracked difference between its units and inputs and those of a stop of this session.") and d["stop"]["whole_answer"] is True and len(outcomes) == 2
 ok = ok and (("hold" in outcomes) == held)
 sys.exit(0 if ok else 1)' "$d/check.json" "$said"
 then pass "$id"; else fail "$id" "$why; check: $(head -c 600 "$d/check.json" 2>/dev/null) $(head -c 200 "$d/check.err" 2>/dev/null)"; fi
