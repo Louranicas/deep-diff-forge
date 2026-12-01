@@ -346,8 +346,8 @@ deep-diff-forge --git-working-tree --include-untracked --diagnostics --json > "$
 - Never require shell aliases for correctness.
 - Never write outside explicit XDG state/runtime paths or the repository's
   `<git-common-dir>/deep-diff-forge/` ledger directory.
-- Never mutate Git state (`--git-*` runs `git` with a fixed argv and never
-  touches the index).
+- Never stage content or update refs (`--git-*` runs `git` with a fixed argv; Git
+  can refresh cached stat data in the index for a working-tree read).
 - Never start the daemon implicitly from read-only commands.
 - Never emit secrets in diagnostics or ledger records.
 - Bound memory: input caps at 64 MiB (exit `4` above).

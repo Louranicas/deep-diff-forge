@@ -13,16 +13,23 @@ tools over stdio, one JSON-RPC message per line.
 | `review_outline` | **Start here.** `deep-diff-forge.review-outline.v0` for `patch`: files in review-risk order with their hunks' addresses, ranges, `@@` headings and counts, no line text. Fits `max_bytes`; `cursor` continues |
 | `review_hunks` | `deep-diff-forge.review-hunks.v0`: chosen hunks verbatim, by `addresses` or `paths` (or all). Fits `max_bytes`; `cursor` continues |
 | `diagnose_patch` | One page of the [`deep-diff-forge.diagnostics.v0`](diagnostics.md) document `--stdin-patch --diagnostics --json` prints for `patch`: every label of the ranking, located, with the ids of its repairs. `max_bytes` (12,364 to 33,554,432, default 32,768) counts the tool result as the server writes it on the line, both copies; for a modern client the line adds 144 bytes, the server's version, the id as written and a line feed (the JSON-RPC envelope, `_meta` and `resultType`), for a legacy client fewer; 12,364 is three pages at the pager's floor of 4,096 (escaping at most doubles the text copy) and the 76 bytes around them. `cursor` continues; `page.document_sha256` is the SHA-256 of the whole document's bytes ([In MCP and the SDKs](diagnostics.md#in-mcp-and-the-sdks)) |
-| `review_change` | The outline, hunks or diagnostics (`view`: `outline`, `hunks`, `diagnostics`) of a change read straight from Git (`selection`: `staged`, `working_tree`, `range`), with an `acquisition` member that lists any `omitted_untracked` directories (a nested repository, or an untracked link to a directory, is not captured). Only for repositories the server was started with `--allow-repo`; Git is stopped after 30 s |
+| `review_change` | The outline, hunks or diagnostics (`view`: `outline`, `hunks`, `diagnostics`) of a change read straight from Git (`selection`: `staged`, `working_tree`, `range`), with an `acquisition` member that lists any `omitted_untracked` directories (a nested repository is not captured; an untracked link to a directory is refused, with words). Only for repositories the server was started with `--allow-repo`; Git is stopped after 30 s |
 | `explain_exit_code` | One exit code's family, name, meaning and next action |
 | `verify_findings` | `deep-diff-forge.findings.v0`: each agent finding in `findings` checked against `patch` (address, line, path, freshness, size, duplicates) and accepted with its anchor normalised, or refused with a reason; `claim_verified` is always `false` |
 | `exit_code_registry` | Every documented exit code |
 
-Every tool is annotated `readOnlyHint: true`, and none writes anything, except that the Git
-`review_change` runs for a `working_tree` read can refresh the timestamp cache in the
-repository's index when a tracked file's time changed and its content did not, as a plain
-`git diff` does (no content, nothing staged, no ref; a Git command of the user's at the same
-instant can fail on `index.lock`). The `staged` and `range` reads do not write. Every tool declares an
+Every tool is annotated `readOnlyHint: true`. DDF does not stage content or update refs during
+acquisition. Git can refresh cached stat data for a `working_tree` read of `review_change`
+(the index, when a tracked file's time changed and its content did not, as a plain `git diff`
+does; a Git command of the user's at the same instant can fail on `index.lock`). With a split
+index, staged reads and untracked listings can also update the shared index file's
+modification time, and a refresh then also writes `sharedindex.*` files. The server checks a
+repository once, before Git reads it (where it lies, and which filters its configuration
+defines): a process that can write under an allowed root while a call runs can have a filter
+written into the configuration after that run, or a checked path replaced by a link read (a
+repository outside the roots, named by the path under the root); do not allow a root that a
+process you trust less than the server can write. A file under a root is in scope by its name
+there: an untracked hard link to a file that also has a name outside the roots is read. Every tool declares an
 `outputSchema`. The patch tools' results always carry `schema`, `input_sha256` and `tool`, so an
 agent can check which bytes an answer is about. A full result arrives twice, as
 `structuredContent` and as a text copy, because the MCP specification asks servers to keep the

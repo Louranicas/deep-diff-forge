@@ -454,7 +454,10 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   the same evidence as `--git-working-tree`; only the Git selection raises
   `diff_suppressed`. A file that the repository's index lists
   is staged whatever an ignore rule says: one added with `git add -f` is in the next commit,
-  so it is in the patch. Staging reads no configuration: not the repository's, not the
+  so it is in the patch. (Stated: the filters of the repository's configuration are listed
+  once and switched off for what is read from the repository; a process left running that
+  rewrites that configuration during a stop can have its filter run by the stop's Git.)
+  Staging reads no configuration: not the repository's, not the
   user's, not the system's, and no attributes file of the user, so no filter any of them
   defines runs; the diff reads no attributes at all. One thing of the user's is carried over
   by hand, the ignore file (`core.excludesFile` in the user's configuration). For a state
@@ -467,7 +470,8 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   Making the patch writes nothing in the repository: the index and the objects are in a
   scratch directory under the Git directory, removed afterwards. Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
-  the session-start hook and a stop, can have Git refresh the timestamp cache in the
+  the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have
+  Git refresh the timestamp cache in the
   repository's index when a tracked file's time changed and its content did not, as a plain
   `git diff` does (no content, nothing staged; it takes `index.lock` for that moment, so a Git
   command of the user's at the same instant can fail on the lock). A working tree with paths
@@ -781,8 +785,9 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   given, the policy and the patches it gives the judge, and removes it before it exits; it
   makes `.git/deep-diff-forge/` when that is missing and removes it again when it made it and
   it is empty. Making its directory, it removes what killed hooks left there, as every hook
-  does. It changes neither the index nor the working tree (`git status` and the index file are
-  as they were), nor anything in the state directory. A check with `--session` that ran a judge
+  does. It stages nothing and changes neither the working tree nor anything in the state
+  directory; where it makes a judge's patch, Git can refresh cached stat data in the index (the
+  listing of intent-to-add entries, as at a stop). A check with `--session` that ran a judge
   also appends one record to the project's ledger (below), in one bounded append: the
   session's key, how many units it judged and how many of them did not pass, and nothing else
   (no line, no path, none of the judge's words); `--json` says in `ledger` whether it was
@@ -1279,11 +1284,17 @@ Stated limits, which the judge on the pull request covers:
   a lock that cannot be taken, where 0.11.1 wrote and blocked. Where what it would have blocked
   is only a commit's hold for a label the judge does not know, it says HOLD ("What this stop
   would have held is not held"; 0.11.1 said FAIL STANDS), and the ledger records no blocked
-  turn for any unit of such a stop. What a stop says and decides about saving follows its last
+  turn for any unit of such a stop; so does a stop that works without the session's state,
+  under its own reason for that. What a stop says and decides about saving follows its last
   save: a later save that writes the session's state clears an earlier one's error. A new key
   the first save could not put in place (a session's first save in a state directory without
   a key) stays pending: the later save puts it in place before the state, or fails with that
-  cause and writes no state.
+  cause and writes no state. Where another hook put its key in place first (two first hooks at
+  once, of any sessions), the save writes nothing and says so ("another hook put the hooks' key
+  in place … first, and this hook's records are keyed with its own; nothing was written"): its
+  records are keyed with a key on no disk. The session's next hook reads the key in place and
+  records the session as its first hook does (a session-start hook that lost records nothing,
+  as any start hook that cannot save).
   An advice hook whose save is refused (the lock cannot be taken, the name no longer names its
   lock, another hook kept the state since it read it, the write turn not free within its wait)
   gives no advice and says so once in the session for that cause, where it can make its marker
@@ -1520,7 +1531,8 @@ Stated limits, which the judge on the pull request covers:
     said beside its rules, the name and the state of a cause that holds once, the mark of many
     lines) is HMAC-SHA-256 under the user's key, `key` in the state directory: 32 random
     bytes, mode 0600, made by the first hook that keeps a state (written to a file of its own
-    and linked into place, so of two first hooks the second reads the first's key), read only
+    and linked into place, so of two first hooks the second reads the first's key and writes
+    no state under its own: it says so, and the session's next hook starts again), read only
     as a regular file of exactly 32 bytes and never through a final link. The state names the
     key it was kept under (`key_id`, 16 hex digits of a SHA-256 that gives nothing of the key
     away), and the file of judged commits keeps rule ids and class codes only. What the key

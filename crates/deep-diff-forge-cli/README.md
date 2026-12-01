@@ -46,8 +46,8 @@ deep-diff-forge --help
 
 Structured Git input runs Git itself (fixed argv, no shell) and takes paths,
 statuses, modes and blob IDs from `git diff --raw -z` records. Unlike
-`git diff |`, it sees untracked files and C-quoted paths, and it never writes
-the index:
+`git diff |`, it sees untracked files and C-quoted paths, and it stages nothing
+(Git can refresh cached stat data in the index for a working-tree read):
 
 ```bash
 deep-diff-forge --git-working-tree --include-untracked --json  # staged + unstaged + untracked vs HEAD

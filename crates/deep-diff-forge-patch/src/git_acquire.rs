@@ -763,7 +763,8 @@ pub fn repository_dirs(
 /// tracked file's time changed and its content did not, as a plain `git diff` does (no content,
 /// nothing staged, no ref; it takes `index.lock` for that moment). `--no-optional-locks` does
 /// not stop it, and the setting that does is not used ([`deep_diff_forge_core::git::ARGS`]).
-/// The staged and range selections and the untracked listing do not write.
+/// With a split index, staged reads and untracked listings can also update the shared index
+/// file's modification time, and a refresh then also writes `sharedindex.*` files.
 ///
 /// # Errors
 /// Any [`GitAcquireError`]; nothing partial is returned.
