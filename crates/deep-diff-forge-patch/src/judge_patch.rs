@@ -1148,7 +1148,8 @@ pub fn worktrees(
 }
 
 /// Whether the working tree at `tree` has changes that are not committed: staged, unstaged or
-/// untracked. Asked with `git status`, told not to refresh the index, so nothing is written.
+/// untracked. Asked with `git status` with optional locks disabled. With a split index, Git can
+/// still update the shared index file's modification time.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a status over a mebibyte is one (and is a tree

@@ -796,10 +796,10 @@ bounded form.** What it holds to:
   configuration, an attribute that hides source as binary, a filter of the repository and
   one of the user, an `info/attributes` line and `core.autocrlf`, and require the same bytes
   and no run.
-- **Nothing in the repository is written by the hooks' Git work.** The index that is filled and
+- **The hooks' Git work stages nothing in the repository.** The index that is filled and
   the objects that are written are in a scratch directory under the Git common directory
   (`deep-diff-forge/`), removed when the hook ends; the repository's object store and
-  configuration are only read, and its index is written by no command of DDF's. Stated: the
+  configuration are only read, and no command of DDF's stages content in its index. Stated: the
   listing of intent-to-add entries (`git diff --name-only`, the index against the working
   tree), run by the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have Git refresh the timestamp cache in
   the repository's index when a tracked file's time changed and its content did not, as a
@@ -1323,7 +1323,7 @@ says when it closed:
   before anything is resolved. The top-level refusal still tells that a directory above the
   root is a Git repository. No answer repeats Git's words: a failing Git command is named with
   its exit status, and a repository whose directories Git cannot name gets one sentence. An
-  untracked link to a directory is refused before Git runs (DDF queries the target's file type).
+  untracked link to a directory is refused before `git diff --no-index` is run on that entry (DDF queries the target's file type).
   The roots are an operator decision: any client of that daemon or MCP server can
   read every change under them. DDF does not stage content or update refs during acquisition.
   Stated: Git can refresh cached stat data for a working-tree read (the index, when a tracked

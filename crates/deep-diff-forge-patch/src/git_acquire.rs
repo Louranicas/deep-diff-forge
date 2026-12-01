@@ -1,4 +1,4 @@
-// DDF integration: R02, R03, R07. Native structured Git acquisition: run Git with a fixed argv (no shell), bind the selection to resolved object IDs, capture untracked files without touching the index, and keep the exact patch bytes authoritative.
+// DDF integration: R02, R03, R07. Native structured Git acquisition: run Git with a fixed argv (no shell), bind the selection to resolved object IDs, capture untracked files without staging them, and keep the exact patch bytes authoritative.
 // Design/status: docs/RECOMMENDATION_INTEGRATION.md#patch-truth
 // Module index: docs/RECOMMENDATION_INTEGRATION.md#patch-truth
 //! Structured Git acquisition port.
@@ -1321,7 +1321,8 @@ pub fn diff_files(
 /// `git diff --no-index -- /dev/null <path>`; return the entries that are
 /// directories (nested repositories) and could not be captured.
 ///
-/// An untracked symbolic link to a directory is refused before Git runs, with words that say
+/// An untracked symbolic link to a directory is refused before `git diff --no-index` is run on
+/// it, with words that say
 /// what to do: `--no-index` follows it and compares `/dev/null` with the file `null` in the
 /// directory it points at, so the link was never reviewed as a link (MCP security assessment of
 /// 2026-12-01, F4; the acquisition failed after Git had read that file). Listing it as omitted

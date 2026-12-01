@@ -467,7 +467,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `.gitattributes` file in the working tree does convert content, and is itself in the
   patch. Where configuration would make a commit differ (`core.autocrlf`,
   `core.fileMode=false`, a filter), the judged tree is the working tree's bytes and modes.
-  Making the patch writes nothing in the repository: the index and the objects are in a
+  Making the patch stages nothing in the repository: the index and the objects are in a
   scratch directory under the Git directory, removed afterwards. Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
   the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have

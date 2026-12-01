@@ -101,7 +101,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   omission notice when it is cut, with hidden characters shown as escapes, as the server's other
   echoes are, and a value that is not a string is named by its JSON type ("(a JSON number)");
   before, it came back whole.
-- **An untracked link to a directory is refused before Git runs, with words**
+- **An untracked link to a directory is refused before `git diff --no-index` is run on it, with words**
   (`--include-untracked`, `review_change`'s `include_untracked`): "untracked file refused:
   `…` is a symbolic link to a directory, which is not reviewed as a link while it is untracked:
   ignore it, remove it, or stage it (a staged link is reviewed as a link)", exit 4 on the

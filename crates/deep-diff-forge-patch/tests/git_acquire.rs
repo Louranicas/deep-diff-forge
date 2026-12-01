@@ -773,7 +773,8 @@ fn a_tracked_file_touched_and_unchanged_is_no_change() {
 }
 
 /// MCP security assessment of 2026-12-01, F4, and review of C1, Claude L3: an untracked symbolic
-/// link to a directory is refused before Git runs, with words that say what to do (Git's
+/// link to a directory is refused before `git diff --no-index` is run on it, with words that say
+/// what to do (Git's
 /// `--no-index` follows it and compared `/dev/null` with the file `null` in the directory it
 /// points at; the refusal came after Git had read it, as a mismatch). It is not passed as omitted:
 /// `git add -A` would commit it as a link that no review saw. Staged, it is reviewed as a link
