@@ -12825,6 +12825,142 @@ fn a_stop_whose_last_keep_saved_says_nothing_of_an_earlier_keep_that_could_not()
     }
 }
 
+/// A stop that is its session's first hook, whose first keep is refused at putting the new key
+/// in place (review of P5e, R3-M1), uncommitted credential in `k.rs`: `then` runs while the
+/// stop judges, between its first keep and its last, and the stop's answer is returned with
+/// its scratch directory, the repository, the judge and the hooks' state directory.
+///
+/// How the first keep meets the refusal: the test holds the state directory's write turn while
+/// the stop starts; once the stop has written its start into the project's ledger (after it
+/// looked for a key and found none), a directory is put at the key's name and the turn let go.
+/// The first keep then makes the directory's `.gitignore`, finds no key it can read at the
+/// name, and writes no state; the judge's first call waits for the test (go-files). Where the
+/// stop's wait for the turn ran out before the test let it go (a host far too slow for the
+/// second the stop waits), the first keep failed at the turn instead: no `.gitignore` is there
+/// then, and it is tried again in a new directory, at most five times.
+fn stop_whose_first_key_is_refused(
+    label: &str,
+    active: bool,
+    then: impl Fn(&Path),
+) -> (Value, Scratch, PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for attempt in 1..=5 {
+        let scratch = Scratch::new(&format!("{label}-{attempt}"));
+        let root = repository(&scratch);
+        let (script, _log) = reading_judge(&scratch);
+        secret(&root, "k.rs");
+        let dir = sessions();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (key, held) = (dir.join("key"), scratch.join("judge.held"));
+        let started = root.join(".git/deep-diff-forge/ledger.jsonl");
+        let turn = nix::fcntl::Flock::lock(
+            std::fs::File::open(&dir).unwrap(),
+            nix::fcntl::FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap_or_else(|(_, errno)| panic!("(control) the write turn was not had: {errno}"));
+        std::fs::write(scratch.join("judge.hold"), "").unwrap();
+        let (said, reached) = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                home_in(&scratch);
+                stop_as(&root, "key-refused", &script, active)
+            });
+            // (each bound is a guard against a hang, not a margin)
+            let asked = std::time::Instant::now();
+            while !std::fs::read_to_string(&started).is_ok_and(|text| text.contains("\"start\"")) {
+                assert!(
+                    !stop.is_finished() && asked.elapsed() < std::time::Duration::from_secs(60),
+                    "{label}: the stop wrote no start into the ledger"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::fs::create_dir(&key).unwrap();
+            drop(turn);
+            while !held.exists() {
+                assert!(
+                    !stop.is_finished() && asked.elapsed() < std::time::Duration::from_secs(60),
+                    "{label}: the stop did not reach its judge"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let reached = dir.join(".gitignore").exists();
+            if reached {
+                assert!(
+                    key.is_dir() && states_in(&dir).is_empty(),
+                    "{label}: (control) the first keep wrote what it should not"
+                );
+                then(&dir);
+            }
+            std::fs::remove_file(&held).unwrap();
+            (stop.join().unwrap(), reached)
+        });
+        if reached {
+            return (said, scratch, root, script, dir);
+        }
+        eprintln!("{label}: attempt {attempt}: the stop's first keep did not reach the key");
+    }
+    panic!("{label}: (control) the first keep did not reach the key in five attempts");
+}
+
+/// Review of P5e, R3-M1: a stop's first keep, refused at putting the session's new key in place,
+/// leaves the key pending. Where the refusal is gone at the last keep, that keep puts the key in
+/// place and then the state: the stop blocks the credential and says nothing of a state it could
+/// not keep, and the next stop (one that follows the block) reads that the failure has blocked
+/// and lets the session stop. (Before: the last keep wrote the state with no key; the next stop
+/// found none, drew another and forgot the block, and blocked again.)
+#[test]
+fn a_key_refused_at_the_first_keep_is_kept_by_the_last() {
+    let (said, _scratch, root, script, dir) =
+        stop_whose_first_key_is_refused("hook-key-refused-once", false, |dir| {
+            std::fs::remove_dir(dir.join("key")).unwrap();
+        });
+    let words = blocked(&said);
+    assert!(
+        !words.contains("could not keep its state"),
+        "a stop whose last keep saved its state said it could not: {words}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("key")).map(|key| key.len()).ok(),
+        Some(32),
+        "the last keep did not put the pending key in place"
+    );
+    let next = stop_as(&root, "key-refused", &script, true);
+    assert!(
+        next["decision"] != "block"
+            && stop_words(&next)
+                .contains("This failure has already blocked a stop of this session"),
+        "the next stop did not read the block of the session: {next}"
+    );
+}
+
+/// Review of P5e, R3-M1: a key that cannot be put in place at either keep is the last keep's
+/// error. The stop says its state could not be kept, with the key's cause; one that follows a
+/// block lets the agent stop under FAIL STANDS. (Before: the last keep wrote the state with no
+/// key and said nothing.)
+#[test]
+fn a_key_refused_at_both_keeps_is_said() {
+    for active in [false, true] {
+        let label = format!("hook-key-refused-twice-{active}");
+        let (said, ..) = stop_whose_first_key_is_refused(&label, active, |_| {});
+        let words = stop_words(&said);
+        assert!(
+            words.contains(
+                "The hook could not keep its state (its state could not be saved: the hooks' key file "
+            ) && words.contains(" is not a regular file)"),
+            "{label}: a stop whose last keep could not put the key in place did not say so: {said}"
+        );
+        if active {
+            assert!(
+                said["decision"] != "block"
+                    && words.starts_with("deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked"),
+                "{label}: a continuing stop whose state could not be saved did not let the failure stand: {said}"
+            );
+        } else {
+            assert_eq!(said["decision"], "block", "{label}: {said}");
+        }
+    }
+}
+
 /// P5e (the project lock): the doctor's link `policy_accepted` looks at the project lock
 /// (`deep-diff-forge/project.lock`), which a stop takes before it records a pass. Made a
 /// directory, a FIFO, a link or a link to nothing, no stop can take it, and every stop that the

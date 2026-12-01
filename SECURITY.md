@@ -905,9 +905,8 @@ bounded form.** What it holds to:
   its marker (an empty file beside the scratch directory; an advice hook that cannot have the
   session's lock in a third of a second says nothing); the advice hook then gives no advice
   while it cannot record its session state. A later save of a stop that writes the session's
-  state clears an earlier one's error, also where the earlier one failed at putting a new key in
-  place: the next hook can then forget what the session has blocked and reported, with no word
-  from that stop. A
+  state clears an earlier one's error; a new key the earlier one could not put in place stays
+  pending, and the later save puts it in place before the state or fails with that cause. A
   stop that already follows a block, would otherwise block, and whose last save failed says
   FAIL STANDS instead of blocking again, whatever the cause; since P5e that includes the
   refusals above and the errnos that are now a lock that cannot be taken, where 0.11.1 wrote and

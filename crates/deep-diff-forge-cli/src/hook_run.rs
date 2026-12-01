@@ -2033,7 +2033,7 @@ struct Session {
     /// The judged commits with what this hook added, not written yet.
     judged: Option<Vec<String>>,
     /// A key this hook drew because the state directory has none, put in place by the first
-    /// [`Session::keep`] ([`keep_key`]).
+    /// [`Session::keep`] that gets that far ([`keep_key`]), and pending until one did.
     new_key: Option<[u8; 32]>,
 }
 
@@ -2200,8 +2200,11 @@ impl Session {
             }
         }
         ignore_everything_at(at);
-        if let Some(key) = self.new_key.take() {
+        // (the key stays pending until it is in place: a later keep tries it again, and a key
+        // that still cannot be put in place is that keep's error; review of P5e, R3-M1)
+        if let Some(key) = self.new_key {
             keep_key_at(at, &key).map_err(saved)?;
+            self.new_key = None;
         }
         // (the state names the key its digests were made with)
         self.state.key_id = hook::current_key_id();
@@ -10596,7 +10599,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     notes.append(&mut memory);
     // What a stop says and decides about saving follows its last keep (review of P5e, E1): a
     // keep that writes the session's state clears an earlier keep's error (a write turn busy only
-    // at the first). Nothing to write leaves it. Open (R3-M1): a failed first key is lost here.
+    // at the first). Nothing to write leaves it. A new key the first keep could not put in place
+    // is still pending: this keep puts it in place before the state, or fails (R3-M1).
     let pending = !session.nothing_to_keep();
     match session.keep_in(&turn, write_wait(deadline)) {
         Ok(()) if pending => unsaved = None,
@@ -18740,6 +18744,72 @@ mod tests {
             "a state was kept through a link at the state directory: {said:?}"
         );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// Review of P5e, R3-M1: a new key that a keep could not put in place stays pending. Here a
+    /// directory stands at the key's name at the first keep (as one put there after the hook
+    /// looked for a key): that keep says why and writes no state. Taken away, the next keep puts
+    /// this hook's key in place and then the state, so the next hook reads the key the state was
+    /// written under. Left there, the next keep fails too, with the key's cause, and writes no
+    /// state. (Before: the first keep used the key up, and the next wrote the state with no key.)
+    #[test]
+    fn a_new_key_that_could_not_be_kept_is_kept_by_the_next_keep_or_fails_it() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-refused");
+        for row in ["refused once", "refused twice"] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            std::fs::create_dir(dir.join(KEY_FILE)).unwrap();
+            let refused = |said: &Result<(), String>| {
+                said.as_ref().is_err_and(|said| {
+                    said.starts_with("its state could not be saved: the hooks' key file ")
+                        && said.ends_with(" is not a regular file")
+                })
+            };
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            assert!(
+                refused(&said) && !file.exists(),
+                "{row}: (control) the first keep was not refused at the key: {said:?}"
+            );
+            if row == "refused once" {
+                std::fs::remove_dir(dir.join(KEY_FILE)).unwrap();
+            }
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            if row == "refused once" {
+                assert!(
+                    said.is_ok() && std::fs::read(dir.join(KEY_FILE)).ok() == Some(vec![7; 32]),
+                    "{row}: the next keep did not put the pending key in place: {said:?}"
+                );
+                assert_eq!(
+                    hook_key(&dir, || Err(std::io::Error::other("no key drawn"))),
+                    Ok(([7; 32], false)),
+                    "{row}: the next hook does not read the key the state was kept under"
+                );
+                assert!(
+                    load(&file).is_ok_and(|kept| kept == Some(session.state.clone())),
+                    "{row}: the state was not kept"
+                );
+            } else {
+                assert!(
+                    refused(&said) && !file.exists(),
+                    "{row}: a keep that could not put the pending key in place said it kept the state: {said:?}"
+                );
+            }
+        }
     }
 
     /// A write of a state of session `s` in the directory `dir` (a fresh `stops`, with a new key

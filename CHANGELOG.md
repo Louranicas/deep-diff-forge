@@ -60,9 +60,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   directory's lock (a same-user act) that outlasts a hook's wait prevents the pending saves of
   every session that keeps its state there, and the advice that needs such a save. A stop's
   words and decision about saving follow its last save: a later save that writes the session's
-  state clears an earlier one's error. Not covered: where the first save failed at putting a new
-  key in place, the later save writes the state without trying the key again, and the next hook
-  can then forget what the session has blocked and reported, with no word from this stop.
+  state clears an earlier one's error. A new key the first save could not put in place stays
+  pending: the later save puts it in place before the state, or fails with that cause and
+  writes no state.
 - **A process that removes the session's lock file at every attempt no longer costs a stop its
   whole wait in CPU**: the look again after the lock file was found gone pauses, as every other
   look does.
