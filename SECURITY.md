@@ -1453,7 +1453,8 @@ says when it closed:
   allow a root that a process you trust less than the server can write (threat table, L3a, L3b,
   L5a). A file under a root is
   in scope by its name there, whatever other names it has: an untracked hard link to a file
-  that also has a name outside the roots is read (measured; threat table, L2c).
+  that also has a name outside the roots is read (measured; threat table, L2c;
+  `an_untracked_hard_link_to_a_file_outside_the_roots_is_read_as_stated`).
 - **Closed in 0.4.0: two `daemon start`s cannot race.** Before, between
   `remove_stale_socket`'s probe and the bind, a second start could remove the
   first's fresh socket and bind its own, leaving the first running but

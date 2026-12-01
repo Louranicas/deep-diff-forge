@@ -1005,3 +1005,40 @@ fn a_hard_link_and_a_path_replaced_after_the_look_are_read_as_stated() {
         "a path replaced after the look was not read: the limit L3b no longer holds as stated, so the threat table must say so: {raced}"
     );
 }
+
+/// Lane C2 of 0.11.2, C2.6 (Vesper L1, measured): a file under a root is in scope by its name
+/// there, whatever other names it has. An untracked hard link under the root to a file that also
+/// has a name outside the roots is read, and its bytes are in the answer: the stated limit
+/// (`SECURITY.md`'s threat table, L2c), shown to hold as written. Control: the same file as a
+/// symbolic link is not read through (an untracked link is reviewed as a link).
+#[test]
+fn an_untracked_hard_link_to_a_file_outside_the_roots_is_read_as_stated() {
+    let (inside, outside) = (repo("hardlink-in"), repo("hardlink-out"));
+    let marker = "HARD_LINKED_FROM_OUTSIDE_3317";
+    let far = outside.0.join("far.txt");
+    std::fs::write(&far, format!("{marker}\n")).unwrap();
+    std::fs::hard_link(&far, inside.0.join("near.txt")).unwrap();
+    std::os::unix::fs::symlink(&far, inside.0.join("pointer.txt")).unwrap();
+    let engine = allowing(&[&inside.0]);
+    let answer = call(
+        &engine,
+        &json!({"repo": inside.0, "selection": "working_tree", "include_untracked": true, "view": "hunks", "paths": ["near.txt", "pointer.txt"]}),
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let hunks = answer["hunks"].as_array().unwrap();
+    let text_of = |path: &str| {
+        hunks
+            .iter()
+            .filter(|hunk| hunk["path"] == path)
+            .map(ToString::to_string)
+            .collect::<String>()
+    };
+    assert!(
+        text_of("near.txt").contains(marker),
+        "an untracked hard link to a file outside the roots was not read: the limit L2c no longer holds as stated: {answer}"
+    );
+    assert!(
+        !text_of("pointer.txt").contains(marker) && text_of("pointer.txt").contains("far.txt"),
+        "(control) an untracked symbolic link was read through: {answer}"
+    );
+}
