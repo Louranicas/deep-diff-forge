@@ -420,7 +420,7 @@ fn check_uses_the_session_base_and_the_installed_judge() {
     assert_eq!(doc["units"][1]["unit"], "commit", "{doc}");
     assert_eq!(doc["stop"]["whole_answer"], true, "{doc}");
     assert!(
-        text.contains("Equal to the stop in its units and inputs"),
+        text.contains("The check found no tracked difference between its units and inputs and those of a stop of this session."),
         "{text}"
     );
 
@@ -818,7 +818,8 @@ fn stop_and_check(schema: &str, answer: &str, change: impl FnOnce(&Path)) -> (St
 /// F3.d: on the same tree each unit's answer under `agent check --session` is the stop's
 /// decision, for verdict v2 and v3, PASS, HOLD, FAIL and an exit 7 whose document cannot be
 /// read, and for a staged change the tree no longer has; every unit was judged, so the check
-/// says it equals the stop in its units and inputs.
+/// says it found no tracked difference from the stop (0.11.2; it said "Equal to the stop in its
+/// units and inputs" until lane C3's closing).
 #[test]
 fn check_equals_the_stop_on_the_same_tree() {
     let v2 = "forge-warden.verdict.v2";
@@ -860,7 +861,8 @@ fn check_equals_the_stop_on_the_same_tree() {
 
 /// F3.d: each commit is judged by its own patch: a session of two commits, the second failing,
 /// gives two units that agree with the stop; a range of one of them is one unit and the check
-/// no longer says it equals the stop; a range that is not one line, or that holds a commit from
+/// no longer says it found no tracked difference (until lane C3's closing: "This is not the
+/// stop's whole answer"); a range that is not one line, or that holds a commit from
 /// before the session, is refused.
 #[test]
 #[expect(clippy::too_many_lines, reason = "one session, its ranges in turn")]
@@ -929,7 +931,7 @@ fn a_range_is_judged_commit_by_commit() {
         None,
     );
     assert!(
-        text.contains("Equal to the stop in its units and inputs"),
+        text.contains("The check found no tracked difference between its units and inputs and those of a stop of this session."),
         "{text}"
     );
 
@@ -951,9 +953,9 @@ fn a_range_is_judged_commit_by_commit() {
         &["--session", "s1", "--range", "HEAD~1..HEAD"],
         None,
     );
-    assert!(!text.contains("Equal to the stop"), "{text}");
+    assert!(!text.contains("The check found no tracked difference between its units and inputs and those of a stop of this session."), "{text}");
     assert!(
-        text.contains("This is not the stop's whole answer"),
+        text.contains("The check could not establish that its units and inputs match a stop of this session."),
         "{text}"
     );
 
@@ -1560,7 +1562,7 @@ exit "$code"
 #[test]
 fn a_cause_a_stop_holds_once_is_said_to_block_the_first_stop() {
     use std::os::unix::fs::PermissionsExt as _;
-    const ONCE: &str = "The stop may differ: a cause in the working tree that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop that meets it; a later turn's first stop blocks again only when the cause's state has changed, at most three stops of the session; otherwise it is UNJUDGED, or HOLD for the label (the session's memory of it is not read here)";
+    const ONCE: &str = "The stop may differ: a working-tree cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) can block the first stop of a turn that encounters it. If it first appears on a stop already following a block, it waits for a fresh turn. A later turn's first stop blocks again only when the cause's state has changed, at most three stops of the session; otherwise it is UNJUDGED, or HOLD for the label (the session's memory of it is not read here)";
     for (name, once) in [
         ("skip-worktree", true),
         ("unreadable", true),
@@ -1980,5 +1982,5 @@ fn a_commit_held_for_an_unknown_label_is_said_to_block_when_first_judged() {
         text.contains("The stop may differ: a commit held only for a label the judge does not know blocks the stop that first judges it, and each further such commit can block a later stop"),
         "the check does not say how a commit with a version gap blocks: {text}"
     );
-    assert!(!text.contains("a cause in the working tree"), "{text}");
+    assert!(!text.contains("a working-tree cause"), "{text}");
 }

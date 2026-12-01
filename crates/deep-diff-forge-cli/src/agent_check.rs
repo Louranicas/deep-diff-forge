@@ -1,10 +1,11 @@
-//! `agent check` (F3): the judgement a stop gives, on demand, unit by unit: the uncommitted
-//! change, the staged change when it is another, and each commit by its own patch (a session's
-//! commits, or those of `--range`). With `--session ID` it reads that session's state, read
-//! only, for the base the session recorded and the commits that are the session's; the judge,
-//! the policy and the ranker directory come from the registered `Stop` hook, never from `PATH`.
-//! It says it equals the stop in its units and inputs only when it judged every unit the stop
-//! answers for with the stop's inputs, and it lists what the stop can still decide otherwise.
+//! `agent check` (F3): on demand, a judgement of the working-tree, staged and selected commit
+//! units the check reconstructs: the uncommitted change, the staged change when it is another,
+//! and each commit by its own patch (a session's commits, or those of `--range`). With
+//! `--session ID` it reads that session's state, read only, for the base the session recorded
+//! and the commits that are the session's; the judge, the policy and the ranker directory come
+//! from the registered `Stop` hook, never from `PATH`. It says it found no tracked difference
+//! from a stop of the session only when it found none of those it tracks, lists each one it
+//! found, and lists where the next stop can still decide differently.
 
 use crate::emit;
 use crate::hook::{self, Judged};
@@ -14,10 +15,10 @@ use std::path::Path;
 
 pub(crate) const CHECK_USAGE: &str = "deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]";
 
-/// Said when not every unit a stop answers for was judged with the stop's inputs.
-const NOT_WHOLE: &str = "This is not the stop's whole answer: not every unit a stop of this session answers for was judged here with the stop's inputs (the lines \"Not as the stop\" say what differs).";
-/// Said only when every unit a stop of the session answers for was judged with its inputs.
-const EQUAL: &str = "Equal to the stop in its units and inputs: every unit a stop of this session answers for (the uncommitted change, the staged change where it is another, and each commit of the session by its own patch, in bound mode where a stop's is) was judged here with the stop's patch, the policy at the base the session recorded, and the judge and rankers of the registered Stop hook. What the stop then decides can still differ: the lines \"The stop may differ\" say where.";
+/// Said when the check found a difference it tracks (each one in `stop.differences`).
+const NOT_WHOLE: &str = "The check could not establish that its units and inputs match a stop of this session. See the listed differences.";
+/// Said only when the check found none of the differences it tracks.
+const EQUAL: &str = "The check found no tracked difference between its units and inputs and those of a stop of this session. The next stop can still decide differently.";
 
 /// What a stop of the session judges by the project's frontier (F13.b) that this check, which
 /// judges the session's own commits, does not. `args` name the policy as the stop is given it.
@@ -272,7 +273,7 @@ fn may_differ(checked: &crate::hook_run::Checked, answered: Option<&[String]>) -
         })
     };
     if refused(false) {
-        said.push("a cause in the working tree that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop that meets it; a later turn's first stop blocks again only when the cause's state has changed, at most three stops of the session; otherwise it is UNJUDGED, or HOLD for the label (the session's memory of it is not read here)".to_owned());
+        said.push("a working-tree cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) can block the first stop of a turn that encounters it. If it first appears on a stop already following a block, it waits for a fresh turn. A later turn's first stop blocks again only when the cause's state has changed, at most three stops of the session; otherwise it is UNJUDGED, or HOLD for the label (the session's memory of it is not read here)".to_owned());
     }
     if refused(true) {
         said.push("a commit held only for a label the judge does not know blocks the stop that first judges it, and each further such commit can block a later stop".to_owned());
