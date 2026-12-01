@@ -993,7 +993,39 @@ fn an_owner_filter_runs_unless_the_repository_names_its_driver() {
     }
 }
 
-/// A caller count Git reads but DDF cannot (`strtoul` takes a leading space) is refused rather
+/// Review of part two, C2P2-CL-L2 (ruling 3 row 3): the submodule look keeps its deadline. With an
+/// already expired time limit and one small submodule, it answers nothing: the listing is
+/// stopped by the time limit, or the look refuses; control: with time, the look passes.
+#[test]
+fn the_submodule_look_answers_nothing_past_its_deadline() {
+    use deep_diff_forge_patch::{look_at_submodules, repository_dirs};
+    let fx = fixture("submodule-deadline");
+    let r = &fx.root;
+    let sub = r.join("m");
+    std::fs::create_dir(&sub).unwrap();
+    git_out(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    git_out(&sub, &["add", "f.txt"]);
+    git_out(&sub, &["commit", "-q", "-m", "m"]);
+    git_out(r, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+    git_out(r, &["commit", "-q", "-m", "m"]);
+    let dirs = repository_dirs(r, &options(false)).unwrap();
+    let everywhere = |_: &std::path::Path| true;
+    assert!(
+        matches!(look_at_submodules(&dirs, &options(false), &everywhere), Ok(Ok(()))),
+        "(control) the look with time did not pass"
+    );
+    let spent = GitAcquireOptions {
+        time_limit: std::time::Duration::ZERO,
+        ..options(false)
+    };
+    assert!(
+        !matches!(look_at_submodules(&dirs, &spent, &everywhere), Ok(Ok(()))),
+        "a submodule look past its deadline passed"
+    );
+}
+
+/// A caller count Git reads but DDF cannot (`strtoul` takes a leading space) is refused rather/// A caller count Git reads but DDF cannot (`strtoul` takes a leading space) is refused rather
 /// than guessed: numbering from 0 would replace the caller's entries.
 #[test]
 fn an_unreadable_caller_git_config_count_is_refused() {

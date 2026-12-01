@@ -1223,6 +1223,178 @@ fn a_submodule_git_directory_under_hooks_is_walked() {
     }
 }
 
+/// `selection` of the repository at `repo`, served with `root` allowed, in a thread of its own:
+/// `None` when no answer came within 60 s (a read that blocks, as a FIFO's; the thread is left
+/// behind and the test fails by name).
+fn ask_within(
+    root: &Path,
+    repo: &Path,
+    selection: &str,
+) -> Option<Result<Value, deep_diff_forge_daemon::RpcError>> {
+    let (root, repo, selection) = (root.to_path_buf(), repo.to_path_buf(), selection.to_owned());
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let engine = allowing(&[&root]);
+        let mut params = json!({"repo": repo, "selection": selection, "view": "hunks"});
+        if selection == "range" {
+            params["range"] = json!("HEAD~1..HEAD");
+        }
+        let _ = send.send(call(&engine, &params));
+    });
+    receive.recv_timeout(std::time::Duration::from_secs(60)).ok()
+}
+
+/// A superproject under its own root with a checked-out embedded submodule `m` whose Git
+/// directory was moved to `<sup>/gd` (inside the root), and a link `<sup>/gd-out` to the Git
+/// directory of `outside`. Returns the superproject and `m`.
+fn moved_submodule(name: &str, outside: &Path) -> (Dir, PathBuf) {
+    let sup = two_commits(name);
+    let sub = sup.0.join("m");
+    std::fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    git(&sub, &["add", "f.txt"]);
+    git(&sub, &["commit", "-qm", "m"]);
+    git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+    git(&sup.0, &["commit", "-qm", "m"]);
+    std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+    std::os::unix::fs::symlink(outside.join(".git"), sup.0.join("gd-out")).unwrap();
+    (sup, sub)
+}
+
+/// Review of part two, C2P2-CL-H2 (ruling 3 row 2): a submodule's `.git` file and a `commondir`
+/// file are read exactly as Git reads them, or the working-tree read is refused. Git keeps a
+/// final space or tab as part of the path and strips only final `\n` and `\r`; a trimmed read
+/// took `gitdir: ../gd \n`, where `gd ` is a link outside, for the clean `gd`. Each form is
+/// refused (working tree; the outside HEAD in no answer; staged and range answered), beside a
+/// plain-named control (`gd-out`, outside: refused) and a clean control (answered). The long
+/// member is 5,000 bytes whose first 4,096 name the clean directory and whose whole names the
+/// outside one: a prefix read is not enough.
+#[test]
+fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
+    let outside = outside_with("exact-outside", "EXACT_OUTSIDE_7733");
+    let outside_head = head_of(&outside.0);
+    // `../gd` and five "/." to a length past 4,096, then back out to `gd-out`
+    let long = |lead: &str| {
+        let mut text = lead.to_owned();
+        while text.len() < 4100 {
+            text.push_str("/.");
+        }
+        text.push_str("/../gd-out\n");
+        assert!(text.len() > 4096 && text.len() < 5000);
+        text
+    };
+    let gitfile_forms: [(&str, String, Option<&str>); 7] = [
+        ("clean", "gitdir: ../gd\n".to_owned(), None),
+        ("plain-named outside", "gitdir: ../gd-out\n".to_owned(), None),
+        ("trailing space", "gitdir: ../gd \n".to_owned(), Some("gd ")),
+        ("trailing tab", "gitdir: ../gd\t\n".to_owned(), Some("gd\t")),
+        ("carriage return", "gitdir: ../gd\r\n".to_owned(), None),
+        ("two final newlines", "gitdir: ../gd\n\n".to_owned(), None),
+        ("long", long("gitdir: ../gd"), None),
+    ];
+    for (n, (form, text, link)) in gitfile_forms.iter().enumerate() {
+        let (sup, sub) = moved_submodule(&format!("exact-gitfile-{n}"), &outside.0);
+        if let Some(link) = link {
+            std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join(link)).unwrap();
+        }
+        std::fs::write(sub.join(".git"), text).unwrap();
+        exact_member(&sup.0, &format!(".git file, {form}"), *form == "clean", &outside_head);
+    }
+    // `commondir` in the submodule's own Git directory (`m/.git` a directory): `.` names that
+    // directory itself; its forms as above, the long one leading from `.`
+    let commondir_forms: [(&str, String, Option<&str>); 7] = [
+        ("clean", ".\n".to_owned(), None),
+        ("plain-named outside", "../../gd-out\n".to_owned(), None),
+        ("trailing space", ". \n".to_owned(), Some(". ")),
+        ("trailing tab", ".\t\n".to_owned(), Some(".\t")),
+        ("carriage return", ".\r\n".to_owned(), None),
+        ("two final newlines", ".\n\n".to_owned(), None),
+        ("long", long(".").replace("/../gd-out", "/../../gd-out"), None),
+    ];
+    for (n, (form, text, link)) in commondir_forms.iter().enumerate() {
+        let (sup, sub) = moved_submodule(&format!("exact-commondir-{n}"), &outside.0);
+        std::fs::rename(sup.0.join("gd"), sub.join(".git")).unwrap();
+        if let Some(link) = link {
+            std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git").join(link))
+                .unwrap();
+        }
+        std::fs::write(sub.join(".git/commondir"), text).unwrap();
+        exact_member(&sup.0, &format!("commondir, {form}"), *form == "clean", &outside_head);
+    }
+}
+
+/// One member of the exact-read test: the working tree answered (`clean`) or refused with the
+/// submodule sentence; staged and range answered; the outside HEAD in no answer.
+fn exact_member(sup: &Path, what: &str, clean: bool, outside_head: &str) {
+    for selection in ["working_tree", "staged", "range"] {
+        let answer = ask_within(sup, sup, selection)
+            .unwrap_or_else(|| panic!("{what}, {selection}: no answer within 60 s"));
+        if selection == "working_tree" && !clean {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("{what}: the working tree was answered"));
+            assert_eq!(error.message, submodule_refusal(sup), "{what}");
+        } else {
+            let answer = answer
+                .unwrap_or_else(|e| panic!("{what}, {selection}: refused: {}", e.message));
+            assert!(
+                !answer.to_string().contains(outside_head),
+                "{what}, {selection}: the outside HEAD is in the answer"
+            );
+        }
+    }
+}
+
+/// Review of part two, Astra A3-M6 and C2P2-CL-M1 (ruling 3 row 3): nothing under a submodule's
+/// Git directory is opened before that directory is known to lie under a root, and nothing
+/// that is not a regular file is read. A FIFO at `<m>/.git/commondir` (inside the root) had a
+/// working-tree read wait with no end; a link at `commondir` to a regular file outside; a
+/// `.git` file naming a Git directory outside the roots whose `commondir` is a FIFO (a hang would
+/// show a read outside). Each refused at once (the test's own 60 s bound, never a margin).
+#[test]
+fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_roots() {
+    let outside = outside_with("fifo-cd-outside", "FIFO_CD_OUTSIDE_8844");
+    let mkfifo = |path: &Path| {
+        let made = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success());
+    };
+    let (sup, sub) = moved_submodule("fifo-cd-inside", &outside.0);
+    std::fs::rename(sup.0.join("gd"), sub.join(".git")).unwrap();
+    mkfifo(&sub.join(".git/commondir"));
+    let error = ask_within(&sup.0, &sup.0, "working_tree")
+        .unwrap_or_else(|| panic!("a FIFO at commondir was opened: no answer within 60 s"))
+        .err()
+        .unwrap_or_else(|| panic!("a FIFO at commondir was answered"));
+    assert_eq!(error.message, submodule_refusal(&sup.0), "a FIFO at commondir");
+
+    let (sup, sub) = moved_submodule("link-cd", &outside.0);
+    std::fs::rename(sup.0.join("gd"), sub.join(".git")).unwrap();
+    std::fs::write(outside.0.join("cd-target"), ".\n").unwrap();
+    std::os::unix::fs::symlink(outside.0.join("cd-target"), sub.join(".git/commondir")).unwrap();
+    let error = ask_within(&sup.0, &sup.0, "working_tree")
+        .unwrap_or_else(|| panic!("a link at commondir: no answer within 60 s"))
+        .err()
+        .unwrap_or_else(|| panic!("a link at commondir to a file outside was answered"));
+    assert_eq!(error.message, submodule_refusal(&sup.0), "a link at commondir");
+
+    let far = two_commits("fifo-cd-far");
+    mkfifo(&far.0.join(".git/commondir"));
+    let (sup, sub) = moved_submodule("fifo-cd-outside-dir", &outside.0);
+    std::fs::write(
+        sub.join(".git"),
+        format!("gitdir: {}\n", far.0.join(".git").display()),
+    )
+    .unwrap();
+    let error = ask_within(&sup.0, &sup.0, "working_tree")
+        .unwrap_or_else(|| {
+            panic!("a commondir under a Git directory outside the roots was opened: no answer within 60 s")
+        })
+        .err()
+        .unwrap_or_else(|| panic!("a Git directory outside the roots was answered"));
+    assert_eq!(error.message, submodule_refusal(&sup.0), "a Git directory outside");
+}
+
 /// What `review.change` says of a repository with a checked-out submodule whose Git directory it
 /// does not read through (lane C2 of 0.11.2, C2.8).
 fn submodule_refusal(sent: &Path) -> String {
@@ -1536,7 +1708,7 @@ fn an_untracked_hard_link_to_a_file_outside_the_roots_is_read_as_stated() {
 /// One `review_change` through `mcp` with a `git` first in `PATH` that logs every call, the
 /// answer and the number of the calls that find a repository (`rev-parse` asked for the top
 /// level, the Git directory or the common directory).
-fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize) {
+fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize, usize) {
     use std::io::Write as _;
     let bin = Scratch::new(&format!("discovery-{name}"));
     let log = bin.join("calls.log");
@@ -1552,7 +1724,7 @@ fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real} \"$@\"\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"GIT_DIR=${{GIT_DIR-unset}}\" \"$*\" >> {log}\nexec {real} \"$@\"\n",
             log = log.display(),
             real = real.trim()
         ),
@@ -1602,7 +1774,15 @@ fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize
                     .any(|asked| call.contains(asked))
         })
         .count();
-    (answer["result"].clone(), found)
+    // (the calls after the finding call that run without the checked Git directory: review of
+    // part two, ruling 3 row 9)
+    let unpinned = calls
+        .lines()
+        .skip_while(|call| !call.contains("rev-parse"))
+        .skip(1)
+        .filter(|call| call.starts_with("GIT_DIR=unset "))
+        .count();
+    (answer["result"].clone(), found, unpinned)
 }
 
 /// Lane C2 of 0.11.2, C2.2: Git finds the repository once per request, no higher than the
@@ -1685,17 +1865,21 @@ fn a_repository_is_found_once_and_no_higher_than_its_root() {
         ("a root of /", vec![root_slash], at_root.join("sub")),
     ];
     for (n, (what, roots, repo)) in cases.into_iter().enumerate() {
-        let (answer, found) = served_and_counted(&roots, &repo, &format!("case-{n}"));
+        let (answer, found, unpinned) = served_and_counted(&roots, &repo, &format!("case-{n}"));
         assert_eq!(answer["isError"], false, "{what}: {answer}");
         assert_eq!(
             found, 1,
             "{what}: the repository was found {found} times in one request"
         );
+        assert_eq!(
+            unpinned, 0,
+            "{what}: {unpinned} Git calls of the acquisition ran without the checked GIT_DIR"
+        );
     }
     let colon = base.join("a:b");
     let under = colon.join("root");
     made(&under);
-    let (answer, found) = served_and_counted(&[&under], &under, "colon-above");
+    let (answer, found, _) = served_and_counted(&[&under], &under, "colon-above");
     assert_eq!(
         answer["isError"], true,
         "a root below a `:` was read: {answer}"
@@ -1712,7 +1896,7 @@ fn a_repository_is_found_once_and_no_higher_than_its_root() {
     );
     let named = base.join("c:d");
     made(&named);
-    let (answer, _) = served_and_counted(&[&named], &named, "colon-named");
+    let (answer, _, _) = served_and_counted(&[&named], &named, "colon-named");
     assert_eq!(
         answer["isError"], false,
         "a root whose own name holds a `:`: {answer}"

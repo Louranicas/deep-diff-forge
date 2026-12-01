@@ -897,25 +897,25 @@ impl Look {
     }
 }
 
-/// Look at the Git directory of each checked-out submodule of the working tree `dirs` names, as
+/// Look at the Git directory of each submodule of the working tree `dirs` names, as
 /// [`look_inside`] looks at the repository's own, before a working-tree read (lane C2 of 0.11.2,
 /// C2.8; review of C2 part one, C2-CL-H2). Measured on 0.11.1 (`probes/c28_probe.py`): a
-/// working-tree read carries the commit id of the `HEAD` of each first-level submodule that is
-/// checked out (an entry at `<path>/.git`), read through that submodule's own Git directory,
-/// also where it lies outside the allowed roots; a staged or range read, a nested submodule and
-/// one not checked out read none of it.
+/// working-tree answer can carry the changed submodule's `HEAD`, read through that submodule's
+/// own Git directory, also where that lies outside the allowed roots; only a working-tree read
+/// reads a submodule's `HEAD` or content.
 ///
-/// Which submodules: the index's gitlinks (mode 160000, at any stage), listed by one `git ls-files`
-/// run with the checked `GIT_DIR` and `GIT_WORK_TREE`. For each with a `<path>/.git`: that
-/// entry is a directory, a regular file `gitdir: <dir>` (read here, up to 4 KiB), or a link
-/// (followed); its Git directory, and the one its `commondir` names, resolved by
-/// `canonicalize`, must satisfy `allowed`, and each is walked as [`look_inside`] walks (no
-/// symbolic link, FIFO or device; `hooks` at the top passed; no reftable), unless it lies under
-/// a directory already looked at (an absorbed submodule's lies under the repository's own).
-/// One deadline, from the options' time limit, for all of them; each directory has the entry
-/// and depth bounds of its own. No count of submodules is bounded otherwise: an absorbed
-/// submodule's Git directory is not walked again, and refusing past a count would refuse a
-/// superproject that 0.11.1 answered.
+/// Which submodules: the index's gitlinks (mode 160000, at any stage), listed by one `git
+/// ls-files --stage` of the whole index, run with the checked `GIT_DIR` and `GIT_WORK_TREE`
+/// (a listing over 64 MiB is refused). For each with a `<path>/.git` entry: that entry is a
+/// directory, a link (followed), or a regular file in the one form [`exact_name`] reads; the Git
+/// directory it names must satisfy `allowed` before anything in it is opened; its `commondir`,
+/// where there is one, must be a regular file [`exact_name`] reads and name a directory that
+/// satisfies `allowed`; each is then walked as [`look_inside`] walks (no symbolic link, FIFO or
+/// device; nothing passed by name; no `reftable/tables.list`), unless it lies at or under a
+/// directory already walked. Anything else refuses. The entry and depth bounds hold per walked
+/// directory; one deadline, from the options' time limit, for the whole look, checked before
+/// each gitlink and after each walk: a superproject with very many submodules is refused by the
+/// time limit, not by a count.
 /// A look followed by a use, as [`look_inside`] (`SECURITY.md`, L3b).
 ///
 /// # Errors
@@ -955,16 +955,26 @@ pub fn look_at_submodules(
         64 * 1024 * 1024,
     )?;
     let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
+    let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
     // each entry is `MODE ID STAGE\tPATH`
     for entry in listing.split(|byte| *byte == 0) {
         let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
             continue;
         };
         let (head, path) = (&entry[..tab], &entry[tab + 1..]);
-        // (any stage: an unmerged gitlink is checked out all the same, as package C2b has it;
-        // its stages share one `<path>/.git`, looked at once)
+        // (any stage, as package C2b has it: each matching index record is resolved; the stages
+        // of an unmerged gitlink name one `<path>/.git`, and a directory already walked is not
+        // walked again)
         if !head.starts_with(b"160000 ") {
             continue;
+        }
+        // In this order, per gitlink (review of part two, Astra A3-M6 and C2P2-CL-M1, ruling 3
+        // row 3): the deadline; `lstat` of `<path>/.git`; the Git directory it names; that
+        // directory under a root before anything in it is opened; its `commondir`; that one
+        // under a root; the walks. The only reads are the two of `exact_name`, each of a regular
+        // file by `lstat` and at most 4,096 bytes (a FIFO at `commondir` held a read with no end).
+        if passed() {
+            return Ok(Err(Indirection::Submodule));
         }
         let at = dirs.top.join(path_from_bytes(path.to_vec()));
         let dotgit = at.join(".git");
@@ -977,25 +987,27 @@ pub fn look_at_submodules(
         let Some(git_dir) = submodule_git_dir(&at, &dotgit, kind) else {
             return Ok(Err(Indirection::Submodule));
         };
-        let common = match std::fs::read(git_dir.join("commondir")) {
-            Ok(named) => {
-                let named = String::from_utf8(named).ok();
-                let Some(common) = named
-                    .as_deref()
-                    .map(str::trim_end)
-                    .and_then(|named| std::fs::canonicalize(git_dir.join(named)).ok())
+        if !allowed(&git_dir) {
+            return Ok(Err(Indirection::Submodule));
+        }
+        let named = git_dir.join("commondir");
+        let common = match std::fs::symlink_metadata(&named) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+            Ok(found) if found.file_type().is_file() => {
+                let Some(common) = exact_name(&named, "")
+                    .and_then(|name| std::fs::canonicalize(git_dir.join(name)).ok())
+                    .filter(|dir| dir.is_dir())
                 else {
                     return Ok(Err(Indirection::Submodule));
                 };
                 common
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
-            Err(_) => return Ok(Err(Indirection::Submodule)),
+            _ => return Ok(Err(Indirection::Submodule)),
         };
+        if !allowed(&common) {
+            return Ok(Err(Indirection::Submodule));
+        }
         for dir in [git_dir, common] {
-            if !allowed(&dir) {
-                return Ok(Err(Indirection::Submodule));
-            }
             // (a directory at or under one already walked is covered: every walk goes through
             // its whole tree and passes nothing by name. This stops being true the day a walk
             // omits any subtree: then such a directory must be walked by itself. Review of C2
@@ -1012,38 +1024,66 @@ pub fn look_at_submodules(
                 deepest: LOOK_DEPTH,
                 deadline,
             };
-            if look.dir(&dir, 0).is_err() {
+            if look.dir(&dir, 0).is_err() || passed() {
                 return Ok(Err(Indirection::Submodule));
             }
             looked.push(dir);
         }
     }
-    if deadline_after(std::time::Duration::ZERO) >= deadline {
+    if passed() {
         return Ok(Err(Indirection::Submodule));
     }
     Ok(Ok(()))
 }
 
-/// The Git directory a submodule's `<at>/.git` of `kind` names, canonical: the directory
-/// itself; a link, followed; a regular file `gitdir: <dir>` (relative to `at`), up to 4 KiB.
-/// `None` for anything else (a FIFO, a device, a file that names no directory).
+/// The Git directory a submodule's `<at>/.git` of `kind` names, canonical and a directory: the
+/// directory itself; a link, followed; a regular file in the one form [`exact_name`] reads,
+/// `gitdir: PATH` (relative to `at`). `None` for anything else.
 fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Option<PathBuf> {
-    use std::io::Read as _;
     let named = if kind.is_file() {
-        let mut text = Vec::new();
-        std::fs::File::open(dotgit)
-            .ok()?
-            .take(4096)
-            .read_to_end(&mut text)
-            .ok()?;
-        let text = String::from_utf8(text).ok()?;
-        at.join(text.strip_prefix("gitdir: ")?.trim_end())
+        at.join(exact_name(dotgit, "gitdir: ")?)
     } else if kind.is_dir() || kind.is_symlink() {
         dotgit.to_path_buf()
     } else {
         return None;
     };
     std::fs::canonicalize(named).ok().filter(|dir| dir.is_dir())
+}
+
+/// The most bytes of a `.git` file or a `commondir` file [`exact_name`] reads.
+const NAME_FILE_MOST: u64 = 4096;
+
+/// The path a `.git` file (`prefix` `gitdir: `) or a `commondir` file (`prefix` empty) names,
+/// read exactly or not at all (review of part two, C2P2-CL-H2; ruling 3 row 2): a regular file
+/// by `lstat`, read whole and refused when longer than [`NAME_FILE_MOST`] bytes (never a
+/// prefix of it), valid UTF-8, exactly `prefix` + PATH + one optional final `\n`; PATH not empty,
+/// holding no control character and not ending in white space. Git strips only final `\n` and
+/// `\r`, and keeps a final space as part of the path: `gitdir: ../clean \n` named `clean `, a
+/// link outside, where a trimmed read named `clean`. A form this server and Git could read
+/// differently is refused, never interpreted; nothing is trimmed. (A file replaced between the
+/// `lstat` and the open is read as it is then: `SECURITY.md`, L3b.)
+fn exact_name(file: &Path, prefix: &str) -> Option<String> {
+    use std::io::Read as _;
+    let looked = std::fs::symlink_metadata(file).ok()?;
+    if !looked.file_type().is_file() || looked.len() > NAME_FILE_MOST {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(NAME_FILE_MOST + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > NAME_FILE_MOST {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let rest = text.strip_prefix(prefix)?;
+    let name = rest.strip_suffix('\n').unwrap_or(rest);
+    let plain = !name.is_empty()
+        && !name.chars().any(char::is_control)
+        && !name.ends_with(char::is_whitespace);
+    plain.then(|| name.to_owned())
 }
 
 /// A socket cannot be opened as a file, so Git reads nothing through one (fsmonitor's, where a
