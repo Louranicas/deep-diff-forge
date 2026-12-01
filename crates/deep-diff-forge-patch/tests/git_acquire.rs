@@ -772,13 +772,15 @@ fn a_tracked_file_touched_and_unchanged_is_no_change() {
     }
 }
 
-/// MCP security assessment of 2026-12-01, F4: an untracked symbolic link to a directory is named in
-/// `omitted_untracked`, as a nested repository is, and the rest is captured; nothing of the
-/// directory it points at is in the patch, a file there named `null` included (`--no-index`
-/// compared `/dev/null` with that file). Before, the one link failed the whole acquisition. A link
-/// to a file is still captured as a link (its target's path, never its content).
+/// MCP security assessment of 2026-12-01, F4, and review of C1, Claude L3: an untracked symbolic
+/// link to a directory is refused before Git runs, with words that say what to do (Git's
+/// `--no-index` follows it and compared `/dev/null` with the file `null` in the directory it
+/// points at; the refusal came after Git had read it, as a mismatch). It is not passed as omitted:
+/// `git add -A` would commit it as a link that no review saw. Staged, it is reviewed as a link
+/// (its target's path, mode 120000), as the words say; a link to a file is reviewed as a link
+/// untracked too.
 #[test]
-fn an_untracked_link_to_a_directory_is_named_as_omitted() {
+fn an_untracked_link_to_a_directory_is_refused_with_words() {
     let fx = fixture("dir-link");
     let outside = fx.root.parent().unwrap().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
@@ -786,19 +788,24 @@ fn an_untracked_link_to_a_directory_is_named_as_omitted() {
     std::fs::write(outside.join("other.txt"), b"MARKER-OTHER\n").unwrap();
     std::os::unix::fs::symlink(&outside, fx.root.join("dirlink")).unwrap();
     std::os::unix::fs::symlink(outside.join("other.txt"), fx.root.join("filelink")).unwrap();
-    let acq = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true))
-        .unwrap_or_else(|e| panic!("an untracked link to a directory failed the acquisition: {e}"));
-    let omitted: Vec<&[u8]> = acq
-        .omitted_untracked()
-        .iter()
-        .map(GitPath::as_bytes)
-        .collect();
+    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
     assert_eq!(
-        omitted,
-        [&b"dirlink"[..]],
-        "the link to a directory is not named as omitted"
+        refused.as_ref().err(),
+        Some(&GitAcquireError::FileRefused {
+            side: "untracked",
+            detail: "`dirlink` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)".to_owned(),
+        }),
+        "an untracked link to a directory was not refused before Git ran, with its words"
     );
-    find(&acq, "nested/u.txt");
+    git_out(&fx.root, &["add", "dirlink"]);
+    let acq = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true))
+        .unwrap_or_else(|e| panic!("a staged link to a directory was not reviewed: {e}"));
+    let link = find(&acq, "dirlink");
+    assert_eq!(
+        link.new_mode,
+        Some(0o120_000),
+        "a staged link to a directory was not reviewed as a link"
+    );
     find(&acq, "filelink");
     let patch = acq.diff().patch_bytes();
     assert!(
