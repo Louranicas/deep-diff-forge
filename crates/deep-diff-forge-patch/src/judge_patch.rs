@@ -1423,48 +1423,131 @@ pub fn merge_base(
     Ok(Some(found).filter(|id| !id.is_empty()))
 }
 
-/// The submodules of the repository containing `repo` whose own working tree has changes that
-/// are not committed there (modified or untracked files), as paths from the top level. The
-/// patch of the outer repository shows a submodule only as the commit it is at.
+/// The submodules of the working tree whose top level is `top` whose own working tree has
+/// changes that are not committed there (modified, staged or untracked files, or a submodule of
+/// theirs that has such changes or is at another commit), as paths from the top level. The patch
+/// of the outer repository shows a submodule only as the commit it is at.
+///
+/// Each submodule is asked by itself, under its own configuration's filters switched off
+/// ([`repository_filters_off`] of that submodule), with `--ignore-submodules=dirty`, and a
+/// submodule of a submodule is asked the same way in turn. Before, one `git status
+/// --ignore-submodules=none` of the outer repository had Git run a status inside each
+/// submodule under that submodule's own configuration, which no listing taken in the outer
+/// repository names: a stop ran a clean filter a submodule's configuration defines (lane C2 of
+/// 0.11.2, C2.3b; measured on 0.11.1 and the lane's base, nested submodules too). The user's own
+/// filters run. A submodule that is not checked out (no `.git` in its directory) has nothing
+/// that is not committed.
 ///
 /// # Errors
-/// Any [`GitAcquireError`] from running Git.
+/// Any [`GitAcquireError`] from running Git; more than [`SUBMODULES_CAP`] submodules, or
+/// submodules nested deeper than [`SUBMODULE_DEPTH`]; a submodule filter whose name is not UTF-8.
 pub fn dirty_submodules(
-    repo: &Path,
+    top: &Path,
     options: &GitAcquireOptions,
 ) -> Result<Vec<String>, GitAcquireError> {
-    let runner = Runner {
+    let mut look = SubmoduleLook {
         options,
-        cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        left: SUBMODULES_CAP,
     };
-    let status = runner.run(
-        "git status",
-        &[
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v2"),
-            OsStr::new("-z"),
-            OsStr::new("--ignore-submodules=none"),
-            OsStr::new("--untracked-files=no"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    // An ordinary entry is `1 XY SUB mH mI mW hH hI PATH`; `SUB` is `S` with a letter for a
-    // changed commit, modified content (`M`) and untracked files (`U`).
-    Ok(status
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| {
-            let text = std::str::from_utf8(entry).ok()?;
-            let mut fields = text.splitn(9, ' ');
-            let (kind, _, sub) = (fields.next()?, fields.next()?, fields.next()?);
-            let path = fields.nth(5)?;
-            let dirty = sub.starts_with('S')
-                && (sub.as_bytes().get(2) == Some(&b'M') || sub.as_bytes().get(3) == Some(&b'U'));
-            (kind == "1" && dirty).then(|| path.to_owned())
-        })
-        .collect())
+    let mut dirty = Vec::new();
+    for path in look.gitlinks(top)? {
+        let Ok(name) = String::from_utf8(path.clone()) else {
+            continue;
+        };
+        if look.changed(&top.join(path_from_bytes(path)), 1)? {
+            dirty.push(name);
+        }
+    }
+    Ok(dirty)
+}
+
+/// The most submodules, at every depth together, that [`dirty_submodules`] asks about.
+pub const SUBMODULES_CAP: usize = 256;
+/// The deepest submodule of a submodule that [`dirty_submodules`] asks about.
+pub const SUBMODULE_DEPTH: usize = 8;
+
+/// What is left of [`dirty_submodules`]'s bounds.
+struct SubmoduleLook<'a> {
+    options: &'a GitAcquireOptions,
+    deadline: std::time::Instant,
+    left: usize,
+}
+
+impl SubmoduleLook<'_> {
+    /// The paths the index of the working tree at `top` records as submodules (mode 160000,
+    /// stage 0), from `top`, as Git wrote them.
+    fn gitlinks(&self, top: &Path) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+        let listing = Runner {
+            options: self.options,
+            cwd: top.to_path_buf(),
+            deadline: self.deadline,
+            config_env: Vec::new(),
+        }
+        .run(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--stage"),
+                OsStr::new("-z"),
+            ],
+            &[0],
+            INDEX_LISTING_CAP,
+        )?;
+        // each entry is `MODE ID STAGE\tPATH`
+        Ok(listing
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|byte| *byte == b'\t')?;
+                let (head, path) = (&entry[..tab], &entry[tab + 1..]);
+                (head.starts_with(b"160000 ") && head.ends_with(b" 0")).then(|| path.to_vec())
+            })
+            .collect())
+    }
+
+    /// Whether the submodule checked out at `dir` has changes that are not committed in it, or a
+    /// submodule of its own that has.
+    fn changed(&mut self, dir: &Path, depth: usize) -> Result<bool, GitAcquireError> {
+        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+            return Ok(false);
+        }
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            refused("the project has more submodules than a hook looks into (256 at most)")
+        })?;
+        if depth > SUBMODULE_DEPTH {
+            return Err(refused(
+                "the project's submodules are nested deeper than a hook looks into (8 at most)",
+            ));
+        }
+        let status = Runner {
+            options: self.options,
+            cwd: dir.to_path_buf(),
+            deadline: self.deadline,
+            config_env: repository_filters_off(self.options, dir, self.deadline)?,
+        }
+        .run(
+            "git status",
+            &[
+                OsStr::new("--no-optional-locks"),
+                OsStr::new("status"),
+                OsStr::new("--porcelain=v2"),
+                OsStr::new("-z"),
+                OsStr::new("--ignore-submodules=dirty"),
+                OsStr::new("--untracked-files=normal"),
+            ],
+            &[0],
+            INDEX_LISTING_CAP,
+        )?;
+        if !status.is_empty() {
+            return Ok(true);
+        }
+        for path in self.gitlinks(dir)? {
+            if self.changed(&dir.join(path_from_bytes(path)), depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// What `HEAD` names in a repository.

@@ -157,6 +157,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   project), ran with the repository's own filters on: a tracked file whose time changed was given
   to the clean filter the repository's configuration defines (measured on 0.11.1). It runs with
   them switched off now, as every other read of the repository does; the user's own filters run.
+- **A hook's look at the submodules runs none of a submodule's filters** (lane C2, C2.3b). One
+  `git status --ignore-submodules=none` of the project had Git run a status inside each
+  submodule, under the submodule's own configuration, which no listing taken in the project
+  names: a clean filter a submodule's configuration defines ran at a stop (measured on 0.11.1,
+  nested submodules too). Each submodule is now asked by itself, with its own filters switched off
+  and `--ignore-submodules=dirty`, and a submodule of it the same way, up to 256 submodules and 8
+  levels (past them the stop says the submodules could not be looked at). The user's own filters
+  run.
 
 ### Documentation
 

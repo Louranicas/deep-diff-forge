@@ -197,7 +197,7 @@ by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
 | 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
 | 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
 | 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
-| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b) | the hooks' `git status` of the submodules, with each submodule's filters on (L6c); a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data | the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6c, L6d, L6f |
+| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data | the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6d, L6f |
 | 7 | An agent or shell running as the user, unconfined, and the hooks | static and concurrent | everything the user can | everything the user can | the settings, Git's records, the hooks' state, key, ledger, scratch and judge | the hooks' messages | the judge on the pull request; the hooks are advice, not a boundary | stated limit L7a |
 | 8 | Another process of the same user | concurrent | everything the user can, between any check and its use | everything the user can | everything the user can | none of DDF's | the OS account is the boundary: owner-only modes, socket credentials and private directories do not keep it out | stated limit L8a |
 | 9 | The user's protected Git configuration (global, system, command) and the filters it installs | static | (trusted) | its filters, on the files a repository's attributes choose | what its filters write | their output, which is what the repository stores (a Git LFS pointer) | the user, as Git's own model has it | trusted (decided 2026-10-31) |
@@ -235,9 +235,6 @@ Stated limits by row:
 - **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git.
 - **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on
   what stands there.
-- **L6c** (row 6): the hooks' `git status` of the project's submodules
-  (`--ignore-submodules=none`) has Git run a status inside each submodule, with that
-  submodule's own filters on.
 - **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory,
   where a writer of that directory can add a filter to its configuration.
 - **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can
@@ -862,7 +859,11 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   repository's configuration are listed once and switched off for what is read from the
   repository, the hooks' `git status` of a working tree included (since 0.11.2: it ran the
   repository's clean filter over a stat-dirty file at a stop from a linked tree, for a repository
-  with no commit and for another tree; `the_uncommitted_look_runs_no_filter_of_the_repository`); a process left running that rewrites that configuration during a stop can have
+  with no commit and for another tree; `the_uncommitted_look_runs_no_filter_of_the_repository`).
+  Each submodule is asked by itself, with its own configuration's filters switched off, and a
+  submodule of it the same way (since 0.11.2: one `git status --ignore-submodules=none` of the
+  project had Git run a status inside each submodule with that submodule's filters on;
+  `the_submodule_look_runs_no_filter_of_a_submodule`); a process left running that rewrites that configuration during a stop can have
   its filter run by the stop's Git (threat table, L6f).
 - **Neither the repository's configuration nor the user's shapes the patch.** The working
   tree is staged, and the patch diffed, in a new, empty Git directory that only borrows the

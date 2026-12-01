@@ -1161,6 +1161,128 @@ fn submodules_with_changes_that_are_not_committed_are_found() {
     );
 }
 
+/// Lane C2 of 0.11.2, C2.3b: the look at the submodules runs no filter a submodule's own
+/// configuration defines, under a name the outer repository does not define, for a submodule and
+/// for a submodule of it, over a stat-dirty, content-clean tracked file; the user's own filter
+/// still runs where a submodule's attributes choose it (the positive control); and the outer
+/// repository's plain `git status --ignore-submodules=none` runs the submodule's filter (the
+/// control that it is live, and the way the look ran it before). Changes are still found: one
+/// staged in a submodule, and one in the submodule of a submodule.
+#[test]
+fn the_submodule_look_runs_no_filter_of_a_submodule() {
+    use deep_diff_forge_patch::dirty_submodules;
+    let scratch = Scratch::new("judge-patch-submodule-filter");
+    let repo = |name: &str, attributes: &str| {
+        let dir = scratch.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "--quiet"]);
+        std::fs::write(dir.join("t.txt"), "t\n").unwrap();
+        std::fs::write(dir.join("o.own"), "o\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"), attributes).unwrap();
+        git(&dir, &["add", "--all"]);
+        git(&dir, &["commit", "--quiet", "-m", name]);
+        dir
+    };
+    let add = |into: &Path, from: &Path, path: &str| {
+        git(
+            into,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                from.to_str().unwrap(),
+                path,
+            ],
+        );
+        git(into, &["commit", "--quiet", "-m", path]);
+    };
+    let nested = repo("nested-src", "*.txt filter=nestevil\n*.own filter=owned\n");
+    let sub = repo("sub-src", "*.txt filter=subevil\n*.own filter=owned\n");
+    add(&sub, &nested, "n");
+    let root = repo("repo", "");
+    add(&root, &sub, "s");
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    let ran = |name: &str| scratch.join(format!("ran-{name}"));
+    let filter = |name: &str| format!("sh -c 'touch {}; cat'", ran(name).display());
+    git(
+        &root.join("s"),
+        &["config", "filter.subevil.clean", &filter("sub")],
+    );
+    git(
+        &root.join("s/n"),
+        &["config", "filter.nestevil.clean", &filter("nested")],
+    );
+    let global = scratch.join("global.gitconfig");
+    std::fs::write(
+        &global,
+        format!("[filter \"owned\"]\n\tclean = \"{}\"\n", filter("owned")),
+    )
+    .unwrap();
+    let with_global = GitAcquireOptions {
+        env: vec![
+            (OsString::from("GIT_CONFIG_GLOBAL"), global.into_os_string()),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        ],
+        ..GitAcquireOptions::default()
+    };
+    let mut seconds = 978_307_200;
+    let mut touch = || {
+        seconds += 86_400;
+        for file in ["s/t.txt", "s/o.own", "s/n/t.txt", "s/n/o.own"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(file))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        }
+    };
+    touch();
+    assert_eq!(
+        dirty_submodules(&root, &with_global).unwrap(),
+        Vec::<String>::new()
+    );
+    for name in ["sub", "nested"] {
+        assert!(
+            !ran(name).exists(),
+            "the submodule look ran a filter the {name} submodule's configuration defines"
+        );
+    }
+    assert!(
+        ran("owned").exists(),
+        "(positive control) the user's own filter did not run"
+    );
+    touch();
+    git(
+        &root,
+        &["status", "--porcelain=v2", "--ignore-submodules=none"],
+    );
+    assert!(
+        ran("sub").exists() && ran("nested").exists(),
+        "(control) plain Git did not run the submodules' filters"
+    );
+    // still found: a change staged in the submodule, and one in the submodule of it
+    std::fs::write(root.join("s/new.rs"), "fn new() {}\n").unwrap();
+    git(&root.join("s"), &["add", "new.rs"]);
+    assert_eq!(dirty_submodules(&root, &with_global).unwrap(), ["s"]);
+    git(&root.join("s"), &["commit", "--quiet", "-m", "new"]);
+    std::fs::write(root.join("s/n/t.txt"), "t\nchanged\n").unwrap();
+    assert_eq!(dirty_submodules(&root, &with_global).unwrap(), ["s"]);
+}
+
 /// A repository in which commits are named in every way a session's commits can be, with
 /// the id of each.
 struct NamedCommits {

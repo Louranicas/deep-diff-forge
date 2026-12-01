@@ -2499,11 +2499,11 @@ const THREAT_ROWS: [[&str; 9]; 12] = [
         "The hooks, outside an agent's sandbox, with the agent confined to its workspace",
         "static and concurrent",
         "the project's Git directory, object store and `info/exclude` (L6a, L6b)",
-        "the hooks' `git status` of the submodules, with each submodule's filters on (L6c); a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d)",
+        "the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d)",
         "the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data",
         "the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it",
         "the judge on the pull request; the hooks are advice",
-        "the decision of row 5: stated limits L6a, L6b, L6c, L6d, L6f",
+        "the decision of row 5: stated limits L6a, L6b, L6d, L6f",
     ],
     [
         "7",
