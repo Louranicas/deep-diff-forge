@@ -1527,6 +1527,124 @@ fn the_staged_change_runs_no_filter_of_the_repository() {
     );
 }
 
+/// Lane C2 of 0.11.2, C2.3a: the look at whether a tree has changes that are not committed runs
+/// no filter the repository's configuration defines (local, `config.worktree`, or included from
+/// local), over a stat-dirty, content-clean tracked file; the user's own filter (global) still
+/// runs where the repository's attributes choose it (the positive control), and so does plain
+/// `git status` with the repository's filter (the control that the filter is live).
+#[test]
+fn the_uncommitted_look_runs_no_filter_of_the_repository() {
+    use deep_diff_forge_patch::has_uncommitted_changes;
+    let scratch = Scratch::new("judge-patch-status-filter");
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("t.txt"), "a\n").unwrap();
+    std::fs::write(root.join("o.own"), "o\n").unwrap();
+    std::fs::write(
+        root.join(".gitattributes"),
+        "*.txt filter=evil\n*.own filter=owned\n",
+    )
+    .unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let ran = |name: &str| scratch.join(format!("ran-{name}"));
+    let filter = |name: &str| format!("sh -c 'touch {}; cat'", ran(name).display());
+    let mut seconds = 978_307_200;
+    let mut touch = || {
+        seconds += 86_400;
+        for file in ["t.txt", "o.own"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(file))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        }
+    };
+    let global = scratch.join("global.gitconfig");
+    std::fs::write(
+        &global,
+        format!("[filter \"owned\"]\n\tclean = \"{}\"\n", filter("owned")),
+    )
+    .unwrap();
+    let with_global = GitAcquireOptions {
+        env: vec![
+            (OsString::from("GIT_CONFIG_GLOBAL"), global.into_os_string()),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        ],
+        ..GitAcquireOptions::default()
+    };
+    let included = scratch.join("included.gitconfig");
+    for (scope, setup) in [
+        (
+            "local",
+            vec![vec![
+                "config",
+                "--local",
+                "filter.evil.clean",
+                &filter("local"),
+            ]],
+        ),
+        (
+            "worktree",
+            vec![
+                vec!["config", "--local", "--unset", "filter.evil.clean"],
+                vec!["config", "--local", "extensions.worktreeConfig", "true"],
+                vec![
+                    "config",
+                    "--worktree",
+                    "filter.evil.clean",
+                    &filter("worktree"),
+                ],
+            ],
+        ),
+        (
+            "include",
+            vec![
+                vec!["config", "--worktree", "--unset", "filter.evil.clean"],
+                vec![
+                    "config",
+                    "--local",
+                    "include.path",
+                    included.to_str().unwrap(),
+                ],
+            ],
+        ),
+    ] {
+        if scope == "include" {
+            std::fs::write(
+                &included,
+                format!("[filter \"evil\"]\n\tclean = \"{}\"\n", filter("include")),
+            )
+            .unwrap();
+        }
+        for args in setup {
+            git(&root, &args);
+        }
+        touch();
+        assert!(
+            !has_uncommitted_changes(&root, &with_global).unwrap(),
+            "{scope}"
+        );
+        assert!(
+            !ran(scope).exists(),
+            "the uncommitted look ran a filter the repository's {scope} configuration defines"
+        );
+        assert!(
+            ran("owned").exists(),
+            "{scope}: (positive control) the user's own filter did not run"
+        );
+        std::fs::remove_file(ran("owned")).unwrap();
+        touch();
+        git(&root, &["status", "--porcelain"]);
+        assert!(
+            ran(scope).exists(),
+            "(control) plain Git did not run the {scope} filter"
+        );
+    }
+}
+
 /// Fourth independent review of the hooks, HR4-H-1. `staged_patch` is the change the index
 /// holds against a commit: what a plain `git commit` would record, whatever the working tree
 /// holds now. With everything staged and nothing changed since, it is the working tree's

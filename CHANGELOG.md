@@ -151,6 +151,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   replaced after the look, files the repository's configuration names outside the roots, and
   layouts the look does not enumerate.
 
+- **A hook's look at a working tree runs none of the repository's filters** (lane C2, C2.3a).
+  `git status`, asked whether a tree has changes that are not committed (at a stop from a linked
+  tree for the project's tree, for a repository with no commit, and for another tree of the
+  project), ran with the repository's own filters on: a tracked file whose time changed was given
+  to the clean filter the repository's configuration defines (measured on 0.11.1). It runs with
+  them switched off now, as every other read of the repository does; the user's own filters run.
+
 ### Documentation
 
 - **`SECURITY.md` has one table of deployments and adversaries** ("Scope and trust boundaries"):

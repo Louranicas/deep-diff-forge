@@ -1148,21 +1148,27 @@ pub fn worktrees(
 }
 
 /// Whether the working tree at `tree` has changes that are not committed: staged, unstaged or
-/// untracked. Asked with `git status` with optional locks disabled. With a split index, Git can
-/// still update the shared index file's modification time.
+/// untracked. Asked with `git status` with optional locks disabled, and with every filter the
+/// repository's own configuration defines switched off ([`repository_filters_off`]): `git status`
+/// gives a tracked file whose time changed to the clean filter, and a stop ran a repository's
+/// program through it from a linked tree, for a repository with no commit and for another tree
+/// (lane C2 of 0.11.2, C2.3a; measured on 0.11.1 and the lane's base). The user's own filters
+/// (global, system, command) run. With a split index, Git can still update the shared index
+/// file's modification time.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a status over a mebibyte is one (and is a tree
-/// with changes).
+/// with changes); a repository filter whose name is not UTF-8.
 pub fn has_uncommitted_changes(
     tree: &Path,
     options: &GitAcquireOptions,
 ) -> Result<bool, GitAcquireError> {
+    let deadline = deadline_after(options.time_limit);
     let runner = Runner {
         options,
         cwd: tree.to_path_buf(),
-        deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        deadline,
+        config_env: repository_filters_off(options, tree, deadline)?,
     };
     let status = runner.run(
         "git status",
