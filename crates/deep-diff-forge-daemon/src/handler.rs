@@ -960,9 +960,30 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
             };
             RpcError::new(i64::from(parse.exit_code()), message)
         }
+        // Git's own words are not repeated to a client: they quoted what Git read, a value of a
+        // file the repository's configuration includes from outside the roots among it (review
+        // of C1, Vesper M3). The command line's Git inputs print them to the user's terminal.
+        deep_diff_forge_patch::GitAcquireError::CommandFailed { command, code, .. } => {
+            let ended = code.map_or_else(
+                || "was stopped by a signal".to_owned(),
+                |code| format!("exited with status {code}"),
+            );
+            RpcError::new(
+                crate::protocol::GIT_FAILED,
+                format!("`{command}` {ended}; {NOT_REPEATED}"),
+            )
+        }
+        deep_diff_forge_patch::GitAcquireError::Spawn { command, .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("could not run `{command}` (the system's words are not repeated to a client)"),
+        ),
         other => RpcError::new(crate::protocol::GIT_FAILED, other.to_string()),
     }
 }
+
+/// What a `review.change` answer says in place of Git's own words (review of C1, Vesper M3).
+const NOT_REPEATED: &str =
+    "Git's own words are not repeated to a client: run the command in the repository to see them";
 
 /// `review.change`: acquire a change from Git in an allowed repository, seal it, and answer with
 /// the chosen view. Git runs with the acquisition crate's fixed argv and a 30 s limit; nothing
@@ -1037,13 +1058,30 @@ fn acquire_change(
             "repo {sent}{what} the roots this server may read (--allow-repo)"
         ))
     };
-    let canonical = std::fs::canonicalize(&repo)
-        .ok()
+    // (a `..` is refused before anything is resolved: `R/../../etc/ssh/../../R` was answered
+    // when the directory between exists, and refused when it does not; review of C1, Claude M1)
+    let detour = repo
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    let canonical = (!detour)
+        .then(|| std::fs::canonicalize(&repo).ok())
+        .flatten()
         .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
         .ok_or_else(|| refused(" does not resolve to a path under"))?;
     let options = change_options(bool_param(params, "include_untracked")?);
-    refuse_foreign_git_dirs(&canonical, allowed, &options)
-        .map_err(|what| what.map_or_else(|error| error, |what| refused(&what)))?;
+    refuse_foreign_git_dirs(&canonical, allowed, &options).map_err(|why| match why {
+        Foreign::Outside(what) => refused(&format!(": the repository's {what} is outside")),
+        Foreign::Borrows => RpcError::invalid_params(
+            "the repository borrows objects from another (objects/info/alternates), which this server does not read",
+        ),
+        // (Git's words, and a path Git named with the system's error, are not repeated)
+        Foreign::Undiscovered => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!(
+                "repo {sent}: Git could not name the repository's directories (not a Git repository, or Git refused or failed); {NOT_REPEATED} (`git rev-parse --show-toplevel`)"
+            ),
+        ),
+    })?;
     // That was a Git stage of its own, under its own limit: past the client's deadline, the
     // acquisition is not started, so one request overruns its deadline by one stage at most
     // (C9), not two (production readiness 2026-11-04).
@@ -1123,31 +1161,40 @@ fn refuse_unknown_params(spec: &MethodSpec, params: &Value) -> Result<(), RpcErr
     Ok(())
 }
 
+/// Why [`refuse_foreign_git_dirs`] refuses a repository.
+enum Foreign {
+    /// This directory of the repository (its top level, Git directory or common Git directory)
+    /// is outside the roots.
+    Outside(&'static str),
+    /// Its object store borrows another's (`objects/info/alternates`).
+    Borrows,
+    /// Git could not name its directories (Git's words are not repeated: review of C1).
+    Undiscovered,
+}
+
 /// Every directory Git will read must be inside an allowed root, and the object store must not
 /// borrow another's: a `.git` file can point a worktree inside the root at a repository outside
-/// it (bug hunt 2026-10-28, H2-02). `Err(Ok(words))` names which of them is outside, and not the
+/// it (bug hunt 2026-10-28, H2-02). [`Foreign::Outside`] names which of them is outside, and not the
 /// path Git resolved: that told a client where a repository's `.git` file or a link in it points
 /// outside the roots (MCP security assessment of 2026-12-01, F2).
 fn refuse_foreign_git_dirs(
     repo: &std::path::Path,
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
-) -> Result<(), Result<String, RpcError>> {
-    let dirs = deep_diff_forge_patch::repository_dirs(repo, options)
-        .map_err(|e| Err(RpcError::new(crate::protocol::GIT_FAILED, e.to_string())))?;
+) -> Result<(), Foreign> {
+    let dirs =
+        deep_diff_forge_patch::repository_dirs(repo, options).map_err(|_| Foreign::Undiscovered)?;
     for (what, dir) in [
         ("top level", &dirs.top),
         ("Git directory", &dirs.git_dir),
         ("common Git directory", &dirs.common_dir),
     ] {
         if !allowed.iter().any(|root| dir.starts_with(root)) {
-            return Err(Ok(format!(": the repository's {what} is outside")));
+            return Err(Foreign::Outside(what));
         }
     }
     if dirs.has_alternates {
-        return Err(Err(RpcError::invalid_params(
-            "the repository borrows objects from another (objects/info/alternates), which this server does not read",
-        )));
+        return Err(Foreign::Borrows);
     }
     Ok(())
 }
