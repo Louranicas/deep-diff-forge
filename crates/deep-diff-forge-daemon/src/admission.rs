@@ -191,6 +191,14 @@ impl Admission {
     pub fn running(&self) -> usize {
         self.lock().running
     }
+
+    /// How many requests wait for their turn now, for tests that need one waiting.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        let queue = self.lock();
+        usize::try_from(queue.next.wrapping_sub(queue.serving)).unwrap_or(usize::MAX)
+            - queue.abandoned.len()
+    }
 }
 
 /// Proof that a request was admitted; dropping it returns its weight to the budget, also when

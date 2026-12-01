@@ -79,6 +79,16 @@ impl Server {
 
     /// Answer one line: `Some(response)` for a request, `None` for a notification.
     pub fn handle_line(&mut self, line: &str) -> Option<Value> {
+        // Before the parse, as the daemon does: a line of tiny values parses into many times its
+        // length (lane DS, DS-2: a 64 MiB line of `[0,0,…]` took this server to 1.1 GB).
+        if let Err(dense) = deep_diff_forge_daemon::json_bound::check(line) {
+            return Some(error(
+                &Value::Null,
+                INVALID_REQUEST,
+                &dense.to_string(),
+                None,
+            ));
+        }
         let mut message: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(e) => {
@@ -98,11 +108,12 @@ impl Server {
                 None,
             ));
         };
-        let method = object
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let id = object.get("id").cloned();
+        // Moved out, not cloned (lane DS): a method or id string can be most of the line.
+        let method = match object.remove("method") {
+            Some(Value::String(method)) => Some(method),
+            _ => None,
+        };
+        let id = object.remove("id");
         let valid_id = id
             .as_ref()
             .filter(|id| id.is_string() || id.is_i64() || id.is_u64());
@@ -121,10 +132,11 @@ impl Server {
                     })
                 });
         }
-        let Some(id) = valid_id.cloned() else {
+        let had_id = id.is_some();
+        let Some(id) = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64()) else {
             // A notification (or a malformed id): never answered. `notifications/initialized`
             // and `notifications/cancelled` need no action from a synchronous server.
-            return (id.is_some() && method.is_some()).then(|| {
+            return (had_id && method.is_some()).then(|| {
                 error(
                     &Value::Null,
                     INVALID_REQUEST,
@@ -1294,6 +1306,47 @@ mod tests {
             }
         }
         json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()
+    }
+
+    /// Lane DS, DS-2: a line whose JSON the daemon's scan bounds over its limit is refused before
+    /// it is parsed (`-32600`, the daemon's words), and a patch-sized request of the same length is
+    /// not. Before, a 64 MiB line of `[0,0,…]` was parsed whole (1.1 GB measured). The id and the
+    /// method are moved out of the message, not copied: a request still gets its own id back.
+    #[test]
+    fn a_line_too_dense_to_parse_is_refused_unparsed() {
+        let mut server = Server::default();
+        let zeros = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{{"x":[{}]}}}}"#,
+            vec!["0"; 200_000].join(",")
+        );
+        let refused = server.handle_line(&zeros).unwrap();
+        assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
+        assert!(refused["id"].is_null(), "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("send fewer values"),
+            "{refused}"
+        );
+        let padded = modern("ping", &json!({"pad": "p".repeat(400_000)}));
+        let answered = server.handle_line(&padded).unwrap();
+        assert_eq!(answered["id"], 1, "{answered}");
+        assert!(answered["error"].is_null(), "{answered}");
+        let string_id = r#"{"jsonrpc":"2.0","id":"x-1","method":"no/such"}"#;
+        assert_eq!(server.handle_line(string_id).unwrap()["id"], "x-1");
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none(),
+            "a notification is not answered"
+        );
+        assert_eq!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#)
+                .unwrap()["error"]["code"],
+            INVALID_REQUEST
+        );
     }
 
     /// Run `f` on a thread and fail if it does not finish in `seconds`: a reading loop that never

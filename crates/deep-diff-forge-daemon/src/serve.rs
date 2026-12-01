@@ -407,13 +407,31 @@ struct Sent(());
 /// Process one request line against the shared engine, returning the response
 /// line. This is the socket-free core of connection handling.
 ///
-/// Callers on different threads run in parallel. Each request first waits for admission
-/// ([`Engine::admission`]): the request bytes running at once stay within the in-flight budget,
-/// first come, first served.
+/// Callers on different threads run in parallel. A line is parsed only when the scan of
+/// [`crate::json_bound`] bounds its parse within the line's limit; a denser one is refused unparsed
+/// (`INVALID_REQUEST`). Each request then waits for admission ([`Engine::admission`]): the request
+/// weights running at once stay within the in-flight budget, first come, first served, a request
+/// weighing the larger of its method's weight and its parsed form. A control request (the four
+/// [`CONTROL_METHODS`], in a line of at most [`CONTROL_REQUEST_BYTES`]) is answered without waiting
+/// for admission: it reads only the engine's counters.
 #[must_use]
 pub fn process_line(line: &str, engine: &Engine) -> String {
     let metrics = engine.metrics();
-    let request = match parse_request(line) {
+    // Before the parse, so a line of tiny values is never built into its many-times-larger tree
+    // (lane DS, DS-2: a 79 MiB line of `[0,0,…]` reached 2.67 GB).
+    let bound = match crate::json_bound::check(line) {
+        Ok(bound) => bound,
+        Err(dense) => {
+            let err = RpcError::new(INVALID_REQUEST, dense.to_string());
+            metrics.request(None, std::time::Duration::ZERO, Some(err.code));
+            return bounded_response(
+                &Value::Null,
+                error_response(&Value::Null, &err),
+                MAX_RESPONSE_BYTES,
+            );
+        }
+    };
+    let mut request = match parse_request(line) {
         Ok(request) => request,
         Err(err) => {
             metrics.request(None, std::time::Duration::ZERO, Some(err.code));
@@ -424,24 +442,42 @@ pub fn process_line(line: &str, engine: &Engine) -> String {
             );
         }
     };
-    let id = request.id.clone();
+    // Moved, not cloned: dispatch never reads the id, and a string id can be most of the line.
+    let id = std::mem::take(&mut request.id);
     let method = crate::METHODS.iter().position(|m| m.name == request.method);
     // Held until the response is built; returned on a panic too. A request whose turn does not
-    // come within the admission wait is answered busy, not left waiting.
-    let permit = match engine
-        .admission()
-        .admit(request_weight(&request, line.len()))
-    {
-        Ok(permit) => permit,
-        Err(busy) => {
-            metrics.busy();
-            metrics.request(method, busy.waited, Some(RESOURCE_EXHAUSTED));
-            let busy = RpcError::new(RESOURCE_EXHAUSTED, busy.to_string());
-            return bounded_response(&id, error_response(&id, &busy), MAX_RESPONSE_BYTES);
+    // come within the admission wait is answered busy, not left waiting. A control request takes
+    // no permit (lane DS, DS-3: with the budget held by two large requests, `daemon.health` waited
+    // 4.4 s and `daemon.shutdown` 1.8 s, and either could be refused busy after 30 s); it is counted
+    // as admitted at once, so `admission.admitted` keeps counting every request it counted.
+    let permit = if is_control(&request, line) {
+        // It runs beside the requests admitted now, so it counts among `running` (and
+        // `peak_running`) as before; it adds nothing to the bytes in flight.
+        let admission = engine.admission();
+        metrics.admitted(
+            std::time::Duration::ZERO,
+            admission.in_flight(),
+            admission.running().saturating_add(1),
+        );
+        None
+    } else {
+        match engine
+            .admission()
+            .admit(request_weight(&request, line.len()).max(bound.tree))
+        {
+            Ok(permit) => {
+                let admitted = permit.admitted();
+                metrics.admitted(admitted.waited, admitted.in_flight, admitted.running);
+                Some(permit)
+            }
+            Err(busy) => {
+                metrics.busy();
+                metrics.request(method, busy.waited, Some(RESOURCE_EXHAUSTED));
+                let busy = RpcError::new(RESOURCE_EXHAUSTED, busy.to_string());
+                return bounded_response(&id, error_response(&id, &busy), MAX_RESPONSE_BYTES);
+            }
         }
     };
-    let admitted = permit.admitted();
-    metrics.admitted(admitted.waited, admitted.in_flight, admitted.running);
     let started = crate::metrics::now();
     // Isolate a panic inside dispatch: one malformed/abusive request must not unwind and tear
     // down the whole daemon (availability hardening, mirroring the morph-ir-engine
@@ -482,6 +518,12 @@ pub fn process_line(line: &str, engine: &Engine) -> String {
     bounded_response(&id, response, MAX_RESPONSE_BYTES)
 }
 
+/// A control request: one of [`CONTROL_METHODS`] in a line of at most [`CONTROL_REQUEST_BYTES`]
+/// (the size a control slot reads), so a large line naming one is weighed as any other.
+fn is_control(request: &crate::protocol::Request, line: &str) -> bool {
+    line.len() <= CONTROL_REQUEST_BYTES && CONTROL_METHODS.contains(&request.method.as_str())
+}
+
 /// Test-only methods `process_line` runs before dispatch: `test.panic` panics while holding the
 /// session table, `test.panic_unlocked` panics holding nothing, and each method in [`HOLDS`]
 /// blocks until [`test_hooks::release`] of that method (a request that is still running). Each
@@ -491,11 +533,31 @@ pub(crate) mod test_hooks {
     use super::Engine;
     use std::sync::{Condvar, Mutex, OnceLock};
 
+    /// What a test does between the creation of a new `--socket` parent and its securing.
+    pub(crate) type AfterCreate = Option<Box<dyn Fn(&std::path::Path)>>;
+
+    thread_local! {
+        static AFTER_CREATE: std::cell::RefCell<AfterCreate> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `hook` on this thread between a new socket directory's creation and its securing.
+    pub(crate) fn set_after_create(hook: AfterCreate) {
+        AFTER_CREATE.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub(crate) fn after_create(dir: &std::path::Path) {
+        AFTER_CREATE.with(|slot| {
+            if let Some(hook) = slot.borrow().as_ref() {
+                hook(dir);
+            }
+        });
+    }
+
     /// The methods that hold; one gate each.
-    pub(crate) const HOLDS: [&str; 2] = ["test.hold", "test.hold_drain"];
+    pub(crate) const HOLDS: [&str; 3] = ["test.hold", "test.hold_drain", "test.hold_control"];
 
     fn gate(method: &str) -> Option<&'static (Mutex<bool>, Condvar)> {
-        static GATES: OnceLock<[(Mutex<bool>, Condvar); 2]> = OnceLock::new();
+        static GATES: OnceLock<[(Mutex<bool>, Condvar); 3]> = OnceLock::new();
         let at = HOLDS.iter().position(|hold| *hold == method)?;
         let gates =
             GATES.get_or_init(|| std::array::from_fn(|_| (Mutex::new(false), Condvar::new())));
@@ -949,11 +1011,7 @@ pub fn bind_explicit(socket_path: &Path) -> std::io::Result<BoundListener> {
     })?;
     match std::fs::symlink_metadata(parent) {
         Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Parent is absent — create it and set owner-only mode on the new directory.
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(SECURE_DIR_MODE))?;
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => create_private_dir(parent)?,
         Err(err) => return Err(err),
     }
     // Validate in all cases (created or pre-existing); never chmod a dir we did
@@ -963,6 +1021,43 @@ pub fn bind_explicit(socket_path: &Path) -> std::io::Result<BoundListener> {
 
     // 2 and 3. Under the start lock: remove a stale socket, bind, chmod 0600.
     bind_locked(socket_path)
+}
+
+/// Create `dir` (its missing ancestors as `create_dir_all` makes them) as a new directory of mode
+/// `0700`, and set that mode through a handle opened without following a link, never by path.
+/// Before (lane DS, DS-5), the new directory was chmodded by path: a link put in its place between
+/// the creation and the chmod had its target chmodded, though the validation after refused the
+/// path. A directory that appears at `dir` first (another process made it) is not ours to change:
+/// it is left to the validation, as an existing parent is.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::DirBuilderExt as _;
+    // `Mode::RWXU` is the 0700 of `SECURE_DIR_MODE`, in the platform's own mode type.
+    const _: () = assert!(SECURE_DIR_MODE == 0o700);
+    if let Some(above) = dir.parent().filter(|above| !above.as_os_str().is_empty()) {
+        std::fs::create_dir_all(above)?;
+    }
+    match std::fs::DirBuilder::new().mode(SECURE_DIR_MODE).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    #[cfg(test)]
+    test_hooks::after_create(dir);
+    let opened = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if rustix::fs::fstat(&opened)?.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the new socket directory is not owned by this user",
+        ));
+    }
+    // The mode a umask may have narrowed, set on the directory this call made.
+    rustix::fs::fchmod(&opened, Mode::RWXU)?;
+    Ok(())
 }
 
 /// In a secured directory: take the start lock, remove a stale socket, bind, and
@@ -1316,6 +1411,8 @@ fn serve_bound(
     let me = rustix::process::geteuid().as_raw();
     let socket_metadata = std::fs::symlink_metadata(&socket_path)?;
     let socket_identity = (socket_metadata.dev(), socket_metadata.ino());
+    // A panic in a request is logged in the daemon's log format (lane DS, DS-7).
+    crate::log::install_panic_hook(engine.log_format());
     // Shared by every connection thread; requests run in parallel (see `process_line`).
     let engine = Arc::new(engine);
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -4511,6 +4608,441 @@ mod tests {
         assert_eq!(
             written.err().map(|err| err.kind()),
             Some(std::io::ErrorKind::WriteZero)
+        );
+    }
+}
+
+/// Lane DS (2026-12-02): the daemon's memory bounds and control path, and the two stated limits
+/// of the account boundary (L8a).
+#[cfg(test)]
+mod ds_tests {
+    use super::*;
+    use crate::test_wait::{BOUND, joined, within};
+    use deep_diff_forge_testkit::Scratch;
+    use serde_json::Value;
+    use std::thread;
+    use std::time::Duration;
+
+    fn answer(line: &str) -> Value {
+        serde_json::from_str(line.trim_end()).expect("one JSON answer")
+    }
+
+    /// `{"id":ID,"method":"METHOD"…}` padded with spaces to `bytes`: its weight is its length.
+    fn padded(id: u32, method: &str, params: &str, bytes: usize) -> String {
+        let head = format!(r#"{{"id":{id},"method":"{method}"{params}}}"#);
+        format!("{head}{}", " ".repeat(bytes - head.len()))
+    }
+
+    /// A server on a private socket, with `engine`, and the socket's path.
+    fn server(
+        name: &str,
+        engine: Engine,
+    ) -> (Scratch, PathBuf, thread::JoinHandle<std::io::Result<()>>) {
+        let scratch = Scratch::new(name);
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod scratch");
+        let sock = scratch.join("d.sock");
+        let at = SocketLocation::at(sock.clone());
+        let handle = thread::spawn(move || run_server_with(&at, engine));
+        for _ in 0..500 {
+            if sock.exists() {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        (scratch, sock, handle)
+    }
+
+    /// One request on a connection of its own, answered within `bound` or the test fails.
+    fn asked(sock: &Path, line: &str, bound: Duration, what: &str) -> Value {
+        let (sock, line) = (sock.to_path_buf(), line.to_owned());
+        answer(&within(bound, what, move || {
+            request(&SocketLocation::at(sock), &line).expect("an answer")
+        }))
+    }
+
+    /// DS-2: a line whose parse the scan bounds over its limit is refused before it is parsed,
+    /// with `INVALID_REQUEST` and words that say why; one within its limit is weighed in the
+    /// in-flight budget by its parsed form when that is larger than its line, so
+    /// `peak_in_flight_bytes` counts what the request holds. Before, a 79 MiB line of zeros was
+    /// parsed (2.67 GB) and counted as 83 MB.
+    #[test]
+    fn a_dense_line_is_refused_unparsed_and_an_accepted_one_weighs_its_parsed_form() {
+        let e = Engine::new();
+        let zeros = |n: usize| {
+            format!(
+                r#"{{"id":1,"method":"daemon.health","params":[{}]}}"#,
+                vec!["0"; n].join(",")
+            )
+        };
+        let refused = answer(&process_line(&zeros(200_000), &e));
+        assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
+        assert!(refused["id"].is_null(), "{refused}");
+        let words = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            words.starts_with("request's JSON would take up to")
+                && words.ends_with("send fewer values"),
+            "{words}"
+        );
+        // 30,000 zeros: a 60 KB line whose array buffer is 1 MiB (32,768 values of 32 bytes).
+        let line = zeros(30_000);
+        let accepted = answer(&process_line(&line, &e));
+        assert_eq!(accepted["result"]["status"], "ok", "{accepted}");
+        let metrics = answer(&process_line(r#"{"id":2,"method":"daemon.metrics"}"#, &e));
+        let peak = metrics["result"]["admission"]["peak_in_flight_bytes"]
+            .as_u64()
+            .unwrap();
+        let tree = crate::json_bound::scan(line.as_bytes()).tree;
+        assert!(tree > 1 << 20 && tree > line.len(), "{tree}");
+        assert_eq!(
+            peak,
+            u64::try_from(tree).unwrap(),
+            "the in-flight weight is the parsed form"
+        );
+    }
+
+    /// DS-3: with the in-flight budget held (one request running, one waiting for its turn), the
+    /// four control requests are answered at once, and a line over 4 KiB that names one is not a
+    /// control request. Before, `daemon.health` waited behind the waiting request (4.4 s measured,
+    /// out/base-control.txt) and could be refused busy after 30 s, `daemon.shutdown` too.
+    #[test]
+    fn control_requests_are_answered_while_the_in_flight_budget_is_held() {
+        let e = std::sync::Arc::new(Engine::new().with_admission_budget(1000));
+        let running = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || process_line(&padded(1, "test.hold_control", "", 900), &e))
+        };
+        for _ in 0..1000 {
+            if e.admission().running() == 1 {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let waiting = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || {
+                process_line(
+                    &padded(2, "diff.plan", r#","params":{"patch":""}"#, 900),
+                    &e,
+                )
+            })
+        };
+        for _ in 0..1000 {
+            if e.admission().waiting() == 1 {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let (held, queued) = (e.admission().running(), e.admission().waiting());
+        let mut answers = Vec::new();
+        for method in [
+            "daemon.health",
+            "daemon.status",
+            "daemon.metrics",
+            "daemon.shutdown",
+        ] {
+            let e = std::sync::Arc::clone(&e);
+            let line = format!(r#"{{"id":3,"method":"{method}"}}"#);
+            answers.push((
+                method,
+                within(Duration::from_secs(2), method, move || {
+                    answer(&process_line(&line, &e))
+                }),
+            ));
+        }
+        test_hooks::release("test.hold_control");
+        assert_eq!(
+            (held, queued),
+            (1, 1),
+            "the budget was not held as the test needs"
+        );
+        for (method, got) in answers {
+            assert!(
+                got["error"].is_null() && !got["result"].is_null(),
+                "{method}: {got}"
+            );
+        }
+        assert!(!is_control(
+            &crate::parse_request(r#"{"method":"daemon.health"}"#).unwrap(),
+            &padded(4, "daemon.health", "", 4097)
+        ));
+        assert!(is_control(
+            &crate::parse_request(r#"{"method":"daemon.health"}"#).unwrap(),
+            &padded(4, "daemon.health", "", 4096)
+        ));
+        let _ = joined(running).expect("the held request ended");
+        let waited = answer(&joined(waiting).expect("the waiting request ended"));
+        assert!(waited["error"]["code"] != RESOURCE_EXHAUSTED, "{waited}");
+    }
+
+    /// DS-3 over the socket: every data slot held (one connection's request running with the
+    /// in-flight budget held, one waiting for admission, six that sent and were answered), then
+    /// `daemon.health` and `daemon.shutdown` on control slots are answered within 2 s, the control
+    /// path's own bound. Before, the control slot's request waited in admission behind the
+    /// waiting one (2.0 s measured with real requests; here until the hold's own 10 s).
+    #[test]
+    fn with_every_data_slot_held_by_a_stalled_client_health_and_shutdown_are_answered() {
+        let (_scratch, sock, server) = server("ds3", Engine::new().with_admission_budget(1000));
+        let mut held = Vec::new();
+        let send = |line: &str| {
+            let mut stream = UnixStream::connect(&sock).expect("a data slot");
+            std::io::Write::write_all(&mut stream, format!("{line}\n").as_bytes()).unwrap();
+            stream
+        };
+        held.push(send(&padded(1, "test.hold_control", "", 900)));
+        thread::park_timeout(Duration::from_millis(200));
+        held.push(send(&padded(
+            2,
+            "diff.plan",
+            r#","params":{"patch":""}"#,
+            900,
+        )));
+        for id in 3..9 {
+            let mut stream = send(&format!(r#"{{"id":{id},"method":"daemon.status"}}"#));
+            crate::test_wait::bound_reads(&stream);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = crate::test_wait::line(&mut reader, "a data slot's answer");
+            let _ = &mut stream;
+            held.push(stream);
+        }
+        let health = asked(
+            &sock,
+            r#"{"id":20,"method":"daemon.health"}"#,
+            Duration::from_secs(2),
+            "daemon.health on a control slot",
+        );
+        let stop = asked(
+            &sock,
+            r#"{"id":21,"method":"daemon.shutdown"}"#,
+            Duration::from_secs(2),
+            "daemon.shutdown on a control slot",
+        );
+        test_hooks::release("test.hold_control");
+        assert_eq!(health["result"]["status"], "ok", "{health}");
+        assert_eq!(stop["result"]["stopping"], true, "{stop}");
+        drop(held);
+        assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// Stated limit L8a (lane DS, DS-6; KI-094): the account is the boundary, so a client of it
+    /// that keeps sending on every data connection holds every data slot for as long as it goes
+    /// on; a further data request is refused with code 8 and the control requests are answered.
+    /// It asserts today's behaviour: the sentence and this test change together.
+    #[test]
+    fn stated_limit_l8a_a_client_that_keeps_sending_holds_every_data_slot() {
+        let (_scratch, sock, server) = server("l8a-slots", Engine::new());
+        let mut holders = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let stream = UnixStream::connect(&sock).expect("a data slot");
+            crate::test_wait::bound_reads(&stream);
+            holders.push((BufReader::new(stream.try_clone().unwrap()), stream));
+        }
+        for _round in 0..2 {
+            for (reader, stream) in &mut holders {
+                std::io::Write::write_all(stream, b"{\"id\":1,\"method\":\"daemon.health\"}\n")
+                    .unwrap();
+                let line = crate::test_wait::line(reader, "a holder's answer");
+                assert_eq!(answer(&line)["result"]["status"], "ok", "{line}");
+            }
+            let work = asked(
+                &sock,
+                r#"{"id":2,"method":"diff.plan","params":{"patch":""}}"#,
+                BOUND,
+                "a ninth client's diff.plan",
+            );
+            assert_eq!(work["error"]["code"], RESOURCE_EXHAUSTED, "{work}");
+            assert!(
+                work["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("connection limit"),
+                "{work}"
+            );
+            for method in ["daemon.health", "daemon.status", "daemon.metrics"] {
+                let control = asked(
+                    &sock,
+                    &format!(r#"{{"id":3,"method":"{method}"}}"#),
+                    BOUND,
+                    method,
+                );
+                assert!(control["error"].is_null(), "{method}: {control}");
+            }
+        }
+        let stop = asked(
+            &sock,
+            r#"{"id":4,"method":"daemon.shutdown"}"#,
+            BOUND,
+            "daemon.shutdown",
+        );
+        assert_eq!(stop["result"]["stopping"], true, "{stop}");
+        drop(holders);
+        assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// Stated limit L8a (lane DS, DS-8; KI-095): sessions belong to the account, not to a
+    /// connection. A session opened on one connection is read on another by its id, and the 65th
+    /// open evicts the least recently used session whoever opened it; its id then answers code 1
+    /// "no such session". It asserts today's behaviour: the sentence and this test change together.
+    #[test]
+    fn stated_limit_l8a_sessions_are_the_accounts_not_a_connections() {
+        let (_scratch, sock, server) = server("l8a-sessions", Engine::new());
+        let open = r#"{"id":1,"method":"session.open","params":{"patch":"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"}}"#;
+        let first = asked(&sock, open, BOUND, "A's session.open");
+        let id = first["result"]["session"].as_str().unwrap().to_owned();
+        assert_eq!(id, "s1", "ids are s1, s2, … for the daemon's life");
+        let snapshot =
+            format!(r#"{{"id":2,"method":"session.snapshot","params":{{"session":"{id}"}}}}"#);
+        let read = asked(&sock, &snapshot, BOUND, "B's snapshot of A's session");
+        assert!(
+            read["error"].is_null() && read["result"].is_array(),
+            "{read}"
+        );
+        for _ in 0..crate::handler::MAX_SESSIONS {
+            let opened = asked(&sock, open, BOUND, "B's session.open");
+            assert!(opened["error"].is_null(), "{opened}");
+        }
+        let gone = asked(&sock, &snapshot, BOUND, "A's snapshot after B's 64 opens");
+        assert_eq!(
+            gone["error"]["code"],
+            crate::protocol::SESSION_NOT_FOUND,
+            "{gone}"
+        );
+        assert_eq!(gone["error"]["message"], "no such session: s1", "{gone}");
+        let _ = asked(
+            &sock,
+            r#"{"id":4,"method":"daemon.shutdown"}"#,
+            BOUND,
+            "daemon.shutdown",
+        );
+        assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// DS-5: a new `--socket` parent is set to 0700 through a handle, never by path. Here the new
+    /// directory is replaced by a link to another directory between its creation and its securing:
+    /// the bind is refused and the link's target keeps its mode. Before, the chmod by path changed
+    /// the target to 0700 (the validation after it then refused the path).
+    #[test]
+    fn a_new_socket_parent_replaced_by_a_link_is_not_chmodded_through_it() {
+        let scratch = Scratch::new("ds5");
+        let target = scratch.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = scratch.join("new");
+        let moved = scratch.join("moved");
+        let link_to = target.clone();
+        test_hooks::set_after_create(Some(Box::new(move |made: &Path| {
+            std::fs::rename(made, &moved).expect("move the new directory away");
+            std::os::unix::fs::symlink(&link_to, made).expect("a link in its place");
+        })));
+        let bound = bind_explicit(&parent.join("d.sock"));
+        test_hooks::set_after_create(None);
+        assert!(bound.is_err(), "a socket was bound through the link");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "the link's target was chmodded through the link"
+        );
+        assert!(!target.join("d.sock").exists());
+        // Without the swap, the new parent is made 0700 and bound.
+        let fresh = scratch.join("fresh").join("deeper");
+        let listener = bind_explicit(&fresh.join("d.sock")).expect("bound");
+        let mode = std::fs::symlink_metadata(&fresh)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(listener);
+    }
+
+    const PANIC_CHILD_ENV: &str = "DDF_TEST_DS7_PANIC_CHILD";
+
+    /// The child half of the DS-7 test: a server with `--log-format json` that answers one
+    /// request that panics, then stops.
+    #[test]
+    #[ignore = "run only as the child of with_json_logs_a_panic_is_one_json_line"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the child reads its socket path from the parent"
+    )]
+    fn json_log_panic_child() {
+        let Some(sock) = std::env::var_os(PANIC_CHILD_ENV) else {
+            return;
+        };
+        let sock = PathBuf::from(sock);
+        let engine = Engine::new().with_log_format(crate::log::LogFormat::Json);
+        let at = SocketLocation::at(sock.clone());
+        let server = thread::spawn(move || run_server_with(&at, engine));
+        for _ in 0..500 {
+            if sock.exists() {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let at = SocketLocation::at(sock);
+        let panicked = answer(&request(&at, r#"{"id":1,"method":"test.panic_unlocked"}"#).unwrap());
+        assert_eq!(panicked["error"]["code"], INTERNAL_ERROR, "{panicked}");
+        let _ = request(&at, r#"{"id":2,"method":"daemon.shutdown"}"#);
+        assert!(joined(server).is_ok());
+    }
+
+    /// DS-7: with `--log-format json`, a request's panic is logged as one JSON line (event
+    /// `panic`) and Rust's text panic message is not written. Before, the JSON log carried Rust's
+    /// `thread '…' panicked at …` text. Run in a child process: the panic hook is the process's.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: spawns itself as the child server and waits on a deadline"
+    )]
+    fn with_json_logs_a_panic_is_one_json_line() {
+        let scratch = Scratch::new("ds7");
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let log = scratch.join("stderr");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "serve::ds_tests::json_log_panic_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PANIC_CHILD_ENV, scratch.join("d.sock"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("spawn the child test");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        };
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "the child failed: {status:?}\n{text}"
+        );
+        let panics: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["event"] == "panic")
+            .collect();
+        assert_eq!(panics.len(), 1, "one JSON panic line:\n{text}");
+        let message = panics[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("test-only panic holding nothing") && message.contains("panicked at"),
+            "{message}"
+        );
+        assert!(
+            !text.lines().any(|line| line.starts_with("thread '")),
+            "Rust's text panic message was written:\n{text}"
         );
     }
 }

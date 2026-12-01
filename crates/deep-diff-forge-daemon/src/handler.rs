@@ -7,7 +7,8 @@ use crate::protocol::{
     INPUT_CONTRACT_REFUSED, PATCH_PARSE_FAILED, PROTOCOL_UNSUPPORTED, PROTOCOL_VERSION,
     RESOURCE_EXHAUSTED, Request, RpcError, SESSION_NOT_FOUND,
 };
-use deep_diff_forge_core::{PatchHunk, PatchLine, ReviewFile, SemanticSpan};
+use crate::retained::estimated_session_bytes;
+use deep_diff_forge_core::ReviewFile;
 use deep_diff_forge_graph::{RankedFile, rank};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ const MAX_RETAINED_SESSION_BYTES: usize = 128 * 1024 * 1024;
 struct SessionEntry {
     /// Shared, so a snapshot ranks it after the session lock is released.
     files: Arc<Vec<ReviewFile>>,
-    /// Estimated heap allocation held by `files` and its nested collections.
+    /// The heap bytes `files` holds, every field counted ([`estimated_session_bytes`]).
     retained_bytes: usize,
     /// Monotonically increasing access tick; updated on open and on snapshot.
     /// The session with the smallest tick is the least-recently-used candidate
@@ -380,6 +381,14 @@ impl Engine {
         self
     }
 
+    /// The engine with an in-flight budget of `budget` bytes, for tests that fill it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_admission_budget(mut self, budget: usize) -> Self {
+        self.admission = Admission::new(budget);
+        self
+    }
+
     /// How long a client has to read one whole response before its connection is closed.
     #[must_use]
     pub fn write_limit(&self) -> std::time::Duration {
@@ -425,62 +434,6 @@ impl Engine {
         let _table = self.sessions();
         panic!("test-only panic while holding the session table");
     }
-}
-
-/// Estimate nested heap allocations retained by a parsed review model. Vector
-/// element storage is counted by capacity; owned string buffers are added
-/// separately. Saturating arithmetic fails closed at the retention gate.
-fn estimated_session_bytes(files: &Vec<ReviewFile>) -> usize {
-    let mut total = files
-        .capacity()
-        .saturating_mul(std::mem::size_of::<ReviewFile>());
-    for file in files {
-        total = total.saturating_add(file.path.capacity());
-        total = total.saturating_add(
-            file.patch_twin
-                .hunks
-                .capacity()
-                .saturating_mul(std::mem::size_of::<PatchHunk>()),
-        );
-        for hunk in &file.patch_twin.hunks {
-            total = total.saturating_add(
-                hunk.lines
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PatchLine>()),
-            );
-            for line in &hunk.lines {
-                total = total.saturating_add(line.text.capacity());
-            }
-        }
-        total = total.saturating_add(
-            file.patch_twin
-                .metadata
-                .capacity()
-                .saturating_mul(std::mem::size_of::<String>()),
-        );
-        for metadata in &file.patch_twin.metadata {
-            total = total.saturating_add(metadata.capacity());
-        }
-        if let Some(semantic) = &file.semantic_twin {
-            total = total.saturating_add(semantic.language.capacity());
-            total = total.saturating_add(
-                semantic
-                    .spans
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<SemanticSpan>()),
-            );
-        }
-        total = total.saturating_add(
-            file.planner
-                .notes
-                .capacity()
-                .saturating_mul(std::mem::size_of::<String>()),
-        );
-        for note in &file.planner.notes {
-            total = total.saturating_add(note.capacity());
-        }
-    }
-    total
 }
 
 /// One method the daemon implements, as `engine.methods` reports it.
