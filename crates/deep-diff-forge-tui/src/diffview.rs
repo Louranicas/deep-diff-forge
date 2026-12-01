@@ -340,15 +340,17 @@ fn inline_notes(
 
 /// [`renders_alike`] over the cells `show` prints, with a quick "no" for the common pair: the
 /// first byte where the lines differ follows printable ASCII (one cell each, unchanged by
-/// escaping), lies inside the `limit` cells shown, and is a visible ASCII glyph in both lines,
-/// so the two rows differ in that cell. The count walk judges every pair on every frame.
+/// escaping), lies inside the `limit` cells shown, is printable ASCII in both lines and a
+/// visible glyph in at least one, so the two rows differ in that cell (a glyph against another
+/// glyph or a blank). The count walk judges every pair on every frame.
 fn looks_alike(old: &str, new: &str, limit: Option<usize>, show: impl Fn(&str) -> String) -> bool {
     let (a, b) = (old.as_bytes(), new.as_bytes());
     if let Some(at) = a.iter().zip(b).position(|(x, y)| x != y)
         && limit.is_none_or(|limit| at < limit)
         && a[..at].iter().all(|c| (0x20..0x7f).contains(c))
-        && a[at].is_ascii_graphic()
-        && b[at].is_ascii_graphic()
+        && (0x20..0x7f).contains(&a[at])
+        && (0x20..0x7f).contains(&b[at])
+        && (a[at].is_ascii_graphic() || b[at].is_ascii_graphic())
     {
         return false;
     }
@@ -1527,6 +1529,13 @@ mod tests {
             "x   y",
             "",
             " ",
+            "ab;",
+            "ab + 1;",
+            "a  ",
+            "a b",
+            "a\u{3000}b",
+            "a  b",
+            "ab\u{2003}",
         ];
         for old in texts {
             for new in texts {

@@ -981,18 +981,19 @@ mod tests {
         }
     }
 
-    /// Lane TUI, TUI-05: building the cockpit and drawing one frame grows linearly in files and
-    /// directories. 15,000 files in 15,000 directories took 1.3 s for one frame (the tree's
+    /// Lane TUI, TUI-05: building the cockpit, and drawing a frame, each grow linearly in files
+    /// and directories. 15,000 files in 15,000 directories took 1.3 s for one frame: the tree's
     /// grouping scanned every group for every file, three times a frame, and the start matched
-    /// each ranked file by a linear search): eight times the files cost about sixty times the
-    /// time. The check is a ratio of two sizes (the best of three runs each), not wall seconds:
-    /// linear work gives about 8, quadratic about 64; the bound is 24.
+    /// each ranked file, and each file's engine notes, by a linear search. The check is a ratio
+    /// of two sizes (the best of three runs each), not wall seconds, and it times the start and
+    /// the frames apart, the patch's parse outside both: sixteen times the files give about 16
+    /// for linear work and about 256 for quadratic; the bound is 48.
     #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "a ratio of two measured times is the property; no absolute time is asserted"
     )]
-    fn one_frame_grows_linearly_in_files_and_directories() {
+    fn the_start_and_a_frame_grow_linearly_in_files_and_directories() {
         fn patch(n: usize) -> String {
             let mut src = String::new();
             for i in 0..n {
@@ -1003,28 +1004,37 @@ mod tests {
             }
             src
         }
-        fn best(n: usize) -> std::time::Duration {
+        /// The best of three (start, two frames with a key between them).
+        fn best(n: usize) -> (std::time::Duration, std::time::Duration) {
             let files = parse(&patch(n)).unwrap();
-            (0..3)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let notes = crate::notes::engine_annotations(
-                        &files,
-                        &deep_diff_forge_graph::rank(&files),
-                    );
-                    let app = ReviewApp::from_review_with_annotations(&files, notes);
-                    let frame = render_to_lines(&app, 120, 40);
-                    assert_eq!(frame.len(), 40);
-                    start.elapsed()
-                })
-                .min()
-                .unwrap()
+            let mut start = std::time::Duration::MAX;
+            let mut frames = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let notes =
+                    crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
+                let mut app = ReviewApp::from_review_with_annotations(&files, notes);
+                start = start.min(t0.elapsed());
+                let t1 = std::time::Instant::now();
+                assert_eq!(render_to_lines(&app, 120, 40).len(), 40);
+                app.handle(AppEvent::Next);
+                assert_eq!(render_to_lines(&app, 120, 40).len(), 40);
+                frames = frames.min(t1.elapsed());
+            }
+            (start, frames)
         }
-        let (small, large) = (best(1_000), best(8_000));
-        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
-        assert!(
-            ratio < 24.0,
-            "8x the files took {ratio:.1}x the time ({small:?} -> {large:?})"
-        );
+        let ((start_small, frames_small), (start_large, frames_large)) =
+            (best(1_000), best(16_000));
+        for (what, small, large) in [
+            ("the start", start_small, start_large),
+            ("two frames", frames_small, frames_large),
+        ] {
+            let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
+            eprintln!("{what}: {small:?} -> {large:?}, {ratio:.1}x for 16x the files");
+            assert!(
+                ratio < 48.0,
+                "{what}: 16x the files took {ratio:.1}x the time ({small:?} -> {large:?})"
+            );
+        }
     }
 }
