@@ -364,3 +364,26 @@ fn the_readme_cockpit_caption_names_the_command_of_its_picture() {
     assert!(frame.contains("side-by-side"), "{frame}");
     assert!(frame.contains("v reviewed"), "{frame}");
 }
+
+/// Lane TUI, TUI-10: `--palette` with `--cmd` changes nothing (the command runs and its panel is
+/// shown, as with `--cmd` alone): the frame and the exit code are the same, in either order, and
+/// one line on stderr says so. Without `--palette`, no note.
+#[test]
+fn palette_with_cmd_is_noted_and_changes_nothing() {
+    let (code, control, control_err) = run(&["review", "--probe", "--cmd", "rank"], PATCH);
+    assert_eq!(code, 0);
+    assert!(!control_err.contains("note:"), "{control_err}");
+    for args in [
+        ["review", "--probe", "--cmd", "rank", "--palette"],
+        ["review", "--probe", "--palette", "--cmd", "rank"],
+    ] {
+        let (code, frame, stderr) = run(&args, PATCH);
+        assert_eq!(code, 0, "{args:?}");
+        assert_eq!(frame, control, "{args:?}");
+        assert_eq!(
+            stderr,
+            "note: --palette has no effect with --cmd: the command runs and its panel is shown\n",
+            "{args:?}"
+        );
+    }
+}

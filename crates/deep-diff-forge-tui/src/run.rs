@@ -86,6 +86,7 @@ pub fn run(mut app: ReviewApp) -> io::Result<()> {
     if !io::stdout().is_terminal() {
         return Err(io::Error::other("standard output is not a terminal"));
     }
+    let signals = watch_signals()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let tty = Tty {
         out: io::stdout(),
@@ -94,7 +95,40 @@ pub fn run(mut app: ReviewApp) -> io::Result<()> {
         read: event::read,
         poll: event::poll,
     };
-    session(&mut terminal, tty, &mut app)
+    let result = session(&mut terminal, tty, &mut app);
+    signals.close();
+    result
+}
+
+/// SIGTERM, SIGHUP (the terminal closing) and SIGINT end a live review with the terminal given
+/// back as `q` gives it back (raw mode off, mouse capture off, the cursor shown, the alternate
+/// screen left), then exit with 128 plus the signal's number. Before 0.11.2 such a signal killed
+/// the review and left the terminal raw, in the alternate screen, with mouse capture on and the
+/// cursor hidden (lane TUI, TUI-08). The restore holds standard output's lock until the process
+/// exits, so no frame is written after it. Ctrl-C at the keyboard is a key in raw mode (see
+/// [`crate::map_key`]); a SIGINT comes from outside. The daemon stops on its signals the same
+/// way, through the same iterator.
+fn watch_signals() -> io::Result<signal_hook::iterator::Handle> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT])?;
+    let handle = signals.handle();
+    std::thread::Builder::new()
+        .name("ddf-review-signals".to_string())
+        .spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                let mut tty = Tty {
+                    out: io::stdout().lock(),
+                    raw_on: enable_raw_mode,
+                    raw_off: disable_raw_mode,
+                    read: event::read,
+                    poll: event::poll,
+                };
+                let _ = tty.restore();
+                let _ = tty.out.flush();
+                std::process::exit(deep_diff_forge_core::exit::SIGNAL_BASE + signal);
+            }
+        })?;
+    Ok(handle)
 }
 
 /// Take over the terminal, run the loop, and give the terminal back.

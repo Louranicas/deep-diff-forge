@@ -1039,6 +1039,20 @@ fn review_cmd(opts: &[String]) {
         );
         std::process::exit(exit::USAGE);
     }
+    // A flag that changes nothing in this run is said, not refused: the run is what it was
+    // (lane TUI, TUI-10; before, each was taken in silence).
+    for size in ["--cols", "--rows"] {
+        if !probe && opts.iter().any(|a| a == size) {
+            eprintln!(
+                "note: {size} has no effect without --probe: the live cockpit takes the terminal's size"
+            );
+        }
+    }
+    if command.is_some() && opts.iter().any(|a| a == "--palette") {
+        eprintln!(
+            "note: --palette has no effect with --cmd: the command runs and its panel is shown"
+        );
+    }
 
     // The patch is read as `--stdin-patch` reads it: the exact bytes, a non-UTF-8 line decoded
     // per file and marked (anchor C-12). Before 0.11.2 `review` refused such a patch (exit 3).

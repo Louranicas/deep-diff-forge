@@ -331,6 +331,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   file's notes are indexed once, the start matches ranked files by path through a map, and the
   command panel builds only the rows in view (15,000 files in 15,000 directories took 1.3 s for
   one frame).
+- **A signal gives the terminal back.** SIGTERM, SIGHUP (the terminal closing) and SIGINT end a
+  live review with the terminal restored as `q` restores it, and exit with 128 plus the signal's
+  number; the review died and left the terminal raw, in the alternate screen, with mouse capture
+  on and the cursor hidden.
+- **`review` says which flag had no effect**: `--cols` or `--rows` without `--probe`, and
+  `--palette` with `--cmd`, each print one `note:` line on stderr; the run is unchanged (they were
+  taken in silence).
 - **Smaller corrections in the cockpit**: `w` wraps side by side too (it showed `w:on` and still
   cut each row); `Ctrl-C` quits as `q` does (it was ignored); the cursor is shown again after a
   panic or an error, not only after a clean quit; the mouse wheel moves through the palette; a tab
