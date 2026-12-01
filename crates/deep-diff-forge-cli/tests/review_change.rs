@@ -499,10 +499,14 @@ fn an_omitted_nested_repository_is_named_in_the_acquisition() {
 }
 
 /// What `review.change` says of a repository whose Git directory holds a link, a FIFO or a device
-/// where Git reads its data (lane C2 of 0.11.2, C2.1).
+/// (lane C2 of 0.11.2, C2.1). Lane T1.4 of 0.11.2 (register KI-119) changed its words only, for the
+/// same inputs: old "…holds a symbolic link, a FIFO or a device where Git reads its data (as
+/// `git-new-workdir` makes), which this server does not follow" (untrue for a link under `hooks`,
+/// which is refused too), new "…holds a symbolic link (as `git-new-workdir` makes), a FIFO or a
+/// device, which this server does not read through".
 fn link_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: the repository's Git directory holds a symbolic link, a FIFO or a device where Git reads its data (as `git-new-workdir` makes), which this server does not follow",
+        "repo {}: the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read through",
         sent.display()
     )
 }

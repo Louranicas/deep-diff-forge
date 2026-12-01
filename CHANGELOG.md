@@ -350,6 +350,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that the state directory grows with sessions; and that `agent policy-accept` takes the digest
   from standard input (also an erratum of DDF-2026-012).
 
+### Words made true of the code (lane T1.4)
+
+- **`review_change`'s refusal of a link in the Git directory says what it refuses** (register
+  KI-119). It said the link, FIFO or device stood "where Git reads its data", which is untrue for
+  a link under `hooks`, refused too. Now: "repo PATH: the repository's Git directory holds a
+  symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read
+  through". The same inputs are refused; only the words changed (lane C2 added the refusal in
+  this release; 0.11.1 did not have it).
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
