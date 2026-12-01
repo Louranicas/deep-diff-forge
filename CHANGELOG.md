@@ -410,6 +410,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   judges under the policy at the base alone; `EVIDENCE.md`'s status block, six releases stale,
   names 0.11.1.
 
+### Tests and the gate (lane H1)
+
+- **The no-leak canary** (`tests/no_leak_canary.rs`,
+  `no_outside_marker_or_gits_words_reach_an_answer_or_a_hook_message`): three members, the
+  SD-1 layout (`objects` and `refs` linked to a repository outside the root), a value of a file
+  outside the root that `include.path` reaches and Git refuses, and a checked-out submodule whose
+  `.git` leads outside, each with its control (plain Git prints the marker); `review.change`
+  over `rpc`, MCP and the daemon socket with each selection, and a session's start and stop. No
+  answer and no hook message carries an outside marker or Git's `fatal:`. The same members on
+  the published 0.11.1 put one in 23 of the 33 answers and messages. Beside it, the limit test
+  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated` (threat table, L6a).
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
