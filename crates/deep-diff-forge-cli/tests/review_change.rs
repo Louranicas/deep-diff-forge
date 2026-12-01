@@ -1502,6 +1502,105 @@ fn a_working_tree_index_listing_over_64_mib_is_refused() {
     );
 }
 
+/// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2): a gitlink whose working-tree
+/// entry is a symbolic link, or lies under one, is refused on the working-tree read before
+/// anything where the link leads is looked at. The reviewer's four targets (a repository outside;
+/// a directory with no `.git`; a directory whose `.git` file names a clean Git directory under
+/// the root; a directory with a FIFO at `.git`), a dangling link, and a link in a component above
+/// the gitlink: each refused (rounds 1 and 2 answered the second and third), no outside HEAD;
+/// staged and range answered. Control: the plain checked-out gitlink, answered.
+#[test]
+fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
+    let outside = outside_with("linkentry-outside", "LINKENTRY_OUTSIDE_3391");
+    let outside_head = head_of(&outside.0);
+    let elsewhere = Scratch::new("linkentry-targets");
+    let elsewhere = std::fs::canonicalize(elsewhere.path()).unwrap();
+    for (n, form) in [
+        "control",
+        "a repository",
+        "no `.git`",
+        "a `.git` file naming a clean directory",
+        "a FIFO at `.git`",
+        "a dangling link",
+        "a link above the gitlink",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sup = two_commits(&format!("linkentry-{n}"));
+        let parent = sup.0.join("p");
+        std::fs::create_dir(&parent).unwrap();
+        let sub = parent.join("m");
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+        git(&sub, &["add", "f.txt"]);
+        git(&sub, &["commit", "-qm", "m"]);
+        git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "p/m"]);
+        git(&sup.0, &["commit", "-qm", "m"]);
+        let target = elsewhere.join(format!("t{n}"));
+        match form {
+            "control" => {}
+            "a repository" => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&outside.0, &sub).unwrap();
+            }
+            "no `.git`" => {
+                std::fs::create_dir(&target).unwrap();
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&target, &sub).unwrap();
+            }
+            "a `.git` file naming a clean directory" => {
+                std::fs::create_dir(&target).unwrap();
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(
+                    target.join(".git"),
+                    format!("gitdir: {}\n", sup.0.join("gd").display()),
+                )
+                .unwrap();
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&target, &sub).unwrap();
+            }
+            "a FIFO at `.git`" => {
+                std::fs::create_dir(&target).unwrap();
+                let made = Command::new("mkfifo")
+                    .arg(target.join(".git"))
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&target, &sub).unwrap();
+            }
+            "a dangling link" => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(elsewhere.join("nothing-here"), &sub).unwrap();
+            }
+            _ => {
+                std::fs::rename(&parent, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &parent).unwrap();
+            }
+        }
+        for selection in ["working_tree", "staged", "range"] {
+            let answer = ask_within(&sup.0, &sup.0, selection)
+                .unwrap_or_else(|| panic!("{form}, {selection}: no answer within 60 s"));
+            if selection == "working_tree" && form != "control" {
+                let error = answer
+                    .err()
+                    .unwrap_or_else(|| panic!("{form}: a working-tree read was answered"));
+                assert_eq!(error.message, submodule_refusal(&sup.0), "{form}");
+            } else {
+                let answer = answer.unwrap_or_else(|e| {
+                    panic!("{form}, {selection}: refused: {}", e.message)
+                });
+                assert!(
+                    !answer.to_string().contains(&outside_head),
+                    "{form}, {selection}: the outside HEAD is in the answer"
+                );
+            }
+        }
+    }
+}
+
 /// What `review.change` says of a repository with a submodule whose Git directory it could not
 /// verify (lane C2 of 0.11.2, C2.8; rule 4, review of part two, ruling 3 row 4: old "a
 /// checked-out submodule's Git directory lies outside the allowed roots, holds a symbolic link, a

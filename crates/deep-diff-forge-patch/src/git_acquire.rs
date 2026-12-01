@@ -976,7 +976,18 @@ pub fn look_at_submodules(
         if passed() {
             return Ok(Err(Indirection::Submodule));
         }
-        let at = dirs.top.join(path_from_bytes(path.to_vec()));
+        let relative = path_from_bytes(path.to_vec());
+        // (C2.8c: the way from the top to the gitlink's entry holds no symbolic link, the entry
+        // itself included, looked at by `lstat` per component and never followed: a link there
+        // had `<path>/.git` looked at and read where it led, outside the roots too, before any
+        // roots check. Review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2. An entry
+        // that does not exist is not checked out; Git reads a link there as a type change)
+        match no_link_on_the_way(&dirs.top, &relative) {
+            Way::Plain => {}
+            Way::Absent => continue,
+            Way::Refused => return Ok(Err(Indirection::Submodule)),
+        }
+        let at = dirs.top.join(&relative);
         let dotgit = at.join(".git");
         let kind = match std::fs::symlink_metadata(&dotgit) {
             Ok(found) => found.file_type(),
@@ -1034,6 +1045,37 @@ pub fn look_at_submodules(
         return Ok(Err(Indirection::Submodule));
     }
     Ok(Ok(()))
+}
+
+/// What [`no_link_on_the_way`] found on the way to a gitlink's entry.
+enum Way {
+    /// Every component a directory, none a link.
+    Plain,
+    /// A component does not exist: the gitlink is not checked out.
+    Absent,
+    /// A component is a symbolic link, is not a directory where one goes on beneath it, or could
+    /// not be looked at.
+    Refused,
+}
+
+/// Look at each component from `top` to `top`/`relative` by `lstat`, never following one.
+fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
+    let mut at = top.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Way::Refused;
+        };
+        at.push(name);
+        match std::fs::symlink_metadata(&at) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Way::Absent,
+            Err(_) => return Way::Refused,
+            Ok(found) if found.file_type().is_symlink() => return Way::Refused,
+            Ok(found) if !found.is_dir() && parts.peek().is_some() => return Way::Refused,
+            Ok(_) => {}
+        }
+    }
+    Way::Plain
 }
 
 /// The Git directory a submodule's `<at>/.git` of `kind` names, canonical and a directory: the
