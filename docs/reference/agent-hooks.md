@@ -1250,8 +1250,9 @@ Stated limits, which the judge on the pull request covers:
   `session-<hash>.lock`), and a second one waits three seconds and then says UNJUDGED,
   "another hook of this session is running" (it may be the session's start that holds the
   lock). A session-start hook holds the lock while it
-  reads and records; when it cannot have it in two seconds it records nothing and says
-  so. An advice hook works without the lock and takes it only to write, onto the state as
+  reads and records; when it cannot have it in two seconds, a first session start records
+  nothing and says so; a repeated start of a session that has a baseline keeps it and
+  reports it. An advice hook works without the lock and takes it only to write, onto the state as
   it is then, and only what it owns (what it has said): what a stop wrote in the meantime
   stays. When it cannot have the lock in a third of a second it writes nothing and says
   nothing; the advice is new again after the next tool call. The lock ends with the

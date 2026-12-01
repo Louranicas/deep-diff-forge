@@ -137,34 +137,62 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   128 (Git's words are not repeated here: run the command in the repository to see them)"). The
   reasons that put Git's words first so that a cut kept them now put the failing command first.
 
-- **`review_change` refuses a repository whose Git directory holds a link or a special file**
-  (lane C2, C2.1). A repository under an allowed root whose `.git/objects`
+- **`review_change` refuses a repository whose Git directory holds a symbolic link, a FIFO or a
+  device** (lane C2, C2.1). A repository under an allowed root whose `.git/objects`
   and `.git/refs` were links to a repository outside the roots was answered with that
   repository's history, for a range and a working-tree selection (measured on 0.11.1). Before the
   first Git command that reads content, the server now looks at the repository's directories by
   `lstat`, following no link, and refuses a symbolic link, a FIFO or a device anywhere under the
-  Git directory and the common directory, a `.git` that is a link, and a `reftable` ref storage,
-  each with one sentence that names only the path as sent; a look past 250,000 entries, 24
-  levels or the time limit refuses too. **Changed from 0.11.1:** a `git-new-workdir` checkout is
-  refused, also when every link leads under the root, and so is a repository that keeps its refs
-  in a `reftable`. Still open, and stated (`SECURITY.md`, threat table): a hard link, a path
-  replaced after the look, files the repository's configuration names outside the roots, and
-  layouts the look does not enumerate.
+  Git directory and the common directory (`hooks` directly under them excepted: this server's
+  Git reads no hook), a `.git` that is a link, and a `reftable` ref storage (a directory
+  `reftable` with Git's `tables.list`), each with one sentence that names only the path as sent;
+  the look comes before the alternates test, so the sentence does not depend on a file outside
+  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system
+  monitor is switched off (measured: a socket at `index` makes Git fail with its own status; a
+  socket elsewhere changes nothing). A look past 250,000 entries, 24 levels or the time limit
+  refuses too (the deadline is checked on entry, every 1,024 entries and before the answer: the
+  look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers
+  the repository's own Git directories. A checked-out submodule's own Git directory (a `.git`
+  file or link there, or links inside it) is not looked at: a working-tree answer carries the
+  commit id of that submodule's HEAD, also where its Git directory lies outside the allowed
+  roots (measured on 0.9.0 to 0.11.1 and this build). **Changed from 0.11.1** (each measured on
+  0.11.1, the lane's base and this build): a `git-new-workdir` checkout is refused, also when
+  every link leads under the root; so is a repository that keeps its refs in a `reftable`; a
+  symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
+  (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
+  private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS
+  object store under `.git/lfs` counts). Still open, and stated (`SECURITY.md`, threat table): a
+  hard link, a path replaced after the look, files the repository's configuration names outside
+  the roots, and layouts the look does not enumerate.
 
 - **A hook's look at a working tree runs none of the repository's filters** (lane C2, C2.3a).
   `git status`, asked whether a tree has changes that are not committed (at a stop from a linked
   tree for the project's tree, for a repository with no commit, and for another tree of the
   project), ran with the repository's own filters on: a tracked file whose time changed was given
   to the clean filter the repository's configuration defines (measured on 0.11.1). It runs with
-  them switched off now, as every other read of the repository does; the user's own filters run.
+  them switched off now, as every other read of the repository does. A filter the owner's
+  configuration defines runs, unless the repository's configuration (or a file it includes)
+  carries any key of the same driver name: then that driver is switched off whole for these
+  calls (measured: a repository's `filter.NAME.description` alone switches off the owner's
+  `filter.NAME.clean`; so since lane C1).
 - **A hook's look at the submodules runs none of a submodule's filters** (lane C2, C2.3b). One
   `git status --ignore-submodules=none` of the project had Git run a status inside each
   submodule, under the submodule's own configuration, which no listing taken in the project
   names: a clean filter a submodule's configuration defines ran at a stop (measured on 0.11.1,
   nested submodules too). Each submodule is now asked by itself, with its own filters switched off
-  and `--ignore-submodules=dirty`, and a submodule of it the same way, up to 256 submodules and 8
-  levels (past them the stop says the submodules could not be looked at). The user's own filters
-  run. The look at a working tree and the listing of intent-to-add entries (lane C1's repaired
+  and `--ignore-submodules=dirty`, and a submodule of it the same way, up to 256 submodules and
+  8 levels. Which submodules there are is read from the index's gitlinks, whether or not
+  `.gitmodules` names them: a repository added with `git add` and no `.gitmodules`, one nested
+  inside a declared submodule, and one beside a `.gitmodules` that does not name it had their
+  filters run at a start, a stop, `agent check` and `agent doctor --gate` (measured on 0.11.1
+  and the lane's first build). A filter the owner's configuration defines runs, unless the
+  repository's configuration (or a file it includes) carries any key of the same driver name:
+  then that driver is switched off whole for these calls (measured: a repository's
+  `filter.NAME.description` alone switches off the owner's `filter.NAME.clean`; so since lane
+  C1). **Changed from 0.11.1:** past 256 submodules or 8 levels, and for a submodule whose
+  filter name is not UTF-8, the uncommitted change is not judged (UNJUDGED); a submodule at a
+  path that is not UTF-8 is not asked whether it has uncommitted changes: they are neither named
+  nor counted. The look at a working tree and the listing of intent-to-add entries (lane C1's repaired
   runner) had Git enter each submodule the same way, and ran its filter too (measured on the
   C2.3b build); they pass `--ignore-submodules=dirty` now, and a tree's submodules are asked by
   themselves. So did the staging of the tree for the judge (`git add --all` in the scratch

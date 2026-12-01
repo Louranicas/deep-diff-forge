@@ -1008,6 +1008,82 @@ fn outside_with(name: &str, marker: &str) -> Dir {
     outside
 }
 
+/// The commit id `HEAD` names in the repository at `dir`.
+fn head_of(dir: &Path) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Stated limit (review of C2 part one, C2-CL-H2; ruling 1 row 2), held as a limit test: the look
+/// covers the repository's own Git directories. A checked-out submodule's own Git directory (a
+/// `.git` file or link there, or links inside it) is not looked at: a working-tree answer carries
+/// the commit id of that submodule's HEAD, also where its Git directory lies outside the allowed
+/// roots. Three forms and the inside control; this test fails when the limit stops holding (lane
+/// C2's part two, C2.8, is to turn the three forms around and keep the control).
+#[test]
+fn a_submodules_own_git_directory_outside_the_roots_is_not_looked_at_as_stated() {
+    let outside = outside_with("gitlink-outside", "GITLINK_OUTSIDE_4411");
+    let outside_head = head_of(&outside.0);
+    for form in ["inside", "gitfile", "link", "inner links"] {
+        let sup = two_commits(&format!("gitlink-{}", form.replace(' ', "-")));
+        let sub = sup.0.join("m");
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+        git(&sub, &["add", "f.txt"]);
+        git(&sub, &["commit", "-qm", "m"]);
+        git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+        git(&sup.0, &["commit", "-qm", "gitlink"]);
+        let marker = match form {
+            "inside" => {
+                std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+                git(&sub, &["commit", "-qam", "m2"]);
+                head_of(&sub)
+            }
+            "gitfile" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                std::fs::write(
+                    sub.join(".git"),
+                    format!("gitdir: {}\n", outside.0.join(".git").display()),
+                )
+                .unwrap();
+                outside_head.clone()
+            }
+            "link" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git")).unwrap();
+                outside_head.clone()
+            }
+            _ => {
+                for entry in ["objects", "refs"] {
+                    std::fs::remove_dir_all(sub.join(".git").join(entry)).unwrap();
+                    std::os::unix::fs::symlink(
+                        outside.0.join(".git").join(entry),
+                        sub.join(".git").join(entry),
+                    )
+                    .unwrap();
+                }
+                std::fs::copy(outside.0.join(".git/HEAD"), sub.join(".git/HEAD")).unwrap();
+                outside_head.clone()
+            }
+        };
+        let engine = allowing(&[&sup.0]);
+        let answer = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+        )
+        .unwrap_or_else(|e| panic!("{form}: refused: {}", e.message));
+        assert!(
+            answer.to_string().contains(&marker),
+            "{form}: the limit no longer holds: the answer does not carry the submodule's HEAD"
+        );
+    }
+}
+
 /// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a pack hard linked from
 /// outside the root is read (a file under the root is in scope by its name there: threat table
 /// L2c). The marker's commit is in the inside repository only through that pack.

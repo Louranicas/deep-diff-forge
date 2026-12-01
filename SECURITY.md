@@ -173,7 +173,7 @@ they read every repository under the roots, for any of their clients' requests; 
 they read none. There is no deadline per request over stdio (the daemon socket has one); each
 Git call of a `review_change` is limited to 30 s. A patch's text, and a repository's, is data
 that reaches the client and its model; `structuredContent` decoded from the wire keeps its raw
-control characters (row 12 below). The user's own Git filters run (row 9). The server's nine
+control characters (row 12 below). The user's own Git filters run, unless the repository's configuration names the same driver (row 9). The server's nine
 tools are read-only (`readOnlyHint`; `tools/list` of `mcp` names them).
 
 ### Deployments and adversaries
@@ -193,14 +193,14 @@ by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
 | Row | Deployment and adversary | Static or concurrent | May read | May execute | May write | Words returned | Authority | Ways out |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A patch's author; the tools that take a patch (the CLI's patch input, `review_patch`, `rank_patch`, `review_outline`, `review_hunks`, `diagnose_patch`, `verify_findings`, and the socket's and `rpc`'s patch methods) | static | the patch only; no repository and no file it names | nothing | nothing | its paths and lines, escaped for a terminal and in JSON; the text reaches a model as data | the gate flags (`--require-*`) and the judge decide; a review is evidence | defects |
-| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c) | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d |
+| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c). The look covers the repository's own Git directories. A checked-out submodule's own Git directory (a `.git` file or link there, or links inside it) is not looked at: a working-tree answer carries the commit id of that submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on 0.9.0 to 0.11.1 and this build). | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data, and a shared split-index file's modification time (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d |
 | 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
 | 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
 | 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
-| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data | the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6d, L6f |
+| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace (L6a) | the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6d, L6f, L6g |
 | 7 | An agent or shell running as the user, unconfined, and the hooks | static and concurrent | everything the user can | everything the user can | the settings, Git's records, the hooks' state, key, ledger, scratch and judge | the hooks' messages | the judge on the pull request; the hooks are advice, not a boundary | stated limit L7a |
 | 8 | Another process of the same user | concurrent | everything the user can, between any check and its use | everything the user can | everything the user can | none of DDF's | the OS account is the boundary: owner-only modes, socket credentials and private directories do not keep it out | stated limit L8a |
-| 9 | The user's protected Git configuration (global, system, command) and the filters it installs | static | (trusted) | its filters, on the files a repository's attributes choose | what its filters write | their output, which is what the repository stores (a Git LFS pointer) | the user, as Git's own model has it | trusted (decided 2026-10-31) |
+| 9 | The user's protected Git configuration (global, system, command) and the filters it installs | static | (trusted) | its filters, on the files a repository's attributes choose, unless the repository's configuration names the same driver ("Repository reads are opt-in", below) | what its filters write | their output, which is what the repository stores (a Git LFS pointer) | the user, as Git's own model has it | trusted (decided 2026-10-31) |
 | 10 | Another user or an unrelated tenant on the host | static and concurrent | nothing of the daemon: it serves only its own user | nothing | nothing | nothing | not supported: use an OS account of its own | out of scope |
 | 11 | The administrator or the kernel | static and concurrent | everything | everything | everything | everything | trusted | out of scope |
 | 12 | A program that shows MCP or JSON answers to a person | static | the answers | nothing | nothing | the wire text is escaped; strings decoded from it carry their raw control characters | the program that renders them | stated limit L12a |
@@ -210,9 +210,16 @@ Stated limits by row:
 - **L2a** (row 2): files the repository's configuration names outside the root (`include.path`,
   `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are
   not in an answer, and they can influence it. Open until Git is confined.
-- **L2b** (row 2): the static look refuses a link or a special file under the Git directory and
-  the common directory, a `.git` that is a link, and a `reftable` (the enumerated layouts;
-  "Repository reads are opt-in", below). Before it, the server's first Git process reads the
+- **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git
+  directory and the common directory (`hooks` directly under them excepted, where this server's
+  Git reads nothing), a `.git` that is a link, and a `reftable` ref storage (the enumerated
+  layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
+  a file, and Git's file-system monitor is switched off (measured: a socket at `index` makes Git
+  fail with its own status; a socket elsewhere changes nothing). The look covers the repository's
+  own Git directories. A checked-out submodule's own Git directory (a `.git` file or link there,
+  or links inside it) is not looked at: a working-tree answer carries the commit id of that
+  submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on 0.9.0
+  to 0.11.1 and this build). Before the look, the server's first Git process reads the
   repository's control files (`.git`, `HEAD`, `commondir`, `config` with its includes,
   `config.worktree`) through such a link; its answer is three directories, each checked. Layouts
   the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs`
@@ -221,7 +228,9 @@ Stated limits by row:
 - **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a
   file that also has a name outside the roots is read (measured).
 - **L2d** (row 2): a working-tree read can have Git refresh the cached stat data of the
-  repository's index, as a plain `git diff` does ("Repository reads are opt-in", below).
+  repository's index, as a plain `git diff` does ("Repository reads are opt-in", below). A
+  staged read can update the modification time of a shared split-index file (contents
+  unchanged; measured on 0.11.1, the lane's base and this build).
 - **L3a** (row 3): a filter written into the repository's configuration after the server listed
   its filters runs (measured).
 - **L3b** (row 3): a checked path replaced by a link during a call is read, the answer naming the
@@ -232,13 +241,21 @@ Stated limits by row:
   `review_change` has 30 s.
 - **L5a** (row 5): a confined agent that can write under a root can use rows 2 and 3 to have the
   server read or run what the agent itself cannot.
-- **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git.
+- **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git,
+  for reads and for the index's refresh, which rewrites the file an `index` link points at
+  (measured: a stop and `agent check`, 0.11.1 and this build;
+  `an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated`).
 - **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on
   what stands there.
 - **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory,
   where a writer of that directory can add a filter to its configuration.
 - **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can
   have its filter run by the hook's Git.
+- **L6g** (row 6): files the repository's configuration names outside the workspace
+  (`include.path`, `core.attributesFile`, `diff.orderFile`) are read by the hooks' Git; their
+  words are not in a hook's message, and they can influence it (measured for each key with a
+  FIFO there, which held the hooks' Git until a hook's time ran out, on 0.11.1 and this build;
+  `core.excludesFile` named there was not read by a hook). Open until Git is confined.
 - **L7a** (row 7): an agent that runs as the user can edit everything the hooks read and keep;
   the hooks guard against honest mistakes ("Not a boundary", under Agent hooks).
 - **L8a** (row 8): another process of the same user is not isolated from the daemon, the hooks,
@@ -1390,7 +1407,11 @@ says when it closed:
   from Git's protected scopes (global `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, system
   `/etc/gitconfig`, `-c` and the caller's `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, which DDF's own
   entries are numbered after rather than replacing; `a_caller_git_config_env_filter_still_runs`)
-  stay on. Whoever can write those files already runs code as the user without Git (the
+  stay on. A filter the owner's configuration defines runs, unless the repository's configuration (or a
+  file it includes) carries any key of the same driver name: then that driver is switched off
+  whole for these calls (measured: a repository's `filter.NAME.description` alone switches off the
+  owner's `filter.NAME.clean`; so since lane C1).
+  (`an_owner_filter_runs_unless_the_repository_names_its_driver`) Whoever can write those files already runs code as the user without Git (the
   same-account boundary above, and Git's own model in git-config(1), "Protected
   configuration"), and a filter there such as Git LFS defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
@@ -1425,12 +1446,27 @@ says when it closed:
   Since 0.11.2, before the first Git command that reads content, the server looks at the
   repository's directories by `lstat`, following no link: the working tree's `.git` must be a
   directory or a file, and every entry under the Git directory and the common directory a
-  directory, a regular file or a socket. A symbolic link or a special file there (as
-  `git-new-workdir` makes, also when every link leads under the root), and a `reftable` ref
-  storage, refuse the repository with one sentence that names only the path as sent; so does a
-  look past 250,000 entries, 24 levels or the Git time limit (`look_inside`, tests
+  directory, a regular file or a socket; `hooks` directly under them is passed whatever stands
+  there, since every Git call of the server runs with `core.hooksPath=/dev/null` (measured: a
+  link there leading outside the roots gave no outside byte and ran no hook). A symbolic link, a
+  FIFO or a device there (as `git-new-workdir` makes, also when every link leads under the
+  root), and a `reftable` ref storage (a directory `reftable` holding Git's `tables.list`; a
+  regular file or an empty directory of that name is an entry like any other), refuse the
+  repository with one sentence that names only the path as sent, and the look comes before the
+  alternates test, so which sentence a client gets does not depend on a file outside the roots.
+  A socket is let through: it cannot be opened as a file, and Git's file-system monitor is
+  switched off (measured: a socket at `index` makes Git fail with its own status; a socket
+  elsewhere changes nothing). A look past 250,000 entries or 24 levels refuses too, and so does
+  one past the Git time limit: the deadline is checked on entry, every 1,024 entries and before
+  the answer, so the look refuses at a checkpoint, and one file-system call can itself outlast
+  the deadline (`look_inside`, tests
   `links_inside_the_git_directory_to_another_repository_are_refused`,
-  `each_link_or_special_file_git_reads_is_refused`). These are the layouts enumerated (threat
+  `each_link_fifo_or_device_git_reads_is_refused`,
+  `what_the_look_passes_and_which_sentence_comes_first`). The look covers the repository's own
+  Git directories. A checked-out submodule's own Git directory (a `.git` file or link there, or
+  links inside it) is not looked at: a working-tree answer carries the commit id of that
+  submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on
+  0.9.0 to 0.11.1 and this build). These are the layouts enumerated (threat
   table, L2b): a hard link (L2c), a path replaced after the look (L3b), files the configuration
   names outside the root (L2a) and layouts not enumerated stay open until Git is confined.
   A `repo` that does not resolve to a path under a root gets one answer whatever the cause,
@@ -1503,8 +1539,7 @@ says when it closed:
 
 - Resource caps limit individual operations and retained state; they are not a
   CPU or process sandbox. The hooks' files of ended sessions are not removed: the state
-  directory grows with sessions (up to about 71 MiB each in a repository naming a million
-  commits). A permitted local client can temporarily occupy all
+  directory grows with sessions. A permitted local client can temporarily occupy all
   eight daemon workers, and hostile syntax input still consumes bounded compute.
 - Owner-only permissions do not protect against another compromised process
   running as the same OS user, including one that replaces an existing socket

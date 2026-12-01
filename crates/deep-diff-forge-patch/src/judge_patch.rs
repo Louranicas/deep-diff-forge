@@ -1199,7 +1199,8 @@ pub fn worktrees(
 /// (C2.3c, measured); its submodules are asked by
 /// [`dirty_submodules`] instead (by the index's gitlinks, whether or not `.gitmodules` names
 /// them), each with its own filters off. The user's own filters (global,
-/// system, command) run. With a split index, Git can still update the shared index file's
+/// system, command) run, unless the repository's configuration carries any key of the same
+/// driver name: then that driver is switched off whole (review of C2 part one, Astra M6). With a split index, Git can still update the shared index file's
 /// modification time.
 ///
 /// # Errors

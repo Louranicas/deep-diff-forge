@@ -952,6 +952,47 @@ fn a_caller_git_config_env_filter_still_runs() {
     }
 }
 
+/// Review of C2 part one, Astra M6 (ruling 1 row 11): a filter the owner's configuration defines
+/// runs, unless the repository's configuration carries any key of the same driver name: then the
+/// driver is switched off whole. Control one: the owner's `filter.user.clean` (command scope)
+/// runs. Control two: the repository's `filter.user.description` alone, which defines no
+/// program, switches it off (so since lane C1; 0.11.1 ran it).
+#[test]
+fn an_owner_filter_runs_unless_the_repository_names_its_driver() {
+    for local_key in [false, true] {
+        let fx = fixture(if local_key {
+            "owner-filter-named"
+        } else {
+            "owner-filter"
+        });
+        let r = &fx.root;
+        std::fs::write(r.join(".gitattributes"), "noeol.txt filter=user\n").unwrap();
+        if local_key {
+            git_out(
+                r,
+                &["config", "filter.user.description", "defines no program"],
+            );
+        }
+        std::fs::write(r.join("noeol.txt"), b"a\nc\nreviewed as cleaned\n").unwrap();
+        let mut opts = options(false);
+        opts.env.extend(
+            [
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "filter.user.clean"),
+                ("GIT_CONFIG_VALUE_0", "tr a-z A-Z"),
+            ]
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        let acq = acquire_git(r, &GitSelection::WorkingTree, &opts).unwrap();
+        let noeol = String::from_utf8_lossy(acq.diff().change_patch(find(&acq, "noeol.txt")));
+        assert_eq!(
+            noeol.contains("+REVIEWED AS CLEANED"),
+            !local_key,
+            "with the repository's filter.user.description: {local_key}: {noeol}"
+        );
+    }
+}
+
 /// A caller count Git reads but DDF cannot (`strtoul` takes a leading space) is refused rather
 /// than guessed: numbering from 0 would replace the caller's entries.
 #[test]

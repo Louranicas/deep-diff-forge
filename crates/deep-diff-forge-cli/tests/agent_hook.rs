@@ -3205,6 +3205,41 @@ fn a_gitlink_without_gitmodules_runs_no_filter_and_its_changes_are_named() {
     );
 }
 
+/// Stated limit L6a (review of C2 part one, Vesper M2 and C2-CL-M2; ruling 1 row 4), held as a
+/// limit test: an `index` that is a link to a file outside the workspace is followed by the
+/// hooks' Git, and the index's refresh at a stop rewrites the file it points at (measured on
+/// 0.11.1 and this build, at a stop and at `agent check`). This test fails when the limit stops
+/// holding: then the threat table's row 6 "May write" and L6a are to be cut.
+#[test]
+fn an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated() {
+    let scratch = Scratch::new("hook-index-link");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let outside = scratch.join("outside-index");
+    std::fs::copy(root.join(".git/index"), &outside).unwrap();
+    std::fs::remove_file(root.join(".git/index")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".git/index")).unwrap();
+    start(&root, "s");
+    let before = std::fs::read(&outside).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("warden.toml"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+    let _ = stop_from(&root, "s", &script);
+    assert!(
+        root.join(".git/index").is_symlink(),
+        "the link at index was replaced"
+    );
+    assert_ne!(
+        std::fs::read(&outside).unwrap(),
+        before,
+        "the limit no longer holds: a stop did not rewrite the file an index link points at"
+    );
+}
+
 /// Independent review of the hooks, HR-M-2, at the hook. A file under an ignore rule that was
 /// added to the index with `git add -f` is in the next commit; the patch left it out, so a
 /// stop passed in silence. Both of the reviewer's cases: a rule in `.gitignore`, and one
@@ -17023,9 +17058,11 @@ fn a_state_directory_inside_the_project_is_refused_and_leaves_no_file_there() {
 
 /// The session-start hook takes the session's lock for its reading and writing (SECURITY.md;
 /// release 0.11.1, an audit found no test of it: every test contended stops or advice hooks).
-/// Another process holds the lock of a session while its start runs: the start writes nothing
-/// into the state directory, says that it recorded nothing and why, and a start after the lock
-/// is let go records the session as usual.
+/// Another process holds the lock of a session while its start runs: a first start writes
+/// nothing into the state directory, says that it recorded nothing and why, and a start after
+/// the lock is let go records the session as usual. A first session start under a held lock
+/// records nothing and says so; a repeated start of a session that has a baseline keeps it and
+/// reports it (review of C2 part one, Astra L1).
 #[test]
 fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     let scratch = Scratch::new("hook-start-lock-held");
@@ -17067,6 +17104,30 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     // the lock let go, a start records the session
     start(&root, "s");
     assert!(sessions().join(format!("{}.json", stem("s"))).is_file());
+    // Review of C2 part one, Astra L1 (ruling 1 row 12), the resumed-start control: a repeated
+    // start of a session that has a baseline, under a held lock, keeps the baseline and reports
+    // it, with no word of a start that could not be recorded.
+    let kept = listing();
+    let go = scratch.join("go-again");
+    let mut holder = hold_lock(&lock, &go);
+    let (code, said, stderr) = hook(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s", false),
+    );
+    std::fs::remove_file(&go).unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
+    assert!(
+        said.starts_with("deep-diff-forge is watching the changes")
+            && !said.contains("could not be recorded"),
+        "a repeated start under a held lock: {said}"
+    );
+    assert_eq!(
+        listing(),
+        kept,
+        "a repeated start under a held lock changed the state"
+    );
 }
 
 /// Review of P5c, V1: while a stop holds the session's lock and its judge runs, another process
