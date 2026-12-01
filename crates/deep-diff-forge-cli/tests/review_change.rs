@@ -1002,18 +1002,13 @@ fn socket_at(path: &Path) {
 /// repository with a regular file, or an empty directory, named `reftable` in its Git directory
 /// is read, as 0.11.1 reads it (only a directory with Git's `tables.list` is the reftable
 /// storage). `hooks` as a link to a directory outside the roots, and links inside a real
-/// `hooks`, are answered again (C2.9: the common directory's `hooks` is passed where no looked
-/// directory lies under it), and no hook runs; a linked tree whose Git directory lies under
-/// `hooks` is looked at as any other.
+/// `hooks`, are refused with the link sentence (round 2 answered them; the closing ruling took
+/// that exemption out), and no hook runs.
 /// Row 3 (Vesper M1): a socket is let through: at `index` Git fails and the answer is Git's
 /// failure in DDF's words, no outside byte; elsewhere the repository is read. Row 13
 /// (C2-CL-L1): `objects` as a link outside gets the link sentence whether or not the store it
 /// leads to has `info/alternates`.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one member per layout the look passes or refuses"
-)]
 fn what_the_look_passes_and_which_sentence_comes_first() {
     let lone = Scratch::new("look-passes-outside");
     let outside = std::fs::canonicalize(lone.path()).unwrap();
@@ -1047,62 +1042,30 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     answered("an empty directory named reftable", &|r| {
         std::fs::create_dir(r.join(".git/reftable")).unwrap();
     });
-    // (C2.9; rule 4: round 2 answered these two, the closing of part one refused them, C2.9
-    // answers them again: the common directory's `hooks`, with nothing looked under it, is passed)
-    answered("hooks as a link outside the roots", &|r| {
+    // (closing ruling row 1; rule 4: round 2 answered these two, by its `hooks` exemption, now
+    // taken out; 0.11.1 answered them, round 1 refused them, as now)
+    let refused = |what: &str, layout: &dyn Fn(&Path)| {
+        let r = two_commits(&format!("refused-{}", what.replace(' ', "-")));
+        layout(&r.0);
+        let engine = allowing(&[&r.0]);
+        for (n, answer) in every_selection(&engine, &r.0).into_iter().enumerate() {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("{what}: selection {n} was answered"));
+            assert_eq!(error.message, link_refusal(&r.0), "{what}: selection {n}");
+        }
+    };
+    refused("hooks as a link outside the roots", &|r| {
         let _ = std::fs::remove_dir_all(r.join(".git/hooks"));
         std::os::unix::fs::symlink(&outside, r.join(".git/hooks")).unwrap();
     });
-    answered("links inside hooks", &|r| {
+    refused("links inside hooks", &|r| {
         std::fs::create_dir_all(r.join(".git/hooks")).unwrap();
         std::os::unix::fs::symlink(outside.join("pre-commit"), r.join(".git/hooks/pre-commit"))
             .unwrap();
         std::os::unix::fs::symlink(r.join("src/lib.rs"), r.join(".git/hooks/post-index-change"))
             .unwrap();
     });
-    // (C2.9: a linked tree whose own Git directory lies under the common directory's `hooks`:
-    // `hooks` is not passed there, and a link in that Git directory refuses; control: answered)
-    for link in [false, true] {
-        let main = two_commits(&format!("hooks-linked-tree-{link}"));
-        let tree = main.0.join("wt");
-        git(
-            &main.0,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "side",
-                tree.to_str().unwrap(),
-            ],
-        );
-        let common = main.0.join(".git");
-        std::fs::create_dir_all(common.join("hooks")).unwrap();
-        std::fs::rename(common.join("worktrees/wt"), common.join("hooks/wt")).unwrap();
-        std::fs::write(
-            tree.join(".git"),
-            format!("gitdir: {}\n", common.join("hooks/wt").display()),
-        )
-        .unwrap();
-        if link {
-            std::os::unix::fs::symlink(&outside, common.join("hooks/wt/extra")).unwrap();
-        }
-        let engine = allowing(&[&main.0]);
-        let answer = call(&engine, &json!({"repo": tree, "selection": "working_tree"}));
-        if link {
-            let error = answer.err().unwrap_or_else(|| {
-                panic!("a link in a linked tree's Git directory under hooks was passed")
-            });
-            assert_eq!(error.message, link_refusal(&tree));
-        } else {
-            answer.unwrap_or_else(|e| {
-                panic!(
-                    "(control) a linked tree under hooks was refused: {}",
-                    e.message
-                )
-            });
-        }
-    }
     assert!(!ran.exists(), "a hook ran");
     answered("a socket elsewhere", &|r| {
         socket_at(&r.join(".git/monitor.sock"));
@@ -1162,6 +1125,102 @@ fn head_of(dir: &Path) -> String {
         .output()
         .unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Review of C2 part two (Vesper H1, C2P2-CL-H1; ruling 3 row 1): a submodule's Git directory
+/// placed under a `hooks` directory, with `objects` and `refs` linked to a repository outside the
+/// root. Vesper's form: the superproject's `.git/hooks/sub-git`; the outer look walks it and
+/// refuses all three selections (with C2.9's passed `hooks` the working-tree answer carried the
+/// outside HEAD). The reviewer's form 2: `sub_b/.git` names `../sub_a/.git/hooks/b`; C2.8 walks
+/// it and refuses the working-tree read; staged and range read none of it. Controls: the same
+/// layouts with real directories, answered.
+#[test]
+fn a_submodule_git_directory_under_hooks_is_walked() {
+    let outside = outside_with("hooks-sub-outside", "HOOKS_SUB_OUTSIDE_5512");
+    let outside_head = head_of(&outside.0);
+    let embed = |sup: &Path, name: &str| -> PathBuf {
+        let sub = sup.join(name);
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+        git(&sub, &["add", "f.txt"]);
+        git(&sub, &["commit", "-qm", name]);
+        git(sup, &["-c", "advice.addEmbeddedRepo=false", "add", name]);
+        git(sup, &["commit", "-qm", name]);
+        sub
+    };
+    let link_out = |git_dir: &Path| {
+        for entry in ["objects", "refs"] {
+            std::fs::remove_dir_all(git_dir.join(entry)).unwrap();
+            std::os::unix::fs::symlink(outside.0.join(".git").join(entry), git_dir.join(entry))
+                .unwrap();
+        }
+        std::fs::copy(outside.0.join(".git/HEAD"), git_dir.join("HEAD")).unwrap();
+        let _ = std::fs::remove_file(git_dir.join("packed-refs"));
+        std::os::unix::fs::symlink(outside.0.join(".git/packed-refs"), git_dir.join("packed-refs"))
+            .unwrap();
+    };
+    let ask = |engine: &Engine, repo: &Path, selection: &str| {
+        let mut params = json!({"repo": repo, "selection": selection, "view": "hunks"});
+        if selection == "range" {
+            params["range"] = json!("HEAD~1..HEAD");
+        }
+        call(engine, &params)
+    };
+    for link in [false, true] {
+        // Vesper's form
+        let sup = two_commits(&format!("hooks-sub-vesper-{link}"));
+        let sub = embed(&sup.0, "m");
+        let moved = sup.0.join(".git/hooks/sub-git");
+        std::fs::create_dir_all(sup.0.join(".git/hooks")).unwrap();
+        std::fs::rename(sub.join(".git"), &moved).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/hooks/sub-git\n").unwrap();
+        if link {
+            link_out(&moved);
+        }
+        let engine = allowing(&[&sup.0]);
+        for selection in ["working_tree", "staged", "range"] {
+            let answer = ask(&engine, &sup.0, selection);
+            if link {
+                let error = answer.err().unwrap_or_else(|| {
+                    panic!("Vesper's form, {selection}: a submodule Git directory under hooks was answered")
+                });
+                assert_eq!(error.message, link_refusal(&sup.0), "Vesper's form, {selection}");
+            } else {
+                answer.unwrap_or_else(|e| {
+                    panic!("(control) Vesper's form, {selection}: refused: {}", e.message)
+                });
+            }
+        }
+        // the reviewer's form 2
+        let sup = two_commits(&format!("hooks-sub-form2-{link}"));
+        let sub_a = embed(&sup.0, "sub_a");
+        let sub_b = embed(&sup.0, "sub_b");
+        let b_dir = sub_a.join(".git/hooks/b");
+        std::fs::create_dir_all(sub_a.join(".git/hooks")).unwrap();
+        std::fs::rename(sub_b.join(".git"), &b_dir).unwrap();
+        std::fs::write(sub_b.join(".git"), "gitdir: ../sub_a/.git/hooks/b\n").unwrap();
+        if link {
+            link_out(&b_dir);
+        }
+        let engine = allowing(&[&sup.0]);
+        for selection in ["working_tree", "staged", "range"] {
+            let answer = ask(&engine, &sup.0, selection);
+            if link && selection == "working_tree" {
+                let error = answer.err().unwrap_or_else(|| {
+                    panic!("form 2, {selection}: a submodule Git directory under hooks was answered")
+                });
+                assert_eq!(error.message, submodule_refusal(&sup.0), "form 2");
+            } else {
+                let answer =
+                    answer.unwrap_or_else(|e| panic!("form 2, {selection} (link {link}): refused: {}", e.message));
+                assert!(
+                    !answer.to_string().contains(&outside_head),
+                    "form 2, {selection}: the outside HEAD is in the answer"
+                );
+            }
+        }
+    }
 }
 
 /// What `review.change` says of a repository with a checked-out submodule whose Git directory it

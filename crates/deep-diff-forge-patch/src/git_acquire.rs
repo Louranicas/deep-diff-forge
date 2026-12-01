@@ -785,8 +785,7 @@ pub const LOOK_DEPTH: usize = 24;
 /// Look, by `lstat` and never through a link, at what Git reads of a repository before it reads
 /// content: the working tree's `.git` (a directory or a file, never a link), and every entry
 /// under the Git directory and the common directory, each a directory, a regular file or a
-/// socket (no symbolic link, FIFO or device; the common directory's `hooks` is passed whatever stands
-/// there, unless a looked directory lies under it). A `reftable` directory with Git's
+/// socket (no symbolic link, FIFO or device; nothing is passed by name). A `reftable` directory with Git's
 /// `tables.list` refuses the repository: its storage is not looked into. Within
 /// [`LOOK_ENTRIES`], [`LOOK_DEPTH`] and the options' time limit, the deadline checked on entry,
 /// every 1,024 entries and before the answer (one file-system call can outlast it); past one of
@@ -852,7 +851,6 @@ fn look_within(
         left: entries,
         deepest: depth,
         deadline,
-        passed_by_name: hooks_passed(dirs),
     };
     for dir in looked {
         look.dir(dir, 0)?;
@@ -863,26 +861,11 @@ fn look_within(
     Ok(())
 }
 
-/// The one entry the look passes by name, whatever stands there: the common directory's
-/// `hooks` (lane C2 of 0.11.2, C2.9). Every DDF Git call runs with `core.hooksPath=/dev/null`, so
-/// Git runs no hook and reads no hook program there; a hook linked into the tree, or `hooks` linked
-/// to a tracked directory, is a common layout, which 0.11.1 answered. It is passed only where
-/// neither the Git directory nor the common directory lies at or under it, both as resolved:
-/// with `commondir` set to `hooks/c`, the whole common directory lay under it, and round 2's
-/// exemption by name skipped it and followed its links to another repository (review of C2
-/// round 2, C2-CL-R2-H1). A file under it is still read where the repository's configuration
-/// names it (`core.attributesFile` and the like: `SECURITY.md`, L2a).
-fn hooks_passed(dirs: &RepositoryDirs) -> Option<PathBuf> {
-    let hooks = dirs.common_dir.join("hooks");
-    (!dirs.git_dir.starts_with(&hooks) && !dirs.common_dir.starts_with(&hooks)).then_some(hooks)
-}
-
-/// What is left of [`look_within`]'s bounds, and the one entry it passes ([`hooks_passed`]).
+/// What is left of [`look_within`]'s bounds.
 struct Look {
     left: usize,
     deepest: usize,
     deadline: std::time::Instant,
-    passed_by_name: Option<PathBuf>,
 }
 
 impl Look {
@@ -892,10 +875,9 @@ impl Look {
         }
         for entry in std::fs::read_dir(dir).map_err(|_| Indirection::Unlooked)? {
             let entry = entry.map_err(|_| Indirection::Unlooked)?;
-            // (one entry is passed, by its whole path: [`hooks_passed`])
-            if self.passed_by_name.as_deref() == Some(entry.path().as_path()) {
-                continue;
-            }
+            // (nothing is passed by name: round 2 passed `hooks` at the top, and a common
+            // directory set under `hooks` by `commondir` was skipped whole, its links to another
+            // repository followed; review of C2 round 2, C2-CL-R2-H1, closing ruling row 1)
             self.left = self.left.checked_sub(1).ok_or(Indirection::Unlooked)?;
             // (the clock is read once every 1,024 entries; `deadline_after` is its one door)
             if self.left.is_multiple_of(1024)
@@ -1010,17 +992,15 @@ pub fn look_at_submodules(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
             Err(_) => return Ok(Err(Indirection::Submodule)),
         };
-        // (the submodule's own `hooks` is passed as the repository's is: [`hooks_passed`])
-        let pass = hooks_passed(&RepositoryDirs {
-            top: at.clone(),
-            git_dir: git_dir.clone(),
-            common_dir: common.clone(),
-            has_alternates: false,
-        });
         for dir in [git_dir, common] {
             if !allowed(&dir) {
                 return Ok(Err(Indirection::Submodule));
             }
+            // (a directory at or under one already walked is covered: every walk goes through
+            // its whole tree and passes nothing by name. This stops being true the day a walk
+            // omits any subtree: then such a directory must be walked by itself. Review of C2
+            // part two, Vesper H1: with round 2's passed `hooks`, a submodule's Git directory
+            // under it was taken as covered and its links outside were followed.)
             if looked.iter().any(|done| dir.starts_with(done)) {
                 continue;
             }
@@ -1031,7 +1011,6 @@ pub fn look_at_submodules(
                 left: LOOK_ENTRIES,
                 deepest: LOOK_DEPTH,
                 deadline,
-                passed_by_name: pass.clone(),
             };
             if look.dir(&dir, 0).is_err() {
                 return Ok(Err(Indirection::Submodule));
@@ -1956,13 +1935,12 @@ mod runner_tests {
 
     /// Review of C2 part one, Astra M3 (ruling 1 row 9): a look past its deadline refuses
     /// whatever the number of entries; it was read only every 1,024 entries, and a small Git
-    /// directory with an expired deadline was passed. C2.9: the common directory's `hooks` is
-    /// passed whatever stands there, and only it (a link named `hooks` deeper is refused), and
-    /// not where a looked directory lies under it. Rule 4: this test was
-    /// `…_and_a_link_at_hooks_is_refused` at the closing of part one (old: a link at `hooks`
-    /// refused; new: passed), and `…_and_hooks_are_passed` in round 2.
+    /// directory with an expired deadline was passed. A link at `hooks` is refused as any other
+    /// (closing ruling row 1; rule 4: this test was
+    /// `a_look_past_its_deadline_refuses_however_small_and_hooks_are_passed`, which held round 2's
+    /// exemption: a link at `hooks` passed).
     #[test]
-    fn a_look_past_its_deadline_refuses_however_small_and_only_the_common_hooks_is_passed() {
+    fn a_look_past_its_deadline_refuses_however_small_and_a_link_at_hooks_is_refused() {
         let (_dir, dirs) = layout("deadline");
         let spent = deadline_after(std::time::Duration::ZERO);
         assert_eq!(
@@ -1975,41 +1953,11 @@ mod runner_tests {
             Err(Indirection::Unlooked),
             "a small look past its deadline was passed"
         );
-        let _ = std::fs::remove_dir_all(dirs.common_dir.join("hooks"));
-        std::os::unix::fs::symlink("/", dirs.common_dir.join("hooks")).unwrap();
-        assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
-            Ok(()),
-            "a link at the common directory's hooks was refused"
-        );
-        std::os::unix::fs::symlink("/", dirs.common_dir.join("refs/hooks")).unwrap();
+        std::os::unix::fs::symlink("/", dirs.git_dir.join("hooks")).unwrap();
         assert_eq!(
             look_within(&dirs, ample(), LOOK_ENTRIES, 4),
             Err(Indirection::Link),
-            "a link named hooks deeper down was passed"
-        );
-        let under = RepositoryDirs {
-            top: dirs.top.clone(),
-            git_dir: dirs.git_dir.clone(),
-            common_dir: dirs.git_dir.join("hooks/c"),
-            has_alternates: false,
-        };
-        assert_eq!(
-            hooks_passed(&RepositoryDirs {
-                common_dir: dirs.git_dir.clone(),
-                git_dir: dirs.git_dir.join("hooks/w"),
-                ..under.clone()
-            }),
-            None,
-            "hooks was passed with the Git directory under it"
-        );
-        assert_eq!(
-            hooks_passed(&RepositoryDirs {
-                common_dir: dirs.git_dir.clone(),
-                ..under
-            }),
-            Some(dirs.git_dir.join("hooks")),
-            "(control) hooks was not passed"
+            "a link at hooks was passed"
         );
     }
 

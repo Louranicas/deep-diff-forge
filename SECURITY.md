@@ -210,7 +210,8 @@ Stated limits by row:
 - **L2a** (row 2): files the repository's configuration names outside the root (`include.path`,
   `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are
   not in an answer, and they can influence it. Open until Git is confined.
-- **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git directory and the common directory (the common directory's `hooks` excepted where neither directory lies under it: no DDF Git call runs a hook, but a file under it is still read where the repository's configuration names it, L2a), a `.git` that is a link, and a Git directory that contains a `reftable/tables.list` entry (the enumerated layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
+- **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git
+  directory and the common directory, a `.git` that is a link, and a Git directory that contains a `reftable/tables.list` entry (the enumerated layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
   a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. The look covers the repository's own Git directories and, before a working-tree read, the Git
   directory of each checked-out submodule, through which Git reads that submodule's HEAD (since
   C2.8): one outside the allowed roots, or holding a symbolic link, a FIFO or a device, refuses
@@ -1443,7 +1444,7 @@ says when it closed:
   Since 0.11.2, before the first Git command that reads content, the server looks at the
   repository's directories by `lstat`, following no link: the working tree's `.git` must be a
   directory or a file, and every entry under the Git directory and the common directory a
-  directory, a regular file or a socket; the common directory's `hooks` is passed whatever stands there, where neither the Git directory nor the common directory lies at or under it (since C2.9: a hook linked into the tree, or `hooks` linked to a tracked directory, is answered as 0.11.1 answered it; where `commondir` names a directory under `hooks`, or a linked tree's Git directory lies there, nothing is passed). Git runs no hook there (`core.hooksPath=/dev/null`), but it reads a file under `hooks` where the repository's configuration names it (L2a; measured: a FIFO behind an outside `hooks` link, named by `core.attributesFile`, held a working-tree read until the 30 s Git time limit). A symbolic link, a
+  directory, a regular file or a socket; nothing is passed by name. A symbolic link, a
   FIFO or a device there (as `git-new-workdir` makes, also when every link leads under the
   root), and a `reftable/tables.list` entry (refused with "the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"; a regular file or an empty directory named `reftable` is an entry like any other), refuse the repository with one sentence that names only the path as sent, and the look comes before the
   alternates test, so which sentence a client gets does not depend on a file outside the roots.
