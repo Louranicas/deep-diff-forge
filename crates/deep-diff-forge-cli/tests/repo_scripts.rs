@@ -652,9 +652,12 @@ echo "failed: $failed""#,
     let kept = buried
         .lines()
         .find_map(|line| line.strip_prefix("    whole output: "))
-        .unwrap_or_else(|| panic!("a failed step does not print where its output is kept: {stdout}"));
+        .unwrap_or_else(|| {
+            panic!("a failed step does not print where its output is kept: {stdout}")
+        });
     assert!(
-        kept.starts_with(s.0.join("kept").to_str().unwrap()) && kept.ends_with(".failed-buried.log"),
+        kept.starts_with(s.0.join("kept").to_str().unwrap())
+            && kept.ends_with(".failed-buried.log"),
         "{kept}"
     );
     let whole = std::fs::read_to_string(kept).unwrap();
@@ -676,7 +679,9 @@ echo "failed: $failed""#,
     let names: Vec<&str> = steps.iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["quick", "slow", "corpus", "tests", "matrix", "red", "buried"]
+        [
+            "quick", "slow", "corpus", "tests", "matrix", "red", "buried"
+        ]
     );
     let status: Vec<&str> = steps
         .iter()
