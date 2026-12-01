@@ -2,7 +2,7 @@
 
 ## Status 2026-12-02 (0.11.1 released; 0.11.2 being prepared)
 
-**Kind:** append-only evidence log. Each section is dated or session-tagged and records what was measured then. Sections are not rewritten. Later sections correct earlier ones. This status block is the one exception: it is replaced when it goes stale (it said "Status 2026-10-31 (0.5.0)" until 2026-12-02 and named `v0.5.0` as the newest release, six releases late).
+**Kind:** append-only evidence log. Each section is dated or session-tagged and records what was measured then. Sections are not rewritten. Later sections correct earlier ones. This status block is the one exception: it is replaced when it goes stale (it said "Status 2026-10-31 (0.5.0)" until 2026-12-02 and named `v0.5.0` as the newest release, eleven tags (six minor versions) late).
 
 **Current at 0.11.1:**
 

@@ -415,7 +415,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   contract matrix's `fw-agent-check-equals-the-stop` row say what lane C3 made `agent check`
   say; code comments no longer say that `core` runs no processes or that a Git acquisition
   refuses a non-UTF-8 file name with exit 3 (it is 4), and `check_units`' comment says it
-  judges under the policy at the base alone; `EVIDENCE.md`'s status block, six releases stale,
+  judges under the policy at the base alone; `EVIDENCE.md`'s status block, eleven tags (six minor versions) stale,
   names 0.11.1.
 
 ### Tests and the gate (lane H1)

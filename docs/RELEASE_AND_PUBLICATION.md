@@ -525,9 +525,11 @@ reports/releases/vX.Y.Z/
 
 ## Mirror Policy
 
-From 0.8.4 nothing is pushed to GitHub: GitLab is the repository of record, with mirrors on
-Gitea and Forgejo, and GitHub keeps `main` and the tags as they were after v0.8.3. Up to 0.8.3,
-GitHub was the primary remote:
+From 0.8.4 GitLab is the repository of record, with mirrors on Gitea and Forgejo. For 0.8.4
+and 0.9.0 nothing was pushed to GitHub at their release; since 2026-11-22 GitHub is a mirror
+again: it gets each release tag and a release page with the GitLab files (as "Publish" above
+says; it holds `v0.11.0` and `v0.11.1`), and its `main` is brought level by a pull request. Up
+to 0.8.3, GitHub was the primary remote:
 
 ```text
 https://github.com/Louranicas/deep-diff-forge

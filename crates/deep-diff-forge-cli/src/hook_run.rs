@@ -12366,7 +12366,8 @@ pub(crate) struct Checked {
 /// the commit `base` names alone (a stop also judges under the project's accepted policy, and can
 /// reuse, defer or decline units: [`accepted_differs`] and `agent_check` name what is tracked of
 /// that), with the judge and rankers `args` names; `no_judge` says why there is no judge to run,
-/// and then nothing is staged and nothing is looked up on `PATH`.
+/// and then no judge or ranker is looked up and no scratch staging begins (Git still resolves the
+/// repository and the revisions).
 #[expect(
     clippy::too_many_lines,
     reason = "the units in the stop's order: the tree, the index, then each commit"

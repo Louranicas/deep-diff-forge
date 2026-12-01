@@ -27,7 +27,8 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   print their JSON/text document first and then exit `7`.
 - No command prompts, except `review` (the interactive TUI cockpit, which exits
   `6` without a terminal; use `review --probe` headless) and, from 0.11.1,
-  `agent policy-accept`, which asks for the new digest to be typed at a terminal;
+  `agent policy-accept`, which asks for the new digest to be typed at a terminal.
+  If a new acceptance is needed and the command reaches the confirmation prompt,
   without a terminal it refuses with exit `2` unless `--yes-from-pipe` lets it
   read the digest from stdin.
 - Exit codes and exit-7 reason classes come from one registry in the binary:
