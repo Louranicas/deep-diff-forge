@@ -11642,8 +11642,9 @@ fn trees_where_a_failure_stands(
 /// in what is left, about 0.375 seconds less what the stop spent between looks: where it
 /// ends in that time the tree is named for its change, and where the runner starts processes
 /// too slowly for that (GitHub's macOS runner on `07b79313`) the tree is counted with those
-/// not reached. The verdict is the same either way: the sixth's `git status` is asked (the
-/// fifth call) and the fifth's is not, and every tree is either named or counted.
+/// not reached; on a slower runner still, before its `git status` is asked. The verdict is the
+/// same either way: five trees are asked something by Git, the four whose `git status` hangs
+/// and the sixth, and the fifth is asked nothing; every tree is either named or counted.
 #[test]
 fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     let scratch = Scratch::new("hook-late-trees");
@@ -11652,20 +11653,30 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     start(&root, "s");
     let trees = trees_where_a_failure_stands(&scratch, &root, &script, 6);
     let calls = scratch.join("status-calls");
+    let asked = scratch.join("asked");
     let slow = git_with(
         &scratch,
         "slow-status",
         &format!(
-            "case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            "case \"$(pwd)\" in */t[0-9]*) pwd >> '{asked}';; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            asked = asked.display(),
             calls = calls.display()
         ),
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
-    // the four that hang and the sixth are asked, the fifth (under 0.2 seconds) is not
+    // the four that hang and the sixth are asked something, the fifth (under 0.2 s) nothing
+    let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+    let asked: std::collections::BTreeSet<&str> = asked
+        .lines()
+        .filter_map(|line| {
+            line.rsplit('/')
+                .find(|part| part.len() == 2 && part.starts_with('t'))
+        })
+        .collect();
     assert_eq!(
-        std::fs::read_to_string(&calls).unwrap().lines().count(),
+        asked.len(),
         5,
-        "a tree whose share was under 0.2 seconds was looked at, or the last tree did not have what was left: {said}"
+        "a tree whose share was under 0.2 seconds was looked at, or the last tree did not have what was left: {asked:?} {said}"
     );
     // the sixth is named for what it has, or counted where its look did not end in time
     let named = trees
