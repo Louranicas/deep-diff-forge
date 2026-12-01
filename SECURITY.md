@@ -863,7 +863,10 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   Each submodule is asked by itself, with its own configuration's filters switched off, and a
   submodule of it the same way (since 0.11.2: one `git status --ignore-submodules=none` of the
   project had Git run a status inside each submodule with that submodule's filters on;
-  `the_submodule_look_runs_no_filter_of_a_submodule`); a process left running that rewrites that configuration during a stop can have
+  `the_submodule_look_runs_no_filter_of_a_submodule`). The look at a working tree and the
+  listing of intent-to-add entries pass `--ignore-submodules=dirty`, so Git does not enter a
+  submodule for them; a tree's submodules are asked as above
+  (`the_other_looks_at_a_tree_run_no_filter_of_a_submodule`); a process left running that rewrites that configuration during a stop can have
   its filter run by the stop's Git (threat table, L6f).
 - **Neither the repository's configuration nor the user's shapes the patch.** The working
   tree is staged, and the patch diffed, in a new, empty Git directory that only borrows the

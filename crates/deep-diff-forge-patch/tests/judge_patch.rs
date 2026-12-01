@@ -1287,6 +1287,84 @@ fn the_submodule_look_runs_no_filter_of_a_submodule() {
     assert_eq!(dirty_submodules(&root, &with_global).unwrap(), ["s"]);
 }
 
+/// Lane C2 of 0.11.2, C2.3c: the hooks' other looks at a working tree, `has_uncommitted_changes`
+/// and the listing of intent-to-add entries in `staged_patch`, run no filter a submodule's own
+/// configuration defines (Git ran `git status` inside the submodule to see whether it is dirty:
+/// measured, the C2.3b build ran the submodule's canary four times at a start and a stop), and a
+/// change inside the submodule is still a change of the tree. Control: plain `git status` runs it.
+#[test]
+fn the_other_looks_at_a_tree_run_no_filter_of_a_submodule() {
+    use deep_diff_forge_patch::{has_uncommitted_changes, staged_patch};
+    let scratch = Scratch::new("judge-patch-submodule-looks");
+    let inner = scratch.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("t.txt"), "t\n").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "*.txt filter=subevil\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "inner"]);
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            inner.to_str().unwrap(),
+            "s",
+        ],
+    );
+    git(&root, &["commit", "--quiet", "-m", "s"]);
+    let ran = scratch.join("ran-sub");
+    git(
+        &root.join("s"),
+        &[
+            "config",
+            "filter.subevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    let mut seconds = 978_307_200;
+    let mut touch = || {
+        seconds += 86_400;
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("s/t.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    touch();
+    assert!(
+        !has_uncommitted_changes(&root, &options()).unwrap(),
+        "a stat-dirty submodule file is a change"
+    );
+    staged_patch(&root, "HEAD", &fresh(&scratch, "staged"), &options()).unwrap();
+    assert!(
+        !ran.exists(),
+        "a look at the tree ran a filter the submodule's configuration defines"
+    );
+    std::fs::write(root.join("s/t.txt"), "t\nchanged\n").unwrap();
+    assert!(
+        has_uncommitted_changes(&root, &options()).unwrap(),
+        "a change inside the submodule was not a change of the tree"
+    );
+    std::fs::write(root.join("s/t.txt"), "t\n").unwrap();
+    touch();
+    git(&root, &["status", "--porcelain"]);
+    assert!(
+        ran.exists(),
+        "(control) plain Git did not run the submodule's filter"
+    );
+}
+
 /// A repository in which commits are named in every way a session's commits can be, with
 /// the id of each.
 struct NamedCommits {

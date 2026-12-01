@@ -868,6 +868,9 @@ pub fn staged_patch(
     // a commit leaves it out, so it is no staged content. It was read as a staged empty
     // file (fifth independent review of the hooks, HR5-L-1). Git shows such a path, and
     // nothing else, as added when the index is compared with the working tree.
+    // `--ignore-submodules=dirty`: to see whether a submodule is dirty Git runs `git status`
+    // inside it, under the submodule's own configuration, and ran its clean filter (lane C2 of
+    // 0.11.2, C2.3c, measured); a submodule is never an intent-to-add entry.
     let intended = inside.run(
         "git diff",
         &[
@@ -875,6 +878,7 @@ pub fn staged_patch(
             OsStr::new("--no-ext-diff"),
             OsStr::new("--no-textconv"),
             OsStr::new("--no-renames"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--name-only"),
             OsStr::new("--diff-filter=A"),
             OsStr::new("-z"),
@@ -1147,18 +1151,22 @@ pub fn worktrees(
     Ok(found)
 }
 
-/// Whether the working tree at `tree` has changes that are not committed: staged, unstaged or
-/// untracked. Asked with `git status` with optional locks disabled, and with every filter the
-/// repository's own configuration defines switched off ([`repository_filters_off`]): `git status`
-/// gives a tracked file whose time changed to the clean filter, and a stop ran a repository's
-/// program through it from a linked tree, for a repository with no commit and for another tree
-/// (lane C2 of 0.11.2, C2.3a; measured on 0.11.1 and the lane's base). The user's own filters
-/// (global, system, command) run. With a split index, Git can still update the shared index
-/// file's modification time.
+/// Whether the working tree at `tree` (a top level) has changes that are not committed: staged,
+/// unstaged or untracked, or in a submodule. Asked with `git status` with optional locks
+/// disabled, and with every filter the repository's own configuration defines switched off
+/// ([`repository_filters_off`]): `git status` gives a tracked file whose time changed to the
+/// clean filter, and a stop ran a repository's program through it from a linked tree, for a
+/// repository with no commit and for another tree (lane C2 of 0.11.2, C2.3a; measured on 0.11.1
+/// and the lane's base). `--ignore-submodules=dirty`: to see whether a submodule is dirty Git
+/// ran `git status` inside it under the submodule's own configuration, which ran its filter
+/// (C2.3c, measured); where the tree has a `.gitmodules`, its submodules are asked by
+/// [`dirty_submodules`] instead, each with its own filters off. The user's own filters (global,
+/// system, command) run. With a split index, Git can still update the shared index file's
+/// modification time.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a status over a mebibyte is one (and is a tree
-/// with changes); a repository filter whose name is not UTF-8.
+/// with changes); a repository filter whose name is not UTF-8; [`dirty_submodules`]' bounds.
 pub fn has_uncommitted_changes(
     tree: &Path,
     options: &GitAcquireOptions,
@@ -1177,12 +1185,20 @@ pub fn has_uncommitted_changes(
             OsStr::new("status"),
             OsStr::new("--porcelain=v1"),
             OsStr::new("-z"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--untracked-files=normal"),
         ],
         &[0],
         1024 * 1024,
     )?;
-    Ok(!status.is_empty())
+    if !status.is_empty() {
+        return Ok(true);
+    }
+    // (no such file: no submodules; one that cannot be looked at is not "no file")
+    if matches!(tree.join(".gitmodules").try_exists(), Ok(false)) {
+        return Ok(false);
+    }
+    Ok(!dirty_submodules(tree, options)?.is_empty())
 }
 
 /// Which refs [`named_commits`] reads.
