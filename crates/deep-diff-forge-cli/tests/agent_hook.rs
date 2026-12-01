@@ -11588,9 +11588,10 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
 /// six seconds of looking, so that a `git status` that hangs there leaves the other working
 /// trees the other half (`* 2` for `/ 2` gave it all of it, and a linked tree with a change
 /// was "not looked at for lack of time"). Since lane C2 of 0.11.2 (C2.3b) the look asks each
-/// submodule by itself (`git status --ignore-submodules=dirty` inside it), so the project has a
-/// submodule and that is the call that hangs (before: an empty `.gitmodules`, and the project's
-/// `git status --ignore-submodules=none` hung).
+/// submodule by itself (`git status --porcelain=v2 --ignore-submodules=dirty` inside it), so the
+/// project has a submodule and that is the call that hangs (before: an empty `.gitmodules`, and
+/// the project's `git status --ignore-submodules=none` hung). (The look at another tree passes
+/// `--ignore-submodules=dirty` too since C2.3c, with `--porcelain=v1`: it must not hang here.)
 #[test]
 fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let scratch = Scratch::new("hook-slow-submodules");
@@ -11632,7 +11633,7 @@ fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let slow = git_with(
         &scratch,
         "slow-submodules",
-        "case \" $* \" in *\" status \"*\" --ignore-submodules=dirty \"*) sleep 30;; esac",
+        "case \" $* \" in *\" status --porcelain=v2 \"*\" --ignore-submodules=dirty \"*) sleep 30;; esac",
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
     assert!(
