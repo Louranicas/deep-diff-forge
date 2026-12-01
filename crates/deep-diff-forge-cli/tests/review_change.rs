@@ -377,7 +377,9 @@ fn a_repo_with_a_parent_component_is_refused_before_it_is_resolved() {
     let down = root.0.strip_prefix("/").unwrap().display().to_string();
     for between in ["etc", "no-such-directory-xyz"] {
         let sent = format!("{}/{up}{between}/../{down}", root.0.display());
-        let refused = call(&engine, &json!({"repo": sent, "selection": "staged"})).unwrap_err();
+        let refused = call(&engine, &json!({"repo": sent, "selection": "staged"}))
+            .err()
+            .unwrap_or_else(|| panic!("a repo through {between} was answered with a review"));
         assert_eq!(
             (refused.code, refused.message),
             (
