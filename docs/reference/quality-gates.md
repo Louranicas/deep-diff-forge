@@ -2,12 +2,17 @@
 
 Deep-Diff-Forge reviews untrusted code, so it is built to make bad code hard to write. Up to
 0.8.3, `main` changed only through a pull request, on a branch that is up to date, after
-**thirteen required checks** that nobody could bypass. From 0.8.4 nothing runs at GitHub: `main`
-moves on GitLab, and the release commit passes the local gate (`scripts/ci_local.sh`, the steps of
+**thirteen required checks** that nobody could bypass. From 0.8.4 `main` moves on GitLab, the
+place of release, and the release commit passes the local gate (`scripts/ci_local.sh`, the steps of
 the `secrets`, `msrv`, `gate` and `supply-chain` jobs), run by the owner's release script in a
 fresh clone of that commit before the tag; `just release-tag` itself runs only `gate-release`,
-a subset of it (the procedure is in [Tag And Push](../RELEASE_AND_PUBLICATION.md#tag-and-push)); the macOS, diff-mutation, bench and
-CodeQL checks below do not run for it.
+a subset of it (the procedure is in [Tag And Push](../RELEASE_AND_PUBLICATION.md#tag-and-push)). The local gate does not run the
+macOS, diff-mutation, bench and CodeQL checks below. GitHub is a mirror that takes pushes and pull
+requests again since 2026-11-22; a pull request to it or a push to its `main` starts its `ci` and
+`codeql` workflows (their triggers, besides a weekly run and a manual one), so those checks run on
+pull requests to the mirror and not as a step of the release (0.11.1's macOS runs were on the
+draft pull request #131). Which of them ran for a release, and on which commit, is in that
+release's section of [EVIDENCE.md](../../EVIDENCE.md).
 
 | Required check | What it proves |
 | --- | --- |
@@ -155,14 +160,19 @@ per-round history. This section is a map, not a copy.
   to real bytes in the snapshot. Missing evidence is `HOLD` with exit 7, never an empty pass
   (and an I/O failure after a decision is journaled by `import-tuicr --execute` exits 3,
   `recorded_incomplete`). Nothing is approved automatically.
-- **Eight evidence gates** run only inside a [rootless Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox):
+- **Eight evidence gates** run only inside a [Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox):
   format, check, clippy, pedantic, tests, antipatterns, fuzz and mutation. The sandbox:
   - uses the operator-admitted image, by ID;
   - runs with `--network=none` (only dependency vendoring is networked);
   - mounts the root and the source read-only;
   - drops all capabilities and sets `no-new-privileges` and `--userns=keep-id`;
-  - runs as `--user=<uid>:<gid>` from the operator's effective IDs (`geteuid`/`getegid`), so a
-    gate never runs as root.
+  - passes with `--env` the variables `environment.json` records; Podman's own default
+    (`--http-proxy=true`, which the council does not turn off) also passes the host's proxy
+    variables into the container (measured on Podman 6.2.1; `--http-proxy=false` stops it);
+  - runs as `--user=<uid>:<gid>` from the operator's effective IDs (`geteuid`/`getegid`). Whether
+    those are root's, and whether Podman runs rootless, is the operator's setup and is not
+    checked: started as root, the gates run as root (the record's `"sandbox": "podman-rootless"`
+    is a constant).
 
   Twelve planted-breach probes run in CI.
 - **Diff-scoped mutation.** cargo-mutants runs `--in-diff` against a scope built from the
