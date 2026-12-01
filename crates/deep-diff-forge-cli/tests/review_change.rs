@@ -1395,11 +1395,14 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
     assert_eq!(error.message, submodule_refusal(&sup.0), "a Git directory outside");
 }
 
-/// What `review.change` says of a repository with a checked-out submodule whose Git directory it
-/// does not read through (lane C2 of 0.11.2, C2.8).
+/// What `review.change` says of a repository with a submodule whose Git directory it could not
+/// verify (lane C2 of 0.11.2, C2.8; rule 4, review of part two, ruling 3 row 4: old "a
+/// checked-out submodule's Git directory lies outside the allowed roots, holds a symbolic link, a
+/// FIFO or a device, or could not be looked through within this server's bounds, and a
+/// working-tree read would read through it", which claimed what the code had not established).
 fn submodule_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: a checked-out submodule's Git directory lies outside the allowed roots, holds a symbolic link, a FIFO or a device, or could not be looked through within this server's bounds, and a working-tree read would read through it",
+        "repo {}: this server could not verify a submodule's Git directory, so it does not read the working tree: the directory must lie under the allowed roots, be named by a `.git` entry in a form this server reads, hold no symbolic link, FIFO, device or reftable/tables.list entry, and be looked through within this server's bounds",
         sent.display()
     )
 }
