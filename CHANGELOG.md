@@ -394,16 +394,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   and `@v0.8.3`).
 - **`agent-hooks.md` says what `agent check` establishes** (lane C3's carried texts, register
   KI-114): it judges the working-tree, staged and selected commit units the check
-  reconstructs, with a stop's judge and the policy at the session's base; `stop.whole_answer`
+  reconstructs, with the selected judge and base policy; `stop.whole_answer`
   and the closing sentences list each tracked difference; exit 0 of `--require-pass` is not a
   promise of what the next stop decides; without `--session` it never exits 0 and a CI job gates
   on `agent verify-branch`. It said the check judged "the units a stop judges, with a stop's judge
   and policy" and quoted the sentences lane C3 replaced.
 - **`agent-hooks.md` states what a filter driver does to a stop's patch** (register KI-063, the
   statement; PRD5 changes the behaviour in 0.12.0): each untouched file of a clean/smudge driver
-  (Git LFS, git-crypt) is in the judge's patch as a change from its committed form to its
-  working-tree content when another file changed, while plain Git reports only that file
-  (measured with a rot13 driver and with Git LFS 3.8.1).
+  (Git LFS, git-crypt) whose working-tree bytes differ from its committed blob is in the judge's
+  patch as a change from its committed form to its working-tree content when another file
+  changed, while plain Git reports only that file (measured with a rot13 driver and with Git
+  LFS 3.8.1; git-crypt not measured); where that patch would pass the hooks' 64 MiB, the stop is
+  UNJUDGED and the judge gets no patch of the change. The patch is removed when the stop or the
+  check ends normally; a killed one leaves it until a later hook removes stale scratch.
 - **Smaller texts made true** (register KI-114 to KI-117, KI-143; contracts RC-04, RC-11):
   `BASH_API_CONTRACTS.md` names `agent policy-accept` beside `review` as the commands that
   prompt (since 0.11.1) and gives its range examples from the merge base

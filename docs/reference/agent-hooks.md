@@ -467,19 +467,25 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `.gitattributes` file in the working tree does convert content, and is itself in the
   patch. Where configuration would make a commit differ (`core.autocrlf`,
   `core.fileMode=false`, a filter), the judged tree is the working tree's bytes and modes.
-  So a filter driver's files are judged as changed (stated; changed by PRD5 in 0.12.0): in a
+  So a filter driver's files can be judged as changed (stated; changed by PRD5 in 0.12.0): in a
   repository whose `.gitattributes` names a clean/smudge filter driver (Git LFS, git-crypt), the
-  patch a stop and `agent check` give the judge holds each untouched file of that driver as a
-  change from its committed blob (the cleaned form: an LFS pointer, a ciphertext) to its
-  working-tree content (the smudged form: the large file, the plaintext) when another file of the
-  tree has changed, while plain `git status` and `git diff` report only that other file. It is
-  so whether the driver is defined in the repository's configuration or the user's (staging
-  reads neither). Measured with a rot13 driver and with Git LFS 3.8.1 on a clone of a local bare
-  repository: beside a one-line change, an untouched LFS file of 729 KB made a patch of 749 KB.
-  The judge then judges a change the user did not make, and with git-crypt it would be given the
-  plaintext (git-crypt itself was not measured). The patch lies in the scratch directory
-  `.git/deep-diff-forge/tmp-r<16 hex digits>` under the Git common directory while the stop or
-  the check runs, and is removed when it ends.
+  patch a stop and `agent check` give the judge holds each untouched file of that driver whose
+  working-tree bytes differ from its committed blob, as a change from that blob (the cleaned
+  form: an LFS pointer, a ciphertext) to its working-tree content (the smudged form), when
+  another file of the tree has changed, while plain `git status` and `git diff` report only that
+  other file. A file the driver leaves unchanged does not appear (measured: a file of digits
+  under a rot13 driver), nor, by reading, an LFS file that was never smudged. It is so whether
+  the driver is defined in the repository's configuration or the user's (staging reads neither).
+  Measured with a rot13 driver and with Git LFS 3.8.1 on a clone of a local bare repository:
+  beside a one-line change, one untouched LFS text file of 729 KB made a patch of 749 KB. The
+  judge then judges a change the user did not make. git-crypt was not measured. Where the patch
+  would pass the 64 MiB the hooks make a patch to, no patch of the change is given to the judge:
+  the stop is UNJUDGED and says "the change could not be read from Git: Git output exceeds the
+  67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file). The
+  patch lies in the scratch directory `.git/deep-diff-forge/tmp-r<16 hex digits>` under the Git
+  common directory while the stop or the check runs, and is removed when it ends normally; a stop
+  or check that is killed, or whose cleanup fails, leaves it there, and a later hook of the
+  repository removes stale scratch within its bound ("One deadline for each hook", below).
   Making the patch stages nothing in the repository: the index and the objects are in a
   scratch directory under the Git directory, removed afterwards. Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
@@ -730,7 +736,8 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   only ones that are not are `policy_protects_itself` and `claims_verified`, which it then
   names as weak.
 - **`agent check` judges, on demand, the working-tree, staged and selected commit units the
-  check reconstructs, with a stop's judge and the policy at the session's base** (0.11.0).
+  check reconstructs, with the selected judge and base policy** (0.11.0; which judge and which
+  base, with a session, by default and by an option, as below).
   `deep-diff-forge agent check [--session ID | --base REV] [--range A..B]
   [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` judges, in a stop's order:
   the uncommitted change of the working tree around
@@ -771,7 +778,8 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `advice_unread`: what is advice only is then not known, which is never an empty list.
   **What it says about a stop.** `stop.same_inputs` is `true` only with a session whose base
   was read, a registered `Stop` hook that runs this binary (by its own path, or by an absolute
-  path that resolves to it; a program named by a bare word is compared as written) and names a
+  path that resolves to it; a program named by a bare word is compared as written with this
+  binary's resolved path, so it is never this binary) and names a
   judge, and no option that replaces its judge, policy or ranker directory. `stop.whole_answer`
   is `true` only when, besides, the check found none of the differences it tracks between itself
   and a stop of the session: the session's commits could be told (its list of the commits there
