@@ -11643,8 +11643,10 @@ fn trees_where_a_failure_stands(
 /// ends in that time the tree is named for its change, and where the runner starts processes
 /// too slowly for that (GitHub's macOS runner on `07b79313`) the tree is counted with those
 /// not reached; on a slower runner still, before its `git status` is asked. The verdict is the
-/// same either way: five trees are asked something by Git, the four whose `git status` hangs
-/// and the sixth, and the fifth is asked nothing; every tree is either named or counted.
+/// same either way: five trees are asked something by Git in the looks, the four whose `git
+/// status` hangs and the sixth, and the fifth is asked nothing; every tree is either named or
+/// counted. (The looks are the stop's last step and begin with the first `git status` in a
+/// linked tree; the calls made in those trees before it judge the session's commits there.)
 #[test]
 fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     let scratch = Scratch::new("hook-late-trees");
@@ -11658,7 +11660,7 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
         &scratch,
         "slow-status",
         &format!(
-            "case \"$(pwd)\" in */t[0-9]*) pwd >> '{asked}';; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            "case \"$(pwd)\" in */t[0-9]*) case \" $* \" in *\" status \"*) pwd >> '{asked}';; *) if [ -f '{calls}' ]; then pwd >> '{asked}'; fi;; esac;; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
             asked = asked.display(),
             calls = calls.display()
         ),
