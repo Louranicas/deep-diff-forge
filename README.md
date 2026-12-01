@@ -37,7 +37,7 @@ Underneath sits one rule. The apply-able patch is truth, and nothing may rewrite
 <p align="center">
   <img src="assets/review-cockpit.png" alt="The review cockpit: a risk-ranked file sidebar, a side-by-side syntax-highlighted diff, and the top menu bar" width="100%">
   <br>
-  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with engine notes, and the menu bar. <code>git diff | deep-diff-forge review</code></sub>
+  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with the engine's grounded notes, and the menu bar (from an earlier build, whose status line said <code>v viewed</code> where it now says <code>v reviewed</code>). <code>git diff | deep-diff-forge review --side</code></sub>
 </p>
 
 ---
@@ -176,7 +176,8 @@ refuses each whole.
    `diff.diagnostics`, MCP's `review_patch`, `rank_patch` and `diagnose_patch`, and the SDKs.
    - `--jsonl` streams through the pipeline crate under the same parser and contracts, but
      unsealed.
-   - The cockpit, `diff.plan` and `session.open` use the same strict parser without a seal.
+   - The cockpit decodes and parses the bytes as this door does, without a seal; `diff.plan`
+     and `session.open` use the same strict parser without a seal.
    - Git runs with a fixed argv, and paths, modes and blob IDs come from NUL-delimited
      records.
 2. **One model.** `deep-diff-forge-core` holds files, hunks, line anchors, the seal, the tool

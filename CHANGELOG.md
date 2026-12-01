@@ -305,6 +305,40 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that the state directory grows with sessions; and that `agent policy-accept` takes the digest
   from standard input (also an erratum of DDF-2026-012).
 
+### The review cockpit tells what the other surfaces tell (lane TUI)
+
+- **`deep-diff-forge-agent`: `grounding_of` decides by who wrote a note, not by its evidence
+  strings.** An agent's note with evidence (every `review --findings` note that has an `evidence`
+  field) was `PartiallyGrounded`, and so was every engine note; now the agent's note is
+  `Ungrounded` and the engine's note with evidence is `Grounded`. `PartiallyGrounded` stays in the
+  enum and is produced for no note; `AnnotationStore::by_grounding` follows. Grounded means
+  written by this engine from the patch on screen; nothing an agent supplies is checked beyond its
+  anchor (`docs/reference/verified-agent-findings.md`). In the cockpit the engine's notes say
+  `grounded` in green and every agent's note `ungrounded` in the warning colour, also one whose
+  agent names itself as the engine in another case, with white space or with look-alike letters;
+  both said `partially_grounded` in the warning colour before.
+- **The cockpit shows the `\` notes the layouts print**: `\ No newline at end of file`,
+  `\ non-UTF-8 line, shown lossily`, and `\ differs from its pair only in bytes shown alike`
+  when a removed and an added line look the same in the cells the cockpit shows (a trailing space,
+  a tab against four spaces, a change past the pane's or the column's edge). A change of only the
+  final newline, or of trailing white space, showed two identical rows.
+- **`review` reads a patch that is not UTF-8** as `--stdin-patch` does (each such line decoded
+  per file and marked); it exited 3. `--findings` seals the bytes read, as `findings verify` does.
+- **`review` with its standard output redirected refuses** with exit 2 and one line on stderr,
+  before it reads the patch or touches the terminal; it put the terminal in raw mode, wrote its
+  escape sequences into the file, waited for `q` and exited 0. `review --probe` is unchanged.
+- **One frame grows linearly in files and directories**: the tree's directory groups and each
+  file's notes are indexed once, the start matches ranked files by path through a map, and the
+  command panel builds only the rows in view (15,000 files in 15,000 directories took 1.3 s for
+  one frame).
+- **Smaller corrections in the cockpit**: `w` wraps side by side too (it showed `w:on` and still
+  cut each row); `Ctrl-C` quits as `q` does (it was ignored); the cursor is shown again after a
+  panic or an error, not only after a clean quit; the mouse wheel moves through the palette; a tab
+  in a file name is shown in a note's title (it was dropped and the box's corner fell short); a row
+  whose line held a terminal escape is shown unstyled, as the painter's rule says (it was
+  syntax-coloured after escaping). The README's cockpit picture is captioned with the command that
+  opens it (`review --side`).
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

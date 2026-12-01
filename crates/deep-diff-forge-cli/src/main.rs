@@ -1028,9 +1028,22 @@ fn review_cmd(opts: &[String]) {
     let command = flag_value(opts, "--cmd").map(|name| palette_index_or_exit(&name));
     let cols = probe_size_or_exit(opts, "--cols", 100).max(40);
     let rows = probe_size_or_exit(opts, "--rows", 30).max(8);
+    let probe = opts.iter().any(|a| a == "--probe");
+    // The live cockpit draws on standard output. Redirected, it put the terminal in raw mode,
+    // wrote its escape sequences into the file and waited for `q` (lane TUI, TUI-02); now it is
+    // refused as a usage error, as `agent policy-accept` refuses a standard input that is not a
+    // terminal, before stdin is read or any terminal is touched.
+    if !probe && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        eprintln!(
+            "error: review: standard output is not a terminal; the live cockpit needs one (for one frame as text, use review --probe)"
+        );
+        std::process::exit(exit::USAGE);
+    }
 
-    let input = read_capped_or_exit(std::io::stdin().lock(), "stdin");
-    let files = parse_or_exit(&input);
+    // The patch is read as `--stdin-patch` reads it: the exact bytes, a non-UTF-8 line decoded
+    // per file and marked (anchor C-12). Before 0.11.2 `review` refused such a patch (exit 3).
+    let input = read_capped_bytes_or_exit(std::io::stdin().lock(), "stdin");
+    let files = parse_decoded_or_exit(&deep_diff_forge_patch::decode(&input));
     if let Some(path) = deep_diff_forge_tui::duplicate_path(&files) {
         eprintln!(
             "error: the patch names \"{}\" twice; the cockpit matches content and notes by path and \
@@ -1048,7 +1061,7 @@ fn review_cmd(opts: &[String]) {
     // become notes, as agent notes that are never grounded.
     if let Some(findings) = findings {
         use deep_diff_forge_agent::findings::{annotations, verify};
-        let seal = deep_diff_forge_core::sha256_hex(input.as_bytes());
+        let seal = deep_diff_forge_core::sha256_hex(&input);
         let verdict = verify(&files, &seal, findings.lines());
         eprintln!(
             "findings: {} accepted, {} refused, {} over the limit (findings verify shows why)",
@@ -1070,7 +1083,7 @@ fn review_cmd(opts: &[String]) {
     } else if opts.iter().any(|a| a == "--palette") {
         app.handle(deep_diff_forge_tui::AppEvent::OpenPalette);
     }
-    if opts.iter().any(|a| a == "--probe") {
+    if probe {
         // Probe size is configurable so callers can render a roomy frame; the
         // floor keeps the layout from degenerating on absurd inputs.
         for line in deep_diff_forge_tui::render_to_lines(&app, cols, rows) {

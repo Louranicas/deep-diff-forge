@@ -24,6 +24,9 @@
 
 mod inline;
 mod notes;
+/// The `\` note texts and the look-alike judgement both layouts use, for a renderer that builds
+/// its own rows (the review cockpit) and must say what they say.
+pub use notes::{LOSSY, NO_NEWLINE, RENDERS_ALIKE, line_notes, renders_alike};
 mod width;
 pub use width::{cell_width, clip_cells, expand_tabs, fit_cells, wrap_cells};
 mod side_by_side;

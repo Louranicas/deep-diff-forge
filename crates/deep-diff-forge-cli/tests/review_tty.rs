@@ -112,3 +112,92 @@ fn review_in_a_terminal_draws_the_cockpit_and_quits_on_q_restoring_the_terminal(
         "with the patch's file"
     );
 }
+
+/// Runs the binary as `DRIVER` does, but with standard output redirected to the file named by
+/// argv[2]; it types nothing. It prints `exit=<code> timed_out=<bool>`, then everything the
+/// program wrote to the terminal (its stderr is the terminal). A 30 s deadline kills a program
+/// that waits.
+const REDIRECTED: &str = r#"
+import os, pty, select, sys, time
+binary, path = sys.argv[1], sys.argv[2]
+patch = sys.stdin.buffer.read()
+r, w = os.pipe()
+pid, master = pty.fork()
+if pid == 0:
+    os.close(w)
+    os.dup2(r, 0)
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    os.dup2(fd, 1)
+    os.close(fd)
+    os.execv(binary, [binary, "review"])
+os.close(r)
+os.write(w, patch)
+os.close(w)
+out, timed_out = b"", False
+deadline = time.monotonic() + 30
+while True:
+    if time.monotonic() > deadline:
+        timed_out = True
+        os.kill(pid, 9)
+        break
+    ready, _, _ = select.select([master], [], [], 0.1)
+    if ready:
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+_, status = os.waitpid(pid, 0)
+sys.stdout.write(f"exit={os.waitstatus_to_exitcode(status)} timed_out={timed_out}\n")
+sys.stdout.flush()
+sys.stdout.buffer.write(out)
+"#;
+
+/// Lane TUI, TUI-02: bare `review` with its standard output redirected to a file, in a terminal,
+/// refuses with words and the usage exit (2, as `agent policy-accept` refuses a standard input
+/// that is not a terminal) before it touches any terminal: the file stays empty and nothing but
+/// the message reaches the terminal. 0.11.1 put the terminal in raw mode, wrote the alternate
+/// screen and mouse capture into the file, waited for `q` and exited 0. The control is the test
+/// above: with standard output on the terminal the cockpit still starts.
+#[test]
+fn review_with_its_output_redirected_refuses_before_touching_the_terminal() {
+    let scratch = deep_diff_forge_testkit::Scratch::new("review-redirected");
+    let file = scratch.join("out.txt");
+    let mut child = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            REDIRECTED,
+            env!("CARGO_BIN_EXE_deep-diff-forge"),
+        ])
+        .arg(&file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("python3 runs the pty driver");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(PATCH.as_bytes())
+        .expect("write the patch");
+    let out = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "driver failed: {stderr}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (status, terminal) = text.split_once('\n').expect("a status line");
+    assert_eq!(status, "exit=2 timed_out=False", "terminal: {terminal:?}");
+    let written = std::fs::read(&file).expect("the redirect file exists");
+    assert!(written.is_empty(), "the file got {written:?}");
+    assert!(
+        terminal.contains("standard output is not a terminal"),
+        "{terminal:?}"
+    );
+    assert!(
+        !terminal.contains('\u{1b}'),
+        "an escape reached the terminal: {terminal:?}"
+    );
+}

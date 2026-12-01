@@ -3,8 +3,10 @@
 // Module index: docs/RECOMMENDATION_INTEGRATION.md#remaining-module-routes
 use crate::command::{self, Command, CommandOutput};
 use crate::theme::ThemeKind;
-use deep_diff_forge_core::{AgentAnnotation, ReviewFile};
+use deep_diff_forge_agent::anchor_path;
+use deep_diff_forge_core::{AgentAnnotation, AnnotationAnchor, HunkId, ReviewFile};
 use deep_diff_forge_graph::{RankedFile, rank};
+use std::collections::HashMap;
 
 /// A semantic UI action, decoupled from any specific key binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +139,13 @@ pub struct ReviewApp {
     ranked: Vec<RankedFile>,
     content: Vec<ReviewFile>,
     annotations: Vec<AgentAnnotation>,
+    /// For each path, the indices of its notes in `annotations`, in order: built once, so a
+    /// frame finds a file's notes without reading every note (lane TUI, TUI-05).
+    notes_by_path: HashMap<String, Vec<usize>>,
+    /// The tree's directory groups (a directory and its files' ranked indices, both in rank
+    /// order of first appearance), built once: the frame grouped every file again three times,
+    /// scanning the groups for each file (lane TUI, TUI-05).
+    groups: Vec<(String, Vec<usize>)>,
     /// Per-file "reviewed" flags, aligned to `ranked`.
     viewed: Vec<bool>,
     selected: usize,
@@ -185,19 +194,35 @@ impl ReviewApp {
         annotations: Vec<AgentAnnotation>,
     ) -> Self {
         let ranked_all = rank(files);
+        // Each path's first file, as the linear search this replaces found it (lane TUI,
+        // TUI-05: a search per ranked file made the start quadratic in files).
+        let mut by_path: HashMap<&str, &ReviewFile> = HashMap::with_capacity(files.len());
+        for file in files {
+            by_path.entry(file.path.as_str()).or_insert(file);
+        }
         let mut ranked = Vec::with_capacity(ranked_all.len());
         let mut content = Vec::with_capacity(ranked_all.len());
         for r in ranked_all {
-            if let Some(file) = files.iter().find(|f| f.path == r.path) {
-                content.push(file.clone());
+            if let Some(file) = by_path.get(r.path.as_str()) {
+                content.push((*file).clone());
                 ranked.push(r);
             }
         }
         let viewed = vec![false; ranked.len()];
+        let mut notes_by_path: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, note) in annotations.iter().enumerate() {
+            notes_by_path
+                .entry(anchor_path(&note.anchor).to_string())
+                .or_default()
+                .push(i);
+        }
+        let groups = group_by_directory(&ranked);
         Self {
             ranked,
             content,
             annotations,
+            notes_by_path,
+            groups,
             viewed,
             selected: 0,
             scroll: 0,
@@ -273,8 +298,14 @@ impl ReviewApp {
     fn handle_palette(&mut self, event: AppEvent) {
         let count = Command::all().len();
         match event {
-            AppEvent::Next => self.palette_index = (self.palette_index + 1) % count,
-            AppEvent::Prev => self.palette_index = (self.palette_index + count - 1) % count,
+            // The wheel moves through the commands, as it scrolls the panel (lane TUI, TUI-11:
+            // before 0.11.2 it did nothing while the palette was open).
+            AppEvent::Next | AppEvent::ScrollDown => {
+                self.palette_index = (self.palette_index + 1) % count;
+            }
+            AppEvent::Prev | AppEvent::ScrollUp => {
+                self.palette_index = (self.palette_index + count - 1) % count;
+            }
             AppEvent::Top => self.palette_index = 0,
             AppEvent::Bottom => self.palette_index = count - 1,
             AppEvent::Select => self.run_selected_command(),
@@ -412,6 +443,48 @@ impl ReviewApp {
         &self.annotations
     }
 
+    /// The notes anchored to `path` (to the file or to one of its hunks), in order.
+    pub(crate) fn notes_of<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a AgentAnnotation> {
+        self.notes_by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.annotations[i])
+    }
+
+    /// The notes anchored to the whole file `path`, as [`crate::file_annotations`] gives them.
+    pub(crate) fn file_notes<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> impl Iterator<Item = &'a AgentAnnotation> {
+        self.notes_of(path)
+            .filter(move |a| matches!(&a.anchor, AnnotationAnchor::File { path: p } if p == path))
+    }
+
+    /// The notes anchored to hunk `hunk` of `path`, as [`crate::hunk_annotations`] gives them.
+    pub(crate) fn hunk_notes<'a>(
+        &'a self,
+        path: &'a str,
+        hunk: HunkId,
+    ) -> impl Iterator<Item = &'a AgentAnnotation> {
+        self.notes_of(path).filter(move |a| {
+            matches!(&a.anchor, AnnotationAnchor::Hunk { path: p, hunk_id } if p == path && *hunk_id == hunk)
+        })
+    }
+
+    /// Show `panel` as the last command's output (tests of the panel's rendering).
+    #[cfg(test)]
+    pub(crate) fn set_panel_for_test(&mut self, panel: CommandOutput) {
+        self.panel = panel;
+        self.panel_scroll = 0;
+        self.overlay = Overlay::Panel;
+    }
+
+    /// The tree's directory groups: each directory with its files' ranked indices.
+    pub(crate) fn groups(&self) -> &[(String, Vec<usize>)] {
+        &self.groups
+    }
+
     /// Current scroll offset of the diff pane, in rows below the selected file's first row.
     #[must_use]
     pub fn scroll(&self) -> usize {
@@ -477,6 +550,22 @@ impl ReviewApp {
     pub fn panel_scroll(&self) -> usize {
         self.panel_scroll
     }
+}
+
+/// Group ranked files by directory, preserving rank order both across groups (first
+/// appearance) and within each group, in one pass.
+fn group_by_directory(ranked: &[RankedFile]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for (i, file) in ranked.iter().enumerate() {
+        let dir = crate::tree::dir_of(&file.path);
+        let g = *at.entry(dir).or_insert_with(|| {
+            groups.push((dir.to_string(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].1.push(i);
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -749,6 +838,36 @@ mod tests {
         a.handle(AppEvent::Select);
         assert_eq!(a.overlay(), Overlay::Panel);
         assert_ne!(a.panel().title.len(), 0);
+    }
+
+    /// Lane TUI, TUI-11: the mouse wheel moves through the palette's commands (it did nothing
+    /// while the palette was open before 0.11.2), and the review behind it does not scroll.
+    #[test]
+    fn the_wheel_moves_through_the_palette() {
+        let mut a = app();
+        a.handle(AppEvent::OpenPalette);
+        let wheel = |kind| {
+            crate::input::map_mouse(
+                crossterm::event::MouseEvent {
+                    kind,
+                    column: 60,
+                    row: 10,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+                &crate::ui::HitMap::default(),
+            )
+        };
+        a.handle(wheel(crossterm::event::MouseEventKind::ScrollDown));
+        a.handle(wheel(crossterm::event::MouseEventKind::ScrollDown));
+        assert_eq!(a.palette_index(), 2);
+        a.handle(wheel(crossterm::event::MouseEventKind::ScrollUp));
+        assert_eq!(a.palette_index(), 1);
+        assert_eq!(a.overlay(), Overlay::Palette);
+        assert_eq!(
+            a.scroll(),
+            0,
+            "the review behind the palette did not scroll"
+        );
     }
 
     #[test]

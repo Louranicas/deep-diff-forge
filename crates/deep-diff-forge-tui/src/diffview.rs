@@ -15,8 +15,7 @@
 //! runs to a `··· N unchanged lines ···` marker. Rows are syntax-coloured via
 //! [`crate::paint`] (terminal-safe), tinted by change kind.
 
-use crate::notes::{file_annotations, hunk_annotations};
-use crate::paint::{safe_span, themed_spans};
+use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
 use crate::theme::Palette;
 use deep_diff_forge_agent::{GroundingLevel, anchor_path, grounding_of, source_of};
@@ -24,7 +23,10 @@ use deep_diff_forge_core::{
     AgentAnnotation, PatchHunk, PatchLine, PatchLineKind, ReviewFile, display_safe,
 };
 use deep_diff_forge_graph::change_counts;
-use deep_diff_forge_projection::{cell_width, clip_cells, expand_tabs, wrap_cells};
+use deep_diff_forge_projection::{
+    LOSSY, NO_NEWLINE, RENDERS_ALIKE, cell_width, clip_cells, expand_tabs, fit_cells, line_notes,
+    renders_alike, wrap_cells,
+};
 use deep_diff_forge_syntax::{Language, detect_language};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -185,7 +187,7 @@ fn file_section(
     rows.push(|| rule(palette, width));
 
     if app.show_notes() {
-        for note in file_annotations(app.annotations(), &file.path) {
+        for note in app.file_notes(&file.path) {
             rows.extend(note_box(note, palette, width));
         }
     }
@@ -198,7 +200,7 @@ fn file_section(
             return;
         }
         if app.show_notes() {
-            for note in hunk_annotations(app.annotations(), &file.path, hunk.id) {
+            for note in app.hunk_notes(&file.path, hunk.id) {
                 rows.extend(note_box(note, palette, width));
             }
         }
@@ -238,13 +240,14 @@ fn push_rows(
     options: RowOptions,
 ) {
     if options.side {
-        push_side(rows, hunk, lang, palette, options.fold, options.width);
+        push_side(rows, hunk, lang, palette, options);
     } else {
         push_inline(rows, hunk, lang, palette, options);
     }
 }
 
-/// Inline (unified): one row per patch line; `-` and `+` are separate rows.
+/// Inline (unified): one row per patch line; `-` and `+` are separate rows. Each row is followed
+/// by the `\` notes `--layout inline` prints after it ([`inline_notes`]).
 fn push_inline(
     rows: &mut Rows,
     hunk: &PatchHunk,
@@ -252,8 +255,9 @@ fn push_inline(
     palette: &Palette,
     options: RowOptions,
 ) {
+    let partner = partners(&hunk.lines);
     let mut ctx: Vec<&PatchLine> = Vec::new();
-    for line in &hunk.lines {
+    for (line, pair) in hunk.lines.iter().zip(partner) {
         if rows.done() {
             return;
         }
@@ -263,8 +267,99 @@ fn push_inline(
         }
         flush_inline_ctx(rows, &mut ctx, lang, palette, options);
         inline_rows(rows, line, lang, palette, options);
+        inline_notes(rows, line, pair.map(|r| &hunk.lines[r]), palette, options);
     }
     flush_inline_ctx(rows, &mut ctx, lang, palette, options);
+}
+
+/// For each line of a hunk, the removed line it pairs with: the k-th added line of a change
+/// block pairs with the k-th removed line, as [`pair_hunk`] zips them for side by side and as
+/// `--layout inline` pairs them for its look-alike note.
+fn partners(lines: &[PatchLine]) -> Vec<Option<usize>> {
+    let mut paired = vec![None; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind == PatchLineKind::Context {
+            i += 1;
+            continue;
+        }
+        let removed = i;
+        while i < lines.len() && lines[i].kind == PatchLineKind::Removed {
+            i += 1;
+        }
+        let removed = removed..i;
+        let mut k = 0;
+        while i < lines.len() && lines[i].kind == PatchLineKind::Added {
+            if k < removed.len() {
+                paired[i] = Some(removed.start + k);
+            }
+            k += 1;
+            i += 1;
+        }
+    }
+    paired
+}
+
+/// The cells an inline row prints of a line's text: terminal-safe, tabs as four spaces, and
+/// unwrapped cut at the pane's edge (ratatui clips the row there).
+fn inline_shown(text: &str, options: RowOptions) -> String {
+    let safe = display_safe(text);
+    if options.wrap_lines {
+        expand_tabs(&safe).into_owned()
+    } else {
+        clip_cells(&safe, inline_text_width(options.width))
+    }
+}
+
+/// The `\` notes after an inline row, the texts and order `--layout inline` prints: a lossy
+/// line, a missing final newline, and for an added line, that it shows exactly as its removed
+/// pair in the cells this row prints (lane TUI, TUI-04: the cockpit showed a change of only the
+/// final newline, or of trailing white space, as two identical rows).
+fn inline_notes(
+    rows: &mut Rows,
+    line: &PatchLine,
+    pair: Option<&PatchLine>,
+    palette: &Palette,
+    options: RowOptions,
+) {
+    let limit = (!options.wrap_lines).then(|| inline_text_width(options.width));
+    let alike = pair
+        .is_some_and(|old| looks_alike(&old.text, &line.text, limit, |t| inline_shown(t, options)));
+    for note in line_notes(line.lossy, line.no_newline).chain(alike.then_some(RENDERS_ALIKE)) {
+        let room = options.width.saturating_sub(INLINE_NOTE_INDENT).max(1);
+        for piece in wrap(note, room) {
+            rows.push(|| {
+                Line::from(vec![
+                    Span::raw(" ".repeat(INLINE_NOTE_INDENT)),
+                    Span::styled(piece, note_style(palette)),
+                ])
+            });
+        }
+    }
+}
+
+/// [`renders_alike`] over the cells `show` prints, with a quick "no" for the common pair: the
+/// first byte where the lines differ follows printable ASCII (one cell each, unchanged by
+/// escaping), lies inside the `limit` cells shown, and is a visible ASCII glyph in both lines,
+/// so the two rows differ in that cell. The count walk judges every pair on every frame.
+fn looks_alike(old: &str, new: &str, limit: Option<usize>, show: impl Fn(&str) -> String) -> bool {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    if let Some(at) = a.iter().zip(b).position(|(x, y)| x != y)
+        && limit.is_none_or(|limit| at < limit)
+        && a[..at].iter().all(|c| (0x20..0x7f).contains(c))
+        && a[at].is_ascii_graphic()
+        && b[at].is_ascii_graphic()
+    {
+        return false;
+    }
+    renders_alike(old, new, show)
+}
+
+/// An inline note starts at the marker column: after the bar and the two number fields.
+const INLINE_NOTE_INDENT: usize = 13;
+
+fn note_style(palette: &Palette) -> Style {
+    Style::default().fg(palette.accent)
 }
 
 fn flush_inline_ctx(
@@ -280,21 +375,22 @@ fn flush_inline_ctx(
     } else {
         for line in ctx.iter() {
             inline_rows(rows, line, lang, palette, options);
+            inline_notes(rows, line, None, palette, options);
         }
     }
     ctx.clear();
 }
 
-/// Side-by-side: removed/added runs zipped into `old │ new` rows.
+/// Side-by-side: removed/added runs zipped into `old │ new` rows, each followed by the `\`
+/// notes `--layout side-by-side` prints after it ([`side_notes`]).
 fn push_side(
     rows: &mut Rows,
     hunk: &PatchHunk,
     lang: Language,
     palette: &Palette,
-    fold: bool,
-    width: usize,
+    options: RowOptions,
 ) {
-    let col = width.saturating_sub(3) / 2;
+    let col = options.width.saturating_sub(3) / 2;
     let mut ctx: Vec<(Option<&PatchLine>, Option<&PatchLine>)> = Vec::new();
     for pair in pair_hunk(&hunk.lines) {
         if rows.done() {
@@ -304,29 +400,97 @@ fn push_side(
             ctx.push(pair);
             continue;
         }
-        flush_side_ctx(rows, &mut ctx, fold, lang, palette, col);
-        rows.push(|| side_row(pair, lang, palette, col));
+        flush_side_ctx(rows, &mut ctx, lang, palette, col, options);
+        push_side_row(rows, pair, lang, palette, col, options.wrap_lines);
+        side_notes(rows, pair, palette, col, options.wrap_lines);
     }
-    flush_side_ctx(rows, &mut ctx, fold, lang, palette, col);
+    flush_side_ctx(rows, &mut ctx, lang, palette, col, options);
 }
 
 fn flush_side_ctx<'a>(
     rows: &mut Rows,
     ctx: &mut Vec<(Option<&'a PatchLine>, Option<&'a PatchLine>)>,
-    fold: bool,
     lang: Language,
     palette: &Palette,
     col: usize,
+    options: RowOptions,
 ) {
-    if fold && ctx.len() > FOLD_CONTEXT {
+    if options.fold && ctx.len() > FOLD_CONTEXT {
         let count = ctx.len();
         rows.push(|| fold_marker(count, palette));
     } else {
         for pair in ctx.iter() {
-            rows.push(|| side_row(*pair, lang, palette, col));
+            push_side_row(rows, *pair, lang, palette, col, options.wrap_lines);
+            side_notes(rows, *pair, palette, col, options.wrap_lines);
         }
     }
     ctx.clear();
+}
+
+/// The text cells of one side-by-side column `col` cells wide.
+fn side_text_width(col: usize) -> usize {
+    col.saturating_sub(8).max(1)
+}
+
+/// The `\` notes after a side-by-side row, as `--layout side-by-side` gives them: each flag on
+/// the side(s) carrying it, then a note on both sides when the removed and the added line differ
+/// only in bytes their cells show alike (tabs as four spaces, trailing blanks, the cut at the
+/// column's edge).
+fn side_notes(
+    rows: &mut Rows,
+    pair: (Option<&PatchLine>, Option<&PatchLine>),
+    palette: &Palette,
+    col: usize,
+    wrap_lines: bool,
+) {
+    let (left, right) = pair;
+    let mut notes: Vec<(Option<&'static str>, Option<&'static str>)> = Vec::new();
+    for (note, flag) in [
+        (LOSSY, (|l: &PatchLine| l.lossy) as fn(&PatchLine) -> bool),
+        (NO_NEWLINE, |l: &PatchLine| l.no_newline),
+    ] {
+        let (l, r) = (left.is_some_and(flag), right.is_some_and(flag));
+        if l || r {
+            notes.push((l.then_some(note), r.then_some(note)));
+        }
+    }
+    // What the column prints: cut at its edge, or with wrap on, all of it.
+    let shown = |t: &str| {
+        if wrap_lines {
+            expand_tabs(&display_safe(t)).into_owned()
+        } else {
+            fit_cells(&display_safe(t), side_text_width(col))
+        }
+    };
+    let limit = (!wrap_lines).then(|| side_text_width(col));
+    if let (Some(l), Some(r)) = pair
+        && looks_alike(&l.text, &r.text, limit, shown)
+    {
+        notes.push((Some(RENDERS_ALIKE), Some(RENDERS_ALIKE)));
+    }
+    // A note starts at the marker column of its cell: after the bar and the number field.
+    let room = col.saturating_sub(6).max(1);
+    for (l, r) in notes {
+        let l = l.map_or_else(Vec::new, |n| wrap(n, room));
+        let r = r.map_or_else(Vec::new, |n| wrap(n, room));
+        for k in 0..l.len().max(r.len()) {
+            let cell = |pieces: &[String]| {
+                let text = pieces.get(k).map_or("", String::as_str);
+                Span::styled(
+                    format!("      {}", fit_cells(text, room)),
+                    note_style(palette),
+                )
+            };
+            let (lc, rc) = (cell(&l), cell(&r));
+            rows.push(|| {
+                Line::from(vec![
+                    lc,
+                    Span::styled(" │ ", Style::default().fg(palette.border)),
+                    rc,
+                ])
+            });
+        }
+    }
 }
 
 fn side_row(
@@ -339,6 +503,53 @@ fn side_row(
     spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
     spans.extend(side_cell(pair.1, true, lang, palette, col));
     Line::from(spans)
+}
+
+/// One side-by-side pair, cut at each column's edge or, with wrap on, wrapped in its column
+/// (lane TUI, TUI-07: before 0.11.2 `w` showed `w:on` and side by side still cut every row).
+/// A wrapped pair takes as many rows as its longer side; continuation rows are marked `↳`.
+fn push_side_row(
+    rows: &mut Rows,
+    pair: (Option<&PatchLine>, Option<&PatchLine>),
+    lang: Language,
+    palette: &Palette,
+    col: usize,
+    wrap_lines: bool,
+) {
+    if !wrap_lines {
+        rows.push(|| side_row(pair, lang, palette, col));
+        return;
+    }
+    let width = side_text_width(col);
+    let count_of = |cell: Option<&PatchLine>| {
+        cell.map_or(1, |line| chunk_count(&display_safe(&line.text), width))
+    };
+    let count = count_of(pair.0).max(count_of(pair.1));
+    if !rows.wants(count) {
+        rows.next += count;
+        return;
+    }
+    let pieces = |cell: Option<&PatchLine>| {
+        cell.map_or_else(Vec::new, |line| chunks(&display_safe(&line.text), width))
+    };
+    let (left, right) = (pieces(pair.0), pieces(pair.1));
+    for k in 0..count {
+        rows.push(|| {
+            let cell = |line: Option<&PatchLine>, pieces: &[String], right_side: bool| match (
+                line,
+                pieces.get(k),
+            ) {
+                (Some(line), Some(piece)) => {
+                    side_cell_text(line, right_side, lang, palette, col, piece, k > 0)
+                }
+                _ => vec![Span::raw(" ".repeat(col))],
+            };
+            let mut spans = cell(pair.0, &left, false);
+            spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
+            spans.extend(cell(pair.1, &right, true));
+            Line::from(spans)
+        });
+    }
 }
 
 // ===== inline cell =====
@@ -413,7 +624,13 @@ fn inline_row_chunk(
         Span::styled(format!("{new:>5} "), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
-    spans.extend(themed_spans(lang, text, palette, base));
+    spans.extend(row_spans(
+        lang,
+        text,
+        needs_escaping(&line.text),
+        palette,
+        base,
+    ));
     if bg.is_some() {
         let text_width = inline_text_width(width);
         let used = cell_width(text);
@@ -455,14 +672,59 @@ fn side_cell(
         line.old_line
     };
     let numstr = number.map(|n| n.to_string()).unwrap_or_default();
-    let text_width = col.saturating_sub(8).max(1);
+    let text_width = side_text_width(col);
     let shown = truncate_pad(&display_safe(&line.text), text_width);
+    side_cell_spans(line, &numstr, marker, (fg, base), lang, palette, &shown)
+}
+
+/// One wrapped piece of a side-by-side cell: the first piece carries the line number and the
+/// marker, the others `↳` and no number.
+fn side_cell_text(
+    line: &PatchLine,
+    right_side: bool,
+    lang: Language,
+    palette: &Palette,
+    col: usize,
+    piece: &str,
+    continuation: bool,
+) -> Vec<Span<'static>> {
+    let (marker, fg, bg) = kind_style(line.kind, palette);
+    let base = bg.map_or_else(Style::default, |b| Style::default().bg(b));
+    let number = if right_side {
+        line.new_line
+    } else {
+        line.old_line
+    };
+    let (numstr, marker) = if continuation {
+        (String::new(), '↳')
+    } else {
+        (number.map(|n| n.to_string()).unwrap_or_default(), marker)
+    };
+    let shown = truncate_pad(piece, side_text_width(col));
+    side_cell_spans(line, &numstr, marker, (fg, base), lang, palette, &shown)
+}
+
+fn side_cell_spans(
+    line: &PatchLine,
+    numstr: &str,
+    marker: char,
+    (fg, base): (Color, Style),
+    lang: Language,
+    palette: &Palette,
+    shown: &str,
+) -> Vec<Span<'static>> {
     let mut spans = vec![
         bar_span(line.kind, palette),
         Span::styled(format!("{numstr:>4} "), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
-    spans.extend(themed_spans(lang, &shown, palette, base));
+    spans.extend(row_spans(
+        lang,
+        shown,
+        needs_escaping(&line.text),
+        palette,
+        base,
+    ));
     spans
 }
 
@@ -601,7 +863,9 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
         palette.ungrounded
     };
 
-    let anchor = display_safe(base_of(anchor_path(&note.anchor)));
+    // Tabs expanded as every other span's are (lane TUI, TUI-06: ratatui dropped a raw tab, so
+    // `src/\tlib.rs` was titled `lib.rs` and the box's corner fell a cell short).
+    let anchor = expand_tabs(&display_safe(base_of(anchor_path(&note.anchor)))).into_owned();
     let (prefix, label) = note_title(
         source_of(note).label(),
         &anchor,
@@ -1037,15 +1301,20 @@ mod tests {
         // A name that fits is shown whole, one that does not is clipped with an ellipsis.
         let fits = text(&note_box(&note_on("a/lib.rs", "b", true), &palette, 64)[0]);
         assert!(fits.starts_with("╭─ system note · lib.rs · "), "{fits}");
-        let wide = note_on("中文中文中文中文中文中文中文.rs", "b", true);
+        // Lane TUI, TUI-01: the engine's note says `grounded` (it said `partially_grounded`
+        // before 0.11.2), so the name is longer to stay clipped at 64 cells.
+        let wide = note_on("中文中文中文中文中文中文中文中文中文.rs", "b", true);
         let clipped = text(&note_box(&wide, &palette, 64)[0]);
         assert!(clipped.starts_with("╭─ system note · 中文"), "{clipped}");
-        assert!(clipped.contains("… · partially_grounded ─"), "{clipped}");
+        assert!(clipped.contains("… · grounded ─"), "{clipped}");
         // Too narrow for the source and anchor: the corner and the label remain.
         let narrow = text(&note_box(&wide, &palette, 30)[0]);
-        assert_eq!(narrow, "╭─ partially_grounded ───────╮");
+        assert_eq!(narrow, "╭─ grounded ─────────────────╮");
         let tiny = text(&note_box(&wide, &palette, 16)[0]);
-        assert_eq!(tiny, "╭─ partially_g ╮");
+        assert_eq!(tiny, "╭─ grounded ───╮");
+        // A label longer than the box is clipped (the agent crate's longest label).
+        let (corner, label) = note_title("system", "lib.rs", "partially_grounded", 16);
+        assert_eq!((corner.as_str(), label.as_str()), ("╭─ ", "partially_g"));
     }
 
     #[test]
@@ -1064,6 +1333,314 @@ mod tests {
         assert_eq!(prefix, "╭─ system note · a… · ");
         let (prefix, _) = note_title("system", "abcdef", "grounded", 31);
         assert_eq!(prefix, "╭─ ");
+    }
+
+    /// Lane TUI, TUI-01: the engine's note and an agent's note never carry the same grounding
+    /// word and colour. Every `--findings` member that tries to be the engine (its id as the
+    /// agent's name in other case, with white space, with look-alike characters, or in another
+    /// field, each with evidence) is an `agent note` that says `ungrounded` in the warning
+    /// colour; the engine's own note is the control: `system note`, `grounded`, green. Before
+    /// 0.11.2 both said `partially_grounded` in the warning colour.
+    #[test]
+    fn an_agent_note_never_carries_the_engines_word_or_colour() {
+        let palette = ThemeKind::Dark.palette();
+        let (files, notes, engine) = crate::notes::adversary::notes();
+        assert_eq!(engine, 1, "the control: one engine note");
+        let label = |note: &AgentAnnotation| {
+            let title = note_box(note, &palette, 100).swap_remove(0);
+            (
+                text(&title),
+                title.spans[1].content.to_string(),
+                title.spans[1].style.fg,
+            )
+        };
+        let (title, word, colour) = label(&notes[0]);
+        assert!(title.starts_with("╭─ system note · lib.rs · "), "{title}");
+        assert_eq!(
+            (word.as_str(), colour),
+            ("grounded", Some(palette.grounded))
+        );
+        for (i, note) in notes[engine..].iter().enumerate() {
+            let (title, word, colour) = label(note);
+            let member = crate::notes::adversary::MEMBERS[i];
+            assert!(title.starts_with("╭─ agent note · "), "{member}: {title}");
+            assert_eq!(
+                (word.as_str(), colour),
+                ("ungrounded", Some(palette.ungrounded)),
+                "{member}: {title}"
+            );
+        }
+        // The whole document: one engine box, every member's box an agent's.
+        let app = ReviewApp::from_review_with_annotations(&files, notes.clone());
+        let out = render(&app, 100);
+        assert_eq!(out.matches("system note").count(), 1, "{out}");
+        assert_eq!(out.matches(" · grounded ").count(), 1, "{out}");
+        assert_eq!(
+            out.matches("agent note").count(),
+            crate::notes::adversary::MEMBERS.len(),
+            "{out}"
+        );
+    }
+
+    /// The `\` note texts of a rendered review, in order, one entry per note row (a note wrapped
+    /// over rows counts once; side by side, each column's note counts).
+    fn note_texts(out: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        for row in out.lines() {
+            for cell in row.split(['│', '|']) {
+                let cell = cell.trim();
+                if cell.starts_with('\\') && !cell.starts_with("\\ Git places") {
+                    notes.push(cell.to_string());
+                }
+            }
+        }
+        notes
+    }
+
+    /// Lane TUI, TUI-04: the cockpit shows every `\` note that `--layout inline` and
+    /// `--layout side-by-side` print for the same patch: a missing final newline, a pair that
+    /// differs only in bytes shown alike (trailing white space, a tab against four spaces), a
+    /// lossy line; and none for a control that has neither. Before 0.11.2 a change of only the
+    /// final newline, or of trailing white space, was two identical rows with no note.
+    #[test]
+    fn the_cockpit_shows_every_note_the_layouts_print() {
+        use deep_diff_forge_projection::{render_inline, render_side_by_side};
+        let cases: [(&str, &[u8], &[&str]); 4] = [
+            (
+                "final newline only",
+                b"--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-foo\n\\ No newline at end of file\n+foo\n",
+                &[NO_NEWLINE],
+            ),
+            (
+                "trailing space",
+                b"--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-hello\n+hello \n",
+                &[RENDERS_ALIKE],
+            ),
+            (
+                "lossy line",
+                b"--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-caf\xe9\n+CAFE\n",
+                &[LOSSY],
+            ),
+            (
+                "control: a real change",
+                b"--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n ctx\n-foo\n+bar\n",
+                &[],
+            ),
+        ];
+        for (name, patch, expected) in cases {
+            let decoded = deep_diff_forge_patch::decode(patch);
+            let files = deep_diff_forge_patch::parse_decoded(
+                &decoded,
+                deep_diff_forge_patch::ParseOptions::default(),
+            )
+            .unwrap();
+            let mut app = ReviewApp::from_review(&files);
+            // Wide enough that no note wraps (a wrapped note's later rows are not `\` rows).
+            let inline = render(&app, 160);
+            let printed = note_texts(&render_inline(&files));
+            assert_eq!(note_texts(&inline), printed, "{name}, inline:\n{inline}");
+            app.handle(AppEvent::ToggleLayout);
+            let side = render(&app, 160);
+            let printed_side = note_texts(&render_side_by_side(&files, 60));
+            assert_eq!(
+                note_texts(&side),
+                printed_side,
+                "{name}, side by side:\n{side}"
+            );
+            // Each case shows the notes it is about, so a layout that lost one cannot pass.
+            for note in expected {
+                assert!(
+                    note_texts(&inline).iter().any(|n| n == note),
+                    "{name}: {inline}"
+                );
+                assert!(
+                    note_texts(&side).iter().any(|n| n == note),
+                    "{name}: {side}"
+                );
+            }
+            if expected.is_empty() {
+                assert!(note_texts(&inline).is_empty() && note_texts(&side).is_empty());
+            }
+        }
+        // A tab against the four spaces the cockpit shows it as: the cockpit notes it in both
+        // layouts (`--layout inline` prints the tab raw, to the terminal's 8-column stop, and
+        // so prints no note there; side by side it shows four spaces and notes it too).
+        let files = parse("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-\tx\n+    x\n").unwrap();
+        let mut app = ReviewApp::from_review(&files);
+        assert_eq!(note_texts(&render(&app, 160)), [RENDERS_ALIKE]);
+        app.handle(AppEvent::ToggleLayout);
+        assert_eq!(
+            note_texts(&render(&app, 160)),
+            [RENDERS_ALIKE, RENDERS_ALIKE]
+        );
+        assert_eq!(
+            note_texts(&render_side_by_side(&files, 60)),
+            [RENDERS_ALIKE, RENDERS_ALIKE]
+        );
+    }
+
+    /// The cockpit judges a pair by the cells it prints, so a change the row cannot show gets
+    /// its note: past the pane's edge unwrapped, past the column's edge side by side; with wrap
+    /// on, the whole line is shown and no note is needed.
+    #[test]
+    fn a_change_past_the_shown_cells_is_noted_until_wrap_shows_it() {
+        let long = "x".repeat(200);
+        let patch = format!("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-{long}a\n+{long}b\n");
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+        for side in [false, true] {
+            let notes = note_texts(&render(&app, 160));
+            assert_eq!(
+                notes,
+                [RENDERS_ALIKE].repeat(1 + usize::from(side)),
+                "side {side}"
+            );
+            app.handle(AppEvent::ToggleWrap);
+            assert!(
+                note_texts(&render(&app, 160)).is_empty(),
+                "side {side}, wrapped"
+            );
+            app.handle(AppEvent::ToggleWrap);
+            app.handle(AppEvent::ToggleLayout);
+        }
+    }
+
+    /// The quick "no" of [`looks_alike`] never answers otherwise than [`renders_alike`].
+    #[test]
+    fn the_quick_no_agrees_with_renders_alike() {
+        let texts = [
+            "hello",
+            "hello ",
+            "hellO",
+            "hel lo",
+            "\thello",
+            "    hello",
+            "a\\x1bb",
+            "a\u{1b}b",
+            "abc",
+            "abd",
+            "ab",
+            "ab\u{a0}",
+            "ab ",
+            "界a",
+            "界b",
+            "x\ty",
+            "x   y",
+            "",
+            " ",
+        ];
+        for old in texts {
+            for new in texts {
+                for limit in [None, Some(1), Some(2), Some(3), Some(5), Some(40)] {
+                    let show = |t: &str| match limit {
+                        Some(l) => clip_cells(&display_safe(t), l),
+                        None => expand_tabs(&display_safe(t)).into_owned(),
+                    };
+                    assert_eq!(
+                        looks_alike(old, new, limit, show),
+                        renders_alike(old, new, show),
+                        "{old:?} {new:?} {limit:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Lane TUI, TUI-06: a tab in the file name is shown in a note's title, as in the tree and
+    /// the section header (four spaces), and the box keeps its width: ratatui dropped the raw tab,
+    /// so `src/\tlib.rs` was titled `lib.rs` and the corner fell a cell short.
+    #[test]
+    fn a_tab_in_the_file_name_is_shown_in_the_note_title() {
+        let palette = ThemeKind::Dark.palette();
+        let lines = note_box(&note_on("src/\tlib.rs", "b", true), &palette, 80);
+        let title = text(&lines[0]);
+        assert!(
+            title.starts_with("╭─ system note ·     lib.rs · grounded ─"),
+            "{title:?}"
+        );
+        assert!(!title.contains('\t'), "{title:?}");
+        assert_eq!(row_cells(&lines[0]), 80, "{title:?}");
+        assert!(title.ends_with('╮'));
+    }
+
+    /// Lane TUI, TUI-07: `w` wraps side by side too: the end of a line longer than its column is
+    /// shown on `↳` rows, in both columns, with the line numbers on the first row only.
+    #[test]
+    fn wrap_shows_the_end_of_a_long_line_side_by_side() {
+        let old = format!("{}OLD_END", "a".repeat(120));
+        let new = format!("{}NEW_END", "b".repeat(130));
+        let src = format!("--- a/f.txt\n+++ b/f.txt\n@@ -1,1 +1,1 @@\n-{old}\n+{new}\n");
+        let mut a = ReviewApp::from_review(&parse(&src).unwrap());
+        a.handle(AppEvent::ToggleLayout);
+        let cut = render(&a, 100);
+        assert!(
+            !cut.contains("OLD_END") && !cut.contains("NEW_END"),
+            "{cut}"
+        );
+        a.handle(AppEvent::ToggleWrap);
+        let wrapped = render(&a, 100);
+        assert!(
+            wrapped.contains("OLD_END") && wrapped.contains("NEW_END"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains('↳'), "{wrapped}");
+        // Every row of the pair is two columns and the divider wide: the columns stay aligned.
+        let (lines, _) = diff_document(&a, &ThemeKind::Dark.palette(), 100);
+        let col = 97 / 2;
+        for line in lines.iter().filter(|l| text(l).contains(" │ ")) {
+            assert_eq!(row_cells(line), 2 * col + 3, "{:?}", text(line));
+        }
+        // The rows a wrapped pair takes are counted and windowed like any other.
+        let palette = ThemeKind::Dark.palette();
+        let (whole, _) = diff_document(&a, &palette, 100);
+        for delta in 0..whole.len() {
+            let w = diff_window(&a, &palette, 100, delta, 3);
+            let want: Vec<String> = whole.iter().skip(delta).take(3).map(text).collect();
+            assert_eq!(
+                w.lines.iter().map(text).collect::<Vec<_>>(),
+                want,
+                "{delta}"
+            );
+        }
+    }
+
+    /// Lane TUI, TUI-09: a diff row whose line holds a terminal escape is one unstyled span after
+    /// its gutter, in every layout and with wrap on, as the painter's rule says; the same line
+    /// without the escape is coloured. Before 0.11.2 the row was escaped first and then
+    /// syntax-coloured.
+    #[test]
+    fn a_row_with_an_escape_is_never_coloured() {
+        let palette = ThemeKind::Dark.palette();
+        for (raw, coloured) in [
+            ("fn evil() {} // \u{1b}[31mRED", false),
+            ("fn calm() {}", true),
+        ] {
+            let src = format!("--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,1 @@\n-x\n+{raw}\n");
+            let mut a = ReviewApp::from_review(&parse(&src).unwrap());
+            for step in [
+                None,
+                Some(AppEvent::ToggleWrap),
+                Some(AppEvent::ToggleLayout),
+                Some(AppEvent::ToggleWrap),
+            ] {
+                if let Some(event) = step {
+                    a.handle(event);
+                }
+                let (lines, _) = diff_document(&a, &palette, 100);
+                let row = lines
+                    .iter()
+                    .find(|l| text(l).contains("evil") || text(l).contains("calm"))
+                    .expect("the row");
+                let keyword = palette.class_color(deep_diff_forge_syntax::HighlightClass::Keyword);
+                let has_keyword = row.spans.iter().any(|s| s.style.fg == Some(keyword));
+                assert_eq!(
+                    has_keyword,
+                    coloured,
+                    "{raw:?} after {}: {row:?}",
+                    step.is_some()
+                );
+                assert!(!text(row).contains('\u{1b}'));
+            }
+        }
     }
 
     #[test]

@@ -221,3 +221,146 @@ fn side_opens_the_two_column_layout() {
             .any(|l| l.contains("old_value") && l.contains("new_value"))
     );
 }
+
+/// `run` with stdin as bytes, which need not be UTF-8.
+fn run_bytes(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    if let Err(error) = child.stdin.take().expect("stdin").write_all(stdin) {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
+    let out = child.wait_with_output().expect("wait");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A patch with a Latin-1 line (not UTF-8) beside a public-API file, so the ranking has two
+/// different scores.
+const LATIN1: &[u8] = b"--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-caf\xe9\n+CAF\xc9\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+
+/// Lane TUI, TUI-03: `review` reads a patch that is not UTF-8 as `--stdin-patch` reads it (each
+/// non-UTF-8 line decoded per file and marked): the same files in the same ranking with the same
+/// scores, and the lossy line's note. 0.11.1 refused it with exit 3 ("stdin is not valid UTF-8"),
+/// although the README says the cockpit uses the same parser.
+#[test]
+fn review_reads_a_patch_that_is_not_utf8_as_stdin_patch_does() {
+    let (code, ranked, stderr) = run_bytes(&["--stdin-patch", "--rank"], LATIN1);
+    assert_eq!(code, 0, "{stderr}");
+    // `score  status  path  [signals]`, best first.
+    let ranking: Vec<(String, String)> = ranked
+        .lines()
+        .filter(|l| l.ends_with(']'))
+        .map(|l| {
+            let mut words = l.split_whitespace();
+            let score = words.next().unwrap().to_string();
+            let path = words.nth(1).unwrap().to_string();
+            (path, score)
+        })
+        .collect();
+    assert_eq!(ranking.len(), 2, "{ranked}");
+    assert_ne!(ranking[0].1, ranking[1].1, "two different scores: {ranked}");
+    let (code, frame, stderr) = run_bytes(
+        &["review", "--probe", "--cols", "160", "--rows", "30"],
+        LATIN1,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let (code, panel, stderr) = run_bytes(
+        &[
+            "review", "--probe", "--cols", "160", "--rows", "30", "--cmd", "rank",
+        ],
+        LATIN1,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    // The rank panel lists the same files in the same order with the same scores.
+    let rows: Vec<&str> = panel.lines().collect();
+    let mut next = 0;
+    for (path, score) in &ranking {
+        let at = (next..rows.len())
+            .find(|&i| rows[i].contains(path.as_str()) && rows[i].contains("modified"))
+            .unwrap_or_else(|| panic!("{path} after row {next}: {panel}"));
+        assert!(
+            rows[at].split_whitespace().any(|w| w == score),
+            "{path} scores {score}: {}",
+            rows[at]
+        );
+        next = at + 1;
+    }
+    // The tree shows each file with its score, and the lossy line is said.
+    for (path, score) in &ranking {
+        let base = path.rsplit('/').next().unwrap();
+        assert!(
+            frame
+                .lines()
+                .any(|l| l.contains(base) && l.contains(&format!("·{score}"))),
+            "{path} ·{score}: {frame}"
+        );
+    }
+    assert!(
+        frame.contains("\\ non-UTF-8 line, shown lossily"),
+        "{frame}"
+    );
+}
+
+/// Lane TUI, TUI-03: `review --findings` seals the bytes it read, as `findings verify` does, so a
+/// finding that names the review of a non-UTF-8 patch is accepted by both.
+#[test]
+fn review_findings_seal_the_bytes_findings_verify_seals() {
+    let scratch = deep_diff_forge_testkit::Scratch::new("review-latin1-seal");
+    let probe = scratch.write(
+        "probe.jsonl",
+        "{\"agent\":\"a\",\"severity\":\"low\",\"title\":\"t\",\"body\":\"b\",\"path\":\"a.txt\"}\n",
+    );
+    let (code, verdict, stderr) = run_bytes(
+        &["findings", "verify", "--findings", probe.to_str().unwrap()],
+        LATIN1,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let marker = "\"input_sha256\": \"";
+    let start = verdict.find(marker).expect("input_sha256") + marker.len();
+    let seal = &verdict[start..start + 64];
+    let found = scratch.write(
+        "found.jsonl",
+        format!(
+            "{{\"agent\":\"a\",\"severity\":\"low\",\"title\":\"t\",\"body\":\"b\",\"path\":\"a.txt\",\"review\":\"{seal}\"}}\n"
+        ),
+    );
+    let (code, _, stderr) = run_bytes(
+        &["review", "--probe", "--findings", found.to_str().unwrap()],
+        LATIN1,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("findings: 1 accepted, 0 refused"),
+        "{stderr}"
+    );
+}
+
+/// Lane TUI, TUI-10: the README's cockpit picture is side by side, and the command under it
+/// opens side by side (0.11.1's caption named `review`, which opens inline). The picture comes
+/// from an earlier build and cannot be redrawn by the project's own tools, so its caption says
+/// which status-line word changed.
+#[test]
+fn the_readme_cockpit_caption_names_the_command_of_its_picture() {
+    let readme = include_str!("../../../README.md");
+    let caption = readme
+        .lines()
+        .find(|l| l.contains("The review cockpit, side by side"))
+        .expect("the caption");
+    let command = "<code>git diff | deep-diff-forge review --side</code>";
+    assert!(caption.contains(command), "{caption}");
+    assert!(caption.contains("<code>v reviewed</code>"), "{caption}");
+    let patch =
+        "--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,1 @@\n-let old_value = 1;\n+let new_value = 2;\n";
+    let (code, frame, _) = run(&["review", "--probe", "--cols", "160", "--side"], patch);
+    assert_eq!(code, 0);
+    assert!(frame.contains("side-by-side"), "{frame}");
+    assert!(frame.contains("v reviewed"), "{frame}");
+}

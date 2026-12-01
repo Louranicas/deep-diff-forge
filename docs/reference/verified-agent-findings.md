@@ -28,7 +28,10 @@ deep-diff-forge review --findings found.jsonl < change.patch              # the 
 - **Claims are not checked.** DDF checks *where* a finding points, never *what* it says.
   `claim_verified` is always `false`, every accepted finding says `source: "agent"`, and
   findings never enter `review.v0`. In the cockpit they are agent notes, never grounded, and an
-  agent cannot pass for the engine whatever it calls itself.
+  agent cannot pass for the engine whatever it calls itself. **Grounded means written by this
+  engine from the patch on screen; nothing an agent supplies is checked beyond its anchor**, so
+  every finding is `ungrounded`, with or without `evidence` strings (before 0.11.2 a finding with
+  evidence was `partially_grounded`, the word every engine note had).
 - **The same verdict everywhere.** The daemon's `findings.verify` (protocol 2), `rpc`, MCP
   `verify_findings` and the Python SDK's `verify_findings` take the findings as an array and give
   the same document as the CLI. `findings_sha256` covers the CLI's file bytes, or for an array

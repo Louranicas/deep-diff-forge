@@ -470,9 +470,27 @@ mod tests {
     #[test]
     fn notes_lists_engine_annotations() {
         let out = run(Command::Notes, &app());
-        assert!(body(&out).contains("system"));
-        assert!(body(&out).contains("grounded"));
+        assert!(
+            body(&out).contains("system · grounded · src/lib.rs"),
+            "{}",
+            body(&out)
+        );
         assert!(body(&out).contains("Public API"));
+    }
+
+    /// Lane TUI, TUI-01: the `notes` command gives each note the word the note box gives it,
+    /// from the one function; no member that tries to be the engine is listed as the engine's.
+    #[test]
+    fn notes_never_list_an_agent_as_the_engine() {
+        let (files, notes, engine) = crate::notes::adversary::notes();
+        let app = ReviewApp::from_review_with_annotations(&files, notes);
+        let out = run(Command::Notes, &app);
+        let heads: Vec<&String> = out.lines.iter().step_by(2).collect();
+        assert_eq!(heads.len(), engine + crate::notes::adversary::MEMBERS.len());
+        assert_eq!(heads[0], "system · grounded · src/lib.rs");
+        for head in &heads[engine..] {
+            assert_eq!(head.as_str(), "agent · ungrounded · src/lib.rs");
+        }
     }
 
     #[test]

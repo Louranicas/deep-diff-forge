@@ -25,11 +25,18 @@ struct Tty<W: Write> {
 }
 
 impl<W: Write> Tty<W> {
-    /// Leave raw mode, mouse capture and the alternate screen. Both halves are attempted even
-    /// when the first fails; the first error is returned.
+    /// Leave raw mode, mouse capture and the alternate screen, and show the cursor again (the
+    /// frames hid it; before 0.11.2 only the clean quit showed it, so a panic or an error left it
+    /// hidden: lane TUI, TUI-08). Both halves are attempted even when the first fails; the first
+    /// error is returned.
     fn restore(&mut self) -> io::Result<()> {
         let raw = (self.raw_off)();
-        let screen = crossterm::execute!(self.out, DisableMouseCapture, LeaveAlternateScreen);
+        let screen = crossterm::execute!(
+            self.out,
+            DisableMouseCapture,
+            crossterm::cursor::Show,
+            LeaveAlternateScreen
+        );
         raw.and(screen)
     }
 }
@@ -70,8 +77,15 @@ impl<W: Write> Drop for TerminalGuard<W> {
 ///
 /// # Errors
 ///
-/// Returns any terminal setup, draw, or input I/O error.
+/// Returns any terminal setup, draw, or input I/O error, and refuses with an error before it
+/// touches any terminal when standard output is not one: crossterm takes raw mode on
+/// `/dev/tty` whatever stdout is, so a redirected review wrote its escape sequences into the
+/// file and waited for a key (lane TUI, TUI-02).
 pub fn run(mut app: ReviewApp) -> io::Result<()> {
+    use std::io::IsTerminal as _;
+    if !io::stdout().is_terminal() {
+        return Err(io::Error::other("standard output is not a terminal"));
+    }
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let tty = Tty {
         out: io::stdout(),
@@ -417,11 +431,22 @@ mod tests {
         bytes
     }
 
-    /// Restoring: mouse capture off, then the alternate screen left (`ESC [?1049l`).
+    /// Restoring: mouse capture off, the cursor shown (`ESC [?25h`), then the alternate screen
+    /// left (`ESC [?1049l`).
     fn restored() -> Vec<u8> {
         let mut bytes = Vec::new();
-        crossterm::execute!(bytes, DisableMouseCapture, LeaveAlternateScreen).unwrap();
+        crossterm::execute!(
+            bytes,
+            DisableMouseCapture,
+            crossterm::cursor::Show,
+            LeaveAlternateScreen
+        )
+        .unwrap();
         assert!(bytes.ends_with(b"\x1b[?1049l"), "{bytes:?}");
+        assert!(
+            bytes.windows(6).any(|w| w == b"\x1b[?25h"),
+            "the cursor is shown: {bytes:?}"
+        );
         bytes
     }
 
@@ -668,6 +693,45 @@ mod tests {
             session(&mut terminal, tty(), &mut live)
         }));
         assert!(unwound.is_err(), "the panic propagates after the restore");
+        assert_restored();
+    }
+
+    /// Lane TUI, TUI-08: the frames hide the cursor; a panic, or a loop error, shows it again
+    /// in the restore itself (before 0.11.2 only the clean quit's `show_cursor` did).
+    #[test]
+    fn a_panic_or_an_error_shows_the_cursor_again() {
+        let show = b"\x1b[?25h";
+        for script in [
+            vec![Step::Later(key('j')), Step::Panic],
+            vec![Step::Later(key('j'))],
+        ] {
+            Device::install(script);
+            let mut terminal = Terminal::new(Screen).unwrap();
+            let mut live = app();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                session(&mut terminal, tty(), &mut live)
+            }));
+            Device::with(|d| {
+                let drawn = d.written.len() - restored().len();
+                assert!(
+                    d.written[drawn..].windows(show.len()).any(|w| w == show),
+                    "the restore shows the cursor: {:?}",
+                    String::from_utf8_lossy(&d.written)
+                );
+            });
+            assert_restored();
+        }
+    }
+
+    /// Lane TUI, TUI-08: Ctrl-C quits the live review with the terminal restored (raw mode
+    /// makes it a key; before 0.11.2 it was ignored and the review kept running).
+    #[test]
+    fn ctrl_c_quits_with_the_terminal_restored() {
+        let mut live = app();
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let out = review(&mut live, vec![Step::Later(ctrl_c)], Fault::None);
+        out.result.unwrap();
+        assert!(!live.is_running());
         assert_restored();
     }
 

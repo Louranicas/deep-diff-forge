@@ -317,22 +317,36 @@ fn render_panel(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rec
     // Each output line wraps at the panel's inner width: a note longer than the panel used to
     // be cut off, losing the end of a security warning (bug hunt 2026-10-28, H4-08). Escaping
     // comes first, so a wrapped row never outgrows the panel.
+    // Only the rows in view are built: every line was escaped and wrapped on every frame, so a
+    // key in the panel of a large `review json` cost the whole output (lane TUI, TUI-05).
     let inner_width = usize::from(popup.width.saturating_sub(2));
-    let lines: Vec<Line<'static>> = out
-        .lines
-        .iter()
-        .flat_map(|l| {
-            deep_diff_forge_projection::wrap_cells(
+    let inner_height = usize::from(popup.height.saturating_sub(2));
+    let total: usize = out.lines.iter().map(|l| panel_rows(l, inner_width)).sum();
+    let offset = app.panel_scroll().min(total.saturating_sub(1));
+    let window = offset..offset.saturating_add(inner_height);
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(inner_height);
+    let mut row = 0;
+    for l in &out.lines {
+        if row >= window.end {
+            break;
+        }
+        let n = panel_rows(l, inner_width);
+        if row + n > window.start {
+            let pieces = deep_diff_forge_projection::wrap_cells(
                 &deep_diff_forge_core::display_safe(l),
                 inner_width,
-            )
-        })
-        .map(|row| Line::from(safe_span(&row, Style::default().fg(palette.fg))))
-        .collect();
-    let total = lines.len();
-    let inner_height = usize::from(popup.height.saturating_sub(2));
-    let offset = app.panel_scroll().min(total.saturating_sub(1));
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(offset).take(inner_height).collect();
+            );
+            for (k, piece) in pieces.into_iter().enumerate() {
+                if window.contains(&(row + k)) {
+                    visible.push(Line::from(safe_span(
+                        &piece,
+                        Style::default().fg(palette.fg),
+                    )));
+                }
+            }
+        }
+        row += n;
+    }
     frame.render_widget(Paragraph::new(visible).block(block), popup);
     if total > inner_height {
         let track = Rect {
@@ -352,6 +366,15 @@ fn render_panel(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rec
             &mut sb,
         );
     }
+}
+
+/// How many rows a panel line wraps to at `width`: what `wrap_cells` of its escaped text gives,
+/// counted without escaping or segmenting a line of printable ASCII (one cell per byte).
+fn panel_rows(line: &str, width: usize) -> usize {
+    if line.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return line.len().div_ceil(width.max(1)).max(1);
+    }
+    deep_diff_forge_projection::wrap_cells(&deep_diff_forge_core::display_safe(line), width).len()
 }
 
 /// Scroll offset that keeps `row` within a viewport of `height` lines.
@@ -888,5 +911,120 @@ mod tests {
         let body = |row: &str| row.chars().skip(5).take(100).collect::<String>();
         assert_ne!(body(&top[3]), body(&top[5]), "{top:#?}");
         assert_eq!(body(&scrolled[3]), body(&top[5]), "{top:#?}\n{scrolled:#?}");
+    }
+
+    /// The panel counts a line's rows without wrapping it; the count is what wrapping gives.
+    #[test]
+    fn panel_rows_is_the_wrapped_row_count() {
+        let mut lines: Vec<String> = (0..50).map(|n| "x".repeat(n)).collect();
+        lines.extend([
+            "a\tb".into(),
+            "界界界".into(),
+            "\u{1b}[2Jab".into(),
+            "é".into(),
+        ]);
+        for line in &lines {
+            for width in 1..20 {
+                let wrapped = deep_diff_forge_projection::wrap_cells(
+                    &deep_diff_forge_core::display_safe(line),
+                    width,
+                );
+                assert_eq!(
+                    panel_rows(line, width),
+                    wrapped.len(),
+                    "{line:?} at {width}"
+                );
+            }
+        }
+    }
+
+    /// The panel shows the same rows whether it is built whole or by its window: every offset
+    /// of a long output with wrapped lines.
+    #[test]
+    fn the_panel_window_is_the_whole_panel_from_its_offset() {
+        let mut a = many(3);
+        a.handle(AppEvent::OpenPalette);
+        a.handle(AppEvent::Select);
+        let long: Vec<String> = (0..40)
+            .map(|i| format!("{i:02} {}", "word ".repeat(i % 7 * 9)))
+            .collect();
+        a.set_panel_for_test(crate::command::CommandOutput {
+            title: "t".into(),
+            lines: long.clone(),
+        });
+        let tall = render_to_lines(&a, 60, 400);
+        let whole: Vec<String> = tall
+            .iter()
+            .map(|r| r.chars().skip(5).take(50).collect())
+            .collect();
+        let first = whole.iter().position(|r| r.starts_with("00 ")).unwrap();
+        let body = |frame: &[String]| -> Vec<String> {
+            frame
+                .iter()
+                .map(|r| r.chars().skip(5).take(50).collect())
+                .collect()
+        };
+        let top = body(&render_to_lines(&a, 60, 24))
+            .iter()
+            .position(|r| r.starts_with("00 "))
+            .unwrap();
+        for scroll in 0..30 {
+            let shown = body(&render_to_lines(&a, 60, 24));
+            for k in 0..10 {
+                assert_eq!(
+                    shown[top + k],
+                    whole[first + scroll + k],
+                    "scroll {scroll}, row {k}"
+                );
+            }
+            a.handle(AppEvent::ScrollDown);
+        }
+    }
+
+    /// Lane TUI, TUI-05: building the cockpit and drawing one frame grows linearly in files and
+    /// directories. 15,000 files in 15,000 directories took 1.3 s for one frame (the tree's
+    /// grouping scanned every group for every file, three times a frame, and the start matched
+    /// each ranked file by a linear search): eight times the files cost about sixty times the
+    /// time. The check is a ratio of two sizes (the best of three runs each), not wall seconds:
+    /// linear work gives about 8, quadratic about 64; the bound is 24.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a ratio of two measured times is the property; no absolute time is asserted"
+    )]
+    fn one_frame_grows_linearly_in_files_and_directories() {
+        fn patch(n: usize) -> String {
+            let mut src = String::new();
+            for i in 0..n {
+                let _ = write!(
+                    src,
+                    "--- a/d{i:05}/f.rs\n+++ b/d{i:05}/f.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+                );
+            }
+            src
+        }
+        fn best(n: usize) -> std::time::Duration {
+            let files = parse(&patch(n)).unwrap();
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let notes = crate::notes::engine_annotations(
+                        &files,
+                        &deep_diff_forge_graph::rank(&files),
+                    );
+                    let app = ReviewApp::from_review_with_annotations(&files, notes);
+                    let frame = render_to_lines(&app, 120, 40);
+                    assert_eq!(frame.len(), 40);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        }
+        let (small, large) = (best(1_000), best(8_000));
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
+        assert!(
+            ratio < 24.0,
+            "8x the files took {ratio:.1}x the time ({small:?} -> {large:?})"
+        );
     }
 }

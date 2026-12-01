@@ -206,14 +206,24 @@ mod tests {
         assert_eq!(s.unresolved().len(), 1);
     }
 
+    /// Rule 4 (lane TUI, TUI-01): before 0.11.2 an agent's note with evidence was the one
+    /// `PartiallyGrounded` here; now only the engine's note with evidence is `Grounded`, and
+    /// no note is `PartiallyGrounded`.
     #[test]
     fn by_grounding_filters_grounded() {
         let mut s = AnnotationStore::new();
         s.add(ann("a", "claude", &["e"], true));
         s.add(ann("b", "claude", &[], true));
-        let grounded = s.by_grounding(GroundingLevel::PartiallyGrounded);
+        s.add(ann(
+            "c",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
+        let grounded = s.by_grounding(GroundingLevel::Grounded);
         assert_eq!(grounded.len(), 1);
-        assert_eq!(grounded[0].id, "a");
+        assert_eq!(grounded[0].id, "c");
+        assert!(s.by_grounding(GroundingLevel::PartiallyGrounded).is_empty());
     }
 
     #[test]
@@ -221,7 +231,32 @@ mod tests {
         let mut s = AnnotationStore::new();
         s.add(ann("a", "claude", &["e"], true));
         s.add(ann("b", "claude", &[], true));
+        s.add(ann(
+            "c",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
+        let ungrounded: Vec<&str> = s
+            .by_grounding(GroundingLevel::Ungrounded)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(ungrounded, ["a", "b"]);
+    }
+
+    /// An outside note that claims the engine's id, with evidence, is ungrounded once stored.
+    #[test]
+    fn an_untrusted_note_claiming_the_engine_is_ungrounded() {
+        let mut s = AnnotationStore::new();
+        s.add_untrusted(ann(
+            "a",
+            crate::SYSTEM_AGENT_ID,
+            &["public_api_surface"],
+            true,
+        ));
         assert_eq!(s.by_grounding(GroundingLevel::Ungrounded).len(), 1);
+        assert!(s.by_grounding(GroundingLevel::Grounded).is_empty());
     }
 
     #[test]
