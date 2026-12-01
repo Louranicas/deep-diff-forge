@@ -193,7 +193,7 @@ by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
 | Row | Deployment and adversary | Static or concurrent | May read | May execute | May write | Words returned | Authority | Ways out |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A patch's author; the tools that take a patch (the CLI's patch input, `review_patch`, `rank_patch`, `review_outline`, `review_hunks`, `diagnose_patch`, `verify_findings`, and the socket's and `rpc`'s patch methods) | static | the patch only; no repository and no file it names | nothing | nothing | its paths and lines, escaped for a terminal and in JSON; the text reaches a model as data | the gate flags (`--require-*`) and the judge decide; a review is evidence | defects |
-| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c). The look covers the repository's own Git directories. A checked-out submodule's own Git directory (a `.git` file or link there, or links inside it) is not looked at: a working-tree answer carries the commit id of that submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on 0.9.0 to 0.11.1 and this build). | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data, and a shared split-index file's modification time (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d |
+| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c). The look covers the repository's own Git directories in every selection (it opens and lists the directories under them, an absorbed submodule's among them) and, before a working-tree read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link at or above the gitlink's entry, named by a `.git` entry in a form it does not read, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the 67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long paths). | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data, and a shared split-index file's modification time (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d |
 | 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
 | 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
 | 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
@@ -212,11 +212,14 @@ Stated limits by row:
   not in an answer, and they can influence it. Open until Git is confined.
 - **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git
   directory and the common directory, a `.git` that is a link, and a Git directory that contains a `reftable/tables.list` entry (the enumerated layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
-  a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. The look covers the repository's
-  own Git directories. A checked-out submodule's own Git directory (a `.git` file or link there,
-  or links inside it) is not looked at: a working-tree answer carries the commit id of that
-  submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on 0.9.0
-  to 0.11.1 and this build). Before the look, the server's first Git process reads the
+  a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. The look covers the repository's own Git directories in every selection (it opens and lists
+  the directories under them, an absorbed submodule's among them) and, before a working-tree
+  read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a
+  working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed
+  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link at or above the gitlink's entry, named by a `.git` entry in a form it does not read, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole
+  index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the
+  67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long
+  paths). Before the look, the server's first Git process reads the
   repository's control files (`.git`, `HEAD`, `commondir`, `config` with its includes,
   `config.worktree`) through such a link; its answer is three directories, each checked. Layouts
   the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs`
@@ -1453,19 +1456,31 @@ says when it closed:
   the deadline (`look_inside`, tests
   `links_inside_the_git_directory_to_another_repository_are_refused`,
   `each_link_fifo_or_device_git_reads_is_refused`,
-  `what_the_look_passes_and_which_sentence_comes_first`). The look covers the repository's own
-  Git directories. A checked-out submodule's own Git directory (a `.git` file or link there, or
-  links inside it) is not looked at: a working-tree answer carries the commit id of that
-  submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on
-  0.9.0 to 0.11.1 and this build). These are the layouts enumerated (threat
+  `what_the_look_passes_and_which_sentence_comes_first`). The look covers the repository's own Git directories in every selection (it opens and lists
+  the directories under them, an absorbed submodule's among them) and, before a working-tree
+  read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a
+  working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed
+  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link at or above the gitlink's entry, named by a `.git` entry in a form it does not read, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole
+  index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the
+  67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long
+  paths). These are the layouts enumerated (threat
   table, L2b): a hard link (L2c), a path replaced after the look (L3b), files the configuration
   names outside the root (L2a) and layouts not enumerated stay open until Git is confined.
   A `repo` that does not resolve to a path under a root gets one answer whatever the cause,
   naming only the path as sent, and a repository refused for a directory Git resolved outside the
   roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1
   gave the errno and the resolved path); a `repo` with a `..` component gets the one answer
-  before anything is resolved. The top-level refusal still tells that a directory above the
-  root is a Git repository. No answer repeats Git's words: a failing Git command is named with
+  before anything is resolved. Since 0.11.2 Git looks for the repository no higher than the
+  widest root that holds the path asked for (`GIT_CEILING_DIRECTORIES` set to the directory
+  above that root, the server's own ceiling kept after it), and it is found once: every Git
+  command of the acquisition is given the Git directory and the top level that were checked
+  (`GIT_DIR`, `GIT_WORK_TREE`), and none finds the repository again from the path asked for
+  (`a_repository_is_found_once_and_no_higher_than_its_root`). A repository above the root was
+  found and refused with words that told a client the directory above the root is one; it is not
+  found now. A root whose parent directory's path holds a `:` is refused with words: Git's
+  ceiling list reads `:` as a separator, and such an entry stops nothing (measured with Git
+  2.56.1). The checked directories are paths: what stands at them when Git opens them is read
+  (threat table, L3b). No answer repeats Git's words: a failing Git command is named with
   its exit status, and a repository whose directories Git cannot name gets one sentence. An
   untracked link to a directory is refused before `git diff --no-index` is run on that entry (DDF queries the target's file type).
   The roots are an operator decision: any client of that daemon or MCP server can

@@ -90,8 +90,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   answer before anything is resolved: before, `R/../../…/etc/ssh/../../R` was read when the
   directory between exists and refused when it does not. A repository whose top level, Git
   directory or common Git directory is outside the roots is named by the path as sent and that
-  kind, no longer by the path Git resolved (the top-level refusal still tells that a directory
-  above the root is a Git repository). A Git command that fails is answered with its name, its
+  kind, no longer by the path Git resolved (a repository above the root is
+  not found at all since C2.2, below). A Git command that fails is answered with its name, its
   exit status and a fixed sentence, and a repository whose directories Git cannot name with one
   fixed sentence: Git's words were repeated, and they quoted what Git read (a value of a file
   the repository's configuration includes from outside the roots). The command line's Git
@@ -224,19 +224,50 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the look comes before the alternates test, so the sentence does not depend on a file outside
   the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries, 24 levels or the time limit
   refuses too (the deadline is checked on entry, every 1,024 entries and before the answer: the
-  look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers
-  the repository's own Git directories. A checked-out submodule's own Git directory (a `.git`
-  file or link there, or links inside it) is not looked at: a working-tree answer carries the
-  commit id of that submodule's HEAD, also where its Git directory lies outside the allowed
-  roots (measured on 0.9.0 to 0.11.1 and this build). **Changed from 0.11.1** (each measured on
+  look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers the repository's own Git directories in every selection (it opens and lists
+  the directories under them, an absorbed submodule's among them) and, before a working-tree
+  read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a
+  working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed
+  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link at or above the gitlink's entry, named by a `.git` entry in a form it does not read, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole
+  index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the
+  67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long
+  paths). **Changed from 0.11.1** (each measured on
   0.11.1, the lane's base and this build): a `git-new-workdir` checkout is refused, also when
   every link leads under the root; so is one whose Git directory contains a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"); a
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
   (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
   private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS
-  object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory): refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
+  object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory), also an absorbed submodule's `hooks` under `.git/modules`: refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
   hard link, a path replaced after the look, files the repository's configuration names outside
   the roots, and layouts the look does not enumerate.
+
+- **`review_change` looks at each submodule's Git directory before a working-tree read** (lane
+  C2, C2.8; review of part one, C2-CL-H2). A working-tree answer can carry the changed
+  submodule's HEAD, which Git reads through the submodule's own Git directory; where a `.git`
+  file or link there, or links inside it, led outside the allowed roots, the outside
+  repository's HEAD was in the answer (measured on 0.9.0 to 0.11.1). Before a working-tree read
+  the index's gitlinks are listed now (one `git ls-files --stage` of the whole index, at any
+  stage), and for each with a `.git` entry: the entry is a directory, a link, or a `.git` file
+  read exactly (a regular file of at most 4,096 bytes, `gitdir: PATH` with one optional final
+  newline, PATH with no control character and no final white space); the Git directory it names
+  must lie under a root before anything in it is opened; its `commondir`, where there is one, is
+  read the same way and must lie under a root; each is walked as the repository's own is, unless
+  it lies at or under a directory already walked. Otherwise the working-tree read is refused:
+  "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review." Answered as before: an embedded submodule
+  (its `.git` a directory under the root), an absorbed one (a `.git` file `gitdir: ../.git/modules/NAME`
+  in the exact form), a `.git` file in the exact form or a link naming a Git directory under the
+  root that holds no link, FIFO or device, reached with no link on the way to the gitlink's entry; a submodule not checked out. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. The entry and depth bounds hold per walked
+  directory and one time limit holds for the whole look, checked before each gitlink and after
+  each walk: a superproject with very many submodules is refused by the time limit, not by a
+  count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. An over-budget index listing or a failed git ls-files command returns code 3.): refused where a submodule's Git directory or its `commondir` lies outside the
+  roots, holds a symbolic link, a FIFO or a device, or cannot be looked through; where a
+  gitlink's working-tree entry is a regular file or lies under one (a submodule changed to a
+  file, not yet staged); where a gitlink's working-tree entry is a symbolic link, or lies under one, the working-tree read is refused (Git reads an entry that is a link as a type change, and one under a link as deleted; 0.11.1 answered); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's Git
+  directory's name ends in white space or is not UTF-8, or its `.git` is a link to a `.git`
+  file, and every `.git` or `commondir` form the exact reading refuses (a final space, tab or
+  `\r`, two final newlines, more than 4,096 bytes); where the index listing passes 64 MiB
+  ("Git output exceeds the 67108864-byte budget"); where `git ls-files` fails (a socket at
+  `index`), the answer names that command instead of `git diff`.
 
 - **A hook's look at a working tree runs none of the repository's filters** (lane C2, C2.3a).
   `git status`, asked whether a tree has changes that are not committed (at a stop from a linked
@@ -258,7 +289,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `.gitmodules` names them: a repository added with `git add` and no `.gitmodules`, one nested
   inside a declared submodule, and one beside a `.gitmodules` that does not name it had their
   filters run at a start, a stop, `agent check` and `agent doctor --gate` (measured on 0.11.1
-  and the lane's first build). A filter the owner's configuration defines runs, unless the
+  and the lane's first build). The submodules whose filters are switched off are the index's
+  gitlinks at any stage, so an unmerged one too: on 0.11.1, and until part one's closing, an
+  unmerged gitlink's filter ran once at a start, a stop, `agent check` and `agent doctor --gate`
+  (measured). A filter the owner's configuration defines runs, unless the
   repository's configuration (or a file it includes) carries any key of the same driver name:
   then that driver is switched off whole for these calls (measured: a repository's
   `filter.NAME.description` alone switches off the owner's `filter.NAME.clean`; so since lane
@@ -285,6 +319,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   has no stop's verdict. A save whose key lost to another hook's says "no session state or lists
   were written" (the key's helper writes and removes a file of its own first), not "nothing was
   written".
+
+- **`review_change` finds a repository once, no higher than its root** (lane C2, C2.2). Git
+  searched for the repository from the path asked for, above the allowed root too, and searched
+  again for the acquisition: a repository above the root was found and refused with words that
+  told a client that the directory above the root is a repository. Git now looks no higher than
+  the widest root that holds the path (`GIT_CEILING_DIRECTORIES`, the server's own ceiling kept
+  after it), and every Git command of the acquisition is given the checked Git directory and top
+  level. **Changed from 0.11.1:** a path below a repository that lies above the root gets the
+  answer of a directory that is no repository, and a root whose parent directory's path holds a
+  `:` is refused (Git's ceiling list cannot name it). A path replaced after the check is read as
+  before (stated).
 
 ### Documentation
 

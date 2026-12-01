@@ -96,13 +96,22 @@ fn only_repositories_inside_an_allowed_root_are_read() {
         "{}",
         escaped.message
     );
+    // (a subdirectory of a repository above the root: Git looks no higher than the root since
+    // lane C2 of 0.11.2, C2.2, and finds no repository; before, it found the one above and the
+    // refusal named its top level)
     let narrow = allowing(&[&a.0.join("sub")]);
     let above = call(
         &narrow,
         &json!({"repo": a.0.join("sub"), "selection": "staged"}),
     )
     .unwrap_err();
-    assert!(above.message.contains("top level"), "{}", above.message);
+    assert!(
+        above
+            .message
+            .contains("Git could not name the repository's directories"),
+        "{}",
+        above.message
+    );
 }
 
 /// The outline of a staged change is the CLI's `--git-staged --outline` for the same repository,
@@ -280,13 +289,16 @@ fn a_repo_that_does_not_resolve_under_a_root_gets_one_answer() {
         );
     }
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // (lane C2 of 0.11.2, C2.2: a repository above the root is not found, so the one sentence of a
+    // directory Git cannot place is said; before, "the repository's top level is outside the
+    // roots" told a client that a directory above the root is a repository)
     let narrow = allowing(&[&root.0.join("sub")]);
     let sub = root.0.join("sub");
     let above = call(&narrow, &json!({"repo": sub, "selection": "staged"})).unwrap_err();
     assert_eq!(
         above.message,
         format!(
-            "repo {}: the repository's top level is outside the roots this server may read (--allow-repo)",
+            "repo {}: Git could not name the repository's directories (not a Git repository, or Git refused or failed); Git's own words are not repeated to a client: run the command in the repository to see them (`git rev-parse --show-toplevel`)",
             sub.display()
         )
     );
@@ -1063,11 +1075,13 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     socket_at(&r.0.join(".git/index"));
     let engine = allowing(&[&r.0]);
     let failed = call(&engine, &json!({"repo": r.0, "selection": "working_tree"})).unwrap_err();
+    // (rule 4, C2.8: old, `git diff` was the first Git command to read the index; new, the
+    // listing of the index's gitlinks before a working-tree read, `git ls-files`)
     assert_eq!(
         (failed.code, failed.message.as_str()),
         (
             GIT_FAILED,
-            "`git diff` exited with status 128; Git's own words are not repeated to a client: run the command in the repository to see them"
+            "`git ls-files` exited with status 128; Git's own words are not repeated to a client: run the command in the repository to see them"
         ),
         "a socket at index"
     );
@@ -1113,17 +1127,570 @@ fn head_of(dir: &Path) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// Stated limit (review of C2 part one, C2-CL-H2; ruling 1 row 2), held as a limit test: the look
-/// covers the repository's own Git directories. A checked-out submodule's own Git directory (a
-/// `.git` file or link there, or links inside it) is not looked at: a working-tree answer carries
-/// the commit id of that submodule's HEAD, also where its Git directory lies outside the allowed
-/// roots. Three forms and the inside control; this test fails when the limit stops holding (lane
-/// C2's part two, C2.8, is to turn the three forms around and keep the control).
+/// Review of C2 part two (Vesper H1, C2P2-CL-H1; ruling 3 row 1): a submodule's Git directory
+/// placed under a `hooks` directory, with `objects` and `refs` linked to a repository outside the
+/// root. Vesper's form: the superproject's `.git/hooks/sub-git`; the outer look walks it and
+/// refuses all three selections (with C2.9's passed `hooks` the working-tree answer carried the
+/// outside HEAD). The reviewer's form 2: `sub_b/.git` names `../sub_a/.git/hooks/b`; C2.8 walks
+/// it and refuses the working-tree read; staged and range read none of it. Controls: the same
+/// layouts with real directories, answered.
 #[test]
-fn a_submodules_own_git_directory_outside_the_roots_is_not_looked_at_as_stated() {
+fn a_submodule_git_directory_under_hooks_is_walked() {
+    let outside = outside_with("hooks-sub-outside", "HOOKS_SUB_OUTSIDE_5512");
+    let outside_head = head_of(&outside.0);
+    let embed = |sup: &Path, name: &str| -> PathBuf {
+        let sub = sup.join(name);
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+        git(&sub, &["add", "f.txt"]);
+        git(&sub, &["commit", "-qm", name]);
+        git(sup, &["-c", "advice.addEmbeddedRepo=false", "add", name]);
+        git(sup, &["commit", "-qm", name]);
+        sub
+    };
+    let link_out = |git_dir: &Path| {
+        for entry in ["objects", "refs"] {
+            std::fs::remove_dir_all(git_dir.join(entry)).unwrap();
+            std::os::unix::fs::symlink(outside.0.join(".git").join(entry), git_dir.join(entry))
+                .unwrap();
+        }
+        std::fs::copy(outside.0.join(".git/HEAD"), git_dir.join("HEAD")).unwrap();
+        let _ = std::fs::remove_file(git_dir.join("packed-refs"));
+        std::os::unix::fs::symlink(
+            outside.0.join(".git/packed-refs"),
+            git_dir.join("packed-refs"),
+        )
+        .unwrap();
+    };
+    let ask = |engine: &Engine, repo: &Path, selection: &str| {
+        let mut params = json!({"repo": repo, "selection": selection, "view": "hunks"});
+        if selection == "range" {
+            params["range"] = json!("HEAD~1..HEAD");
+        }
+        call(engine, &params)
+    };
+    for link in [false, true] {
+        // Vesper's form
+        let sup = two_commits(&format!("hooks-sub-vesper-{link}"));
+        let sub = embed(&sup.0, "m");
+        let moved = sup.0.join(".git/hooks/sub-git");
+        std::fs::create_dir_all(sup.0.join(".git/hooks")).unwrap();
+        std::fs::rename(sub.join(".git"), &moved).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/hooks/sub-git\n").unwrap();
+        if link {
+            link_out(&moved);
+        }
+        let engine = allowing(&[&sup.0]);
+        for selection in ["working_tree", "staged", "range"] {
+            let answer = ask(&engine, &sup.0, selection);
+            if link {
+                let error = answer.err().unwrap_or_else(|| {
+                    panic!("Vesper's form, {selection}: a submodule Git directory under hooks was answered")
+                });
+                assert_eq!(
+                    error.message,
+                    link_refusal(&sup.0),
+                    "Vesper's form, {selection}"
+                );
+            } else {
+                answer.unwrap_or_else(|e| {
+                    panic!(
+                        "(control) Vesper's form, {selection}: refused: {}",
+                        e.message
+                    )
+                });
+            }
+        }
+        // the reviewer's form 2
+        let sup = two_commits(&format!("hooks-sub-form2-{link}"));
+        let sub_a = embed(&sup.0, "sub_a");
+        let sub_b = embed(&sup.0, "sub_b");
+        let b_dir = sub_a.join(".git/hooks/b");
+        std::fs::create_dir_all(sub_a.join(".git/hooks")).unwrap();
+        std::fs::rename(sub_b.join(".git"), &b_dir).unwrap();
+        std::fs::write(sub_b.join(".git"), "gitdir: ../sub_a/.git/hooks/b\n").unwrap();
+        if link {
+            link_out(&b_dir);
+        }
+        let engine = allowing(&[&sup.0]);
+        for selection in ["working_tree", "staged", "range"] {
+            let answer = ask(&engine, &sup.0, selection);
+            if link && selection == "working_tree" {
+                let error = answer.err().unwrap_or_else(|| {
+                    panic!(
+                        "form 2, {selection}: a submodule Git directory under hooks was answered"
+                    )
+                });
+                assert_eq!(error.message, submodule_refusal(&sup.0), "form 2");
+            } else {
+                let answer = answer.unwrap_or_else(|e| {
+                    panic!("form 2, {selection} (link {link}): refused: {}", e.message)
+                });
+                assert!(
+                    !answer.to_string().contains(&outside_head),
+                    "form 2, {selection}: the outside HEAD is in the answer"
+                );
+            }
+        }
+    }
+}
+
+/// `selection` of the repository at `repo`, served with `root` allowed, in a thread of its own:
+/// `None` when no answer came within 60 s (a read that blocks, as a FIFO's; the thread is left
+/// behind and the test fails by name).
+fn ask_within(
+    root: &Path,
+    repo: &Path,
+    selection: &str,
+) -> Option<Result<Value, deep_diff_forge_daemon::RpcError>> {
+    let (root, repo, selection) = (root.to_path_buf(), repo.to_path_buf(), selection.to_owned());
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let engine = allowing(&[&root]);
+        let mut params = json!({"repo": repo, "selection": selection, "view": "hunks"});
+        if selection == "range" {
+            params["range"] = json!("HEAD~1..HEAD");
+        }
+        let _ = send.send(call(&engine, &params));
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .ok()
+}
+
+/// A superproject under its own root with a checked-out embedded submodule `m` whose Git
+/// directory was moved to `<sup>/gd` (inside the root), and a link `<sup>/gd-out` to the Git
+/// directory of `outside`. Returns the superproject and `m`.
+fn moved_submodule(name: &str, outside: &Path) -> (Dir, PathBuf) {
+    let sup = two_commits(name);
+    let sub = sup.0.join("m");
+    std::fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    git(&sub, &["add", "f.txt"]);
+    git(&sub, &["commit", "-qm", "m"]);
+    git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+    git(&sup.0, &["commit", "-qm", "m"]);
+    std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+    std::os::unix::fs::symlink(outside.join(".git"), sup.0.join("gd-out")).unwrap();
+    (sup, sub)
+}
+
+/// Review of part two, C2P2-CL-H2 (ruling 3 row 2): a submodule's `.git` file and a `commondir`
+/// file are read exactly as Git reads them, or the working-tree read is refused. Git keeps a
+/// final space or tab as part of the path and strips only final `\n` and `\r`; a trimmed read
+/// took `gitdir: ../gd \n`, where `gd ` is a link outside, for the clean `gd`. Each form is
+/// refused (working tree; the outside HEAD in no answer; staged and range answered), beside a
+/// plain-named control (`gd-out`, outside: refused) and a clean control (answered). The long
+/// member is 5,000 bytes whose first 4,096 name the clean directory and whose whole names the
+/// outside one: a prefix read is not enough.
+#[test]
+fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
+    let outside = outside_with("exact-outside", "EXACT_OUTSIDE_7733");
+    let outside_head = head_of(&outside.0);
+    // `../gd` and five "/." to a length past 4,096, then back out to `gd-out`
+    let long = |lead: &str| {
+        let mut text = lead.to_owned();
+        while text.len() < 4100 {
+            text.push_str("/.");
+        }
+        text.push_str("/../gd-out\n");
+        assert!(text.len() > 4096 && text.len() < 5000);
+        text
+    };
+    let gitfile_forms: [(&str, String, Option<&str>); 7] = [
+        ("clean", "gitdir: ../gd\n".to_owned(), None),
+        (
+            "plain-named outside",
+            "gitdir: ../gd-out\n".to_owned(),
+            None,
+        ),
+        ("trailing space", "gitdir: ../gd \n".to_owned(), Some("gd ")),
+        ("trailing tab", "gitdir: ../gd\t\n".to_owned(), Some("gd\t")),
+        ("carriage return", "gitdir: ../gd\r\n".to_owned(), None),
+        ("two final newlines", "gitdir: ../gd\n\n".to_owned(), None),
+        ("long", long("gitdir: ../gd"), None),
+    ];
+    for (n, (form, text, link)) in gitfile_forms.iter().enumerate() {
+        let (sup, sub) = moved_submodule(&format!("exact-gitfile-{n}"), &outside.0);
+        if let Some(link) = link {
+            std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join(link)).unwrap();
+        }
+        std::fs::write(sub.join(".git"), text).unwrap();
+        exact_member(
+            &sup.0,
+            &format!(".git file, {form}"),
+            *form == "clean",
+            &outside_head,
+        );
+    }
+    // `commondir` in the submodule's own Git directory (`m/.git` a directory): `.` names that
+    // directory itself; its forms as above, the long one leading from `.`
+    let commondir_forms: [(&str, String, Option<&str>); 7] = [
+        ("clean", ".\n".to_owned(), None),
+        ("plain-named outside", "../../gd-out\n".to_owned(), None),
+        ("trailing space", ". \n".to_owned(), Some(". ")),
+        ("trailing tab", ".\t\n".to_owned(), Some(".\t")),
+        ("carriage return", ".\r\n".to_owned(), None),
+        ("two final newlines", ".\n\n".to_owned(), None),
+        (
+            "long",
+            long(".").replace("/../gd-out", "/../../gd-out"),
+            None,
+        ),
+    ];
+    for (n, (form, text, link)) in commondir_forms.iter().enumerate() {
+        let (sup, sub) = moved_submodule(&format!("exact-commondir-{n}"), &outside.0);
+        std::fs::rename(sup.0.join("gd"), sub.join(".git")).unwrap();
+        if let Some(link) = link {
+            std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git").join(link))
+                .unwrap();
+        }
+        std::fs::write(sub.join(".git/commondir"), text).unwrap();
+        exact_member(
+            &sup.0,
+            &format!("commondir, {form}"),
+            *form == "clean",
+            &outside_head,
+        );
+    }
+}
+
+/// One member of the exact-read test: the working tree answered (`clean`) or refused with the
+/// submodule sentence; staged and range answered; the outside HEAD in no answer.
+fn exact_member(sup: &Path, what: &str, clean: bool, outside_head: &str) {
+    for selection in ["working_tree", "staged", "range"] {
+        let answer = ask_within(sup, sup, selection)
+            .unwrap_or_else(|| panic!("{what}, {selection}: no answer within 60 s"));
+        if selection == "working_tree" && !clean {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("{what}: the working tree was answered"));
+            assert_eq!(error.message, submodule_refusal(sup), "{what}");
+        } else {
+            let answer =
+                answer.unwrap_or_else(|e| panic!("{what}, {selection}: refused: {}", e.message));
+            assert!(
+                !answer.to_string().contains(outside_head),
+                "{what}, {selection}: the outside HEAD is in the answer"
+            );
+        }
+    }
+}
+
+/// Review of part two, Astra A3-M6 and C2P2-CL-M1 (ruling 3 row 3): nothing under a submodule's
+/// Git directory is opened before that directory is known to lie under a root, and nothing
+/// that is not a regular file is read. A FIFO at `<m>/.git/commondir` (inside the root) had a
+/// working-tree read wait with no end; a link at `commondir` to a regular file outside; a
+/// `.git` file naming a Git directory outside the roots whose `commondir` is a FIFO (a hang would
+/// show a read outside). Each refused at once (the test's own 60 s bound, never a margin).
+#[test]
+fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_roots() {
+    let outside = outside_with("fifo-cd-outside", "FIFO_CD_OUTSIDE_8844");
+    let mkfifo = |path: &Path| {
+        let made = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success());
+    };
+    let (sup, sub) = moved_submodule("fifo-cd-inside", &outside.0);
+    std::fs::rename(sup.0.join("gd"), sub.join(".git")).unwrap();
+    mkfifo(&sub.join(".git/commondir"));
+    let error = ask_within(&sup.0, &sup.0, "working_tree")
+        .unwrap_or_else(|| panic!("a FIFO at commondir was opened: no answer within 60 s"))
+        .err()
+        .unwrap_or_else(|| panic!("a FIFO at commondir was answered"));
+    assert_eq!(
+        error.message,
+        submodule_refusal(&sup.0),
+        "a FIFO at commondir"
+    );
+
+    let (sup, sub) = moved_submodule("link-cd", &outside.0);
+    std::fs::rename(sup.0.join("gd"), sub.join(".git")).unwrap();
+    std::fs::write(outside.0.join("cd-target"), ".\n").unwrap();
+    std::os::unix::fs::symlink(outside.0.join("cd-target"), sub.join(".git/commondir")).unwrap();
+    let error = ask_within(&sup.0, &sup.0, "working_tree")
+        .unwrap_or_else(|| panic!("a link at commondir: no answer within 60 s"))
+        .err()
+        .unwrap_or_else(|| panic!("a link at commondir to a file outside was answered"));
+    assert_eq!(
+        error.message,
+        submodule_refusal(&sup.0),
+        "a link at commondir"
+    );
+
+    let far = two_commits("fifo-cd-far");
+    mkfifo(&far.0.join(".git/commondir"));
+    let (sup, sub) = moved_submodule("fifo-cd-outside-dir", &outside.0);
+    std::fs::write(
+        sub.join(".git"),
+        format!("gitdir: {}\n", far.0.join(".git").display()),
+    )
+    .unwrap();
+    let error = ask_within(&sup.0, &sup.0, "working_tree")
+        .unwrap_or_else(|| {
+            panic!("a commondir under a Git directory outside the roots was opened: no answer within 60 s")
+        })
+        .err()
+        .unwrap_or_else(|| panic!("a Git directory outside the roots was answered"));
+    assert_eq!(
+        error.message,
+        submodule_refusal(&sup.0),
+        "a Git directory outside"
+    );
+}
+
+/// A repository under its own root whose index records `count` stage-0 gitlinks on long paths
+/// (16 components of 240 bytes each), each with an empty directory checked out where it lies:
+/// `git ls-files --stage` lists about 3,900 bytes per gitlink. Built with `update-index
+/// --index-info` (Vesper's fixture, review of part two round 2, M1).
+fn many_gitlinks(name: &str, count: usize) -> Dir {
+    use std::io::Write as _;
+    let r = repo(name);
+    git(&r.0, &["commit", "-qm", "staged"]);
+    let out = Command::new("git")
+        .current_dir(&r.0)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let prefix = vec!["x".repeat(240); 16].join("/");
+    let mut records = Vec::new();
+    for n in 0..count {
+        records.extend_from_slice(format!("160000 {id}\t{prefix}/m{n:05}").as_bytes());
+        records.push(0);
+    }
+    let mut child = Command::new("git")
+        .current_dir(&r.0)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&records).unwrap();
+    assert!(child.wait().unwrap().success());
+    git(&r.0, &["commit", "-qm", "many gitlinks"]);
+    let base = r.0.join(&prefix);
+    for n in 0..count {
+        std::fs::create_dir_all(base.join(format!("m{n:05}"))).unwrap();
+    }
+    r
+}
+
+/// Review of part two round 2, Vesper M1 (ruling 4 row 1): a working-tree read lists the whole
+/// index with C2.8's `git ls-files --stage`, whose output budget is 64 MiB. 18,000 long-path
+/// gitlinks (a listing just over the budget) are refused with the budget's words; 16,000 of the
+/// same shape (under it) are answered. 0.11.1 and part one answered both.
+#[test]
+fn a_working_tree_index_listing_over_64_mib_is_refused() {
+    let under = many_gitlinks("listing-under", 16_000);
+    let engine = allowing(&[&under.0]);
+    call(
+        &engine,
+        &json!({"repo": under.0, "selection": "working_tree"}),
+    )
+    .unwrap_or_else(|e| panic!("the under-budget listing was refused: {}", e.message));
+    drop(under);
+    let over = many_gitlinks("listing-over", 18_000);
+    let engine = allowing(&[&over.0]);
+    let refused = call(
+        &engine,
+        &json!({"repo": over.0, "selection": "working_tree"}),
+    )
+    .err()
+    .unwrap_or_else(|| panic!("the over-budget listing was answered"));
+    assert!(
+        refused
+            .message
+            .contains("Git output exceeds the 67108864-byte budget"),
+        "the over-budget listing was refused for another reason: {}",
+        refused.message
+    );
+}
+
+/// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2): a gitlink whose working-tree
+/// entry is a symbolic link, or lies under one, is refused on the working-tree read before
+/// anything where the link leads is looked at. The reviewer's four targets (a repository outside;
+/// a directory with no `.git`; a directory whose `.git` file names a clean Git directory under
+/// the root; a directory with a FIFO at `.git`), a dangling link, and a link in a component above
+/// the gitlink: each refused (rounds 1 and 2 answered the second and third), no outside HEAD;
+/// staged and range answered. Control: the plain checked-out gitlink, answered.
+#[test]
+fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
+    let outside = outside_with("linkentry-outside", "LINKENTRY_OUTSIDE_3391");
+    let outside_head = head_of(&outside.0);
+    let elsewhere = Scratch::new("linkentry-targets");
+    let elsewhere = std::fs::canonicalize(elsewhere.path()).unwrap();
+    for (n, form) in [
+        "control",
+        "a repository",
+        "no `.git`",
+        "a `.git` file naming a clean directory",
+        "a FIFO at `.git`",
+        "a dangling link",
+        "a link above the gitlink",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sup = two_commits(&format!("linkentry-{n}"));
+        let parent = sup.0.join("p");
+        std::fs::create_dir(&parent).unwrap();
+        let sub = parent.join("m");
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+        git(&sub, &["add", "f.txt"]);
+        git(&sub, &["commit", "-qm", "m"]);
+        git(
+            &sup.0,
+            &["-c", "advice.addEmbeddedRepo=false", "add", "p/m"],
+        );
+        git(&sup.0, &["commit", "-qm", "m"]);
+        let target = elsewhere.join(format!("t{n}"));
+        match form {
+            "control" => {}
+            "a repository" => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&outside.0, &sub).unwrap();
+            }
+            "no `.git`" => {
+                std::fs::create_dir(&target).unwrap();
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&target, &sub).unwrap();
+            }
+            "a `.git` file naming a clean directory" => {
+                std::fs::create_dir(&target).unwrap();
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(
+                    target.join(".git"),
+                    format!("gitdir: {}\n", sup.0.join("gd").display()),
+                )
+                .unwrap();
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&target, &sub).unwrap();
+            }
+            "a FIFO at `.git`" => {
+                std::fs::create_dir(&target).unwrap();
+                let made = Command::new("mkfifo")
+                    .arg(target.join(".git"))
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&target, &sub).unwrap();
+            }
+            "a dangling link" => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(elsewhere.join("nothing-here"), &sub).unwrap();
+            }
+            _ => {
+                std::fs::rename(&parent, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &parent).unwrap();
+            }
+        }
+        for selection in ["working_tree", "staged", "range"] {
+            let answer = ask_within(&sup.0, &sup.0, selection)
+                .unwrap_or_else(|| panic!("{form}, {selection}: no answer within 60 s"));
+            if selection == "working_tree" && form != "control" {
+                let error = answer
+                    .err()
+                    .unwrap_or_else(|| panic!("{form}: a working-tree read was answered"));
+                assert_eq!(error.message, submodule_refusal(&sup.0), "{form}");
+            } else {
+                let answer = answer
+                    .unwrap_or_else(|e| panic!("{form}, {selection}: refused: {}", e.message));
+                assert!(
+                    !answer.to_string().contains(&outside_head),
+                    "{form}, {selection}: the outside HEAD is in the answer"
+                );
+            }
+        }
+    }
+}
+
+/// Ruling 4 row 4 (Astra A4-M1): a submodule Git directory that requires a separate walk and
+/// contains a `reftable/tables.list` entry refuses the working-tree review (an embedded
+/// submodule whose refs are in reftable); an absorbed submodule under an already walked
+/// directory can be answered (the same submodule's Git directory moved under the
+/// superproject's `.git/modules`, named by a `.git` file).
+#[test]
+fn a_reftable_submodule_is_refused_where_it_needs_a_walk_and_answered_where_absorbed() {
+    for absorbed in [false, true] {
+        let sup = two_commits(&format!("reftable-sub-{absorbed}"));
+        let sub = sup.0.join("m");
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q", "--ref-format=reftable"]);
+        std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+        git(&sub, &["add", "f.txt"]);
+        git(&sub, &["commit", "-qm", "m"]);
+        git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+        git(&sup.0, &["commit", "-qm", "m"]);
+        if absorbed {
+            std::fs::create_dir_all(sup.0.join(".git/modules")).unwrap();
+            std::fs::rename(sub.join(".git"), sup.0.join(".git/modules/m")).unwrap();
+            std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/m\n").unwrap();
+        }
+        let engine = allowing(&[&sup.0]);
+        let answer = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree"}),
+        );
+        if absorbed {
+            answer.unwrap_or_else(|e| {
+                panic!("an absorbed reftable submodule was refused: {}", e.message)
+            });
+        } else {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("an embedded reftable submodule was answered"));
+            assert_eq!(error.message, submodule_refusal(&sup.0));
+        }
+    }
+}
+
+/// What `review.change` says of a repository with a submodule whose Git directory it could not
+/// verify (lane C2 of 0.11.2, C2.8; rule 4, review of part two, ruling 3 row 4: old "a
+/// checked-out submodule's Git directory lies outside the allowed roots, holds a symbolic link, a
+/// FIFO or a device, or could not be looked through within this server's bounds, and a
+/// working-tree read would read through it", which claimed what the code had not established;
+/// rule 4 again, ruling 4 row 4: old "this server could not verify a submodule's Git directory, so
+/// it does not read the working tree: the directory must lie under the allowed roots, …", whose
+/// reftable rule was not general).
+fn submodule_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review.",
+        sent.display()
+    )
+}
+
+/// Lane C2 of 0.11.2, C2.8 (review of C2 part one, C2-CL-H2; ruling 1 row 2): a working-tree
+/// read carried the commit id of a checked-out submodule's HEAD, read through the submodule's
+/// own Git directory, also where that lay outside the allowed roots (0.9.0 to 0.11.1 and part one,
+/// measured; part one's limit test held it). Now each checked-out submodule's Git directory is
+/// looked at first: outside the roots (a gitfile, a link) or holding links (inner links to an
+/// outside store) the working-tree read is refused with one sentence and no outside byte; staged
+/// and range reads, which read none of it, are answered as before. Inside members answered with
+/// the submodule's HEAD as on 0.11.1: absorbed (`git submodule add`), embedded, a gitfile and a
+/// link to a Git directory under the root; a gitlink not checked out; a FIFO at `.git` refused.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per layout, each read with all three selections"
+)]
+fn a_submodules_own_git_directory_is_looked_at_before_a_working_tree_read() {
     let outside = outside_with("gitlink-outside", "GITLINK_OUTSIDE_4411");
     let outside_head = head_of(&outside.0);
-    for form in ["inside", "gitfile", "link", "inner links"] {
+    for form in [
+        "embedded",
+        "absorbed",
+        "gitfile inside",
+        "link inside",
+        "not checked out",
+        "gitfile",
+        "link",
+        "inner links",
+        "fifo",
+    ] {
         let sup = two_commits(&format!("gitlink-{}", form.replace(' ', "-")));
         let sub = sup.0.join("m");
         std::fs::create_dir(&sub).unwrap();
@@ -1133,11 +1700,40 @@ fn a_submodules_own_git_directory_outside_the_roots_is_not_looked_at_as_stated()
         git(&sub, &["commit", "-qm", "m"]);
         git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
         git(&sup.0, &["commit", "-qm", "gitlink"]);
+        // (the inside forms: a Git directory under the root, the second repository at the root)
+        let inside = sup.0.join("inside");
         let marker = match form {
-            "inside" => {
+            "embedded" => {
                 std::fs::write(sub.join("f.txt"), "g\n").unwrap();
                 git(&sub, &["commit", "-qam", "m2"]);
-                head_of(&sub)
+                Some(head_of(&sub))
+            }
+            "absorbed" => {
+                // (as `git submodule absorbgitdirs` leaves it: the Git directory under the
+                // superproject's `.git/modules`, named by a gitfile)
+                std::fs::create_dir_all(sup.0.join(".git/modules")).unwrap();
+                std::fs::rename(sub.join(".git"), sup.0.join(".git/modules/m")).unwrap();
+                std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/m\n").unwrap();
+                std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+                git(&sub, &["commit", "-qam", "m2"]);
+                Some(head_of(&sub))
+            }
+            "gitfile inside" | "link inside" => {
+                std::fs::rename(sub.join(".git"), &inside).unwrap();
+                if form == "link inside" {
+                    std::os::unix::fs::symlink(&inside, sub.join(".git")).unwrap();
+                } else {
+                    std::fs::write(sub.join(".git"), format!("gitdir: {}\n", inside.display()))
+                        .unwrap();
+                }
+                std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+                git(&sub, &["commit", "-qam", "m2"]);
+                Some(head_of(&sub))
+            }
+            "not checked out" => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::fs::create_dir(&sub).unwrap();
+                None
             }
             "gitfile" => {
                 std::fs::remove_dir_all(sub.join(".git")).unwrap();
@@ -1146,14 +1742,14 @@ fn a_submodules_own_git_directory_outside_the_roots_is_not_looked_at_as_stated()
                     format!("gitdir: {}\n", outside.0.join(".git").display()),
                 )
                 .unwrap();
-                outside_head.clone()
+                None
             }
             "link" => {
                 std::fs::remove_dir_all(sub.join(".git")).unwrap();
                 std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git")).unwrap();
-                outside_head.clone()
+                None
             }
-            _ => {
+            "inner links" => {
                 for entry in ["objects", "refs"] {
                     std::fs::remove_dir_all(sub.join(".git").join(entry)).unwrap();
                     std::os::unix::fs::symlink(
@@ -1163,19 +1759,52 @@ fn a_submodules_own_git_directory_outside_the_roots_is_not_looked_at_as_stated()
                     .unwrap();
                 }
                 std::fs::copy(outside.0.join(".git/HEAD"), sub.join(".git/HEAD")).unwrap();
-                outside_head.clone()
+                None
+            }
+            _ => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                let made = Command::new("mkfifo")
+                    .arg(sub.join(".git"))
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                None
             }
         };
         let engine = allowing(&[&sup.0]);
-        let answer = call(
-            &engine,
-            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
-        )
-        .unwrap_or_else(|e| panic!("{form}: refused: {}", e.message));
-        assert!(
-            answer.to_string().contains(&marker),
-            "{form}: the limit no longer holds: the answer does not carry the submodule's HEAD"
-        );
+        let ask = |selection: &str| {
+            let mut params = json!({"repo": sup.0, "selection": selection, "view": "hunks"});
+            if selection == "range" {
+                params["range"] = json!("HEAD~1..HEAD");
+            }
+            call(&engine, &params)
+        };
+        let refused = matches!(form, "gitfile" | "link" | "inner links" | "fifo");
+        let worktree = ask("working_tree");
+        if refused {
+            let error = worktree
+                .err()
+                .unwrap_or_else(|| panic!("{form}: a working-tree read was answered"));
+            assert_eq!(error.message, submodule_refusal(&sup.0), "{form}");
+            assert!(!error.message.contains(&outside_head), "{form}");
+        } else {
+            let answer = worktree.unwrap_or_else(|e| panic!("{form}: refused: {}", e.message));
+            if let Some(marker) = &marker {
+                assert!(
+                    answer.to_string().contains(marker.as_str()),
+                    "{form}: the submodule's HEAD is not in the answer as on 0.11.1"
+                );
+            }
+        }
+        for selection in ["staged", "range"] {
+            let answer = ask(selection).unwrap_or_else(|e| {
+                panic!("{form}: a {selection} read was refused: {}", e.message)
+            });
+            assert!(
+                !answer.to_string().contains(&outside_head),
+                "{form}: a {selection} read carried the outside HEAD"
+            );
+        }
     }
 }
 
@@ -1240,10 +1869,13 @@ fn a_path_replaced_after_the_look_is_read_as_stated() {
     let bin = Scratch::new("limit-git");
     let parked = swapped.0.with_extension("parked");
     let wrapper = bin.join("git");
+    // (the swap is made when the acquisition's first Git command, its filter listing, has
+    // answered: since lane C2 of 0.11.2, C2.2, no command of the acquisition finds the
+    // repository again, and every one is given the checked Git directory and top level as paths)
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\n[ -n \"$SWAP\" ] && case \" $* \" in\n  *\" rev-parse --show-toplevel \") {real} \"$@\"; rc=$?; mv {inside} {parked} && ln -s {outside} {inside}; exit $rc;;\n  *\" --no-index \"*|*\" --text \"*) ;;\n  *\" diff \"*\"--raw\"*) {real} \"$@\"; rc=$?; rm {inside} && mv {parked} {inside}; exit $rc;;\nesac\nexec {real} \"$@\"\n",
+            "#!/bin/sh\n[ -n \"$SWAP\" ] && [ ! -L {inside} ] && case \" $* \" in\n  *\" config --list \"*) {real} \"$@\"; rc=$?; mv {inside} {parked} && ln -s {outside} {inside}; exit $rc;;\n  *\" --no-index \"*|*\" --text \"*) ;;\n  *\" diff \"*\"--raw\"*) {real} \"$@\"; rc=$?; rm {inside} && mv {parked} {inside}; exit $rc;;\nesac\nexec {real} \"$@\"\n",
             real = real.trim(),
             inside = swapped.0.display(),
             parked = parked.display(),
@@ -1329,5 +1961,203 @@ fn an_untracked_hard_link_to_a_file_outside_the_roots_is_read_as_stated() {
     assert!(
         !text_of("pointer.txt").contains(marker) && text_of("pointer.txt").contains("far.txt"),
         "(control) an untracked symbolic link was read through: {answer}"
+    );
+}
+
+/// One `review_change` through `mcp` with a `git` first in `PATH` that logs every call, the
+/// answer and the number of the calls that find a repository (`rev-parse` asked for the top
+/// level, the Git directory or the common directory).
+fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize, usize) {
+    use std::io::Write as _;
+    let bin = Scratch::new(&format!("discovery-{name}"));
+    let log = bin.join("calls.log");
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"GIT_DIR=${{GIT_DIR-unset}}\" \"$*\" >> {log}\nexec {real} \"$@\"\n",
+            log = log.display(),
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut args = vec!["mcp".to_owned()];
+    for root in roots {
+        args.extend(["--allow-repo".to_owned(), root.display().to_string()]);
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(&args)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for line in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": {"repo": repo, "selection": "working_tree"}}}),
+    ] {
+        writeln!(input, "{line}").unwrap();
+    }
+    drop(input);
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let answer: Value = serde_json::from_str(out.lines().nth(1).unwrap()).unwrap();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let found = calls
+        .lines()
+        .filter(|call| {
+            call.contains("rev-parse")
+                && ["--show-toplevel", "--absolute-git-dir", "--git-common-dir"]
+                    .iter()
+                    .any(|asked| call.contains(asked))
+        })
+        .count();
+    // (the calls after the finding call that run without the checked Git directory: review of
+    // part two, ruling 3 row 9. Q9 detects removal of both pins through the missing GIT_DIR.)
+    let unpinned = calls
+        .lines()
+        .skip_while(|call| !call.contains("rev-parse"))
+        .skip(1)
+        .filter(|call| call.starts_with("GIT_DIR=unset "))
+        .count();
+    (answer["result"].clone(), found, unpinned)
+}
+
+/// Lane C2 of 0.11.2, C2.2: Git finds the repository once per request, no higher than the
+/// widest root that holds the path, and every Git command of the acquisition is given the
+/// checked Git directory and top level (none finds the repository again): a repository at the
+/// root, a subdirectory of one, nested roots, a Git directory made apart under the root, a
+/// linked working tree, an absorbed submodule and a root of `/` are each answered with one
+/// finding call. A root whose parent directory holds a `:` (which Git's ceiling list reads as a
+/// separator) is refused with words; a root whose own name holds one is read.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one member per layout, each counted")]
+fn a_repository_is_found_once_and_no_higher_than_its_root() {
+    let base = Scratch::new("discovery-layouts");
+    let base = std::fs::canonicalize(base.path()).unwrap();
+    let made = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("sub/f.txt"), "f\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "f"]);
+        std::fs::write(dir.join("sub/f.txt"), "f\ng\n").unwrap();
+    };
+    let at_root = base.join("at-root");
+    made(&at_root);
+    let apart = base.join("apart");
+    std::fs::create_dir(&apart).unwrap();
+    git(
+        &apart,
+        &[
+            "init",
+            "-q",
+            &format!("--separate-git-dir={}", base.join("apart.git").display()),
+        ],
+    );
+    std::fs::write(apart.join("a.txt"), "a\n").unwrap();
+    git(&apart, &["add", "."]);
+    git(&apart, &["commit", "-qm", "a"]);
+    std::fs::write(apart.join("a.txt"), "a\nb\n").unwrap();
+    let linked = base.join("linked");
+    git(
+        &at_root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(linked.join("sub/f.txt"), "f\nlinked\n").unwrap();
+    let sup = base.join("super");
+    made(&sup);
+    git(
+        &sup,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            at_root.to_str().unwrap(),
+            "mod",
+        ],
+    );
+    std::fs::write(sup.join("mod/sub/f.txt"), "f\nin the submodule\n").unwrap();
+    let root_slash = Path::new("/");
+    let cases: [(&str, Vec<&Path>, PathBuf); 8] = [
+        ("a repository at the root", vec![&at_root], at_root.clone()),
+        (
+            "a subdirectory of a repository at the root",
+            vec![&at_root],
+            at_root.join("sub"),
+        ),
+        ("nested roots", vec![&base, &at_root], at_root.join("sub")),
+        ("a Git directory made apart", vec![&base], apart.clone()),
+        ("a linked working tree", vec![&base], linked.clone()),
+        ("an absorbed submodule", vec![&base], sup.join("mod")),
+        ("a submodule's superproject", vec![&base], sup.clone()),
+        ("a root of /", vec![root_slash], at_root.join("sub")),
+    ];
+    for (n, (what, roots, repo)) in cases.into_iter().enumerate() {
+        let (answer, found, unpinned) = served_and_counted(&roots, &repo, &format!("case-{n}"));
+        assert_eq!(answer["isError"], false, "{what}: {answer}");
+        assert_eq!(
+            found, 1,
+            "{what}: the repository was found {found} times in one request"
+        );
+        assert_eq!(
+            unpinned, 0,
+            "{what}: {unpinned} Git calls of the acquisition ran without the checked GIT_DIR"
+        );
+    }
+    let colon = base.join("a:b");
+    let under = colon.join("root");
+    made(&under);
+    let (answer, found, _) = served_and_counted(&[&under], &under, "colon-above");
+    assert_eq!(
+        answer["isError"], true,
+        "a root below a `:` was read: {answer}"
+    );
+    assert!(
+        answer
+            .to_string()
+            .contains("which Git's ceiling list (GIT_CEILING_DIRECTORIES) cannot name"),
+        "{answer}"
+    );
+    assert_eq!(
+        found, 0,
+        "Git was asked about a root it cannot be kept under"
+    );
+    let named = base.join("c:d");
+    made(&named);
+    let (answer, _, _) = served_and_counted(&[&named], &named, "colon-named");
+    assert_eq!(
+        answer["isError"], false,
+        "a root whose own name holds a `:`: {answer}"
     );
 }
