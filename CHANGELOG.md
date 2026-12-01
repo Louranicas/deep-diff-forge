@@ -143,8 +143,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   repository's history, for a range and a working-tree selection (measured on 0.11.1). Before the
   first Git command that reads content, the server now looks at the repository's directories by
   `lstat`, following no link, and refuses a symbolic link, a FIFO or a device anywhere under the
-  Git directory and the common directory (`hooks` directly under them excepted: this server's
-  Git reads no hook), a `.git` that is a link, and a `reftable` ref storage (a directory
+  Git directory and the common directory, a `.git` that is a link, and a `reftable` ref storage (a directory
   `reftable` with Git's `tables.list`), each with one sentence that names only the path as sent;
   the look comes before the alternates test, so the sentence does not depend on a file outside
   the roots. A socket is let through: it cannot be opened as a file, and Git's file-system
@@ -161,7 +160,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
   (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
   private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS
-  object store under `.git/lfs` counts). Still open, and stated (`SECURITY.md`, threat table): a
+  object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory): refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
   hard link, a path replaced after the look, files the repository's configuration names outside
   the roots, and layouts the look does not enumerate.
 

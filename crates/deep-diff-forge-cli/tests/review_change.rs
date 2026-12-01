@@ -578,6 +578,45 @@ fn links_inside_the_git_directory_to_another_repository_are_refused() {
         );
         assert!(!refused.message.contains(marker));
     }
+    // X1 (review of C2 round 2, C2-CL-R2-H1; closing ruling row 1): the common directory under
+    // `.git/hooks/c` by `commondir`, its `objects` and `refs` links to the repository outside.
+    // Round 2 passed `hooks` by name and so skipped the whole common directory: the outside
+    // history was in the range and working-tree answers again. Control: real directories there.
+    for link in [false, true] {
+        let x1 = two_commits(&format!("x1-{link}"));
+        let git_dir = x1.0.join(".git");
+        let common = git_dir.join("hooks/c");
+        std::fs::remove_dir_all(git_dir.join("hooks")).unwrap();
+        std::fs::create_dir_all(&common).unwrap();
+        for entry in std::fs::read_dir(&git_dir).unwrap().filter_map(Result::ok) {
+            let name = entry.file_name();
+            if !["HEAD", "index", "hooks"].contains(&name.to_str().unwrap()) {
+                std::fs::rename(entry.path(), common.join(&name)).unwrap();
+            }
+        }
+        std::fs::write(git_dir.join("commondir"), "hooks/c\n").unwrap();
+        if link {
+            for rel in ["objects", "refs"] {
+                std::fs::remove_dir_all(common.join(rel)).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git").join(rel), common.join(rel))
+                    .unwrap();
+            }
+            let _ = std::fs::remove_file(common.join("packed-refs"));
+        }
+        let engine = allowing(&[&x1.0]);
+        for (n, answer) in every_selection(&engine, &x1.0).into_iter().enumerate() {
+            if link {
+                let refused = answer.err().unwrap_or_else(|| {
+                    panic!("X1 selection {n}: a common directory under hooks was followed and answered")
+                });
+                assert_eq!(refused.message, link_refusal(&x1.0), "X1 selection {n}");
+            } else {
+                answer.unwrap_or_else(|e| {
+                    panic!("X1 (control) selection {n} was refused: {}", e.message)
+                });
+            }
+        }
+    }
 }
 
 /// Lane C2 of 0.11.2, C2.1, the members of the adversary's pre-brief: each entry Git reads under
@@ -917,8 +956,9 @@ fn socket_at(path: &Path) {
 /// Review of C2 part one, ruling 1: what the look passes. Row 6 (Astra M1): a files-backend
 /// repository with a regular file, or an empty directory, named `reftable` in its Git directory
 /// is read, as 0.11.1 reads it (only a directory with Git's `tables.list` is the reftable
-/// storage). Row 7 (C2-CL-L2): `hooks` as a link to a directory outside the roots, and links
-/// inside a real `hooks`, are read and no hook runs (every Git call has `core.hooksPath=/dev/null`).
+/// storage). `hooks` as a link to a directory outside the roots, and links inside a real
+/// `hooks`, are refused with the link sentence (round 2 answered them; the closing ruling took
+/// that exemption out), and no hook runs.
 /// Row 3 (Vesper M1): a socket is let through: at `index` Git fails and the answer is Git's
 /// failure in DDF's words, no outside byte; elsewhere the repository is read. Row 13
 /// (C2-CL-L1): `objects` as a link outside gets the link sentence whether or not the store it
@@ -957,11 +997,24 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     answered("an empty directory named reftable", &|r| {
         std::fs::create_dir(r.join(".git/reftable")).unwrap();
     });
-    answered("hooks as a link outside the roots", &|r| {
+    // (closing ruling row 1; rule 4: round 2 answered these two, by its `hooks` exemption, now
+    // taken out; 0.11.1 answered them, round 1 refused them, as now)
+    let refused = |what: &str, layout: &dyn Fn(&Path)| {
+        let r = two_commits(&format!("refused-{}", what.replace(' ', "-")));
+        layout(&r.0);
+        let engine = allowing(&[&r.0]);
+        for (n, answer) in every_selection(&engine, &r.0).into_iter().enumerate() {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("{what}: selection {n} was answered"));
+            assert_eq!(error.message, link_refusal(&r.0), "{what}: selection {n}");
+        }
+    };
+    refused("hooks as a link outside the roots", &|r| {
         let _ = std::fs::remove_dir_all(r.join(".git/hooks"));
         std::os::unix::fs::symlink(&outside, r.join(".git/hooks")).unwrap();
     });
-    answered("links inside hooks", &|r| {
+    refused("links inside hooks", &|r| {
         std::fs::create_dir_all(r.join(".git/hooks")).unwrap();
         std::os::unix::fs::symlink(outside.join("pre-commit"), r.join(".git/hooks/pre-commit"))
             .unwrap();

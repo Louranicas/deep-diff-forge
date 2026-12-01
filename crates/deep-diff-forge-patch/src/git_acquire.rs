@@ -780,8 +780,7 @@ pub const LOOK_DEPTH: usize = 24;
 /// Look, by `lstat` and never through a link, at what Git reads of a repository before it reads
 /// content: the working tree's `.git` (a directory or a file, never a link), and every entry
 /// under the Git directory and the common directory, each a directory, a regular file or a
-/// socket (no symbolic link, FIFO or device; `hooks` directly under a Git directory is passed
-/// whatever stands there, since no DDF Git call runs a hook). A `reftable` directory with Git's
+/// socket (no symbolic link, FIFO or device; nothing is passed by name). A `reftable` directory with Git's
 /// `tables.list` refuses the repository: its storage is not looked into. Within
 /// [`LOOK_ENTRIES`], [`LOOK_DEPTH`] and the options' time limit, the deadline checked on entry,
 /// every 1,024 entries and before the answer (one file-system call can outlast it); past one of
@@ -871,13 +870,9 @@ impl Look {
         }
         for entry in std::fs::read_dir(dir).map_err(|_| Indirection::Unlooked)? {
             let entry = entry.map_err(|_| Indirection::Unlooked)?;
-            // `hooks` directly under a Git directory, whatever stands there: every DDF Git call
-            // runs with `core.hooksPath=/dev/null`, so Git reads nothing there (measured: a link
-            // there leading outside the roots gave no outside byte and ran no hook on 0.11.1,
-            // the base and part one; review of C2 part one, C2-CL-L2). Nothing else is passed.
-            if depth == 0 && entry.file_name() == "hooks" {
-                continue;
-            }
+            // (nothing is passed by name: round 2 passed `hooks` at the top, and a common
+            // directory set under `hooks` by `commondir` was skipped whole, its links to another
+            // repository followed; review of C2 round 2, C2-CL-R2-H1, closing ruling row 1)
             self.left = self.left.checked_sub(1).ok_or(Indirection::Unlooked)?;
             // (the clock is read once every 1,024 entries; `deadline_after` is its one door)
             if self.left.is_multiple_of(1024)
@@ -1733,10 +1728,12 @@ mod runner_tests {
 
     /// Review of C2 part one, Astra M3 (ruling 1 row 9): a look past its deadline refuses
     /// whatever the number of entries; it was read only every 1,024 entries, and a small Git
-    /// directory with an expired deadline was passed. `hooks` directly under a Git directory is
-    /// passed whatever stands there (row 7), and only there.
+    /// directory with an expired deadline was passed. A link at `hooks` is refused as any other
+    /// (closing ruling row 1; rule 4: this test was
+    /// `a_look_past_its_deadline_refuses_however_small_and_hooks_are_passed`, which held round 2's
+    /// exemption: a link at `hooks` passed).
     #[test]
-    fn a_look_past_its_deadline_refuses_however_small_and_hooks_are_passed() {
+    fn a_look_past_its_deadline_refuses_however_small_and_a_link_at_hooks_is_refused() {
         let (_dir, dirs) = layout("deadline");
         let spent = deadline_after(std::time::Duration::ZERO);
         assert_eq!(
@@ -1752,14 +1749,8 @@ mod runner_tests {
         std::os::unix::fs::symlink("/", dirs.git_dir.join("hooks")).unwrap();
         assert_eq!(
             look_within(&dirs, ample(), LOOK_ENTRIES, 4),
-            Ok(()),
-            "a link at hooks was refused"
-        );
-        std::os::unix::fs::symlink("/", dirs.git_dir.join("refs/hooks")).unwrap();
-        assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
             Err(Indirection::Link),
-            "a link named hooks deeper down was passed"
+            "a link at hooks was passed"
         );
     }
 

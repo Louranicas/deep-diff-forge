@@ -211,8 +211,7 @@ Stated limits by row:
   `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are
   not in an answer, and they can influence it. Open until Git is confined.
 - **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git
-  directory and the common directory (`hooks` directly under them excepted, where this server's
-  Git reads nothing), a `.git` that is a link, and a `reftable` ref storage (the enumerated
+  directory and the common directory, a `.git` that is a link, and a `reftable` ref storage (the enumerated
   layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
   a file, and Git's file-system monitor is switched off (measured: a socket at `index` makes Git
   fail with its own status; a socket elsewhere changes nothing). The look covers the repository's
@@ -1446,9 +1445,7 @@ says when it closed:
   Since 0.11.2, before the first Git command that reads content, the server looks at the
   repository's directories by `lstat`, following no link: the working tree's `.git` must be a
   directory or a file, and every entry under the Git directory and the common directory a
-  directory, a regular file or a socket; `hooks` directly under them is passed whatever stands
-  there, since every Git call of the server runs with `core.hooksPath=/dev/null` (measured: a
-  link there leading outside the roots gave no outside byte and ran no hook). A symbolic link, a
+  directory, a regular file or a socket; nothing is passed by name. A symbolic link, a
   FIFO or a device there (as `git-new-workdir` makes, also when every link leads under the
   root), and a `reftable` ref storage (a directory `reftable` holding Git's `tables.list`; a
   regular file or an empty directory of that name is an entry like any other), refuse the
