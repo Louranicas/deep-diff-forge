@@ -37,6 +37,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (four of its six: `Files … differ` as text, a bare header's name, `new mode` after `new file
   mode`, a binary marker's carriage return) fails on at least two of them;
   `DDF_GATE_FULL=1` runs seeds 1 to 64, and the test step's `skipped:` names the 56 it left out.
+  The graph crate is optimized in debug builds (`opt-level = 2`, overflow checks on): its tests
+  as the gate runs them took 221 s and take 29 s; its scan-cost tests now judge the optimized
+  scan, as the release binary runs it.
 
 ### Security
 
