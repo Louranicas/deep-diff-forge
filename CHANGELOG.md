@@ -125,36 +125,51 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   change for staged reads and untracked listings too. The setting that stops it, `diff.autoRefreshIndex=false`,
   also makes such a file a raw record with no patch block, which the pairing refuses, so it is
   not used; the documents that said nothing is written now say this.
-- **`agent check --require-pass` no longer passes what a stop of the session can block** (lane C3).
-  Its exit 0 now means that a stop of this session on this state would let every unit through.
-  Where the check's answer is not the stop's whole answer (`stop.whole_answer` false: no
+- **`agent check --require-pass` refuses a pass the check cannot tie to a stop of the session**
+  (lane C3). Exit 0 now means that at least one unit was judged, every unit passed, and the check
+  found none of the differences it tracks between itself and a stop of that session. It is not a
+  promise of what the next stop decides: a stop's time, a judge whose verdict changes, a change
+  between the check and the stop, the directory the stop runs in, and causes the check does not
+  track remain (among them whether a stop can create a project lock that is not there, a listing
+  of commits or of linked working trees that fails and is read as none, a Stop hook other than
+  the first in the form `agent setup --hooks` prints, and the stop's directory). A check whose
+  units all pass exits 7, `require_pass_not_pass`, where it finds such a difference: no
   `--session`, `--base`, a `--range` that leaves a commit of the session out, a session whose list
   of commits cannot be read, commits the project's ledger has no verdict for, an accepted policy
   that differs from the one at the session's base or cannot be read, linked working trees, a
   judge, policy or ranker directory that is not the registered Stop hook's, a Stop hook that runs
-  another program, or none registered), a check whose units all pass exits 7,
-  `require_pass_not_pass`: "refused: N of N units passed here, but this is not the stop's whole
-  answer: a stop of this session judges otherwise in K way(s), named in stop.differences, so it
-  can still block, hold or leave a unit UNJUDGED". 0.11.1 exited 0 there; measured on 0.11.1: a
-  session commit with a secret that the stop blocks under the project's accepted policy passed,
-  and without a session `--range` read the policy at `HEAD`, which the branch under review can
-  loosen. **Changed behaviour:** every such check now exits 7, among them every `--require-pass`
-  without `--session` (the CI form `--range origin/main..HEAD` included: a CI gate on what stops
-  decided is `agent verify-branch BASE..HEAD`; `agent check` without a session is advice). Two
-  causes the check did not see before are now among its differences: a project lock no stop can
-  take (its name a directory, a link, a FIFO, or a file a stop cannot open or lock: the stop is
-  UNJUDGED; the check uses the look of `agent doctor --gate`, which makes nothing), and a commit
-  that an earlier stop of the session answered with a hold, a fail or a final UNJUDGED while the
-  check now passes it (measured after a looser policy was accepted: the stop said FAIL STANDS). A
-  commit an earlier stop passed is unchanged. Among the newly refused, three where the stop lets
-  the change through: the CI form above over a passing range, a project with a clean linked
-  working tree, and a recorded pass after a stricter policy was accepted.
-- **`agent check` says that the first stop blocks for a cause a stop holds once** (lane C3, part
-  2): paths marked skip-worktree, a file a stop cannot read, and a hold whose only cause is a label
-  the judge does not know, which the check answers UNJUDGED or HOLD, now come with the line "The
-  stop may differ: a cause that cannot pass as it is (…) blocks the first stop of a turn that meets
-  it, at most three stops of the session, and is then UNJUDGED, or HOLD for the label", as a
-  failure does. `--require-pass` exited 7 for them before and still does.
+  another program or none registered, a project lock a stop cannot take (its name a directory, a
+  link, a FIFO, or a file it cannot open or lock) or that another process holds when the check
+  looks, a session state a stop cannot use (the state directory's name is a link, or the hooks'
+  key is not a usable key), a commit an earlier stop of the session answered with a hold, a fail,
+  a final UNJUDGED or no verdict yet, and a commit at the edge of a shallow clone. The reason
+  reads "refused: N of N units passed here, but the check could not establish that a stop of this
+  session judges the same, for K reason(s), listed in stop.differences". 0.11.1 exited 0 there;
+  measured on 0.11.1: a session commit with a secret that the stop blocks under the project's
+  accepted policy passed, and without a session `--range` read the policy at `HEAD`, which the
+  branch under review can loosen. Without `--require-pass` the exit and the units are as before;
+  the causes added in this release (recognised lock faults and a held lock, a state a stop cannot
+  use, recorded answers that are not a pass, the shallow edge) can change `stop.whole_answer` from
+  true to false and add a line to `stop.differences`. A registered Stop hook that names this
+  binary through a link or another spelling is compared by its canonical path and is no longer
+  taken for another program (the base refused it). **Changed behaviour:** every such check now
+  exits 7, among them every `--require-pass` without `--session` (the CI form `--range
+  origin/main..HEAD` included: a CI gate on what stops decided is `agent verify-branch
+  BASE..HEAD`; `agent check` without a session is advice). Among the newly refused: a partial
+  session range although the omitted commits pass; a hook registered in another form than `agent
+  setup --hooks` prints; a judge given by another spelling of the registered path; a commit with
+  no verdict yet whose next stop would ask again. Two of the new refusals are avoidable and left
+  to the lane that judges through the stop's own code (ST5): a project with a clean linked working
+  tree, and a commit an earlier stop passed after a stricter policy was accepted.
+- **`agent check` says how a cause a stop holds once blocks** (lane C3, part 2): for a cause in the
+  working tree (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a
+  label the judge does not know), which the check answers UNJUDGED or HOLD, "The stop may differ: a
+  cause in the working tree that cannot pass as it is (…) blocks the first stop that meets it; a
+  later turn's first stop blocks again only when the cause's state has changed, at most three
+  stops of the session; otherwise it is UNJUDGED, or HOLD for the label"; for a commit held only
+  for such a label, "a commit held only for a label the judge does not know blocks the stop that
+  first judges it, and each further such commit can block a later stop". `--require-pass` exited
+  7 for them before and still does.
 
 ## [0.11.1] - 2026-11-30
 
