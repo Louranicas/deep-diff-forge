@@ -33,7 +33,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the receipt and counted apart in a new line before `steps failed:`, which keeps its form. The
   generated differential runs 8 fixed seeds per commit (`scripts/test_step.sh`; 10.8 s against
   51 to 70 s for seeds 1 to 64 here): every seed the repository records as a first failure (8,
-  10, 16, 24) and four more, so that each parser plant of lane S3a fails on at least two of them;
+  10, 16, 24) and four more, so that each parser plant of lane S3a that fails on particular seeds
+  (four of its six: `Files … differ` as text, a bare header's name, `new mode` after `new file
+  mode`, a binary marker's carriage return) fails on at least two of them;
   `DDF_GATE_FULL=1` runs seeds 1 to 64, and the test step's `skipped:` names the 56 it left out.
 
 ### Security

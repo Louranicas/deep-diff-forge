@@ -34,10 +34,11 @@ use support::{Repo, Tree, agree, regular, reviewed_tree};
 /// The seeds the gate runs on every commit, and the patches made from each. Seed `s` runs on
 /// thread `s % THREADS` (odd threads: SHA-256 repositories). 8, 10, 16 and 24 are every seed the
 /// repository records as the first failure of a planted parser change (0.10.0's notes); 11, 13,
-/// 23 and 41, on the SHA-256 threads, give each parser plant of lane S3a a second seed, measured on
-/// seeds 1 to 64 at `608f15b0`: `Files … differ` as text (13, 24), a bare header's name carried
-/// over (all 64), `new mode` after `new file mode` (2, 11, 41, 56), a binary marker's carriage
-/// return (4, 8, 23, 28, 35, 40, 42). Seeds 1 to 64 run at the release.
+/// 23 and 41, on the SHA-256 threads, give each parser plant of lane S3a that fails on particular
+/// seeds a second one, measured on seeds 1 to 64 at `608f15b0`: `Files … differ` as text (13,
+/// 24), a bare header's name carried over (all 64), `new mode` after `new file mode` (2, 11, 41,
+/// 56), a binary marker's carriage return (4, 8, 23, 28, 35, 40, 42). Seeds 1 to 64 run at the
+/// release.
 const SEEDS: [u64; 8] = [8, 10, 11, 13, 16, 23, 24, 41];
 const PER_SEED: usize = 375;
 /// Threads, each with its own repository.
