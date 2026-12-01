@@ -903,6 +903,17 @@ fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
     );
 }
 
+/// A socket at `path`: bound in a scratch directory of a short name and moved there, since a
+/// socket's path must fit `sun_path` (107 bytes on Linux, 103 on macOS) and a scratch path under
+/// the gate's temp dir did not (the gate of round 2: "path must be shorter than SUN_LEN"). The
+/// file stays a socket after its listener is gone.
+fn socket_at(path: &Path) {
+    let short = Scratch::new("sk");
+    let bound = short.join("s");
+    drop(std::os::unix::net::UnixListener::bind(&bound).unwrap());
+    std::fs::rename(&bound, path).unwrap();
+}
+
 /// Review of C2 part one, ruling 1: what the look passes. Row 6 (Astra M1): a files-backend
 /// repository with a regular file, or an empty directory, named `reftable` in its Git directory
 /// is read, as 0.11.1 reads it (only a directory with Git's `tables.list` is the reftable
@@ -958,13 +969,10 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
             .unwrap();
     });
     assert!(!ran.exists(), "a hook ran");
-    answered("a socket elsewhere", &|r| {
-        let socket = std::os::unix::net::UnixListener::bind(r.join(".git/monitor.sock")).unwrap();
-        std::mem::forget(socket);
-    });
+    answered("a socket elsewhere", &|r| socket_at(&r.join(".git/monitor.sock")));
     let r = two_commits("passes-socket-index");
     std::fs::remove_file(r.0.join(".git/index")).unwrap();
-    let socket = std::os::unix::net::UnixListener::bind(r.0.join(".git/index")).unwrap();
+    socket_at(&r.0.join(".git/index"));
     let engine = allowing(&[&r.0]);
     let failed = call(&engine, &json!({"repo": r.0, "selection": "working_tree"})).unwrap_err();
     assert_eq!(
@@ -975,7 +983,6 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
         ),
         "a socket at index"
     );
-    drop(socket);
     for with_alternates in [false, true] {
         let store = two_commits(&format!("passes-store-{with_alternates}"));
         if with_alternates {
