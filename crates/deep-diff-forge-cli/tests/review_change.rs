@@ -79,11 +79,23 @@ fn only_repositories_inside_an_allowed_root_are_read() {
     let (a, b) = (repo("a"), repo("b"));
     let engine = allowing(&[&a.0]);
     let outside = call(&engine, &json!({"repo": b.0, "selection": "staged"})).unwrap_err();
-    assert!(outside.message.contains("outside"), "{}", outside.message);
+    assert!(
+        outside
+            .message
+            .contains("does not resolve to a path under the roots"),
+        "{}",
+        outside.message
+    );
     let link = a.0.join("sub/escape");
     std::os::unix::fs::symlink(&b.0, &link).unwrap();
     let escaped = call(&engine, &json!({"repo": link, "selection": "staged"})).unwrap_err();
-    assert!(escaped.message.contains("outside"), "{}", escaped.message);
+    assert!(
+        escaped
+            .message
+            .contains("does not resolve to a path under the roots"),
+        "{}",
+        escaped.message
+    );
     let narrow = allowing(&[&a.0.join("sub")]);
     let above = call(
         &narrow,
@@ -204,10 +216,13 @@ fn git_directories_outside_the_root_are_refused() {
     .unwrap();
     let engine = allowing(&[&inside.0]);
     let escaped = call(&engine, &json!({"repo": link, "selection": "staged"})).unwrap_err();
-    assert!(
-        escaped.message.contains("Git directory"),
-        "{}",
-        escaped.message
+    // (named by the path as sent, never by where the `.git` file points: MCP assessment, F2)
+    assert_eq!(
+        escaped.message,
+        format!(
+            "repo {}: the repository's Git directory is outside the roots this server may read (--allow-repo)",
+            link.display()
+        )
     );
     let alternates = inside.0.join(".git/objects/info/alternates");
     std::fs::write(
@@ -221,6 +236,161 @@ fn git_directories_outside_the_root_are_refused() {
         "{}",
         borrowed.message
     );
+}
+
+/// MCP security assessment of 2026-12-01, F2: with a root allowed, a `repo` that does not resolve
+/// to a path under it gets one answer, whatever the cause, naming only the path as sent. Before,
+/// the answer told any path's errno ("No such file or directory", "Permission denied") and the
+/// path a link resolved to, so a client with no file access of its own could probe the whole file
+/// system. A subdirectory of a larger repository is named by the path as sent too, not by Git's
+/// top level above the root.
+#[test]
+fn a_repo_that_does_not_resolve_under_a_root_gets_one_answer() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (root, other) = (repo("one-answer-root"), repo("one-answer-other"));
+    let engine = allowing(&[&root.0]);
+    let shut = other.0.join("sub/shut");
+    std::fs::create_dir_all(shut.join("inner")).unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let link = root.0.join("sub/elsewhere");
+    std::os::unix::fs::symlink(&other.0, &link).unwrap();
+    let cases = [
+        ("a path that does not exist", other.0.join("no-such-dir")),
+        ("a repository outside the root", other.0.clone()),
+        ("a path that cannot be read", shut.join("inner")),
+        ("a link in the root to a repository outside", link),
+        (
+            "a path in the root that does not exist",
+            root.0.join("no-such-dir"),
+        ),
+    ];
+    for (what, sent) in cases {
+        let refused = call(&engine, &json!({"repo": sent, "selection": "staged"})).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (
+                INVALID_PARAMS,
+                format!(
+                    "repo {} does not resolve to a path under the roots this server may read (--allow-repo)",
+                    sent.display()
+                )
+                .as_str()
+            ),
+            "{what}"
+        );
+    }
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let narrow = allowing(&[&root.0.join("sub")]);
+    let sub = root.0.join("sub");
+    let above = call(&narrow, &json!({"repo": sub, "selection": "staged"})).unwrap_err();
+    assert_eq!(
+        above.message,
+        format!(
+            "repo {}: the repository's top level is outside the roots this server may read (--allow-repo)",
+            sub.display()
+        )
+    );
+    // (control) the root itself is read
+    call(&engine, &json!({"repo": root.0, "selection": "staged"})).unwrap();
+}
+
+/// Review of C1, Vesper M3: an answer of `review.change` repeats none of Git's words. A
+/// repository whose configuration includes a file outside the root, which sets a value Git
+/// refuses, made Git quote that value ("bad numeric config value '…'"), and the answer carried it.
+/// Now the answer names the command, its status and that Git's words are not repeated; the
+/// command line's Git input still prints them (the control that Git read the value). A directory
+/// under the root that is no repository, and a `.git` file that points nowhere, get one sentence
+/// that names the path as sent.
+#[test]
+fn an_answer_repeats_none_of_gits_words() {
+    let (inside, outside) = (repo("words-in"), repo("words-out"));
+    let marker = "SECRET_VALUE_FROM_OUTSIDE_94817";
+    let leak = outside.0.join("leak.cfg");
+    std::fs::write(&leak, format!("[diff]\n\trenameLimit = {marker}\n")).unwrap();
+    git(
+        &inside.0,
+        &["config", "include.path", leak.to_str().unwrap()],
+    );
+    std::fs::write(inside.0.join("src/lib.rs"), "fn c() {}\n").unwrap();
+    let engine = allowing(&[&inside.0]);
+    let failed = call(
+        &engine,
+        &json!({"repo": inside.0, "selection": "working_tree"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (failed.code, failed.message.as_str()),
+        (
+            GIT_FAILED,
+            "`git diff` exited with status 128; Git's own words are not repeated to a client: run the command in the repository to see them"
+        ),
+        "an answer repeated Git's words"
+    );
+    let cli = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["--git-working-tree", "--outline", "--repo"])
+        .arg(&inside.0)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", &inside.0)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&cli.stderr).contains(marker),
+        "(control) Git did not read the included value"
+    );
+    let lone = Scratch::new("review-change-lone");
+    let plain = std::fs::canonicalize(lone.path()).unwrap();
+    let pointer = inside.0.join("nowhere");
+    std::fs::create_dir_all(&pointer).unwrap();
+    std::fs::write(
+        pointer.join(".git"),
+        format!("gitdir: {}\n", outside.0.join("no-such.git").display()),
+    )
+    .unwrap();
+    let narrow = allowing(&[plain.as_path(), pointer.as_path()]);
+    for sent in [&plain, &pointer] {
+        let refused = call(&narrow, &json!({"repo": sent, "selection": "staged"})).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message),
+            (
+                GIT_FAILED,
+                format!(
+                    "repo {}: Git could not name the repository's directories (not a Git repository, or Git refused or failed); Git's own words are not repeated to a client: run the command in the repository to see them (`git rev-parse --show-toplevel`)",
+                    sent.display()
+                )
+            ),
+            "a discovery failure repeated Git's words or a path Git named"
+        );
+    }
+}
+
+/// Review of C1, Claude M1: a `repo` with a `..` component is refused before anything is
+/// resolved, with the one sentence. `R/../../…/etc/../…/R` was answered with a review when the
+/// directory between exists and refused when it does not, so any directory's existence could be
+/// learned through it. The same path without the detour is read (the control).
+#[test]
+fn a_repo_with_a_parent_component_is_refused_before_it_is_resolved() {
+    let root = repo("detour");
+    let engine = allowing(&[&root.0]);
+    call(&engine, &json!({"repo": root.0, "selection": "staged"})).unwrap();
+    let depth = root.0.components().count() - 1;
+    let up = "../".repeat(depth);
+    let down = root.0.strip_prefix("/").unwrap().display().to_string();
+    for between in ["etc", "no-such-directory-xyz"] {
+        let sent = format!("{}/{up}{between}/../{down}", root.0.display());
+        let refused = call(&engine, &json!({"repo": sent, "selection": "staged"}))
+            .err()
+            .unwrap_or_else(|| panic!("a repo through {between} was answered with a review"));
+        assert_eq!(
+            (refused.code, refused.message),
+            (
+                INVALID_PARAMS,
+                format!(
+                    "repo {sent} does not resolve to a path under the roots this server may read (--allow-repo)"
+                )
+            ),
+            "a repo through {between} was not refused with the one sentence"
+        );
+    }
 }
 
 /// A param a method does not take is refused, not ignored: a misspelt `require_file` let an empty

@@ -813,7 +813,10 @@ fn made(
 ///
 /// The entries of the repository's index are read (`git ls-files --stage`) and written into
 /// an index of the scratch repository, which borrows the object store; the tree is written
-/// there and diffed like a commit's. Nothing in the reviewed repository is written.
+/// there and diffed like a commit's. Nothing in the reviewed repository is written by DDF; the
+/// listing of intent-to-add entries (`git diff --name-only`, the index against the working tree)
+/// can have Git refresh the timestamp cache of the repository's index, as a plain `git diff`
+/// does ([`deep_diff_forge_core::git::ARGS`]).
 ///
 /// A stop judged the working tree and the commits. What was staged and then taken out of the
 /// working tree again without `git add` was in neither, and the next plain `git commit`
@@ -831,11 +834,14 @@ pub fn staged_patch(
     let deadline = deadline_after(options.time_limit);
     let from = source(repo, base, options, deadline)?;
     let repository = empty_repository(&from.store, scratch, options, deadline)?;
+    // The repository's own filters stay off here too: the listing of intent-to-add entries
+    // compares the index with the working tree, and Git ran the repository's clean filter on a
+    // tracked file whose time had changed (measured on 0.11.1 and the base of lane C1, round 2).
     let inside = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: Vec::new(),
+        config_env: repository_filters_off(options, &from.root, deadline)?,
     };
     let entries = inside.run(
         "git ls-files",
@@ -1142,7 +1148,8 @@ pub fn worktrees(
 }
 
 /// Whether the working tree at `tree` has changes that are not committed: staged, unstaged or
-/// untracked. Asked with `git status`, told not to refresh the index, so nothing is written.
+/// untracked. Asked with `git status` with optional locks disabled. With a split index, Git can
+/// still update the shared index file's modification time.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a status over a mebibyte is one (and is a tree

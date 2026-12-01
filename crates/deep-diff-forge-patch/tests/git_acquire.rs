@@ -730,6 +730,91 @@ fn an_untracked_nested_repository_is_named_as_omitted() {
     find(&acq, "nested/u.txt");
 }
 
+/// MCP security assessment of 2026-12-01, F1, a stated limit: why `diff.autoRefreshIndex=false` is
+/// not in `deep_diff_forge_core::git::ARGS`. A working-tree acquisition over a tracked file whose
+/// time changed and whose content did not succeeds and reports only the file that changed. (Git
+/// refreshes the index's timestamp cache for such a file; with that setting it does not, and it
+/// lists the file in `--raw` with no patch block, which the pairing refuses: measured, Git 2.56.1.)
+#[test]
+fn a_tracked_file_touched_and_unchanged_is_no_change() {
+    for include_untracked in [false, true] {
+        let scratch = Scratch::new(&format!("git-acq-touched-{include_untracked}"));
+        let r = scratch.join("repo");
+        std::fs::create_dir_all(&r).unwrap();
+        git_out(&r, &["init", "-q"]);
+        std::fs::write(r.join("t.txt"), b"a\n").unwrap();
+        std::fs::write(r.join("f.txt"), b"b\n").unwrap();
+        git_out(&r, &["add", "-A"]);
+        git_out(&r, &["commit", "-q", "-m", "base"]);
+        std::fs::write(r.join("f.txt"), b"b\nc\n").unwrap();
+        // (a time the index did not record: the file is stat-dirty, its content the same)
+        std::fs::File::options()
+            .write(true)
+            .open(r.join("t.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200))
+            .unwrap();
+        let acq = acquire_git(&r, &GitSelection::WorkingTree, &options(include_untracked))
+            .unwrap_or_else(|e| {
+                panic!("a tracked file touched and unchanged failed the acquisition (untracked {include_untracked}): {e}")
+            });
+        let paths: Vec<&[u8]> = acq
+            .diff()
+            .changes()
+            .iter()
+            .filter_map(|c| c.review_path().map(GitPath::as_bytes))
+            .collect();
+        assert_eq!(
+            paths,
+            [&b"f.txt"[..]],
+            "a tracked file touched and unchanged was reported as a change (untracked {include_untracked})"
+        );
+    }
+}
+
+/// MCP security assessment of 2026-12-01, F4, and review of C1, Claude L3: an untracked symbolic
+/// link to a directory is refused before `git diff --no-index` is run on it, with words that say
+/// what to do (Git's
+/// `--no-index` follows it and compared `/dev/null` with the file `null` in the directory it
+/// points at; the refusal came after Git had read it, as a mismatch). It is not passed as omitted:
+/// `git add -A` would commit it as a link that no review saw. Staged, it is reviewed as a link
+/// (its target's path, mode 120000), as the words say; a link to a file is reviewed as a link
+/// untracked too.
+#[test]
+fn an_untracked_link_to_a_directory_is_refused_with_words() {
+    let fx = fixture("dir-link");
+    let outside = fx.root.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("null"), b"MARKER-NULL\n").unwrap();
+    std::fs::write(outside.join("other.txt"), b"MARKER-OTHER\n").unwrap();
+    std::os::unix::fs::symlink(&outside, fx.root.join("dirlink")).unwrap();
+    std::os::unix::fs::symlink(outside.join("other.txt"), fx.root.join("filelink")).unwrap();
+    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
+    assert_eq!(
+        refused.as_ref().err(),
+        Some(&GitAcquireError::FileRefused {
+            side: "untracked",
+            detail: "`dirlink` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)".to_owned(),
+        }),
+        "an untracked link to a directory was not refused before Git ran, with its words"
+    );
+    git_out(&fx.root, &["add", "dirlink"]);
+    let acq = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true))
+        .unwrap_or_else(|e| panic!("a staged link to a directory was not reviewed: {e}"));
+    let link = find(&acq, "dirlink");
+    assert_eq!(
+        link.new_mode,
+        Some(0o120_000),
+        "a staged link to a directory was not reviewed as a link"
+    );
+    find(&acq, "filelink");
+    let patch = acq.diff().patch_bytes();
+    assert!(
+        !patch.windows(6).any(|w| w == b"MARKER"),
+        "the patch holds a file of the directory a link points at"
+    );
+}
+
 /// A filter that the repository's own configuration defines never runs: reviewing a repository
 /// someone handed you must not run their code (bug hunt 2026-10-28, H2-01).
 #[test]

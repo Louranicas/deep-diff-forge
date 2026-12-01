@@ -60,9 +60,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   directory's lock (a same-user act) that outlasts a hook's wait prevents the pending saves of
   every session that keeps its state there, and the advice that needs such a save. A stop's
   words and decision about saving follow its last save: a later save that writes the session's
-  state clears an earlier one's error. Not covered: where the first save failed at putting a new
-  key in place, the later save writes the state without trying the key again, and the next hook
-  can then forget what the session has blocked and reported, with no word from this stop.
+  state clears an earlier one's error. A new key the first save could not put in place stays
+  pending: the later save puts it in place before the state, or fails with that cause and
+  writes no state. A save whose new key lost to another hook's (two first hooks at once, of any
+  sessions) writes nothing and says so; 0.11.1 wrote the state under a key on no disk, and the
+  session's next hook emptied what it had said and blocked.
+- **A hold let through at a stop that cannot save is said as a hold.** A stop that already
+  follows a block, whose last save failed, and whose only block would be a commit's hold for a
+  label the judge does not know (`hold.version_gap`) said "FAIL STANDS." and the ledger counted
+  a blocked turn for it (0.11.1 too, with a read-only state directory). It says "HOLD. What this
+  stop would have held is not held", and no unit of a stop that blocked nothing has a blocked
+  turn in the ledger; the same for a stop that works without the session's state (a damaged,
+  newer or unusable state). The note beside it says "what blocked or held can block again".
 - **A process that removes the session's lock file at every attempt no longer costs a stop its
   whole wait in CPU**: the look again after the lock file was found gone pauses, as every other
   look does.
@@ -71,6 +80,51 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   read and write, or its file system has no file locks, every stop that the policy would pass is
   UNJUDGED; the link said "ready" there and says not ready now, with the cause. A lock file that
   is not there is ready, and whether a stop could make it is not tested.
+- **`review.change` (daemon, `rpc`, `mcp`): the initial `repo` refusal conceals the
+  resolution cause, the repository-directory refusals omit the path Git resolved, and no answer
+  repeats Git's words.** A `repo` that does not resolve to a path under an allowed root gets one
+  answer, whatever the cause, naming only the path as sent ("repo … does not resolve to a path
+  under the roots this server may read (--allow-repo)"); before, the answer gave the errno ("No
+  such file or directory", "Permission denied") or the path a link resolved to, so a client of a
+  server with any root could ask about every path. A `repo` with a `..` component gets the same
+  answer before anything is resolved: before, `R/../../…/etc/ssh/../../R` was read when the
+  directory between exists and refused when it does not. A repository whose top level, Git
+  directory or common Git directory is outside the roots is named by the path as sent and that
+  kind, no longer by the path Git resolved (the top-level refusal still tells that a directory
+  above the root is a Git repository). A Git command that fails is answered with its name, its
+  exit status and a fixed sentence, and a repository whose directories Git cannot name with one
+  fixed sentence: Git's words were repeated, and they quoted what Git read (a value of a file
+  the repository's configuration includes from outside the roots). The command line's Git
+  inputs print Git's words to the user's terminal as before.
+- **MCP's unsupported-version error repeats the client's value within a bound**:
+  `error.data.requested` echoes up to 1,024 rendered bytes of the requested string, plus an
+  omission notice when it is cut, with hidden characters shown as escapes, as the server's other
+  echoes are, and a value that is not a string is named by its JSON type ("(a JSON number)");
+  before, it came back whole.
+- **An untracked link to a directory is refused before `git diff --no-index` is run on it, with words**
+  (`--include-untracked`, `review_change`'s `include_untracked`): "untracked file refused:
+  `…` is a symbolic link to a directory, which is not reviewed as a link while it is untracked:
+  ignore it, remove it, or stage it (a staged link is reviewed as a link)", exit 4 on the
+  command line as in 0.11.1. 0.11.1 refused it too, after Git's `--no-index` had followed it
+  and compared `/dev/null` with the file `null` in the directory it points at. DDF queries the
+  target's file type; a link that becomes one after the look still fails the acquisition.
+- **A hook no longer runs a filter the repository's configuration defines.** The listing of
+  intent-to-add entries (the index against the working tree, in the repository), run by the
+  session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, ran with the
+  repository's filters on: for a tracked file whose time had changed, Git ran the clean program
+  that `.git/config` names for it (measured on 0.11.1). The repository's filters are off for it
+  now, as for everything else the hooks read from the repository.
+- **Stated: a working-tree read can have Git refresh the index's timestamp cache.** The
+  `git diff` that DDF runs for a working-tree read (`--git-working-tree`, `review_change`'s
+  `working_tree`, the listing of intent-to-add entries at the session start, a stop, `agent check`
+  with a judge and `agent doctor --gate`)
+  refreshes the timestamp cache in the repository's index when a tracked file's time changed
+  and its content did not, as a plain `git diff` does, and takes `index.lock` for that moment
+  (0.11.1 too; measured with Git 2.56.1: `--no-optional-locks` does not stop it). No content,
+  nothing staged and no ref is written; with a split index the shared index file's time can
+  change for staged reads and untracked listings too. The setting that stops it, `diff.autoRefreshIndex=false`,
+  also makes such a file a raw record with no patch block, which the pairing refuses, so it is
+  not used; the documents that said nothing is written now say this.
 
 ## [0.11.1] - 2026-11-30
 

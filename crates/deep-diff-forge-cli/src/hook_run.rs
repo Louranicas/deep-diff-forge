@@ -1412,8 +1412,7 @@ fn urandom_key() -> std::io::Result<[u8; 32]> {
 /// Put the new key `key` in place in `dir` (made already): written to a partial file of its
 /// own (mode 0600, made new, no link followed), then linked as `key`, which refuses a name
 /// that is there. When another hook put its key there first, that key is the hooks' key and is
-/// returned; a state this hook writes then names its own key, which the next hook finds is
-/// not the file's, and empties its keyed members ([`align_key`]).
+/// returned; [`Session::keep`] then writes nothing (its records are keyed with its own key).
 fn keep_key(dir: &Path, key: &[u8; 32]) -> Result<[u8; 32], String> {
     At::open(dir, true)
         .map_err(|error| format!("the hooks' key could not be kept: {error}"))
@@ -2033,7 +2032,7 @@ struct Session {
     /// The judged commits with what this hook added, not written yet.
     judged: Option<Vec<String>>,
     /// A key this hook drew because the state directory has none, put in place by the first
-    /// [`Session::keep`] ([`keep_key`]).
+    /// [`Session::keep`] that gets that far ([`keep_key`]), and pending until one did.
     new_key: Option<[u8; 32]>,
 }
 
@@ -2200,8 +2199,19 @@ impl Session {
             }
         }
         ignore_everything_at(at);
-        if let Some(key) = self.new_key.take() {
-            keep_key_at(at, &key).map_err(saved)?;
+        // (the key stays pending until it is in place: a later keep tries it again, and a key
+        // that still cannot be put in place is that keep's error; review of P5e, R3-M1). Where
+        // another hook put its key in place first, what this hook keyed is under a key on no
+        // disk: nothing is written, and the key stays pending, so every later keep of this hook
+        // says so too (review of C1, Astra M1). The session's next hook reads the key in place.
+        if let Some(key) = self.new_key {
+            if keep_key_at(at, &key).map_err(saved)? != key {
+                return Err(saved(format!(
+                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; nothing was written",
+                    shown(&self.dir)
+                )));
+            }
+            self.new_key = None;
         }
         // (the state names the key its digests were made with)
         self.state.key_id = hook::current_key_id();
@@ -10596,7 +10606,9 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     notes.append(&mut memory);
     // What a stop says and decides about saving follows its last keep (review of P5e, E1): a
     // keep that writes the session's state clears an earlier keep's error (a write turn busy only
-    // at the first). Nothing to write leaves it. Open (R3-M1): a failed first key is lost here.
+    // at the first). Nothing to write leaves it. A new key the first keep could not put in place
+    // is still pending: this keep puts it in place before the state, or fails (R3-M1); one that
+    // lost to another hook's key fails every keep (review of C1, Astra M1).
     let pending = !session.nothing_to_keep();
     match session.keep_in(&turn, write_wait(deadline)) {
         Ok(()) if pending => unsaved = None,
@@ -10614,21 +10626,28 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         if input.stop_hook_active
             && let StopDecision::Block { reason } = &decision
         {
-            // (recorded as standing, with no blocked turn: F11)
-            for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-                (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
-                unit.blocked = false;
-            }
+            let failed = let_through(&mut records);
+            let (head, answer) = if failed {
+                (
+                    "FAIL STANDS. What this stop would have blocked is not blocked",
+                    "The judge's answer",
+                )
+            } else {
+                (
+                    "HOLD. What this stop would have held is not held",
+                    "What it would have said",
+                )
+            };
             decision = StopDecision::Allow {
                 message: Some(format!(
-                    "deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. The judge's answer:\n{reason}"
+                    "deep-diff-forge: {head}, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. {answer}:\n{reason}"
                 )),
             };
         }
         // (where the lock cannot be taken, its cause leads instead: below)
         if turn.unlockable().is_none() {
             notes.push(format!(
-                "The hook could not keep its state ({}): the same failure can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
+                "The hook could not keep its state ({}): what blocked or held can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
                 deep_diff_forge_core::display_safe(&why)
             ));
         }
@@ -11036,14 +11055,18 @@ fn stateless_stop(
     if input.stop_hook_active
         && let StopDecision::Block { reason } = &decision
     {
-        for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
-            unit.blocked = false;
-        }
-        decision = StopDecision::Allow {
-            message: Some(format!(
+        // (as a stop whose last save failed: [`let_through`]; review of C1, Astra M2)
+        let message = if let_through(&mut records) {
+            format!(
                 "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person, and it blocks again at the next turn's stop while it stands. The judge's answer:\n{reason}"
-            )),
+            )
+        } else {
+            format!(
+                "deep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person. What it would have said:\n{reason}"
+            )
+        };
+        decision = StopDecision::Allow {
+            message: Some(message),
         };
     }
     let mut notes: Vec<String> = judging.beside.into_iter().map(|note| note.text).collect();
@@ -11081,6 +11104,24 @@ fn stateless_stop(
     };
     let said = (!notes.is_empty()).then(|| notes.join("\n"));
     Ok(hook::stop_output_with(&decision, said.as_deref()))
+}
+
+/// The records of a stop that follows a block and is let through, as it blocks nothing (F11): a
+/// failure that would have blocked is recorded as standing (`fail.unsaved_continuing`), and no
+/// unit has a blocked turn. `true` when a failure would have blocked (its message is FAIL
+/// STANDS); otherwise what would have blocked is a commit's hold for a label the judge does not
+/// know, said as a hold (review of P5e, R3-L1): a cause of the working tree that holds once never
+/// holds a stop that follows a block ([`hook::once_lines`]). Both a stop whose last save failed
+/// and a stop that works without the session's state ([`stateless_stop`]) use it.
+fn let_through(records: &mut [crate::ledger::Unit]) -> bool {
+    let failed = records.iter().any(|unit| unit.outcome == "fail");
+    for unit in records {
+        if unit.outcome == "fail" {
+            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
+        }
+        unit.blocked = false;
+    }
+    failed
 }
 
 /// The most a stop waits for the lock of the project's ledger (F11).
@@ -18740,6 +18781,125 @@ mod tests {
             "a state was kept through a link at the state directory: {said:?}"
         );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// Review of P5e, R3-M1: a new key that a keep could not put in place stays pending. Here a
+    /// directory stands at the key's name at the first keep (as one put there after the hook
+    /// looked for a key): that keep says why and writes no state. Taken away, the next keep puts
+    /// this hook's key in place and then the state, so the next hook reads the key the state was
+    /// written under. Left there, the next keep fails too, with the key's cause, and writes no
+    /// state. (Before: the first keep used the key up, and the next wrote the state with no key.)
+    #[test]
+    fn a_new_key_that_could_not_be_kept_is_kept_by_the_next_keep_or_fails_it() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-refused");
+        for row in ["refused once", "refused twice"] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            std::fs::create_dir(dir.join(KEY_FILE)).unwrap();
+            let refused = |said: &Result<(), String>| {
+                said.as_ref().is_err_and(|said| {
+                    said.starts_with("its state could not be saved: the hooks' key file ")
+                        && said.ends_with(" is not a regular file")
+                })
+            };
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            assert!(
+                refused(&said) && !file.exists(),
+                "{row}: (control) the first keep was not refused at the key: {said:?}"
+            );
+            if row == "refused once" {
+                std::fs::remove_dir(dir.join(KEY_FILE)).unwrap();
+            }
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            if row == "refused once" {
+                assert!(
+                    said.is_ok() && std::fs::read(dir.join(KEY_FILE)).ok() == Some(vec![7; 32]),
+                    "{row}: the next keep did not put the pending key in place: {said:?}"
+                );
+                assert_eq!(
+                    hook_key(&dir, || Err(std::io::Error::other("no key drawn"))),
+                    Ok(([7; 32], false)),
+                    "{row}: the next hook does not read the key the state was kept under"
+                );
+                assert!(
+                    load(&file).is_ok_and(|kept| kept == Some(session.state.clone())),
+                    "{row}: the state was not kept"
+                );
+            } else {
+                assert!(
+                    refused(&said) && !file.exists(),
+                    "{row}: a keep that could not put the pending key in place said it kept the state: {said:?}"
+                );
+            }
+        }
+    }
+
+    /// Review of C1, Astra M1: a keep whose pending key is not the key in place (another hook of
+    /// any session put its own there first) writes no state, says so, and leaves that key as it
+    /// is; the key stays pending, so a later keep says so again. With no key there (the control)
+    /// the same keep puts its key in place and writes the state.
+    #[test]
+    fn a_keep_whose_key_lost_to_another_writes_nothing() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-lost");
+        for (row, other) in [
+            ("no key there", None),
+            ("another key there", Some([9_u8; 32])),
+        ] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            if let Some(other) = other {
+                std::fs::write(dir.join(KEY_FILE), other).unwrap();
+            }
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            for keep in ["first keep", "second keep"] {
+                let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+                if other.is_none() {
+                    assert!(
+                        said.is_ok() && file.exists(),
+                        "(control) {row}, {keep}: {said:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    said.as_ref().is_err_and(|said| said.starts_with(
+                        "its state could not be saved: another hook put the hooks' key in place in "
+                    ) && said.ends_with(
+                        " first, and this hook's records are keyed with its own; nothing was written"
+                    )) && !file.exists(),
+                    "{row}, {keep}: a keep wrote a state under a key that is not the one in place: {said:?}"
+                );
+                assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), vec![9; 32]);
+            }
+        }
     }
 
     /// A write of a state of session `s` in the directory `dir` (a fresh `stops`, with a new key

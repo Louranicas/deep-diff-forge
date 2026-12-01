@@ -4,7 +4,9 @@
 //! A dual-era MCP server (specification 2026-07-28, with the 2025-11-25 `initialize` handshake for
 //! legacy clients) whose tools are the daemon's own methods, so an MCP client gets exactly what the
 //! CLI and the daemon give: `review_patch` is `diff.compute`, `rank_patch` is `diff.rank`. Every
-//! tool is read-only; nothing it does writes a file, a store or a session.
+//! tool is read-only: nothing it does writes a file, a store or a session, except that the Git
+//! that `review_change` runs for a working-tree read can refresh the timestamp cache of the
+//! repository's index, as a plain `git diff` does (SECURITY.md, "Repository reads are opt-in").
 //!
 //! Framing is the stdio binding's: one JSON-RPC message per line, nothing else on stdout. A line
 //! longer than [`LINE_CAP`] is refused and skipped, so input can never grow memory past the cap.
@@ -222,7 +224,17 @@ fn era_of(params: &Value, legacy: Option<&str>) -> Result<Era, Reject> {
             }
         }
         Some(requested) => {
-            let requested = requested.clone();
+            // Repeated as the other echoes are (MCP security assessment of 2026-12-01, F3: it came
+            // back whole, 1 MiB in, 1 MiB out): a string bounded with its hidden characters shown
+            // as escapes, anything else named by its JSON type.
+            let requested = match requested {
+                Value::String(text) => deep_diff_forge_core::display_safe_bounded(text, ECHO_BYTES),
+                Value::Null => "(a JSON null)".to_owned(),
+                Value::Bool(_) => "(a JSON boolean)".to_owned(),
+                Value::Number(_) => "(a JSON number)".to_owned(),
+                Value::Array(_) => "(a JSON array)".to_owned(),
+                Value::Object(_) => "(a JSON object)".to_owned(),
+            };
             Err(Box::new(move |id: &Value| {
                 let mut supported = vec![MODERN];
                 supported.extend(LEGACY);
@@ -1551,6 +1563,33 @@ mod tests {
         );
         assert_eq!(v["error"]["data"]["supported"][0], MODERN);
         assert_eq!(v["error"]["data"]["requested"], "1900-01-01");
+        // (MCP security assessment of 2026-12-01, F3) a long version comes back bounded, its
+        // hidden characters as escapes; a value that is not a string is named by its JSON type
+        let long = format!("\u{202e}{}", "9".repeat(1 << 20));
+        for (sent, back) in [
+            (json!(long), None),
+            (json!(19_000_101), Some("(a JSON number)")),
+            (json!(["2025-06-18"]), Some("(a JSON array)")),
+            (json!({"v": "x"}), Some("(a JSON object)")),
+            (json!(null), Some("(a JSON null)")),
+            (json!(true), Some("(a JSON boolean)")),
+        ] {
+            let asked = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {"_meta": {PROTOCOL_VERSION_KEY: sent, CLIENT_CAPABILITIES_KEY: {}}}});
+            let v = server.handle_line(&asked.to_string()).unwrap();
+            assert_eq!(v["error"]["code"], -32022, "{sent:.40}");
+            let requested = v["error"]["data"]["requested"].as_str().unwrap_or_default();
+            match back {
+                Some(back) => assert_eq!(requested, back, "{sent}"),
+                None => assert!(
+                    requested.starts_with("\\u{202e}9")
+                        && requested.ends_with(" bytes omitted]")
+                        && requested.len() <= ECHO_BYTES + 32,
+                    "a long version came back whole: {:.80} ({} bytes)",
+                    requested,
+                    requested.len()
+                ),
+            }
+        }
         let bare = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
         assert_eq!(
             server.handle_line(&bare.to_string()).unwrap()["error"]["code"],
@@ -1825,13 +1864,12 @@ mod tests {
         .unwrap();
         assert_eq!(repo["isError"], true);
         let message = text(&repo);
+        assert!(message.starts_with("repo \\u{202e}"), "{message:.80}");
+        // The repo is cut to `ECHO_BYTES`, and the refusal's words still follow it.
         assert!(
-            message.starts_with("cannot resolve repo \\u{202e}"),
-            "{message:.80}"
-        );
-        // The repo is cut to `ECHO_BYTES`, and Git's reason still follows it.
-        assert!(
-            message.contains("... [299616 bytes omitted]: "),
+            message.ends_with(
+                "... [299616 bytes omitted] does not resolve to a path under the roots this server may read (--allow-repo)"
+            ),
             "{message:.80}"
         );
         assert!(message.len() <= ECHO_BYTES + 256, "{}", message.len());

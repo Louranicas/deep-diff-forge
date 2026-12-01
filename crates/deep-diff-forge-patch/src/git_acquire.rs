@@ -1,4 +1,4 @@
-// DDF integration: R02, R03, R07. Native structured Git acquisition: run Git with a fixed argv (no shell), bind the selection to resolved object IDs, capture untracked files without touching the index, and keep the exact patch bytes authoritative.
+// DDF integration: R02, R03, R07. Native structured Git acquisition: run Git with a fixed argv (no shell), bind the selection to resolved object IDs, capture untracked files without staging them, and keep the exact patch bytes authoritative.
 // Design/status: docs/RECOMMENDATION_INTEGRATION.md#patch-truth
 // Module index: docs/RECOMMENDATION_INTEGRATION.md#patch-truth
 //! Structured Git acquisition port.
@@ -31,7 +31,9 @@
 //! are listed with `git ls-files --others --exclude-standard -z` and each is
 //! diffed with `git diff --no-index … -- /dev/null <path>` (same flags). That
 //! command reads the file directly and never writes the index or object
-//! database, so acquisition does not mutate the repository (no `git add -N`).
+//! database (no `git add -N`). The `git diff` of the tracked working tree can: Git refreshes the
+//! timestamp cache of the index when a tracked file's time changed and its content did not, as a
+//! plain `git diff` does ([`deep_diff_forge_core::git::ARGS`] says why that is not turned off).
 //! Untracked entries Git lists as directories (nested repositories, shown with
 //! a trailing `/`) cannot be diffed as a file and are reported in
 //! [`GitAcquisition::omitted_untracked`] instead of being silently dropped.
@@ -756,8 +758,13 @@ pub fn repository_dirs(
 
 /// Acquire `selection` from the repository containing `repo`.
 ///
-/// Read-only: no index refresh (`--no-optional-locks`), no `git add -N`, no
-/// hooks, no external diff drivers.
+/// DDF writes nothing: no `git add -N`, no hooks, no external diff drivers. Git itself, for a
+/// working-tree selection, can refresh the timestamp cache of the repository's index when a
+/// tracked file's time changed and its content did not, as a plain `git diff` does (no content,
+/// nothing staged, no ref; it takes `index.lock` for that moment). `--no-optional-locks` does
+/// not stop it, and the setting that does is not used ([`deep_diff_forge_core::git::ARGS`]).
+/// With a split index, staged reads and untracked listings can also update the shared index
+/// file's modification time, and a refresh then also writes `sharedindex.*` files.
 ///
 /// # Errors
 /// Any [`GitAcquireError`]; nothing partial is returned.
@@ -1313,6 +1320,16 @@ pub fn diff_files(
 /// Append each untracked, non-ignored file as an addition produced by
 /// `git diff --no-index -- /dev/null <path>`; return the entries that are
 /// directories (nested repositories) and could not be captured.
+///
+/// An untracked symbolic link to a directory is refused before `git diff --no-index` is run on
+/// it, with words that say
+/// what to do: `--no-index` follows it and compares `/dev/null` with the file `null` in the
+/// directory it points at, so the link was never reviewed as a link (MCP security assessment of
+/// 2026-12-01, F4; the acquisition failed after Git had read that file). Listing it as omitted
+/// passed a change whose link `git add -A` would commit unreviewed (review of C1, Claude L3).
+/// What an entry is, is looked at once (its target's type is queried); one that becomes such a
+/// link after the look gives Git's addition of a path in the directory, which is not a single
+/// addition of the entry, and the acquisition fails as before.
 fn capture_untracked(
     runner: &Runner<'_>,
     diff: &mut StructuredDiff,
@@ -1336,6 +1353,18 @@ fn capture_untracked(
             continue;
         }
         let file = os_arg(&path)?;
+        let entry = runner.cwd.join(&file);
+        if std::fs::symlink_metadata(&entry).is_ok_and(|found| found.file_type().is_symlink())
+            && std::fs::metadata(&entry).is_ok_and(|target| target.is_dir())
+        {
+            return Err(GitAcquireError::FileRefused {
+                side: "untracked",
+                detail: format!(
+                    "`{}` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
+                    path.display_lossy()
+                ),
+            });
+        }
         let remaining = runner
             .options
             .byte_budget

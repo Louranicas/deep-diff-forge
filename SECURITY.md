@@ -324,7 +324,10 @@ flowchart LR
   answer is held to the same cap, measured after `json_line_safe`, and an error
   message is cut at 4 KiB (`MAX_ERROR_MESSAGE_BYTES`) where it is built, so request
   text an error repeats cannot push it past the cap; the MCP server's tool and
-  protocol errors are cut the same way. `deep-diff-forge rpc`
+  protocol errors are cut the same way, and so is the `requested` value of its
+  unsupported-version error (up to 1,024 rendered bytes of the string, plus an omission notice
+  when it is cut; hidden characters as escapes; a value that is not a string named by its JSON
+  type; 0.11.1 repeated it whole). `deep-diff-forge rpc`
   uses the same `process_line` and caps over stdio.
 - Each line read has a 30-second absolute deadline (`READ_TIMEOUT`), applied as
   the remaining time before every read, so slow byte-drip traffic cannot renew
@@ -456,7 +459,8 @@ bounded form.** What it holds to:
   `git commit` recorded it. The change the index holds against the tree's `HEAD` is a unit
   now ("Staged changes in" the path), judged when it is another change than the working
   tree's. Its entries are read with `git ls-files --stage` and written into an index of the
-  scratch repository; the repository's own index is not written.
+  scratch repository; no command of DDF's writes the repository's own index (Git's refresh of
+  its timestamp cache: "Nothing in the repository is written by the hooks' Git work", below).
 - **Which commits of others are judged.** A commit that was in the repository when the
   session began, named by any ref (remote-tracking ones included) or reflog, is not the
   session's, also when the session pulls it, merges it by fast-forward, rebases onto it or
@@ -771,6 +775,10 @@ bounded form.** What it holds to:
   The cleanup of a killed hook's scratch directory needs `/proc`. The state file and the
   list of commits beside it are the agent's to edit, as below: whoever edits them can move
   the base or make a commit count as there before the session.
+- **Stated: the hooks' Git work in the repository is checked once too.** The filters of the
+  repository's configuration are listed once and switched off for what is read from the
+  repository; a process left running that rewrites that configuration during a stop can have
+  its filter run by the stop's Git.
 - **Neither the repository's configuration nor the user's shapes the patch.** The working
   tree is staged, and the patch diffed, in a new, empty Git directory that only borrows the
   object store: the repository's own configuration and its `info/attributes` are never read,
@@ -788,10 +796,15 @@ bounded form.** What it holds to:
   configuration, an attribute that hides source as binary, a filter of the repository and
   one of the user, an `info/attributes` line and `core.autocrlf`, and require the same bytes
   and no run.
-- **Nothing in the repository is written.** The index that is filled and the objects that are
-  written are in a scratch directory under the Git common directory (`deep-diff-forge/`),
-  removed when the hook ends; the repository's index, object store and configuration are only
-  read. A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
+- **The hooks' Git work stages nothing in the repository.** The index that is filled and
+  the objects that are written are in a scratch directory under the Git common directory
+  (`deep-diff-forge/`), removed when the hook ends; the repository's object store and
+  configuration are only read, and no command of DDF's stages content in its index. Stated: the
+  listing of intent-to-add entries (`git diff --name-only`, the index against the working
+  tree), run by the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have Git refresh the timestamp cache in
+  the repository's index when a tracked file's time changed and its content did not, as a
+  plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
+  moment, so a Git command of the user's at the same instant can fail on the lock). A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
   once `/proc` says its process is gone: only a directory directly under `deep-diff-forge/`,
   never what a link of that name points at. Two hooks in different process-id namespaces
   that share one repository can take each other's process for gone; the hook that loses its
@@ -905,11 +918,12 @@ bounded form.** What it holds to:
   its marker (an empty file beside the scratch directory; an advice hook that cannot have the
   session's lock in a third of a second says nothing); the advice hook then gives no advice
   while it cannot record its session state. A later save of a stop that writes the session's
-  state clears an earlier one's error, also where the earlier one failed at putting a new key in
-  place: the next hook can then forget what the session has blocked and reported, with no word
-  from that stop. A
+  state clears an earlier one's error; a new key the earlier one could not put in place stays
+  pending, and the later save puts it in place before the state or fails with that cause; a
+  save whose key lost to another hook's (two first hooks at once) writes nothing and says so. A
   stop that already follows a block, would otherwise block, and whose last save failed says
-  FAIL STANDS instead of blocking again, whatever the cause; since P5e that includes the
+  FAIL STANDS instead of blocking again (HOLD where it would have blocked only for a commit's
+  hold for a label the judge does not know), whatever the cause; since P5e that includes the
   refusals above and the errnos that are now a lock that cannot be taken, where 0.11.1 wrote and
   blocked. A holder of the state directory's lock (a same-user act) that outlasts a hook's wait
   prevents the pending saves of every session that keeps its state there, and the advice that
@@ -1302,8 +1316,32 @@ says when it closed:
   under a root the operator named with `--allow-repo`, and so must its Git directory and common
   directory (a `.git` file cannot point outside); a repository whose object store borrows
   another's (`objects/info/alternates`) is refused. Without a root they read none.
+  A `repo` that does not resolve to a path under a root gets one answer whatever the cause,
+  naming only the path as sent, and a repository refused for a directory Git resolved outside the
+  roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1
+  gave the errno and the resolved path); a `repo` with a `..` component gets the one answer
+  before anything is resolved. The top-level refusal still tells that a directory above the
+  root is a Git repository. No answer repeats Git's words: a failing Git command is named with
+  its exit status, and a repository whose directories Git cannot name gets one sentence. An
+  untracked link to a directory is refused before `git diff --no-index` is run on that entry (DDF queries the target's file type).
   The roots are an operator decision: any client of that daemon or MCP server can
-  read every change under them, though never write anything.
+  read every change under them. DDF does not stage content or update refs during acquisition.
+  Stated: Git can refresh cached stat data for a working-tree read (the index, when a tracked
+  file's time changed and its content did not, as a plain `git diff` does; it takes
+  `index.lock` for that moment, so a Git command of the user's at the same instant can fail on
+  the lock). With a split index, staged reads and untracked listings can also update the shared
+  index file's modification time, and a refresh then also writes `sharedindex.*` files
+  (measured with Git 2.56.1).
+  Stated: the server checks a repository once, before Git reads it: where it lies, and which
+  filters its configuration defines. A process that can write under an allowed root while a
+  call runs can change what Git then reads: a filter written into the repository's
+  configuration after that listing runs (measured), and a checked path replaced by a link is
+  read, the answer naming the path under the root (measured: a repository outside the roots was
+  returned). For one user's own processes that is nothing new; for a client or an agent
+  confined to the root while the server is not, it is a way out of that confinement: do not
+  allow a root that a process you trust less than the server can write. A file under a root is
+  in scope by its name there, whatever other names it has: an untracked hard link to a file
+  that also has a name outside the roots is read (measured).
 - **Closed in 0.4.0: two `daemon start`s cannot race.** Before, between
   `remove_stale_socket`'s probe and the bind, a second start could remove the
   first's fresh socket and bind its own, leaving the first running but
