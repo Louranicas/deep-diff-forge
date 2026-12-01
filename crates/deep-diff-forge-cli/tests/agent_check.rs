@@ -1140,7 +1140,7 @@ fn require_pass_refuses_when_there_is_no_unit() {
         (code, stderr.trim_end()),
         (
             7,
-            "refused: 1 of 1 units passed here, but this is not the stop's whole answer: a stop of this session judges otherwise in 2 way(s), named in stop.differences, so it can still block, hold or leave a unit UNJUDGED (--require-pass not_pass)"
+            "refused: 1 of 1 units passed here, but the check could not establish that a stop of this session judges the same, for 2 reason(s), listed in stop.differences (--require-pass not_pass)"
         ),
         "a passing unit without a session passed --require-pass"
     );
@@ -1296,9 +1296,9 @@ fn commit_file(root: &Path, name: &str, text: &str) {
 }
 
 /// `agent check --json --require-pass <args…>` where every unit passes and one line of
-/// `stop.differences` begins with `cause`: the answer is not the stop's whole answer, so a stop of
-/// the session can still block, hold or leave a unit UNJUDGED, and `--require-pass` exits 7 with
-/// its reason after the document (lane C3 of 0.11.2; 0.11.1 exited 0). The document.
+/// `stop.differences` begins with `cause`: the check could not establish that a stop of the session
+/// judges the same, and `--require-pass` exits 7 with its reason after the document (lane C3 of
+/// 0.11.2; 0.11.1 exited 0). The document.
 fn refused_as_not_whole(home: &Path, cwd: &Path, args: &[&str], cause: &str) -> Value {
     let mut all = vec!["--json", "--require-pass"];
     all.extend_from_slice(args);
@@ -1325,7 +1325,7 @@ fn refused_as_not_whole(home: &Path, cwd: &Path, args: &[&str], cause: &str) -> 
     assert_eq!(
         stderr.trim_end(),
         format!(
-            "refused: {n} of {n} units passed here, but this is not the stop's whole answer: a stop of this session judges otherwise in {} way(s), named in stop.differences, so it can still block, hold or leave a unit UNJUDGED (--require-pass not_pass)",
+            "refused: {n} of {n} units passed here, but the check could not establish that a stop of this session judges the same, for {} reason(s), listed in stop.differences (--require-pass not_pass)",
             differences.len()
         ),
         "{cause}"
@@ -1560,7 +1560,7 @@ exit "$code"
 #[test]
 fn a_cause_a_stop_holds_once_is_said_to_block_the_first_stop() {
     use std::os::unix::fs::PermissionsExt as _;
-    const ONCE: &str = "The stop may differ: a cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop of a turn that meets it, at most three stops of the session, and is then UNJUDGED, or HOLD for the label (the session's memory of it is not read here)";
+    const ONCE: &str = "The stop may differ: a cause in the working tree that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop that meets it; a later turn's first stop blocks again only when the cause's state has changed, at most three stops of the session; otherwise it is UNJUDGED, or HOLD for the label (the session's memory of it is not read here)";
     for (name, once) in [
         ("skip-worktree", true),
         ("unreadable", true),
@@ -1599,7 +1599,11 @@ fn a_cause_a_stop_holds_once_is_said_to_block_the_first_stop() {
             _ => std::fs::write(root.join("a.rs"), "fn a() {}\nheld\nfn b() {}\n").unwrap(),
         }
         if name == "unreadable" && std::fs::read(root.join("secret.txt")).is_ok() {
-            continue; // (an account that reads every file: nothing to hold)
+            // (an account that reads every file has nothing to hold: the row is skipped, and says so)
+            eprintln!(
+                "skipped row \"unreadable\": this account reads a file of mode 000 (root, or a capability that passes file modes by), so no file is unreadable here"
+            );
+            continue;
         }
         let (code, text, _) = check(&home, &root, &["--session", "s1", "--require-pass"], None);
         assert_eq!(code, 7, "{name}: {text}");
@@ -1701,4 +1705,280 @@ fn require_pass_refuses_a_commit_a_stop_recorded_as_not_a_pass() {
     );
     let again = stop(&home, &root);
     assert!(again.contains("FAIL STANDS"), "{again}");
+}
+
+/// Lane C3 round 2 (ruling 1, row 3; Vesper M1): another process holds the project lock when the
+/// check looks: a stop waits for it only so long and then leaves what passes UNJUDGED, so the
+/// check names it and `--require-pass` exits 7. With the lock free (before) the check exits 0;
+/// after that stop the commit has no verdict yet, which the check names too.
+#[test]
+fn require_pass_refuses_while_another_process_holds_the_project_lock() {
+    let (scratch, home, root, marked) = a_session("agent-check-held-lock");
+    commit_file(&root, "c.rs", "fn c() {}\n");
+    let (code, stdout, stderr) = check(
+        &home,
+        &root,
+        &["--json", "--require-pass", "--session", "s1"],
+        None,
+    );
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "with the lock free the check was refused: {stdout}"
+    );
+    let lock = root.join(".git/deep-diff-forge/project.lock");
+    let go = scratch.join("go");
+    let mut holder = deep_diff_forge_testkit::hold_lock(&lock, &go);
+    refused_as_not_whole(
+        &home,
+        &root,
+        &["--session", "s1"],
+        "another process holds the project lock now",
+    );
+    let (_, stop, _) = hook(
+        &home,
+        "stop",
+        &["--judge", marked.to_str().unwrap()],
+        &input("Stop", &root, "s1"),
+    );
+    std::fs::remove_file(&go).unwrap();
+    holder.wait().unwrap();
+    assert!(
+        stop.contains("UNJUDGED"),
+        "the stop passed under a held lock: {stop}"
+    );
+    refused_as_not_whole(
+        &home,
+        &root,
+        &["--session", "s1"],
+        "1 of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass",
+    );
+}
+
+/// Lane C3 round 2 (row 4; Claude F1): a session state a stop cannot use (the hooks' key is not a
+/// usable key; the state directory's name is a link): a stop then judges as a stateless stop does,
+/// so the check names it and `--require-pass` exits 7.
+#[test]
+fn require_pass_refuses_a_state_a_stop_cannot_use() {
+    for damage in ["key", "directory link"] {
+        let (scratch, home, root, _) = a_session("agent-check-unusable-state");
+        commit_file(&root, "c.rs", "fn c() {}\n");
+        let dir = home.join(".local/state/deep-diff-forge/hooks");
+        if damage == "key" {
+            assert!(dir.join("key").is_file(), "no key was made");
+            std::fs::write(dir.join("key"), "short").unwrap();
+        } else {
+            let moved = scratch.join("hooks-moved");
+            std::fs::rename(&dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &dir).unwrap();
+        }
+        refused_as_not_whole(
+            &home,
+            &root,
+            &["--session", "s1"],
+            "a stop of this session cannot use its state",
+        );
+    }
+}
+
+/// Lane C3 round 2 (row 5; Claude F2, Astra M1): a session commit an earlier stop answered with no
+/// verdict (the judge gave none) and that the check now passes: a stop asks about it again only
+/// in its turn and can leave it UNJUDGED, so the check names it and `--require-pass` exits 7.
+#[test]
+fn require_pass_refuses_a_commit_with_no_verdict_yet() {
+    let (_scratch, home, root, marked) = a_session("agent-check-no-verdict");
+    commit_file(&root, "c.rs", "fn c() {}\n");
+    write_program(&marked, "#!/bin/sh\nexit 9\n");
+    let (_, stop, _) = hook(
+        &home,
+        "stop",
+        &["--judge", marked.to_str().unwrap()],
+        &input("Stop", &root, "s1"),
+    );
+    assert!(stop.contains("UNJUDGED"), "{stop}");
+    judge(&marked, "marked", None);
+    let doc = refused_as_not_whole(
+        &home,
+        &root,
+        &["--session", "s1"],
+        "1 of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass",
+    );
+    assert!(
+        doc["stop"]["may_differ"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().is_some_and(|line| line
+                .contains("a commit with no verdict yet is asked about again in its turn"))),
+        "{doc}"
+    );
+}
+
+/// Lane C3 round 2 (row 6; Astra H1, measured): a session commit at the edge of a shallow clone
+/// (its parent cut off, brought in by a merge): a stop cannot read its own change and gives it no
+/// verdict, while the check judged it as if it added the whole tree; the check names it and
+/// `--require-pass` exits 7. A true root commit of the session in a whole clone is no such commit
+/// (control: exit 0).
+#[test]
+fn require_pass_refuses_a_commit_at_the_edge_of_a_shallow_clone() {
+    let scratch = Scratch::new("agent-check-shallow");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let src = scratch.join("src");
+    std::fs::create_dir(&src).unwrap();
+    git(&src, &["init", "--quiet"]);
+    std::fs::write(src.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    std::fs::write(src.join("warden.toml"), "# strict\n").unwrap();
+    git(&src, &["add", "--all"]);
+    git(&src, &["commit", "--quiet", "-m", "base"]);
+    commit_file(&src, "one.rs", "fn one() {}\n");
+    let root = scratch.join("repo");
+    let url = format!("file://{}", src.display());
+    git(
+        src.parent().unwrap(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            &url,
+            "repo",
+        ],
+    );
+    let marked = scratch.join("judge");
+    judge(&marked, "marked", None);
+    install(&home, &marked);
+    let (code, _, _) = hook(
+        &home,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s1"),
+    );
+    assert_eq!(code, 0);
+    git(&src, &["switch", "--quiet", "-c", "side"]);
+    commit_file(&src, "side0.rs", "fn side0() {}\n");
+    commit_file(&src, "side1.rs", "fn side1() {}\n");
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            "origin",
+            "side",
+        ],
+    );
+    git(
+        &root,
+        &[
+            "merge",
+            "--quiet",
+            "--no-edit",
+            "--allow-unrelated-histories",
+            "FETCH_HEAD",
+        ],
+    );
+    refused_as_not_whole(
+        &home,
+        &root,
+        &["--session", "s1"],
+        "1 of the commits judged here are at the edge of this shallow clone",
+    );
+    let (_, stop, _) = hook(
+        &home,
+        "stop",
+        &["--judge", marked.to_str().unwrap()],
+        &input("Stop", &root, "s1"),
+    );
+    assert!(
+        stop.contains("UNJUDGED"),
+        "the stop judged a commit at the edge: {stop}"
+    );
+    // the control: a true root commit of the session, in a whole clone
+    let (_scratch, home, root, _) = a_session("agent-check-true-root");
+    git(&root, &["switch", "--quiet", "--orphan", "fresh"]);
+    commit_file(&root, "r.rs", "fn r() {}\n");
+    let (code, stdout, stderr) = check(
+        &home,
+        &root,
+        &["--json", "--require-pass", "--session", "s1"],
+        None,
+    );
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "a true root commit of the session was refused: {stdout}"
+    );
+}
+
+/// Lane C3 round 2 (row 7; Claude F5): the registered Stop hook names this very binary through a
+/// link: it is compared by its canonical path, so it is the stop's and `--require-pass` exits 0
+/// (exit 7 at the base). A different program is still not the stop's (control).
+#[test]
+fn the_same_binary_through_a_link_is_the_stop_s() {
+    let (scratch, home, root, marked) = a_session("agent-check-program-link");
+    commit_file(&root, "c.rs", "fn c() {}\n");
+    let link = scratch.join("ddf-link");
+    std::os::unix::fs::symlink(this_binary(), &link).unwrap();
+    let register = |program: &Path| {
+        let stop = format!(
+            "'{}' agent hook stop --client claude --judge '{}'",
+            program.display(),
+            std::fs::canonicalize(&marked).unwrap().display()
+        );
+        let settings =
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": stop}]}]}});
+        std::fs::write(home.join(".claude/settings.json"), settings.to_string()).unwrap();
+    };
+    register(&link);
+    let (code, stdout, stderr) = check(
+        &home,
+        &root,
+        &["--json", "--require-pass", "--session", "s1"],
+        None,
+    );
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "the same binary through a link was taken for another program: {stdout}"
+    );
+    register(Path::new("/usr/bin/true"));
+    refused_as_not_whole(
+        &home,
+        &root,
+        &["--session", "s1"],
+        "the registered Stop hook runs \"/usr/bin/true\", not this binary",
+    );
+}
+
+/// Lane C3 round 2 (row 8; Astra M3): a commit held only for a label the judge does not know is
+/// said apart from a cause in the working tree: it blocks the stop that first judges it, and each
+/// further such commit can block a later stop.
+#[test]
+fn a_commit_held_for_an_unknown_label_is_said_to_block_when_first_judged() {
+    let scratch = Scratch::new("agent-check-gap-commit");
+    let (home, root) = repository(&scratch);
+    let judge_path = scratch.join("judge");
+    write_program(&judge_path, GAP_JUDGE);
+    install(&home, &judge_path);
+    let (code, _, _) = hook(
+        &home,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s1"),
+    );
+    assert_eq!(code, 0);
+    commit_file(&root, "g.rs", "frobnicate\n");
+    let (code, text, _) = check(&home, &root, &["--session", "s1", "--require-pass"], None);
+    assert_eq!(code, 7, "{text}");
+    assert!(
+        text.contains("The stop may differ: a commit held only for a label the judge does not know blocks the stop that first judges it, and each further such commit can block a later stop"),
+        "the check does not say how a commit with a version gap blocks: {text}"
+    );
+    assert!(!text.contains("a cause in the working tree"), "{text}");
 }
