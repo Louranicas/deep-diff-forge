@@ -1025,20 +1025,23 @@ fn acquire_change(
             "this server reads no repositories; start it with --allow-repo <path>",
         ));
     }
-    let canonical = std::fs::canonicalize(&repo).map_err(|e| {
+    // A repo that does not resolve to a path under a root gets one answer whatever the cause, and
+    // it names only the path as the client sent it: the errno and the resolved path told a client
+    // of an allowed root whether any path exists, whether it may be read and where a link points
+    // (MCP security assessment of 2026-12-01, F2).
+    let sent = deep_diff_forge_core::display_safe_bounded(&repo.to_string_lossy(), ECHO_BYTES);
+    let refused = |what: &str| {
         RpcError::invalid_params(format!(
-            "cannot resolve repo {}: {e}",
-            deep_diff_forge_core::display_safe_bounded(&repo.to_string_lossy(), ECHO_BYTES)
+            "repo {sent}{what} the roots this server may read (--allow-repo)"
         ))
-    })?;
-    if !allowed.iter().any(|root| canonical.starts_with(root)) {
-        return Err(RpcError::invalid_params(format!(
-            "repo {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&canonical.to_string_lossy(), ECHO_BYTES)
-        )));
-    }
+    };
+    let canonical = std::fs::canonicalize(&repo)
+        .ok()
+        .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
+        .ok_or_else(|| refused(" does not resolve to a path under"))?;
     let options = change_options(bool_param(params, "include_untracked")?);
-    refuse_foreign_git_dirs(&canonical, allowed, &options)?;
+    refuse_foreign_git_dirs(&canonical, allowed, &options)
+        .map_err(|what| what.map_or_else(|error| error, |what| refused(&what)))?;
     // That was a Git stage of its own, under its own limit: past the client's deadline, the
     // acquisition is not started, so one request overruns its deadline by one stage at most
     // (C9), not two (production readiness 2026-11-04).
@@ -1063,10 +1066,7 @@ fn acquire_change(
     let top =
         std::fs::canonicalize(acquisition.root()).unwrap_or_else(|_| acquisition.root().into());
     if !allowed.iter().any(|root| top.starts_with(root)) {
-        return Err(RpcError::invalid_params(format!(
-            "the repository's top level {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&top.to_string_lossy(), ECHO_BYTES)
-        )));
+        return Err(refused(": the repository's top level is outside"));
     }
     let captured = acquisition
         .diff()
@@ -1123,30 +1123,29 @@ fn refuse_unknown_params(spec: &MethodSpec, params: &Value) -> Result<(), RpcErr
 
 /// Every directory Git will read must be inside an allowed root, and the object store must not
 /// borrow another's: a `.git` file can point a worktree inside the root at a repository outside
-/// it (bug hunt 2026-10-28, H2-02).
+/// it (bug hunt 2026-10-28, H2-02). `Err(Ok(words))` names which of them is outside, and not the
+/// path Git resolved: that told a client where a repository's `.git` file or a link in it points
+/// outside the roots (MCP security assessment of 2026-12-01, F2).
 fn refuse_foreign_git_dirs(
     repo: &std::path::Path,
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
-) -> Result<(), RpcError> {
+) -> Result<(), Result<String, RpcError>> {
     let dirs = deep_diff_forge_patch::repository_dirs(repo, options)
-        .map_err(|e| RpcError::new(crate::protocol::GIT_FAILED, e.to_string()))?;
+        .map_err(|e| Err(RpcError::new(crate::protocol::GIT_FAILED, e.to_string())))?;
     for (what, dir) in [
         ("top level", &dirs.top),
         ("Git directory", &dirs.git_dir),
         ("common Git directory", &dirs.common_dir),
     ] {
         if !allowed.iter().any(|root| dir.starts_with(root)) {
-            return Err(RpcError::invalid_params(format!(
-                "the repository's {what} {} is outside the roots this server may read (--allow-repo)",
-                deep_diff_forge_core::display_safe_bounded(&dir.to_string_lossy(), ECHO_BYTES)
-            )));
+            return Err(Ok(format!(": the repository's {what} is outside")));
         }
     }
     if dirs.has_alternates {
-        return Err(RpcError::invalid_params(
+        return Err(Err(RpcError::invalid_params(
             "the repository borrows objects from another (objects/info/alternates), which this server does not read",
-        ));
+        )));
     }
     Ok(())
 }

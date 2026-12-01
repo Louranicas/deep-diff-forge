@@ -1302,6 +1302,11 @@ says when it closed:
   under a root the operator named with `--allow-repo`, and so must its Git directory and common
   directory (a `.git` file cannot point outside); a repository whose object store borrows
   another's (`objects/info/alternates`) is refused. Without a root they read none.
+  A `repo` that does not resolve to a path under a root gets one answer whatever the cause,
+  naming only the path as sent, and a repository refused for a directory Git resolved outside the
+  roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1
+  gave the errno and the resolved path). Git's own words when it cannot read a repository under a
+  root are passed on as before, and can name where that repository's `.git` file points.
   The roots are an operator decision: any client of that daemon or MCP server can
   read every change under them, though never write anything.
 - **Closed in 0.4.0: two `daemon start`s cannot race.** Before, between

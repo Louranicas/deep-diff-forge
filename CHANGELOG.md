@@ -77,6 +77,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   read and write, or its file system has no file locks, every stop that the policy would pass is
   UNJUDGED; the link said "ready" there and says not ready now, with the cause. A lock file that
   is not there is ready, and whether a stop could make it is not tested.
+- **`review.change` (daemon, `rpc`, `mcp`) no longer tells a client about paths outside its
+  roots.** A `repo` that does not resolve to a path under an allowed root gets one answer,
+  whatever the cause, naming only the path as sent ("repo … does not resolve to a path under the
+  roots this server may read (--allow-repo)"); before, the answer gave the errno ("No such file
+  or directory", "Permission denied") or the path a link resolved to, so a client of a server
+  with any root could ask about every path. A repository whose top level, Git directory or common
+  Git directory is outside the roots is named by the path as sent and that kind, no longer by the
+  path Git resolved.
 
 ## [0.11.1] - 2026-11-30
 

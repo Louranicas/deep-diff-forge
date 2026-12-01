@@ -79,11 +79,23 @@ fn only_repositories_inside_an_allowed_root_are_read() {
     let (a, b) = (repo("a"), repo("b"));
     let engine = allowing(&[&a.0]);
     let outside = call(&engine, &json!({"repo": b.0, "selection": "staged"})).unwrap_err();
-    assert!(outside.message.contains("outside"), "{}", outside.message);
+    assert!(
+        outside
+            .message
+            .contains("does not resolve to a path under the roots"),
+        "{}",
+        outside.message
+    );
     let link = a.0.join("sub/escape");
     std::os::unix::fs::symlink(&b.0, &link).unwrap();
     let escaped = call(&engine, &json!({"repo": link, "selection": "staged"})).unwrap_err();
-    assert!(escaped.message.contains("outside"), "{}", escaped.message);
+    assert!(
+        escaped
+            .message
+            .contains("does not resolve to a path under the roots"),
+        "{}",
+        escaped.message
+    );
     let narrow = allowing(&[&a.0.join("sub")]);
     let above = call(
         &narrow,
@@ -204,10 +216,13 @@ fn git_directories_outside_the_root_are_refused() {
     .unwrap();
     let engine = allowing(&[&inside.0]);
     let escaped = call(&engine, &json!({"repo": link, "selection": "staged"})).unwrap_err();
-    assert!(
-        escaped.message.contains("Git directory"),
-        "{}",
-        escaped.message
+    // (named by the path as sent, never by where the `.git` file points: MCP assessment, F2)
+    assert_eq!(
+        escaped.message,
+        format!(
+            "repo {}: the repository's Git directory is outside the roots this server may read (--allow-repo)",
+            link.display()
+        )
     );
     let alternates = inside.0.join(".git/objects/info/alternates");
     std::fs::write(
@@ -221,6 +236,62 @@ fn git_directories_outside_the_root_are_refused() {
         "{}",
         borrowed.message
     );
+}
+
+/// MCP security assessment of 2026-12-01, F2: with a root allowed, a `repo` that does not resolve
+/// to a path under it gets one answer, whatever the cause, naming only the path as sent. Before,
+/// the answer told any path's errno ("No such file or directory", "Permission denied") and the
+/// path a link resolved to, so a client with no file access of its own could probe the whole file
+/// system. A subdirectory of a larger repository is named by the path as sent too, not by Git's
+/// top level above the root.
+#[test]
+fn a_repo_that_does_not_resolve_under_a_root_gets_one_answer() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (root, other) = (repo("one-answer-root"), repo("one-answer-other"));
+    let engine = allowing(&[&root.0]);
+    let shut = other.0.join("sub/shut");
+    std::fs::create_dir_all(shut.join("inner")).unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let link = root.0.join("sub/elsewhere");
+    std::os::unix::fs::symlink(&other.0, &link).unwrap();
+    let cases = [
+        ("a path that does not exist", other.0.join("no-such-dir")),
+        ("a repository outside the root", other.0.clone()),
+        ("a path that cannot be read", shut.join("inner")),
+        ("a link in the root to a repository outside", link),
+        (
+            "a path in the root that does not exist",
+            root.0.join("no-such-dir"),
+        ),
+    ];
+    for (what, sent) in cases {
+        let refused = call(&engine, &json!({"repo": sent, "selection": "staged"})).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (
+                INVALID_PARAMS,
+                format!(
+                    "repo {} does not resolve to a path under the roots this server may read (--allow-repo)",
+                    sent.display()
+                )
+                .as_str()
+            ),
+            "{what}"
+        );
+    }
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let narrow = allowing(&[&root.0.join("sub")]);
+    let sub = root.0.join("sub");
+    let above = call(&narrow, &json!({"repo": sub, "selection": "staged"})).unwrap_err();
+    assert_eq!(
+        above.message,
+        format!(
+            "repo {}: the repository's top level is outside the roots this server may read (--allow-repo)",
+            sub.display()
+        )
+    );
+    // (control) the root itself is read
+    call(&engine, &json!({"repo": root.0, "selection": "staged"})).unwrap();
 }
 
 /// A param a method does not take is refused, not ignored: a misspelt `require_file` let an empty

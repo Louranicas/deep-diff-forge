@@ -1825,13 +1825,12 @@ mod tests {
         .unwrap();
         assert_eq!(repo["isError"], true);
         let message = text(&repo);
+        assert!(message.starts_with("repo \\u{202e}"), "{message:.80}");
+        // The repo is cut to `ECHO_BYTES`, and the refusal's words still follow it.
         assert!(
-            message.starts_with("cannot resolve repo \\u{202e}"),
-            "{message:.80}"
-        );
-        // The repo is cut to `ECHO_BYTES`, and Git's reason still follows it.
-        assert!(
-            message.contains("... [299616 bytes omitted]: "),
+            message.ends_with(
+                "... [299616 bytes omitted] does not resolve to a path under the roots this server may read (--allow-repo)"
+            ),
             "{message:.80}"
         );
         assert!(message.len() <= ECHO_BYTES + 256, "{}", message.len());
