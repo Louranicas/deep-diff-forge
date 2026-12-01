@@ -1543,8 +1543,11 @@ struct SubmoduleLook<'a> {
 }
 
 impl SubmoduleLook<'_> {
-    /// The paths the index of the working tree at `top` records as submodules (mode 160000,
-    /// stage 0), from `top`, as Git wrote them.
+    /// The paths the index of the working tree at `top` records as submodules (mode 160000, at
+    /// any stage, each path once), from `top`, as Git wrote them. An unmerged gitlink (stages 1
+    /// to 3) is a checked-out submodule all the same, and `git add --all` had Git run a status
+    /// in it under its own configuration: its filter ran (review of C2 round 2, C2-CL-R2-H2,
+    /// package C2b; 0.11.1 too).
     fn gitlinks(&self, top: &Path) -> Result<Vec<Vec<u8>>, GitAcquireError> {
         let listing = Runner {
             options: self.options,
@@ -1562,15 +1565,18 @@ impl SubmoduleLook<'_> {
             &[0],
             INDEX_LISTING_CAP,
         )?;
-        // each entry is `MODE ID STAGE\tPATH`
-        Ok(listing
-            .split(|byte| *byte == 0)
-            .filter_map(|entry| {
-                let tab = entry.iter().position(|byte| *byte == b'\t')?;
-                let (head, path) = (&entry[..tab], &entry[tab + 1..]);
-                (head.starts_with(b"160000 ") && head.ends_with(b" 0")).then(|| path.to_vec())
-            })
-            .collect())
+        // each entry is `MODE ID STAGE\tPATH`; the stages of one path are listed together
+        let mut paths: Vec<Vec<u8>> = Vec::new();
+        for entry in listing.split(|byte| *byte == 0) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let (head, path) = (&entry[..tab], &entry[tab + 1..]);
+            if head.starts_with(b"160000 ") && paths.last().is_none_or(|last| last != path) {
+                paths.push(path.to_vec());
+            }
+        }
+        Ok(paths)
     }
 
     /// The filter names of the submodules checked out under `top` (and of theirs), each defined

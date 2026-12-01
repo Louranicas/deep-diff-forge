@@ -1503,6 +1503,99 @@ fn a_gitlink_runs_no_filter_with_or_without_gitmodules() {
     }
 }
 
+/// Package C2b (review of C2 round 2, C2-CL-R2-H2; closing ruling row 2): an embedded
+/// repository whose gitlink is unmerged in the superproject's index (stages 1 to 3, after a
+/// merge that conflicts on it), its own configuration defining the clean filter its
+/// `.gitattributes` names, a file in it stat-dirty. The looks of the tree, the staging and the
+/// submodule look run no filter it defines (each may refuse an unmerged index; none may run it).
+/// 0.11.1, the base and both rounds of part one ran it once at each hook (`git add --all` had Git
+/// run a status in it). Control: plain `git status` in it runs it.
+#[test]
+fn an_unmerged_gitlink_runs_no_filter() {
+    use deep_diff_forge_patch::{dirty_submodules, has_uncommitted_changes, staged_patch};
+    let scratch = Scratch::new("judge-patch-unmerged-gitlink");
+    let root = scratch.join("top");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    let ran = scratch.join("ran-unmerged");
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "--quiet"]);
+    std::fs::write(sub.join("s.txt"), "s\n").unwrap();
+    std::fs::write(sub.join(".gitattributes"), "*.txt filter=subevil\n").unwrap();
+    git(&sub, &["add", "--all"]);
+    git(&sub, &["commit", "--quiet", "-m", "a"]);
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "s"]);
+    let head = |dir: &Path| text(git(dir, &["rev-parse", "HEAD"]));
+    let a = head(&sub);
+    std::fs::write(sub.join("s.txt"), "s\nB\n").unwrap();
+    git(&sub, &["commit", "--quiet", "-am", "B"]);
+    let b = head(&sub);
+    git(&sub, &["checkout", "--quiet", &a]);
+    std::fs::write(sub.join("s.txt"), "s\nC\n").unwrap();
+    git(&sub, &["commit", "--quiet", "-am", "C"]);
+    let c = head(&sub);
+    git(&root, &["checkout", "--quiet", "-b", "side"]);
+    git(&sub, &["checkout", "--quiet", &b]);
+    git(&root, &["add", "sub"]);
+    git(&root, &["commit", "--quiet", "-m", "toB"]);
+    git(&root, &["checkout", "--quiet", "main"]);
+    git(&sub, &["checkout", "--quiet", &c]);
+    git(&root, &["add", "sub"]);
+    git(&root, &["commit", "--quiet", "-m", "toC"]);
+    // (the merge conflicts on the gitlink and exits 1)
+    let merged = Command::new("git")
+        .current_dir(&root)
+        .envs(ISOLATE)
+        .args([
+            "-c",
+            "user.name=ddf",
+            "-c",
+            "user.email=ddf@example.invalid",
+        ])
+        .args(["merge", "--quiet", "side"])
+        .output()
+        .unwrap();
+    assert!(
+        !merged.status.success(),
+        "(fixture) the merge did not conflict"
+    );
+    assert!(
+        String::from_utf8_lossy(&git(&root, &["ls-files", "--stage", "sub"])).contains(" 2\tsub"),
+        "(fixture) the gitlink is not unmerged"
+    );
+    git(
+        &sub,
+        &[
+            "config",
+            "filter.subevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    touch_at(&sub.join("s.txt"), 1_000_000_000);
+    let _ = has_uncommitted_changes(&root, &options());
+    touch_at(&sub.join("s.txt"), 1_000_086_400);
+    let _ = staged_patch(
+        &root,
+        "HEAD",
+        &fresh(&scratch, "unmerged-staged"),
+        &options(),
+    );
+    touch_at(&sub.join("s.txt"), 1_000_172_800);
+    let _ = judge_patch(&root, "HEAD", &fresh(&scratch, "unmerged-tree"), &options());
+    touch_at(&sub.join("s.txt"), 1_000_259_200);
+    let _ = dirty_submodules(&root, &options());
+    assert!(
+        !ran.exists(),
+        "a look ran a filter the configuration of an unmerged gitlink's repository defines"
+    );
+    touch_at(&sub.join("s.txt"), 1_000_345_600);
+    git(&sub, &["status", "--porcelain"]);
+    assert!(ran.exists(), "(control) plain Git did not run the filter");
+}
+
 /// A repository in which commits are named in every way a session's commits can be, with
 /// the id of each.
 struct NamedCommits {
