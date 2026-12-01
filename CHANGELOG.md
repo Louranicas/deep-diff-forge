@@ -417,6 +417,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   refuses a non-UTF-8 file name with exit 3 (it is 4), and `check_units`' comment says it
   judges under the policy at the base alone; `EVIDENCE.md`'s status block, eleven tags (six minor versions) stale,
   names 0.11.1.
+- **Copies that contradicted the corrected texts** (ruling 1 of the lane's review, row 8):
+  `API_AND_IPC.md` says 128 MiB of accounted session data (a binary body not counted);
+  `ARCHITECTURE.md`, `SCHEMATICS.md`, `PRODUCTION_READINESS.md` and the council sandbox's module
+  comment say Podman gates, rootless only as the operator runs Podman; the command line crate's
+  README and `CLAUDE_CODE_BASH_CLI.md` give the range examples from the merge base; a daemon test's
+  comment quotes the corrected sentence.
 
 ### Tests and the gate (lane H1)
 

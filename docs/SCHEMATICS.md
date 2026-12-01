@@ -374,7 +374,7 @@ flowchart LR
         R2["Round 2 (challenge): concur / rebut / needs_test dispositions"]
     end
 
-    subgraph Sandbox["3. Rootless Podman gates (sandbox.rs)"]
+    subgraph Sandbox["3. Podman gates (sandbox.rs)"]
         Pod["8 gates: format, check, clippy, pedantic, tests, antipatterns, fuzz, mutation"]
         Iso["--network none, read-only /src /vendor /cargo-home, writable /work, container removal proof"]
     end
@@ -406,7 +406,7 @@ flowchart LR
 | Local daemon | `deep-diff-forge daemon` serves JSON-RPC 2.0 over Unix socket. | Multi-client local sessions, Protocol 3, Prometheus/JSON metrics. | Shipped (opt-in; 8 data + 2 control slots, 160 MiB read / 128 MiB in-flight caps, 64 LRU sessions, `cache_entries: 0`). |
 | Stdio RPC / MCP | `deep-diff-forge rpc`, `deep-diff-forge mcp`. | Coding agents and scripts without a daemon (Python `StdioClient`, 9 MCP tools). | Shipped. |
 | Agent hooks | `deep-diff-forge agent hook session-start\|post-tool\|stop`. | Live Claude Code advice (`diagnostics.v0`), stop judging (`forge-warden`), ledger. | Shipped (`hook-state.v13`, `.git/deep-diff-forge/ledger.jsonl`). |
-| Review council | `deep-diff-forge council prepare\|review\|gate\|status\|export-tuicr\|import-tuicr`. | Multi-provider adversarial review + rootless Podman gates + human journal. | Shipped (council exit codes `0`, `3`, `4`, `7`). |
+| Review council | `deep-diff-forge council prepare\|review\|gate\|status\|export-tuicr\|import-tuicr`. | Multi-provider adversarial review + Podman gates + human journal. | Shipped (council exit codes `0`, `3`, `4`, `7`). |
 | Parallel lanes | `--cluster [--parallel serial\|auto\|N]` on `--stdin-patch` / `--git-*` / `<old> <new>`. | Bounded local parallelism over `patch` and `risk` dimensions. | Shipped (`cluster` top-level subcommand withdrawn 2026-10-31 -> exit 2). |
 | Chain / Loom runners | `deep-diff-forge chain`, `deep-diff-forge loom`. | Historical target subcommands. | Withdrawn 2026-10-31 -> exit 2 (`--jsonl` uses `pipeline` stages). |
 
@@ -426,7 +426,7 @@ deep-diff-forge/
     deep-diff-forge-learning/    Local redacted JSONL receipt store, TrustPolicy, library-level learners & promotion gate.
     deep-diff-forge-daemon/      Unix-socket JSON-RPC 2.0 server (Protocol 3, 17 methods), admission, sessions, paging, metrics.
     deep-diff-forge-tui/         Interactive ratatui review cockpit (tree, diffview, notes, command palette, headless probe).
-    deep-diff-forge-review/      Adversarial council, 8 rootless Podman gates, mutation_scope, tuicr interop, hash-chained journal.
+    deep-diff-forge-review/      Adversarial council, 8 Podman gates, mutation_scope, tuicr interop, hash-chained journal.
     deep-diff-forge-sdk/         Stable Rust facade (review, rank, diagnostics, exit, Unix daemon Client).
     deep-diff-forge-cli/         deep-diff-forge binary: CLI, rpc, 9-tool MCP, agent hooks/ledger, eval, bench, deploy.
     deep-diff-forge-testkit/     Dev-only, unpublished Scratch owner-private temp directory helper.

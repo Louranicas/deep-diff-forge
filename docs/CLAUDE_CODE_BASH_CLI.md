@@ -80,7 +80,7 @@ deep-diff-forge -- doctor notes.txt --rank
 
 # gates: input guards (exit 7) and signal/label gates (exit 7 after printing document)
 git diff | deep-diff-forge --stdin-patch --rank --json --require-files --require-hunks
-deep-diff-forge --git-range main..HEAD --diagnostics --json --fail-on security,integrity
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity
 deep-diff-forge findings verify --findings found.jsonl --require-findings --require-all < change.patch
 
 # Claude Code / coding-agent setup, parity checks, on-demand judging and branch verification

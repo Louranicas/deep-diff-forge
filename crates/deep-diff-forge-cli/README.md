@@ -52,15 +52,15 @@ statuses, modes and blob IDs from `git diff --raw -z` records. Unlike
 ```bash
 deep-diff-forge --git-working-tree --include-untracked --json  # staged + unstaged + untracked vs HEAD
 deep-diff-forge --git-staged --rank                            # index vs HEAD
-deep-diff-forge --git-range main..HEAD --repo ../other --json  # commit range
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --repo ../other --json  # commit range, from the merge base
 deep-diff-forge --git-working-tree --acquisition-json          # deep-diff-forge.git-acquisition.v0
 ```
 
 For a CI or agent gate, refuse an empty, hunkless, or high-risk change instead of passing it:
 
 ```bash
-deep-diff-forge --git-range main..HEAD --rank --json --require-files --require-hunks   # exit 7 on refusal
-deep-diff-forge --git-range main..HEAD --diagnostics --fail-on security,integrity      # exit 7 on selected labels
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --rank --json --require-files --require-hunks   # exit 7 on refusal
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --fail-on security,integrity      # exit 7 on selected labels
 ```
 
 ## Surfaces
