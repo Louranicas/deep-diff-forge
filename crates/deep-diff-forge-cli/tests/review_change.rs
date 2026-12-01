@@ -96,13 +96,22 @@ fn only_repositories_inside_an_allowed_root_are_read() {
         "{}",
         escaped.message
     );
+    // (a subdirectory of a repository above the root: Git looks no higher than the root since
+    // lane C2 of 0.11.2, C2.2, and finds no repository; before, it found the one above and the
+    // refusal named its top level)
     let narrow = allowing(&[&a.0.join("sub")]);
     let above = call(
         &narrow,
         &json!({"repo": a.0.join("sub"), "selection": "staged"}),
     )
     .unwrap_err();
-    assert!(above.message.contains("top level"), "{}", above.message);
+    assert!(
+        above
+            .message
+            .contains("Git could not name the repository's directories"),
+        "{}",
+        above.message
+    );
 }
 
 /// The outline of a staged change is the CLI's `--git-staged --outline` for the same repository,
@@ -280,13 +289,16 @@ fn a_repo_that_does_not_resolve_under_a_root_gets_one_answer() {
         );
     }
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // (lane C2 of 0.11.2, C2.2: a repository above the root is not found, so the one sentence of a
+    // directory Git cannot place is said; before, "the repository's top level is outside the
+    // roots" told a client that a directory above the root is a repository)
     let narrow = allowing(&[&root.0.join("sub")]);
     let sub = root.0.join("sub");
     let above = call(&narrow, &json!({"repo": sub, "selection": "staged"})).unwrap_err();
     assert_eq!(
         above.message,
         format!(
-            "repo {}: the repository's top level is outside the roots this server may read (--allow-repo)",
+            "repo {}: Git could not name the repository's directories (not a Git repository, or Git refused or failed); Git's own words are not repeated to a client: run the command in the repository to see them (`git rev-parse --show-toplevel`)",
             sub.display()
         )
     );
@@ -1240,10 +1252,13 @@ fn a_path_replaced_after_the_look_is_read_as_stated() {
     let bin = Scratch::new("limit-git");
     let parked = swapped.0.with_extension("parked");
     let wrapper = bin.join("git");
+    // (the swap is made when the acquisition's first Git command, its filter listing, has
+    // answered: since lane C2 of 0.11.2, C2.2, no command of the acquisition finds the
+    // repository again, and every one is given the checked Git directory and top level as paths)
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\n[ -n \"$SWAP\" ] && case \" $* \" in\n  *\" rev-parse --show-toplevel \") {real} \"$@\"; rc=$?; mv {inside} {parked} && ln -s {outside} {inside}; exit $rc;;\n  *\" --no-index \"*|*\" --text \"*) ;;\n  *\" diff \"*\"--raw\"*) {real} \"$@\"; rc=$?; rm {inside} && mv {parked} {inside}; exit $rc;;\nesac\nexec {real} \"$@\"\n",
+            "#!/bin/sh\n[ -n \"$SWAP\" ] && [ ! -L {inside} ] && case \" $* \" in\n  *\" config --list \"*) {real} \"$@\"; rc=$?; mv {inside} {parked} && ln -s {outside} {inside}; exit $rc;;\n  *\" --no-index \"*|*\" --text \"*) ;;\n  *\" diff \"*\"--raw\"*) {real} \"$@\"; rc=$?; rm {inside} && mv {parked} {inside}; exit $rc;;\nesac\nexec {real} \"$@\"\n",
             real = real.trim(),
             inside = swapped.0.display(),
             parked = parked.display(),
@@ -1329,5 +1344,190 @@ fn an_untracked_hard_link_to_a_file_outside_the_roots_is_read_as_stated() {
     assert!(
         !text_of("pointer.txt").contains(marker) && text_of("pointer.txt").contains("far.txt"),
         "(control) an untracked symbolic link was read through: {answer}"
+    );
+}
+
+/// One `review_change` through `mcp` with a `git` first in `PATH` that logs every call, the
+/// answer and the number of the calls that find a repository (`rev-parse` asked for the top
+/// level, the Git directory or the common directory).
+fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize) {
+    use std::io::Write as _;
+    let bin = Scratch::new(&format!("discovery-{name}"));
+    let log = bin.join("calls.log");
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real} \"$@\"\n",
+            log = log.display(),
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut args = vec!["mcp".to_owned()];
+    for root in roots {
+        args.extend(["--allow-repo".to_owned(), root.display().to_string()]);
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(&args)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for line in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": {"repo": repo, "selection": "working_tree"}}}),
+    ] {
+        writeln!(input, "{line}").unwrap();
+    }
+    drop(input);
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let answer: Value = serde_json::from_str(out.lines().nth(1).unwrap()).unwrap();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let found = calls
+        .lines()
+        .filter(|call| {
+            call.contains("rev-parse")
+                && ["--show-toplevel", "--absolute-git-dir", "--git-common-dir"]
+                    .iter()
+                    .any(|asked| call.contains(asked))
+        })
+        .count();
+    (answer["result"].clone(), found)
+}
+
+/// Lane C2 of 0.11.2, C2.2: Git finds the repository once per request, no higher than the
+/// widest root that holds the path, and every Git command of the acquisition is given the
+/// checked Git directory and top level (none finds the repository again): a repository at the
+/// root, a subdirectory of one, nested roots, a Git directory made apart under the root, a
+/// linked working tree, an absorbed submodule and a root of `/` are each answered with one
+/// finding call. A root whose parent directory holds a `:` (which Git's ceiling list reads as a
+/// separator) is refused with words; a root whose own name holds one is read.
+#[test]
+fn a_repository_is_found_once_and_no_higher_than_its_root() {
+    let base = Scratch::new("discovery-layouts");
+    let base = std::fs::canonicalize(base.path()).unwrap();
+    let made = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("sub/f.txt"), "f\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "f"]);
+        std::fs::write(dir.join("sub/f.txt"), "f\ng\n").unwrap();
+    };
+    let at_root = base.join("at-root");
+    made(&at_root);
+    let apart = base.join("apart");
+    std::fs::create_dir(&apart).unwrap();
+    git(
+        &apart,
+        &[
+            "init",
+            "-q",
+            &format!("--separate-git-dir={}", base.join("apart.git").display()),
+        ],
+    );
+    std::fs::write(apart.join("a.txt"), "a\n").unwrap();
+    git(&apart, &["add", "."]);
+    git(&apart, &["commit", "-qm", "a"]);
+    std::fs::write(apart.join("a.txt"), "a\nb\n").unwrap();
+    let linked = base.join("linked");
+    git(
+        &at_root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(linked.join("sub/f.txt"), "f\nlinked\n").unwrap();
+    let sup = base.join("super");
+    made(&sup);
+    git(
+        &sup,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            at_root.to_str().unwrap(),
+            "mod",
+        ],
+    );
+    std::fs::write(sup.join("mod/sub/f.txt"), "f\nin the submodule\n").unwrap();
+    let root_slash = Path::new("/");
+    let cases: [(&str, Vec<&Path>, PathBuf); 8] = [
+        ("a repository at the root", vec![&at_root], at_root.clone()),
+        (
+            "a subdirectory of a repository at the root",
+            vec![&at_root],
+            at_root.join("sub"),
+        ),
+        ("nested roots", vec![&base, &at_root], at_root.join("sub")),
+        ("a Git directory made apart", vec![&base], apart.clone()),
+        ("a linked working tree", vec![&base], linked.clone()),
+        ("an absorbed submodule", vec![&base], sup.join("mod")),
+        ("a submodule's superproject", vec![&base], sup.clone()),
+        ("a root of /", vec![root_slash], at_root.join("sub")),
+    ];
+    for (n, (what, roots, repo)) in cases.into_iter().enumerate() {
+        let (answer, found) = served_and_counted(&roots, &repo, &format!("case-{n}"));
+        assert_eq!(answer["isError"], false, "{what}: {answer}");
+        assert_eq!(
+            found, 1,
+            "{what}: the repository was found {found} times in one request"
+        );
+    }
+    let colon = base.join("a:b");
+    let under = colon.join("root");
+    made(&under);
+    let (answer, found) = served_and_counted(&[&under], &under, "colon-above");
+    assert_eq!(
+        answer["isError"], true,
+        "a root below a `:` was read: {answer}"
+    );
+    assert!(
+        answer
+            .to_string()
+            .contains("which Git's ceiling list (GIT_CEILING_DIRECTORIES) cannot name"),
+        "{answer}"
+    );
+    assert_eq!(
+        found, 0,
+        "Git was asked about a root it cannot be kept under"
+    );
+    let named = base.join("c:d");
+    made(&named);
+    let (answer, _) = served_and_counted(&[&named], &named, "colon-named");
+    assert_eq!(
+        answer["isError"], false,
+        "a root whose own name holds a `:`: {answer}"
     );
 }

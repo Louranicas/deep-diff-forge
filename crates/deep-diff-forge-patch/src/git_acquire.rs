@@ -922,11 +922,7 @@ pub fn acquire(
     selection: &GitSelection,
     options: &GitAcquireOptions,
 ) -> Result<GitAcquisition, GitAcquireError> {
-    if options.include_untracked && *selection != GitSelection::WorkingTree {
-        return Err(GitAcquireError::InvalidSelection {
-            detail: "untracked files can only be included in a working-tree selection".to_owned(),
-        });
-    }
+    untracked_only_with_the_working_tree(selection, options)?;
     let deadline = deadline_after(options.time_limit);
     let probe = Runner {
         options,
@@ -943,7 +939,64 @@ pub fn acquire(
     if top.last() == Some(&b'\n') {
         top.pop();
     }
-    let root = path_from_bytes(top);
+    acquire_at(path_from_bytes(top), selection, options, deadline)
+}
+
+/// [`acquire`] for a repository whose directories a caller has found and checked
+/// ([`repository_dirs`], [`look_inside`]): every Git command of the acquisition runs from
+/// `dirs.top` with `GIT_DIR` set to `dirs.git_dir`, the working tree's own Git directory (for a
+/// linked tree its directory under the common one, which keeps its `HEAD` and index), and
+/// `GIT_WORK_TREE` to `dirs.top`, so none of them finds the repository again from a path the
+/// client named (lane C2 of 0.11.2, C2.2). They are paths all the same: what stands at them when
+/// Git opens them is what is read, so a path replaced after the check is read (stated).
+///
+/// # Errors
+/// Any [`GitAcquireError`]; nothing partial is returned.
+pub fn acquire_checked(
+    dirs: &RepositoryDirs,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+) -> Result<GitAcquisition, GitAcquireError> {
+    untracked_only_with_the_working_tree(selection, options)?;
+    let mut pinned = options.clone();
+    pinned.env.extend([
+        (
+            OsString::from("GIT_DIR"),
+            dirs.git_dir.clone().into_os_string(),
+        ),
+        (
+            OsString::from("GIT_WORK_TREE"),
+            dirs.top.clone().into_os_string(),
+        ),
+    ]);
+    acquire_at(
+        dirs.top.clone(),
+        selection,
+        &pinned,
+        deadline_after(options.time_limit),
+    )
+}
+
+/// Untracked files are captured only with the working tree.
+fn untracked_only_with_the_working_tree(
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+) -> Result<(), GitAcquireError> {
+    if options.include_untracked && *selection != GitSelection::WorkingTree {
+        return Err(GitAcquireError::InvalidSelection {
+            detail: "untracked files can only be included in a working-tree selection".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// [`acquire`] from the top level `root`, by `deadline`.
+fn acquire_at(
+    root: PathBuf,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+    deadline: std::time::Instant,
+) -> Result<GitAcquisition, GitAcquireError> {
     let runner = Runner {
         options,
         cwd: root.clone(),

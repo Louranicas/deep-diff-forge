@@ -90,8 +90,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   answer before anything is resolved: before, `R/../../…/etc/ssh/../../R` was read when the
   directory between exists and refused when it does not. A repository whose top level, Git
   directory or common Git directory is outside the roots is named by the path as sent and that
-  kind, no longer by the path Git resolved (the top-level refusal still tells that a directory
-  above the root is a Git repository). A Git command that fails is answered with its name, its
+  kind, no longer by the path Git resolved (a repository above the root is
+  not found at all since C2.2, below). A Git command that fails is answered with its name, its
   exit status and a fixed sentence, and a repository whose directories Git cannot name with one
   fixed sentence: Git's words were repeated, and they quoted what Git read (a value of a file
   the repository's configuration includes from outside the roots). The command line's Git
@@ -208,6 +208,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   has no stop's verdict. A save whose key lost to another hook's says "no session state or lists
   were written" (the key's helper writes and removes a file of its own first), not "nothing was
   written".
+
+- **`review_change` finds a repository once, no higher than its root** (lane C2, C2.2). Git
+  searched for the repository from the path asked for, above the allowed root too, and searched
+  again for the acquisition: a repository above the root was found and refused with words that
+  told a client that the directory above the root is a repository. Git now looks no higher than
+  the widest root that holds the path (`GIT_CEILING_DIRECTORIES`, the server's own ceiling kept
+  after it), and every Git command of the acquisition is given the checked Git directory and top
+  level. **Changed from 0.11.1:** a path below a repository that lies above the root gets the
+  answer of a directory that is no repository, and a root whose parent directory's path holds a
+  `:` is refused (Git's ceiling list cannot name it). A path replaced after the check is read as
+  before (stated).
 
 ### Documentation
 

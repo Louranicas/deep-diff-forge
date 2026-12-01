@@ -1464,8 +1464,17 @@ says when it closed:
   naming only the path as sent, and a repository refused for a directory Git resolved outside the
   roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1
   gave the errno and the resolved path); a `repo` with a `..` component gets the one answer
-  before anything is resolved. The top-level refusal still tells that a directory above the
-  root is a Git repository. No answer repeats Git's words: a failing Git command is named with
+  before anything is resolved. Since 0.11.2 Git looks for the repository no higher than the
+  widest root that holds the path asked for (`GIT_CEILING_DIRECTORIES` set to the directory
+  above that root, the server's own ceiling kept after it), and it is found once: every Git
+  command of the acquisition is given the Git directory and the top level that were checked
+  (`GIT_DIR`, `GIT_WORK_TREE`), and none finds the repository again from the path asked for
+  (`a_repository_is_found_once_and_no_higher_than_its_root`). A repository above the root was
+  found and refused with words that told a client the directory above the root is one; it is not
+  found now. A root whose parent directory's path holds a `:` is refused with words: Git's
+  ceiling list reads `:` as a separator, and such an entry stops nothing (measured with Git
+  2.56.1). The checked directories are paths: what stands at them when Git opens them is read
+  (threat table, L3b). No answer repeats Git's words: a failing Git command is named with
   its exit status, and a repository whose directories Git cannot name gets one sentence. An
   untracked link to a directory is refused before `git diff --no-index` is run on that entry (DDF queries the target's file type).
   The roots are an operator decision: any client of that daemon or MCP server can
