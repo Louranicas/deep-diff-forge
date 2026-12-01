@@ -185,7 +185,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. An over-budget index listing or a failed git ls-files command returns code 3.): refused where a submodule's Git directory or its `commondir` lies outside the
   roots, holds a symbolic link, a FIFO or a device, or cannot be looked through; where a
   gitlink's working-tree entry is a regular file or lies under one (a submodule changed to a
-  file, not yet staged); where a gitlink whose working-tree entry is a symbolic link, or lies under one: the working-tree read is refused (Git reads it as a type change; 0.11.1 answered); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's Git
+  file, not yet staged); where a gitlink's working-tree entry is a symbolic link, or lies under one, the working-tree read is refused (Git reads an entry that is a link as a type change, and one under a link as deleted; 0.11.1 answered); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's Git
   directory's name ends in white space or is not UTF-8, or its `.git` is a link to a `.git`
   file, and every `.git` or `commondir` form the exact reading refuses (a final space, tab or
   `\r`, two final newlines, more than 4,096 bytes); where the index listing passes 64 MiB
