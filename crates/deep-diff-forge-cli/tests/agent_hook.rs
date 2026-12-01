@@ -3193,7 +3193,13 @@ fn a_gitlink_without_gitmodules_runs_no_filter_and_its_changes_are_named() {
         "untracked in the embedded repository\n",
     )
     .unwrap();
-    let said = stop_words(&stop_from(&root, "s", &script)).to_owned();
+    // (a stop that says nothing is a failure of this test by name, not of the helper)
+    let decision = stop_from(&root, "s", &script);
+    let said = if decision.is_null() {
+        String::new()
+    } else {
+        stop_words(&decision).to_owned()
+    };
     assert!(
         !ran.exists(),
         "a hook ran a filter the configuration of a gitlink's repository defines"
