@@ -126,6 +126,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   also makes such a file a raw record with no patch block, which the pairing refuses, so it is
   not used; the documents that said nothing is written now say this.
 
+### Documentation
+
+- **`SECURITY.md` has one table of deployments and adversaries** ("Scope and trust boundaries"):
+  twelve rows, each with what its adversary may read, execute and write, the words it gets back
+  and what decides, static and concurrent adversaries apart, and "Git read it", "its bytes were
+  in an answer" and "it influenced the answer" apart. Each stated limit is listed under the table
+  with the row it belongs to, and the owner's open decision (whether an agent confined to its
+  workspace is in scope) is one cell. Held word for word by
+  `the_threat_table_is_held_word_for_word`.
+- **Sentences of `SECURITY.md` corrected to the code** (the audit of 2026-12-01, security-doc
+  proposal 3): the hooks' state is schema v13, and a build reads v10 to v13 (it said v10, and
+  that v9 was read); four files per session and two shared (it said up to three); the list of
+  commits is capped at 67 MiB (it said 65); the policy a stop judges under; a stop's silence; "a
+  hook exits 0, always" (a failed write of its answer exits 3, a panic 101; never 2); what the
+  state directory holds in clear; which failures block once; the TUI's features; the scope line
+  and the shipped binaries; the MCP server's nine read-only tools and the stdio servers' boundary;
+  that the state directory grows with sessions; and that `agent policy-accept` takes the digest
+  from standard input (also an erratum of DDF-2026-012).
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

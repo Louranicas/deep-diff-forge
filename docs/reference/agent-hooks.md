@@ -1428,10 +1428,11 @@ Stated limits, which the judge on the pull request covers:
     path stands after the path is rewritten: when it is readable again and fails the same
     rule, the stop is judged and says FAIL STANDS; it does not block again (the memory of a
     failure is by its rule, signal and path, and the number of items the judge cites).
-- The state of a session is up to three files in the user's state directory
+- The state of a session is four files in the user's state directory
   (`deep-diff-forge/hooks` under `$XDG_STATE_HOME`, else under `~/.local/state`), found by
-  the session's id: the state, the list of commits that were there when it began, and the
-  list of commits that have their answer. Files of sessions that have
+  the session's id: the state, the list of commits that were there when it began, the
+  list of commits that have their answer, and the session's lock file; two more are shared by
+  the account, the HMAC key (`key`) and a `.gitignore`. Files of sessions that have
   ended are not removed. The state directory may be anywhere, also inside another Git
   repository (a home directory that is a dotfiles repository): the hooks keep their state and
   take the session's lock there as anywhere else, and write the state through the directory

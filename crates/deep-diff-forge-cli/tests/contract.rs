@@ -2433,3 +2433,220 @@ fn reason_classes_match_the_document() {
         assert!(flat.contains(words), "agent-hooks.md: {words}");
     }
 }
+
+/// The header of `SECURITY.md`'s table "Deployments and adversaries" (lane C2 of 0.11.2).
+const THREAT_HEADER: &str = "| Row | Deployment and adversary | Static or concurrent | May read | May execute | May write | Words returned | Authority | Ways out |";
+
+/// The rows of that table, cell by cell, as the document must have them.
+const THREAT_ROWS: [[&str; 9]; 12] = [
+    [
+        "1",
+        "A patch's author; the tools that take a patch (the CLI's patch input, `review_patch`, `rank_patch`, `review_outline`, `review_hunks`, `diagnose_patch`, `verify_findings`, and the socket's and `rpc`'s patch methods)",
+        "static",
+        "the patch only; no repository and no file it names",
+        "nothing",
+        "nothing",
+        "its paths and lines, escaped for a terminal and in JSON; the text reaches a model as data",
+        "the gate flags (`--require-*`) and the judge decide; a review is evidence",
+        "defects",
+    ],
+    [
+        "2",
+        "A repository's author, its files written before the call; `review_change` under `--allow-repo`",
+        "static",
+        "what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a) and what links inside its Git directory lead to, whose bytes were in an answer (L2b); a hard link under the root (L2c)",
+        "no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9)",
+        "the index's cached stat data (L2d); through a linked index, a file outside the root (L2b)",
+        "the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated",
+        "the operator's roots",
+        "stated limits L2a, L2b, L2c, L2d",
+    ],
+    [
+        "3",
+        "A repository's author and a process writing under the root while a `review_change` call runs",
+        "concurrent",
+        "as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b)",
+        "a filter written into the configuration after the listing runs (L3a)",
+        "as row 2",
+        "as row 2",
+        "none beyond row 2: every check is followed by a use",
+        "stated limits L3a, L3b",
+    ],
+    [
+        "4",
+        "A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT`",
+        "static",
+        "every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository",
+        "as row 2",
+        "as row 2",
+        "as row 2",
+        "the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user",
+        "stated limits L4a, L4b",
+    ],
+    [
+        "5",
+        "An agent confined to its workspace (the root) while the server is not",
+        "static and concurrent",
+        "rows 2 and 3, the agent in both roles: the server reads for it what it cannot",
+        "rows 2 and 3",
+        "rows 2 and 3",
+        "as row 2",
+        "the agent's confinement, which does not reach Git started by the server",
+        "**Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a",
+    ],
+    [
+        "6",
+        "The hooks, outside an agent's sandbox, with the agent confined to its workspace",
+        "static and concurrent",
+        "the project's Git directory, object store and `info/exclude` (L6a, L6b)",
+        "the hooks' Git calls that compare a working tree with the repository's filters on (L6c); a filter written into the hooks' scratch configuration under the Git common directory (L6d)",
+        "the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data",
+        "the hooks' messages to the agent, which repeat Git's last failure line (L6e)",
+        "the judge on the pull request; the hooks are advice",
+        "the decision of row 5: stated limits L6a, L6b, L6c, L6d, L6e, L6f",
+    ],
+    [
+        "7",
+        "An agent or shell running as the user, unconfined, and the hooks",
+        "static and concurrent",
+        "everything the user can",
+        "everything the user can",
+        "the settings, Git's records, the hooks' state, key, ledger, scratch and judge",
+        "the hooks' messages",
+        "the judge on the pull request; the hooks are advice, not a boundary",
+        "stated limit L7a",
+    ],
+    [
+        "8",
+        "Another process of the same user",
+        "concurrent",
+        "everything the user can, between any check and its use",
+        "everything the user can",
+        "everything the user can",
+        "none of DDF's",
+        "the OS account is the boundary: owner-only modes, socket credentials and private directories do not keep it out",
+        "stated limit L8a",
+    ],
+    [
+        "9",
+        "The user's protected Git configuration (global, system, command) and the filters it installs",
+        "static",
+        "(trusted)",
+        "its filters, on the files a repository's attributes choose",
+        "what its filters write",
+        "their output, which is what the repository stores (a Git LFS pointer)",
+        "the user, as Git's own model has it",
+        "trusted (decided 2026-10-31)",
+    ],
+    [
+        "10",
+        "Another user or an unrelated tenant on the host",
+        "static and concurrent",
+        "nothing of the daemon: it serves only its own user",
+        "nothing",
+        "nothing",
+        "nothing",
+        "not supported: use an OS account of its own",
+        "out of scope",
+    ],
+    [
+        "11",
+        "The administrator or the kernel",
+        "static and concurrent",
+        "everything",
+        "everything",
+        "everything",
+        "everything",
+        "trusted",
+        "out of scope",
+    ],
+    [
+        "12",
+        "A program that shows MCP or JSON answers to a person",
+        "static",
+        "the answers",
+        "nothing",
+        "nothing",
+        "the wire text is escaped; strings decoded from it carry their raw control characters",
+        "the program that renders them",
+        "stated limit L12a",
+    ],
+];
+
+/// Lane C2 of 0.11.2 (C2.5): `SECURITY.md`'s table of deployments and adversaries is held word for
+/// word, every row of it read (not a prefix); each stated limit under it (`- **L<id>** (row <n>):`)
+/// is named in the "Ways out" cell of the row it names, every limit a cell names is listed, and
+/// one cell, row 5's, carries the owner's decision 7, so that either answer is that one cell's
+/// change. Each "threat table, L…" a sentence of `SECURITY.md` cites is a listed limit.
+#[test]
+fn the_threat_table_is_held_word_for_word() {
+    let text = repo_text("SECURITY.md");
+    let rows = table_rows(&text, THREAT_HEADER);
+    let expected: Vec<Vec<String>> = THREAT_ROWS
+        .iter()
+        .map(|row| row.iter().map(|cell| (*cell).to_owned()).collect())
+        .collect();
+    assert_eq!(rows, expected, "the threat table of SECURITY.md");
+    let list = &text[text
+        .find("Stated limits by row:")
+        .expect("the list of stated limits")..];
+    let limits: Vec<(String, String)> = list
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with("- **L") || line.starts_with("  "))
+        .filter_map(|line| {
+            let rest = line.strip_prefix("- **")?;
+            let (id, rest) = rest.split_once("** (row ")?;
+            let (row, _) = rest.split_once("):")?;
+            Some((id.to_owned(), row.to_owned()))
+        })
+        .collect();
+    assert!(limits.len() >= 10, "{limits:?}");
+    let named = |cell: &str| -> Vec<String> {
+        cell.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| {
+                word.len() > 1
+                    && word.starts_with('L')
+                    && word[1..].starts_with(|c: char| c.is_ascii_digit())
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    for (id, row) in &limits {
+        let cells = rows
+            .iter()
+            .find(|cells| cells[0] == *row)
+            .unwrap_or_else(|| panic!("{id} names row {row}, which the table does not have"));
+        assert!(
+            named(&cells[8]).contains(id),
+            "{id} is not named by its row {row}: {}",
+            cells[8]
+        );
+    }
+    for cells in &rows {
+        for id in named(&cells[8]) {
+            assert!(
+                limits.iter().any(|(listed, _)| *listed == id),
+                "row {} names {id}, which is not listed",
+                cells[0]
+            );
+        }
+    }
+    let decisions: Vec<&str> = rows
+        .iter()
+        .filter(|cells| cells.iter().any(|cell| cell.contains("Decision 7")))
+        .map(|cells| cells[0].as_str())
+        .collect();
+    assert_eq!(decisions, ["5"], "the one cell of the owner's decision 7");
+    assert!(rows[4][8].starts_with("**Decision 7:** "), "{}", rows[4][8]);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for cited in flat.split("threat table, ").skip(1) {
+        let end = cited.find(')').unwrap_or(cited.len());
+        for id in named(&cited[..end]) {
+            assert!(
+                limits.iter().any(|(listed, _)| *listed == id),
+                "SECURITY.md cites {id}, which is not listed"
+            );
+        }
+    }
+}
