@@ -1561,27 +1561,12 @@ exit "$code"
 fn a_cause_a_stop_holds_once_is_said_to_block_the_first_stop() {
     use std::os::unix::fs::PermissionsExt as _;
     const ONCE: &str = "The stop may differ: a cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop of a turn that meets it, at most three stops of the session, and is then UNJUDGED, or HOLD for the label (the session's memory of it is not read here)";
-    let skip = |root: &Path| {
-        git(root, &["update-index", "--skip-worktree", "a.rs"]);
-        silence_a_lint(root);
-    };
-    let unreadable = |root: &Path| {
-        let file = root.join("secret.txt");
-        std::fs::write(&file, "x\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
-    };
-    let gap = |root: &Path| {
-        std::fs::write(root.join("a.rs"), "fn a() {}\nfrobnicate\nfn b() {}\n").unwrap()
-    };
-    let rule_hold =
-        |root: &Path| std::fs::write(root.join("a.rs"), "fn a() {}\nheld\nfn b() {}\n").unwrap();
-    let cases: [(&str, &dyn Fn(&Path), bool); 4] = [
-        ("skip-worktree", &skip, true),
-        ("unreadable", &unreadable, true),
-        ("version gap", &gap, true),
-        ("a rule's hold", &rule_hold, false),
-    ];
-    for (name, change, once) in cases {
+    for (name, once) in [
+        ("skip-worktree", true),
+        ("unreadable", true),
+        ("version gap", true),
+        ("a rule's hold", false),
+    ] {
         let scratch = Scratch::new("agent-check-once");
         let (home, root) = repository(&scratch);
         let judge_path = scratch.join("judge");
@@ -1598,7 +1583,21 @@ fn a_cause_a_stop_holds_once_is_said_to_block_the_first_stop() {
             &input("SessionStart", &root, "s1"),
         );
         assert_eq!(code, 0);
-        change(&root);
+        match name {
+            "skip-worktree" => {
+                git(&root, &["update-index", "--skip-worktree", "a.rs"]);
+                silence_a_lint(&root);
+            }
+            "unreadable" => {
+                let file = root.join("secret.txt");
+                std::fs::write(&file, "x\n").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            "version gap" => {
+                std::fs::write(root.join("a.rs"), "fn a() {}\nfrobnicate\nfn b() {}\n").unwrap();
+            }
+            _ => std::fs::write(root.join("a.rs"), "fn a() {}\nheld\nfn b() {}\n").unwrap(),
+        }
         if name == "unreadable" && std::fs::read(root.join("secret.txt")).is_ok() {
             continue; // (an account that reads every file: nothing to hold)
         }
