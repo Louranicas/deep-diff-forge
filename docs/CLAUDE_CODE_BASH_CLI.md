@@ -71,7 +71,7 @@ git diff | deep-diff-forge --stdin-patch --rank --json --allow-empty
 # structured Git input (runs git itself; sees untracked files and C-quoted paths)
 deep-diff-forge --git-working-tree --include-untracked --json
 deep-diff-forge --git-staged --rank --fail-on security,integrity
-deep-diff-forge --git-range main..HEAD --repo ../other --diagnostics --json
+deep-diff-forge --git-range "$(git -C ../other merge-base main HEAD)..HEAD" --repo ../other --diagnostics --json
 deep-diff-forge --git-working-tree --acquisition-json
 
 # two regular files through hardened `git diff --no-index`, sealed (`--` if a path is a command name)

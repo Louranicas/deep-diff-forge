@@ -186,8 +186,10 @@ plus builds). It must end `result: GREEN`, and its RECEIPT is cited in `EVIDENCE
 Up to 0.8.3, `main` reached GitHub only through a merged pull request: the branch ruleset
 requires a PR, thirteen passing checks (the PR-time jobs of `ci.yml` and the two
 CodeQL analyses of `codeql.yml`), an
-up-to-date branch, and allows no bypass. From 0.8.4 nothing runs at GitHub: `main` moves on
-GitLab, and the release commit passes `scripts/ci_local.sh` instead. The tag is cut with the
+up-to-date branch, and allows no bypass. From 0.8.4 `main` moves on GitLab, and the release
+commit passes `scripts/ci_local.sh` instead. GitHub, a mirror that takes pushes and pull requests
+again since 2026-11-22, runs `ci.yml` and `codeql.yml` on pull requests to it and on pushes to its
+`main`, not as a step of the release ([quality gates](reference/quality-gates.md)). The tag is cut with the
 `justfile` recipe, on the `HEAD` of the worktree it runs in, under the procedure below:
 
 ```bash

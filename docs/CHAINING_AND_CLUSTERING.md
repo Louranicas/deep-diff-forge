@@ -67,9 +67,11 @@ git diff | deep-diff-forge --stdin-patch --jsonl | jq -c 'select(.hunks > 3)'
 # CI gate: verify contracts, fail on security/integrity signals or truncated evidence.
 set -euo pipefail
 deep-diff-forge chain-contract
-deep-diff-forge --git-range "origin/main..HEAD" --json --require-files --require-hunks > review.json
-deep-diff-forge --git-range "origin/main..HEAD" --rank --fail-on security,integrity --json > rank.json
-deep-diff-forge --git-range "origin/main..HEAD" --diagnostics --json > diagnostics.json
+# From the merge base: origin/main..HEAD would also show, reversed, what main gained after the branch.
+base=$(git merge-base origin/main HEAD)
+deep-diff-forge --git-range "$base..HEAD" --json --require-files --require-hunks > review.json
+deep-diff-forge --git-range "$base..HEAD" --rank --fail-on security,integrity --json > rank.json
+deep-diff-forge --git-range "$base..HEAD" --diagnostics --json > diagnostics.json
 ```
 
 ### Historical Target Design (Withdrawn — Not Built)
@@ -135,7 +137,7 @@ flowchart LR
 git diff | deep-diff-forge --stdin-patch --cluster --json
 
 # Bounded parallelism for CI runners.
-deep-diff-forge --git-range "origin/main..HEAD" --cluster --parallel 4 --json
+deep-diff-forge --git-range "$(git merge-base origin/main HEAD)..HEAD" --cluster --parallel 4 --json
 
 # Direct file pair in clustered mode.
 deep-diff-forge old.rs new.rs --cluster --parallel 2 --json
