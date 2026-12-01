@@ -1112,7 +1112,7 @@ fn a_check_judges_a_commit_in_bound_mode_as_a_stop_does() {
 /// F3.e: `--require-pass` exits 7 through the one door when there is no unit (a clean
 /// checkout with no session: the vacuous pass) and when a unit is not a pass; the document is
 /// printed first. A passing unit without a session exited 0 until 0.11.1; since lane C3 of 0.11.2
-/// it exits 7 too, by its own reason: a check without a session is not a stop's whole answer.
+/// it exits 7 too, by its own reason: a check without a session always finds a tracked difference.
 #[test]
 fn require_pass_refuses_when_there_is_no_unit() {
     let scratch = Scratch::new("agent-check-require-pass");
@@ -1323,7 +1323,7 @@ fn refused_as_not_whole(home: &Path, cwd: &Path, args: &[&str], cause: &str) -> 
     );
     assert_eq!(
         code, 7,
-        "{cause}: --require-pass passed an answer that is not the stop's whole answer: {stderr} {doc}"
+        "{cause}: --require-pass passed although the check found a tracked difference: {stderr} {doc}"
     );
     let n = units.len();
     assert_eq!(
@@ -1352,7 +1352,7 @@ fn require_pass_passes_the_stop_s_whole_answer() {
     assert_eq!(
         (code, stderr.as_str()),
         (0, ""),
-        "the stop's whole answer was refused: {stdout}"
+        "a check with no tracked difference was refused: {stdout}"
     );
     let doc: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(doc["stop"]["whole_answer"], true, "{doc}");
