@@ -358,6 +358,27 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read
   through". The same inputs are refused; only the words changed (lane C2 added the refusal in
   this release; 0.11.1 did not have it).
+- **`SECURITY.md`'s daemon sentences say what holds** (register KI-113; lane DS of a later
+  release repairs the bounds themselves): eight data connections and two control slots; the
+  30-second `WRITE_TIMEOUT` is the client's socket timeout and the server's bound is
+  `RESPONSE_WRITE_LIMIT`; one client can hold every data slot as long as it keeps sending; the
+  budgets count a line's bytes while its parse is bounded by none (a 20 MiB line raised the
+  daemon's peak memory by 659 MiB); a disconnect does not end a request's work; the retained
+  sessions' cap does not count a binary patch's body; sessions are shared by every client of
+  the account (measured on this release's code).
+- **The council's sandbox is not said to be rootless** (register KI-112; lane CN of a later
+  release measures and records it): whether Podman runs rootless, and whether the gates' IDs are
+  root's, is the operator's setup and not checked, and Podman's default `--http-proxy=true`
+  passes the host's proxy variables into each gate container.
+- **"A repository's own filters never run" is narrowed** (register KI-111): they are switched
+  off as listed when a call begins; one written into the configuration while the call runs does
+  run (threat table, L3a and L6f).
+- **Threat table, row 6 and L6a, say what the hooks do with links inside the Git directory**:
+  with `objects` and `refs` linked to a repository outside the workspace, a start and a stop
+  name its commits by their ids, the project's records keep those ids, and the judge is given
+  its content in the patch, which lies in the stop's scratch directory until the stop ends
+  (measured on 0.11.1 and this release; held by
+  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`).
 
 ## [0.11.1] - 2026-11-30
 
