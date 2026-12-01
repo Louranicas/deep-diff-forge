@@ -199,8 +199,9 @@ fn reject_saturated_peer(mut stream: UnixStream) {
     let line = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":{PEER_SATURATED_CODE},\"message\":\"saturated: active peer limit reached\"}}}}\n"
     );
-    let _ = stream.write_all(line.as_bytes());
-    let _ = stream.flush();
+    if stream.write_all(line.as_bytes()).is_ok() {
+        drop(stream.flush());
+    }
 }
 
 /// Resolve and bind the requested MCP Unix domain socket (`"default"` uses
@@ -266,10 +267,18 @@ where
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let stream = incoming?;
+        let stream = match incoming {
+            Ok(stream) => stream,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         reap_finished_handles(&mut handles);
-        let peer_uid = authenticate_peer(&stream, expected_uid)?;
-        configure_peer_timeouts(&stream)?;
+        let Ok(peer_uid) = authenticate_peer(&stream, expected_uid) else {
+            continue;
+        };
+        if configure_peer_timeouts(&stream).is_err() {
+            continue;
+        }
         accepted += 1;
         if let Some(slot) = try_acquire_peer_slot(&active, max_active_peers) {
             let callback = Arc::clone(&on_peer);
@@ -286,7 +295,7 @@ where
         }
     }
     for handle in handles {
-        let _ = handle.join();
+        drop(handle.join());
     }
     Ok(())
 }
@@ -513,7 +522,7 @@ mod tests {
                     stream.flush().expect("flush reply");
                 }),
             );
-            let _ = done_tx.send(res);
+            drop(done_tx.send(res));
         });
 
         let mut client = UnixStream::connect(&sock_path).expect("connect to UDS");
@@ -560,16 +569,18 @@ mod tests {
                 &stop_bg,
                 Some(3),
                 Arc::new(move |mut stream: UnixStream, peer_uid: u32| {
-                    let _ = entered_tx.send(peer_uid);
-                    let _ = release_rx
+                    entered_tx.send(peer_uid).ok();
+                    release_rx
                         .lock()
                         .expect("lock rx")
-                        .recv_timeout(Duration::from_millis(500));
-                    let _ = writeln!(stream, "{{\"admitted\":{peer_uid}}}");
-                    let _ = stream.flush();
+                        .recv_timeout(Duration::from_millis(500))
+                        .ok();
+                    if writeln!(stream, "{{\"admitted\":{peer_uid}}}").is_ok() {
+                        drop(stream.flush());
+                    }
                 }),
             );
-            let _ = done_tx.send(res);
+            drop(done_tx.send(res));
         });
 
         // Peer 1 connects and holds the single active slot (max_active_peers = 1).
@@ -644,7 +655,7 @@ mod tests {
 
         // Add one still-running handle and one finished handle; only the finished one is reaped.
         let running = std::thread::spawn(move || {
-            let _ = hold_rx.recv();
+            hold_rx.recv().ok();
         });
         let finished = std::thread::spawn(|| {});
         while !finished.is_finished() {

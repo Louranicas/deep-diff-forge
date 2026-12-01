@@ -743,6 +743,7 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
 
     drop(reader);
     drop(writer);
-    let _ = child.kill();
-    let _ = child.wait();
+    if child.kill().is_ok() {
+        drop(child.wait());
+    }
 }
