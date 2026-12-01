@@ -586,6 +586,9 @@ fn the_campaign_uses_nothing_bash_3_2_lacks() {
 
 /// P7: each step's line carries its time, and what it skipped in one form; a failed step shows
 /// the end of its output; the receipt lists every step with its status, seconds and skip.
+/// QA2c (KI-152): a failed step names the test runner's verdicts it printed, however far above
+/// its last 15 lines (`buried`: a `... FAILED` line 100 lines above the end), and its whole
+/// output is kept in a file under `DDF_GATE_KEEP`, whose path is printed.
 #[test]
 fn the_gate_says_how_long_each_step_took_and_what_it_skipped() {
     let s = scratch("gate-steps");
@@ -594,6 +597,7 @@ fn the_gate_says_how_long_each_step_took_and_what_it_skipped() {
         .args([
             "-c",
             r#"gate_steps="$1/steps.tsv"
+DDF_GATE_KEEP="$1/kept"
 . "$2/scripts/gate_steps.sh"
 step "quick" true
 step "slow" sleep 1
@@ -601,6 +605,7 @@ step "corpus" sh -c 'echo working; echo "skipped: no corpus here (c)"'
 step "tests" printf 'test result: ok. 3 passed; 0 failed; 2 ignored; 0 measured\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured\n'
 step "matrix" printf 'real rows: 0 run, 12 skipped\nskipped: 12 rows (12 no FW_BIN)\nrows red: 0\n'
 step "red" sh -c 'echo one; echo two; exit 3'
+step "buried" sh -c 'echo "test a::b ... FAILED"; i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo "line $i"; done; exit 101'
 gate_receipt "$1/receipt.json" 0123abc
 echo "failed: $failed""#,
             "bash",
@@ -634,12 +639,34 @@ echo "failed: $failed""#,
     );
     assert_eq!(line("FAIL", "red").1, "");
     assert!(stdout.contains("\n    one\n    two\n"), "{stdout}");
-    assert!(stdout.ends_with("failed: 1\n"), "{stdout}");
+    assert!(stdout.ends_with("failed: 2\n"), "{stdout}");
+    // the buried verdict is named, and the whole output is kept where the gate says
+    let buried = stdout
+        .split_once("FAIL buried (")
+        .unwrap_or_else(|| panic!("no FAIL buried line: {stdout}"))
+        .1;
+    assert!(
+        buried.contains("\n    test a::b ... FAILED\n"),
+        "a failed step does not name the test that failed above its last 15 lines: {stdout}"
+    );
+    let kept = buried
+        .lines()
+        .find_map(|line| line.strip_prefix("    whole output: "))
+        .unwrap_or_else(|| panic!("a failed step does not print where its output is kept: {stdout}"));
+    assert!(
+        kept.starts_with(s.0.join("kept").to_str().unwrap()) && kept.ends_with(".failed-buried.log"),
+        "{kept}"
+    );
+    let whole = std::fs::read_to_string(kept).unwrap();
+    assert!(
+        whole.starts_with("test a::b ... FAILED\n") && whole.ends_with("line 100\n"),
+        "{whole}"
+    );
 
     let receipt: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(s.0.join("receipt.json")).unwrap()).unwrap();
     assert_eq!(receipt["commit"], "0123abc");
-    assert_eq!(receipt["failed"], 1);
+    assert_eq!(receipt["failed"], 2);
     assert_eq!(receipt["uncommitted_changes"], false);
     assert!(
         receipt["started"].as_str().unwrap().ends_with('Z'),
@@ -647,12 +674,18 @@ echo "failed: $failed""#,
     );
     let steps = receipt["steps"].as_array().unwrap();
     let names: Vec<&str> = steps.iter().map(|s| s["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["quick", "slow", "corpus", "tests", "matrix", "red"]);
+    assert_eq!(
+        names,
+        ["quick", "slow", "corpus", "tests", "matrix", "red", "buried"]
+    );
     let status: Vec<&str> = steps
         .iter()
         .map(|s| s["status"].as_str().unwrap())
         .collect();
-    assert_eq!(status, ["PASS", "PASS", "PASS", "PASS", "PASS", "FAIL"]);
+    assert_eq!(
+        status,
+        ["PASS", "PASS", "PASS", "PASS", "PASS", "FAIL", "FAIL"]
+    );
     assert!(
         steps[1]["seconds"]
             .as_f64()
@@ -668,6 +701,7 @@ echo "failed: $failed""#,
             Some("no corpus here (c)"),
             Some("3 tests ignored"),
             Some("12 rows (12 no FW_BIN)"),
+            None,
             None
         ]
     );
