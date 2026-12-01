@@ -955,7 +955,9 @@ fn a_range_is_judged_commit_by_commit() {
     );
     assert!(!text.contains("The check found no tracked difference between its units and inputs and those of a stop of this session."), "{text}");
     assert!(
-        text.contains("The check could not establish that its units and inputs match a stop of this session."),
+        text.contains(
+            "The check could not establish that its units and inputs match a stop of this session."
+        ),
         "{text}"
     );
 
@@ -1983,4 +1985,47 @@ fn a_commit_held_for_an_unknown_label_is_said_to_block_when_first_judged() {
         "the check does not say how a commit with a version gap blocks: {text}"
     );
     assert!(!text.contains("a working-tree cause"), "{text}");
+}
+
+/// Lane C3b (closing, row 5; Claude F5 round 2): the registered program is resolved only when it
+/// is an absolute path. A bare word (a shell finds it on PATH) is compared as text, so a file of
+/// that name in the directory the check runs in, even a link to this binary, does not make it this
+/// binary: refused, as before round 2 (w112C3-2: 7; w112C3-3: 0). An absolute link to this binary
+/// is still the stop's (exit 0).
+#[test]
+fn a_bare_program_word_is_never_resolved_against_the_check_s_directory() {
+    let (scratch, home, root, marked) = a_session("agent-check-bare-word");
+    commit_file(&root, "c.rs", "fn c() {}\n");
+    std::fs::write(root.join(".git/info/exclude"), "deep-diff-forge\n").unwrap();
+    std::os::unix::fs::symlink(this_binary(), root.join("deep-diff-forge")).unwrap();
+    let register = |program: &str| {
+        let stop = format!(
+            "{program} agent hook stop --client claude --judge '{}'",
+            std::fs::canonicalize(&marked).unwrap().display()
+        );
+        let settings =
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": stop}]}]}});
+        std::fs::write(home.join(".claude/settings.json"), settings.to_string()).unwrap();
+    };
+    register("deep-diff-forge");
+    refused_as_not_whole(
+        &home,
+        &root,
+        &["--session", "s1"],
+        "the registered Stop hook runs \"deep-diff-forge\", not this binary",
+    );
+    let link = scratch.join("ddf-link");
+    std::os::unix::fs::symlink(this_binary(), &link).unwrap();
+    register(&format!("'{}'", link.display()));
+    let (code, stdout, stderr) = check(
+        &home,
+        &root,
+        &["--json", "--require-pass", "--session", "s1"],
+        None,
+    );
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "an absolute link to this binary was taken for another program: {stdout}"
+    );
 }

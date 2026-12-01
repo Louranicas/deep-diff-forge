@@ -357,10 +357,16 @@ fn installed(
     if found.is_none() {
         differs.push("no settings file Claude Code reads for this project registers a Stop hook of deep-diff-forge".to_owned());
     } else {
-        // (both sides resolved: the same binary through a link or another spelling is the stop's)
+        // (an absolute program is resolved, so the same binary through a link or another spelling
+        // is the stop's; any other word is compared as text, never resolved against the directory
+        // the check runs in: a shell looks a bare word up on PATH)
         let this = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-        let hooked = std::fs::canonicalize(&stop.program).ok();
-        if this.is_none() || this != hooked {
+        let same = if Path::new(&stop.program).is_absolute() {
+            this.is_some() && this == std::fs::canonicalize(&stop.program).ok()
+        } else {
+            this.as_deref().and_then(Path::to_str) == Some(stop.program.as_str())
+        };
+        if !same {
             differs.push(format!("the registered Stop hook runs {}, not this binary: a stop offers that binary as its first ranker and reads the verdict by its rules", hook::shown_path(&stop.program)));
         }
     }
