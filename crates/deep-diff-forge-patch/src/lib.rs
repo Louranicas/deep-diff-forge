@@ -37,8 +37,8 @@ mod json;
 
 pub use decode::{DecodedPatch, decode};
 pub use git_acquire::{
-    GitAcquireOptions, GitAcquisition, GitSelection, RepositoryDirs, acquire as acquire_git,
-    diff_files, git_version, repository_dirs,
+    GitAcquireOptions, GitAcquisition, GitSelection, Indirection, LOOK_DEPTH, LOOK_ENTRIES,
+    RepositoryDirs, acquire as acquire_git, diff_files, git_version, look_inside, repository_dirs,
 };
 pub use git_raw::{
     GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,
@@ -47,8 +47,8 @@ pub use guards::{InputGuards, has_reviewable_hunks};
 pub use judge_patch::{
     CommitAndParent, HeadState, JudgePatch, JudgePatchError, NAMED_COMMITS_CAP, Named, Opens,
     RefTips, Worktree, commit_patch, commits_beyond, dirty_submodules, file_at_commit,
-    has_commits_beyond, has_uncommitted_changes, head_contains, head_state, judge_patch,
-    judge_patch_probed, merge_base, named_commits, ref_tips, staged_patch, worktrees,
+    has_commits_beyond, has_gitlinks, has_uncommitted_changes, head_contains, head_state,
+    judge_patch, judge_patch_probed, merge_base, named_commits, ref_tips, staged_patch, worktrees,
 };
 pub use parser::{ParseOptions, parse, parse_decoded, parse_with};
 pub use render::{old_path, render_unified};

@@ -46,7 +46,10 @@
 //! (`core.autocrlf`, `core.fileMode=false`, a filter), this tree is the working tree's bytes
 //! and modes, not that commit's.
 
-use crate::git_acquire::{Runner, deadline_after, path_from_bytes, repository_filters_off};
+use crate::git_acquire::{
+    Runner, deadline_after, neutral_filters, path_from_bytes, repository_filters_off,
+    unprotected_filter_names,
+};
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -232,6 +235,8 @@ struct Source {
     /// The user's own ignore file (`core.excludesFile` in the user's configuration), when it is
     /// set to an absolute path.
     user_excludes: Option<std::path::PathBuf>,
+    /// The filters the checked-out submodules' own configuration defines ([`submodule_filters`]).
+    submodule_filters: Vec<Vec<u8>>,
 }
 
 /// Git's answer to `args`, a path on one line, without its newline.
@@ -347,6 +352,7 @@ fn source(
         Err(other) => return Err(other.into()),
     };
     Ok(Source {
+        submodule_filters: submodule_filters(&root, options, deadline)?,
         root,
         base,
         store: store(&inside)?,
@@ -428,9 +434,13 @@ fn empty_repository(
 /// The environment of the commands that stage the working tree: the scratch repository as the
 /// Git directory, the reviewed repository's top level as the work tree, and no configuration.
 /// The system's and the user's files are off ([`ISOLATED`]), so no filter either defines
-/// exists; the user's attributes file is off; and the one value kept is the user's own ignore
-/// file, passed by hand.
-fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
+/// exists; the user's attributes file is off; the filters each checked-out submodule's own
+/// configuration defines are off as well, for the `git status` Git runs inside a submodule
+/// ([`submodule_filters`]); and the one value kept is the user's own ignore file, passed by hand.
+fn staging_env(
+    from: &Source,
+    repository: &Path,
+) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
     let mut config = vec![("core.attributesFile", OsString::from("/dev/null"))];
     if let Some(excludes) = &from.user_excludes {
         config.push(("core.excludesFile", excludes.clone().into_os_string()));
@@ -444,12 +454,39 @@ fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
         env.push(pair(&format!("GIT_CONFIG_KEY_{at}"), *key));
         env.push(pair(&format!("GIT_CONFIG_VALUE_{at}"), value.clone()));
     }
-    env.push(pair("GIT_CONFIG_COUNT", config.len().to_string()));
+    // (numbered after them, with the `GIT_CONFIG_COUNT` of all)
+    env.extend(neutral_filters(&from.submodule_filters, config.len())?);
     env.extend([
         pair("GIT_DIR", repository.to_path_buf()),
         pair("GIT_WORK_TREE", from.root.clone()),
     ]);
-    env
+    Ok(env)
+}
+
+/// The filters the configuration of each checked-out submodule of the tree at `top`, at every
+/// depth, defines in a scope that is not protected, by name (lane C2 of 0.11.2, C2.3d). `git add
+/// --all` asks whether a submodule is dirty by running `git status` inside it under the
+/// submodule's own configuration (no option of `git add` and no configuration turns that off:
+/// it overrides `diff.ignoreSubmodules`), and that ran a submodule's clean filter (measured).
+/// The child Git is given the parent's command-scope configuration, so these names switched off
+/// in the staging's environment ([`staging_env`]) are off there too (measured: the canary ran
+/// once without and never with them, the staged tree the same). Which submodules there are is
+/// read from the index's gitlinks (mode 160000), never from `.gitmodules`, a file the
+/// repository's author controls: a repository added with `git add` and no `.gitmodules` line
+/// ran its filter here (review of C2 part one, C2-CL-H1, measured).
+fn submodule_filters(
+    top: &Path,
+    options: &GitAcquireOptions,
+    deadline: std::time::Instant,
+) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+    let mut look = SubmoduleLook {
+        options,
+        deadline,
+        left: SUBMODULES_CAP,
+    };
+    let mut names = Vec::new();
+    look.filters(top, 1, &mut names)?;
+    Ok(names)
 }
 
 /// The paths the repository's own index lists that the scratch index does not hold although the
@@ -486,7 +523,7 @@ fn working_tree(
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(from, repository),
+        config_env: staging_env(from, repository)?,
     };
     staging.run(
         "git read-tree",
@@ -868,6 +905,9 @@ pub fn staged_patch(
     // a commit leaves it out, so it is no staged content. It was read as a staged empty
     // file (fifth independent review of the hooks, HR5-L-1). Git shows such a path, and
     // nothing else, as added when the index is compared with the working tree.
+    // `--ignore-submodules=dirty`: to see whether a submodule is dirty Git runs `git status`
+    // inside it, under the submodule's own configuration, and ran its clean filter (lane C2 of
+    // 0.11.2, C2.3c, measured); a submodule is never an intent-to-add entry.
     let intended = inside.run(
         "git diff",
         &[
@@ -875,6 +915,7 @@ pub fn staged_patch(
             OsStr::new("--no-ext-diff"),
             OsStr::new("--no-textconv"),
             OsStr::new("--no-renames"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--name-only"),
             OsStr::new("--diff-filter=A"),
             OsStr::new("-z"),
@@ -905,7 +946,7 @@ pub fn staged_patch(
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(&from, &repository),
+        config_env: staging_env(&from, &repository)?,
     };
     staging.run_reading(
         "git update-index",
@@ -1147,22 +1188,34 @@ pub fn worktrees(
     Ok(found)
 }
 
-/// Whether the working tree at `tree` has changes that are not committed: staged, unstaged or
-/// untracked. Asked with `git status` with optional locks disabled. With a split index, Git can
-/// still update the shared index file's modification time.
+/// Whether the working tree at `tree` (a top level) has changes that are not committed: staged,
+/// unstaged or untracked, or in a submodule. Asked with `git status` with optional locks
+/// disabled, and with every filter the repository's own configuration defines switched off
+/// (`repository_filters_off`): `git status` gives a tracked file whose time changed to the
+/// clean filter, and a stop ran a repository's program through it from a linked tree, for a
+/// repository with no commit and for another tree (lane C2 of 0.11.2, C2.3a; measured on 0.11.1
+/// and the lane's base). `--ignore-submodules=dirty`: to see whether a submodule is dirty Git
+/// ran `git status` inside it under the submodule's own configuration, which ran its filter
+/// (C2.3c, measured); its submodules are asked by
+/// [`dirty_submodules`] instead (by the index's gitlinks, whether or not `.gitmodules` names
+/// them), each with its own filters off. The user's own filters (global,
+/// system, command) run, unless the repository's configuration carries any key of the same
+/// driver name: then that driver is switched off whole (review of C2 part one, Astra M6). With a split index, Git can still update the shared index file's
+/// modification time.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a status over a mebibyte is one (and is a tree
-/// with changes).
+/// with changes); a repository filter whose name is not UTF-8; [`dirty_submodules`]' bounds.
 pub fn has_uncommitted_changes(
     tree: &Path,
     options: &GitAcquireOptions,
 ) -> Result<bool, GitAcquireError> {
+    let deadline = deadline_after(options.time_limit);
     let runner = Runner {
         options,
         cwd: tree.to_path_buf(),
-        deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        deadline,
+        config_env: repository_filters_off(options, tree, deadline)?,
     };
     let status = runner.run(
         "git status",
@@ -1171,12 +1224,17 @@ pub fn has_uncommitted_changes(
             OsStr::new("status"),
             OsStr::new("--porcelain=v1"),
             OsStr::new("-z"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--untracked-files=normal"),
         ],
         &[0],
         1024 * 1024,
     )?;
-    Ok(!status.is_empty())
+    if !status.is_empty() {
+        return Ok(true);
+    }
+    // (the index's gitlinks say which submodules there are, `.gitmodules` or not: C2-CL-H1)
+    Ok(!dirty_submodules(tree, options)?.is_empty())
 }
 
 /// Which refs [`named_commits`] reads.
@@ -1417,48 +1475,203 @@ pub fn merge_base(
     Ok(Some(found).filter(|id| !id.is_empty()))
 }
 
-/// The submodules of the repository containing `repo` whose own working tree has changes that
-/// are not committed there (modified or untracked files), as paths from the top level. The
-/// patch of the outer repository shows a submodule only as the commit it is at.
+/// The submodules of the working tree whose top level is `top` whose own working tree has
+/// changes that are not committed there (modified, staged or untracked files, or a submodule of
+/// theirs that has such changes or is at another commit), as paths from the top level. The patch
+/// of the outer repository shows a submodule only as the commit it is at.
+///
+/// Each submodule is asked by itself, under its own configuration's filters switched off
+/// (`repository_filters_off` of that submodule), with `--ignore-submodules=dirty`, and a
+/// submodule of a submodule is asked the same way in turn. Before, one `git status
+/// --ignore-submodules=none` of the outer repository had Git run a status inside each
+/// submodule under that submodule's own configuration, which no listing taken in the outer
+/// repository names: a stop ran a clean filter a submodule's configuration defines (lane C2 of
+/// 0.11.2, C2.3b; measured on 0.11.1 and the lane's base, nested submodules too). A protected
+/// filter can run unless the submodule's unprotected configuration names the same driver. A
+/// submodule that is not checked out (no `.git` in its directory) has nothing
+/// that is not committed.
+///
+/// # Errors
+/// Any [`GitAcquireError`] from running Git; more than 256 submodules, or
+/// submodules nested deeper than 8 levels; a submodule filter whose name is not UTF-8.
+pub fn dirty_submodules(
+    top: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<String>, GitAcquireError> {
+    let mut look = SubmoduleLook {
+        options,
+        deadline: deadline_after(options.time_limit),
+        left: SUBMODULES_CAP,
+    };
+    let mut dirty = Vec::new();
+    for path in look.gitlinks(top)? {
+        let Ok(name) = String::from_utf8(path.clone()) else {
+            continue;
+        };
+        if look.changed(&top.join(path_from_bytes(path)), 1)? {
+            dirty.push(name);
+        }
+    }
+    Ok(dirty)
+}
+
+/// Whether the index of the working tree at `top` records any submodule (a gitlink, mode
+/// 160000, stage 0): what the hooks ask before they set time aside for the submodules, in place
+/// of the existence of `.gitmodules`, a file the repository's author controls (review of C2 part
+/// one, C2-CL-H1). `git ls-files` reads no working-tree content and runs no filter.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git.
-pub fn dirty_submodules(
-    repo: &Path,
-    options: &GitAcquireOptions,
-) -> Result<Vec<String>, GitAcquireError> {
-    let runner = Runner {
+pub fn has_gitlinks(top: &Path, options: &GitAcquireOptions) -> Result<bool, GitAcquireError> {
+    let look = SubmoduleLook {
         options,
-        cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        left: SUBMODULES_CAP,
     };
-    let status = runner.run(
-        "git status",
-        &[
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v2"),
-            OsStr::new("-z"),
-            OsStr::new("--ignore-submodules=none"),
-            OsStr::new("--untracked-files=no"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    // An ordinary entry is `1 XY SUB mH mI mW hH hI PATH`; `SUB` is `S` with a letter for a
-    // changed commit, modified content (`M`) and untracked files (`U`).
-    Ok(status
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| {
-            let text = std::str::from_utf8(entry).ok()?;
-            let mut fields = text.splitn(9, ' ');
-            let (kind, _, sub) = (fields.next()?, fields.next()?, fields.next()?);
-            let path = fields.nth(5)?;
-            let dirty = sub.starts_with('S')
-                && (sub.as_bytes().get(2) == Some(&b'M') || sub.as_bytes().get(3) == Some(&b'U'));
-            (kind == "1" && dirty).then(|| path.to_owned())
-        })
-        .collect())
+    Ok(!look.gitlinks(top)?.is_empty())
+}
+
+/// The most submodules, at every depth together, that [`dirty_submodules`] asks about.
+pub const SUBMODULES_CAP: usize = 256;
+/// The deepest submodule of a submodule that [`dirty_submodules`] asks about.
+pub const SUBMODULE_DEPTH: usize = 8;
+
+/// What is left of [`dirty_submodules`]'s bounds.
+struct SubmoduleLook<'a> {
+    options: &'a GitAcquireOptions,
+    deadline: std::time::Instant,
+    left: usize,
+}
+
+impl SubmoduleLook<'_> {
+    /// The paths the index of the working tree at `top` records as submodules (mode 160000, at
+    /// any stage, each path once), from `top`, as Git wrote them. An unmerged gitlink (stages 1
+    /// to 3) is a checked-out submodule all the same, and `git add --all` had Git run a status
+    /// in it under its own configuration: its filter ran (review of C2 round 2, C2-CL-R2-H2,
+    /// package C2b; 0.11.1 too).
+    fn gitlinks(&self, top: &Path) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+        let listing = Runner {
+            options: self.options,
+            cwd: top.to_path_buf(),
+            deadline: self.deadline,
+            config_env: Vec::new(),
+        }
+        .run(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--stage"),
+                OsStr::new("-z"),
+            ],
+            &[0],
+            INDEX_LISTING_CAP,
+        )?;
+        // each entry is `MODE ID STAGE\tPATH`; the stages of one path are listed together
+        let mut paths: Vec<Vec<u8>> = Vec::new();
+        for entry in listing.split(|byte| *byte == 0) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let (head, path) = (&entry[..tab], &entry[tab + 1..]);
+            if head.starts_with(b"160000 ") && paths.last().is_none_or(|last| last != path) {
+                paths.push(path.to_vec());
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The filter names of the submodules checked out under `top` (and of theirs), each defined
+    /// in a scope of the submodule's configuration that is not protected, added to `names`.
+    fn filters(
+        &mut self,
+        top: &Path,
+        depth: usize,
+        names: &mut Vec<Vec<u8>>,
+    ) -> Result<(), GitAcquireError> {
+        for path in self.gitlinks(top)? {
+            let dir = top.join(path_from_bytes(path));
+            if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+                continue;
+            }
+            self.counted(depth)?;
+            let listing = Runner {
+                options: self.options,
+                cwd: dir.clone(),
+                deadline: self.deadline,
+                config_env: Vec::new(),
+            }
+            .run(
+                "git config",
+                &[
+                    OsStr::new("config"),
+                    OsStr::new("--list"),
+                    OsStr::new("--includes"),
+                    OsStr::new("--show-scope"),
+                    OsStr::new("--null"),
+                    OsStr::new("--name-only"),
+                ],
+                &[0],
+                1024 * 1024,
+            )?;
+            for name in unprotected_filter_names(&listing) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            self.filters(&dir, depth + 1, names)?;
+        }
+        Ok(())
+    }
+
+    /// One more submodule at `depth`, within [`SUBMODULES_CAP`] and [`SUBMODULE_DEPTH`].
+    fn counted(&mut self, depth: usize) -> Result<(), GitAcquireError> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            refused("the project has more submodules than a hook looks into (256 at most)")
+        })?;
+        if depth > SUBMODULE_DEPTH {
+            return Err(refused(
+                "the project's submodules are nested deeper than a hook looks into (8 at most)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the submodule checked out at `dir` has changes that are not committed in it, or a
+    /// submodule of its own that has.
+    fn changed(&mut self, dir: &Path, depth: usize) -> Result<bool, GitAcquireError> {
+        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+            return Ok(false);
+        }
+        self.counted(depth)?;
+        let status = Runner {
+            options: self.options,
+            cwd: dir.to_path_buf(),
+            deadline: self.deadline,
+            config_env: repository_filters_off(self.options, dir, self.deadline)?,
+        }
+        .run(
+            "git status",
+            &[
+                OsStr::new("--no-optional-locks"),
+                OsStr::new("status"),
+                OsStr::new("--porcelain=v2"),
+                OsStr::new("-z"),
+                OsStr::new("--ignore-submodules=dirty"),
+                OsStr::new("--untracked-files=normal"),
+            ],
+            &[0],
+            INDEX_LISTING_CAP,
+        )?;
+        if !status.is_empty() {
+            return Ok(true);
+        }
+        for path in self.gitlinks(dir)? {
+            if self.changed(&dir.join(path_from_bytes(path)), depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// What `HEAD` names in a repository.

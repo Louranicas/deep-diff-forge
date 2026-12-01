@@ -643,7 +643,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   counts (180), the paths the hook quoted in it give way first, each cut in its middle with
   its first and last characters kept, so that the words that say what happened and what to
   do stay whole (since 0.11.1: under a long path the cut took the words at the end). Only the
-  hook's own paths give way: a judge's or Git's words, with any path or quote in them, are
+  hook's own paths give way: a judge's words, with any path or quote in them, are
   words, and a text whose words do not fit is cut at its end, with "…". So is a judge's own
   message past 300 characters. Not under this rule: a unit's name with the judge's words
   (240 characters), which is cut at its end; and reasons whose own words pass their bound
@@ -1034,8 +1034,9 @@ project and not judged at every stop while it is true, as stated above):
   `git worktree add` makes a tree under any name in the Git directory, also under the
   names Git uses itself (`repo.git/hooks/feature`, `repo.git/logs/feat`, `repo.git/svn`).
   Where Git fails or does not answer for the directory the session is in, the stop is
-  UNJUDGED with Git's words, which come first in its reason so that a cut for room keeps
-  them. So is a stop made from inside a Git directory (`.git`, `.git/hooks`,
+  UNJUDGED with the failing Git command and its exit status (since 0.11.2 a hook repeats none
+  of Git's own words, which can quote a value of a file outside the workspace), which come first
+  in its reason so that a cut for room keeps them. So is a stop made from inside a Git directory (`.git`, `.git/hooks`,
   `.git/NOTES_MERGE_WORKTREE` while `git notes merge` waits there, what other programs
   keep in it such as `.git/lfs`, a bare repository's own directory): its reason says that
   the session's directory is inside the Git directory and that Git cannot say which
@@ -1112,7 +1113,7 @@ project and not judged at every stop while it is true, as stated above):
 - `GIT_DISCOVERY_ACROSS_FILESYSTEM` is as the session has it. Unset, Git stops at a file
   system boundary (a mount, or a btrfs subvolume, which one unprivileged command makes):
   where a linked tree of the project lies across the boundary Git stopped at, the stop is
-  UNJUDGED with Git's words and that tree is one the session's directory may be in. A
+  UNJUDGED with the failing Git command and that tree is one the session's directory may be in. A
   boundary no linked tree lies across is Git's "no repository", as before (on many systems
   every directory under `/var` is below one).
 - A linked tree a failure is remembered of stays remembered while its directory stands,
@@ -1249,8 +1250,9 @@ Stated limits, which the judge on the pull request covers:
   `session-<hash>.lock`), and a second one waits three seconds and then says UNJUDGED,
   "another hook of this session is running" (it may be the session's start that holds the
   lock). A session-start hook holds the lock while it
-  reads and records; when it cannot have it in two seconds it records nothing and says
-  so. An advice hook works without the lock and takes it only to write, onto the state as
+  reads and records; when it cannot have it in two seconds, a first session start records
+  nothing and says so; a repeated start of a session that has a baseline keeps it and
+  reports it. An advice hook works without the lock and takes it only to write, onto the state as
   it is then, and only what it owns (what it has said): what a stop wrote in the meantime
   stays. When it cannot have the lock in a third of a second it writes nothing and says
   nothing; the advice is new again after the next tool call. The lock ends with the
@@ -1291,8 +1293,9 @@ Stated limits, which the judge on the pull request covers:
   a key) stays pending: the later save puts it in place before the state, or fails with that
   cause and writes no state. Where another hook put its key in place first (two first hooks at
   once, of any sessions), the save writes nothing and says so ("another hook put the hooks' key
-  in place … first, and this hook's records are keyed with its own; nothing was written"): its
-  records are keyed with a key on no disk. The session's next hook reads the key in place and
+  in place … first, and this hook's records are keyed with its own; no session state or lists
+  were written": the helper that puts a key in place writes and removes a file of its own
+  first): its records are keyed with a key on no disk. The session's next hook reads the key in place and
   records the session as its first hook does (a session-start hook that lost records nothing,
   as any start hook that cannot save).
   An advice hook whose save is refused (the lock cannot be taken, the name no longer names its
@@ -1428,10 +1431,11 @@ Stated limits, which the judge on the pull request covers:
     path stands after the path is rewritten: when it is readable again and fails the same
     rule, the stop is judged and says FAIL STANDS; it does not block again (the memory of a
     failure is by its rule, signal and path, and the number of items the judge cites).
-- The state of a session is up to three files in the user's state directory
+- The state of a session is four files in the user's state directory
   (`deep-diff-forge/hooks` under `$XDG_STATE_HOME`, else under `~/.local/state`), found by
-  the session's id: the state, the list of commits that were there when it began, and the
-  list of commits that have their answer. Files of sessions that have
+  the session's id: the state, the list of commits that were there when it began, the
+  list of commits that have their answer, and the session's lock file; two more are shared by
+  the account, the HMAC key (`key`) and a `.gitignore`. Files of sessions that have
   ended are not removed. The state directory may be anywhere, also inside another Git
   repository (a home directory that is a dotfiles repository): the hooks keep their state and
   take the session's lock there as anywhere else, and write the state through the directory

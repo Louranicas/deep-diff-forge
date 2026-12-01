@@ -2233,7 +2233,7 @@ fn allowed(decision: &Value) -> &str {
 /// another repository, a directory outside any, or one that was gone, the project's change
 /// was not judged and the stop passed with no output. The project is fixed by the session's
 /// first hook now (or named by the client), and is judged wherever the session has gone.
-/// (From inside the Git directory, which Git cannot place: `gits_words_are_never_cut_away`.)
+/// (From inside the Git directory, which Git cannot place: `the_failing_git_command_is_never_cut_away`.)
 #[test]
 fn the_project_is_judged_wherever_the_session_has_gone() {
     let scratch = Scratch::new("hook-project");
@@ -3102,6 +3102,148 @@ fn a_patch_that_cannot_be_made_is_unjudged_at_a_stop_and_told_once_as_advice() {
         assert!(advice("unreadable").contains("check_suppressed"));
     }
     assert!(!log.exists(), "the judge was run without a patch");
+}
+
+/// Lane C2 of 0.11.2 (`SECURITY.md`'s threat table, row 6): a hook message names a failing Git
+/// command with its exit status and a fixed sentence, and repeats none of Git's words. With the
+/// repository's configuration including a file outside the working tree whose value Git refuses
+/// (Vesper's M3 input), the start and the stop repeated Git's `fatal:` line, which quotes that
+/// value (0.11.1 and the base of this lane, measured); a plain `git diff` still shows it (the
+/// control that Git read the value).
+#[test]
+fn a_hook_repeats_none_of_gits_words() {
+    let scratch = Scratch::new("hook-git-words");
+    let root = repository(&scratch);
+    let (script, _, _) = failing_judge(&scratch);
+    let marker = "SECRET_OUTSIDE_WORDS_4471";
+    let leak = scratch.join("leak.cfg");
+    std::fs::write(&leak, format!("[diff]\n\trenameLimit = {marker}\n")).unwrap();
+    git(&root, &["config", "include.path", leak.to_str().unwrap()]);
+    silence_a_lint(&root);
+    let (code, started, _) = hook(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "words", false),
+    );
+    assert_eq!(code, 0);
+    let stopped = stop_from(&root, "words", &script).to_string();
+    for (what, said) in [("start", &started), ("stop", &stopped)] {
+        assert!(
+            !said.contains(marker),
+            "a hook's {what} repeated Git's words: {said}"
+        );
+        assert!(
+            said.contains(
+                "`git diff` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them)"
+            ),
+            "the {what} did not name the failing command with its status: {said}"
+        );
+    }
+    let control = Command::new("git")
+        .current_dir(&root)
+        .args(["diff"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", home())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&control.stderr).contains(marker),
+        "(control) Git did not read the included value"
+    );
+}
+
+/// Review of C2 part one, C2-CL-H1 (high), ruling 1 row 1, at the hooks: a repository added to
+/// the project with `git add` (a gitlink, no `.gitmodules`) whose own configuration defines a
+/// clean filter. The start and the stop run no filter it defines (0.11.1 ran it at both), and a
+/// change not committed in it is named at the stop as a submodule's, as for a declared one
+/// (before, with no `.gitmodules` nothing was asked).
+#[test]
+fn a_gitlink_without_gitmodules_runs_no_filter_and_its_changes_are_named() {
+    let scratch = Scratch::new("hook-embedded-gitlink");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let inner = root.join("e");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("t.txt"), "t\n").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "*.txt filter=embedevil\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "e"]);
+    let ran = scratch.join("ran-embedded");
+    git(
+        &inner,
+        &[
+            "config",
+            "filter.embedevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    git(&root, &["add", "e"]);
+    git(&root, &["commit", "--quiet", "-m", "embedded"]);
+    assert!(!root.join(".gitmodules").exists());
+    std::fs::File::options()
+        .write(true)
+        .open(inner.join("t.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    start(&root, "s");
+    std::fs::write(
+        inner.join("new.txt"),
+        "untracked in the embedded repository\n",
+    )
+    .unwrap();
+    // (a stop that says nothing is a failure of this test by name, not of the helper)
+    let decision = stop_from(&root, "s", &script);
+    let said = if decision.is_null() {
+        String::new()
+    } else {
+        stop_words(&decision).to_owned()
+    };
+    assert!(
+        !ran.exists(),
+        "a hook ran a filter the configuration of a gitlink's repository defines"
+    );
+    assert!(
+        said.contains("The submodule \"e\" of ")
+            && said.contains("has changes that are not committed in it"),
+        "a gitlink without .gitmodules with changes in it was not named: {said}"
+    );
+}
+
+/// Stated limit L6a (review of C2 part one, Vesper M2 and C2-CL-M2; ruling 1 row 4), held as a
+/// limit test: an `index` that is a link to a file outside the workspace is followed by the
+/// hooks' Git, and the index's refresh at a stop rewrites the file it points at (measured on
+/// 0.11.1 and this build, at a stop and at `agent check`). This test fails when the limit stops
+/// holding: then the threat table's row 6 "May write" and L6a are to be cut.
+#[test]
+fn an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated() {
+    let scratch = Scratch::new("hook-index-link");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let outside = scratch.join("outside-index");
+    std::fs::copy(root.join(".git/index"), &outside).unwrap();
+    std::fs::remove_file(root.join(".git/index")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".git/index")).unwrap();
+    start(&root, "s");
+    let before = std::fs::read(&outside).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("warden.toml"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+    let _ = stop_from(&root, "s", &script);
+    assert!(
+        root.join(".git/index").is_symlink(),
+        "the link at index was replaced"
+    );
+    assert_ne!(
+        std::fs::read(&outside).unwrap(),
+        before,
+        "the limit no longer holds: a stop did not rewrite the file an index link points at"
+    );
 }
 
 /// Independent review of the hooks, HR-M-2, at the hook. A file under an ignore rule that was
@@ -8743,7 +8885,7 @@ fn a_tree_git_cannot_place_is_unjudged_and_never_taken_for_gits_own_files() {
         let said = allowed(&stop_with_path(&failing, &inside, "s", &script)).to_owned();
         assert!(
             said.starts_with("deep-diff-forge: UNJUDGED. ")
-                && said.contains("fatal: made to fail by the test. Whether the session's directory is another working tree could not be found out: it is inside the Git directory")
+                && said.contains("`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them). Whether the session's directory is another working tree could not be found out: it is inside the Git directory")
                 && said.contains("(a failure stands there)"),
             "{}: {said}",
             inside.display()
@@ -8780,14 +8922,15 @@ fn remove_both_records(tree: &Path) {
 }
 
 /// A stop from `cwd`, a directory Git cannot place as a working tree ("must be run in a work
-/// tree"): UNJUDGED, Git's words first, never "Git's own", and nothing remembered forgotten.
+/// tree"): UNJUDGED, the failing Git command first (named by its status since lane C2 of
+/// 0.11.2; before, by Git's `fatal:` line), never "Git's own", and nothing remembered forgotten.
 fn unplaced_stop(cwd: &Path, session: &str, script: &Path, inside_git_dir: bool) -> String {
     let before = remembered_lines();
     let said = allowed(&stop_from(cwd, session, script)).to_owned();
     assert!(
         said.starts_with("deep-diff-forge: UNJUDGED. ")
             && said.contains(
-                "`git rev-parse` failed: fatal: this operation must be run in a work tree. "
+                "`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them). "
             )
             && said.contains("could not be found out")
             && !said.contains("Git's own"),
@@ -8894,9 +9037,11 @@ fn a_tree_under_a_name_git_uses_whose_records_were_removed_is_unjudged() {
 /// directory inside the Git directory (`.git/NOTES_MERGE_WORKTREE`, where `git notes merge`
 /// has a person resolve a conflict) with a long path. Its reason gave the path first and
 /// Git's words after it, and a message shows a reason up to 300 characters: "…: fatal: this
-/// operation must b…" was all that could be read. Git's words come first.
+/// operation must b…" was all that could be read. The failure comes first. Old outcome (0.11.1):
+/// Git's `fatal:` line first; new (lane C2 of 0.11.2, threat table row 6): the failing command
+/// with its exit status and a fixed sentence first, none of Git's words.
 #[test]
-fn gits_words_are_never_cut_away() {
+fn the_failing_git_command_is_never_cut_away() {
     let scratch = Scratch::new("hook-git-words-first");
     let root = repository(&scratch);
     let (script, _) = reading_judge(&scratch);
@@ -8912,7 +9057,7 @@ fn gits_words_are_never_cut_away() {
         .find(|line| line.trim_start().starts_with("not judged: "))
         .unwrap_or_else(|| panic!("{said}"));
     assert!(
-        line.contains("fatal: this operation must be run in a work tree."),
+        line.contains("`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them).") && !line.contains("fatal:"),
         "{line}"
     );
     // the project is judged wherever the session is, also from the Git directory itself
@@ -11051,7 +11196,12 @@ fn a_directory_that_is_gone_is_in_the_tree_it_was_in() {
 /// | --- | --- | --- |
 /// | a key in a file marked assume-unchanged | named, "a failure stands there" | stands |
 /// | that file as it was committed | nothing said: read, and forgotten | — |
-/// | a key that a clean filter takes out | named, "a failure stands there" | stands |
+/// | a key that a clean filter takes out | named as a tree with changes, the failure standing | stands |
+///
+/// The clean filter's row changed in lane C2 of 0.11.2 (C2.3a): the stop's `git status` runs
+/// none of the repository's filters now, so it shows the change the filter took out, and the
+/// tree is named as one with changes (old outcome: `git status` showed nothing, and the tree
+/// was named by the judge's own reading, "`git status` there shows none of them").
 /// | that file marked skip-worktree as well | "could not be looked at", stands | stands |
 #[test]
 fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() {
@@ -11125,7 +11275,19 @@ fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() 
     assert_eq!(status(), "", "git status shows the change");
     // (it was forgotten above, and is back: it blocks)
     blocked(&stop_from(&linked, "s", &script));
-    named_and_stands("a clean filter", false);
+    let outside = allowed(&stop_from(&root, "s", &script)).to_owned();
+    assert!(
+        outside.contains(&format!(
+            "{}\" of this project has changes that are not committed",
+            std::fs::canonicalize(&linked).unwrap().display()
+        )) && outside.contains("A failure there has blocked a stop of this session and stands"),
+        "a clean filter: the tree whose change the repository's filter hides from plain `git status` was not named with its failure: {outside}"
+    );
+    let inside = allowed(&stop_from(&linked, "s", &script)).to_owned();
+    assert!(
+        inside.starts_with("deep-diff-forge: FAIL STANDS. "),
+        "a clean filter: {inside}"
+    );
 
     // the path marked skip-worktree as well: the judge's reading refuses such a tree, so
     // nothing is known of it from outside, and nothing is forgotten
@@ -11519,14 +11681,35 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
 /// Mutation run on `07df120`, `judge_units`: the submodules are looked at in half of the
 /// six seconds of looking, so that a `git status` that hangs there leaves the other working
 /// trees the other half (`* 2` for `/ 2` gave it all of it, and a linked tree with a change
-/// was "not looked at for lack of time").
+/// was "not looked at for lack of time"). Since lane C2 of 0.11.2 (C2.3b) the look asks each
+/// submodule by itself (`git status --porcelain=v2 --ignore-submodules=dirty` inside it), so the
+/// project has a submodule and that is the call that hangs (before: an empty `.gitmodules`, and
+/// the project's `git status --ignore-submodules=none` hung). (The look at another tree passes
+/// `--ignore-submodules=dirty` too since C2.3c, with `--porcelain=v1`: it must not hang here.)
 #[test]
 fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let scratch = Scratch::new("hook-slow-submodules");
     let root = repository(&scratch);
     let (script, _) = reading_judge(&scratch);
-    std::fs::write(root.join(".gitmodules"), "").unwrap();
-    commit_all(&root, "submodules: none yet");
+    let inner = scratch.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("i.rs"), "fn i() {}\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "inner"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            inner.to_str().unwrap(),
+            "vendor/inner",
+        ],
+    );
+    commit_all(&root, "a submodule");
     let linked = scratch.join("linked");
     git(
         &root,
@@ -11544,7 +11727,7 @@ fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let slow = git_with(
         &scratch,
         "slow-submodules",
-        "case \" $* \" in *\" --ignore-submodules=none \"*) sleep 30;; esac",
+        "case \" $* \" in *\" status --porcelain=v2 \"*\" --ignore-submodules=dirty \"*) sleep 30;; esac",
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
     assert!(
@@ -11706,14 +11889,16 @@ fn a_stop_that_could_not_read_the_tree_forgets_nothing_of_it() {
     git(&root, &["update-index", "--no-skip-worktree", "a.rs"]);
     stands("the mark is taken away; the index is as it was");
 
-    // a Git that fails at one stop, where the tree's files are listed
+    // a Git that fails at one stop, where the tree's files are listed (rule 4, lane C2 round 2:
+    // old, the first `ls-files` of the stop; new, the first that is not `ls-files --stage`, the
+    // listing of the index's gitlinks a stop now asks first, whose failure only sets time aside)
     let flag = scratch.join("git.fail");
     std::fs::write(&flag, "").unwrap();
     let failing = git_with(
         &scratch,
         "failing-git",
         &format!(
-            "case \" $* \" in *\" ls-files \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then echo 'fatal: made to fail by the test' >&2; exit 128; fi;; esac",
+            "case \" $* \" in *\" --stage \"*) ;; *\" ls-files \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then echo 'fatal: made to fail by the test' >&2; exit 128; fi;; esac",
             flag = flag.display()
         ),
     );
@@ -16881,9 +17066,11 @@ fn a_state_directory_inside_the_project_is_refused_and_leaves_no_file_there() {
 
 /// The session-start hook takes the session's lock for its reading and writing (SECURITY.md;
 /// release 0.11.1, an audit found no test of it: every test contended stops or advice hooks).
-/// Another process holds the lock of a session while its start runs: the start writes nothing
-/// into the state directory, says that it recorded nothing and why, and a start after the lock
-/// is let go records the session as usual.
+/// Another process holds the lock of a session while its start runs: a first start writes
+/// nothing into the state directory, says that it recorded nothing and why, and a start after
+/// the lock is let go records the session as usual. A first session start under a held lock
+/// records nothing and says so; a repeated start of a session that has a baseline keeps it and
+/// reports it (review of C2 part one, Astra L1).
 #[test]
 fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     let scratch = Scratch::new("hook-start-lock-held");
@@ -16913,8 +17100,10 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     assert!(holder.wait().unwrap().success());
     assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
     assert!(
-        said.contains("- The start of this session could not be recorded (another hook of this session was running, so this start recorded nothing): a later hook takes the commit HEAD names then, so commits made before it are not judged."),
-        "{said}"
+        // (old words, to 0.11.1: "a later hook takes the commit HEAD names then, so commits made
+        // before it are not judged"; new since lane C2 of 0.11.2: what holds, the ledger's rule)
+        said.contains("- The start of this session could not be recorded (another hook of this session was running, so this start recorded nothing): this session's own baseline was not saved, so a later hook takes the commit HEAD names then as its base; a commit made before that is still judged at a stop where the project's ledger shows it was made after the project was first recorded and it has no stop's verdict there."),
+        "a lost start did not say what holds: {said}"
     );
     assert_eq!(
         after, before,
@@ -16923,6 +17112,30 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     // the lock let go, a start records the session
     start(&root, "s");
     assert!(sessions().join(format!("{}.json", stem("s"))).is_file());
+    // Review of C2 part one, Astra L1 (ruling 1 row 12), the resumed-start control: a repeated
+    // start of a session that has a baseline, under a held lock, keeps the baseline and reports
+    // it, with no word of a start that could not be recorded.
+    let kept = listing();
+    let go = scratch.join("go-again");
+    let mut holder = hold_lock(&lock, &go);
+    let (code, said, stderr) = hook(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s", false),
+    );
+    std::fs::remove_file(&go).unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
+    assert!(
+        said.starts_with("deep-diff-forge is watching the changes")
+            && !said.contains("could not be recorded"),
+        "a repeated start under a held lock: {said}"
+    );
+    assert_eq!(
+        listing(),
+        kept,
+        "a repeated start under a held lock changed the state"
+    );
 }
 
 /// Review of P5c, V1: while a stop holds the session's lock and its judge runs, another process

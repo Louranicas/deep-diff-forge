@@ -203,6 +203,108 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the daemon's and MCP's views of a Git change are stated as different; the terminal-session image
   is rendered again and the architecture image carries no version or counts.
 
+### Security (lane C2)
+
+- **Changed from 0.11.1: a hook names a failing Git command with its exit status and a fixed
+  sentence, and repeats none of Git's words.** The hooks repeated Git's last `fatal:` or `error:`
+  line in their messages to the agent; with the repository's configuration including a file
+  outside the working tree, that line quoted the file's value (measured on 0.11.1: the start and
+  the stop repeated it). `review_change` has said the command and its status since lane C1; the
+  hooks, `agent check` and `agent doctor --gate` now do the same ("`git diff` exited with status
+  128 (Git's words are not repeated here: run the command in the repository to see them)"). The
+  reasons that put Git's words first so that a cut kept them now put the failing command first.
+
+- **`review_change` refuses a repository whose Git directory holds a symbolic link, a FIFO or a
+  device** (lane C2, C2.1). A repository under an allowed root whose `.git/objects`
+  and `.git/refs` were links to a repository outside the roots was answered with that
+  repository's history, for a range and a working-tree selection (measured on 0.11.1). Before the
+  first Git command that reads content, the server now looks at the repository's directories by
+  `lstat`, following no link, and refuses a symbolic link, a FIFO or a device anywhere under the
+  Git directory and the common directory, a `.git` that is a link, and a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"), each with one sentence that names only the path as sent;
+  the look comes before the alternates test, so the sentence does not depend on a file outside
+  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries, 24 levels or the time limit
+  refuses too (the deadline is checked on entry, every 1,024 entries and before the answer: the
+  look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers
+  the repository's own Git directories. A checked-out submodule's own Git directory (a `.git`
+  file or link there, or links inside it) is not looked at: a working-tree answer carries the
+  commit id of that submodule's HEAD, also where its Git directory lies outside the allowed
+  roots (measured on 0.9.0 to 0.11.1 and this build). **Changed from 0.11.1** (each measured on
+  0.11.1, the lane's base and this build): a `git-new-workdir` checkout is refused, also when
+  every link leads under the root; so is one whose Git directory contains a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"); a
+  symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
+  (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
+  private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS
+  object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory): refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
+  hard link, a path replaced after the look, files the repository's configuration names outside
+  the roots, and layouts the look does not enumerate.
+
+- **A hook's look at a working tree runs none of the repository's filters** (lane C2, C2.3a).
+  `git status`, asked whether a tree has changes that are not committed (at a stop from a linked
+  tree for the project's tree, for a repository with no commit, and for another tree of the
+  project), ran with the repository's own filters on: a tracked file whose time changed was given
+  to the clean filter the repository's configuration defines (measured on 0.11.1). It runs with
+  them switched off now, as every other read of the repository does. A filter the owner's
+  configuration defines runs, unless the repository's configuration (or a file it includes)
+  carries any key of the same driver name: then that driver is switched off whole for these
+  calls (measured: a repository's `filter.NAME.description` alone switches off the owner's
+  `filter.NAME.clean`; so since lane C1).
+- **A hook's look at the submodules runs none of a submodule's filters** (lane C2, C2.3b). One
+  `git status --ignore-submodules=none` of the project had Git run a status inside each
+  submodule, under the submodule's own configuration, which no listing taken in the project
+  names: a clean filter a submodule's configuration defines ran at a stop (measured on 0.11.1,
+  nested submodules too). Each submodule is now asked by itself, with its own filters switched off
+  and `--ignore-submodules=dirty`, and a submodule of it the same way, up to 256 submodules and
+  8 levels. Which submodules there are is read from the index's gitlinks, whether or not
+  `.gitmodules` names them: a repository added with `git add` and no `.gitmodules`, one nested
+  inside a declared submodule, and one beside a `.gitmodules` that does not name it had their
+  filters run at a start, a stop, `agent check` and `agent doctor --gate` (measured on 0.11.1
+  and the lane's first build). A filter the owner's configuration defines runs, unless the
+  repository's configuration (or a file it includes) carries any key of the same driver name:
+  then that driver is switched off whole for these calls (measured: a repository's
+  `filter.NAME.description` alone switches off the owner's `filter.NAME.clean`; so since lane
+  C1). **Changed from 0.11.1:** past 256 submodules or 8 levels, and for a submodule whose
+  filter name is not UTF-8, the uncommitted change is not judged (UNJUDGED); a submodule at a
+  path that is not UTF-8 is not asked whether it has uncommitted changes: they are neither named
+  nor counted. A stop costs about 9 ms more per checked-out submodule (measured: a stop with 100
+  checked-out submodules and no `.gitmodules`, 0.18 s with none, 1.31 s; 0.11.1 0.47 s, which
+  looked at none of them; load about 13), and a stop with no `.gitmodules` and no linked tree
+  runs one `git ls-files --stage` more to see whether the index records a submodule. The look at a working tree and the listing of intent-to-add entries (lane C1's repaired
+  runner) had Git enter each submodule the same way, and ran its filter too (measured on the
+  C2.3b build); they pass `--ignore-submodules=dirty` now, and a tree's submodules are asked by
+  themselves. So did the staging of the tree for the judge (`git add --all` in the scratch
+  repository), which enters each submodule whatever option is given: it runs with every filter
+  the checked-out submodules' own configuration defines switched off now (listed in each
+  submodule, inherited by the `git status` Git runs there), and stages the same tree.
+
+- **A start that could not be recorded says what holds** (lane C2, C2.7; Astra's confirming read
+  of lane C1). It said "a later hook takes the commit HEAD names then, so commits made before it
+  are not judged"; a commit made after such a start was judged where the project's ledger had the
+  project already (measured). It says now that the session's own baseline was not saved, that a
+  later hook takes the commit HEAD names then as its base, and that an earlier commit is still
+  judged where the project's ledger shows it was made after the project was first recorded and it
+  has no stop's verdict. A save whose key lost to another hook's says "no session state or lists
+  were written" (the key's helper writes and removes a file of its own first), not "nothing was
+  written".
+
+### Documentation
+
+- **`SECURITY.md` has one table of deployments and adversaries** ("Scope and trust boundaries"):
+  twelve rows, each with what its adversary may read, execute and write, the words it gets back
+  and what decides, static and concurrent adversaries apart, and "Git read it", "its bytes were
+  in an answer" and "it influenced the answer" apart. Each stated limit is listed under the table
+  with the row it belongs to, and the owner's open decision (whether an agent confined to its
+  workspace is in scope) is one cell. Held word for word by
+  `the_threat_table_is_held_word_for_word`.
+- **Sentences of `SECURITY.md` corrected to the code** (the audit of 2026-12-01, security-doc
+  proposal 3): the hooks' state is schema v13, and a build reads v10 to v13 (it said v10, and
+  that v9 was read); four files per session and two shared (it said up to three); the list of
+  commits is capped at 67 MiB (it said 65); the policy a stop judges under; a stop's silence; "a
+  hook exits 0, always" (a failed write of its answer exits 3, a panic 101; never 2); what the
+  state directory holds in clear; which failures block once; the TUI's features; the scope line
+  and the shipped binaries; the MCP server's nine read-only tools and the stdio servers' boundary;
+  that the state directory grows with sessions; and that `agent policy-accept` takes the digest
+  from standard input (also an erratum of DDF-2026-012).
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

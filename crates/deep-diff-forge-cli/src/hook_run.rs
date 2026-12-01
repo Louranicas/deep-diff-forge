@@ -251,27 +251,33 @@ fn ceiling_without(ceiling: &OsStr, trees: &[PathBuf]) -> OsString {
 /// A Git failure in words that do not change from one hook to the next: the time limit of a
 /// call is whatever its hook had left, and a reason that named it would be a new reason at
 /// every tool call ([`notice`] tells each reason once).
+///
+/// A failing Git command is named with its exit status and a fixed sentence, never with Git's
+/// own words (lane C2 of 0.11.2, `SECURITY.md`'s threat table, row 6): its last `fatal:` or
+/// `error:` line was repeated, and it can quote a value of a file the repository's configuration
+/// includes from outside the agent's workspace (Vesper's M3 input, measured in C1 for
+/// `review.change`). `review.change` says the same since C1.
 fn git_words(error: &GitAcquireError) -> String {
     match error {
         GitAcquireError::TimedOut { command, .. } => {
             format!("`{command}` did not finish in the time a hook has and was stopped")
         }
-        // Git's reason is its `fatal:` or `error:` line; a hint it prints first used to be all
-        // that a message had room for (fifth independent review of the hooks, HR5-L-4).
         GitAcquireError::CommandFailed {
-            command, stderr, ..
+            command,
+            code,
+            stderr,
         } => {
-            let lines = || {
-                stderr
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
+            let ended = code.map_or_else(
+                || "was stopped by a signal".to_owned(),
+                |code| format!("exited with status {code}"),
+            );
+            // (one cause is said in DDF's own words, found in Git's: what a person can repair)
+            let owner = if stderr.contains("detected dubious ownership") {
+                ": Git refuses a repository of dubious ownership (another user owns it; see `git config safe.directory`)"
+            } else {
+                ""
             };
-            let reason = lines()
-                .rfind(|line| line.starts_with("fatal:") || line.starts_with("error:"))
-                .or_else(|| lines().next_back())
-                .unwrap_or("it wrote no reason");
-            format!("`{command}` failed: {reason}")
+            format!("`{command}` {ended}{owner} ({GIT_WORDS_KEPT})")
         }
         // (a refusal of the hooks' own, with its reason: "invalid Git selection:" in front
         // of it said nothing of it)
@@ -279,6 +285,21 @@ fn git_words(error: &GitAcquireError) -> String {
         other => other.to_string(),
     }
 }
+
+/// [`git_words`] for a patch that could not be made: a Git failure as [`git_words`] says it, the
+/// other causes in their own words.
+fn patch_words(error: &JudgePatchError) -> String {
+    match error {
+        JudgePatchError::Failed(error) | JudgePatchError::Unreadable { error, .. } => {
+            git_words(error)
+        }
+        other => other.to_string(),
+    }
+}
+
+/// What [`git_words`] says in place of Git's own words.
+const GIT_WORDS_KEPT: &str =
+    "Git's words are not repeated here: run the command in the repository to see them";
 
 /// `agent hook <event> --client claude […]`.
 pub(crate) fn run(args: &[String]) {
@@ -2207,7 +2228,7 @@ impl Session {
         if let Some(key) = self.new_key {
             if keep_key_at(at, &key).map_err(saved)? != key {
                 return Err(saved(format!(
-                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; nothing was written",
+                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; no session state or lists were written",
                     shown(&self.dir)
                 )));
             }
@@ -4809,6 +4830,9 @@ struct Stopping<'a> {
     deadline: Deadline,
     /// When that looking must be done: [`STOP_RESERVE`] before the stop's own deadline.
     look: Deadline,
+    /// The project has something a stop only looks at ([`has_more_to_look_at`]); without it the
+    /// submodules are not asked (no gitlink in the index, no `.gitmodules`).
+    more: bool,
     /// Which stop of the session this is, counted from one: what a commit that is asked about
     /// is marked with, so that the one asked about least recently can be found.
     number: u64,
@@ -7855,15 +7879,21 @@ const LOOK_SHARE: Duration = Duration::from_millis(200);
 
 /// When a stop's judging must be done, and when its looking at what it only names: the
 /// second is [`STOP_RESERVE`] before the stop's own deadline, the first [`LOOK_TIME`] before
-/// that when the project has something to look at.
-fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline) {
+/// that when the project has something to look at; and whether it has ([`Stopping::more`]).
+/// Whether the index records a submodule is asked of Git, within [`LOOK_SHARE`]; an answer
+/// that cannot be had counts as yes.
+fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline, bool) {
     let look = deadline.sooner_by(STOP_RESERVE);
-    let judging = if has_more_to_look_at(place) {
+    let more = has_more_to_look_at(place, || {
+        deep_diff_forge_patch::has_gitlinks(&place.top, &look.within(LOOK_SHARE).git())
+            .unwrap_or(true)
+    });
+    let judging = if more {
         look.sooner_by(LOOK_TIME)
     } else {
         look
     };
-    (judging, look)
+    (judging, look, more)
 }
 
 /// The time one working tree's `git status` may take when `left` is left for looking and
@@ -7877,11 +7907,15 @@ fn look_share(left: Duration, trees: usize) -> Duration {
 }
 
 /// Whether the project has anything a stop only looks at ([`LOOK_TIME`]): a linked working
-/// tree, or submodules.
-fn has_more_to_look_at(place: &Place) -> bool {
-    place.top.join(".gitmodules").exists()
-        || std::fs::read_dir(place.common.join("worktrees"))
-            .is_ok_and(|mut entries| entries.next().is_some())
+/// tree, or submodules: a `.gitmodules`, or else a gitlink in the index (`gitlinks`, asked
+/// last). This only sets aside time and decides whether the submodules are asked at all; which
+/// submodules there are, and with what filters, is read from the index's gitlinks (review of C2
+/// part one, C2-CL-H1: `.gitmodules` alone passed a repository added with `git add` over).
+fn has_more_to_look_at(place: &Place, gitlinks: impl FnOnce() -> bool) -> bool {
+    std::fs::read_dir(place.common.join("worktrees"))
+        .is_ok_and(|mut entries| entries.next().is_some())
+        || place.top.join(".gitmodules").exists()
+        || gitlinks()
 }
 
 /// A number of working trees, as a note names them.
@@ -9102,8 +9136,10 @@ fn judge_units(
     }
     // Last, in a time of its own: what is only looked at and named.
     let end = stopping.look.within(LOOK_TIME);
-    out.beside
-        .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    if stopping.more {
+        out.beside
+            .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    }
     let others = other_trees(
         stopping,
         (&judged, unfound.as_ref()),
@@ -9655,14 +9691,10 @@ fn shown_tree(top: &Path) -> String {
 
 /// What to say of the project's submodules that have changes not committed in them: the
 /// project's patch shows a submodule only as the commit it is at, so those changes are in no
-/// patch (second independent review of the hooks, HR2-M-3). Nothing is asked of Git when the
-/// project has no `.gitmodules` file.
+/// patch (second independent review of the hooks, HR2-M-3). Which submodules there are is read
+/// from the index's gitlinks by [`dirty_submodules`], `.gitmodules` or not: a repository added
+/// with `git add` and no `.gitmodules` line was passed over (review of C2 part one, C2-CL-H1).
 fn submodules_with_changes(place: &Place, deadline: Deadline) -> Vec<Note> {
-    // (no such file: no submodules. A file that cannot be looked at is not "no file": Git
-    // is asked, and says)
-    if matches!(place.top.join(".gitmodules").try_exists(), Ok(false)) {
-        return Vec::new();
-    }
     match dirty_submodules(&place.top, &deadline.git()) {
         Ok(paths) => paths
             .iter()
@@ -10535,7 +10567,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     let second = accepted.second_half(&work.place, &base, &name, deadline);
                     let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
                     let number = session.state.stops.saturating_add(1);
-                    let (judging, look) = stop_deadlines(&work.place, deadline);
+                    let (judging, look, more) = stop_deadlines(&work.place, deadline);
                     let stopping = Stopping {
                         work: &work,
                         cwd: &input.cwd,
@@ -10547,6 +10579,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         args,
                         deadline: judging,
                         look,
+                        more,
                         number,
                         recorded: &session.state.trees,
                         active: input.stop_hook_active,
@@ -11007,7 +11040,7 @@ fn stateless_stop(
     let two = matches!(second, Some(SecondHalf::Policy { .. }));
     let head = stateless_head(why, (accepted, two, &name), commits);
     let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
-    let (judging, look) = stop_deadlines(&work.place, deadline);
+    let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
     let no_commits = crate::ledger::Frontier::default();
     let stopping = Stopping {
@@ -11025,6 +11058,7 @@ fn stateless_stop(
         args,
         deadline: judging,
         look,
+        more,
         number: 1,
         recorded: &none,
         active: input.stop_hook_active,
@@ -12455,7 +12489,7 @@ pub(crate) fn check_units(
                         None,
                         unjudged(Why::new(
                             patch_error_class(&e),
-                            format!("what is staged cannot be judged: {e}"),
+                            format!("what is staged cannot be judged: {}", patch_words(&e)),
                         )),
                     )),
                 }
@@ -12477,7 +12511,7 @@ pub(crate) fn check_units(
                     Ok(bytes) => judge(&bytes, bound.as_ref()),
                     Err(e) => unjudged(Why::new(
                         patch_error_class(&e),
-                        format!("the commit could not be read from Git: {e}"),
+                        format!("the commit could not be read from Git: {}", patch_words(&e)),
                     )),
                 };
             units.push(("commit", Some(id.clone()), judged));
@@ -16696,18 +16730,27 @@ mod tests {
         };
         let (top, git) = (root.join("p2"), root.join("p2/.git"));
         std::fs::create_dir_all(&git).unwrap();
-        assert!(!has_more_to_look_at(&place(&top, &git)));
+        let none = || false;
+        assert!(!has_more_to_look_at(&place(&top, &git), none));
         std::fs::create_dir(git.join("worktrees")).unwrap();
         assert!(
-            !has_more_to_look_at(&place(&top, &git)),
+            !has_more_to_look_at(&place(&top, &git), none),
             "an empty directory"
         );
         std::fs::write(top.join(".gitmodules"), "").unwrap();
-        assert!(has_more_to_look_at(&place(&top, &git)), "submodules alone");
+        assert!(
+            has_more_to_look_at(&place(&top, &git), none),
+            "submodules alone"
+        );
         std::fs::remove_file(top.join(".gitmodules")).unwrap();
+        // (review of C2 part one, C2-CL-H1: a gitlink with no `.gitmodules`)
+        assert!(
+            has_more_to_look_at(&place(&top, &git), || true),
+            "a gitlink alone"
+        );
         std::fs::create_dir(git.join("worktrees/t")).unwrap();
         assert!(
-            has_more_to_look_at(&place(&top, &git)),
+            has_more_to_look_at(&place(&top, &git), none),
             "a linked tree alone"
         );
     }
@@ -18963,7 +19006,7 @@ mod tests {
                     said.as_ref().is_err_and(|said| said.starts_with(
                         "its state could not be saved: another hook put the hooks' key in place in "
                     ) && said.ends_with(
-                        " first, and this hook's records are keyed with its own; nothing was written"
+                        " first, and this hook's records are keyed with its own; no session state or lists were written"
                     )) && !file.exists(),
                     "{row}, {keep}: a keep wrote a state under a key that is not the one in place: {said:?}"
                 );
@@ -19336,6 +19379,38 @@ mod tests {
         assert!(git_words(&timed_out(1)).contains("`git add` did not finish"));
         let other = GitAcquireError::BudgetExceeded { limit_bytes: 9 };
         assert_eq!(git_words(&other), other.to_string());
+    }
+
+    /// Lane C2 of 0.11.2 (threat table, row 6): a failing Git command is named with its exit
+    /// status, or the signal that stopped it, and a fixed sentence; none of Git's words.
+    #[test]
+    fn a_failing_git_command_is_named_without_gits_words() {
+        let failed = |code| GitAcquireError::CommandFailed {
+            command: "git diff",
+            code,
+            stderr: "hint: x\nfatal: bad numeric config value 'SECRET_7719' for 'diff.renamelimit'"
+                .to_owned(),
+        };
+        assert_eq!(
+            git_words(&failed(Some(128))),
+            format!("`git diff` exited with status 128 ({GIT_WORDS_KEPT})"),
+            "a hook repeated Git's words"
+        );
+        assert_eq!(
+            git_words(&failed(None)),
+            format!("`git diff` was stopped by a signal ({GIT_WORDS_KEPT})")
+        );
+        let owner = GitAcquireError::CommandFailed {
+            command: "git rev-parse",
+            code: Some(128),
+            stderr: "fatal: detected dubious ownership in repository at '/SECRET_PATH'".to_owned(),
+        };
+        let said = git_words(&owner);
+        assert!(
+            said.contains("Git refuses a repository of dubious ownership")
+                && !said.contains("SECRET"),
+            "{said}"
+        );
     }
 
     /// Independent review of the hooks, HR-L-1: the scratch directory of a process that is

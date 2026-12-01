@@ -74,22 +74,22 @@ for.
 - `v0.8.2` (2026-11-10, signed) was a security release: v0.8.1 and earlier
   can review a different file or mode than `git apply` writes (N1-N3 of the v0.8.1 rescore and F1-F2 of the rescore before the v0.8.2 tag,
   [GHSA-gp5v-m67f-gmgp](https://github.com/Louranicas/deep-diff-forge/security/advisories/GHSA-gp5v-m67f-gmgp), published 2026-11-10); upgrade to 0.8.2 or later. Cutting any later `v*` tag is
-  the owner's decision. The published releases are `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.4.0`,
-  `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.8.1`, `v0.8.2` and `v0.8.3`. `0.2.1` was never tagged or published.
+  the owner's decision. The published releases are in the table under
+  [Supported versions](#supported-versions).
 - The controls below describe the code on `main`. The `v0.2.0` binaries were
   built on 2026-06-24 and predate the SOL-1 hardening (2026-09-04), the review
   council work and the 2026-10-28 fixes listed under
   [Fixed on 2026-10-28](#fixed-on-2026-10-28).
 - Declared scope: a local, single-user review tool (CLI, daemon, `rpc`, `mcp`,
-  SDKs) on exactly four targets, shipped as GitHub release binaries:
-  `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (x86_64 built on
-  Ubuntu 24.04, arm64 on Ubuntu 22.04 since v0.6.0; glibc 2.34 or newer, enforced
-  by `scripts/check_glibc_floor.sh`), `aarch64-apple-darwin` and `x86_64-apple-darwin`.
-  Every shipped binary is run in the release smoke test, the x86_64 macOS one under
-  Rosetta 2. From 0.8.4 a release ships only `x86_64-unknown-linux-gnu`, built and smoke-tested on the owner's
-  machine (Fedora 44 toolbox) by `scripts/release_local.sh`; the other three targets are not
-  built for this release. From 0.9.0 the crates are also published on crates.io, as source that
-  whoever installs them builds. Not claimed: musl,
+  SDKs). Platform scope: four targets ([supported platforms](README.md#supported-platforms)):
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` and
+  `x86_64-apple-darwin`. Shipped since 0.8.4: one `x86_64-unknown-linux-gnu` binary per signed
+  tag, built and smoke-tested on the owner's machine (Fedora 44 toolbox) by
+  `scripts/release_local.sh`, and since 0.9.0 the crates on crates.io, as source that whoever
+  installs them builds. Up to v0.8.3 the four targets were shipped as GitHub release binaries
+  (x86_64 Linux built on Ubuntu 24.04, arm64 on Ubuntu 22.04 since v0.6.0; glibc 2.34 or newer,
+  enforced by `scripts/check_glibc_floor.sh`), each run in the release smoke test, the x86_64
+  macOS one under Rosetta 2. Not claimed: musl,
   Windows, other architectures, or a daemon shared between users on one host
   ([supported platforms](README.md#supported-platforms)).
 - Known limits are listed under [Residual risks](#residual-risks-and-non-goals).
@@ -167,6 +167,97 @@ The daemon is local IPC, not a multi-tenant network service. It must not be
 exposed through TCP forwarding, a shared container mount, or a socket directory
 writable by another account. Windows named-pipe support and TCP listeners are
 not implemented security boundaries.
+
+The stdio servers (`mcp`, `rpc`) serve the process that started them. With `--allow-repo ROOT`
+they read every repository under the roots, for any of their clients' requests; without a root
+they read none. There is no deadline per request over stdio (the daemon socket has one); each
+Git call of a `review_change` is limited to 30 s. A patch's text, and a repository's, is data
+that reaches the client and its model; `structuredContent` decoded from the wire keeps its raw
+control characters (row 12 below). The user's own Git filters run, unless the repository's configuration names the same driver (row 9). The server's nine
+tools are read-only (`readOnlyHint`; `tools/list` of `mcp` names them).
+
+### Deployments and adversaries
+
+Each row is one deployment and the adversary it faces. *May read*, *may execute* and *may
+write* say what that adversary can make DDF, or Git started by DDF, do; *words returned* says
+what reaches the adversary or its client; *authority* says what decides. Three things are kept
+apart: **Git read it** (Git opened the file), **its bytes were in an answer** (they reached a
+client), and **it influenced the answer** (it changed what was reported, its bytes absent). A
+*static* adversary wrote its files before a call; a *concurrent* one writes while a call runs.
+Measured with Git 2.56.1 on Linux; other Git versions are not measured. Each stated limit
+below the table names its row; the cell marked **Decision 7** is the owner's decision whether an
+agent confined to its workspace is in scope (with a yes, its stated limits are defects, closed
+by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
+(`crates/deep-diff-forge-cli/tests/contract.rs`) holds the rows and the limits word for word.
+
+| Row | Deployment and adversary | Static or concurrent | May read | May execute | May write | Words returned | Authority | Ways out |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | A patch's author; the tools that take a patch (the CLI's patch input, `review_patch`, `rank_patch`, `review_outline`, `review_hunks`, `diagnose_patch`, `verify_findings`, and the socket's and `rpc`'s patch methods) | static | the patch only; no repository and no file it names | nothing | nothing | its paths and lines, escaped for a terminal and in JSON; the text reaches a model as data | the gate flags (`--require-*`) and the judge decide; a review is evidence | defects |
+| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c). The look covers the repository's own Git directories. A checked-out submodule's own Git directory (a `.git` file or link there, or links inside it) is not looked at: a working-tree answer carries the commit id of that submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on 0.9.0 to 0.11.1 and this build). | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data, and a shared split-index file's modification time (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d |
+| 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
+| 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
+| 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
+| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace (L6a) | the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6d, L6f, L6g |
+| 7 | An agent or shell running as the user, unconfined, and the hooks | static and concurrent | everything the user can | everything the user can | the settings, Git's records, the hooks' state, key, ledger, scratch and judge | the hooks' messages | the judge on the pull request; the hooks are advice, not a boundary | stated limit L7a |
+| 8 | Another process of the same user | concurrent | everything the user can, between any check and its use | everything the user can | everything the user can | none of DDF's | the OS account is the boundary: owner-only modes, socket credentials and private directories do not keep it out | stated limit L8a |
+| 9 | The user's protected Git configuration (global, system, command) and the filters it installs | static | (trusted) | its filters, on the files a repository's attributes choose, unless the repository's configuration names the same driver ("Repository reads are opt-in", below) | what its filters write | their output, which is what the repository stores (a Git LFS pointer) | the user, as Git's own model has it | trusted (decided 2026-10-31) |
+| 10 | Another user or an unrelated tenant on the host | static and concurrent | nothing of the daemon: it serves only its own user | nothing | nothing | nothing | not supported: use an OS account of its own | out of scope |
+| 11 | The administrator or the kernel | static and concurrent | everything | everything | everything | everything | trusted | out of scope |
+| 12 | A program that shows MCP or JSON answers to a person | static | the answers | nothing | nothing | the wire text is escaped; strings decoded from it carry their raw control characters | the program that renders them | stated limit L12a |
+
+Stated limits by row:
+
+- **L2a** (row 2): files the repository's configuration names outside the root (`include.path`,
+  `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are
+  not in an answer, and they can influence it. Open until Git is confined.
+- **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git
+  directory and the common directory, a `.git` that is a link, and a Git directory that contains a `reftable/tables.list` entry (the enumerated layouts; "Repository reads are opt-in", below). A socket is let through: it cannot be opened as
+  a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. The look covers the repository's
+  own Git directories. A checked-out submodule's own Git directory (a `.git` file or link there,
+  or links inside it) is not looked at: a working-tree answer carries the commit id of that
+  submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on 0.9.0
+  to 0.11.1 and this build). Before the look, the server's first Git process reads the
+  repository's control files (`.git`, `HEAD`, `commondir`, `config` with its includes,
+  `config.worktree`) through such a link; its answer is three directories, each checked. Layouts
+  the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs`
+  as links to a repository outside the root put its history in a range and a working-tree answer,
+  and an `index` that is a link had a working-tree read refresh the file outside (measured).
+- **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a
+  file that also has a name outside the roots is read (measured).
+- **L2d** (row 2): a working-tree read can have Git refresh the cached stat data of the
+  repository's index, as a plain `git diff` does ("Repository reads are opt-in", below). A
+  staged read can update the modification time of a shared split-index file (contents
+  unchanged; measured on 0.11.1, the lane's base and this build).
+- **L3a** (row 3): a filter written into the repository's configuration after the server listed
+  its filters runs (measured).
+- **L3b** (row 3): a checked path replaced by a link during a call is read, the answer naming the
+  path under the root (measured).
+- **L4a** (row 4): the roots are the only grant: any client of the server reads every change
+  under them.
+- **L4b** (row 4): over stdio a request has no deadline of its own; each Git call of a
+  `review_change` has 30 s.
+- **L5a** (row 5): a confined agent that can write under a root can use rows 2 and 3 to have the
+  server read or run what the agent itself cannot.
+- **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git,
+  for reads and for the index's refresh, which rewrites the file an `index` link points at
+  (measured: a stop and `agent check`, 0.11.1 and this build;
+  `an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated`).
+- **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on
+  what stands there.
+- **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory,
+  where a writer of that directory can add a filter to its configuration.
+- **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can
+  have its filter run by the hook's Git.
+- **L6g** (row 6): files the repository's configuration names outside the workspace
+  (`include.path`, `core.attributesFile`, `diff.orderFile`) are read by the hooks' Git; their
+  words are not in a hook's message, and they can influence it (measured for each key with a
+  FIFO there, which held the hooks' Git until a hook's time ran out, on 0.11.1 and this build;
+  `core.excludesFile` named there was not read by a hook). Open until Git is confined.
+- **L7a** (row 7): an agent that runs as the user can edit everything the hooks read and keep;
+  the hooks guard against honest mistakes ("Not a boundary", under Agent hooks).
+- **L8a** (row 8): another process of the same user is not isolated from the daemon, the hooks,
+  their state or the repository.
+- **L12a** (row 12): a program that decodes the JSON strings must make them safe to show.
 
 ### Git settings that change what `git apply` writes
 
@@ -413,9 +504,9 @@ work; a deliberate evasion is made visible where that is cheap, and is otherwise
 limit.
 
 `agent hook` runs inside an agent's session, on the agent's own change. **A stop prints nothing
-only when every unit of the session (the uncommitted change, the staged change, each commit)
-has a pass; everything else that is true at a stop is said at that stop, every time, in a
-bounded form.** What it holds to:
+only when every unit it judges has a pass and nothing it names is true. What a stop neither
+judges nor names is listed under "What the hooks do not judge, and what they name" and under
+"Not a boundary".** What it holds to:
 
 - **The change is attacker-controlled, and so is everything read from it.** A hook message
   never repeats the text of a changed line. A path is shown quoted, with control characters
@@ -638,7 +729,7 @@ bounded form.** What it holds to:
   directory (`hooks`, `logs`, `svn` …), and each time a tree whose `.git` file and
   administrative directory had both been removed, its files left in place, was a silent
   stop that forgot the failure that had blocked in it: `git worktree add` makes a tree
-  under any name in the Git directory. Such a stop is UNJUDGED with Git's words first,
+  under any name in the Git directory. Such a stop is UNJUDGED with the failing Git command first,
   wherever its directory lies, also from inside a Git directory (`.git/hooks`, a bare
   repository's own directory), where the reason says so; it forgets nothing because a tree
   is no longer listed (a tree the judge's own reading finds clean is forgotten, as at
@@ -684,17 +775,20 @@ bounded form.** What it holds to:
   the user hides above it stays hidden, also when its entry is written through the
   project's path. Where Git stops at a file-system boundary
   (`GIT_DISCOVERY_ACROSS_FILESYSTEM` unset) that a linked tree of the project lies across,
-  the stop is UNJUDGED with Git's words, never "no repository".
+  the stop is UNJUDGED with the failing Git command, never "no repository".
+- **A hook names a failing Git command with its exit status and a fixed sentence**, not with
+  Git's own words (since 0.11.2; threat table, row 6): its last `fatal:` or `error:` line can
+  quote a value of a file the repository's configuration includes from outside the workspace
+  (measured on 0.11.1: the start and the stop repeated it). Run the command in the repository to
+  see Git's words. The test `a_hook_repeats_none_of_gits_words` holds the start and the stop.
 - **What blocked in a tree is not forgotten while its directory stands.** A linked tree
   the repository no longer lists (both records removed, or its `.git` file removed and
   `git worktree prune`) was forgotten at the next stop, and Git places its directory in no
-  repository: the stop from inside it was silent with credentials there. The state (schema
-  `v10`) records the top level of each linked tree it remembers a failure of; while that
+  repository: the stop from inside it was silent with credentials there. The state records the top level of each linked tree it
+  remembers a failure of; while that
   directory stands the tree is named at every stop and a stop from inside it is UNJUDGED.
   It is forgotten when the directory is gone, or when it is a tree again and the judge's
-  own reading finds it clean, a reading of that tree that Git names there. A `v9` state is
-  read with no tree recorded and written back as `v10` by the first hook that reads it and
-  keeps its state, changed or not.
+  own reading finds it clean, a reading of that tree that Git names there.
 - **A repository the hooks cannot list the commits of is still judged for what is not
   committed.** With more than 256 working trees (or a million named commits) the commits
   that were there when a session begins cannot be listed. The start recorded nothing
@@ -777,8 +871,20 @@ bounded form.** What it holds to:
   the base or make a commit count as there before the session.
 - **Stated: the hooks' Git work in the repository is checked once too.** The filters of the
   repository's configuration are listed once and switched off for what is read from the
-  repository; a process left running that rewrites that configuration during a stop can have
-  its filter run by the stop's Git.
+  repository, the hooks' `git status` of a working tree included (since 0.11.2: it ran the
+  repository's clean filter over a stat-dirty file at a stop from a linked tree, for a repository
+  with no commit and for another tree; `the_uncommitted_look_runs_no_filter_of_the_repository`).
+  Each submodule is asked by itself, with its own configuration's filters switched off, and a
+  submodule of it the same way (since 0.11.2: one `git status --ignore-submodules=none` of the
+  project had Git run a status inside each submodule with that submodule's filters on;
+  `the_submodule_look_runs_no_filter_of_a_submodule`). The look at a working tree and the
+  listing of intent-to-add entries pass `--ignore-submodules=dirty`, so Git does not enter a
+  submodule for them; the staging of the tree for the judge (`git add --all`, which enters each
+  submodule whatever option or setting is given) runs with every filter the checked-out
+  submodules' own configuration defines switched off, which the `git status` Git runs inside a
+  submodule inherits; a tree's submodules are asked as above
+  (`the_other_looks_at_a_tree_run_no_filter_of_a_submodule`); a process left running that rewrites that configuration during a stop can have
+  its filter run by the stop's Git (threat table, L6f).
 - **Neither the repository's configuration nor the user's shapes the patch.** The working
   tree is staged, and the patch diffed, in a new, empty Git directory that only borrows the
   object store: the repository's own configuration and its `info/attributes` are never read,
@@ -804,13 +910,18 @@ bounded form.** What it holds to:
   tree), run by the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have Git refresh the timestamp cache in
   the repository's index when a tracked file's time changed and its content did not, as a
   plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
-  moment, so a Git command of the user's at the same instant can fail on the lock). A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
+  moment, so a Git command of the user's at the same instant can fail on the lock; threat table,
+  row 6). A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
   once `/proc` says its process is gone: only a directory directly under `deep-diff-forge/`,
   never what a link of that name points at. Two hooks in different process-id namespaces
   that share one repository can take each other's process for gone; the hook that loses its
   directory then reports UNJUDGED, not a pass.
-- **Up to three files per session, in the user's state directory.** `deep-diff-forge/hooks` under
-  an absolute `$XDG_STATE_HOME`, else under `~/.local/state`. They are there, and not in
+- **Four files per session, and two shared by the account, in the user's state directory.**
+  `deep-diff-forge/hooks` under an absolute `$XDG_STATE_HOME`, else under `~/.local/state`: a
+  session's state, the list of commits named when it began, the list of judged commits and its
+  lock file; the HMAC key (`key`) and a `.gitignore` (`state_and_lock_names_are_the_documented_ones`).
+  Files of sessions that have ended are not removed: the directory grows with sessions, up to
+  4 MiB of state and 67 MiB of commit list each. They are there, and not in
   the repository, so that they are found by the session's id alone: before the repository
   is found, and when Git cannot find it. The session id is hashed and never chooses a file
   name. The state file holds the project's top level and the inode of its Git directory,
@@ -828,7 +939,7 @@ bounded form.** What it holds to:
   read. The reflogs are read with `git rev-list --walk-reflogs`, which prints ids alone: a
   user's `log.showSignature` made every session one that could not be recorded. A state file
   that is there and is not a state the hooks can read (a link, another kind of file, too
-  large, another schema than `v10` or the `v9` before it, a project that is not whole) is
+  large, a schema the build does not read, a project that is not whole) is
   never read as "no state", and a
   list that is missing, is a link, or is not the text the state names by its SHA-256 and
   length is never read as another list: the stop is UNJUDGED with the reason and nothing is
@@ -932,12 +1043,14 @@ bounded form.** What it holds to:
   common directory and `deep-diff-forge/hooks` in the state directory are made with mode
   0700; when a symbolic link or a file stands at either the hook does not run and says so. A
   state file is opened without following a link, must be a regular file of at most 4 MiB
-  (the list of commits beside it: 65 MiB), and is written to a new file of mode 0600 that
+  (the list of commits beside it: 67 MiB), and is written to a new file of mode 0600 that
   is moved into place. These are checks by
   path: whoever can swap the directory between a check and a use can already write wherever
   this account can.
-- **The policy is read from the commit the session began from**, never from the working tree
-  and never from a later commit, and only when it is a regular file there.
+- **The policy is never read from the working tree**, and only when it is a regular file in a
+  commit. A stop judges under the policy at the session's base and under the project's accepted
+  policy (the ledger's first commit, or the commit an acceptance names); a stop whose state
+  cannot be used judges under the policy at `HEAD` as well. The stricter answer stands.
 - **A failure is never "nothing to judge".** Only two things are: no commit when the session
   began (and none since: nothing is judged then, and while the repository holds files
   every stop says that they are not judged), and no change. One more is silent because there is nothing to
@@ -951,11 +1064,13 @@ bounded form.** What it holds to:
   told once per session by the advice hook. Before, each of these let a stop pass in
   silence. "No repository" is read from Git's own words in the `C` locale; any other failure
   of Git is a failure.
-- **A hook exits 0, always.** Claude Code reads exit 2 from a `Stop` hook as a block with the
-  hook's error stream as the reason. A command line the hook cannot read (an unknown, doubled
+- **A hook never exits 2** (the code Claude Code reads from a `Stop` hook as a block with the
+  hook's error stream as the reason). A command line the hook cannot read (an unknown, doubled
   or valueless option, no event, another client) used to end with exit 2, so a mistyped
   settings entry held every stop. It is said in the client's JSON now, with exit 0: the hook
-  did not run, and for a stop UNJUDGED.
+  did not run, and for a stop UNJUDGED. A failed write of its answer exits 3 (measured with
+  standard output on `/dev/full`) and a panic exits 101; the client reads both as an error that
+  does not block.
 - **A stop has one deadline.** Git, the helper that hashes the rankers and every run of the
   judge, for every working tree, share 45 seconds; the client waits 60 and `agent doctor
   --gate` fails a registered timeout under 50. Each step is given the time that is left.
@@ -1059,8 +1174,9 @@ bounded form.** What it holds to:
   which findings were said and which failures have blocked. A removed file makes the next
   hook the session's first: the base becomes the commit `HEAD` names then, the first stop
   says that the start was not recorded, a finding can be said twice and a failure can block
-  once more. A failure blocks once in a session: one that has blocked is said to stand at
-  every later stop. A verdict is always fresh, so no
+  once more. A failing commit blocks once in a session; a failing uncommitted or staged change
+  blocks again only for a new line, a grown count, or after a stop that looked saw it gone. A
+  verdict is always fresh, so no
   state turns a judged fail into a pass; but whoever edits the file can move the base, and
   with it what is judged. A base in the file is believed only as a full commit id. "The same
   failure" is the rule, the signal, the path and the number of items the judge cites: a new
@@ -1069,11 +1185,14 @@ bounded form.** What it holds to:
   its name and never written over, and its refusal advises no removal; where file locks do
   not keep two hooks of a session apart, a newer build that writes between a hook's last
   read of the file and its write is not seen, and is written over: the read narrows that
-  race and does not close it (`docs/reference/agent-hooks.md`, "The state's schema"). Since
-  0.11.0 (hook state v12) no file of the state directory holds text from the patch, the
-  judge or Git: every digest the hooks keep is an HMAC under the user's key file, and the
-  file of judged commits keeps rule ids and class codes only. A copy of a state file, a
-  ledger or a log without the key no longer confirms a guessed line, rule or path; whoever
+  race and does not close it (`docs/reference/agent-hooks.md`, "The state's schema"). The
+  state is of schema v13, and a build reads v10 to v13 and refuses an older or a newer one by
+  its name (`STATE_OWN`, `STATE_FLOOR` in `hook_run.rs`; `every_schema_since_the_last_release_is_read`).
+  Since 0.11.0 no file of the state directory holds a changed line, a finding's path or Git's
+  or the judge's messages: findings and failures are kept as HMAC digests under the user's key,
+  the file of judged commits names commit ids with rule ids and class codes, and the state names
+  the project's and its linked trees' top-level paths. A copy of a state file, a ledger or a
+  log without the key does not confirm a guessed line or path; whoever
   can read the key file (the same user, the agent included) can still compute the digest of
   a guess. The key is not a boundary against the judged agent: it bounds what a copied file
   gives away.
@@ -1091,7 +1210,8 @@ bounded form.** What it holds to:
   and `cargo deny` advisory, ban, license, and source policies. There are no
   advisory waivers.
 - Tree-sitter crates, which execute native build scripts, are pinned exactly.
-  The TUI disables unused default features.
+  The TUI's `ratatui` dependency takes only the reviewed features (default features off;
+  `the_tui_takes_only_the_reviewed_ratatui_features`); `crossterm` keeps its default features.
 - GitHub Actions are pinned to full commit SHAs (a test,
   `cli/tests/workflow_pins.rs`, fails on any other `uses:`), use least-privilege job
   permissions (in `release.yml` the compiling `build` matrix is read-only; only the tag-only
@@ -1284,7 +1404,11 @@ says when it closed:
   from Git's protected scopes (global `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, system
   `/etc/gitconfig`, `-c` and the caller's `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, which DDF's own
   entries are numbered after rather than replacing; `a_caller_git_config_env_filter_still_runs`)
-  stay on. Whoever can write those files already runs code as the user without Git (the
+  stay on. A filter the owner's configuration defines runs, unless the repository's configuration (or a
+  file it includes) carries any key of the same driver name: then that driver is switched off
+  whole for these calls (measured: a repository's `filter.NAME.description` alone switches off the
+  owner's `filter.NAME.clean`; so since lane C1).
+  (`an_owner_filter_runs_unless_the_repository_names_its_driver`) Whoever can write those files already runs code as the user without Git (the
   same-account boundary above, and Git's own model in git-config(1), "Protected
   configuration"), and a filter there such as Git LFS defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
@@ -1316,6 +1440,26 @@ says when it closed:
   under a root the operator named with `--allow-repo`, and so must its Git directory and common
   directory (a `.git` file cannot point outside); a repository whose object store borrows
   another's (`objects/info/alternates`) is refused. Without a root they read none.
+  Since 0.11.2, before the first Git command that reads content, the server looks at the
+  repository's directories by `lstat`, following no link: the working tree's `.git` must be a
+  directory or a file, and every entry under the Git directory and the common directory a
+  directory, a regular file or a socket; nothing is passed by name. A symbolic link, a
+  FIFO or a device there (as `git-new-workdir` makes, also when every link leads under the
+  root), and a `reftable/tables.list` entry (refused with "the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"; a regular file or an empty directory named `reftable` is an entry like any other), refuse the repository with one sentence that names only the path as sent, and the look comes before the
+  alternates test, so which sentence a client gets does not depend on a file outside the roots.
+  A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries or 24 levels refuses too, and so does
+  one past the Git time limit: the deadline is checked on entry, every 1,024 entries and before
+  the answer, so the look refuses at a checkpoint, and one file-system call can itself outlast
+  the deadline (`look_inside`, tests
+  `links_inside_the_git_directory_to_another_repository_are_refused`,
+  `each_link_fifo_or_device_git_reads_is_refused`,
+  `what_the_look_passes_and_which_sentence_comes_first`). The look covers the repository's own
+  Git directories. A checked-out submodule's own Git directory (a `.git` file or link there, or
+  links inside it) is not looked at: a working-tree answer carries the commit id of that
+  submodule's HEAD, also where its Git directory lies outside the allowed roots (measured on
+  0.9.0 to 0.11.1 and this build). These are the layouts enumerated (threat
+  table, L2b): a hard link (L2c), a path replaced after the look (L3b), files the configuration
+  names outside the root (L2a) and layouts not enumerated stay open until Git is confined.
   A `repo` that does not resolve to a path under a root gets one answer whatever the cause,
   naming only the path as sent, and a repository refused for a directory Git resolved outside the
   roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1
@@ -1331,7 +1475,7 @@ says when it closed:
   `index.lock` for that moment, so a Git command of the user's at the same instant can fail on
   the lock). With a split index, staged reads and untracked listings can also update the shared
   index file's modification time, and a refresh then also writes `sharedindex.*` files
-  (measured with Git 2.56.1).
+  (measured with Git 2.56.1; threat table, L2d).
   Stated: the server checks a repository once, before Git reads it: where it lies, and which
   filters its configuration defines. A process that can write under an allowed root while a
   call runs can change what Git then reads: a filter written into the repository's
@@ -1339,9 +1483,11 @@ says when it closed:
   read, the answer naming the path under the root (measured: a repository outside the roots was
   returned). For one user's own processes that is nothing new; for a client or an agent
   confined to the root while the server is not, it is a way out of that confinement: do not
-  allow a root that a process you trust less than the server can write. A file under a root is
+  allow a root that a process you trust less than the server can write (threat table, L3a, L3b,
+  L5a). A file under a root is
   in scope by its name there, whatever other names it has: an untracked hard link to a file
-  that also has a name outside the roots is read (measured).
+  that also has a name outside the roots is read (measured; threat table, L2c;
+  `an_untracked_hard_link_to_a_file_outside_the_roots_is_read_as_stated`).
 - **Closed in 0.4.0: two `daemon start`s cannot race.** Before, between
   `remove_stale_socket`'s probe and the bind, a second start could remove the
   first's fresh socket and bind its own, leaving the first running but
@@ -1383,7 +1529,8 @@ says when it closed:
   repository; no controlled trial of its review quality exists.
 
 - Resource caps limit individual operations and retained state; they are not a
-  CPU or process sandbox. A permitted local client can temporarily occupy all
+  CPU or process sandbox. The hooks' files of ended sessions are not removed: the state
+  directory grows with sessions. A permitted local client can temporarily occupy all
   eight daemon workers, and hostile syntax input still consumes bounded compute.
 - Owner-only permissions do not protect against another compromised process
   running as the same OS user, including one that replaces an existing socket
@@ -1417,7 +1564,8 @@ says when it closed:
   user can write. The pull request's judge, under the target branch's policy, is the boundary.
 - From 0.11.1 the accepted policy changes only by an acceptance record of the project's policy
   record (`deep-diff-forge/policy.jsonl` beside the ledger), which `agent policy-accept` appends
-  after a person typed the new digest, and which the hooks apply as a compare-and-swap; the same
+  after the new digest is given on standard input (a terminal, or a pipe with
+  `--yes-from-pipe`), and which the hooks apply as a compare-and-swap; the same
   file binds the policy name the hooks are given on first use. It is a local convention, not
   authentication: any process running as this user can run the command or write the file. The
   file joins the list of deliberate same-user acts, as does the project's lock file
@@ -1475,7 +1623,8 @@ PRs #21 to #23, released in `v0.3.0` (2026-10-29):
 - the server sent responses over the 80 MiB cap (now `RESOURCE_EXHAUSTED`);
 - macOS `SO_RCVTIMEO` EINVAL after a peer disconnect.
 
-Status of the 2026-10-26 open items, as of 2026-10-28: the MCP server ships
+Status of the 2026-10-26 open items, as of 2026-10-28 (history; the server's tools now are
+under [Scope and trust boundaries](#scope-and-trust-boundaries)): the MCP server shipped
 read-only (tools `review_patch`, `rank_patch`, `explain_exit_code`,
 `exit_code_registry`; no write tool); CI is pinned to `ubuntu-26.04` and the
 rootless-Podman step was re-measured there on 2026-10-27; the pinned actions
