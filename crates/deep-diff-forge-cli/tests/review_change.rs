@@ -601,7 +601,14 @@ fn links_inside_the_git_directory_to_another_repository_are_refused() {
                 std::os::unix::fs::symlink(outside.0.join(".git").join(rel), common.join(rel))
                     .unwrap();
             }
+            // (the outside repository's refs are packed: its `packed-refs` too, as in the
+            // member above, so that a look that skips the links answers with its history)
             let _ = std::fs::remove_file(common.join("packed-refs"));
+            std::os::unix::fs::symlink(
+                outside.0.join(".git/packed-refs"),
+                common.join("packed-refs"),
+            )
+            .unwrap();
         }
         let engine = allowing(&[&x1.0]);
         for (n, answer) in every_selection(&engine, &x1.0).into_iter().enumerate() {
