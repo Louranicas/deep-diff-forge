@@ -1484,15 +1484,20 @@ fn many_gitlinks(name: &str, count: usize) -> Dir {
 fn a_working_tree_index_listing_over_64_mib_is_refused() {
     let under = many_gitlinks("listing-under", 16_000);
     let engine = allowing(&[&under.0]);
-    call(&engine, &json!({"repo": under.0, "selection": "working_tree"})).unwrap_or_else(|e| {
-        panic!("the under-budget listing was refused: {}", e.message)
-    });
+    call(
+        &engine,
+        &json!({"repo": under.0, "selection": "working_tree"}),
+    )
+    .unwrap_or_else(|e| panic!("the under-budget listing was refused: {}", e.message));
     drop(under);
     let over = many_gitlinks("listing-over", 18_000);
     let engine = allowing(&[&over.0]);
-    let refused = call(&engine, &json!({"repo": over.0, "selection": "working_tree"}))
-        .err()
-        .unwrap_or_else(|| panic!("the over-budget listing was answered"));
+    let refused = call(
+        &engine,
+        &json!({"repo": over.0, "selection": "working_tree"}),
+    )
+    .err()
+    .unwrap_or_else(|| panic!("the over-budget listing was answered"));
     assert!(
         refused
             .message
@@ -1536,7 +1541,10 @@ fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
         std::fs::write(sub.join("f.txt"), "f\n").unwrap();
         git(&sub, &["add", "f.txt"]);
         git(&sub, &["commit", "-qm", "m"]);
-        git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "p/m"]);
+        git(
+            &sup.0,
+            &["-c", "advice.addEmbeddedRepo=false", "add", "p/m"],
+        );
         git(&sup.0, &["commit", "-qm", "m"]);
         let target = elsewhere.join(format!("t{n}"));
         match form {
@@ -1589,9 +1597,8 @@ fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
                     .unwrap_or_else(|| panic!("{form}: a working-tree read was answered"));
                 assert_eq!(error.message, submodule_refusal(&sup.0), "{form}");
             } else {
-                let answer = answer.unwrap_or_else(|e| {
-                    panic!("{form}, {selection}: refused: {}", e.message)
-                });
+                let answer = answer
+                    .unwrap_or_else(|e| panic!("{form}, {selection}: refused: {}", e.message));
                 assert!(
                     !answer.to_string().contains(&outside_head),
                     "{form}, {selection}: the outside HEAD is in the answer"
@@ -1624,9 +1631,14 @@ fn a_reftable_submodule_is_refused_where_it_needs_a_walk_and_answered_where_abso
             std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/m\n").unwrap();
         }
         let engine = allowing(&[&sup.0]);
-        let answer = call(&engine, &json!({"repo": sup.0, "selection": "working_tree"}));
+        let answer = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree"}),
+        );
         if absorbed {
-            answer.unwrap_or_else(|e| panic!("an absorbed reftable submodule was refused: {}", e.message));
+            answer.unwrap_or_else(|e| {
+                panic!("an absorbed reftable submodule was refused: {}", e.message)
+            });
         } else {
             let error = answer
                 .err()
