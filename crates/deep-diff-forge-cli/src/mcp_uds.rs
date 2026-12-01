@@ -23,24 +23,12 @@ use deep_diff_forge_daemon::{
 };
 
 /// JSON-RPC saturation error code returned when all `max_active_peers` slots are occupied.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to CLI run_mcp in integration lane")
-)]
 pub(crate) const PEER_SATURATED_CODE: i64 = 8;
 
 /// Maximum concurrent active MCP `AF_UNIX` peer connections admitted at once.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to CLI run_mcp in integration lane")
-)]
 pub(crate) const MAX_MCP_UDS_PEERS: usize = 32;
 
 /// Bounded read and write socket timeout applied to every accepted MCP `AF_UNIX` stream.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to CLI run_mcp in integration lane")
-)]
 pub(crate) const PEER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum size in bytes of a vault key file on disk or stream.
@@ -80,10 +68,6 @@ pub(crate) fn reap_finished_handles(handles: &mut Vec<std::thread::JoinHandle<()
 
 /// Read an owner-private (`mode & 0o077 == 0`), non-symlink regular vault key file containing
 /// either 32 raw bytes or 64 trimmed ASCII hex characters (refusing all-zero keys).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to CLI run_mcp in integration lane")
-)]
 pub(crate) fn load_vault_key_file(path: &Path) -> std::io::Result<[u8; 32]> {
     let link_meta = std::fs::symlink_metadata(path)?;
     if link_meta.file_type().is_symlink() {
@@ -222,10 +206,6 @@ fn reject_saturated_peer(mut stream: UnixStream) {
 /// Resolve and bind the requested MCP Unix domain socket (`"default"` uses
 /// `$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge-mcp.sock`; any explicit path uses
 /// fail-closed `bind_explicit`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to CLI run_mcp in integration lane")
-)]
 pub(crate) fn bind_mcp_socket(socket_arg: &str) -> std::io::Result<(PathBuf, BoundListener)> {
     if socket_arg == "default" {
         let path = default_mcp_socket_path().ok_or_else(|| {
@@ -243,14 +223,31 @@ pub(crate) fn bind_mcp_socket(socket_arg: &str) -> std::io::Result<(PathBuf, Bou
     }
 }
 
+/// Bind `socket_arg` (`0o600`) and serve MCP sessions over `AF_UNIX` with `SO_PEERCRED` peer UID
+/// verification, bounded `PEER_IO_TIMEOUT`, and `MAX_MCP_UDS_PEERS` saturation enforcement.
+pub(crate) fn serve_unix_socket(
+    socket_arg: &str,
+    allowed_repos: Vec<PathBuf>,
+    vault_key: Option<[u8; 32]>,
+) -> std::io::Result<()> {
+    let (_path, bound) = bind_mcp_socket(socket_arg)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    serve_bound_listener(
+        &bound,
+        MAX_MCP_UDS_PEERS,
+        &stop,
+        None,
+        Arc::new(move |stream: UnixStream, peer_uid: u32| {
+            let _ =
+                crate::mcp::serve_unix_stream(&stream, peer_uid, allowed_repos.clone(), vault_key);
+        }),
+    )
+}
+
 /// Accept connections on `bound` until `stop` is signalled or `max_connections` (when `Some`)
 /// have been accepted. Verifies kernel `SO_PEERCRED` peer UID, configures `PEER_IO_TIMEOUT`,
 /// reaps finished `JoinHandle`s on every accept, enforces `max_active_peers` saturation with
 /// JSON-RPC code `8`, and invokes `on_peer(stream, peer_uid)` for each admitted peer.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to CLI run_mcp in integration lane")
-)]
 pub(crate) fn serve_bound_listener<F>(
     bound: &BoundListener,
     max_active_peers: usize,

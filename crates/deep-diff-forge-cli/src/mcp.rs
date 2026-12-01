@@ -8,15 +8,25 @@
 //!
 //! Framing is the stdio binding's: one JSON-RPC message per line, nothing else on stdout. A line
 //! longer than [`LINE_CAP`] is refused and skipped, so input can never grow memory past the cap.
+#![forbid(unsafe_code)]
 
 use deep_diff_forge_core::exit::{EXIT_CODES, ExitCode, REFUSALS, Refusal, lookup};
+use deep_diff_forge_core::mcp_security::{
+    AdvisoryBundle, BoundedNogoodSet, CAP_GIT_READ, CAP_PATCH_ANALYZE, CAP_PURE_READ,
+    CAP_VAULT_ATTESTED, EffectEvidence, EffectRung, GyroidDenial, GyroidToolWitness,
+    MAX_MCP_PROBE_STRIKES, MCP_CAPABILITY_LOCKED, McpAntiProbeCircuitBreaker, NOGOOD_CAP,
+    OPAQUE_MCP_REFUSAL_MSG, ReplayWindow64, TOP_GATE_SELF, VaultCapabilityToken, VerifiedEvidence,
+    blind_equivalence_class_hex, is_all_zero_key,
+};
+use deep_diff_forge_core::{InputSeal, sha256};
 use deep_diff_forge_daemon::pages::{self, MIN_PAGE_BYTES, PageError, escape_hidden};
-use deep_diff_forge_daemon::views::{MAX_MAX_BYTES, Page};
+use deep_diff_forge_daemon::views::{MAX_MAX_BYTES, Page, Selection};
 use deep_diff_forge_daemon::{
     Engine, INPUT_CONTRACT_REFUSED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     PATCH_PARSE_FAILED, Request, RpcError, bounded_message, dispatch,
 };
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 
 /// The modern revision this server implements (per-request `_meta`, `server/discover`).
@@ -25,12 +35,31 @@ pub const MODERN: &str = "2026-07-28";
 pub const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 /// The longest request line accepted: the patch byte budget plus room for the JSON around it.
 pub const LINE_CAP: usize = deep_diff_forge_patch::DEFAULT_BYTE_BUDGET + 1024 * 1024;
+/// Maximum UTF-8 byte length of a string JSON-RPC `id`.
+pub const MAX_ID_BYTES: usize = 1024;
+/// Maximum items accepted in `paths` or `addresses` selection arrays.
+pub const MAX_SELECTION_ITEMS: usize = 8192;
+/// Maximum byte length of a paging `cursor`.
+pub const MAX_CURSOR_BYTES: usize = 256;
 
 const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
+const VAULT_ATTESTATION_KEY: &str = "io.deep-diff-forge/vaultAttestation";
 /// MCP's `UnsupportedProtocolVersion` error code.
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+/// Daemon domain error code returned when an outbound response exceeds [`LINE_CAP`].
+const RESOURCE_EXHAUSTED: i64 = 8;
+
+const ZERO_ADVISORY: AdvisoryBundle = AdvisoryBundle {
+    jev_rank: 0.0,
+    pull_potential: 0.0,
+    agent_votes: 0,
+};
+
+const CLASS_SECURITY: u8 = 1;
+const CLASS_INTEGRITY: u8 = 1 << 1;
+const CLASS_SHAPE: u8 = 1 << 2;
 
 const INSTRUCTIONS: &str = "deep-diff-forge reviews unified or Git patches. To review cheaply, \
 call review_outline first (files in review-risk order with their hunks' addresses and headings, \
@@ -56,13 +85,76 @@ enum Era {
     Legacy(String),
 }
 
-/// The per-process state: only the legacy handshake's negotiated version. Modern requests carry
-/// everything they need, as the 2026-07-28 statelessness rule requires.
+#[derive(Debug, Clone)]
+enum AllowedRoot {
+    Canonical(std::path::PathBuf),
+    Gone {
+        raw: std::path::PathBuf,
+        error: String,
+    },
+}
+
+fn canonicalize_roots(roots: Vec<std::path::PathBuf>) -> Vec<AllowedRoot> {
+    roots
+        .into_iter()
+        .map(|raw| match std::fs::canonicalize(&raw) {
+            Ok(canonical) => AllowedRoot::Canonical(canonical),
+            Err(e) => AllowedRoot::Gone {
+                raw,
+                error: e.to_string(),
+            },
+        })
+        .collect()
+}
+
+fn resolve_allowed_roots(roots: &[AllowedRoot]) -> Result<Vec<std::path::PathBuf>, Value> {
+    let mut out = Vec::with_capacity(roots.len());
+    for entry in roots {
+        match entry {
+            AllowedRoot::Canonical(path) => out.push(path.clone()),
+            AllowedRoot::Gone { raw, error } => {
+                return Err(tool_error(&format!(
+                    "an allowed repository root is gone ({}): {error}",
+                    deep_diff_forge_core::display_safe(&raw.to_string_lossy())
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NogoodGateMeta {
+    files_checked: usize,
+    blocking_files: usize,
+    risk_band: u64,
+}
+
+#[derive(Debug)]
+struct VaultState {
+    key: [u8; 32],
+    peer_uid: u32,
+    replay: ReplayWindow64,
+}
+
+/// The per-session state: legacy handshake version, allowed repository roots, optional 5-Shield
+/// vault state bound to kernel `SO_PEERCRED` peer UID, anti-probing circuit breaker, and bounded
+/// nogood cache.
 #[derive(Debug, Default)]
 pub struct Server {
     legacy: Option<String>,
     /// Repository roots `review_change` may read; empty means none (`--allow-repo`).
-    allowed_repos: Vec<std::path::PathBuf>,
+    allowed_repos: Vec<AllowedRoot>,
+    /// Whether this session runs over a peer-authenticated Unix domain socket.
+    over_uds: bool,
+    /// Optional 5-Shield vault key and replay window.
+    vault: Option<VaultState>,
+    /// Session-wide 3-strike fail-closed anti-probing circuit breaker.
+    breaker: McpAntiProbeCircuitBreaker,
+    /// Bounded FIFO nogood set (`NOGOOD_CAP = 256`).
+    nogoods: BoundedNogoodSet,
+    /// Cached counts/band for policy-scoped gate nogoods, evicted in lockstep with `nogoods`.
+    nogood_meta: BTreeMap<[u8; 32], NogoodGateMeta>,
 }
 
 impl Server {
@@ -70,9 +162,103 @@ impl Server {
     #[must_use]
     pub fn allowing_repos(roots: Vec<std::path::PathBuf>) -> Self {
         Self {
-            legacy: None,
-            allowed_repos: roots,
+            allowed_repos: canonicalize_roots(roots),
+            ..Self::default()
         }
+    }
+
+    /// A 5-Shield vault server bound to `key` and kernel-authenticated `peer_uid`.
+    ///
+    /// # Errors
+    /// Refuses weak all-zero vault keys (`is_all_zero_key`).
+    pub fn with_vault(key: [u8; 32], peer_uid: u32, over_uds: bool) -> Result<Self, &'static str> {
+        if is_all_zero_key(&key) {
+            return Err("vault key must not be all zeros");
+        }
+        Ok(Self {
+            over_uds,
+            vault: Some(VaultState {
+                key,
+                peer_uid,
+                replay: ReplayWindow64::default(),
+            }),
+            ..Self::default()
+        })
+    }
+
+    /// Attach allowed repository roots to this server.
+    #[must_use]
+    pub fn with_allowed_repos(mut self, roots: Vec<std::path::PathBuf>) -> Self {
+        self.allowed_repos = canonicalize_roots(roots);
+        self
+    }
+
+    /// Mark this session as running over an `AF_UNIX` stream with verified peer credentials.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_uds_transport(mut self) -> Self {
+        self.over_uds = true;
+        self
+    }
+
+    fn record_gate_nogood(&mut self, key: [u8; 32], meta: NogoodGateMeta) {
+        self.nogoods.insert_digest(key);
+        self.nogood_meta.insert(key, meta);
+        if self.nogood_meta.len() > NOGOOD_CAP {
+            self.nogood_meta.retain(|k, _| self.nogoods.contains(k));
+        }
+    }
+
+    /// Verify a 5-Shield vault capability token in `att` for `scope` and `payload_sha256`.
+    /// Verifies the keyed HMAC strictly against `vault.peer_uid` BEFORE advancing `ReplayWindow64`.
+    fn verify_vault_token(
+        &mut self,
+        att: Option<&Value>,
+        scope: &str,
+        payload_sha256: Option<[u8; 32]>,
+    ) -> Result<[u8; 32], (i64, String)> {
+        let ok = (|| -> Option<[u8; 32]> {
+            let vault = self.vault.as_mut()?;
+            let att_obj = att?.as_object()?;
+            if att_obj.len() != 2 {
+                return None;
+            }
+            let nonce = att_obj.get("nonce")?.as_u64()?;
+            let mac = att_obj.get("mac")?.as_str()?;
+            if mac.len() != 64
+                || !mac
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            let digest = payload_sha256?;
+            let token = VaultCapabilityToken::from_hex(nonce, mac)?;
+            if !token.verify(&vault.key, vault.peer_uid, scope, &digest) {
+                return None;
+            }
+            vault.replay.check_and_record(nonce).ok()?;
+            Some(vault.key)
+        })();
+        match ok {
+            Some(key) => Ok(key),
+            None => {
+                let (code, msg) = self.breaker.record_invalid_probe();
+                Err((code, msg.to_owned()))
+            }
+        }
+    }
+
+    fn list_tools(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+        let att = params
+            .get("_meta")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(VAULT_ATTESTATION_KEY));
+        if att.is_none() {
+            return Ok(json!({"tools": tools()}));
+        }
+        let _key = self.verify_vault_token(att, "tools/list", Some(sha256(b"tools/list")))?;
+        Ok(json!({"tools": all_tools()}))
     }
 
     /// Answer one line: `Some(response)` for a request, `None` for a notification.
@@ -101,9 +287,10 @@ impl Server {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let id = object.get("id").cloned();
-        let valid_id = id
-            .as_ref()
-            .filter(|id| id.is_string() || id.is_i64() || id.is_u64());
+        let valid_id = id.as_ref().filter(|id| match id {
+            Value::String(s) => s.len() <= MAX_ID_BYTES,
+            _ => id.is_i64() || id.is_u64(),
+        });
         // Only a JSON-RPC 2.0 envelope is acted on, before any state can change (council sdc1).
         if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return valid_id
@@ -120,13 +307,13 @@ impl Server {
                 });
         }
         let Some(id) = valid_id.cloned() else {
-            // A notification (or a malformed id): never answered. `notifications/initialized`
-            // and `notifications/cancelled` need no action from a synchronous server.
-            return (id.is_some() && method.is_some()).then(|| {
+            // A notification (`id` absent) is never answered. Any present `id` that is not a
+            // bounded string or integer is an invalid request, whether or not `method` was given.
+            return id.is_some().then(|| {
                 error(
                     &Value::Null,
                     INVALID_REQUEST,
-                    "id must be a string or an integer",
+                    "id must be a string of at most 1024 bytes or an integer",
                     None,
                 )
             });
@@ -148,6 +335,9 @@ impl Server {
     }
 
     fn request(&mut self, id: &Value, method: &str, params: Value) -> Value {
+        if self.breaker.is_locked() {
+            return error(id, MCP_CAPABILITY_LOCKED, OPAQUE_MCP_REFUSAL_MSG, None);
+        }
         if method == "initialize" {
             return self.initialize(id, &params);
         }
@@ -162,8 +352,8 @@ impl Server {
                 "instructions": INSTRUCTIONS,
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => call_tool(params, &self.allowed_repos),
+            "tools/list" => self.list_tools(&params),
+            "tools/call" => self.call_tool(params),
             _ => Err((
                 METHOD_NOT_FOUND,
                 format!(
@@ -186,6 +376,9 @@ impl Server {
 
     /// The legacy handshake: echo a legacy version the client asked for, or offer the newest.
     fn initialize(&mut self, id: &Value, params: &Value) -> Value {
+        if params.get("_meta").is_some_and(|meta| !meta.is_object()) {
+            return error(id, INVALID_PARAMS, "_meta must be an object", None);
+        }
         let requested = params
             .get("protocolVersion")
             .and_then(Value::as_str)
@@ -207,10 +400,71 @@ impl Server {
 
 type Reject = Box<dyn Fn(&Value) -> Value>;
 
+struct CappedBuf {
+    bytes: Vec<u8>,
+    cap: usize,
+}
+
+impl Write for CappedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let rem = self.cap.saturating_sub(self.bytes.len());
+        if rem == 0 {
+            return Err(std::io::Error::other("capped"));
+        }
+        let take = buf.len().min(rem);
+        self.bytes.extend_from_slice(&buf[..take]);
+        if take < buf.len() {
+            Err(std::io::Error::other("capped"))
+        } else {
+            Ok(take)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bound `requested` for `error.data.requested` so an oversized or hidden-heavy `_meta` version
+/// value cannot amplify outbound frames while short strings like `"1900-01-01"` stay exact.
+fn bounded_requested_version(requested: &Value) -> Value {
+    match requested {
+        Value::Null | Value::Bool(_) | Value::Number(_) => requested.clone(),
+        Value::String(s)
+            if s.len() <= ECHO_BYTES
+                && !s.contains(deep_diff_forge_core::is_unsafe_in_untrusted_text) =>
+        {
+            Value::String(s.clone())
+        }
+        Value::String(s) => {
+            Value::String(deep_diff_forge_core::display_safe_bounded(s, ECHO_BYTES))
+        }
+        other => {
+            let mut writer = CappedBuf {
+                bytes: Vec::with_capacity(ECHO_BYTES + 1),
+                cap: ECHO_BYTES + 1,
+            };
+            let _ = serde_json::to_writer(&mut writer, other);
+            let preview = String::from_utf8_lossy(&writer.bytes);
+            Value::String(deep_diff_forge_core::display_safe_bounded(
+                &preview, ECHO_BYTES,
+            ))
+        }
+    }
+}
+
 /// The era of one request: modern when its `_meta` names a protocol version, legacy when the
 /// handshake happened and it names none.
 fn era_of(params: &Value, legacy: Option<&str>) -> Result<Era, Reject> {
-    let meta = params.get("_meta").and_then(Value::as_object);
+    let meta = match params.get("_meta") {
+        None => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(Box::new(|id: &Value| {
+                error(id, INVALID_PARAMS, "_meta must be an object", None)
+            }));
+        }
+    };
     match meta.and_then(|m| m.get(PROTOCOL_VERSION_KEY)) {
         Some(Value::String(version)) if version == MODERN => {
             if meta.is_some_and(|m| m.get(CLIENT_CAPABILITIES_KEY).is_some_and(Value::is_object)) {
@@ -222,7 +476,7 @@ fn era_of(params: &Value, legacy: Option<&str>) -> Result<Era, Reject> {
             }
         }
         Some(requested) => {
-            let requested = requested.clone();
+            let requested = bounded_requested_version(requested);
             Err(Box::new(move |id: &Value| {
                 let mut supported = vec![MODERN];
                 supported.extend(LEGACY);
@@ -317,14 +571,159 @@ fn diagnostics_output() -> Value {
     schema
 }
 
-/// The tools, in a fixed order. Each declares an `outputSchema`, which its successful results
-/// satisfy (a test checks every tool against it).
+/// The baseline 9 tools, in a fixed order. Each declares an `outputSchema`, which its successful
+/// results satisfy (a test checks every tool against it).
 fn tools() -> Value {
     let mut tools = document_tools();
     tools.extend(view_tools());
     tools.push(findings_tool());
     tools.extend(exit_tools());
     Value::Array(tools)
+}
+
+/// Progressive cloaking (`9 -> 11`): the 9 baseline tools plus the 2 vault-attested tools.
+fn all_tools() -> Value {
+    let mut list = tools().as_array().cloned().unwrap_or_default();
+    list.extend(vault_tools());
+    Value::Array(list)
+}
+
+fn gyroid_gate_output() -> Value {
+    let mut schema = sealed_output(&["deep-diff-forge.gyroid-gate.v0"]);
+    let hex64 = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
+    let extra = [
+        ("verdict", json!({"enum": ["allow", "deny"]})),
+        ("effective_ceiling", json!({"type": "integer"})),
+        ("effect_rung", json!({"const": "alloc"})),
+        ("advisory_erased", json!({"const": true})),
+        ("nogood_hit", json!({"type": "boolean"})),
+        ("files_checked", json!({"type": "integer"})),
+        ("blocking_files", json!({"type": "integer"})),
+        ("risk_band_seal", hex64.clone()),
+        ("verdict_seal", hex64),
+    ];
+    for (name, prop) in extra {
+        schema["properties"][name] = prop;
+        if let Some(req) = schema["required"].as_array_mut() {
+            req.push(json!(name));
+        }
+    }
+    schema
+}
+
+fn security_posture_output() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "schema": {"const": "deep-diff-forge.security-posture.v0"},
+            "tool": {
+                "type": "object",
+                "properties": {"name": {"const": "deep-diff-forge"}, "version": {"type": "string"}},
+                "required": ["name", "version"],
+            },
+            "transport": {"enum": ["unix_domain_socket", "stdio"]},
+            "peer_uid_bound": {"type": "boolean"},
+            "vault_active": {"type": "boolean"},
+            "capability_ceiling": {"type": "integer"},
+            "top_gate_self_stripped": {"const": true},
+            "effect_ceiling": {"enum": ["pure", "alloc", "proc"]},
+            "allowed_repo_count": {"type": "integer"},
+            "replay_window": {
+                "type": "object",
+                "properties": {
+                    "window_bits": {"const": 64},
+                    "accepted_count": {"type": "integer"},
+                    "highest_nonce": {"type": ["integer", "null"]},
+                },
+                "required": ["window_bits", "accepted_count", "highest_nonce"],
+            },
+            "circuit_breaker": {
+                "type": "object",
+                "properties": {
+                    "strikes": {"type": "integer"},
+                    "max_strikes": {"const": MAX_MCP_PROBE_STRIKES},
+                    "locked": {"type": "boolean"},
+                },
+                "required": ["strikes", "max_strikes", "locked"],
+            },
+            "nogood_cache": {
+                "type": "object",
+                "properties": {
+                    "entries": {"type": "integer"},
+                    "capacity": {"const": NOGOOD_CAP},
+                },
+                "required": ["entries", "capacity"],
+            },
+            "posture_seal": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        },
+        "required": [
+            "schema",
+            "tool",
+            "transport",
+            "peer_uid_bound",
+            "vault_active",
+            "capability_ceiling",
+            "top_gate_self_stripped",
+            "effect_ceiling",
+            "allowed_repo_count",
+            "replay_window",
+            "circuit_breaker",
+            "nogood_cache",
+            "posture_seal",
+        ],
+    })
+}
+
+/// The two 5-Shield vault-attested tools revealed only after valid capability attestation.
+fn vault_tools() -> Vec<Value> {
+    let read_only: Value = serde_json::from_str(READ_ONLY).unwrap_or_default();
+    vec![
+        json!({
+            "name": "gyroid_gate_patch",
+            "title": "Judge a patch through the Gyroid Authority Firewall",
+            "description": "Judge a patch deterministically through the ASDE-ALG-09 Gyroid Authority Firewall and Law A4 ranker, physically erasing advisory hints, caching refused digests in the bounded nogood set, and blinding risk and verdict seals. The result holds no paths or line text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "patch": {"type": "string", "description": "A unified or Git patch (the bytes `deep-diff-forge --stdin-patch` reads)."},
+                    "require_files": {"type": "boolean", "description": "Refuse a patch with 0 files."},
+                    "require_hunks": {"type": "boolean", "description": "Refuse a patch with 0 hunks or 0 changed lines."},
+                    "fail_on_classes": {
+                        "type": "array",
+                        "maxItems": 3,
+                        "items": {"type": "string", "enum": ["security", "integrity", "shape"]},
+                        "description": "Signal classes that cause the gate to deny (defaults to [\"security\", \"integrity\"]).",
+                    },
+                    "advisory": {
+                        "type": "object",
+                        "properties": {
+                            "jev_rank": {"type": "number"},
+                            "pull_potential": {"type": "number"},
+                            "agent_votes": {"type": "integer"},
+                        },
+                        "additionalProperties": false,
+                        "description": "Unprivileged advisory hints, physically erased before judgment.",
+                    },
+                },
+                "required": ["patch"],
+                "additionalProperties": false,
+            },
+            "outputSchema": gyroid_gate_output(),
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "security_posture_report",
+            "title": "Report live MCP security posture",
+            "description": "Report the session's live Gyroid capability ceiling, effect ceiling, anti-replay window, anti-probing circuit breaker, and bounded nogood cache, sealed with a keyed blind tag. Discloses no keys or filesystem paths.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            },
+            "outputSchema": security_posture_output(),
+            "annotations": read_only,
+        }),
+    ]
 }
 
 /// The tools that answer with a whole document: `review_patch` and `rank_patch`.
@@ -343,7 +742,7 @@ fn document_tools() -> Vec<Value> {
                     "require_files": {"type": "boolean", "description": "Refuse a patch with 0 files."},
                     "require_hunks": {"type": "boolean", "description": "Refuse a patch with 0 hunks or 0 changed lines."},
                     "detail": {"enum": ["auto", "summary"], "description": "auto (default): the full document up to 256 KiB, else a summary. summary: always the summary."},
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Return only these files (paths as the review names them); each must be in the patch."},
+                    "paths": {"type": "array", "maxItems": MAX_SELECTION_ITEMS, "items": {"type": "string"}, "description": "Return only these files (paths as the review names them); each must be in the patch."},
                 },
                 "required": ["patch"],
                 "additionalProperties": false,
@@ -401,7 +800,7 @@ fn view_tools() -> Vec<Value> {
     let read_only: Value = serde_json::from_str(READ_ONLY).unwrap_or_default();
     let patch = json!({"type": "string", "description": "A unified or Git patch (the bytes `deep-diff-forge --stdin-patch` reads)."});
     let max_bytes = json!({"type": "integer", "minimum": MCP_MIN_BYTES, "maximum": MCP_MAX_BYTES, "description": format!("The most bytes the whole answer may take, both copies counted (default {MCP_DEFAULT_BYTES}).")});
-    let cursor_param = json!({"type": "string", "description": "next_cursor from the previous answer, with the same patch and selection."});
+    let cursor_param = json!({"type": "string", "maxLength": MAX_CURSOR_BYTES, "description": "next_cursor from the previous answer, with the same patch and selection."});
     vec![
         json!({
             "name": "review_outline",
@@ -432,8 +831,8 @@ fn view_tools() -> Vec<Value> {
                     "patch": patch,
                     "require_files": {"type": "boolean", "description": "Refuse a patch with 0 files."},
                     "require_hunks": {"type": "boolean", "description": "Refuse a patch with 0 hunks or 0 changed lines."},
-                    "addresses": {"type": "array", "items": {"type": "string"}, "description": "Hunk addresses from review_outline, in the order wanted."},
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Every hunk of these files (not with addresses)."},
+                    "addresses": {"type": "array", "maxItems": MAX_SELECTION_ITEMS, "items": {"type": "string"}, "description": "Hunk addresses from review_outline, in the order wanted."},
+                    "paths": {"type": "array", "maxItems": MAX_SELECTION_ITEMS, "items": {"type": "string"}, "description": "Every hunk of these files (not with addresses)."},
                     "max_bytes": max_bytes,
                     "cursor": cursor_param,
                 },
@@ -454,7 +853,7 @@ fn view_tools() -> Vec<Value> {
                     "require_files": {"type": "boolean", "description": "Refuse a patch with 0 files."},
                     "require_hunks": {"type": "boolean", "description": "Refuse a patch with 0 hunks or 0 changed lines."},
                     "max_bytes": {"type": "integer", "minimum": MCP_DIAGNOSTICS_MIN_BYTES, "maximum": MCP_MAX_BYTES, "description": format!("The most bytes the whole answer may take, both copies counted (default {MCP_DEFAULT_BYTES}).")},
-                    "cursor": {"type": "string", "description": "page.next_cursor from the previous answer, with the same patch."},
+                    "cursor": {"type": "string", "maxLength": MAX_CURSOR_BYTES, "description": "page.next_cursor from the previous answer, with the same patch."},
                 },
                 "required": ["patch"],
                 "additionalProperties": false,
@@ -476,8 +875,8 @@ fn view_tools() -> Vec<Value> {
                     "view": {"enum": ["outline", "hunks", "diagnostics"], "description": "outline (default): files and hunk addresses; hunks: chosen hunks verbatim; diagnostics: every label of the change's ranking, located."},
                     "require_files": {"type": "boolean", "description": "Refuse a change with 0 files."},
                     "require_hunks": {"type": "boolean", "description": "Refuse a change with 0 hunks or 0 changed lines."},
-                    "addresses": {"type": "array", "items": {"type": "string"}, "description": "view hunks: these hunk addresses."},
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "view hunks: every hunk of these files."},
+                    "addresses": {"type": "array", "maxItems": MAX_SELECTION_ITEMS, "items": {"type": "string"}, "description": "view hunks: these hunk addresses."},
+                    "paths": {"type": "array", "maxItems": MAX_SELECTION_ITEMS, "items": {"type": "string"}, "description": "view hunks: every hunk of these files."},
                     "max_bytes": max_bytes,
                     "cursor": cursor_param,
                 },
@@ -541,72 +940,491 @@ fn exit_tools() -> Vec<Value> {
     ]
 }
 
-/// `tools/call`. An unknown tool or malformed call is a protocol error; a domain refusal (a parse
-/// failure, a broken input contract, an undocumented code) is a tool execution error the model
-/// can act on.
-fn call_tool(mut params: Value, allowed: &[std::path::PathBuf]) -> Result<Value, (i64, String)> {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or((INVALID_PARAMS, "tools/call needs a name".to_owned()))?
-        .to_owned();
-    let arguments = match params.as_object_mut().and_then(|p| p.remove("arguments")) {
-        None => Map::new(),
-        Some(Value::Object(arguments)) => arguments,
-        Some(_) => return Err((INVALID_PARAMS, "arguments must be an object".to_owned())),
-    };
-    let known = tools();
-    let spec = known
-        .as_array()
-        .and_then(|tools| tools.iter().find(|t| t["name"] == name.as_str()))
-        .ok_or_else(|| {
-            (
+fn session_capability_ceiling(allowed_repos: &[AllowedRoot], vault_attested: bool) -> u16 {
+    CAP_PURE_READ
+        | CAP_PATCH_ANALYZE
+        | if allowed_repos.is_empty() {
+            0
+        } else {
+            CAP_GIT_READ
+        }
+        | if vault_attested {
+            CAP_VAULT_ATTESTED
+        } else {
+            0
+        }
+}
+
+fn session_effect_ceiling(allowed_repos: &[AllowedRoot]) -> EffectRung {
+    if allowed_repos.is_empty() {
+        EffectRung::Alloc
+    } else {
+        EffectRung::Proc
+    }
+}
+
+fn tool_requirements(name: &str) -> (u16, EffectRung) {
+    match name {
+        "explain_exit_code" | "exit_code_registry" => (CAP_PURE_READ, EffectRung::Pure),
+        "security_posture_report" => (CAP_PURE_READ | CAP_VAULT_ATTESTED, EffectRung::Pure),
+        "gyroid_gate_patch" => (
+            CAP_PURE_READ | CAP_PATCH_ANALYZE | CAP_VAULT_ATTESTED,
+            EffectRung::Alloc,
+        ),
+        "review_change" => (
+            CAP_PURE_READ | CAP_PATCH_ANALYZE | CAP_GIT_READ,
+            EffectRung::Proc,
+        ),
+        _ => (CAP_PURE_READ | CAP_PATCH_ANALYZE, EffectRung::Alloc),
+    }
+}
+
+fn digest_u64_prefix(digest: &[u8; 32]) -> u64 {
+    let mut head = [0_u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
+impl Server {
+    /// `tools/call`. An unknown tool or malformed call is a protocol error; a domain refusal (a
+    /// parse failure, a broken input contract, an undocumented code) is a tool execution error the
+    /// model can act on. Every call mints and consumes a linear [`GyroidToolWitness`] and
+    /// discharges through [`EffectEvidence`].
+    fn call_tool(&mut self, mut params: Value) -> Result<Value, (i64, String)> {
+        if let Some(obj) = params.as_object()
+            && let Some(extra) = obj
+                .keys()
+                .find(|k| !matches!(k.as_str(), "name" | "arguments" | "_meta"))
+        {
+            return Err((
                 INVALID_PARAMS,
                 format!(
-                    "Unknown tool: {}",
-                    deep_diff_forge_core::display_safe_bounded(&name, ECHO_BYTES)
+                    "unknown tools/call param: {}",
+                    deep_diff_forge_core::display_safe_bounded(extra, ECHO_BYTES)
                 ),
-            )
+            ));
+        }
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or((INVALID_PARAMS, "tools/call needs a name".to_owned()))?
+            .to_owned();
+        let arguments = match params.as_object_mut().and_then(|p| p.remove("arguments")) {
+            None => Map::new(),
+            Some(Value::Object(arguments)) => arguments,
+            Some(_) => return Err((INVALID_PARAMS, "arguments must be an object".to_owned())),
+        };
+        let vault_key = match name.as_str() {
+            "gyroid_gate_patch" | "security_posture_report" => {
+                let payload_sha256 = if name == "security_posture_report" {
+                    Some(sha256(b"security_posture_report"))
+                } else {
+                    arguments
+                        .get("patch")
+                        .and_then(Value::as_str)
+                        .map(|p| sha256(p.as_bytes()))
+                };
+                let att = params
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(VAULT_ATTESTATION_KEY));
+                Some(self.verify_vault_token(att, &name, payload_sha256)?)
+            }
+            _ => None,
+        };
+        let known = if vault_key.is_some() {
+            all_tools()
+        } else {
+            tools()
+        };
+        let spec = known
+            .as_array()
+            .and_then(|tools| tools.iter().find(|t| t["name"] == name.as_str()))
+            .ok_or_else(|| {
+                (
+                    INVALID_PARAMS,
+                    format!(
+                        "Unknown tool: {}",
+                        deep_diff_forge_core::display_safe_bounded(&name, ECHO_BYTES)
+                    ),
+                )
+            })?;
+        if let Some(extra) = arguments
+            .keys()
+            .find(|k| spec["inputSchema"]["properties"].get(k.as_str()).is_none())
+        {
+            return Ok(tool_error(&format!(
+                "unknown argument: {}",
+                deep_diff_forge_core::display_safe_bounded(extra, ECHO_BYTES)
+            )));
+        }
+        // An argument the schema limits to an enum takes only those values: `review_change` with
+        // `view: "review"` returned 6.4 MB past its budget (bug hunt 2026-10-28, H2-03).
+        for (key, value) in &arguments {
+            if let Some(allowed) =
+                spec["inputSchema"]["properties"][key.as_str()]["enum"].as_array()
+                && !allowed.contains(value)
+            {
+                return Ok(tool_error(&format!(
+                    "{key} must be one of {}",
+                    Value::Array(allowed.clone())
+                )));
+            }
+        }
+        let cap_ceiling = session_capability_ceiling(&self.allowed_repos, vault_key.is_some());
+        let effect_ceiling = session_effect_ceiling(&self.allowed_repos);
+        let (required_caps, required_rung) = tool_requirements(&name);
+        let scope_digest = digest_u64_prefix(&sha256(name.as_bytes()));
+        let witness = match GyroidToolWitness::mint(
+            VerifiedEvidence {
+                required_caps,
+                digest: scope_digest,
+                checks_passed: true,
+            },
+            cap_ceiling,
+            &ZERO_ADVISORY,
+            effect_ceiling,
+            required_rung,
+        ) {
+            Ok(witness) => witness,
+            Err(GyroidDenial::CapabilityDenied { excess_caps, .. })
+                if excess_caps & CAP_GIT_READ != 0 =>
+            {
+                return Ok(tool_error(
+                    "this server reads no repositories; start it with --allow-repo <path>",
+                ));
+            }
+            Err(_) => return Ok(tool_error(OPAQUE_MCP_REFUSAL_MSG)),
+        };
+        let effective_ceiling = witness.consume();
+        EffectEvidence::with_ceiling(effect_ceiling)
+            .discharge(required_rung, || match name.as_str() {
+                "review_patch" => review_tool(arguments),
+                "rank_patch" => rank_tool_with(arguments, REVIEW_FULL_CAP),
+                "review_outline" => contained(|| outline_tool(&arguments)),
+                "review_hunks" => contained(|| hunks_tool(&arguments)),
+                "diagnose_patch" => contained(|| diagnose_tool(&arguments)),
+                "review_change" if arguments.get("view") == Some(&json!("diagnostics")) => {
+                    contained(|| diagnostics_view(&arguments, &self.allowed_repos))
+                }
+                "review_change" => contained(|| change_view_tool(&arguments, &self.allowed_repos)),
+                "verify_findings" => daemon_value("findings.verify", arguments)
+                    .map_or_else(|error| error, structured),
+                "explain_exit_code" => explain(&arguments),
+                "gyroid_gate_patch" => {
+                    let key = vault_key.unwrap_or_default();
+                    contained(|| {
+                        self.gyroid_gate_tool(&arguments, &key, cap_ceiling, effect_ceiling)
+                    })
+                }
+                "security_posture_report" => {
+                    let key = vault_key.unwrap_or_default();
+                    self.security_posture_tool(&key, effective_ceiling, effect_ceiling)
+                }
+                _ => structured(json!({
+                    "codes": EXIT_CODES.iter().map(entry_json).collect::<Vec<_>>(),
+                    "refusals": refusals_json(),
+                })),
+            })
+            .map_or_else(|_| Ok(tool_error(OPAQUE_MCP_REFUSAL_MSG)), Ok)
+    }
+
+    fn gyroid_gate_tool(
+        &mut self,
+        arguments: &Map<String, Value>,
+        vault_key: &[u8; 32],
+        cap_ceiling: u16,
+        effect_ceiling: EffectRung,
+    ) -> Result<Value, Value> {
+        let Some(Value::String(patch)) = arguments.get("patch") else {
+            return Err(tool_error("patch must be a string"));
+        };
+        let guards = deep_diff_forge_patch::InputGuards {
+            files: bool_arg(arguments, "require_files")?,
+            hunks: bool_arg(arguments, "require_hunks")?,
+        };
+        let class_mask = parse_fail_on_classes(arguments.get("fail_on_classes"))?;
+        let advisory = parse_advisory_bundle(arguments.get("advisory"))?;
+
+        let patch_digest = sha256(patch.as_bytes());
+        let mut ng_preimage = Vec::with_capacity(22 + 32 + 1);
+        ng_preimage.extend_from_slice(b"ddf.gyroid.nogood.v1\0");
+        ng_preimage.extend_from_slice(&patch_digest);
+        ng_preimage.push(class_mask);
+        let ng_key = sha256(&ng_preimage);
+
+        if self.nogoods.contains(&patch_digest) || self.nogoods.contains(&ng_key) {
+            let meta = self
+                .nogood_meta
+                .get(&ng_key)
+                .copied()
+                .unwrap_or(NogoodGateMeta {
+                    files_checked: 0,
+                    blocking_files: 0,
+                    risk_band: 4,
+                });
+            let seal = InputSeal::of(patch.as_bytes(), env!("CARGO_PKG_VERSION"));
+            let effective_ceiling = cap_ceiling & !TOP_GATE_SELF;
+            return Ok(build_gyroid_gate_result(
+                &seal,
+                vault_key,
+                false,
+                effective_ceiling,
+                true,
+                meta,
+                class_mask,
+            ));
+        }
+
+        let review = deep_diff_forge_patch::SealedReview::new(
+            patch.as_bytes(),
+            guards,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|error| match error {
+            deep_diff_forge_patch::ReviewError::Parse(e) => {
+                self.nogoods.insert_digest(patch_digest);
+                tool_error(&e.without_input().to_string())
+            }
+            refused @ deep_diff_forge_patch::ReviewError::Refused(_) => {
+                tool_error(&refused.to_string())
+            }
         })?;
-    if let Some(extra) = arguments
+
+        let (files_checked, blocking_files, risk_band) =
+            EffectEvidence::with_ceiling(effect_ceiling)
+                .discharge(EffectRung::Alloc, || {
+                    let ranked = deep_diff_forge_graph::rank(review.files());
+                    let blocking = ranked
+                        .iter()
+                        .filter(|rf| file_matches_class_mask(rf, class_mask))
+                        .count();
+                    let max_score = ranked.iter().map(|rf| rf.score).max().unwrap_or(0);
+                    (ranked.len(), blocking, quantize_risk_band(max_score))
+                })
+                .map_err(|_| tool_error(OPAQUE_MCP_REFUSAL_MSG))?;
+
+        let meta = NogoodGateMeta {
+            files_checked,
+            blocking_files,
+            risk_band,
+        };
+        let gate_witness = GyroidToolWitness::mint(
+            VerifiedEvidence {
+                required_caps: CAP_PURE_READ | CAP_PATCH_ANALYZE | CAP_VAULT_ATTESTED,
+                digest: digest_u64_prefix(&patch_digest),
+                checks_passed: blocking_files == 0,
+            },
+            cap_ceiling | TOP_GATE_SELF,
+            &advisory,
+            effect_ceiling,
+            EffectRung::Alloc,
+        );
+        let (allowed, effective_ceiling) = match gate_witness {
+            Ok(w) => (true, w.consume()),
+            Err(GyroidDenial::CapabilityDenied { .. }) => {
+                self.record_gate_nogood(ng_key, meta);
+                (false, cap_ceiling & !TOP_GATE_SELF)
+            }
+            Err(GyroidDenial::EffectExceeded { .. }) => {
+                return Err(tool_error(OPAQUE_MCP_REFUSAL_MSG));
+            }
+        };
+        Ok(build_gyroid_gate_result(
+            review.seal(),
+            vault_key,
+            allowed,
+            effective_ceiling,
+            false,
+            meta,
+            class_mask,
+        ))
+    }
+
+    fn security_posture_tool(
+        &self,
+        blinding: &[u8; 32],
+        capability_ceiling: u16,
+        effect_ceiling: EffectRung,
+    ) -> Value {
+        const POSTURE_DOMAIN: &str = "ddf.mcp.posture.v1";
+        let transport = if self.over_uds {
+            "unix_domain_socket"
+        } else {
+            "stdio"
+        };
+        let effect_ceiling_str = match effect_ceiling {
+            EffectRung::Pure => "pure",
+            EffectRung::Alloc => "alloc",
+            _ => "proc",
+        };
+        let allowed_repo_count = self.allowed_repos.len();
+        let (accepted_count, highest_nonce) = match &self.vault {
+            Some(v) => (v.replay.accepted_count(), v.replay.highest_seq()),
+            None => (0, None),
+        };
+        let strikes = self.breaker.strikes();
+        let locked = self.breaker.is_locked();
+        let nogood_entries = self.nogoods.len();
+        let vault_active = self.vault.is_some();
+
+        let repo_clamped = u64::try_from(allowed_repo_count.min(0xFFFF)).unwrap_or(0);
+        let nogood_clamped = u64::try_from(nogood_entries.min(0xFFFF)).unwrap_or(0);
+        let packed_posture = (u64::from(capability_ceiling) << 48)
+            | (u64::from(effect_ceiling as u8) << 40)
+            | (u64::from(strikes) << 32)
+            | (nogood_clamped << 16)
+            | (repo_clamped << 2)
+            | (u64::from(self.over_uds) << 1)
+            | u64::from(vault_active);
+        let posture_seal = blind_equivalence_class_hex(blinding, POSTURE_DOMAIN, packed_posture);
+
+        structured(json!({
+            "schema": "deep-diff-forge.security-posture.v0",
+            "tool": {"name": "deep-diff-forge", "version": env!("CARGO_PKG_VERSION")},
+            "transport": transport,
+            "peer_uid_bound": self.over_uds,
+            "vault_active": vault_active,
+            "capability_ceiling": capability_ceiling,
+            "top_gate_self_stripped": true,
+            "effect_ceiling": effect_ceiling_str,
+            "allowed_repo_count": allowed_repo_count,
+            "replay_window": {
+                "window_bits": 64,
+                "accepted_count": accepted_count,
+                "highest_nonce": highest_nonce,
+            },
+            "circuit_breaker": {
+                "strikes": strikes,
+                "max_strikes": MAX_MCP_PROBE_STRIKES,
+                "locked": locked,
+            },
+            "nogood_cache": {
+                "entries": nogood_entries,
+                "capacity": NOGOOD_CAP,
+            },
+            "posture_seal": posture_seal,
+        }))
+    }
+}
+
+const fn quantize_risk_band(max_score: u32) -> u64 {
+    match max_score {
+        0 => 0,
+        1..=4 => 1,
+        5..=9 => 2,
+        10..=19 => 3,
+        _ => 4,
+    }
+}
+
+fn file_matches_class_mask(rf: &deep_diff_forge_graph::RankedFile, class_mask: u8) -> bool {
+    use deep_diff_forge_graph::SignalClass;
+    if class_mask != 0 && rf.evidence_truncated {
+        return true;
+    }
+    rf.signals.iter().any(|sig| {
+        let bit = match deep_diff_forge_graph::facts(*sig).class {
+            SignalClass::Security => CLASS_SECURITY,
+            SignalClass::Integrity => CLASS_INTEGRITY,
+            SignalClass::Shape => CLASS_SHAPE,
+        };
+        class_mask & bit != 0
+    })
+}
+
+fn parse_fail_on_classes(raw: Option<&Value>) -> Result<u8, Value> {
+    let Some(raw) = raw else {
+        return Ok(CLASS_SECURITY | CLASS_INTEGRITY);
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(tool_error("fail_on_classes must be an array"));
+    };
+    if items.len() > 3 {
+        return Err(tool_error("fail_on_classes takes at most 3 items"));
+    }
+    let mut mask = 0_u8;
+    for item in items {
+        match item.as_str() {
+            Some("security") => mask |= CLASS_SECURITY,
+            Some("integrity") => mask |= CLASS_INTEGRITY,
+            Some("shape") => mask |= CLASS_SHAPE,
+            _ => {
+                return Err(tool_error(
+                    "fail_on_classes items must be \"security\", \"integrity\" or \"shape\"",
+                ));
+            }
+        }
+    }
+    Ok(mask)
+}
+
+fn parse_advisory_bundle(raw: Option<&Value>) -> Result<AdvisoryBundle, Value> {
+    let Some(raw) = raw else {
+        return Ok(ZERO_ADVISORY);
+    };
+    let Some(obj) = raw.as_object() else {
+        return Err(tool_error("advisory must be an object"));
+    };
+    if let Some(extra) = obj
         .keys()
-        .find(|k| spec["inputSchema"]["properties"].get(k.as_str()).is_none())
+        .find(|k| !matches!(k.as_str(), "jev_rank" | "pull_potential" | "agent_votes"))
     {
-        return Ok(tool_error(&format!(
-            "unknown argument: {}",
+        return Err(tool_error(&format!(
+            "unknown advisory field: {}",
             deep_diff_forge_core::display_safe_bounded(extra, ECHO_BYTES)
         )));
     }
-    // An argument the schema limits to an enum takes only those values: `review_change` with
-    // `view: "review"` returned 6.4 MB past its budget (bug hunt 2026-10-28, H2-03).
-    for (key, value) in &arguments {
-        if let Some(allowed) = spec["inputSchema"]["properties"][key.as_str()]["enum"].as_array()
-            && !allowed.contains(value)
-        {
-            return Ok(tool_error(&format!(
-                "{key} must be one of {}",
-                Value::Array(allowed.clone())
-            )));
-        }
-    }
-    Ok(match name.as_str() {
-        "review_patch" => review_tool(arguments),
-        "rank_patch" => rank_tool_with(arguments, REVIEW_FULL_CAP),
-        "review_outline" => view_tool("review.outline", &arguments, &[]),
-        "review_hunks" => view_tool("review.hunks", &arguments, &[]),
-        "diagnose_patch" => contained(|| diagnose_tool(&arguments)),
-        "review_change" if arguments.get("view") == Some(&json!("diagnostics")) => {
-            contained(|| diagnostics_view(&arguments, allowed))
-        }
-        "review_change" => view_tool("review.change", &arguments, allowed),
-        "verify_findings" => {
-            daemon_value("findings.verify", arguments).map_or_else(|error| error, structured)
-        }
-        "explain_exit_code" => explain(&arguments),
-        _ => structured(
-            json!({"codes": EXIT_CODES.iter().map(entry_json).collect::<Vec<_>>(), "refusals": refusals_json()}),
-        ),
+    let num = |key: &str| match obj.get(key) {
+        None => Ok(0.0),
+        Some(v) => v
+            .as_f64()
+            .ok_or_else(|| tool_error(&format!("advisory.{key} must be a number"))),
+    };
+    let votes = match obj.get("agent_votes") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| tool_error("advisory.agent_votes must be a non-negative integer"))?,
+    };
+    Ok(AdvisoryBundle {
+        jev_rank: num("jev_rank")?,
+        pull_potential: num("pull_potential")?,
+        agent_votes: votes,
     })
+}
+
+fn build_gyroid_gate_result(
+    seal: &InputSeal,
+    blinding: &[u8; 32],
+    allowed: bool,
+    effective_ceiling: u16,
+    nogood_hit: bool,
+    meta: NogoodGateMeta,
+    class_mask: u8,
+) -> Value {
+    const RISK_BAND_DOMAIN: &str = "ddf.mcp.gyroid.risk_band.v1";
+    const VERDICT_DOMAIN_PREFIX: &str = "ddf.mcp.gyroid.verdict.v1";
+    let verdict = if allowed { "allow" } else { "deny" };
+    let risk_band_seal = blind_equivalence_class_hex(blinding, RISK_BAND_DOMAIN, meta.risk_band);
+    let verdict_raw =
+        (u64::from(effective_ceiling) << 16) | (u64::from(class_mask) << 8) | u64::from(allowed);
+    let verdict_domain = format!("{VERDICT_DOMAIN_PREFIX}:{}", seal.input_sha256);
+    let verdict_seal = blind_equivalence_class_hex(blinding, &verdict_domain, verdict_raw);
+    structured(json!({
+        "schema": "deep-diff-forge.gyroid-gate.v0",
+        "input_sha256": seal.input_sha256,
+        "tool": {"name": "deep-diff-forge", "version": seal.tool_version},
+        "verdict": verdict,
+        "effective_ceiling": effective_ceiling,
+        "effect_rung": "alloc",
+        "advisory_erased": true,
+        "nogood_hit": nogood_hit,
+        "files_checked": meta.files_checked,
+        "blocking_files": meta.blocking_files,
+        "risk_band_seal": risk_band_seal,
+        "verdict_seal": verdict_seal,
+    }))
 }
 
 /// Run a daemon method in-process: the same dispatcher, so the same answer. As on the socket
@@ -711,11 +1529,21 @@ fn emitted(result: &Value) -> usize {
     safe_text(&result.to_string()).len()
 }
 
-/// `max_bytes` of a diagnostics answer, and `cursor`.
+/// `max_bytes` of a diagnostics answer, and `cursor` (enforcing [`MAX_CURSOR_BYTES`] up front).
 fn page_arguments(
     arguments: &Map<String, Value>,
     what: &str,
 ) -> Result<(usize, Option<String>), Value> {
+    let cursor = match arguments.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cursor)) if cursor.len() <= MAX_CURSOR_BYTES => Some(cursor.clone()),
+        Some(Value::String(_)) => {
+            return Err(tool_error(&format!(
+                "invalid cursor: cursor exceeds {MAX_CURSOR_BYTES} bytes"
+            )));
+        }
+        Some(_) => return Err(tool_error("cursor must be a string")),
+    };
     let max_bytes = match arguments.get("max_bytes") {
         None => MCP_DEFAULT_BYTES,
         Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
@@ -727,12 +1555,36 @@ fn page_arguments(
             }
         },
     };
-    let cursor = match arguments.get("cursor") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(cursor)) => Some(cursor.clone()),
-        Some(_) => return Err(tool_error("cursor must be a string")),
-    };
     Ok((max_bytes, cursor))
+}
+
+fn bool_arg(arguments: &Map<String, Value>, key: &str) -> Result<bool, Value> {
+    match arguments.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(tool_error(&format!("param '{key}' must be a boolean"))),
+    }
+}
+
+fn sealed_patch_arg(
+    arguments: &Map<String, Value>,
+) -> Result<deep_diff_forge_patch::SealedReview, Value> {
+    let Some(Value::String(patch)) = arguments.get("patch") else {
+        return Err(tool_error("missing string param 'patch'"));
+    };
+    let guards = deep_diff_forge_patch::InputGuards {
+        files: bool_arg(arguments, "require_files")?,
+        hunks: bool_arg(arguments, "require_hunks")?,
+    };
+    deep_diff_forge_patch::SealedReview::new(patch.as_bytes(), guards, env!("CARGO_PKG_VERSION"))
+        .map_err(|error| match error {
+            deep_diff_forge_patch::ReviewError::Parse(e) => {
+                tool_error(&e.without_input().to_string())
+            }
+            refused @ deep_diff_forge_patch::ReviewError::Refused(_) => {
+                tool_error(&refused.to_string())
+            }
+        })
 }
 
 /// `diagnose_patch`: the patch sealed as `diff.diagnostics` seals it, and one page of its
@@ -771,7 +1623,7 @@ fn diagnose_tool(arguments: &Map<String, Value>) -> Result<Value, Value> {
 /// `acquisition` member. `review.change` itself has no such view (engine protocol 3).
 fn diagnostics_view(
     arguments: &Map<String, Value>,
-    allowed: &[std::path::PathBuf],
+    allowed: &[AllowedRoot],
 ) -> Result<Value, Value> {
     let (max_bytes, cursor) = page_arguments(arguments, "review_change view diagnostics")?;
     if arguments.contains_key("addresses") || arguments.contains_key("paths") {
@@ -779,15 +1631,7 @@ fn diagnostics_view(
             "addresses and paths choose hunks for view hunks; view diagnostics takes neither",
         ));
     }
-    let mut roots = Vec::with_capacity(allowed.len());
-    for root in allowed {
-        roots.push(std::fs::canonicalize(root).map_err(|e| {
-            tool_error(&format!(
-                "an allowed repository root is gone ({}): {e}",
-                deep_diff_forge_core::display_safe(&root.to_string_lossy())
-            ))
-        })?);
-    }
+    let roots = resolve_allowed_roots(allowed)?;
     let params = Value::Object(arguments.clone());
     let (review, acquisition) = deep_diff_forge_daemon::change_review(&params, &roots)
         .map_err(|RpcError { code, message }| tool_error(&rpc_message(code, message)))?;
@@ -863,40 +1707,165 @@ pub const MCP_DEFAULT_BYTES: usize = 32 * 1024;
 const MCP_MIN_BYTES: usize = 2 * deep_diff_forge_daemon::views::MIN_MAX_BYTES;
 const MCP_MAX_BYTES: usize = 2 * deep_diff_forge_daemon::views::MAX_MAX_BYTES;
 
-/// `review_outline` and `review_hunks`: the daemon's `review.outline` / `review.hunks`. An MCP
-/// answer carries its document twice (`structuredContent`, and the text copy the specification
-/// asks for), so the view gets half of `max_bytes` and the whole answer stays within it.
-fn view_tool(
-    method: &str,
-    arguments: &Map<String, Value>,
-    allowed: &[std::path::PathBuf],
-) -> Value {
+fn view_page_arguments(arguments: &Map<String, Value>) -> Result<(usize, Option<String>), Value> {
+    let cursor = match arguments.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cursor)) if cursor.len() <= MAX_CURSOR_BYTES => Some(cursor.clone()),
+        Some(Value::String(_)) => {
+            return Err(tool_error(&format!(
+                "invalid cursor: cursor exceeds {MAX_CURSOR_BYTES} bytes"
+            )));
+        }
+        Some(_) => return Err(tool_error("param 'cursor' must be a string")),
+    };
     let max_bytes = match arguments.get("max_bytes") {
         None => MCP_DEFAULT_BYTES,
         Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
             Some(n) if (MCP_MIN_BYTES..=MCP_MAX_BYTES).contains(&n) => n,
             _ => {
-                return tool_error(&format!(
+                return Err(tool_error(&format!(
                     "max_bytes must be an integer from {MCP_MIN_BYTES} to {MCP_MAX_BYTES}"
-                ));
+                )));
             }
         },
     };
-    // The answer carries the document twice, once as escaped text, so start at half the budget
-    // and re-page smaller while the whole tool result is still over it.
+    Ok((max_bytes, cursor))
+}
+
+fn selection_arguments(arguments: &Map<String, Value>) -> Result<Selection, Value> {
+    let list = |key: &str| -> Result<Option<Vec<String>>, Value> {
+        match arguments.get(key) {
+            None => Ok(None),
+            Some(Value::Array(items)) => {
+                if items.len() > MAX_SELECTION_ITEMS {
+                    return Err(tool_error(&format!(
+                        "{key} takes at most {MAX_SELECTION_ITEMS} items"
+                    )));
+                }
+                items
+                    .iter()
+                    .map(|item| {
+                        item.as_str().map(str::to_owned).ok_or_else(|| {
+                            tool_error(&format!("param '{key}' must be an array of strings"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)
+            }
+            Some(_) => Err(tool_error(&format!(
+                "param '{key}' must be an array of strings"
+            ))),
+        }
+    };
+    match (list("addresses")?, list("paths")?) {
+        (Some(_), Some(_)) => Err(tool_error("pass addresses or paths, not both")),
+        (Some(addresses), None) => Ok(Selection::Addresses(addresses)),
+        (None, Some(paths)) => Ok(Selection::Paths(paths)),
+        (None, None) => Ok(Selection::All),
+    }
+}
+
+/// `review_outline`: seals the patch once and fits the outline page within `max_bytes`.
+fn outline_tool(arguments: &Map<String, Value>) -> Result<Value, Value> {
+    let (max_bytes, cursor) = view_page_arguments(arguments)?;
+    let review = sealed_patch_arg(arguments)?;
     deep_diff_forge_daemon::views::fit_emitted(
         max_bytes,
         2,
-        // Measured as the line writes it: the escape lengthens every hidden character, once in
-        // `structuredContent` and again in the text copy, which holds it escaped already.
         |value| emitted(&structured(value.clone())),
         |inner| {
-            let mut arguments = arguments.clone();
-            arguments.insert("max_bytes".into(), json!(inner));
-            daemon_value_in(method, arguments, allowed)
+            let page = Page {
+                max_bytes: inner,
+                cursor: cursor.clone(),
+            };
+            deep_diff_forge_daemon::views::outline(&review, &page)
+                .map_err(|e| tool_error(&e.to_string()))
         },
     )
-    .map_or_else(|error| error, structured)
+    .map(structured)
+}
+
+/// `review_hunks`: seals the patch once and fits the chosen hunks page within `max_bytes`.
+fn hunks_tool(arguments: &Map<String, Value>) -> Result<Value, Value> {
+    let (max_bytes, cursor) = view_page_arguments(arguments)?;
+    let selection = selection_arguments(arguments)?;
+    let review = sealed_patch_arg(arguments)?;
+    deep_diff_forge_daemon::views::fit_emitted(
+        max_bytes,
+        2,
+        |value| emitted(&structured(value.clone())),
+        |inner| {
+            let page = Page {
+                max_bytes: inner,
+                cursor: cursor.clone(),
+            };
+            deep_diff_forge_daemon::views::hunks(&review, &selection, &page)
+                .map_err(|e| tool_error(&e.to_string()))
+        },
+    )
+    .map(structured)
+}
+
+/// `review_change` (`outline` and `hunks` views): acquires from Git ONCE via [`change_review`] and
+/// fits the emitted page in memory without re-spawning Git across `fit_emitted` retries.
+fn change_view_tool(
+    arguments: &Map<String, Value>,
+    allowed: &[AllowedRoot],
+) -> Result<Value, Value> {
+    let (max_bytes, cursor) = view_page_arguments(arguments)?;
+    for key in ["addresses", "paths"] {
+        if let Some(Value::Array(items)) = arguments.get(key)
+            && items.len() > MAX_SELECTION_ITEMS
+        {
+            return Err(tool_error(&format!(
+                "{key} takes at most {MAX_SELECTION_ITEMS} items"
+            )));
+        }
+    }
+    let view = match arguments.get("view") {
+        None => "outline",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err(tool_error("param 'view' must be a string")),
+    };
+    let selection = if view == "hunks" {
+        Some(selection_arguments(arguments)?)
+    } else {
+        None
+    };
+    let roots = resolve_allowed_roots(allowed)?;
+    let params = Value::Object(arguments.clone());
+    let (review, acquisition) = deep_diff_forge_daemon::change_review(&params, &roots)
+        .map_err(|RpcError { code, message }| tool_error(&rpc_message(code, message)))?;
+    deep_diff_forge_daemon::views::fit_emitted(
+        max_bytes,
+        2,
+        |value| emitted(&structured(value.clone())),
+        |inner| {
+            let page = Page {
+                max_bytes: inner,
+                cursor: cursor.clone(),
+            };
+            let mut answer = match &selection {
+                Some(sel) => deep_diff_forge_daemon::views::hunks(&review, sel, &page),
+                None => deep_diff_forge_daemon::views::outline(&review, &page),
+            }
+            .map_err(|e| tool_error(&e.to_string()))?;
+            answer["acquisition"] = acquisition.clone();
+            Ok(answer)
+        },
+    )
+    .map(structured)
+}
+
+fn bounded_char_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let end = (0..=max_bytes)
+        .rev()
+        .find(|&idx| text.is_char_boundary(idx))
+        .unwrap_or(0);
+    &text[..end]
 }
 
 /// `review_patch`: the daemon's `diff.compute`, limited to `paths` if given, and returned in full
@@ -916,6 +1885,9 @@ fn review_tool_with(mut arguments: Map<String, Value>, cap: usize) -> Value {
     let paths = match arguments.remove("paths") {
         None => None,
         Some(Value::Array(items)) => {
+            if items.len() > MAX_SELECTION_ITEMS {
+                return tool_error(&format!("paths takes at most {MAX_SELECTION_ITEMS} items"));
+            }
             let Some(paths) = items
                 .iter()
                 .map(|item| item.as_str().map(str::to_owned))
@@ -935,13 +1907,27 @@ fn review_tool_with(mut arguments: Map<String, Value>, cap: usize) -> Value {
         let Some(files) = review.get_mut("files").and_then(Value::as_array_mut) else {
             return tool_error("internal error");
         };
-        if let Some(missing) = paths
+        let present: BTreeSet<&str> = files
             .iter()
-            .find(|p| !files.iter().any(|f| f["path"] == p.as_str()))
-        {
-            return tool_error(&format!("no file in the patch is named {missing}"));
+            .filter_map(|f| f.get("path").and_then(Value::as_str))
+            .collect();
+        if let Some(missing) = paths.iter().find(|p| !present.contains(p.as_str())) {
+            let shown = bounded_char_prefix(missing, ECHO_BYTES);
+            return tool_error(&format!("no file in the patch is named {shown}"));
         }
-        files.retain(|f| paths.iter().any(|p| f["path"] == p.as_str()));
+        drop(present);
+        let mut wanted: BTreeSet<&str> = BTreeSet::new();
+        let mut selected: Vec<&str> = Vec::with_capacity(paths.len());
+        for path in paths {
+            if wanted.insert(path.as_str()) {
+                selected.push(path.as_str());
+            }
+        }
+        files.retain(|f| {
+            f.get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| wanted.contains(p))
+        });
         // The summary describes the files the document holds, as it does unfiltered: before, it
         // kept the whole patch's totals (bug hunt 2026-11-01). The seal stays the whole patch's.
         // `semantic_fallbacks` stays too: `diff.compute` runs no semantic analysis, so it is 0.
@@ -953,12 +1939,6 @@ fn review_tool_with(mut arguments: Map<String, Value>, cap: usize) -> Value {
         review["summary"]["files_changed"] = json!(files_changed);
         review["summary"]["additions"] = json!(additions);
         review["summary"]["deletions"] = json!(deletions);
-        let mut selected: Vec<&String> = Vec::new();
-        for path in paths {
-            if !selected.contains(&path) {
-                selected.push(path);
-            }
-        }
         review["selected"] = json!(selected);
     }
     let full_bytes = review.to_string().len();
@@ -1166,7 +2146,8 @@ fn tool_error(message: &str) -> Value {
 }
 
 /// Read one line of at most `cap` bytes. `Ok(None)` at end of input; an over-long line is drained
-/// to its newline and reported as `Ok(Some(Err(())))`.
+/// to its newline and reported as `Ok(Some(Err(())))`. When terminated by `\n`, a preceding `\r`
+/// (CRLF framing) is stripped without ever splitting on bare `\r`.
 pub(crate) fn read_line(
     input: &mut impl BufRead,
     cap: usize,
@@ -1190,7 +2171,19 @@ pub(crate) fn read_line(
         };
         let found = done > chunk.len();
         if !over {
-            if line.len() + chunk.len() > cap {
+            let trimmed_len = if found && chunk.last() == Some(&b'\r') {
+                chunk.len().saturating_sub(1)
+            } else if found && chunk.is_empty() && line.last() == Some(&b'\r') {
+                0
+            } else {
+                chunk.len()
+            };
+            let current_len = if found && chunk.is_empty() && line.last() == Some(&b'\r') {
+                line.len().saturating_sub(1)
+            } else {
+                line.len()
+            };
+            if current_len + trimmed_len > cap {
                 over = true;
                 line = Vec::new();
             } else {
@@ -1199,9 +2192,24 @@ pub(crate) fn read_line(
         }
         input.consume(done);
         if found {
+            if !over && line.last() == Some(&b'\r') {
+                line.pop();
+            }
             return Ok(Some(if over { Err(()) } else { Ok(line) }));
         }
     }
+}
+
+/// Serialize `response` to one escaped line, replacing it with a `RESOURCE_EXHAUSTED` JSON-RPC
+/// error if the escaped bytes exceed `out_cap`.
+fn encode_response_line(response: &Value, out_cap: usize) -> String {
+    let line = safe_text(&response.to_string());
+    if line.len() <= out_cap {
+        return line;
+    }
+    let id = response.get("id").cloned().unwrap_or(Value::Null);
+    let fallback = error(&id, RESOURCE_EXHAUSTED, "response exceeds line cap", None);
+    safe_text(&fallback.to_string())
 }
 
 /// Serve stdin until it closes. Each response is one line on stdout; diagnostics go to stderr.
@@ -1209,14 +2217,14 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> std::io::Resu
     serve_with(input, output, LINE_CAP)
 }
 
-/// [`serve`] with an explicit line cap. Crate-visible so the `stdio_mcp` fuzz target can drive
-/// small caps.
-pub(crate) fn serve_with(
+/// [`serve`] with an explicit line cap. Used by the `stdio_mcp` fuzz target to drive small caps.
+pub fn serve_with(
     input: &mut impl BufRead,
     output: &mut impl Write,
     cap: usize,
 ) -> std::io::Result<()> {
-    serve_server(input, output, cap, Server::default())
+    let mut server = Server::default();
+    serve_server(input, output, cap, &mut server)
 }
 
 /// [`serve`] with a configured server (for example one allowed to read repositories).
@@ -1225,19 +2233,35 @@ pub fn serve_allowing(
     output: &mut impl Write,
     allowed_repos: Vec<std::path::PathBuf>,
 ) -> std::io::Result<()> {
-    serve_server(
-        input,
-        output,
-        LINE_CAP,
-        Server::allowing_repos(allowed_repos),
-    )
+    let mut server = Server::allowing_repos(allowed_repos);
+    serve_server(input, output, LINE_CAP, &mut server)
 }
 
-fn serve_server(
-    input: &mut impl BufRead,
-    output: &mut impl Write,
+/// Serve one `AF_UNIX` peer stream bound to kernel-verified `peer_uid` and optional `vault_key`.
+#[cfg(unix)]
+pub fn serve_unix_stream(
+    stream: &std::os::unix::net::UnixStream,
+    peer_uid: u32,
+    allowed_repos: Vec<std::path::PathBuf>,
+    vault_key: Option<[u8; 32]>,
+) -> std::io::Result<()> {
+    let mut server = match vault_key {
+        Some(key) => Server::with_vault(key, peer_uid, true)
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?
+            .with_allowed_repos(allowed_repos),
+        None => Server::allowing_repos(allowed_repos).with_uds_transport(),
+    };
+    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+    let mut writer = stream.try_clone()?;
+    serve_server(&mut reader, &mut writer, LINE_CAP, &mut server)
+}
+
+/// Serve `server` over `input`/`output` with inbound line cap `cap` and outbound [`LINE_CAP`].
+pub fn serve_server<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
     cap: usize,
-    mut server: Server,
+    server: &mut Server,
 ) -> std::io::Result<()> {
     while let Some(line) = read_line(input, cap)? {
         let response = match line {
@@ -1260,8 +2284,8 @@ fn serve_server(
         };
         if let Some(response) = response {
             // Every line escapes every hidden character of its strings, as the daemon's
-            // `diff.diagnostics` line does; the value is the same.
-            let line = safe_text(&response.to_string());
+            // `diff.diagnostics` line does; the value is the same, and never exceeds LINE_CAP.
+            let line = encode_response_line(&response, LINE_CAP);
             writeln!(output, "{line}")?;
             output.flush()?;
         }
@@ -1272,6 +2296,10 @@ fn serve_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call_tool(params: Value, allowed: &[std::path::PathBuf]) -> Result<Value, (i64, String)> {
+        Server::allowing_repos(allowed.to_vec()).call_tool(params)
+    }
 
     fn modern(method: &str, extra: &Value) -> String {
         let mut params =
@@ -2806,6 +3834,493 @@ mod tests {
         assert_eq!(
             response["result"]["content"][0]["text"],
             "no file in the patch is named no\\u202e\\u200b\\u0007\\ufeffsuch"
+        );
+    }
+
+    fn test_vault_key() -> [u8; 32] {
+        let mut key = [0_u8; 32];
+        for (i, slot) in key.iter_mut().enumerate() {
+            *slot = u8::try_from((i * 7 + 3) & 0xff).unwrap();
+        }
+        key
+    }
+
+    fn modern_attested(id: i64, method: &str, att: Value, extra: &Value) -> String {
+        let mut params = json!({
+            "_meta": {
+                PROTOCOL_VERSION_KEY: MODERN,
+                CLIENT_CAPABILITIES_KEY: {},
+                VAULT_ATTESTATION_KEY: att,
+            }
+        });
+        if let Some(extra) = extra.as_object() {
+            for (k, v) in extra {
+                params[k] = v.clone();
+            }
+        }
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+    }
+
+    fn mint_att(key: &[u8; 32], uid: u32, nonce: u64, scope: &str, payload: &[u8]) -> Value {
+        let tok = VaultCapabilityToken::mint(key, uid, nonce, scope, &sha256(payload)).unwrap();
+        json!({"nonce": nonce, "mac": tok.mac_hex()})
+    }
+
+    #[test]
+    fn vault_tools_conform_to_output_schema_and_progressive_cloaking() {
+        fn conforms(value: &Value, schema: &Value, at: &str) {
+            if schema["type"] == "object" {
+                assert!(value.is_object(), "{at}: {value}");
+            }
+            for key in schema["required"].as_array().into_iter().flatten() {
+                let key = key.as_str().unwrap();
+                assert!(value.get(key).is_some(), "{at}: missing {key} in {value}");
+            }
+            if let Some(allowed) = schema["enum"].as_array() {
+                assert!(allowed.contains(value), "{at}: {value} not in {allowed:?}");
+            }
+            if !schema["const"].is_null() {
+                assert_eq!(value, &schema["const"], "{at}");
+            }
+            if let Some(pattern) = schema["pattern"].as_str() {
+                assert_eq!(pattern, "^[0-9a-f]{64}$");
+                let hex = value.as_str().unwrap();
+                assert!(
+                    hex.len() == 64
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                );
+            }
+            if let Some(properties) = schema["properties"].as_object() {
+                for (key, sub) in properties {
+                    if let Some(member) = value.get(key) {
+                        conforms(member, sub, &format!("{at}.{key}"));
+                    }
+                }
+            }
+            if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
+                for item in values {
+                    conforms(item, items, &format!("{at}[]"));
+                }
+            }
+        }
+
+        assert!(Server::with_vault([0_u8; 32], 1000, true).is_err());
+        let key = test_vault_key();
+        let uid = 1000_u32;
+        let mut server = Server::with_vault(key, uid, true).unwrap();
+
+        // Unattested tools/list returns exact 9 baseline tools with 0 strikes.
+        let unattested = server
+            .handle_line(&modern("tools/list", &json!({})))
+            .unwrap();
+        assert_eq!(unattested["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(server.breaker.strikes(), 0);
+
+        // Attested tools/list returns 11 tools.
+        let att_list = mint_att(&key, uid, 1, "tools/list", b"tools/list");
+        let attested = server
+            .handle_line(&modern_attested(2, "tools/list", att_list, &json!({})))
+            .unwrap();
+        let listed = attested["result"]["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), 11);
+        assert_eq!(listed[9]["name"], "gyroid_gate_patch");
+        assert_eq!(listed[10]["name"], "security_posture_report");
+        for tool in &listed[9..] {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["annotations"]["destructiveHint"], false);
+        }
+
+        let clean = "--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1 +1 @@\n-fn a() -> u8 { 0 }\n+fn a() -> u8 { 1 }\n";
+        let att_gate = mint_att(&key, uid, 2, "gyroid_gate_patch", clean.as_bytes());
+        let gate_ok = server
+            .handle_line(&modern_attested(
+                3,
+                "tools/call",
+                att_gate,
+                &json!({"name": "gyroid_gate_patch", "arguments": {"patch": clean}}),
+            ))
+            .unwrap();
+        assert_eq!(gate_ok["result"]["isError"], false, "{gate_ok}");
+        conforms(
+            &gate_ok["result"]["structuredContent"],
+            &listed[9]["outputSchema"],
+            "gyroid_gate_patch(allow)",
+        );
+        assert_eq!(gate_ok["result"]["structuredContent"]["verdict"], "allow");
+
+        let att_posture = mint_att(
+            &key,
+            uid,
+            3,
+            "security_posture_report",
+            b"security_posture_report",
+        );
+        let posture = server
+            .handle_line(&modern_attested(
+                4,
+                "tools/call",
+                att_posture,
+                &json!({"name": "security_posture_report", "arguments": {}}),
+            ))
+            .unwrap();
+        assert_eq!(posture["result"]["isError"], false, "{posture}");
+        conforms(
+            &posture["result"]["structuredContent"],
+            &listed[10]["outputSchema"],
+            "security_posture_report",
+        );
+    }
+
+    #[test]
+    fn gyroid_gate_erases_advisory_caches_nogoods_and_scopes_by_policy() {
+        let key = test_vault_key();
+        let uid = 4242_u32;
+        let allowed_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut server = Server::with_vault(key, uid, true)
+            .unwrap()
+            .with_allowed_repos(vec![allowed_root.clone()]);
+
+        let marker = "SECRET_PATH_MARKER_99";
+        let risky = format!(
+            "diff --git a/src/{marker}.rs b/src/{marker}.rs\n--- a/src/{marker}.rs\n+++ b/src/{marker}.rs\n@@ -1 +1 @@\n-fn f() {{}}\n+fn f() {{ unsafe {{ core::ptr::null::<u8>().read() }}; }}\n"
+        );
+        let att1 = mint_att(&key, uid, 10, "gyroid_gate_patch", risky.as_bytes());
+        let first = server
+            .handle_line(&modern_attested(
+                10,
+                "tools/call",
+                att1,
+                &json!({
+                    "name": "gyroid_gate_patch",
+                    "arguments": {
+                        "patch": risky,
+                        "advisory": {
+                            "jev_rank": 1_000_000_000.0,
+                            "pull_potential": 1_000_000_000.0,
+                            "agent_votes": u64::MAX,
+                        }
+                    }
+                }),
+            ))
+            .unwrap();
+        let first_str = first.to_string();
+        assert!(
+            !first_str.contains(marker),
+            "no paths/lines allowed: {first_str}"
+        );
+        let sc1 = &first["result"]["structuredContent"];
+        assert_eq!(sc1["verdict"], "deny");
+        assert_eq!(sc1["advisory_erased"], true);
+        assert_eq!(sc1["nogood_hit"], false);
+        assert_eq!(sc1["files_checked"], 1);
+        assert_eq!(sc1["blocking_files"], 1);
+        assert_eq!(sc1["effective_ceiling"], 15);
+
+        // Second call with the same policy hits BoundedNogoodSet without re-parsing/re-ranking.
+        let att2 = mint_att(&key, uid, 11, "gyroid_gate_patch", risky.as_bytes());
+        let second = server
+            .handle_line(&modern_attested(
+                11,
+                "tools/call",
+                att2,
+                &json!({"name": "gyroid_gate_patch", "arguments": {"patch": risky}}),
+            ))
+            .unwrap();
+        let sc2 = &second["result"]["structuredContent"];
+        assert_eq!(sc2["verdict"], "deny");
+        assert_eq!(sc2["nogood_hit"], true);
+        assert_eq!(sc2["risk_band_seal"], sc1["risk_band_seal"]);
+        assert_eq!(sc2["verdict_seal"], sc1["verdict_seal"]);
+
+        // Policy-scoped nogood: ["shape"] has a distinct class_mask and allows an in-place non-API edit.
+        let att3 = mint_att(&key, uid, 12, "gyroid_gate_patch", risky.as_bytes());
+        let shape_only = server
+            .handle_line(&modern_attested(
+                12,
+                "tools/call",
+                att3,
+                &json!({
+                    "name": "gyroid_gate_patch",
+                    "arguments": {"patch": risky, "fail_on_classes": ["shape"]}
+                }),
+            ))
+            .unwrap();
+        assert_eq!(
+            shape_only["result"]["structuredContent"]["nogood_hit"],
+            false
+        );
+        assert_eq!(
+            shape_only["result"]["structuredContent"]["verdict"],
+            "allow"
+        );
+
+        // Broken patch inserts patch_digest on Parse error, then short-circuits on repeat call.
+        let broken = "--- a/x.rs\n+++ b/x.rs\n+unheaded\n";
+        let att4 = mint_att(&key, uid, 13, "gyroid_gate_patch", broken.as_bytes());
+        let bad1 = server
+            .handle_line(&modern_attested(
+                13,
+                "tools/call",
+                att4,
+                &json!({"name": "gyroid_gate_patch", "arguments": {"patch": broken}}),
+            ))
+            .unwrap();
+        assert_eq!(bad1["result"]["isError"], true);
+        let att5 = mint_att(&key, uid, 14, "gyroid_gate_patch", broken.as_bytes());
+        let bad2 = server
+            .handle_line(&modern_attested(
+                14,
+                "tools/call",
+                att5,
+                &json!({"name": "gyroid_gate_patch", "arguments": {"patch": broken}}),
+            ))
+            .unwrap();
+        assert_eq!(bad2["result"]["isError"], false);
+        assert_eq!(bad2["result"]["structuredContent"]["nogood_hit"], true);
+        assert_eq!(bad2["result"]["structuredContent"]["verdict"], "deny");
+
+        // Posture report reflects live state without leaking key or allowed_root path.
+        let att6 = mint_att(
+            &key,
+            uid,
+            15,
+            "security_posture_report",
+            b"security_posture_report",
+        );
+        let posture = server
+            .handle_line(&modern_attested(
+                15,
+                "tools/call",
+                att6,
+                &json!({"name": "security_posture_report", "arguments": {}}),
+            ))
+            .unwrap();
+        let p_str = posture.to_string();
+        assert!(!p_str.contains(&allowed_root.to_string_lossy().to_string()));
+        let p = &posture["result"]["structuredContent"];
+        assert_eq!(p["transport"], "unix_domain_socket");
+        assert_eq!(p["peer_uid_bound"], true);
+        assert_eq!(p["vault_active"], true);
+        assert_eq!(p["capability_ceiling"], 15);
+        assert_eq!(p["effect_ceiling"], "proc");
+        assert_eq!(p["allowed_repo_count"], 1);
+        assert_eq!(p["nogood_cache"]["entries"], 2);
+        assert_eq!(p["replay_window"]["accepted_count"], 6);
+        assert_eq!(p["replay_window"]["highest_nonce"], 15);
+    }
+
+    #[test]
+    fn five_shield_anti_probing_uid_binding_replay_and_three_strike_lockout() {
+        let key = test_vault_key();
+        let uid = 1000_u32;
+        let mut server = Server::with_vault(key, uid, true).unwrap();
+
+        // Strike 1: MAC forged for wrong UID (1001) on nonce 50 MUST NOT burn nonce 50 in ReplayWindow64!
+        let bad_uid_att = mint_att(&key, 1001, 50, "tools/list", b"tools/list");
+        let r1 = server
+            .handle_line(&modern_attested(1, "tools/list", bad_uid_att, &json!({})))
+            .unwrap();
+        assert_eq!(r1["error"]["code"], MCP_CAPABILITY_LOCKED);
+        assert_eq!(r1["error"]["message"], OPAQUE_MCP_REFUSAL_MSG);
+        assert!(r1["error"].get("data").is_none());
+        assert_eq!(server.breaker.strikes(), 1);
+
+        // Nonce 50 is still fresh for the authentic UID 1000!
+        let good_att = mint_att(&key, uid, 50, "tools/list", b"tools/list");
+        let ok = server
+            .handle_line(&modern_attested(
+                2,
+                "tools/list",
+                good_att.clone(),
+                &json!({}),
+            ))
+            .unwrap();
+        assert_eq!(ok["result"]["tools"].as_array().unwrap().len(), 11);
+
+        // Strike 2: Replay of nonce 50 -> refused with -32043.
+        let r2 = server
+            .handle_line(&modern_attested(3, "tools/list", good_att, &json!({})))
+            .unwrap();
+        assert_eq!(r2["error"]["code"], MCP_CAPABILITY_LOCKED);
+        assert_eq!(server.breaker.strikes(), 2);
+        assert!(!server.breaker.is_locked());
+
+        // Strike 3: Empty-payload token used to call gyroid_gate_patch on non-empty patch -> locks session!
+        let empty_tok = mint_att(&key, uid, 51, "gyroid_gate_patch", b"");
+        let r3 = server
+            .handle_line(&modern_attested(
+                4,
+                "tools/call",
+                empty_tok,
+                &json!({"name": "gyroid_gate_patch", "arguments": {"patch": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"}}),
+            ))
+            .unwrap();
+        assert_eq!(r3["error"]["code"], MCP_CAPABILITY_LOCKED);
+        assert!(server.breaker.is_locked());
+
+        // Once locked, even ping and valid attestations are refused fail-closed with -32043.
+        let ping = server.handle_line(&modern("ping", &json!({}))).unwrap();
+        assert_eq!(ping["error"]["code"], MCP_CAPABILITY_LOCKED);
+        assert_eq!(ping["error"]["message"], OPAQUE_MCP_REFUSAL_MSG);
+        let valid_after_lock = mint_att(&key, uid, 52, "tools/list", b"tools/list");
+        let after = server
+            .handle_line(&modern_attested(
+                5,
+                "tools/list",
+                valid_after_lock,
+                &json!({}),
+            ))
+            .unwrap();
+        assert_eq!(after["error"]["code"], MCP_CAPABILITY_LOCKED);
+    }
+
+    #[test]
+    fn dos_caps_envelope_strictness_crlf_and_outbound_line_cap() {
+        let mut server = Server::default();
+
+        // P0-2a: MAX_ID_BYTES = 1024
+        let ok_id = "i".repeat(MAX_ID_BYTES);
+        let ok_line = json!({
+            "jsonrpc": "2.0",
+            "id": ok_id,
+            "method": "ping",
+            "params": {"_meta": {PROTOCOL_VERSION_KEY: MODERN, CLIENT_CAPABILITIES_KEY: {}}}
+        })
+        .to_string();
+        assert_eq!(server.handle_line(&ok_line).unwrap()["id"], ok_id);
+
+        let big_id = "i".repeat(MAX_ID_BYTES + 1);
+        let bad_line = json!({
+            "jsonrpc": "2.0",
+            "id": big_id,
+            "method": "ping",
+            "params": {"_meta": {PROTOCOL_VERSION_KEY: MODERN, CLIENT_CAPABILITIES_KEY: {}}}
+        })
+        .to_string();
+        let bad_resp = server.handle_line(&bad_line).unwrap();
+        assert_eq!(bad_resp["error"]["code"], INVALID_REQUEST);
+        assert!(bad_resp["id"].is_null());
+
+        // P0-2b: era_of requested echo bounded to ECHO_BYTES
+        let huge_ver = "v".repeat(20_000);
+        let ver_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping",
+            "params": {"_meta": {PROTOCOL_VERSION_KEY: huge_ver, CLIENT_CAPABILITIES_KEY: {}}}
+        });
+        let ver_resp = server.handle_line(&ver_req.to_string()).unwrap();
+        assert_eq!(ver_resp["error"]["code"], UNSUPPORTED_PROTOCOL_VERSION);
+        assert!(
+            ver_resp["error"]["data"]["requested"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= ECHO_BYTES + 64
+        );
+
+        // P0-2d: encode_response_line enforces outbound cap with RESOURCE_EXHAUSTED (8)
+        let oversized = json!({"jsonrpc": "2.0", "id": 77, "result": {"blob": "x".repeat(512)}});
+        let replaced: Value = serde_json::from_str(&encode_response_line(&oversized, 256)).unwrap();
+        assert_eq!(replaced["id"], 77);
+        assert_eq!(replaced["error"]["code"], RESOURCE_EXHAUSTED);
+        assert_eq!(replaced["error"]["message"], "response exceeds line cap");
+
+        // P1-1: MAX_SELECTION_ITEMS = 8192 & fast BTreeSet path
+        let too_many: Vec<Value> = (0..=MAX_SELECTION_ITEMS)
+            .map(|i| json!(format!("f{i}.rs")))
+            .collect();
+        for tool in ["review_patch", "review_hunks"] {
+            let res = call_tool(
+                json!({"name": tool, "arguments": {"patch": "", "paths": too_many}}),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(res["isError"], true, "{tool}");
+            assert!(
+                res["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("takes at most 8192 items")
+            );
+        }
+        let mut many_patch = String::new();
+        let mut select_paths = Vec::new();
+        for i in 0..500 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                many_patch,
+                "--- a/f{i}.rs\n+++ b/f{i}.rs\n@@ -1 +1 @@\n-a\n+b\n"
+            );
+            if i % 2 == 0 {
+                select_paths.push(format!("f{i}.rs"));
+                select_paths.push(format!("f{i}.rs"));
+            }
+        }
+        let fast = call_tool(
+            json!({"name": "review_patch", "arguments": {"patch": many_patch, "paths": select_paths, "detail": "summary"}}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fast["isError"], false);
+        assert_eq!(
+            fast["structuredContent"]["selected"]
+                .as_array()
+                .unwrap()
+                .len(),
+            250
+        );
+
+        // P1-2: MAX_CURSOR_BYTES = 256 rejected BEFORE parsing broken patch
+        let long_cursor = ".".repeat(MAX_CURSOR_BYTES + 1);
+        for tool in ["diagnose_patch", "review_outline", "review_hunks"] {
+            let res = call_tool(
+                json!({"name": tool, "arguments": {"patch": "+broken", "cursor": long_cursor}}),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(res["isError"], true, "{tool}");
+            assert!(
+                res["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cursor exceeds 256 bytes"),
+                "{tool}: {res}"
+            );
+        }
+
+        // P2-1: CRLF stripping only on \n-terminated lines, never splitting on bare \r
+        let mut crlf = std::io::BufReader::with_capacity(2, &b"abcd\r\nef\rgh\nij\r"[..]);
+        assert_eq!(read_line(&mut crlf, 4).unwrap(), Some(Ok(b"abcd".to_vec())));
+        assert_eq!(
+            read_line(&mut crlf, 8).unwrap(),
+            Some(Ok(b"ef\rgh".to_vec()))
+        );
+        assert_eq!(read_line(&mut crlf, 8).unwrap(), Some(Ok(b"ij\r".to_vec())));
+        assert_eq!(read_line(&mut crlf, 8).unwrap(), None);
+
+        // P2-2: non-object _meta, unknown tools/call params key, id:null without method
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        server.handle_line(init).unwrap();
+        let bad_meta = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":"bad"}}"#;
+        assert_eq!(
+            server.handle_line(bad_meta).unwrap()["error"]["code"],
+            INVALID_PARAMS
+        );
+        let typo_param = modern(
+            "tools/call",
+            &json!({"name": "review_patch", "argument": {"patch": ""}}),
+        );
+        assert_eq!(
+            server.handle_line(&typo_param).unwrap()["error"]["code"],
+            INVALID_PARAMS
+        );
+        let id_null_only = r#"{"jsonrpc":"2.0","id":null}"#;
+        assert_eq!(
+            server.handle_line(id_null_only).unwrap()["error"]["code"],
+            INVALID_REQUEST
         );
     }
 }
