@@ -162,15 +162,20 @@ pub fn scan(line: &[u8]) -> ParseBound {
                 let start = i + 1;
                 let mut j = start;
                 let mut escaped = false;
-                while let Some(&b) = line.get(j) {
-                    match b {
-                        b'\\' => {
-                            escaped = true;
-                            j += 2;
-                        }
-                        b'"' => break,
-                        _ => j += 1,
+                // To the next quote or backslash at a time (a patch is one long string).
+                while let Some(at) = line
+                    .get(j..)
+                    .and_then(|rest| rest.iter().position(|b| matches!(b, b'"' | b'\\')))
+                {
+                    j += at;
+                    if line[j] == b'"' {
+                        break;
                     }
+                    escaped = true;
+                    j += 2;
+                }
+                if line.get(j) != Some(&b'"') {
+                    j = j.max(line.len());
                 }
                 let raw = j.min(line.len()) - start;
                 // A value in an array takes a slot there; a key, or a value in an object, is

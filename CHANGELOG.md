@@ -305,6 +305,36 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that the state directory grows with sessions; and that `agent policy-accept` takes the digest
   from standard input (also an erratum of DDF-2026-012).
 
+### Security (lane DS: the daemon's memory bounds)
+
+- **A session's retained size counts everything it holds** (`retained.rs`). The estimate left out
+  a binary patch's body, a hunk's heading and the stray text, so 64 sessions of a 66.9 MB binary
+  patch reported 67,520 retained bytes while the daemon held 6.3 GB under the 128 MiB cap. Each
+  such session is now counted at 91,100,229 bytes, so one is held at a time (each open evicts the
+  one before), and the daemon's resident memory after 64 opens was 190 MB. `retained_bytes` and
+  `peak_retained_bytes` report the larger figures.
+- **A request line is parsed only when its parse is bounded** (`json_bound.rs`). A linear scan
+  bounds what parsing the line into JSON values allocates; a line whose bound is over 8 times its
+  length plus 1 MiB, or over 241 MiB, is refused unparsed with `INVALID_REQUEST` (-32600, null id,
+  "request's JSON would take up to N bytes to parse, … send fewer values"), on the socket, in
+  `rpc` and in the MCP server. Before, every line was parsed whole first: a 79 MiB line of
+  `[0,0,…]` took the daemon to 2.67 GB and two at once to 5.34 GB (the MCP server 1.1 GB for a
+  64 MiB line). `params` and the id are moved out of a parsed request, not copied (the copy was
+  half of that), and a request weighs the larger of its method's weight and its parsed form in the
+  128 MiB in-flight budget.
+- **The control requests do not wait for admission.** `daemon.health`, `daemon.status`,
+  `daemon.metrics` and `daemon.shutdown`, in a line of at most 4 KiB, are answered at once while
+  the in-flight budget is held; before, `daemon.health` waited 4.4 s behind two large requests and
+  either could be refused busy after 30 s.
+- **A new `--socket` parent is secured through a handle.** It is created at mode `0700` and set
+  through a descriptor opened without following a link; before, it was chmodded by path, so a link
+  put in its place in between had its target chmodded (the bind was refused after).
+- **With `--log-format json` a panic is one JSON log line** (event `panic`); before, Rust's text
+  panic message went to the JSON log.
+- Stated, not changed: a client of the daemon's own account can hold every data slot while it
+  keeps sending, and sessions are the account's, not a connection's (limit L8a; each held by a
+  test of today's behaviour).
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
