@@ -145,7 +145,7 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
     let same_inputs = differs.is_empty();
     let tips = lists
         .as_ref()
-        .and_then(|(tips, _)| tips.as_ref().ok())
+        .and_then(|(tips, _, _)| tips.as_ref().ok())
         .map(Vec::as_slice);
     let range = crate::flag_value(args, "--range");
     let checked = match crate::hook_run::check_units(
@@ -173,7 +173,7 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         })
         .collect();
     // The units a stop of the session answers for that were not judged here.
-    if let Some((Err(why), _)) = &lists {
+    if let Some((Err(why), _, _)) = &lists {
         differs.push(format!(
             "a stop of this session tells none of its commits from the others, so it judges none ({})",
             display_safe(why)
@@ -207,11 +207,24 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
             &bench,
         ));
     }
+    // (an earlier stop's answer stands at a stop: one that is not a pass, for a unit passed here)
+    if let Some((_, _, stood)) = &lists {
+        let stands = checked
+            .units
+            .iter()
+            .filter(|(_, id, judged, _)| {
+                *judged == Judged::Pass && id.as_ref().is_some_and(|id| stood.contains(id))
+            })
+            .count();
+        if stands > 0 {
+            differs.push(format!("{stands} of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass: a stop reports that answer and does not ask the judge again"));
+        }
+    }
     if checked.linked {
         differs.push("the project has linked working trees: a stop from inside one also judges that tree's changes, which this check does not".to_owned());
     }
     let whole = same_inputs && differs.is_empty() && session.is_some();
-    let answered = lists.as_ref().map(|(_, answered)| answered.as_slice());
+    let answered = lists.as_ref().map(|(_, answered, _)| answered.as_slice());
     doc["stop"]["same_inputs"] = json!(same_inputs);
     doc["stop"]["whole_answer"] = json!(whole);
     doc["stop"]["said"] = json!(if whole { EQUAL } else { NOT_WHOLE });
@@ -258,7 +271,7 @@ fn may_differ(checked: &crate::hook_run::Checked, answered: Option<&[String]>) -
 /// session's state without writing it ([`crate::hook_run::session_seen`]).
 #[expect(
     clippy::type_complexity,
-    reason = "the project, the base, and the session's two lists"
+    reason = "the project, the base, and the session's three lists (its first commits, its answered commits, and those answered with no pass)"
 )]
 fn from_session(
     id: &str,
@@ -267,7 +280,7 @@ fn from_session(
     (
         std::path::PathBuf,
         String,
-        (Result<Vec<String>, String>, Vec<String>),
+        (Result<Vec<String>, String>, Vec<String>, Vec<String>),
     ),
     String,
 > {
@@ -289,7 +302,11 @@ fn from_session(
             hook::shown_path(&seen.top.to_string_lossy())
         ));
     }
-    Ok((top, base, (seen.tips, seen.answered)))
+    Ok((
+        top,
+        base,
+        (seen.tips, seen.answered, seen.answered_not_pass),
+    ))
 }
 
 fn unjudged(mut doc: Value, differs: &[String], why: &str) -> Value {

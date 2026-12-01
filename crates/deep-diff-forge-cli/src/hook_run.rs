@@ -11547,6 +11547,9 @@ pub(crate) struct SessionSeen {
     pub(crate) tips: Result<Vec<String>, String>,
     /// The commits of the session that have their answer.
     pub(crate) answered: Vec<String>,
+    /// Those of them whose recorded answer is a hold, a fail or final (not a pass, and not one a
+    /// stop asks about again): a stop reports that answer and does not ask the judge again.
+    pub(crate) answered_not_pass: Vec<String>,
 }
 
 /// The state of `session`, read only: the file is opened for reading as every hook reads it
@@ -11583,6 +11586,13 @@ pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
     };
     Ok(SessionSeen {
         tips,
+        answered_not_pass: answered
+            .iter()
+            .filter_map(|entry| match answer(entry)? {
+                (_, Answer::Pass | Answer::NoVerdict { .. }) => None,
+                (id, _) => Some(id.to_owned()),
+            })
+            .collect(),
         answered: answered
             .iter()
             .filter_map(|entry| Some(entry.split_once(':')?.0.to_owned()))
