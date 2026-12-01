@@ -1621,3 +1621,84 @@ fn a_cause_a_stop_holds_once_is_said_to_block_the_first_stop() {
         );
     }
 }
+
+/// Lane C3 part two, R1: the project lock cannot be taken (its name is a directory, or a link): a
+/// stop then has no accepted policy and what passes is UNJUDGED, so the check names it and
+/// `--require-pass` exits 7. (0.11.1 said nothing: the check reads the policy without the lock.)
+#[test]
+fn require_pass_refuses_when_a_stop_cannot_take_the_project_lock() {
+    for kind in ["a directory", "a link"] {
+        let (scratch, home, root, marked) = a_session("agent-check-project-lock");
+        commit_file(&root, "c.rs", "fn c() {}\n");
+        let lock = root.join(".git/deep-diff-forge/project.lock");
+        if lock.symlink_metadata().is_ok() {
+            std::fs::remove_file(&lock).unwrap();
+        }
+        if kind == "a directory" {
+            std::fs::create_dir(&lock).unwrap();
+        } else {
+            let elsewhere = scratch.join("elsewhere.lock");
+            std::fs::write(&elsewhere, "").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+        }
+        let doc = refused_as_not_whole(
+            &home,
+            &root,
+            &["--session", "s1"],
+            "a stop of this session cannot take the project lock",
+        );
+        let (_, stop, _) = hook(
+            &home,
+            "stop",
+            &["--judge", marked.to_str().unwrap()],
+            &input("Stop", &root, "s1"),
+        );
+        assert!(
+            stop.contains("UNJUDGED"),
+            "{kind}: the stop let it through without UNJUDGED: {stop} / {doc}"
+        );
+    }
+}
+
+/// Lane C3 part two, R2: an earlier stop of the session recorded a failure for a commit that the
+/// check now passes (here the judge was replaced in place): a stop reports the recorded answer
+/// (FAIL STANDS) and does not ask the judge again, so the check names it and `--require-pass` exits
+/// 7. A recorded pass is the stop's answer too: the common flow (a stop, then a check) exits 0.
+#[test]
+fn require_pass_refuses_a_commit_a_stop_recorded_as_not_a_pass() {
+    let (_scratch, home, root, marked) = a_session("agent-check-recorded");
+    commit_file(&root, "c.rs", "fn c() {}\n");
+    let stop = |home: &Path, root: &Path| {
+        hook(
+            home,
+            "stop",
+            &["--judge", marked.to_str().unwrap()],
+            &input("Stop", root, "s1"),
+        )
+        .1
+    };
+    assert_eq!(stop_outcome(&stop(&home, &root)), "pass");
+    let (code, stdout, stderr) = check(
+        &home,
+        &root,
+        &["--json", "--require-pass", "--session", "s1"],
+        None,
+    );
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "a commit a stop passed and recorded was refused: {stdout}"
+    );
+    silence_a_lint(&root);
+    git(&root, &["commit", "--quiet", "-am", "fails"]);
+    assert_eq!(stop_outcome(&stop(&home, &root)), "fail");
+    judge(&marked, "pass", None);
+    refused_as_not_whole(
+        &home,
+        &root,
+        &["--session", "s1"],
+        "1 of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass",
+    );
+    let again = stop(&home, &root);
+    assert!(again.contains("FAIL STANDS"), "{again}");
+}
