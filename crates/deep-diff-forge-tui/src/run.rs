@@ -109,7 +109,11 @@ pub fn run(mut app: ReviewApp) -> io::Result<()> {
 /// [`crate::map_key`]); a SIGINT comes from outside. The daemon stops on its signals the same
 /// way, through the same iterator.
 fn watch_signals() -> io::Result<signal_hook::iterator::Handle> {
+    use deep_diff_forge_core::exit::SIGNAL_BASE;
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    const EXIT_AFTER_SIGTERM: i32 = SIGNAL_BASE + SIGTERM;
+    const EXIT_AFTER_SIGHUP: i32 = SIGNAL_BASE + SIGHUP;
+    const EXIT_AFTER_SIGINT: i32 = SIGNAL_BASE + SIGINT;
     let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT])?;
     let handle = signals.handle();
     std::thread::Builder::new()
@@ -125,7 +129,13 @@ fn watch_signals() -> io::Result<signal_hook::iterator::Handle> {
                 };
                 let _ = tty.restore();
                 let _ = tty.out.flush();
-                std::process::exit(deep_diff_forge_core::exit::SIGNAL_BASE + signal);
+                // One named code per signal (the CLI's exit-code contract test admits only
+                // named constants outside its listed pass-through sites).
+                match signal {
+                    SIGHUP => std::process::exit(EXIT_AFTER_SIGHUP),
+                    SIGINT => std::process::exit(EXIT_AFTER_SIGINT),
+                    _ => std::process::exit(EXIT_AFTER_SIGTERM),
+                }
             }
         })?;
     Ok(handle)
