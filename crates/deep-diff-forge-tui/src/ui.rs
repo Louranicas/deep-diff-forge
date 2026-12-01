@@ -986,7 +986,8 @@ mod tests {
     /// grouping scanned every group for every file, three times a frame, and the start matched
     /// each ranked file, and each file's engine notes, by a linear search. The check is a ratio
     /// of two sizes (the best of three runs each), not wall seconds, and it times the start and
-    /// the frames apart, the patch's parse outside both: sixteen times the files give about 16
+    /// the frames apart, the patch's parse and the ranking (the graph crate's, linear) outside
+    /// both, so a quadratic step is not hidden under them: sixteen times the files give about 16
     /// for linear work and about 256 for quadratic; the bound is 48.
     #[test]
     #[expect(
@@ -1007,13 +1008,14 @@ mod tests {
         /// The best of three (start, two frames with a key between them).
         fn best(n: usize) -> (std::time::Duration, std::time::Duration) {
             let files = parse(&patch(n)).unwrap();
+            let ranked = deep_diff_forge_graph::rank(&files);
             let mut start = std::time::Duration::MAX;
             let mut frames = std::time::Duration::MAX;
             for _ in 0..3 {
+                let ranking = ranked.clone();
                 let t0 = std::time::Instant::now();
-                let notes =
-                    crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-                let mut app = ReviewApp::from_review_with_annotations(&files, notes);
+                let notes = crate::notes::engine_annotations(&files, &ranking);
+                let mut app = ReviewApp::from_ranked(&files, ranking, notes);
                 start = start.min(t0.elapsed());
                 let t1 = std::time::Instant::now();
                 assert_eq!(render_to_lines(&app, 120, 40).len(), 40);

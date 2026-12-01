@@ -193,7 +193,15 @@ impl ReviewApp {
         files: &[ReviewFile],
         annotations: Vec<AgentAnnotation>,
     ) -> Self {
-        let ranked_all = rank(files);
+        Self::from_ranked(files, rank(files), annotations)
+    }
+
+    /// [`Self::from_review_with_annotations`] with the ranking of `files` already computed.
+    pub(crate) fn from_ranked(
+        files: &[ReviewFile],
+        ranked_all: Vec<RankedFile>,
+        annotations: Vec<AgentAnnotation>,
+    ) -> Self {
         // Each path's first file, as the linear search this replaces found it (lane TUI,
         // TUI-05: a search per ranked file made the start quadratic in files).
         let mut by_path: HashMap<&str, &ReviewFile> = HashMap::with_capacity(files.len());

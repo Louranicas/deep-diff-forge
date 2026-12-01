@@ -1536,6 +1536,10 @@ mod tests {
             "a\u{3000}b",
             "a  b",
             "ab\u{2003}",
+            "\t\tab",
+            "\t\tac",
+            "\u{1b}ab",
+            "\u{1b}ac",
         ];
         for old in texts {
             for new in texts {
