@@ -11889,14 +11889,16 @@ fn a_stop_that_could_not_read_the_tree_forgets_nothing_of_it() {
     git(&root, &["update-index", "--no-skip-worktree", "a.rs"]);
     stands("the mark is taken away; the index is as it was");
 
-    // a Git that fails at one stop, where the tree's files are listed
+    // a Git that fails at one stop, where the tree's files are listed (rule 4, lane C2 round 2:
+    // old, the first `ls-files` of the stop; new, the first that is not `ls-files --stage`, the
+    // listing of the index's gitlinks a stop now asks first, whose failure only sets time aside)
     let flag = scratch.join("git.fail");
     std::fs::write(&flag, "").unwrap();
     let failing = git_with(
         &scratch,
         "failing-git",
         &format!(
-            "case \" $* \" in *\" ls-files \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then echo 'fatal: made to fail by the test' >&2; exit 128; fi;; esac",
+            "case \" $* \" in *\" --stage \"*) ;; *\" ls-files \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then echo 'fatal: made to fail by the test' >&2; exit 128; fi;; esac",
             flag = flag.display()
         ),
     );
