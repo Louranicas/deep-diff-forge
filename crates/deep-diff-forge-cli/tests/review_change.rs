@@ -486,11 +486,11 @@ fn an_omitted_nested_repository_is_named_in_the_acquisition() {
     assert_eq!(staged["acquisition"]["omitted_untracked"], json!([]));
 }
 
-/// What `review.change` says of a repository whose Git directory holds a link or a special file
+/// What `review.change` says of a repository whose Git directory holds a link, a FIFO or a device
 /// where Git reads its data (lane C2 of 0.11.2, C2.1).
 fn link_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: the repository's Git directory holds a symbolic link or a special file where Git reads its data (as `git-new-workdir` makes), which this server does not follow",
+        "repo {}: the repository's Git directory holds a symbolic link, a FIFO or a device where Git reads its data (as `git-new-workdir` makes), which this server does not follow",
         sent.display()
     )
 }
@@ -595,7 +595,7 @@ fn links_inside_the_git_directory_to_another_repository_are_refused() {
     clippy::too_many_lines,
     reason = "one fixture per member, each with its control, in the pre-brief's order"
 )]
-fn each_link_or_special_file_git_reads_is_refused() {
+fn each_link_fifo_or_device_git_reads_is_refused() {
     let lone = Scratch::new("look-outside");
     let outside = std::fs::canonicalize(lone.path()).unwrap();
     let mut n = 0;
@@ -901,6 +901,102 @@ fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
             table.display()
         )
     );
+}
+
+/// Review of C2 part one, ruling 1: what the look passes. Row 6 (Astra M1): a files-backend
+/// repository with a regular file, or an empty directory, named `reftable` in its Git directory
+/// is read, as 0.11.1 reads it (only a directory with Git's `tables.list` is the reftable
+/// storage). Row 7 (C2-CL-L2): `hooks` as a link to a directory outside the roots, and links
+/// inside a real `hooks`, are read and no hook runs (every Git call has `core.hooksPath=/dev/null`).
+/// Row 3 (Vesper M1): a socket is let through: at `index` Git fails and the answer is Git's
+/// failure in DDF's words, no outside byte; elsewhere the repository is read. Row 13
+/// (C2-CL-L1): `objects` as a link outside gets the link sentence whether or not the store it
+/// leads to has `info/alternates`.
+#[test]
+fn what_the_look_passes_and_which_sentence_comes_first() {
+    let lone = Scratch::new("look-passes-outside");
+    let outside = std::fs::canonicalize(lone.path()).unwrap();
+    let ran = outside.join("hook-ran");
+    for hook in [
+        "pre-commit",
+        "post-index-change",
+        "reference-transaction",
+        "post-checkout",
+    ] {
+        let path = outside.join(hook);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho {hook} >> {}\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+    let answered = |what: &str, layout: &dyn Fn(&Path)| {
+        let r = two_commits(&format!("passes-{}", what.replace(' ', "-")));
+        layout(&r.0);
+        let engine = allowing(&[&r.0]);
+        for (n, answer) in every_selection(&engine, &r.0).into_iter().enumerate() {
+            answer.unwrap_or_else(|e| panic!("{what}: selection {n} was refused: {}", e.message));
+        }
+    };
+    answered("a regular file named reftable", &|r| {
+        std::fs::write(r.join(".git/reftable"), "not a ref storage\n").unwrap();
+    });
+    answered("an empty directory named reftable", &|r| {
+        std::fs::create_dir(r.join(".git/reftable")).unwrap();
+    });
+    answered("hooks as a link outside the roots", &|r| {
+        let _ = std::fs::remove_dir_all(r.join(".git/hooks"));
+        std::os::unix::fs::symlink(&outside, r.join(".git/hooks")).unwrap();
+    });
+    answered("links inside hooks", &|r| {
+        std::fs::create_dir_all(r.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(outside.join("pre-commit"), r.join(".git/hooks/pre-commit"))
+            .unwrap();
+        std::os::unix::fs::symlink(r.join("src/lib.rs"), r.join(".git/hooks/post-index-change"))
+            .unwrap();
+    });
+    assert!(!ran.exists(), "a hook ran");
+    answered("a socket elsewhere", &|r| {
+        let socket = std::os::unix::net::UnixListener::bind(r.join(".git/monitor.sock")).unwrap();
+        std::mem::forget(socket);
+    });
+    let r = two_commits("passes-socket-index");
+    std::fs::remove_file(r.0.join(".git/index")).unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(r.0.join(".git/index")).unwrap();
+    let engine = allowing(&[&r.0]);
+    let failed = call(&engine, &json!({"repo": r.0, "selection": "working_tree"})).unwrap_err();
+    assert_eq!(
+        (failed.code, failed.message.as_str()),
+        (
+            GIT_FAILED,
+            "`git diff` exited with status 128; Git's own words are not repeated to a client: run the command in the repository to see them"
+        ),
+        "a socket at index"
+    );
+    drop(socket);
+    for with_alternates in [false, true] {
+        let store = two_commits(&format!("passes-store-{with_alternates}"));
+        if with_alternates {
+            std::fs::write(
+                store.0.join(".git/objects/info/alternates"),
+                format!("{}\n", store.0.join(".git/objects").display()),
+            )
+            .unwrap();
+        }
+        let r = two_commits(&format!("passes-alternates-{with_alternates}"));
+        std::fs::remove_dir_all(r.0.join(".git/objects")).unwrap();
+        std::os::unix::fs::symlink(store.0.join(".git/objects"), r.0.join(".git/objects")).unwrap();
+        let engine = allowing(&[&r.0]);
+        let refused =
+            call(&engine, &json!({"repo": r.0, "selection": "working_tree"})).unwrap_err();
+        assert_eq!(
+            refused.message,
+            link_refusal(&r.0),
+            "with alternates in the store outside: {with_alternates}"
+        );
+    }
 }
 
 /// A repository outside every root whose last commit adds `secret.txt` holding `marker`.

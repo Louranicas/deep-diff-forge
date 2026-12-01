@@ -760,11 +760,11 @@ pub fn repository_dirs(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Indirection {
     /// The working tree's `.git`, or an entry under the Git directory or the common directory,
-    /// is a symbolic link or a special file (a FIFO, a device): the layout `git-new-workdir`
+    /// is a symbolic link, a FIFO or a device: the layout `git-new-workdir`
     /// makes, and one that sends Git to another repository's objects, refs or index.
     Link,
     /// The repository keeps its refs in a storage the look does not know (a `reftable`
-    /// directory), so what Git reads for them is not looked at.
+    /// directory holding Git's `tables.list`), so what Git reads for them is not looked at.
     RefStorage,
     /// The directories hold more entries than [`LOOK_ENTRIES`] or are deeper than
     /// [`LOOK_DEPTH`], an entry could not be read, or the time limit ran out.
@@ -780,17 +780,21 @@ pub const LOOK_DEPTH: usize = 24;
 /// Look, by `lstat` and never through a link, at what Git reads of a repository before it reads
 /// content: the working tree's `.git` (a directory or a file, never a link), and every entry
 /// under the Git directory and the common directory, each a directory, a regular file or a
-/// socket (no symbolic link, FIFO or device). A `reftable` directory refuses the repository: its
-/// storage is not looked into. Within [`LOOK_ENTRIES`], [`LOOK_DEPTH`] and the options' time
-/// limit; past one of them the repository is refused, never passed (lane C2 of 0.11.2, C2.1:
+/// socket (no symbolic link, FIFO or device; `hooks` directly under a Git directory is passed
+/// whatever stands there, since no DDF Git call runs a hook). A `reftable` directory with Git's
+/// `tables.list` refuses the repository: its storage is not looked into. Within
+/// [`LOOK_ENTRIES`], [`LOOK_DEPTH`] and the options' time limit, the deadline checked on entry,
+/// every 1,024 entries and before the answer (one file-system call can outlast it); past one of
+/// them the repository is refused, never passed (lane C2 of 0.11.2, C2.1:
 /// `objects` and `refs` linked to a repository outside the allowed roots put its history in a
 /// `review.change` answer).
 ///
 /// What this closes is the enumerated static layouts. It is a look followed by a use: an entry
 /// replaced after it is read by Git; a hard link is a regular file of the directory; and Git
 /// reads files the repository's configuration names elsewhere (`include.path`,
-/// `core.attributesFile`, `core.excludesFile`, `diff.orderFile`). `SECURITY.md`'s threat table
-/// states them (L2a, L2c, L3b).
+/// `core.attributesFile`, `core.excludesFile`, `diff.orderFile`). A checked-out submodule's
+/// own Git directory is not looked at. `SECURITY.md`'s threat table states them (L2a, L2b, L2c,
+/// L3b).
 ///
 /// # Errors
 /// [`Indirection`], why the repository is refused.
@@ -810,6 +814,13 @@ fn look_within(
     entries: usize,
     depth: usize,
 ) -> Result<(), Indirection> {
+    // (the deadline is checked here, every 1,024 entries and before the answer: a look refuses
+    // at a checkpoint past its deadline; one file-system call can itself outlast it. Review of
+    // C2 part one, Astra M3)
+    let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
+    if passed() {
+        return Err(Indirection::Unlooked);
+    }
     match std::fs::symlink_metadata(dirs.top.join(".git")) {
         Ok(found) if found.is_dir() || found.is_file() => {}
         Ok(_) => return Err(Indirection::Link),
@@ -824,8 +835,11 @@ fn look_within(
     } else {
         vec![&dirs.git_dir, &dirs.common_dir]
     };
+    // Git's reftable backend keeps its tables in a directory `reftable` with a `tables.list`;
+    // a regular file or an empty directory of that name is an entry like any other (review of
+    // C2 part one, Astra M1: a regular file named `reftable` refused a files-backend repository)
     for dir in &looked {
-        if std::fs::symlink_metadata(dir.join("reftable")).is_ok() {
+        if std::fs::symlink_metadata(dir.join("reftable/tables.list")).is_ok() {
             return Err(Indirection::RefStorage);
         }
     }
@@ -836,6 +850,9 @@ fn look_within(
     };
     for dir in looked {
         look.dir(dir, 0)?;
+    }
+    if passed() {
+        return Err(Indirection::Unlooked);
     }
     Ok(())
 }
@@ -854,6 +871,13 @@ impl Look {
         }
         for entry in std::fs::read_dir(dir).map_err(|_| Indirection::Unlooked)? {
             let entry = entry.map_err(|_| Indirection::Unlooked)?;
+            // `hooks` directly under a Git directory, whatever stands there: every DDF Git call
+            // runs with `core.hooksPath=/dev/null`, so Git reads nothing there (measured: a link
+            // there leading outside the roots gave no outside byte and ran no hook on 0.11.1,
+            // the base and part one; review of C2 part one, C2-CL-L2). Nothing else is passed.
+            if depth == 0 && entry.file_name() == "hooks" {
+                continue;
+            }
             self.left = self.left.checked_sub(1).ok_or(Indirection::Unlooked)?;
             // (the clock is read once every 1,024 entries; `deadline_after` is its one door)
             if self.left.is_multiple_of(1024)
@@ -1696,8 +1720,46 @@ mod runner_tests {
         std::fs::create_dir(dirs.git_dir.join("reftable")).unwrap();
         assert_eq!(
             look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            Ok(()),
+            "an empty directory named reftable was taken for the ref storage"
+        );
+        std::fs::write(dirs.git_dir.join("reftable/tables.list"), "").unwrap();
+        assert_eq!(
+            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
             Err(Indirection::RefStorage),
             "a reftable repository was passed"
+        );
+    }
+
+    /// Review of C2 part one, Astra M3 (ruling 1 row 9): a look past its deadline refuses
+    /// whatever the number of entries; it was read only every 1,024 entries, and a small Git
+    /// directory with an expired deadline was passed. `hooks` directly under a Git directory is
+    /// passed whatever stands there (row 7), and only there.
+    #[test]
+    fn a_look_past_its_deadline_refuses_however_small_and_hooks_are_passed() {
+        let (_dir, dirs) = layout("deadline");
+        let spent = deadline_after(std::time::Duration::ZERO);
+        assert_eq!(
+            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            Ok(()),
+            "(control)"
+        );
+        assert_eq!(
+            look_within(&dirs, spent, LOOK_ENTRIES, 4),
+            Err(Indirection::Unlooked),
+            "a small look past its deadline was passed"
+        );
+        std::os::unix::fs::symlink("/", dirs.git_dir.join("hooks")).unwrap();
+        assert_eq!(
+            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            Ok(()),
+            "a link at hooks was refused"
+        );
+        std::os::unix::fs::symlink("/", dirs.git_dir.join("refs/hooks")).unwrap();
+        assert_eq!(
+            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            Err(Indirection::Link),
+            "a link named hooks deeper down was passed"
         );
     }
 

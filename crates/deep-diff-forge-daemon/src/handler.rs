@@ -1076,7 +1076,7 @@ fn acquire_change(
         ),
         // (one fixed sentence each, naming no path but the one sent: lane C2 of 0.11.2, C2.1)
         Foreign::Inside(deep_diff_forge_patch::Indirection::Link) => RpcError::invalid_params(format!(
-            "repo {sent}: the repository's Git directory holds a symbolic link or a special file where Git reads its data (as `git-new-workdir` makes), which this server does not follow"
+            "repo {sent}: the repository's Git directory holds a symbolic link, a FIFO or a device where Git reads its data (as `git-new-workdir` makes), which this server does not follow"
         )),
         Foreign::Inside(deep_diff_forge_patch::Indirection::RefStorage) => {
             RpcError::invalid_params(format!(
@@ -1195,7 +1195,7 @@ enum Foreign {
 /// `.git` file or a link in it points outside the roots (MCP security assessment of 2026-12-01,
 /// F2). Then, before the first Git command that reads content, the enumerated static layouts in
 /// which a path of the repository sends Git out of those directories are refused
-/// ([`deep_diff_forge_patch::look_inside`]: links and special files under them, a `.git` that is
+/// ([`deep_diff_forge_patch::look_inside`]: links, FIFOs and devices under them, a `.git` that is
 /// a link, an unknown ref storage; lane C2 of 0.11.2, C2.1: `objects` and `refs` linked to a
 /// repository outside the roots put its history in the answer). A look followed by a use: what
 /// a writer under the root changes after it is read (`SECURITY.md`'s threat table, L3b).
@@ -1225,10 +1225,15 @@ fn refuse_foreign_git_dirs(
             return Err(Foreign::Outside(what));
         }
     }
+    // The look comes first: an `objects` that is a link would have the alternates' answer
+    // depend on a file outside the roots (review of C2 part one, C2-CL-L1). (`has_alternates`
+    // was taken by `repository_dirs` with one `stat` through such a link; no answer uses it
+    // before the look.)
+    deep_diff_forge_patch::look_inside(&dirs, options).map_err(Foreign::Inside)?;
     if dirs.has_alternates {
         return Err(Foreign::Borrows);
     }
-    deep_diff_forge_patch::look_inside(&dirs, options).map_err(Foreign::Inside)
+    Ok(())
 }
 
 /// The acquisition options of `review.change`: the shorter Git time limit, and untracked files
