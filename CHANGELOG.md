@@ -137,6 +137,20 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   128 (Git's words are not repeated here: run the command in the repository to see them)"). The
   reasons that put Git's words first so that a cut kept them now put the failing command first.
 
+- **`review_change` refuses a repository whose Git directory holds a link or a special file**
+  (lane C2, C2.1). A repository under an allowed root whose `.git/objects`
+  and `.git/refs` were links to a repository outside the roots was answered with that
+  repository's history, for a range and a working-tree selection (measured on 0.11.1). Before the
+  first Git command that reads content, the server now looks at the repository's directories by
+  `lstat`, following no link, and refuses a symbolic link, a FIFO or a device anywhere under the
+  Git directory and the common directory, a `.git` that is a link, and a `reftable` ref storage,
+  each with one sentence that names only the path as sent; a look past 250,000 entries, 24
+  levels or the time limit refuses too. **Changed from 0.11.1:** a `git-new-workdir` checkout is
+  refused, also when every link leads under the root, and so is a repository that keeps its refs
+  in a `reftable`. Still open, and stated (`SECURITY.md`, threat table): a hard link, a path
+  replaced after the look, files the repository's configuration names outside the roots, and
+  layouts the look does not enumerate.
+
 ### Documentation
 
 - **`SECURITY.md` has one table of deployments and adversaries** ("Scope and trust boundaries"):

@@ -193,7 +193,7 @@ by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
 | Row | Deployment and adversary | Static or concurrent | May read | May execute | May write | Words returned | Authority | Ways out |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A patch's author; the tools that take a patch (the CLI's patch input, `review_patch`, `rank_patch`, `review_outline`, `review_hunks`, `diagnose_patch`, `verify_findings`, and the socket's and `rpc`'s patch methods) | static | the patch only; no repository and no file it names | nothing | nothing | its paths and lines, escaped for a terminal and in JSON; the text reaches a model as data | the gate flags (`--require-*`) and the judge decide; a review is evidence | defects |
-| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a) and what links inside its Git directory lead to, whose bytes were in an answer (L2b); a hard link under the root (L2c) | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data (L2d); through a linked index, a file outside the root (L2b) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d |
+| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c) | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d |
 | 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
 | 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
 | 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
@@ -210,10 +210,14 @@ Stated limits by row:
 - **L2a** (row 2): files the repository's configuration names outside the root (`include.path`,
   `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are
   not in an answer, and they can influence it. Open until Git is confined.
-- **L2b** (row 2): a path the repository controls inside its Git directory can send Git out of
-  the root: `objects` and `refs` as links to a repository outside it put that repository's
-  history in the answer of a range and of a working-tree selection (measured on 0.11.1), and an
-  `index` that is a link has a working-tree read refresh the file it leads to (measured).
+- **L2b** (row 2): the static look refuses a link or a special file under the Git directory and
+  the common directory, a `.git` that is a link, and a `reftable` (the enumerated layouts;
+  "Repository reads are opt-in", below). Before it, the server's first Git process reads the
+  repository's control files (`.git`, `HEAD`, `commondir`, `config` with its includes,
+  `config.worktree`) through such a link; its answer is three directories, each checked. Layouts
+  the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs`
+  as links to a repository outside the root put its history in a range and a working-tree answer,
+  and an `index` that is a link had a working-tree read refresh the file outside (measured).
 - **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a
   file that also has a name outside the roots is read (measured).
 - **L2d** (row 2): a working-tree read can have Git refresh the cached stat data of the
@@ -1408,6 +1412,17 @@ says when it closed:
   under a root the operator named with `--allow-repo`, and so must its Git directory and common
   directory (a `.git` file cannot point outside); a repository whose object store borrows
   another's (`objects/info/alternates`) is refused. Without a root they read none.
+  Since 0.11.2, before the first Git command that reads content, the server looks at the
+  repository's directories by `lstat`, following no link: the working tree's `.git` must be a
+  directory or a file, and every entry under the Git directory and the common directory a
+  directory, a regular file or a socket. A symbolic link or a special file there (as
+  `git-new-workdir` makes, also when every link leads under the root), and a `reftable` ref
+  storage, refuse the repository with one sentence that names only the path as sent; so does a
+  look past 250,000 entries, 24 levels or the Git time limit (`look_inside`, tests
+  `links_inside_the_git_directory_to_another_repository_are_refused`,
+  `each_link_or_special_file_git_reads_is_refused`). These are the layouts enumerated (threat
+  table, L2b): a hard link (L2c), a path replaced after the look (L3b), files the configuration
+  names outside the root (L2a) and layouts not enumerated stay open until Git is confined.
   A `repo` that does not resolve to a path under a root gets one answer whatever the cause,
   naming only the path as sent, and a repository refused for a directory Git resolved outside the
   roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1

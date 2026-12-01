@@ -756,6 +756,134 @@ pub fn repository_dirs(
     })
 }
 
+/// Why [`look_inside`] refuses a repository (lane C2 of 0.11.2, C2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Indirection {
+    /// The working tree's `.git`, or an entry under the Git directory or the common directory,
+    /// is a symbolic link or a special file (a FIFO, a device): the layout `git-new-workdir`
+    /// makes, and one that sends Git to another repository's objects, refs or index.
+    Link,
+    /// The repository keeps its refs in a storage the look does not know (a `reftable`
+    /// directory), so what Git reads for them is not looked at.
+    RefStorage,
+    /// The directories hold more entries than [`LOOK_ENTRIES`] or are deeper than
+    /// [`LOOK_DEPTH`], an entry could not be read, or the time limit ran out.
+    Unlooked,
+}
+
+/// The most entries [`look_inside`] looks at; a repository with more is refused.
+pub const LOOK_ENTRIES: usize = 250_000;
+/// The deepest directory under a Git directory that [`look_inside`] goes into; a deeper one
+/// refuses the repository.
+pub const LOOK_DEPTH: usize = 24;
+
+/// Look, by `lstat` and never through a link, at what Git reads of a repository before it reads
+/// content: the working tree's `.git` (a directory or a file, never a link), and every entry
+/// under the Git directory and the common directory, each a directory, a regular file or a
+/// socket (no symbolic link, FIFO or device). A `reftable` directory refuses the repository: its
+/// storage is not looked into. Within [`LOOK_ENTRIES`], [`LOOK_DEPTH`] and the options' time
+/// limit; past one of them the repository is refused, never passed (lane C2 of 0.11.2, C2.1:
+/// `objects` and `refs` linked to a repository outside the allowed roots put its history in a
+/// `review.change` answer).
+///
+/// What this closes is the enumerated static layouts. It is a look followed by a use: an entry
+/// replaced after it is read by Git; a hard link is a regular file of the directory; and Git
+/// reads files the repository's configuration names elsewhere (`include.path`,
+/// `core.attributesFile`, `core.excludesFile`, `diff.orderFile`). `SECURITY.md`'s threat table
+/// states them (L2a, L2c, L3b).
+///
+/// # Errors
+/// [`Indirection`], why the repository is refused.
+pub fn look_inside(dirs: &RepositoryDirs, options: &GitAcquireOptions) -> Result<(), Indirection> {
+    look_within(
+        dirs,
+        deadline_after(options.time_limit),
+        LOOK_ENTRIES,
+        LOOK_DEPTH,
+    )
+}
+
+/// [`look_inside`] with its bounds given.
+fn look_within(
+    dirs: &RepositoryDirs,
+    deadline: std::time::Instant,
+    entries: usize,
+    depth: usize,
+) -> Result<(), Indirection> {
+    match std::fs::symlink_metadata(dirs.top.join(".git")) {
+        Ok(found) if found.is_dir() || found.is_file() => {}
+        Ok(_) => return Err(Indirection::Link),
+        // (a work tree another Git directory names through `core.worktree` has no `.git`)
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Indirection::Unlooked),
+    }
+    let looked: Vec<&Path> = if dirs.git_dir.starts_with(&dirs.common_dir) {
+        vec![&dirs.common_dir]
+    } else if dirs.common_dir.starts_with(&dirs.git_dir) {
+        vec![&dirs.git_dir]
+    } else {
+        vec![&dirs.git_dir, &dirs.common_dir]
+    };
+    for dir in &looked {
+        if std::fs::symlink_metadata(dir.join("reftable")).is_ok() {
+            return Err(Indirection::RefStorage);
+        }
+    }
+    let mut look = Look {
+        left: entries,
+        deepest: depth,
+        deadline,
+    };
+    for dir in looked {
+        look.dir(dir, 0)?;
+    }
+    Ok(())
+}
+
+/// What is left of [`look_within`]'s bounds.
+struct Look {
+    left: usize,
+    deepest: usize,
+    deadline: std::time::Instant,
+}
+
+impl Look {
+    fn dir(&mut self, dir: &Path, depth: usize) -> Result<(), Indirection> {
+        if depth > self.deepest {
+            return Err(Indirection::Unlooked);
+        }
+        for entry in std::fs::read_dir(dir).map_err(|_| Indirection::Unlooked)? {
+            let entry = entry.map_err(|_| Indirection::Unlooked)?;
+            self.left = self.left.checked_sub(1).ok_or(Indirection::Unlooked)?;
+            // (the clock is read once every 1,024 entries; `deadline_after` is its one door)
+            if self.left % 1024 == 0 && deadline_after(std::time::Duration::ZERO) >= self.deadline {
+                return Err(Indirection::Unlooked);
+            }
+            // `DirEntry::file_type` does not follow a link
+            let kind = entry.file_type().map_err(|_| Indirection::Unlooked)?;
+            if kind.is_dir() {
+                self.dir(&entry.path(), depth + 1)?;
+            } else if !kind.is_file() && !is_socket(kind) {
+                return Err(Indirection::Link);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A socket cannot be opened as a file, so Git reads nothing through one (fsmonitor's, where a
+/// daemon runs; `core.fsmonitor` is off for every DDF Git call).
+#[cfg(unix)]
+fn is_socket(kind: std::fs::FileType) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    kind.is_socket()
+}
+
+#[cfg(not(unix))]
+fn is_socket(_: std::fs::FileType) -> bool {
+    false
+}
+
 /// Acquire `selection` from the repository containing `repo`.
 ///
 /// DDF writes nothing: no `git add -N`, no hooks, no external diff drivers. Git itself, for a
@@ -1480,6 +1608,91 @@ mod runner_tests {
             ..GitAcquireOptions::default()
         };
         (dir, options)
+    }
+
+    /// Directories laid out as a Git directory for [`look_within`]: `.git` under a top level,
+    /// with `objects/ab` and `refs/heads/main`.
+    fn layout(name: &str) -> (Scratch, RepositoryDirs) {
+        let dir = Scratch::new(&format!("look-{name}"));
+        let top = dir.path().to_path_buf();
+        let git = top.join(".git");
+        std::fs::create_dir_all(git.join("objects/ab")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git.join("refs/heads/main"), "0".repeat(40)).unwrap();
+        let dirs = RepositoryDirs {
+            top,
+            git_dir: git.clone(),
+            common_dir: git,
+            has_alternates: false,
+        };
+        (dir, dirs)
+    }
+
+    fn ample() -> std::time::Instant {
+        deadline_after(std::time::Duration::from_secs(60))
+    }
+
+    /// Lane C2 of 0.11.2, C2.1: the look is bounded by entries, depth and time, and a Git
+    /// directory past a bound is refused, never passed; a socket is passed (Git cannot read
+    /// through one), a FIFO and a link are refused wherever they stand, and a `reftable`
+    /// directory is refused by its own cause.
+    #[test]
+    fn the_look_is_bounded_and_refuses_what_it_does_not_look_through() {
+        let (_dir, dirs) = layout("bounds");
+        // the layout has 7 entries (HEAD, objects, objects/ab, refs, refs/heads, …/main, and the
+        // socket below)
+        let socket =
+            std::os::unix::net::UnixListener::bind(dirs.git_dir.join("fsmonitor.ipc")).unwrap();
+        assert_eq!(look_within(&dirs, ample(), 7, 4), Ok(()), "(control)");
+        assert_eq!(
+            look_within(&dirs, ample(), 5, 4),
+            Err(Indirection::Unlooked),
+            "more entries than the look takes were passed"
+        );
+        assert_eq!(
+            look_within(&dirs, ample(), 7, 1),
+            Err(Indirection::Unlooked),
+            "a directory deeper than the look goes was passed"
+        );
+        let spent = deadline_after(std::time::Duration::ZERO);
+        let many = dirs.git_dir.join("objects/ab");
+        for n in 0..2048 {
+            std::fs::write(many.join(format!("{n:038x}")), "").unwrap();
+        }
+        assert_eq!(
+            look_within(&dirs, spent, LOOK_ENTRIES, 4),
+            Err(Indirection::Unlooked),
+            "a look past its time was passed"
+        );
+        assert_eq!(look_within(&dirs, ample(), LOOK_ENTRIES, 4), Ok(()));
+        drop(socket);
+        let fifo = many.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|done| done.success())
+        );
+        assert_eq!(
+            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            Err(Indirection::Link),
+            "a FIFO deep in the objects was passed"
+        );
+        std::fs::remove_file(&fifo).unwrap();
+        std::os::unix::fs::symlink("/", many.join("deep-link")).unwrap();
+        assert_eq!(
+            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            Err(Indirection::Link),
+            "a link deep in the objects was passed"
+        );
+        std::fs::remove_file(many.join("deep-link")).unwrap();
+        std::fs::create_dir(dirs.git_dir.join("reftable")).unwrap();
+        assert_eq!(
+            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            Err(Indirection::RefStorage),
+            "a reftable repository was passed"
+        );
     }
 
     /// Output of exactly the budget is accepted; one byte more is refused.

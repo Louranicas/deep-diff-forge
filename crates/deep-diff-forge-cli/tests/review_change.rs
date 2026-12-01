@@ -485,3 +485,523 @@ fn an_omitted_nested_repository_is_named_in_the_acquisition() {
     let staged = call(&engine, &json!({"repo": r.0, "selection": "staged"})).unwrap();
     assert_eq!(staged["acquisition"]["omitted_untracked"], json!([]));
 }
+
+/// What `review.change` says of a repository whose Git directory holds a link or a special file
+/// where Git reads its data (lane C2 of 0.11.2, C2.1).
+fn link_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: the repository's Git directory holds a symbolic link or a special file where Git reads its data (as `git-new-workdir` makes), which this server does not follow",
+        sent.display()
+    )
+}
+
+/// The three selections, each asked of `repo`.
+fn every_selection(
+    engine: &Engine,
+    repo: &Path,
+) -> Vec<Result<Value, deep_diff_forge_daemon::RpcError>> {
+    [
+        json!({"repo": repo, "selection": "range", "range": "HEAD~1..HEAD"}),
+        json!({"repo": repo, "selection": "working_tree"}),
+        json!({"repo": repo, "selection": "staged"}),
+    ]
+    .iter()
+    .map(|params| call(engine, params))
+    .collect()
+}
+
+/// A repository with two commits, a working change and a staged change.
+fn two_commits(name: &str) -> Dir {
+    let r = repo(name);
+    git(&r.0, &["commit", "-qm", "second"]);
+    std::fs::write(r.0.join("src/lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+    std::fs::write(r.0.join("sub/x.txt"), "x\ny\n").unwrap();
+    git(&r.0, &["add", "sub/x.txt"]);
+    r
+}
+
+/// Move `rel` of the Git directory `git_dir` to `outside` and put a symbolic link to it in its
+/// place: Git, which follows the link, reads the entry from outside the root.
+fn move_out(git_dir: &Path, rel: &str, outside: &Path) -> PathBuf {
+    let there = outside.join(rel.replace('/', "_"));
+    std::fs::rename(git_dir.join(rel), &there).unwrap();
+    std::os::unix::fs::symlink(&there, git_dir.join(rel)).unwrap();
+    there
+}
+
+/// The one file directly under `dir` whose name ends with `suffix`.
+fn the_file(dir: &Path, suffix: &str) -> String {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with(suffix))
+        .unwrap_or_else(|| panic!("no *{suffix} in {}", dir.display()))
+}
+
+/// Lane C2 of 0.11.2, C2.1 (measured on 0.11.1 and C1's build: the outside history in the answer
+/// of a range and of a working-tree selection). A repository under the root whose `.git/objects`,
+/// `.git/refs` and `.git/packed-refs` are links to a repository outside it is refused for every
+/// selection, with one sentence that names no path but the one sent; the same repository
+/// without the links is answered for every selection (the control).
+#[test]
+fn links_inside_the_git_directory_to_another_repository_are_refused() {
+    let (inside, outside) = (two_commits("sd1-in"), two_commits("sd1-out"));
+    let marker = "SD1_SECRET_IN_OUTSIDE_HISTORY";
+    std::fs::write(outside.0.join("secret.txt"), format!("{marker}\n")).unwrap();
+    git(&outside.0, &["add", "secret.txt"]);
+    git(&outside.0, &["commit", "-qm", marker]);
+    git(&outside.0, &["pack-refs", "--all"]);
+    let engine = allowing(&[&inside.0]);
+    for (n, answer) in every_selection(&engine, &inside.0).into_iter().enumerate() {
+        answer.unwrap_or_else(|e| panic!("(control) selection {n} was refused: {}", e.message));
+    }
+    let git_dir = inside.0.join(".git");
+    for rel in ["objects", "refs"] {
+        std::fs::remove_dir_all(git_dir.join(rel)).unwrap();
+        std::os::unix::fs::symlink(outside.0.join(".git").join(rel), git_dir.join(rel)).unwrap();
+    }
+    let _ = std::fs::remove_file(git_dir.join("packed-refs"));
+    std::os::unix::fs::symlink(
+        outside.0.join(".git/packed-refs"),
+        git_dir.join("packed-refs"),
+    )
+    .unwrap();
+    for (n, answer) in every_selection(&engine, &inside.0).into_iter().enumerate() {
+        let refused = answer.err().unwrap_or_else(|| {
+            panic!("selection {n}: links inside the Git directory were followed and answered")
+        });
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (INVALID_PARAMS, link_refusal(&inside.0).as_str()),
+            "selection {n}"
+        );
+        assert!(!refused.message.contains(marker));
+    }
+}
+
+/// Lane C2 of 0.11.2, C2.1, the members of the adversary's pre-brief: each entry Git reads under
+/// the Git directory or the common directory, made a link to the entry moved outside the root
+/// (top-level files, a single loose object, a pack and its index, the commit-graph, the
+/// multi-pack index, a nested loose ref, a leaf under `logs/`, `info/attributes` and
+/// `info/exclude`, a linked tree's `commondir`, `gitdir` and `index`), a FIFO in place of the
+/// index, and the working tree's `.git` as a link to a `gitfile`: each is refused for every
+/// selection, with the one sentence, and the control of each (the same layout before the change)
+/// is answered. An index that is a link is written through by a working-tree read of a
+/// stat-dirty file (measured on the base): refused, the file it leads to is not changed. `HEAD` as
+/// a link outside is refused by Git itself (its discovery fails), with the discovery sentence.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture per member, each with its control, in the pre-brief's order"
+)]
+fn each_link_or_special_file_git_reads_is_refused() {
+    let lone = Scratch::new("look-outside");
+    let outside = std::fs::canonicalize(lone.path()).unwrap();
+    let mut n = 0;
+    let mut member = |what: &str, layout: &dyn Fn(&Dir, &Path)| {
+        n += 1;
+        let r = two_commits(&format!("look-{n}"));
+        let engine = allowing(&[&r.0]);
+        for answer in every_selection(&engine, &r.0) {
+            answer.unwrap_or_else(|e| panic!("(control) {what}: {}", e.message));
+        }
+        let away = outside.join(n.to_string());
+        std::fs::create_dir(&away).unwrap();
+        layout(&r, &away);
+        for (s, answer) in every_selection(&engine, &r.0).into_iter().enumerate() {
+            let refused = answer
+                .err()
+                .unwrap_or_else(|| panic!("{what}: selection {s} was answered through the link"));
+            assert_eq!(
+                (refused.code, refused.message.clone()),
+                (INVALID_PARAMS, link_refusal(&r.0)),
+                "{what}: selection {s}"
+            );
+        }
+    };
+    for rel in [
+        "packed-refs",
+        "config",
+        "shallow",
+        "logs/HEAD",
+        "info/exclude",
+    ] {
+        member(rel, &|r, away| {
+            let git_dir = r.0.join(".git");
+            if rel == "packed-refs" {
+                git(&r.0, &["pack-refs", "--all"]);
+            }
+            if rel == "shallow" {
+                std::fs::write(git_dir.join("shallow"), "").unwrap();
+            }
+            if rel == "info/exclude" && !git_dir.join(rel).exists() {
+                std::fs::create_dir_all(git_dir.join("info")).unwrap();
+                std::fs::write(git_dir.join(rel), "").unwrap();
+            }
+            move_out(&git_dir, rel, away);
+        });
+    }
+    member("info/attributes", &|r, away| {
+        let there = away.join("attributes");
+        std::fs::write(&there, "*.rs -diff\n").unwrap();
+        std::fs::create_dir_all(r.0.join(".git/info")).unwrap();
+        std::os::unix::fs::symlink(&there, r.0.join(".git/info/attributes")).unwrap();
+    });
+    member(
+        "index, a working-tree read over a stat-dirty file",
+        &|r, away| {
+            let there = move_out(&r.0.join(".git"), "index", away);
+            let before = std::fs::read(&there).unwrap();
+            // (`sub/x.txt` is staged as it is: stat-dirty, its content the index's)
+            let file = std::fs::File::options()
+                .write(true)
+                .open(r.0.join("sub/x.txt"))
+                .unwrap();
+            file.set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+            )
+            .unwrap();
+            let engine = allowing(&[&r.0]);
+            let _ = call(&engine, &json!({"repo": r.0, "selection": "working_tree"}));
+            assert_eq!(
+                std::fs::read(&there).unwrap(),
+                before,
+                "a working-tree read wrote the index outside the root through its link"
+            );
+        },
+    );
+    member("a FIFO in place of the index", &|r, _| {
+        let index = r.0.join(".git/index");
+        std::fs::remove_file(&index).unwrap();
+        let made = Command::new("mkfifo").arg(&index).status().unwrap();
+        assert!(made.success());
+    });
+    member("a loose object", &|r, away| {
+        let blob = String::from_utf8(
+            Command::new("git")
+                .current_dir(&r.0)
+                .args(["rev-parse", "HEAD:src/lib.rs"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let blob = blob.trim();
+        move_out(
+            &r.0.join(".git"),
+            &format!("objects/{}/{}", &blob[..2], &blob[2..]),
+            away,
+        );
+    });
+    for suffix in [".pack", ".idx"] {
+        member(suffix, &|r, away| {
+            git(&r.0, &["repack", "-q", "-a", "-d"]);
+            let pack = r.0.join(".git/objects/pack");
+            move_out(
+                &r.0.join(".git"),
+                &format!("objects/pack/{}", the_file(&pack, suffix)),
+                away,
+            );
+        });
+    }
+    member("objects/info/commit-graph", &|r, away| {
+        git(&r.0, &["commit-graph", "write", "--reachable"]);
+        move_out(&r.0.join(".git"), "objects/info/commit-graph", away);
+    });
+    member("objects/pack/multi-pack-index", &|r, away| {
+        git(&r.0, &["repack", "-q", "-a", "-d"]);
+        git(&r.0, &["multi-pack-index", "write"]);
+        move_out(&r.0.join(".git"), "objects/pack/multi-pack-index", away);
+    });
+    member("a nested loose ref", &|r, away| {
+        git(&r.0, &["update-ref", "refs/heads/deep/er", "HEAD"]);
+        move_out(&r.0.join(".git"), "refs/heads/deep/er", away);
+    });
+    member(
+        "the working tree's .git as a link to a gitfile",
+        &|r, away| {
+            let parked = r.0.join("sub/parked.git");
+            std::fs::rename(r.0.join(".git"), &parked).unwrap();
+            let gitfile = away.join("gitfile");
+            std::fs::write(&gitfile, format!("gitdir: {}\n", parked.display())).unwrap();
+            std::os::unix::fs::symlink(&gitfile, r.0.join(".git")).unwrap();
+        },
+    );
+    // a linked working tree under the root: its own records as links
+    let tree_member = |what: &str, rel: &'static str| {
+        let r = two_commits(&format!("look-wt-{rel}"));
+        let tree = r.0.join("sub/wt");
+        git(
+            &r.0,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                tree.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(tree.join("src/lib.rs"), "fn linked() {}\n").unwrap();
+        let engine = allowing(&[&r.0]);
+        let ask = |selection: &str| call(&engine, &json!({"repo": tree, "selection": selection}));
+        ask("working_tree").unwrap_or_else(|e| panic!("(control) {what}: {}", e.message));
+        let admin = r.0.join(".git/worktrees/wt");
+        let away = outside.join(format!("wt-{rel}"));
+        std::fs::create_dir(&away).unwrap();
+        move_out(&admin, rel, &away);
+        for selection in ["working_tree", "staged"] {
+            let refused = ask(selection)
+                .err()
+                .unwrap_or_else(|| panic!("{what}: {selection} was answered through the link"));
+            assert_eq!(refused.message, link_refusal(&tree), "{what}: {selection}");
+        }
+    };
+    tree_member("a linked tree's commondir", "commondir");
+    tree_member("a linked tree's gitdir", "gitdir");
+    tree_member("a linked tree's index", "index");
+    // HEAD: Git itself does not follow a link to a file outside its `refs/`
+    let r = two_commits("look-head");
+    let engine = allowing(&[&r.0]);
+    move_out(&r.0.join(".git"), "HEAD", &outside);
+    let refused = call(&engine, &json!({"repo": r.0, "selection": "staged"})).unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("Git could not name the repository's directories"),
+        "HEAD: {}",
+        refused.message
+    );
+}
+
+/// Lane C2 of 0.11.2, C2.1: the legitimate layouts the look must not refuse are read, each a
+/// positive control (a Git directory made apart with `--separate-git-dir` under the root, a
+/// linked working tree under it, an absorbed submodule); a `git-new-workdir` layout, whose
+/// entries are links, is refused also when every link leads under the root (a compatibility
+/// cut, in the CHANGELOG); a repository that keeps its refs in a `reftable` is refused by its own
+/// sentence.
+#[test]
+fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
+    let root = Scratch::new("look-layouts");
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let engine = allowing(&[&root]);
+    let ask = |repo: &Path, selection: &str| {
+        call(&engine, &json!({"repo": repo, "selection": selection}))
+    };
+    // --separate-git-dir
+    let apart = root.join("apart");
+    std::fs::create_dir(&apart).unwrap();
+    git(
+        &apart,
+        &[
+            "init",
+            "-q",
+            &format!("--separate-git-dir={}", root.join("apart.git").display()),
+        ],
+    );
+    std::fs::write(apart.join("a.txt"), "a\n").unwrap();
+    git(&apart, &["add", "a.txt"]);
+    git(&apart, &["commit", "-qm", "a"]);
+    std::fs::write(apart.join("a.txt"), "a\nb\n").unwrap();
+    for selection in ["working_tree", "staged"] {
+        ask(&apart, selection)
+            .unwrap_or_else(|e| panic!("separate-git-dir {selection}: {}", e.message));
+    }
+    // a linked working tree
+    let main = root.join("main");
+    std::fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    std::fs::write(main.join("m.txt"), "m\n").unwrap();
+    git(&main, &["add", "m.txt"]);
+    git(&main, &["commit", "-qm", "m"]);
+    let linked = root.join("linked");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(linked.join("m.txt"), "m\nlinked\n").unwrap();
+    ask(&linked, "working_tree").unwrap_or_else(|e| panic!("linked tree: {}", e.message));
+    // an absorbed submodule
+    let sup = root.join("super");
+    std::fs::create_dir(&sup).unwrap();
+    git(&sup, &["init", "-q"]);
+    std::fs::write(sup.join("t.txt"), "t\n").unwrap();
+    git(&sup, &["add", "t.txt"]);
+    git(&sup, &["commit", "-qm", "t"]);
+    git(
+        &sup,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            main.to_str().unwrap(),
+            "mod",
+        ],
+    );
+    git(&sup, &["commit", "-qm", "sub"]);
+    assert!(
+        sup.join("mod/.git").is_file(),
+        "the submodule is not absorbed"
+    );
+    std::fs::write(sup.join("mod/m.txt"), "m\nin the submodule\n").unwrap();
+    for repo in [&sup, &sup.join("mod")] {
+        ask(repo, "working_tree").unwrap_or_else(|e| panic!("{}: {}", repo.display(), e.message));
+    }
+    // git-new-workdir: every entry a link to the repository `main`, under the root
+    let workdir = root.join("workdir");
+    std::fs::create_dir_all(workdir.join(".git/logs")).unwrap();
+    for rel in [
+        "config",
+        "refs",
+        "objects",
+        "info",
+        "hooks",
+        "packed-refs",
+        "logs/refs",
+    ] {
+        if main.join(".git").join(rel).exists() {
+            std::os::unix::fs::symlink(main.join(".git").join(rel), workdir.join(".git").join(rel))
+                .unwrap();
+        }
+    }
+    std::fs::copy(main.join(".git/HEAD"), workdir.join(".git/HEAD")).unwrap();
+    git(&workdir, &["checkout", "-q", "-f", "HEAD"]);
+    let refused = ask(&workdir, "working_tree").unwrap_err();
+    assert_eq!(refused.message, link_refusal(&workdir), "git-new-workdir");
+    // reftable
+    let table = root.join("table");
+    std::fs::create_dir(&table).unwrap();
+    git(&table, &["init", "-q", "--ref-format=reftable"]);
+    std::fs::write(table.join("r.txt"), "r\n").unwrap();
+    git(&table, &["add", "r.txt"]);
+    git(&table, &["commit", "-qm", "r"]);
+    let refused = ask(&table, "working_tree").unwrap_err();
+    assert_eq!(
+        refused.message,
+        format!(
+            "repo {}: the repository keeps its refs in a storage this server does not look into (reftable)",
+            table.display()
+        )
+    );
+}
+
+/// Lane C2 of 0.11.2, the limits the look states, each shown to hold as written: a pack hard
+/// linked from outside the root is read (a file under the root is in scope by its name there:
+/// threat table L2c), and a path replaced by a link after the look is read (L3b; a `git` first in
+/// `PATH` swaps the repository for a link to one outside the root when the acquisition's first
+/// Git command has answered, as Vesper's M2 schedules it). Controls: the hard-linked pack's
+/// commit is in the answer only through it, and without the swap the inside change is answered.
+#[test]
+fn a_hard_link_and_a_path_replaced_after_the_look_are_read_as_stated() {
+    use std::io::Write as _;
+    let (inside, outside) = (two_commits("limit-in"), two_commits("limit-out"));
+    let marker = "LIMIT_MARKER_OUTSIDE_6602";
+    std::fs::write(outside.0.join("secret.txt"), format!("{marker}\n")).unwrap();
+    git(&outside.0, &["add", "secret.txt"]);
+    git(&outside.0, &["commit", "-qm", marker]);
+    git(&outside.0, &["repack", "-q", "-a", "-d"]);
+    let packs = outside.0.join(".git/objects/pack");
+    for entry in std::fs::read_dir(&packs).unwrap().filter_map(Result::ok) {
+        std::fs::hard_link(
+            entry.path(),
+            inside.0.join(".git/objects/pack").join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    let tip = String::from_utf8(
+        Command::new("git")
+            .current_dir(&outside.0)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let engine = allowing(&[&inside.0]);
+    let answer = call(
+        &engine,
+        &json!({"repo": inside.0, "selection": "range", "range": format!("{}~1..{}", tip.trim(), tip.trim()), "view": "hunks"}),
+    )
+    .unwrap_or_else(|e| panic!("a hard-linked pack was refused: {}", e.message));
+    assert!(
+        answer.to_string().contains(marker),
+        "the hard-linked pack's commit was not read"
+    );
+
+    let swapped = two_commits("limit-swap");
+    std::fs::write(swapped.0.join("src/lib.rs"), "fn inside_only() {}\n").unwrap();
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let bin = Scratch::new("limit-git");
+    let parked = swapped.0.with_extension("parked");
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n[ -n \"$SWAP\" ] && case \" $* \" in\n  *\" rev-parse --show-toplevel \") {real} \"$@\"; rc=$?; mv {inside} {parked} && ln -s {outside} {inside}; exit $rc;;\n  *\" --no-index \"*|*\" --text \"*) ;;\n  *\" diff \"*\"--raw\"*) {real} \"$@\"; rc=$?; rm {inside} && mv {parked} {inside}; exit $rc;;\nesac\nexec {real} \"$@\"\n",
+            real = real.trim(),
+            inside = swapped.0.display(),
+            parked = parked.display(),
+            outside = outside.0.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let root = swapped.0.to_str().unwrap();
+    let serve = |swap: bool| -> String {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .args(["mcp", "--allow-repo", root])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("SWAP", if swap { "1" } else { "" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for line in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": {"repo": root, "selection": "range", "range": "HEAD~1..HEAD", "view": "hunks"}}}),
+        ] {
+            writeln!(input, "{line}").unwrap();
+        }
+        drop(input);
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let control = serve(false);
+    assert!(
+        !control.contains(marker) && control.contains("\"isError\":false"),
+        "(control) {control}"
+    );
+    let raced = serve(true);
+    assert!(
+        raced.contains(marker),
+        "a path replaced after the look was not read: the limit L3b no longer holds as stated, so the threat table must say so: {raced}"
+    );
+}
