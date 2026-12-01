@@ -465,9 +465,9 @@ flowchart LR
   closed. Work on a socket request stops at its client's 30 s read deadline
   (`deadline.rs`), checked between stages, so a client that has given up does not
   hold a worker and admission weight past that deadline. A client that disconnects does not end
-  its request's work: it runs until it is done or that deadline passes (measured: a 16 MiB
+  its request's work: it runs until it is done or that deadline passes (measured: a 16 MB
   `diff.compute` whose client closed right after sending took 1.5 s of the daemon's CPU after
-  the close and was counted as served).
+  the close).
 - Sessions are LRU-bounded to 64 (`MAX_SESSIONS`) and their aggregate retained
   payload is capped at 128 MiB (`MAX_RETAINED_SESSION_BYTES`, `handler.rs`). The retained size
   counts a session's text, not the body of a binary patch, so sessions of binary patches hold
