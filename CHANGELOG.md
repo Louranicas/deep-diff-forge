@@ -212,7 +212,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `.gitmodules` names them: a repository added with `git add` and no `.gitmodules`, one nested
   inside a declared submodule, and one beside a `.gitmodules` that does not name it had their
   filters run at a start, a stop, `agent check` and `agent doctor --gate` (measured on 0.11.1
-  and the lane's first build). A filter the owner's configuration defines runs, unless the
+  and the lane's first build). The submodules whose filters are switched off are the index's
+  gitlinks at any stage, so an unmerged one too: on 0.11.1, and until part one's closing, an
+  unmerged gitlink's filter ran once at a start, a stop, `agent check` and `agent doctor --gate`
+  (measured). A filter the owner's configuration defines runs, unless the
   repository's configuration (or a file it includes) carries any key of the same driver name:
   then that driver is switched off whole for these calls (measured: a repository's
   `filter.NAME.description` alone switches off the owner's `filter.NAME.clean`; so since lane
