@@ -1157,8 +1157,11 @@ fn a_submodule_git_directory_under_hooks_is_walked() {
         }
         std::fs::copy(outside.0.join(".git/HEAD"), git_dir.join("HEAD")).unwrap();
         let _ = std::fs::remove_file(git_dir.join("packed-refs"));
-        std::os::unix::fs::symlink(outside.0.join(".git/packed-refs"), git_dir.join("packed-refs"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.0.join(".git/packed-refs"),
+            git_dir.join("packed-refs"),
+        )
+        .unwrap();
     };
     let ask = |engine: &Engine, repo: &Path, selection: &str| {
         let mut params = json!({"repo": repo, "selection": selection, "view": "hunks"});
@@ -1185,10 +1188,17 @@ fn a_submodule_git_directory_under_hooks_is_walked() {
                 let error = answer.err().unwrap_or_else(|| {
                     panic!("Vesper's form, {selection}: a submodule Git directory under hooks was answered")
                 });
-                assert_eq!(error.message, link_refusal(&sup.0), "Vesper's form, {selection}");
+                assert_eq!(
+                    error.message,
+                    link_refusal(&sup.0),
+                    "Vesper's form, {selection}"
+                );
             } else {
                 answer.unwrap_or_else(|e| {
-                    panic!("(control) Vesper's form, {selection}: refused: {}", e.message)
+                    panic!(
+                        "(control) Vesper's form, {selection}: refused: {}",
+                        e.message
+                    )
                 });
             }
         }
@@ -1208,12 +1218,15 @@ fn a_submodule_git_directory_under_hooks_is_walked() {
             let answer = ask(&engine, &sup.0, selection);
             if link && selection == "working_tree" {
                 let error = answer.err().unwrap_or_else(|| {
-                    panic!("form 2, {selection}: a submodule Git directory under hooks was answered")
+                    panic!(
+                        "form 2, {selection}: a submodule Git directory under hooks was answered"
+                    )
                 });
                 assert_eq!(error.message, submodule_refusal(&sup.0), "form 2");
             } else {
-                let answer =
-                    answer.unwrap_or_else(|e| panic!("form 2, {selection} (link {link}): refused: {}", e.message));
+                let answer = answer.unwrap_or_else(|e| {
+                    panic!("form 2, {selection} (link {link}): refused: {}", e.message)
+                });
                 assert!(
                     !answer.to_string().contains(&outside_head),
                     "form 2, {selection}: the outside HEAD is in the answer"
@@ -1241,7 +1254,9 @@ fn ask_within(
         }
         let _ = send.send(call(&engine, &params));
     });
-    receive.recv_timeout(std::time::Duration::from_secs(60)).ok()
+    receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .ok()
 }
 
 /// A superproject under its own root with a checked-out embedded submodule `m` whose Git
@@ -1286,7 +1301,11 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
     };
     let gitfile_forms: [(&str, String, Option<&str>); 7] = [
         ("clean", "gitdir: ../gd\n".to_owned(), None),
-        ("plain-named outside", "gitdir: ../gd-out\n".to_owned(), None),
+        (
+            "plain-named outside",
+            "gitdir: ../gd-out\n".to_owned(),
+            None,
+        ),
         ("trailing space", "gitdir: ../gd \n".to_owned(), Some("gd ")),
         ("trailing tab", "gitdir: ../gd\t\n".to_owned(), Some("gd\t")),
         ("carriage return", "gitdir: ../gd\r\n".to_owned(), None),
@@ -1299,7 +1318,12 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
             std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join(link)).unwrap();
         }
         std::fs::write(sub.join(".git"), text).unwrap();
-        exact_member(&sup.0, &format!(".git file, {form}"), *form == "clean", &outside_head);
+        exact_member(
+            &sup.0,
+            &format!(".git file, {form}"),
+            *form == "clean",
+            &outside_head,
+        );
     }
     // `commondir` in the submodule's own Git directory (`m/.git` a directory): `.` names that
     // directory itself; its forms as above, the long one leading from `.`
@@ -1310,7 +1334,11 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
         ("trailing tab", ".\t\n".to_owned(), Some(".\t")),
         ("carriage return", ".\r\n".to_owned(), None),
         ("two final newlines", ".\n\n".to_owned(), None),
-        ("long", long(".").replace("/../gd-out", "/../../gd-out"), None),
+        (
+            "long",
+            long(".").replace("/../gd-out", "/../../gd-out"),
+            None,
+        ),
     ];
     for (n, (form, text, link)) in commondir_forms.iter().enumerate() {
         let (sup, sub) = moved_submodule(&format!("exact-commondir-{n}"), &outside.0);
@@ -1320,7 +1348,12 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
                 .unwrap();
         }
         std::fs::write(sub.join(".git/commondir"), text).unwrap();
-        exact_member(&sup.0, &format!("commondir, {form}"), *form == "clean", &outside_head);
+        exact_member(
+            &sup.0,
+            &format!("commondir, {form}"),
+            *form == "clean",
+            &outside_head,
+        );
     }
 }
 
@@ -1336,8 +1369,8 @@ fn exact_member(sup: &Path, what: &str, clean: bool, outside_head: &str) {
                 .unwrap_or_else(|| panic!("{what}: the working tree was answered"));
             assert_eq!(error.message, submodule_refusal(sup), "{what}");
         } else {
-            let answer = answer
-                .unwrap_or_else(|e| panic!("{what}, {selection}: refused: {}", e.message));
+            let answer =
+                answer.unwrap_or_else(|e| panic!("{what}, {selection}: refused: {}", e.message));
             assert!(
                 !answer.to_string().contains(outside_head),
                 "{what}, {selection}: the outside HEAD is in the answer"
@@ -1366,7 +1399,11 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
         .unwrap_or_else(|| panic!("a FIFO at commondir was opened: no answer within 60 s"))
         .err()
         .unwrap_or_else(|| panic!("a FIFO at commondir was answered"));
-    assert_eq!(error.message, submodule_refusal(&sup.0), "a FIFO at commondir");
+    assert_eq!(
+        error.message,
+        submodule_refusal(&sup.0),
+        "a FIFO at commondir"
+    );
 
     let (sup, sub) = moved_submodule("link-cd", &outside.0);
     std::fs::rename(sup.0.join("gd"), sub.join(".git")).unwrap();
@@ -1376,7 +1413,11 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
         .unwrap_or_else(|| panic!("a link at commondir: no answer within 60 s"))
         .err()
         .unwrap_or_else(|| panic!("a link at commondir to a file outside was answered"));
-    assert_eq!(error.message, submodule_refusal(&sup.0), "a link at commondir");
+    assert_eq!(
+        error.message,
+        submodule_refusal(&sup.0),
+        "a link at commondir"
+    );
 
     let far = two_commits("fifo-cd-far");
     mkfifo(&far.0.join(".git/commondir"));
@@ -1392,7 +1433,11 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
         })
         .err()
         .unwrap_or_else(|| panic!("a Git directory outside the roots was answered"));
-    assert_eq!(error.message, submodule_refusal(&sup.0), "a Git directory outside");
+    assert_eq!(
+        error.message,
+        submodule_refusal(&sup.0),
+        "a Git directory outside"
+    );
 }
 
 /// What `review.change` says of a repository with a submodule whose Git directory it could not

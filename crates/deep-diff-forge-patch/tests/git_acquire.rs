@@ -1012,7 +1012,10 @@ fn the_submodule_look_answers_nothing_past_its_deadline() {
     let dirs = repository_dirs(r, &options(false)).unwrap();
     let everywhere = |_: &std::path::Path| true;
     assert!(
-        matches!(look_at_submodules(&dirs, &options(false), &everywhere), Ok(Ok(()))),
+        matches!(
+            look_at_submodules(&dirs, &options(false), &everywhere),
+            Ok(Ok(()))
+        ),
         "(control) the look with time did not pass"
     );
     let spent = GitAcquireOptions {
