@@ -748,7 +748,7 @@ pub(crate) fn contract(
     if let Some(why) = unsaved {
         let _ = writeln!(
             text,
-            "- The start of this session could not be recorded ({}): a later hook takes the commit HEAD names then, so commits made before it are not judged.",
+            "- The start of this session could not be recorded ({}): this session's own baseline was not saved, so a later hook takes the commit HEAD names then as its base; a commit made before that is still judged at a stop where the project's ledger shows it was made after the project was first recorded and it has no stop's verdict there.",
             display_safe(why)
         );
     }

@@ -16964,7 +16964,9 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     assert!(holder.wait().unwrap().success());
     assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
     assert!(
-        said.contains("- The start of this session could not be recorded (another hook of this session was running, so this start recorded nothing): a later hook takes the commit HEAD names then, so commits made before it are not judged."),
+        // (old words, to 0.11.1: "a later hook takes the commit HEAD names then, so commits made
+        // before it are not judged"; new since lane C2 of 0.11.2: what holds, the ledger's rule)
+        said.contains("- The start of this session could not be recorded (another hook of this session was running, so this start recorded nothing): this session's own baseline was not saved, so a later hook takes the commit HEAD names then as its base; a commit made before that is still judged at a stop where the project's ledger shows it was made after the project was first recorded and it has no stop's verdict there."),
         "{said}"
     );
     assert_eq!(

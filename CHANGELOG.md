@@ -166,6 +166,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   levels (past them the stop says the submodules could not be looked at). The user's own filters
   run.
 
+- **A start that could not be recorded says what holds** (lane C2, C2.7; Astra's confirming read
+  of lane C1). It said "a later hook takes the commit HEAD names then, so commits made before it
+  are not judged"; a commit made after such a start was judged where the project's ledger had the
+  project already (measured). It says now that the session's own baseline was not saved, that a
+  later hook takes the commit HEAD names then as its base, and that an earlier commit is still
+  judged where the project's ledger shows it was made after the project was first recorded and it
+  has no stop's verdict. A save whose key lost to another hook's says "no session state or lists
+  were written" (the key's helper writes and removes a file of its own first), not "nothing was
+  written".
+
 ### Documentation
 
 - **`SECURITY.md` has one table of deployments and adversaries** ("Scope and trust boundaries"):

@@ -1292,8 +1292,9 @@ Stated limits, which the judge on the pull request covers:
   a key) stays pending: the later save puts it in place before the state, or fails with that
   cause and writes no state. Where another hook put its key in place first (two first hooks at
   once, of any sessions), the save writes nothing and says so ("another hook put the hooks' key
-  in place … first, and this hook's records are keyed with its own; nothing was written"): its
-  records are keyed with a key on no disk. The session's next hook reads the key in place and
+  in place … first, and this hook's records are keyed with its own; no session state or lists
+  were written": the helper that puts a key in place writes and removes a file of its own
+  first): its records are keyed with a key on no disk. The session's next hook reads the key in place and
   records the session as its first hook does (a session-start hook that lost records nothing,
   as any start hook that cannot save).
   An advice hook whose save is refused (the lock cannot be taken, the name no longer names its

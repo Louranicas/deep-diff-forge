@@ -2228,7 +2228,7 @@ impl Session {
         if let Some(key) = self.new_key {
             if keep_key_at(at, &key).map_err(saved)? != key {
                 return Err(saved(format!(
-                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; nothing was written",
+                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; no session state or lists were written",
                     shown(&self.dir)
                 )));
             }
@@ -18914,7 +18914,7 @@ mod tests {
                     said.as_ref().is_err_and(|said| said.starts_with(
                         "its state could not be saved: another hook put the hooks' key in place in "
                     ) && said.ends_with(
-                        " first, and this hook's records are keyed with its own; nothing was written"
+                        " first, and this hook's records are keyed with its own; no session state or lists were written"
                     )) && !file.exists(),
                     "{row}, {keep}: a keep wrote a state under a key that is not the one in place: {said:?}"
                 );
