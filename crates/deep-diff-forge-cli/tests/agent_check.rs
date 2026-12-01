@@ -1107,7 +1107,8 @@ fn a_check_judges_a_commit_in_bound_mode_as_a_stop_does() {
 
 /// F3.e: `--require-pass` exits 7 through the one door when there is no unit (a clean
 /// checkout with no session: the vacuous pass) and when a unit is not a pass; the document is
-/// printed first, and a passing unit exits 0.
+/// printed first. A passing unit without a session exited 0 until 0.11.1; since lane C3 of 0.11.2
+/// it exits 7 too, by its own reason: a check without a session is not a stop's whole answer.
 #[test]
 fn require_pass_refuses_when_there_is_no_unit() {
     let scratch = Scratch::new("agent-check-require-pass");
@@ -1136,9 +1137,12 @@ fn require_pass_refuses_when_there_is_no_unit() {
         None,
     );
     assert_eq!(
-        (code, stderr.as_str()),
-        (0, ""),
-        "a passing unit was refused"
+        (code, stderr.trim_end()),
+        (
+            7,
+            "refused: 1 of 1 units passed here, but this is not the stop's whole answer (2 ways a stop of this session judges otherwise, in stop.differences), so a stop can still block, hold or leave a unit UNJUDGED (--require-pass not_pass)"
+        ),
+        "a passing unit without a session passed --require-pass"
     );
     silence_a_lint(&root);
     let (code, stdout, stderr) = check(
