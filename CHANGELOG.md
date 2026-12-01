@@ -151,11 +151,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the directories under them, an absorbed submodule's among them) and, before a working-tree
   read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a
   working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed
-  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A
-  submodule Git directory this server cannot verify (outside the allowed roots, named by a
-  `.git` entry in a form it does not read, holding a symbolic link, a FIFO, a device or a
-  `reftable/tables.list` entry, or not looked through within its bounds) refuses the
-  working-tree read; staged and range reads are answered. A working-tree read lists the whole
+  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link at or above the gitlink's entry, named by a `.git` entry in a form it does not read, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole
   index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the
   67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long
   paths). **Changed from 0.11.1** (each measured on
@@ -180,22 +176,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   must lie under a root before anything in it is opened; its `commondir`, where there is one, is
   read the same way and must lie under a root; each is walked as the repository's own is, unless
   it lies at or under a directory already walked. Otherwise the working-tree read is refused:
-  "repo {sent}: this server could not verify a submodule's Git directory, so it does not read
-  the working tree: the directory must lie under the allowed roots, be named by a `.git` entry
-  in a form this server reads, hold no symbolic link, FIFO, device or reftable/tables.list entry,
-  and be looked through within this server's bounds". Answered as before: an embedded submodule
+  "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review." Answered as before: an embedded submodule
   (its `.git` a directory under the root), an absorbed one (a `.git` file `gitdir: ../.git/modules/NAME`
   in the exact form), a `.git` file in the exact form or a link naming a Git directory under the
-  root that holds no link, FIFO, device or `reftable/tables.list` entry; a submodule not checked
-  out; staged and range reads, which read none of it. The entry and depth bounds hold per walked
+  root that holds no link, FIFO or device, reached with no link on the way to the gitlink's entry; a submodule not checked out. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. The entry and depth bounds hold per walked
   directory and one time limit holds for the whole look, checked before each gitlink and after
   each walk: a superproject with very many submodules is refused by the time limit, not by a
-  count. **Changed from 0.11.1** (working-tree reads only; over rpc and the daemon socket each is
-  error `-32602`): refused where a submodule's Git directory or its `commondir` lies outside the
+  count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. An over-budget index listing or a failed git ls-files command returns code 3.): refused where a submodule's Git directory or its `commondir` lies outside the
   roots, holds a symbolic link, a FIFO or a device, or cannot be looked through; where a
   gitlink's working-tree entry is a regular file or lies under one (a submodule changed to a
-  file, not yet staged); where it is a link to a directory whose `.git` lies outside the roots;
-  where an embedded or absorbed submodule keeps its refs in reftable; where a submodule's Git
+  file, not yet staged); where a gitlink whose working-tree entry is a symbolic link, or lies under one: the working-tree read is refused (Git reads it as a type change; 0.11.1 answered); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's Git
   directory's name ends in white space or is not UTF-8, or its `.git` is a link to a `.git`
   file, and every `.git` or `commondir` form the exact reading refuses (a final space, tab or
   `\r`, two final newlines, more than 4,096 bytes); where the index listing passes 64 MiB

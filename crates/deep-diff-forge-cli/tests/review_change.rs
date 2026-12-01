@@ -1601,14 +1601,52 @@ fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
     }
 }
 
+/// Ruling 4 row 4 (Astra A4-M1): a submodule Git directory that requires a separate walk and
+/// contains a `reftable/tables.list` entry refuses the working-tree review (an embedded
+/// submodule whose refs are in reftable); an absorbed submodule under an already walked
+/// directory can be answered (the same submodule's Git directory moved under the
+/// superproject's `.git/modules`, named by a `.git` file).
+#[test]
+fn a_reftable_submodule_is_refused_where_it_needs_a_walk_and_answered_where_absorbed() {
+    for absorbed in [false, true] {
+        let sup = two_commits(&format!("reftable-sub-{absorbed}"));
+        let sub = sup.0.join("m");
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q", "--ref-format=reftable"]);
+        std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+        git(&sub, &["add", "f.txt"]);
+        git(&sub, &["commit", "-qm", "m"]);
+        git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+        git(&sup.0, &["commit", "-qm", "m"]);
+        if absorbed {
+            std::fs::create_dir_all(sup.0.join(".git/modules")).unwrap();
+            std::fs::rename(sub.join(".git"), sup.0.join(".git/modules/m")).unwrap();
+            std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/m\n").unwrap();
+        }
+        let engine = allowing(&[&sup.0]);
+        let answer = call(&engine, &json!({"repo": sup.0, "selection": "working_tree"}));
+        if absorbed {
+            answer.unwrap_or_else(|e| panic!("an absorbed reftable submodule was refused: {}", e.message));
+        } else {
+            let error = answer
+                .err()
+                .unwrap_or_else(|| panic!("an embedded reftable submodule was answered"));
+            assert_eq!(error.message, submodule_refusal(&sup.0));
+        }
+    }
+}
+
 /// What `review.change` says of a repository with a submodule whose Git directory it could not
 /// verify (lane C2 of 0.11.2, C2.8; rule 4, review of part two, ruling 3 row 4: old "a
 /// checked-out submodule's Git directory lies outside the allowed roots, holds a symbolic link, a
 /// FIFO or a device, or could not be looked through within this server's bounds, and a
-/// working-tree read would read through it", which claimed what the code had not established).
+/// working-tree read would read through it", which claimed what the code had not established;
+/// rule 4 again, ruling 4 row 4: old "this server could not verify a submodule's Git directory, so
+/// it does not read the working tree: the directory must lie under the allowed roots, …", whose
+/// reftable rule was not general).
 fn submodule_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: this server could not verify a submodule's Git directory, so it does not read the working tree: the directory must lie under the allowed roots, be named by a `.git` entry in a form this server reads, hold no symbolic link, FIFO, device or reftable/tables.list entry, and be looked through within this server's bounds",
+        "repo {}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review.",
         sent.display()
     )
 }
@@ -1984,7 +2022,7 @@ fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize
         })
         .count();
     // (the calls after the finding call that run without the checked Git directory: review of
-    // part two, ruling 3 row 9)
+    // part two, ruling 3 row 9. Q9 detects removal of both pins through the missing GIT_DIR.)
     let unpinned = calls
         .lines()
         .skip_while(|call| !call.contains("rev-parse"))

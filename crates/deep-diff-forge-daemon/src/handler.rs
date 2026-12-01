@@ -1279,7 +1279,7 @@ fn refuse_foreign_submodules(
 /// claims only what the look knows, naming only the path as sent.
 fn submodule_refusal(sent: &str) -> String {
     format!(
-        "repo {sent}: this server could not verify a submodule's Git directory, so it does not read the working tree: the directory must lie under the allowed roots, be named by a `.git` entry in a form this server reads, hold no symbolic link, FIFO, device or reftable/tables.list entry, and be looked through within this server's bounds"
+        "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review."
     )
 }
 
