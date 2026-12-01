@@ -12837,7 +12837,9 @@ fn a_stop_whose_last_keep_saved_says_nothing_of_an_earlier_keep_that_could_not()
 /// name, and writes no state; the judge's first call waits for the test (go-files). Where the
 /// stop's wait for the turn ran out before the test let it go (a host far too slow for the
 /// second the stop waits), the first keep failed at the turn instead: no `.gitignore` is there
-/// then, and it is tried again in a new directory, at most five times.
+/// then, and it is tried again in a new directory, at most five times. So the tests that use it
+/// check that the intended write turn was reached; they can fail (never pass) on a host
+/// persistently delayed past the stop's one-second wait (review of C1, Astra L4).
 fn stop_whose_first_key_is_refused(
     label: &str,
     active: bool,

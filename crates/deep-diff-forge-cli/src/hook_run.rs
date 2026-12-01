@@ -1412,8 +1412,7 @@ fn urandom_key() -> std::io::Result<[u8; 32]> {
 /// Put the new key `key` in place in `dir` (made already): written to a partial file of its
 /// own (mode 0600, made new, no link followed), then linked as `key`, which refuses a name
 /// that is there. When another hook put its key there first, that key is the hooks' key and is
-/// returned; a state this hook writes then names its own key, which the next hook finds is
-/// not the file's, and empties its keyed members ([`align_key`]).
+/// returned; [`Session::keep`] then writes nothing (its records are keyed with its own key).
 fn keep_key(dir: &Path, key: &[u8; 32]) -> Result<[u8; 32], String> {
     At::open(dir, true)
         .map_err(|error| format!("the hooks' key could not be kept: {error}"))
@@ -2201,9 +2200,17 @@ impl Session {
         }
         ignore_everything_at(at);
         // (the key stays pending until it is in place: a later keep tries it again, and a key
-        // that still cannot be put in place is that keep's error; review of P5e, R3-M1)
+        // that still cannot be put in place is that keep's error; review of P5e, R3-M1). Where
+        // another hook put its key in place first, what this hook keyed is under a key on no
+        // disk: nothing is written, and the key stays pending, so every later keep of this hook
+        // says so too (review of C1, Astra M1). The session's next hook reads the key in place.
         if let Some(key) = self.new_key {
-            keep_key_at(at, &key).map_err(saved)?;
+            if keep_key_at(at, &key).map_err(saved)? != key {
+                return Err(saved(format!(
+                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; nothing was written",
+                    shown(&self.dir)
+                )));
+            }
             self.new_key = None;
         }
         // (the state names the key its digests were made with)
@@ -10600,7 +10607,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     // What a stop says and decides about saving follows its last keep (review of P5e, E1): a
     // keep that writes the session's state clears an earlier keep's error (a write turn busy only
     // at the first). Nothing to write leaves it. A new key the first keep could not put in place
-    // is still pending: this keep puts it in place before the state, or fails (R3-M1).
+    // is still pending: this keep puts it in place before the state, or fails (R3-M1); one that
+    // lost to another hook's key fails every keep (review of C1, Astra M1).
     let pending = !session.nothing_to_keep();
     match session.keep_in(&turn, write_wait(deadline)) {
         Ok(()) if pending => unsaved = None,
@@ -18841,6 +18849,59 @@ mod tests {
                 stops,
                 ..State::default()
             },
+    /// Review of C1, Astra M1: a keep whose pending key is not the key in place (another hook of
+    /// any session put its own there first) writes no state, says so, and leaves that key as it
+    /// is; the key stays pending, so a later keep says so again. With no key there (the control)
+    /// the same keep puts its key in place and writes the state.
+    #[test]
+    fn a_keep_whose_key_lost_to_another_writes_nothing() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-lost");
+        for (row, other) in [
+            ("no key there", None),
+            ("another key there", Some([9_u8; 32])),
+        ] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            if let Some(other) = other {
+                std::fs::write(dir.join(KEY_FILE), other).unwrap();
+            }
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            for keep in ["first keep", "second keep"] {
+                let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+                if other.is_none() {
+                    assert!(
+                        said.is_ok() && file.exists(),
+                        "(control) {row}, {keep}: {said:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    said.as_ref().is_err_and(|said| said.starts_with(
+                        "its state could not be saved: another hook put the hooks' key in place in "
+                    ) && said.ends_with(
+                        " first, and this hook's records are keyed with its own; nothing was written"
+                    )) && !file.exists(),
+                    "{row}, {keep}: a keep wrote a state under a key that is not the one in place: {said:?}"
+                );
+                assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), vec![9; 32]);
+            }
+        }
+    }
+
             // (a writer writes over the state it read: P5e, V2)
             kept: load(&file).ok().flatten(),
             upgrade: false,
