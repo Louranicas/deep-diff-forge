@@ -1258,7 +1258,8 @@ Stated limits, which the judge on the pull request covers:
   its writes; it waits a second at most, or what is left of the hook's time, but never under a
   tenth of a second, so that a stop past its time still has its turn after another hook's
   write), only if at its look under that turn the lock file's name names the lock it holds, and
-  only over the state it read: the first stop then writes nothing and says "its state could not
+  only over the state it read: a pending save of the first stop that finds the name changed
+  writes nothing and says "its state could not
   be saved: the session's lock file in … was removed or replaced while this hook held it". The
   look is one moment: a removal undone before it (the same file put back at the name), or a
   change of the name after it, is not seen. (In the one case measured, a hard link of the first
@@ -1271,11 +1272,18 @@ Stated limits, which the judge on the pull request covers:
   block, and whose last save failed says FAIL STANDS instead of blocking again, as for every
   state that cannot be kept; since P5e that includes these refusals and the errnos that are now
   a lock that cannot be taken, where 0.11.1 wrote and blocked. What a stop says and decides
-  about saving follows its last save: a later save that writes clears an earlier one's error.
+  about saving follows its last save: a later save that writes the session's state clears an
+  earlier one's error. One case is not covered: where the first save failed at putting a new
+  key in place (a session's first save in a state directory without a key), the later save
+  writes the state without trying the key again, and the next hook, where no other hook has
+  put a key there, draws another and forgets what the session has blocked and reported, with
+  no word from this stop.
   An advice hook whose save is refused (the lock cannot be taken, the name no longer names its
   lock, another hook kept the state since it read it, the write turn not free within its wait)
-  gives no advice and says so once in the session ("deep-diff-forge: no advice was given
-  because this hook could not record its session state: …"), where 0.11.1 gave the advice. Its
+  gives no advice and says so once in the session for that cause, where it can make its marker
+  ("deep-diff-forge: no advice was given
+  because this hook could not record its session state: …"), where 0.11.1 gave its advice if it
+  had a finding and said nothing if it had none. Its
   wait for the write turn is a budget from what is left of its time, with the tenth of a second
   allowance, not a promise on the clock. An advice hook that cannot have the session's lock in
   a third of a second writes nothing and says nothing, as before.

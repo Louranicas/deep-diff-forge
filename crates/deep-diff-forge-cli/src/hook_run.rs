@@ -10595,8 +10595,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     );
     notes.append(&mut memory);
     // What a stop says and decides about saving follows its last keep (review of P5e, E1): a
-    // keep that writes writes the whole state, so it clears an earlier keep's error (a write turn
-    // busy only at the first keep). One with nothing to write leaves that error as it is.
+    // keep that writes the session's state clears an earlier keep's error (a write turn busy only
+    // at the first). Nothing to write leaves it. Open (R3-M1): a failed first key is lost here.
     let pending = !session.nothing_to_keep();
     match session.keep_in(&turn, write_wait(deadline)) {
         Ok(()) if pending => unsaved = None,
