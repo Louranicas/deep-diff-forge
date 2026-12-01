@@ -3254,7 +3254,8 @@ fn a_new_item_blocks_again_and_a_state_that_cannot_be_kept_is_said() {
             let decision = stop(false);
             let reason = blocked(&decision);
             assert!(
-                reason.contains(not_kept) && reason.contains("the same failure can block again"),
+                reason.contains(not_kept)
+                    && reason.contains("what blocked or held can block again"),
                 "{reason}"
             );
         }
@@ -12948,7 +12949,7 @@ fn a_key_refused_at_both_keeps_is_said() {
         assert!(
             words.contains(
                 "The hook could not keep its state (its state could not be saved: the hooks' key file "
-            ) && words.contains(" is not a regular file)"),
+            ) && words.contains(" is not a regular file): what blocked or held can block again, "),
             "{label}: a stop whose last keep could not put the key in place did not say so: {said}"
         );
         if active {
@@ -15859,10 +15860,53 @@ fn a_hold_let_through_at_a_continuing_stop_that_cannot_save_is_said_as_a_hold() 
             && said.contains("the judge does not know the label diff_suppressed"),
         "a hold let through at a continuing stop was not said as a hold: {said}"
     );
+    // (review of C1, Claude L2: the note under a HOLD is true of a hold too)
+    assert!(
+        said.contains("The hook could not keep its state (")
+            && said.contains("): what blocked or held can block again, ")
+            && !said.contains("the same failure can block again"),
+        "the note under a HOLD speaks of a failure: {said}"
+    );
     assert_eq!(
         turns_of(&root, "s", "hold.version_gap", "hold"),
         [0],
         "a stop that blocked nothing recorded a blocked turn"
+    );
+}
+
+/// Review of C1, Astra M2 and Claude L1: a stop that works without the session's state (here a
+/// state file that is not a state) follows a block, and its only block would be a commit's hold
+/// for a label the judge does not know: it lets the agent stop and says it as a hold under its
+/// own reason for working without the state, and the ledger records no blocked turn. (Before:
+/// FAIL STANDS, and a blocked turn.) The same stop not continuing still blocks (the control).
+#[test]
+fn a_hold_let_through_by_a_stop_without_its_state_is_said_as_a_hold() {
+    let scratch = Scratch::new("hook-gap-stateless");
+    let root = repository(&scratch);
+    let (script, log, exit_file) = judge(&scratch, &unknown_label_hold("diff_suppressed"));
+    std::fs::write(&exit_file, "8").unwrap();
+    start(&root, "s");
+    silence_a_lint(&root);
+    git(&root, &["commit", "--quiet", "-am", "held for a label"]);
+    let state = states_in(&sessions()).remove(0);
+    std::fs::write(&state, "not a state").unwrap();
+    let said = stop_as(&root, "s", &script, true);
+    assert_eq!(
+        runs(&log),
+        1,
+        "(control) the commit was not judged at this stop"
+    );
+    let said = allowed(&said);
+    assert!(
+        said.starts_with("deep-diff-forge: this session's state could not be used (state.damaged)")
+            && said.contains("\ndeep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and the hook has no state to remember what has blocked")
+            && !said.contains("FAIL STANDS"),
+        "a hold let through by a stop without its state was not said as a hold: {said}"
+    );
+    assert_eq!(
+        turns_of(&root, "s", "hold.version_gap", "hold"),
+        [0],
+        "a stop without its state that blocked nothing recorded a blocked turn"
     );
 }
 

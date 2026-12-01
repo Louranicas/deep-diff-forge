@@ -10626,18 +10626,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         if input.stop_hook_active
             && let StopDecision::Block { reason } = &decision
         {
-            // (a failure recorded as standing; every unit with no blocked turn, as this stop
-            // blocks nothing: F11. A block with no failure is a commit's hold for a label the
-            // judge does not know, said as a hold (review of P5e, R3-L1): a cause of the working
-            // tree that holds once never holds a stop that follows a block, [`hook::once_lines`])
-            let failed = records.iter().any(|unit| unit.outcome == "fail");
-            for unit in &mut records {
-                if unit.outcome == "fail" {
-                    (unit.outcome, unit.class) =
-                        ("fail_stands", ReasonClass::FailUnsavedContinuing);
-                }
-                unit.blocked = false;
-            }
+            let failed = let_through(&mut records);
             let (head, answer) = if failed {
                 (
                     "FAIL STANDS. What this stop would have blocked is not blocked",
@@ -10658,7 +10647,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         // (where the lock cannot be taken, its cause leads instead: below)
         if turn.unlockable().is_none() {
             notes.push(format!(
-                "The hook could not keep its state ({}): the same failure can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
+                "The hook could not keep its state ({}): what blocked or held can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
                 deep_diff_forge_core::display_safe(&why)
             ));
         }
@@ -11066,14 +11055,18 @@ fn stateless_stop(
     if input.stop_hook_active
         && let StopDecision::Block { reason } = &decision
     {
-        for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
-            unit.blocked = false;
-        }
-        decision = StopDecision::Allow {
-            message: Some(format!(
+        // (as a stop whose last save failed: [`let_through`]; review of C1, Astra M2)
+        let message = if let_through(&mut records) {
+            format!(
                 "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person, and it blocks again at the next turn's stop while it stands. The judge's answer:\n{reason}"
-            )),
+            )
+        } else {
+            format!(
+                "deep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person. What it would have said:\n{reason}"
+            )
+        };
+        decision = StopDecision::Allow {
+            message: Some(message),
         };
     }
     let mut notes: Vec<String> = judging.beside.into_iter().map(|note| note.text).collect();
@@ -11111,6 +11104,24 @@ fn stateless_stop(
     };
     let said = (!notes.is_empty()).then(|| notes.join("\n"));
     Ok(hook::stop_output_with(&decision, said.as_deref()))
+}
+
+/// The records of a stop that follows a block and is let through, as it blocks nothing (F11): a
+/// failure that would have blocked is recorded as standing (`fail.unsaved_continuing`), and no
+/// unit has a blocked turn. `true` when a failure would have blocked (its message is FAIL
+/// STANDS); otherwise what would have blocked is a commit's hold for a label the judge does not
+/// know, said as a hold (review of P5e, R3-L1): a cause of the working tree that holds once never
+/// holds a stop that follows a block ([`hook::once_lines`]). Both a stop whose last save failed
+/// and a stop that works without the session's state ([`stateless_stop`]) use it.
+fn let_through(records: &mut [crate::ledger::Unit]) -> bool {
+    let failed = records.iter().any(|unit| unit.outcome == "fail");
+    for unit in records {
+        if unit.outcome == "fail" {
+            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
+        }
+        unit.blocked = false;
+    }
+    failed
 }
 
 /// The most a stop waits for the lock of the project's ledger (F11).
