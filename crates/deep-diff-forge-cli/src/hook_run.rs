@@ -11622,6 +11622,13 @@ pub(crate) fn project_of(dir: &Path) -> Result<(PathBuf, String), String> {
 pub(crate) fn accepted_differs(top: &Path, base: &str, args: &[String]) -> Option<String> {
     let deadline = Deadline::after(GATE_LIMIT);
     let place = place_of(top, deadline).ok()?;
+    // (P5e: a stop that cannot take the project lock has no accepted policy, so what the policy
+    // at the base passes is UNJUDGED there; the doctor's look, which makes nothing)
+    if let Some(trouble) = project_lock_trouble(&place.own, lock::exclusive) {
+        return Some(format!(
+            "a stop of this session cannot take the project lock, so {trouble}"
+        ));
+    }
     let name = policy_name(args);
     let read = crate::ledger::frontier(&place.own);
     let accepted = project_policy(&place, read.as_ref().ok(), &name, deadline, None).accepted;
