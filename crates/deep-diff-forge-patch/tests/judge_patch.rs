@@ -1288,7 +1288,8 @@ fn the_submodule_look_runs_no_filter_of_a_submodule() {
 }
 
 /// Lane C2 of 0.11.2, C2.3c: the hooks' other looks at a working tree, `has_uncommitted_changes`
-/// and the listing of intent-to-add entries in `staged_patch`, run no filter a submodule's own
+/// and the listing of intent-to-add entries in `staged_patch`, and the staging of the tree for the
+/// judge (`judge_patch`'s `git add --all`), run no filter a submodule's own
 /// configuration defines (Git ran `git status` inside the submodule to see whether it is dirty:
 /// measured, the C2.3b build ran the submodule's canary four times at a start and a stop), and a
 /// change inside the submodule is still a change of the tree. Control: plain `git status` runs it.
@@ -1350,6 +1351,13 @@ fn the_other_looks_at_a_tree_run_no_filter_of_a_submodule() {
     assert!(
         !ran.exists(),
         "a look at the tree ran a filter the submodule's configuration defines"
+    );
+    // (and the patch a judge is given: `git add --all` in the scratch repository)
+    touch();
+    judge_patch(&root, "HEAD", &fresh(&scratch, "tree"), &options()).unwrap();
+    assert!(
+        !ran.exists(),
+        "staging the tree ran a filter the submodule's configuration defines"
     );
     std::fs::write(root.join("s/t.txt"), "t\nchanged\n").unwrap();
     assert!(

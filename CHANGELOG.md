@@ -167,7 +167,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   run. The look at a working tree and the listing of intent-to-add entries (lane C1's repaired
   runner) had Git enter each submodule the same way, and ran its filter too (measured on the
   C2.3b build); they pass `--ignore-submodules=dirty` now, and a tree's submodules are asked by
-  themselves.
+  themselves. So did the staging of the tree for the judge (`git add --all` in the scratch
+  repository); it runs with `diff.ignoreSubmodules=dirty` now, and stages the same tree.
 
 - **A start that could not be recorded says what holds** (lane C2, C2.7; Astra's confirming read
   of lane C1). It said "a later hook takes the commit HEAD names then, so commits made before it

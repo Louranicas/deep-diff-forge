@@ -428,10 +428,17 @@ fn empty_repository(
 /// The environment of the commands that stage the working tree: the scratch repository as the
 /// Git directory, the reviewed repository's top level as the work tree, and no configuration.
 /// The system's and the user's files are off ([`ISOLATED`]), so no filter either defines
-/// exists; the user's attributes file is off; and the one value kept is the user's own ignore
-/// file, passed by hand.
+/// exists; the user's attributes file is off; Git does not enter a submodule to see whether it
+/// is dirty; and the one value kept is the user's own ignore file, passed by hand.
 fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
-    let mut config = vec![("core.attributesFile", OsString::from("/dev/null"))];
+    // `diff.ignoreSubmodules=dirty`: `git add --all` asks whether each submodule is dirty by
+    // running `git status` inside it, under the submodule's own configuration, which ran its
+    // clean filter (lane C2 of 0.11.2, C2.3; measured). The staged tree records a submodule's
+    // commit alone, so it is the same tree (measured: one tree id with and without).
+    let mut config = vec![
+        ("core.attributesFile", OsString::from("/dev/null")),
+        ("diff.ignoreSubmodules", OsString::from("dirty")),
+    ];
     if let Some(excludes) = &from.user_excludes {
         config.push(("core.excludesFile", excludes.clone().into_os_string()));
     }
