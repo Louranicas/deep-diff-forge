@@ -379,6 +379,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   its content in the patch, which lies in the stop's scratch directory until the stop ends
   (measured on 0.11.1 and this release; held by
   `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`).
+- **The daemon's reference and operations documents say the same** (KI-113): the reference's
+  bounded sessions, connections and I/O, and the operations document's "Worker ends on
+  disconnect" (it does not: the request runs to its end or its deadline) and memory sizing.
+- **The reference says that the views of a Git change differ by surface** (contracts RC-12,
+  KI-117): the daemon's and `rpc`'s `review.change` takes `review` and `rank` and refuses
+  `diagnostics` (-32602), MCP's `review_change` the reverse. The Python package's install line
+  names `@v0.11.1` in the reference and in `sdk/python/pyproject.toml` (they named `@v0.11.0`
+  and `@v0.8.3`).
 
 ## [0.11.1] - 2026-11-30
 
