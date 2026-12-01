@@ -147,11 +147,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the look comes before the alternates test, so the sentence does not depend on a file outside
   the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries, 24 levels or the time limit
   refuses too (the deadline is checked on entry, every 1,024 entries and before the answer: the
-  look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers
-  the repository's own Git directories. A checked-out submodule's own Git directory (a `.git`
-  file or link there, or links inside it) is not looked at: a working-tree answer carries the
-  commit id of that submodule's HEAD, also where its Git directory lies outside the allowed
-  roots (measured on 0.9.0 to 0.11.1 and this build). **Changed from 0.11.1** (each measured on
+  look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers the repository's own Git directories and, before a working-tree read, the Git
+  directory of each checked-out submodule, through which Git reads that submodule's HEAD (since
+  C2.8): one outside the allowed roots, or holding a symbolic link, a FIFO or a device, refuses
+  the working-tree read with one sentence; staged and range reads, which read none of it, are
+  answered (0.9.0 to 0.11.1 put the outside HEAD's commit id in a working-tree answer,
+  measured). **Changed from 0.11.1** (each measured on
   0.11.1, the lane's base and this build): a `git-new-workdir` checkout is refused, also when
   every link leads under the root; so is one whose Git directory contains a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"); a
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
@@ -160,6 +161,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory): refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
   hard link, a path replaced after the look, files the repository's configuration names outside
   the roots, and layouts the look does not enumerate.
+
+- **`review_change` looks at each checked-out submodule's Git directory before a working-tree
+  read** (lane C2, C2.8; review of part one, C2-CL-H2). A working-tree read carries the commit id
+  of each checked-out submodule's HEAD, which Git reads through the submodule's own Git
+  directory; where a `.git` file or link there, or links inside it, led outside the allowed roots,
+  the outside repository's HEAD was in the answer (measured on 0.9.0 to 0.11.1). The index's
+  gitlinks are listed now (one `git ls-files --stage`), and for each checked out its Git directory
+  (and the one its `commondir` names) must lie under a root and is walked as the repository's own
+  is (an absorbed submodule's, under the repository's Git directory, is not walked twice);
+  otherwise the working-tree read is refused with one sentence that names only the path as sent.
+  Absorbed and embedded submodules, and a `.git` file or link to a Git directory under a root, are
+  answered as before; staged and range reads, a nested submodule and one not checked out read
+  none of it and are not looked at. **Changed from 0.11.1:** a working-tree read of a repository
+  with such a submodule is refused; so is one whose checked-out submodule's Git directory holds a
+  link, a FIFO or a device, or cannot be looked through within the look's bounds (each directory's
+  own entry and depth bounds, one time limit for them all), and one with a FIFO at a submodule's
+  `.git`; where `git ls-files` fails (a socket at `index`), the working-tree answer names that
+  command instead of `git diff`.
 
 - **A hook's look at a working tree runs none of the repository's filters** (lane C2, C2.3a).
   `git status`, asked whether a tree has changes that are not committed (at a stop from a linked

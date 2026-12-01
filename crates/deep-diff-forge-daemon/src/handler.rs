@@ -1091,6 +1091,9 @@ fn acquire_change(
                 "repo {sent}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"
             ))
         }
+        Foreign::Inside(deep_diff_forge_patch::Indirection::Submodule) => {
+            RpcError::invalid_params(submodule_refusal(&sent))
+        }
         Foreign::Inside(deep_diff_forge_patch::Indirection::Unlooked) => {
             RpcError::invalid_params(format!(
                 "repo {sent}: the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"
@@ -1108,18 +1111,13 @@ fn acquire_change(
     // acquisition is not started, so one request overruns its deadline by one stage at most
     // (C9), not two (production readiness 2026-11-04).
     crate::deadline::check()?;
-    let selection = match str_param(params, "selection")?.as_str() {
-        "staged" => GitSelection::Staged,
-        "working_tree" => GitSelection::WorkingTree,
-        "range" => GitSelection::parse_range(&str_param(params, "range")?)
-            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "selection must be staged, working_tree or range, not {}",
-                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
-            )));
-        }
-    };
+    let selection = git_selection_param(params)?;
+    // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
+    // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
+    if selection == GitSelection::WorkingTree {
+        refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
+        crate::deadline::check()?;
+    }
     // Every Git command of the acquisition runs with the Git directory and the top level the
     // check approved, and finds nothing again from the path asked for (lane C2 of 0.11.2, C2.2):
     // the top level is the checked one, under a root.
@@ -1239,6 +1237,50 @@ fn refuse_foreign_git_dirs(
         return Err(Foreign::Borrows);
     }
     Ok(dirs)
+}
+
+/// The `selection` of a `review.change` request (and its `range`).
+fn git_selection_param(params: &Value) -> Result<deep_diff_forge_patch::GitSelection, RpcError> {
+    use deep_diff_forge_patch::GitSelection;
+    Ok(match str_param(params, "selection")?.as_str() {
+        "staged" => GitSelection::Staged,
+        "working_tree" => GitSelection::WorkingTree,
+        "range" => GitSelection::parse_range(&str_param(params, "range")?)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "selection must be staged, working_tree or range, not {}",
+                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
+            )));
+        }
+    })
+}
+
+/// Before a working-tree read: refused where a checked-out submodule's Git directory lies outside
+/// the roots, or the look at it does not pass ([`deep_diff_forge_patch::look_at_submodules`],
+/// lane C2 of 0.11.2, C2.8). `said`: the path as sent, and how Git's failures are worded.
+fn refuse_foreign_submodules(
+    dirs: &deep_diff_forge_patch::RepositoryDirs,
+    allowed: &[std::path::PathBuf],
+    options: &deep_diff_forge_patch::GitAcquireOptions,
+    (sent, wording): (&str, Wording),
+) -> Result<(), RpcError> {
+    let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
+    match deep_diff_forge_patch::look_at_submodules(dirs, options, &within)
+        .map_err(|e| acquire_error(e, wording))?
+    {
+        Ok(()) => Ok(()),
+        Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
+    }
+}
+
+/// What `review.change` says of a repository a checked-out submodule of which has a Git
+/// directory it does not read through (lane C2 of 0.11.2, C2.8): one fixed sentence, naming only
+/// the path as sent.
+fn submodule_refusal(sent: &str) -> String {
+    format!(
+        "repo {sent}: a checked-out submodule's Git directory lies outside the allowed roots, holds a symbolic link, a FIFO or a device, or could not be looked through within this server's bounds, and a working-tree read would read through it"
+    )
 }
 
 /// `GIT_CEILING_DIRECTORIES` for a request whose path `repo` lies under `allowed`: the directory

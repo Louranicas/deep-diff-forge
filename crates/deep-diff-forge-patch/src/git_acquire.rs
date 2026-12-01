@@ -769,6 +769,11 @@ pub enum Indirection {
     /// The directories hold more entries than [`LOOK_ENTRIES`] or are deeper than
     /// [`LOOK_DEPTH`], an entry could not be read, or the time limit ran out.
     Unlooked,
+    /// A checked-out submodule's own Git directory, which a working-tree read reads its `HEAD`
+    /// through, lies outside what the caller allows, holds a symbolic link, a FIFO or a device,
+    /// keeps its refs in a reftable, or could not be looked through within the bounds
+    /// ([`look_at_submodules`], lane C2 of 0.11.2, C2.8).
+    Submodule,
 }
 
 /// The most entries [`look_inside`] looks at; a repository with more is refused.
@@ -792,7 +797,7 @@ pub const LOOK_DEPTH: usize = 24;
 /// replaced after it is read by Git; a hard link is a regular file of the directory; and Git
 /// reads files the repository's configuration names elsewhere (`include.path`,
 /// `core.attributesFile`, `core.excludesFile`, `diff.orderFile`). A checked-out submodule's
-/// own Git directory is not looked at. `SECURITY.md`'s threat table states them (L2a, L2b, L2c,
+/// own Git directory is looked at by [`look_at_submodules`], before a working-tree read. `SECURITY.md`'s threat table states them (L2a, L2b, L2c,
 /// L3b).
 ///
 /// # Errors
@@ -890,6 +895,150 @@ impl Look {
         }
         Ok(())
     }
+}
+
+/// Look at the Git directory of each checked-out submodule of the working tree `dirs` names, as
+/// [`look_inside`] looks at the repository's own, before a working-tree read (lane C2 of 0.11.2,
+/// C2.8; review of C2 part one, C2-CL-H2). Measured on 0.11.1 (`probes/c28_probe.py`): a
+/// working-tree read carries the commit id of the `HEAD` of each first-level submodule that is
+/// checked out (an entry at `<path>/.git`), read through that submodule's own Git directory,
+/// also where it lies outside the allowed roots; a staged or range read, a nested submodule and
+/// one not checked out read none of it.
+///
+/// Which submodules: the index's gitlinks (mode 160000, at any stage), listed by one `git ls-files`
+/// run with the checked `GIT_DIR` and `GIT_WORK_TREE`. For each with a `<path>/.git`: that
+/// entry is a directory, a regular file `gitdir: <dir>` (read here, up to 4 KiB), or a link
+/// (followed); its Git directory, and the one its `commondir` names, resolved by
+/// `canonicalize`, must satisfy `allowed`, and each is walked as [`look_inside`] walks (no
+/// symbolic link, FIFO or device; `hooks` at the top passed; no reftable), unless it lies under
+/// a directory already looked at (an absorbed submodule's lies under the repository's own).
+/// One deadline, from the options' time limit, for all of them; each directory has the entry
+/// and depth bounds of its own. No count of submodules is bounded otherwise: an absorbed
+/// submodule's Git directory is not walked again, and refusing past a count would refuse a
+/// superproject that 0.11.1 answered.
+/// A look followed by a use, as [`look_inside`] (`SECURITY.md`, L3b).
+///
+/// # Errors
+/// The outer [`GitAcquireError`]: `git ls-files` failed. The inner [`Indirection::Submodule`]:
+/// why the repository is refused.
+pub fn look_at_submodules(
+    dirs: &RepositoryDirs,
+    options: &GitAcquireOptions,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Result<(), Indirection>, GitAcquireError> {
+    let deadline = deadline_after(options.time_limit);
+    let mut pinned = options.clone();
+    pinned.env.extend([
+        (
+            OsString::from("GIT_DIR"),
+            dirs.git_dir.clone().into_os_string(),
+        ),
+        (
+            OsString::from("GIT_WORK_TREE"),
+            dirs.top.clone().into_os_string(),
+        ),
+    ]);
+    let listing = Runner {
+        options: &pinned,
+        cwd: dirs.top.clone(),
+        deadline,
+        config_env: Vec::new(),
+    }
+    .run(
+        "git ls-files",
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+        ],
+        &[0],
+        64 * 1024 * 1024,
+    )?;
+    let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
+    // each entry is `MODE ID STAGE\tPATH`
+    for entry in listing.split(|byte| *byte == 0) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let (head, path) = (&entry[..tab], &entry[tab + 1..]);
+        // (any stage: an unmerged gitlink is checked out all the same, as package C2b has it;
+        // its stages share one `<path>/.git`, looked at once)
+        if !head.starts_with(b"160000 ") {
+            continue;
+        }
+        let at = dirs.top.join(path_from_bytes(path.to_vec()));
+        let dotgit = at.join(".git");
+        let kind = match std::fs::symlink_metadata(&dotgit) {
+            Ok(found) => found.file_type(),
+            // (not checked out: Git reads nothing of it)
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Ok(Err(Indirection::Submodule)),
+        };
+        let Some(git_dir) = submodule_git_dir(&at, &dotgit, kind) else {
+            return Ok(Err(Indirection::Submodule));
+        };
+        let common = match std::fs::read(git_dir.join("commondir")) {
+            Ok(named) => {
+                let named = String::from_utf8(named).ok();
+                let Some(common) = named
+                    .as_deref()
+                    .map(str::trim_end)
+                    .and_then(|named| std::fs::canonicalize(git_dir.join(named)).ok())
+                else {
+                    return Ok(Err(Indirection::Submodule));
+                };
+                common
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+            Err(_) => return Ok(Err(Indirection::Submodule)),
+        };
+        for dir in [git_dir, common] {
+            if !allowed(&dir) {
+                return Ok(Err(Indirection::Submodule));
+            }
+            if looked.iter().any(|done| dir.starts_with(done)) {
+                continue;
+            }
+            if std::fs::symlink_metadata(dir.join("reftable/tables.list")).is_ok() {
+                return Ok(Err(Indirection::Submodule));
+            }
+            let mut look = Look {
+                left: LOOK_ENTRIES,
+                deepest: LOOK_DEPTH,
+                deadline,
+            };
+            if look.dir(&dir, 0).is_err() {
+                return Ok(Err(Indirection::Submodule));
+            }
+            looked.push(dir);
+        }
+    }
+    if deadline_after(std::time::Duration::ZERO) >= deadline {
+        return Ok(Err(Indirection::Submodule));
+    }
+    Ok(Ok(()))
+}
+
+/// The Git directory a submodule's `<at>/.git` of `kind` names, canonical: the directory
+/// itself; a link, followed; a regular file `gitdir: <dir>` (relative to `at`), up to 4 KiB.
+/// `None` for anything else (a FIFO, a device, a file that names no directory).
+fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Option<PathBuf> {
+    use std::io::Read as _;
+    let named = if kind.is_file() {
+        let mut text = Vec::new();
+        std::fs::File::open(dotgit)
+            .ok()?
+            .take(4096)
+            .read_to_end(&mut text)
+            .ok()?;
+        let text = String::from_utf8(text).ok()?;
+        at.join(text.strip_prefix("gitdir: ")?.trim_end())
+    } else if kind.is_dir() || kind.is_symlink() {
+        dotgit.to_path_buf()
+    } else {
+        return None;
+    };
+    std::fs::canonicalize(named).ok().filter(|dir| dir.is_dir())
 }
 
 /// A socket cannot be opened as a file, so Git reads nothing through one (fsmonitor's, where a
