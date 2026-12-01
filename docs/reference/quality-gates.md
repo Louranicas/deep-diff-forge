@@ -53,7 +53,13 @@ Across the tree:
 - **Local replica.** `scripts/ci_local.sh` (`just ci`) runs the CI gate jobs locally: 36 steps
   from 0.11.0 (35 in 0.10.0, 32 before). It prints the commit it gates and writes nothing into the checkout: the
   SBOM step generates into the gate's own scratch directory and compares, so `sbom.spdx.json` is
-  never rewritten, also when the step is stopped. Four steps run only there; they are listed as
+  never rewritten, also when the step is stopped. From 0.11.2 the release-script self-test runs
+  per commit only when a file it exercises differs from the last release tag (the list is
+  `release_self_test_why` in the script; no reachable tag, as in a clone without tags, runs it),
+  and in every gate with `DDF_GATE_FULL=1`, which the owner's release tool sets; the gate's second
+  line names the mode. A step not run is a line `SKIP <name>` with its reason, counted apart from
+  passed and failed steps in the line before `steps failed:` (for example
+  `steps passed: 35, skipped: 1 (release-script self-test), failed: 0`). Four steps run only there; they are listed as
   `LOCAL_ONLY` in `crates/deep-diff-forge-cli/tests/ci_replica.rs`, since GitHub's workflow is a
   mirror and is not changed for them (every step is a `ci.yml` step or a member of the list, and
   every member is a step): the **release-script self-test** (`scripts/test_release_local.sh`: a
