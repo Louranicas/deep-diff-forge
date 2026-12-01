@@ -127,7 +127,7 @@ Key structural invariants enforced by `docs/crate-edges.txt`:
 
 | Crate | Published | Role at `v0.11.0` (verified from crate `src/`) |
 | --- | --- | --- |
-| `core` | Yes | Pure vocabulary (`ReviewFile`, hunks, anchors), `InputSeal` with zero-dep FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA-256 (`seal.rs`, compiled with `opt-level = 3` in dev), exit-code and exit-7 reason-class registry (`exit.rs`), terminal/JSON safety (`util.rs`), deploy/release/process/snapshot types. |
+| `core` | Yes | Vocabulary (`ReviewFile`, hunks, anchors), `InputSeal` with zero-dep FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA-256 (`seal.rs`, compiled with `opt-level = 3` in dev), exit-code and exit-7 reason-class registry (`exit.rs`), terminal/JSON safety (`util.rs`), deploy/release/snapshot types, and its one I/O: the bounded child-process door `process::run_bounded` (deadline, output cap, process-group kill), which the hooks, the council's storage and `tuicr` calls use. |
 | `patch` | Yes | 42-shape strict Git header conformance parser (`parser.rs`, `CONFORMANCE.md`), `SealedReview`, `InputGuards`, Git acquisition via `--raw -z` with stray-byte binary source re-read (`diff_suppressed`, `git_acquire.rs`, `git_raw.rs`), `<old> <new>` file-pair diff (`diff_files`), scratch-dir `judge_patch` (`judge_patch.rs`), apply-able renderer, `review.v0` JSON. |
 | `projection` | Yes | Renderer-neutral inline and side-by-side rows and text, `\` note rows for lossy/invisible differences (`notes.rs`), terminal grapheme cell-width calculation (`width.rs`). |
 | `pipeline` | Yes | `IngestStage` and `RenderStage` (`--jsonl` event stream), and the shared source-pair review service behind `analyze` (`review.rs`). |
@@ -348,8 +348,7 @@ with exit 2 (see `deep-diff-forge --help`, "WITHDRAWN").
 Deep-Diff-Forge targets Linux and macOS. Windows is not a goal: the daemon uses Unix-domain
 sockets and refuses to compile elsewhere (`deep-diff-forge-daemon/src/lib.rs`, `compile_error!`),
 and the CLI and TUI depend on it unconditionally. The crates are not split to make a Windows build
-possible; library crates that happen to build on Windows (`core`, `patch`, `graph`, `learning`,
-non-client `sdk`) are not tested or released there.
+possible.
 
 ## Source headers (decision E-05, 2026-10-27)
 
