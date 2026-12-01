@@ -1169,6 +1169,10 @@ fn submodules_with_changes_that_are_not_committed_are_found() {
 /// control that it is live, and the way the look ran it before). Changes are still found: one
 /// staged in a submodule, and one in the submodule of a submodule.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture of a submodule and a nested one, with their controls"
+)]
 fn the_submodule_look_runs_no_filter_of_a_submodule() {
     use deep_diff_forge_patch::dirty_submodules;
     let scratch = Scratch::new("judge-patch-submodule-filter");
@@ -1655,6 +1659,10 @@ fn the_staged_change_runs_no_filter_of_the_repository() {
 /// runs where the repository's attributes choose it (the positive control), and so does plain
 /// `git status` with the repository's filter (the control that the filter is live).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "three scopes of the repository configuration, each with its controls"
+)]
 fn the_uncommitted_look_runs_no_filter_of_the_repository() {
     use deep_diff_forge_patch::has_uncommitted_changes;
     let scratch = Scratch::new("judge-patch-status-filter");

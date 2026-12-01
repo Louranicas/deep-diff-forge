@@ -11102,7 +11102,12 @@ fn a_directory_that_is_gone_is_in_the_tree_it_was_in() {
 /// | --- | --- | --- |
 /// | a key in a file marked assume-unchanged | named, "a failure stands there" | stands |
 /// | that file as it was committed | nothing said: read, and forgotten | — |
-/// | a key that a clean filter takes out | named, "a failure stands there" | stands |
+/// | a key that a clean filter takes out | named as a tree with changes, the failure standing | stands |
+///
+/// The clean filter's row changed in lane C2 of 0.11.2 (C2.3a): the stop's `git status` runs
+/// none of the repository's filters now, so it shows the change the filter took out, and the
+/// tree is named as one with changes (old outcome: `git status` showed nothing, and the tree
+/// was named by the judge's own reading, "`git status` there shows none of them").
 /// | that file marked skip-worktree as well | "could not be looked at", stands | stands |
 #[test]
 fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() {
@@ -11176,7 +11181,19 @@ fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() 
     assert_eq!(status(), "", "git status shows the change");
     // (it was forgotten above, and is back: it blocks)
     blocked(&stop_from(&linked, "s", &script));
-    named_and_stands("a clean filter", false);
+    let outside = allowed(&stop_from(&root, "s", &script)).to_owned();
+    assert!(
+        outside.contains(&format!(
+            "{}\" of this project has changes that are not committed",
+            std::fs::canonicalize(&linked).unwrap().display()
+        )) && outside.contains("A failure there has blocked a stop of this session and stands"),
+        "a clean filter: the tree whose change the repository's filter hides from plain `git status` was not named with its failure: {outside}"
+    );
+    let inside = allowed(&stop_from(&linked, "s", &script)).to_owned();
+    assert!(
+        inside.starts_with("deep-diff-forge: FAIL STANDS. "),
+        "a clean filter: {inside}"
+    );
 
     // the path marked skip-worktree as well: the judge's reading refuses such a tree, so
     // nothing is known of it from outside, and nothing is forgotten
@@ -11570,14 +11587,34 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
 /// Mutation run on `07df120`, `judge_units`: the submodules are looked at in half of the
 /// six seconds of looking, so that a `git status` that hangs there leaves the other working
 /// trees the other half (`* 2` for `/ 2` gave it all of it, and a linked tree with a change
-/// was "not looked at for lack of time").
+/// was "not looked at for lack of time"). Since lane C2 of 0.11.2 (C2.3b) the look asks each
+/// submodule by itself (`git status --ignore-submodules=dirty` inside it), so the project has a
+/// submodule and that is the call that hangs (before: an empty `.gitmodules`, and the project's
+/// `git status --ignore-submodules=none` hung).
 #[test]
 fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let scratch = Scratch::new("hook-slow-submodules");
     let root = repository(&scratch);
     let (script, _) = reading_judge(&scratch);
-    std::fs::write(root.join(".gitmodules"), "").unwrap();
-    commit_all(&root, "submodules: none yet");
+    let inner = scratch.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("i.rs"), "fn i() {}\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "inner"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            inner.to_str().unwrap(),
+            "vendor/inner",
+        ],
+    );
+    commit_all(&root, "a submodule");
     let linked = scratch.join("linked");
     git(
         &root,
@@ -11595,7 +11632,7 @@ fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let slow = git_with(
         &scratch,
         "slow-submodules",
-        "case \" $* \" in *\" --ignore-submodules=none \"*) sleep 30;; esac",
+        "case \" $* \" in *\" status \"*\" --ignore-submodules=dirty \"*) sleep 30;; esac",
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
     assert!(
@@ -16967,7 +17004,7 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
         // (old words, to 0.11.1: "a later hook takes the commit HEAD names then, so commits made
         // before it are not judged"; new since lane C2 of 0.11.2: what holds, the ledger's rule)
         said.contains("- The start of this session could not be recorded (another hook of this session was running, so this start recorded nothing): this session's own baseline was not saved, so a later hook takes the commit HEAD names then as its base; a commit made before that is still judged at a stop where the project's ledger shows it was made after the project was first recorded and it has no stop's verdict there."),
-        "{said}"
+        "a lost start did not say what holds: {said}"
     );
     assert_eq!(
         after, before,

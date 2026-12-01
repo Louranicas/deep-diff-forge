@@ -856,7 +856,9 @@ impl Look {
             let entry = entry.map_err(|_| Indirection::Unlooked)?;
             self.left = self.left.checked_sub(1).ok_or(Indirection::Unlooked)?;
             // (the clock is read once every 1,024 entries; `deadline_after` is its one door)
-            if self.left % 1024 == 0 && deadline_after(std::time::Duration::ZERO) >= self.deadline {
+            if self.left.is_multiple_of(1024)
+                && deadline_after(std::time::Duration::ZERO) >= self.deadline
+            {
                 return Err(Indirection::Unlooked);
             }
             // `DirEntry::file_type` does not follow a link
@@ -1638,6 +1640,10 @@ mod runner_tests {
     /// through one), a FIFO and a link are refused wherever they stand, and a `reftable`
     /// directory is refused by its own cause.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: `mkfifo` makes the FIFO the look must refuse"
+    )]
     fn the_look_is_bounded_and_refuses_what_it_does_not_look_through() {
         let (_dir, dirs) = layout("bounds");
         // the layout has 7 entries (HEAD, objects, objects/ab, refs, refs/heads, …/main, and the

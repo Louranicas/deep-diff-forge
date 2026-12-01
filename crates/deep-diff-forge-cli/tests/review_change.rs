@@ -782,6 +782,10 @@ fn each_link_or_special_file_git_reads_is_refused() {
 /// cut, in the CHANGELOG); a repository that keeps its refs in a `reftable` is refused by its own
 /// sentence.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture per layout, each answered or refused by its own sentence"
+)]
 fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
     let root = Scratch::new("look-layouts");
     let root = std::fs::canonicalize(root.path()).unwrap();
@@ -876,7 +880,9 @@ fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
     }
     std::fs::copy(main.join(".git/HEAD"), workdir.join(".git/HEAD")).unwrap();
     git(&workdir, &["checkout", "-q", "-f", "HEAD"]);
-    let refused = ask(&workdir, "working_tree").unwrap_err();
+    let refused = ask(&workdir, "working_tree")
+        .err()
+        .unwrap_or_else(|| panic!("git-new-workdir was answered"));
     assert_eq!(refused.message, link_refusal(&workdir), "git-new-workdir");
     // reftable
     let table = root.join("table");
@@ -885,7 +891,9 @@ fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
     std::fs::write(table.join("r.txt"), "r\n").unwrap();
     git(&table, &["add", "r.txt"]);
     git(&table, &["commit", "-qm", "r"]);
-    let refused = ask(&table, "working_tree").unwrap_err();
+    let refused = ask(&table, "working_tree")
+        .err()
+        .unwrap_or_else(|| panic!("a reftable repository was answered"));
     assert_eq!(
         refused.message,
         format!(
@@ -895,20 +903,23 @@ fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
     );
 }
 
-/// Lane C2 of 0.11.2, the limits the look states, each shown to hold as written: a pack hard
-/// linked from outside the root is read (a file under the root is in scope by its name there:
-/// threat table L2c), and a path replaced by a link after the look is read (L3b; a `git` first in
-/// `PATH` swaps the repository for a link to one outside the root when the acquisition's first
-/// Git command has answered, as Vesper's M2 schedules it). Controls: the hard-linked pack's
-/// commit is in the answer only through it, and without the swap the inside change is answered.
-#[test]
-fn a_hard_link_and_a_path_replaced_after_the_look_are_read_as_stated() {
-    use std::io::Write as _;
-    let (inside, outside) = (two_commits("limit-in"), two_commits("limit-out"));
-    let marker = "LIMIT_MARKER_OUTSIDE_6602";
+/// A repository outside every root whose last commit adds `secret.txt` holding `marker`.
+fn outside_with(name: &str, marker: &str) -> Dir {
+    let outside = two_commits(name);
     std::fs::write(outside.0.join("secret.txt"), format!("{marker}\n")).unwrap();
     git(&outside.0, &["add", "secret.txt"]);
     git(&outside.0, &["commit", "-qm", marker]);
+    outside
+}
+
+/// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a pack hard linked from
+/// outside the root is read (a file under the root is in scope by its name there: threat table
+/// L2c). The marker's commit is in the inside repository only through that pack.
+#[test]
+fn a_pack_hard_linked_from_outside_is_read_as_stated() {
+    let inside = two_commits("limit-in");
+    let marker = "LIMIT_MARKER_OUTSIDE_6602";
+    let outside = outside_with("limit-out", marker);
     git(&outside.0, &["repack", "-q", "-a", "-d"]);
     let packs = outside.0.join(".git/objects/pack");
     for entry in std::fs::read_dir(&packs).unwrap().filter_map(Result::ok) {
@@ -935,9 +946,20 @@ fn a_hard_link_and_a_path_replaced_after_the_look_are_read_as_stated() {
     .unwrap_or_else(|e| panic!("a hard-linked pack was refused: {}", e.message));
     assert!(
         answer.to_string().contains(marker),
-        "the hard-linked pack's commit was not read"
+        "the hard-linked pack's commit was not read: the limit L2c no longer holds as stated"
     );
+}
 
+/// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a path replaced by a link
+/// after the look is read (threat table L3b; a `git` first in `PATH` swaps the repository for a
+/// link to one outside the root when the acquisition's first Git command has answered, as
+/// Vesper's M2 schedules it, and puts it back after the diff). Control: without the swap the
+/// inside change is answered.
+#[test]
+fn a_path_replaced_after_the_look_is_read_as_stated() {
+    use std::io::Write as _;
+    let marker = "LIMIT_MARKER_OUTSIDE_6602";
+    let outside = outside_with("limit-swap-out", marker);
     let swapped = two_commits("limit-swap");
     std::fs::write(swapped.0.join("src/lib.rs"), "fn inside_only() {}\n").unwrap();
     let real = String::from_utf8(
