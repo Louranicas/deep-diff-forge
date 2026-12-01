@@ -60,9 +60,9 @@ pub(crate) fn run(args: &[String]) {
     }
     let document = check(session.as_deref(), base.as_deref(), args);
     // --require-pass: decided before the document is written, so a closed or full stdout keeps it.
-    // Exit 0 says a stop of this session on this state would let every unit through, so it needs
-    // the stop's whole answer: where a stop judges a unit this check did not, or with other
-    // inputs (each line of `stop.differences`), it can block, hold or leave one UNJUDGED.
+    // Exit 0 needs a unit, every unit a pass, and none of the differences the check tracks between
+    // itself and a stop of the session (each a line of `stop.differences`). It is no promise of
+    // what the next stop decides: what the check does not track stays (agent-hooks.md).
     if args.iter().any(|a| a == "--require-pass") {
         let units = document["units"].as_array().map_or(&[][..], Vec::as_slice);
         let failed = units
@@ -81,7 +81,7 @@ pub(crate) fn run(args: &[String]) {
                 .as_array()
                 .map_or(0, Vec::len);
             let text = format!(
-                "{0} of {0} units passed here, but this is not the stop's whole answer: a stop of this session judges otherwise in {differs} way(s), named in stop.differences, so it can still block, hold or leave a unit UNJUDGED",
+                "{0} of {0} units passed here, but the check could not establish that a stop of this session judges the same, for {differs} reason(s), listed in stop.differences",
                 units.len()
             );
             crate::refusal::pending(&[(class, text)]);
@@ -264,13 +264,18 @@ fn may_differ(checked: &crate::hook_run::Checked, answered: Option<&[String]>) -
     {
         said.push("a failure blocks a stop once: what has blocked before stands at the stop and does not block again (the session's memory of it is not read here)".to_owned());
     }
-    // (F12: what a stop holds once for, said here as UNJUDGED or HOLD, blocks the first stop)
-    if checked
-        .units
-        .iter()
-        .any(|(_, _, judged, _)| matches!(judged, Judged::Refused { .. }))
-    {
-        said.push("a cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop of a turn that meets it, at most three stops of the session, and is then UNJUDGED, or HOLD for the label (the session's memory of it is not read here)".to_owned());
+    // (F12: what a stop holds once for, said here as UNJUDGED or HOLD: a cause of the working tree
+    // is remembered by its state; a commit held for a label is held by the stop that judges it)
+    let refused = |commit: bool| {
+        checked.units.iter().any(|(_, id, judged, _)| {
+            matches!(judged, Judged::Refused { .. }) && id.is_some() == commit
+        })
+    };
+    if refused(false) {
+        said.push("a cause in the working tree that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) blocks the first stop that meets it; a later turn's first stop blocks again only when the cause's state has changed, at most three stops of the session; otherwise it is UNJUDGED, or HOLD for the label (the session's memory of it is not read here)".to_owned());
+    }
+    if refused(true) {
+        said.push("a commit held only for a label the judge does not know blocks the stop that first judges it, and each further such commit can block a later stop".to_owned());
     }
     let recorded = |id: &String| answered.is_some_and(|list| list.contains(id));
     let known = checked
@@ -351,8 +356,10 @@ fn installed(
     if found.is_none() {
         differs.push("no settings file Claude Code reads for this project registers a Stop hook of deep-diff-forge".to_owned());
     } else {
+        // (both sides resolved: the same binary through a link or another spelling is the stop's)
         let this = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-        if this.as_deref().and_then(Path::to_str) != Some(stop.program.as_str()) {
+        let hooked = std::fs::canonicalize(&stop.program).ok();
+        if this.is_none() || this != hooked {
             differs.push(format!("the registered Stop hook runs {}, not this binary: a stop offers that binary as its first ranker and reads the verdict by its rules", hook::shown_path(&stop.program)));
         }
     }
