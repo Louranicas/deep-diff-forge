@@ -786,7 +786,7 @@ pub const LOOK_DEPTH: usize = 24;
 /// content: the working tree's `.git` (a directory or a file, never a link), and every entry
 /// under the Git directory and the common directory, each a directory, a regular file or a
 /// socket (no symbolic link, FIFO or device; the common directory's `hooks` is passed whatever stands
-/// there, unless a looked directory lies under it: [`hooks_passed`]). A `reftable` directory with Git's
+/// there, unless a looked directory lies under it). A `reftable` directory with Git's
 /// `tables.list` refuses the repository: its storage is not looked into. Within
 /// [`LOOK_ENTRIES`], [`LOOK_DEPTH`] and the options' time limit, the deadline checked on entry,
 /// every 1,024 entries and before the answer (one file-system call can outlast it); past one of

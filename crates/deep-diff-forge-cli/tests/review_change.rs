@@ -1010,6 +1010,10 @@ fn socket_at(path: &Path) {
 /// (C2-CL-L1): `objects` as a link outside gets the link sentence whether or not the store it
 /// leads to has `info/alternates`.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per layout the look passes or refuses"
+)]
 fn what_the_look_passes_and_which_sentence_comes_first() {
     let lone = Scratch::new("look-passes-outside");
     let outside = std::fs::canonicalize(lone.path()).unwrap();
@@ -1061,7 +1065,17 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     for link in [false, true] {
         let main = two_commits(&format!("hooks-linked-tree-{link}"));
         let tree = main.0.join("wt");
-        git(&main.0, &["worktree", "add", "-q", "-b", "side", tree.to_str().unwrap()]);
+        git(
+            &main.0,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                tree.to_str().unwrap(),
+            ],
+        );
         let common = main.0.join(".git");
         std::fs::create_dir_all(common.join("hooks")).unwrap();
         std::fs::rename(common.join("worktrees/wt"), common.join("hooks/wt")).unwrap();
@@ -1076,13 +1090,16 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
         let engine = allowing(&[&main.0]);
         let answer = call(&engine, &json!({"repo": tree, "selection": "working_tree"}));
         if link {
-            let error = answer
-                .err()
-                .unwrap_or_else(|| panic!("a link in a linked tree's Git directory under hooks was passed"));
+            let error = answer.err().unwrap_or_else(|| {
+                panic!("a link in a linked tree's Git directory under hooks was passed")
+            });
             assert_eq!(error.message, link_refusal(&tree));
         } else {
             answer.unwrap_or_else(|e| {
-                panic!("(control) a linked tree under hooks was refused: {}", e.message)
+                panic!(
+                    "(control) a linked tree under hooks was refused: {}",
+                    e.message
+                )
             });
         }
     }
