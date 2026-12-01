@@ -826,6 +826,22 @@ pub(crate) fn notice_output(reason: &str, last: bool) -> String {
     .to_string()
 }
 
+/// What an advice hook prints, once per session and reason, when it could not record the
+/// session's state (`reason`, the cause): no advice is given, since advice that cannot be
+/// recorded would be given again after every tool call. It says no more than the hook knows: not
+/// whether the change was read or anything was found (review of P5e, B3 and E2).
+pub(crate) fn unrecorded_output(reason: &str) -> String {
+    let reason = display_safe(reason);
+    let text = format!(
+        "deep-diff-forge: no advice was given because this hook could not record its session state: {reason}. (Said once in this session.)"
+    );
+    json!({
+        "systemMessage": text,
+        "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text},
+    })
+    .to_string()
+}
+
 /// What a stop says when nothing could be judged before a repository or a base was found.
 pub(crate) fn unjudged_message(reason: &str) -> String {
     format!(

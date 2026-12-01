@@ -178,7 +178,7 @@ impl ReasonClass {
             ),
             Self::FailUnsavedContinuing => (
                 "fail.unsaved_continuing",
-                "FAIL STANDS (the hook cannot keep its own record)",
+                "FAIL STANDS (this stop could not save its record)",
                 "never",
                 "a failure at a stop that follows a block while the state cannot be saved",
             ),
