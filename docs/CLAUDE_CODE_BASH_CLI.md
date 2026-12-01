@@ -87,7 +87,7 @@ deep-diff-forge findings verify --findings found.jsonl --require-findings --requ
 deep-diff-forge agent setup --client claude --allow-repo "$PWD" --hooks
 deep-diff-forge agent setup --client codex --allow-repo "$PWD"
 deep-diff-forge agent doctor --gate --json
-deep-diff-forge agent check --require-pass --json
+deep-diff-forge agent check --session "$SESSION_ID" --require-pass --json
 deep-diff-forge agent check --session <SESSION_ID> --json
 deep-diff-forge agent verify-branch main..HEAD --json
 

@@ -11547,14 +11547,26 @@ pub(crate) struct SessionSeen {
     pub(crate) tips: Result<Vec<String>, String>,
     /// The commits of the session that have their answer.
     pub(crate) answered: Vec<String>,
+    /// Those of them whose recorded answer is not a pass: a hold, a fail or a final UNJUDGED, which
+    /// a stop reports without asking the judge again, and a no-verdict, which a stop asks about
+    /// again only in its turn and can leave UNJUDGED at the next stop.
+    pub(crate) answered_not_pass: Vec<String>,
+    /// Why a stop of the session cannot use its state (the state directory is not the user's own,
+    /// or the hooks' key cannot be used), so that it judges as a stateless stop does; `None`
+    /// where it can. Read as a stop reads them: no key is made, no link followed for writing.
+    pub(crate) unusable: Option<String>,
 }
 
 /// The state of `session`, read only: the file is opened for reading as every hook reads it
 /// ([`load_read`]); no lock is taken and nothing is made or written, the state directory
 /// included. `agent check` is no hook of the session and must leave its record as it is.
 pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
-    let dir = match state_dir(false) {
-        StateDir::Own(dir) | StateDir::NotOwn { dir, .. } => dir,
+    let (dir, not_own) = match state_dir(false) {
+        StateDir::Own(dir) => (dir, None),
+        StateDir::NotOwn { dir, .. } => {
+            let why = not_own_words(&dir);
+            (dir, Some(why))
+        }
         StateDir::None(why) => return Err(why.kept_words()),
     };
     let file = state_file(&dir, session);
@@ -11583,6 +11595,15 @@ pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
     };
     Ok(SessionSeen {
         tips,
+        answered_not_pass: answered
+            .iter()
+            .filter_map(|entry| match answer(entry)? {
+                (_, Answer::Pass) => None,
+                (id, _) => Some(id.to_owned()),
+            })
+            .collect(),
+        // (a key a stop would make where there is none is no cause: nothing is made here)
+        unusable: not_own.or_else(|| hook_key(&dir, || Ok([0; 32])).err()),
         answered: answered
             .iter()
             .filter_map(|entry| Some(entry.split_once(':')?.0.to_owned()))
@@ -11616,25 +11637,74 @@ pub(crate) fn project_of(dir: &Path) -> Result<(PathBuf, String), String> {
 }
 
 /// How a stop of a session at `top` whose base is `base` differs from `agent check --session`
-/// by the project's accepted policy (release 0.11.1), which the check does not read: the stop
-/// also judges every unit under it where its file differs from the one at `base`, or cannot read
-/// it. `None` when the stop judges under the policy at `base` alone, as the check does.
-pub(crate) fn accepted_differs(top: &Path, base: &str, args: &[String]) -> Option<String> {
+/// by what it reads of the project that the check does not: the project lock (a stop that cannot
+/// take it has no accepted policy), the project's accepted policy (release 0.11.1: the stop also
+/// judges every unit under it where its file differs from the one at `base`, or cannot read it),
+/// and the edge of a shallow clone among `commits`, the commits the check judged (a stop gives
+/// such a commit no verdict). Empty when none of these applies.
+pub(crate) fn accepted_differs(
+    top: &Path,
+    base: &str,
+    args: &[String],
+    commits: &[String],
+) -> Vec<String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(top, deadline).ok()?;
+    let Ok(place) = place_of(top, deadline) else {
+        return Vec::new();
+    };
+    let mut said = Vec::new();
+    // (P5e: a stop that cannot take the project lock has no accepted policy, so what the policy
+    // at the base passes is UNJUDGED there; the doctor's look, which makes nothing. A lock another
+    // holds now is the doctor's "ready", but a stop waits for it only so long)
+    let held = std::cell::Cell::new(false);
+    let trouble = project_lock_trouble(&place.own, |file| {
+        let got = lock::exclusive(file);
+        held.set(matches!(got, Err((_, nix::errno::Errno::EWOULDBLOCK))));
+        got
+    });
+    if let Some(trouble) = trouble {
+        said.push(format!(
+            "a stop of this session cannot take the project lock, so {trouble}"
+        ));
+    } else if held.get() {
+        said.push(format!(
+            "another process holds the project lock now: a stop waits at most {} seconds for it, and if it is still held then, what the policy would pass is UNJUDGED at that stop",
+            PROJECT_LOCK_WAIT.as_secs()
+        ));
+    }
     let name = policy_name(args);
     let read = crate::ledger::frontier(&place.own);
     let accepted = project_policy(&place, read.as_ref().ok(), &name, deadline, None).accepted;
-    match accepted.second_half(&place, base, &name, deadline)? {
-        SecondHalf::Policy { commit, .. } => Some(format!(
+    match accepted.second_half(&place, base, &name, deadline) {
+        Some(SecondHalf::Policy { commit, .. }) => said.push(format!(
             "a stop of this session also judges every unit under the project's accepted policy (the one at commit {}), whose file differs from the one at the session's base, and the stricter answer stands; this check judges under the policy at the session's base alone",
             commit.chars().take(7).collect::<String>()
         )),
-        SecondHalf::Unreadable(why) => Some(format!(
+        Some(SecondHalf::Unreadable(why)) => said.push(format!(
             "a stop of this session cannot read the project's accepted policy ({}), so a unit that passes here is UNJUDGED at the stop",
             deep_diff_forge_core::display_safe(&why.text)
         )),
+        None => {}
     }
+    // (a commit at the edge of a shallow clone: its own change cannot be read, and a stop gives it
+    // no verdict; a true root commit is no such commit)
+    if !commits.is_empty() {
+        match shallow_commits(&place.common) {
+            Ok(edge) => {
+                let cut = commits.iter().filter(|id| edge.contains(*id)).count();
+                if cut > 0 {
+                    said.push(format!(
+                        "{cut} of the commits judged here are at the edge of this shallow clone: a stop cannot read their own change and gives them no verdict (`git fetch --unshallow` gets the history); this check judged each as if it added the whole tree"
+                    ));
+                }
+            }
+            Err(why) => said.push(format!(
+                "a stop of this session gives a commit with no parent no verdict here: {}",
+                deep_diff_forge_core::display_safe(&why)
+            )),
+        }
+    }
+    said
 }
 
 /// How many commits a stop of a session at `top` judges by the project's frontier (F13.b) that
