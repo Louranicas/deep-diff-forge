@@ -1192,7 +1192,7 @@ pub fn worktrees(
 /// Whether the working tree at `tree` (a top level) has changes that are not committed: staged,
 /// unstaged or untracked, or in a submodule. Asked with `git status` with optional locks
 /// disabled, and with every filter the repository's own configuration defines switched off
-/// ([`repository_filters_off`]): `git status` gives a tracked file whose time changed to the
+/// (`repository_filters_off`): `git status` gives a tracked file whose time changed to the
 /// clean filter, and a stop ran a repository's program through it from a linked tree, for a
 /// repository with no commit and for another tree (lane C2 of 0.11.2, C2.3a; measured on 0.11.1
 /// and the lane's base). `--ignore-submodules=dirty`: to see whether a submodule is dirty Git
@@ -1483,7 +1483,7 @@ pub fn merge_base(
 /// of the outer repository shows a submodule only as the commit it is at.
 ///
 /// Each submodule is asked by itself, under its own configuration's filters switched off
-/// ([`repository_filters_off`] of that submodule), with `--ignore-submodules=dirty`, and a
+/// (`repository_filters_off` of that submodule), with `--ignore-submodules=dirty`, and a
 /// submodule of a submodule is asked the same way in turn. Before, one `git status
 /// --ignore-submodules=none` of the outer repository had Git run a status inside each
 /// submodule under that submodule's own configuration, which no listing taken in the outer
@@ -1493,8 +1493,8 @@ pub fn merge_base(
 /// that is not committed.
 ///
 /// # Errors
-/// Any [`GitAcquireError`] from running Git; more than [`SUBMODULES_CAP`] submodules, or
-/// submodules nested deeper than [`SUBMODULE_DEPTH`]; a submodule filter whose name is not UTF-8.
+/// Any [`GitAcquireError`] from running Git; more than 256 submodules, or
+/// submodules nested deeper than 8 levels; a submodule filter whose name is not UTF-8.
 pub fn dirty_submodules(
     top: &Path,
     options: &GitAcquireOptions,
