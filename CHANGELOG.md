@@ -142,7 +142,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   link, a FIFO, or a file it cannot open or lock) or that another process holds when the check
   looks, a session state a stop cannot use (the state directory's name is a link, or the hooks'
   key is not a usable key), a commit an earlier stop of the session answered with a hold, a fail,
-  a final UNJUDGED or no verdict yet, and a commit at the edge of a shallow clone. The reason
+  a final UNJUDGED or no verdict yet, and a commit at the edge of a shallow clone. The check's own
+  sentence (stdout and `stop.said`) is "The check found no tracked difference between its units
+  and inputs and those of a stop of this session. The next stop can still decide differently."
+  or "The check could not establish that its units and inputs match a stop of this session. See
+  the listed differences." (until now "Equal to the stop in its units and inputs: …" and "This is
+  not the stop's whole answer: …"). The reason
   reads "refused: N of N units passed here, but the check could not establish that a stop of this
   session judges the same, for K reason(s), listed in stop.differences". 0.11.1 exited 0 there;
   measured on 0.11.1: a session commit with a secret that the stop blocks under the project's
@@ -151,8 +156,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the causes added in this release (recognised lock faults and a held lock, a state a stop cannot
   use, recorded answers that are not a pass, the shallow edge) can change `stop.whole_answer` from
   true to false and add a line to `stop.differences`. A registered Stop hook that names this
-  binary through a link or another spelling is compared by its canonical path and is no longer
-  taken for another program (the base refused it). **Changed behaviour:** every such check now
+  binary by an absolute path through a link or another spelling is compared by its canonical
+  path (a program named by a bare word is compared as text, never resolved against the directory
+  the check runs in). The integration base marked this as a difference but exited 0 on an otherwise passing check. The first C3 build exited 7; this build recognizes the same executable. **Changed behaviour:** every such check now
   exits 7, among them every `--require-pass` without `--session` (the CI form `--range
   origin/main..HEAD` included: a CI gate on what stops decided is `agent verify-branch
   BASE..HEAD`; `agent check` without a session is advice). Among the newly refused: a partial
@@ -164,9 +170,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - **`agent check` says how a cause a stop holds once blocks** (lane C3, part 2): for a cause in the
   working tree (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a
   label the judge does not know), which the check answers UNJUDGED or HOLD, "The stop may differ: a
-  cause in the working tree that cannot pass as it is (…) blocks the first stop that meets it; a
-  later turn's first stop blocks again only when the cause's state has changed, at most three
-  stops of the session; otherwise it is UNJUDGED, or HOLD for the label"; for a commit held only
+  working-tree cause that cannot pass as it is (…) can block the first stop of a turn that
+  encounters it. If it first appears on a stop already following a block, it waits for a fresh
+  turn. A later turn's first stop blocks again only when the cause's state has changed, at most
+  three stops of the session; otherwise it is UNJUDGED, or HOLD for the label"; for a commit held only
   for such a label, "a commit held only for a label the judge does not know blocks the stop that
   first judges it, and each further such commit can block a later stop". `--require-pass` exited
   7 for them before and still does.
