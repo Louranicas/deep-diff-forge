@@ -84,13 +84,19 @@ pub(crate) fn load_vault_key_file(path: &Path) -> std::io::Result<[u8; 32]> {
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
     let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "vault key target is not a regular file",
+        ));
+    }
+    if meta.uid() != current_euid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "vault key file must be owned by the current user",
         ));
     }
     if (meta.mode() & 0o077) != 0 {
@@ -105,7 +111,7 @@ pub(crate) fn load_vault_key_file(path: &Path) -> std::io::Result<[u8; 32]> {
             "vault key file metadata exceeds 256-byte cap",
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(257);
     std::io::Read::take(&file, 257).read_to_end(&mut bytes)?;
     parse_and_zeroize_vault_key_buf(&mut bytes)
 }
@@ -269,7 +275,17 @@ where
         }
         let stream = match incoming {
             Ok(stream) => stream,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
             Err(err) => return Err(err),
         };
         reap_finished_handles(&mut handles);

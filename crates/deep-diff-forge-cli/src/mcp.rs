@@ -130,11 +130,26 @@ struct NogoodGateMeta {
     risk_band: u64,
 }
 
-#[derive(Debug)]
 struct VaultState {
     key: [u8; 32],
     peer_uid: u32,
     replay: ReplayWindow64,
+}
+
+impl std::fmt::Debug for VaultState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultState")
+            .field("key", &"[REDACTED]")
+            .field("peer_uid", &self.peer_uid)
+            .field("replay", &self.replay)
+            .finish()
+    }
+}
+
+impl Drop for VaultState {
+    fn drop(&mut self) {
+        self.key.fill(0);
+    }
 }
 
 /// The per-session state: legacy handshake version, allowed repository roots, optional 5-Shield
@@ -1153,7 +1168,7 @@ impl Server {
         ng_preimage.push(class_mask);
         let ng_key = sha256(&ng_preimage);
 
-        if self.nogoods.contains(&patch_digest) || self.nogoods.contains(&ng_key) {
+        if self.nogoods.contains(&ng_key) {
             let meta = self
                 .nogood_meta
                 .get(&ng_key)
@@ -1183,7 +1198,6 @@ impl Server {
         )
         .map_err(|error| match error {
             deep_diff_forge_patch::ReviewError::Parse(e) => {
-                self.nogoods.insert_digest(patch_digest);
                 tool_error(&e.without_input().to_string())
             }
             refused @ deep_diff_forge_patch::ReviewError::Refused(_) => {
@@ -1268,7 +1282,7 @@ impl Server {
         let nogood_entries = self.nogoods.len();
         let vault_active = self.vault.is_some();
 
-        let repo_clamped = u64::try_from(allowed_repo_count.min(0xFFFF)).unwrap_or(0);
+        let repo_clamped = u64::try_from(allowed_repo_count.min(0x3FFF)).unwrap_or(0);
         let nogood_clamped = u64::try_from(nogood_entries.min(0xFFFF)).unwrap_or(0);
         let packed_posture = (u64::from(capability_ceiling) << 48)
             | (u64::from(effect_ceiling as u8) << 40)
@@ -4077,9 +4091,14 @@ mod tests {
                 &json!({"name": "gyroid_gate_patch", "arguments": {"patch": broken}}),
             ))
             .unwrap();
-        assert_eq!(bad2["result"]["isError"], false);
-        assert_eq!(bad2["result"]["structuredContent"]["nogood_hit"], true);
-        assert_eq!(bad2["result"]["structuredContent"]["verdict"], "deny");
+        assert_eq!(bad2["result"]["isError"], true);
+        assert_eq!(
+            bad2["result"]["content"][0]["text"],
+            bad1["result"]["content"][0]["text"]
+        );
+
+        // VaultState Debug formatting redacts raw key material (N7).
+        assert!(format!("{server:?}").contains("[REDACTED]"));
 
         // Posture report reflects live state without leaking key or allowed_root path.
         let att6 = mint_att(
@@ -4106,7 +4125,7 @@ mod tests {
         assert_eq!(p["capability_ceiling"], 15);
         assert_eq!(p["effect_ceiling"], "proc");
         assert_eq!(p["allowed_repo_count"], 1);
-        assert_eq!(p["nogood_cache"]["entries"], 2);
+        assert_eq!(p["nogood_cache"]["entries"], 1);
         assert_eq!(p["replay_window"]["accepted_count"], 6);
         assert_eq!(p["replay_window"]["highest_nonce"], 15);
     }

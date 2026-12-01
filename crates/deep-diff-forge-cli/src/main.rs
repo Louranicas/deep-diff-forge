@@ -2424,6 +2424,11 @@ fn run_mcp(args: &[String]) {
         }
         return;
     }
+    #[cfg(not(unix))]
+    if unix_socket.is_some() {
+        eprintln!("error: --unix-socket and --vault-key-file require a Unix host");
+        std::process::exit(exit::USAGE);
+    }
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     let served = if canonical.is_empty() {
         mcp::serve(&mut input, &mut output)
