@@ -905,7 +905,7 @@ fn layouts_git_makes_are_read_and_links_and_reftable_are_refused() {
 
 /// A socket at `path`: bound in a scratch directory of a short name and moved there, since a
 /// socket's path must fit `sun_path` (107 bytes on Linux, 103 on macOS) and a scratch path under
-/// the gate's temp dir did not (the gate of round 2: "path must be shorter than SUN_LEN"). The
+/// the gate's temp dir did not (the gate of round 2: "path must be shorter than `SUN_LEN`"). The
 /// file stays a socket after its listener is gone.
 fn socket_at(path: &Path) {
     let short = Scratch::new("sk");
@@ -969,7 +969,9 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
             .unwrap();
     });
     assert!(!ran.exists(), "a hook ran");
-    answered("a socket elsewhere", &|r| socket_at(&r.join(".git/monitor.sock")));
+    answered("a socket elsewhere", &|r| {
+        socket_at(&r.join(".git/monitor.sock"));
+    });
     let r = two_commits("passes-socket-index");
     std::fs::remove_file(r.0.join(".git/index")).unwrap();
     socket_at(&r.0.join(".git/index"));
