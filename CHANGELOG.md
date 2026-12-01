@@ -192,7 +192,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   C1). **Changed from 0.11.1:** past 256 submodules or 8 levels, and for a submodule whose
   filter name is not UTF-8, the uncommitted change is not judged (UNJUDGED); a submodule at a
   path that is not UTF-8 is not asked whether it has uncommitted changes: they are neither named
-  nor counted. The look at a working tree and the listing of intent-to-add entries (lane C1's repaired
+  nor counted. A stop costs about 9 ms more per checked-out submodule (measured: a stop with 100
+  checked-out submodules and no `.gitmodules`, 0.18 s with none, 1.31 s; 0.11.1 0.47 s, which
+  looked at none of them; load about 13), and a stop with no `.gitmodules` and no linked tree
+  runs one `git ls-files --stage` more to see whether the index records a submodule. The look at a working tree and the listing of intent-to-add entries (lane C1's repaired
   runner) had Git enter each submodule the same way, and ran its filter too (measured on the
   C2.3b build); they pass `--ignore-submodules=dirty` now, and a tree's submodules are asked by
   themselves. So did the staging of the tree for the judge (`git add --all` in the scratch
