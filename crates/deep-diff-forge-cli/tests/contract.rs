@@ -952,6 +952,65 @@ fn help_lists_no_planned_mode_and_each_withdrawn_one_is_refused() {
     }
 }
 
+/// `claude-code-contract` states what ships. Until 0.11.2 it promised "future JSON/JSONL modes"
+/// with "stable file, hunk, span, and annotation ids" (JSON had long shipped; there are no span
+/// or annotation ids) and a `--human` that was never planned (audit contracts RC-03). Each of
+/// its first and last guarantees is checked here against the binary: every contract command
+/// refuses an argument with exit 2 and prints the same text twice; every hunk of a review
+/// document carries a 64-hex `address` and `body_sha256`, and the same input gives the same bytes.
+#[test]
+fn claude_code_contract_states_what_ships() {
+    let (code, stdout, _) = run(&["claude-code-contract"], "");
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains(
+            "  - a contract command takes no arguments and prints the same fixed text on stdout.\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "  - the review document (--json, review.v0) gives each hunk an `address` (SHA-256\n    over its path, ranges and body) and a `body_sha256`; the same input gives\n    byte-identical output.\n"
+        ),
+        "{stdout}"
+    );
+    for stale in ["future", "--human", "span", "annotation ids"] {
+        assert!(!stdout.contains(stale), "{stale}: {stdout}");
+    }
+    for command in [
+        "claude-code-contract",
+        "chain-contract",
+        "cluster-contract",
+        "loom-contract",
+    ] {
+        let (first, text, _) = run(&[command], "");
+        let (second, again, _) = run(&[command], "");
+        assert_eq!((first, second), (0, 0), "{command}");
+        assert_eq!(text, again, "{command}");
+        let (refused, out, _) = run(&[command, "x"], "");
+        assert_eq!((refused, out.as_str()), (2, ""), "{command} x");
+    }
+    let patch = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n@@ -10,2 +10,2 @@\n x\n-y\n+z\ndiff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-p\n+q\n";
+    let (code, document, err) = run(&["--stdin-patch", "--json"], patch);
+    assert_eq!(code, 0, "{err}");
+    let (_, again, _) = run(&["--stdin-patch", "--json"], patch);
+    assert_eq!(document, again);
+    let review: serde_json::Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(review["schema"], "deep-diff-forge.review.v0");
+    let hex = |v: &serde_json::Value| {
+        v.as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let mut hunks = 0;
+    for file in review["files"].as_array().unwrap() {
+        for hunk in file["hunks"].as_array().unwrap() {
+            assert!(hex(&hunk["address"]) && hex(&hunk["body_sha256"]), "{hunk}");
+            hunks += 1;
+        }
+    }
+    assert_eq!(hunks, 3, "{review}");
+}
+
 /// `loom-contract` records the withdrawal instead of promising phases nobody owns.
 #[test]
 fn loom_contract_records_the_withdrawal() {

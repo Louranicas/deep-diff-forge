@@ -2447,10 +2447,12 @@ fn claude_code_contract() {
 deep-diff-forge claude-code-contract v0
 
 GUARANTEES:
-  - stdout is machine-readable for contract commands unless --human is added later.
+  - a contract command takes no arguments and prints the same fixed text on stdout.
   - non-zero exit code means the requested contract failed.
   - patch truth is never replaced by agent annotations.
-  - future JSON/JSONL modes will use stable file, hunk, span, and annotation ids.
+  - the review document (--json, review.v0) gives each hunk an `address` (SHA-256
+    over its path, ranges and body) and a `body_sha256`; the same input gives
+    byte-identical output.
 
 BOOTSTRAP COMMANDS:
   deep-diff-forge --self-test
@@ -2467,12 +2469,18 @@ deep-diff-forge chain-contract v0
 
 GUARANTEES:
   - stdin is read only by --stdin-patch, learn record --stdin, findings verify and
-    review (each takes the patch or receipt there), and rpc and mcp (their protocol).
+    review (each takes the patch or receipt there), rpc and mcp (their protocol),
+    agent hook (the client's event), agent policy-accept (the typed digest, at a
+    terminal or with --yes-from-pipe), and envelope, which hands it to the command
+    it wraps.
   - stdout carries primary records; stderr carries diagnostics and progress.
   - JSON output is one complete document; JSONL output is one event per line.
   - every JSON document names its schema; every JSONL record names its event.
   - a closed stdout pipe (`| head`) exits 0 and the reader keeps what it read;
-    any other write failure exits 3 (io).
+    any other write failure exits 3 (io). Except: a verdict refusal that is
+    pending exits 7 with its reasons in both cases; envelope keeps the wrapped
+    command's exit code when its reader closes the pipe; and the review cockpit
+    exits 6 when its terminal fails.
 
 SHIPPED MODES (each one command; the shell joins them):
   deep-diff-forge --git-working-tree --json

@@ -15,7 +15,8 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   tools**, `deep-diff-forge rpc` (protocol 3), `findings verify`, `eval`,
   `bench`, and the complete Claude Code agent integration
   (`agent setup --hooks`, `agent doctor --gate`, `agent check`,
-  `agent verify-branch`, `agent hook`, hook state `deep-diff-forge.hook-state.v13`
+  `agent verify-branch`, `agent hook`, from 0.11.1 `agent policy-accept`, hook state
+  `deep-diff-forge.hook-state.v13`
   and the project outcome ledger under `.git/deep-diff-forge/ledger.jsonl`).
 - **Withdrawn** (exit `2` with replacement): `chain`, `cluster`, `loom`.
 - **Not built:** commands listed under [Not built](#not-built-planned-unless-marked-withdrawn).
@@ -70,7 +71,7 @@ git diff | deep-diff-forge --stdin-patch --rank --json --allow-empty
 # structured Git input (runs git itself; sees untracked files and C-quoted paths)
 deep-diff-forge --git-working-tree --include-untracked --json
 deep-diff-forge --git-staged --rank --fail-on security,integrity
-deep-diff-forge --git-range main..HEAD --repo ../other --diagnostics --json
+deep-diff-forge --git-range "$(git -C ../other merge-base main HEAD)..HEAD" --repo ../other --diagnostics --json
 deep-diff-forge --git-working-tree --acquisition-json
 
 # two regular files through hardened `git diff --no-index`, sealed (`--` if a path is a command name)

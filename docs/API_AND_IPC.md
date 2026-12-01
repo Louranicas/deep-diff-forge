@@ -255,6 +255,13 @@ unless `--allow-empty` is passed.
 `cache_entries` is always `0`: there is no response cache (`handler.rs`, decision
 D-03).
 
+For a Git change the two surfaces offer different views: the daemon's and `rpc`'s `review.change`
+takes `view` `outline`, `hunks`, `review` or `rank` and refuses `diagnostics` (error `-32602`),
+while MCP's `review_change` takes `outline`, `hunks` or `diagnostics` and refuses `review` and
+`rank`. So the daemon, `rpc` and the SDKs cannot get the diagnostics of a Git change, and MCP cannot
+get its full review or ranking. No document records a reason for the difference; it is stated
+here as it stands.
+
 **Parity:** `diff.compute`, `diff.rank` and `diff.diagnostics` share the parser,
 input seal, renderer and `InputGuards` with the CLI. `agent doctor` verifies
 live in-process parity across CLI, daemon dispatcher and MCP for `review.v0`,

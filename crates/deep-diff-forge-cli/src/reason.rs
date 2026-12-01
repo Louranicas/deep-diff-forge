@@ -4,13 +4,13 @@
 //! decided where it is decided without the class (`hook::blocks_now`,
 //! `hook::decide_stop_trees`), and the column "holds" below says what those decide.
 //!
-//! The rule of the codes (stated in `docs/reference/agent-hooks.md`, "Reason classes", which
-//! holds this table word for word): a code's meaning never changes; codes are added without a
-//! version change; a consumer treats an unknown code as not a PASS; removing one is a new
-//! ledger version. The three codes written before this table (`work.unreadable`,
-//! `work.skip_worktree`, `hold.version_gap`, and `fail.stands`, `fail.new`,
-//! `fail.unsaved_continuing`, `hold.rule`, `pass`) keep their spelling: ledgers on disk hold
-//! them.
+//! The rule of the codes (when a meaning may change, how codes are added and removed, what a
+//! consumer does with an unknown one) is stated once, in `docs/reference/agent-hooks.md`,
+//! "Reason classes", which also holds this table word for word
+//! (`tests/contract.rs`, `reason_classes_match_the_document`). The eight codes written before
+//! this table (`pass`, `fail.new`, `fail.stands`, `fail.unsaved_continuing`, `hold.rule`,
+//! `hold.version_gap`, `work.unreadable`, `work.skip_worktree`) keep their spelling: ledgers on
+//! disk hold them.
 
 /// Why an outcome is what it is. Every variant has its row in [`ReasonClass::row`], which is
 /// matched exhaustively: a new cause cannot be built without its code, its printed phrase,

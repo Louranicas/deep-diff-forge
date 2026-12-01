@@ -126,6 +126,31 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   also makes such a file a raw record with no patch block, which the pairing refuses, so it is
   not used; the documents that said nothing is written now say this.
 
+### Contract texts and documents corrected to what the code does
+
+- **`chain-contract` names every command that reads stdin and every exception to its exit on a
+  failed write.** It now lists `agent hook`, `agent policy-accept` (the typed digest, at a terminal
+  or with `--yes-from-pipe`) and `envelope` (which hands stdin to the command it wraps) beside the
+  readers it named, and says that a pending verdict refusal exits 7 even on a closed or full
+  stdout, that `envelope` keeps the wrapped command's code on a closed pipe and that the review
+  cockpit exits 6 when its terminal fails. Before, it said a write failure other than a closed
+  pipe always exits 3, which a test of the same tree contradicted. Behaviour is unchanged; the
+  printed text changed, and a test now counts the places in the source that read stdin.
+- **`claude-code-contract` no longer promises "future JSON/JSONL modes" or a `--human`.** It says
+  that a contract command takes no arguments and prints the same text, and that each hunk of the
+  review document carries an `address` and a `body_sha256`. It is not withdrawn.
+- **Documents:** `core` is described with its one I/O, the bounded child-process door; the
+  sentence that `core` and other library crates build on Windows is gone (`core` does not); the
+  roadmap's readiness paragraph keeps only the current verdict; `agent policy-accept` (0.11.1) is
+  in the agent command list; the Python client installs from `v0.11.1`; the README's range example
+  reviews from the merge base, since `main..HEAD` on a branch `main` has moved past also shows
+  `main`'s newer changes reversed; the README's verify line names what the clone needs; the
+  quality-gates page says that GitHub runs `ci` and `codeql` on pull requests to the mirror; the
+  council's gate environment is the variables passed explicitly plus Podman's default proxy
+  variables (measured on Podman 6.2.1), and rootless Podman is the operator's setup, not checked;
+  the daemon's and MCP's views of a Git change are stated as different; the terminal-session image
+  is rendered again and the architecture image carries no version or counts.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
