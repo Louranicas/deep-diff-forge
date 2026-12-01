@@ -89,6 +89,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `error.data.requested` is cut to 1,024 rendered bytes with hidden characters shown as escapes,
   as the server's other echoes are, and a value that is not a string is named by its JSON type
   ("(a JSON number)"); before, it came back whole.
+- **An untracked link to a directory no longer fails an acquisition with untracked files**
+  (`--include-untracked`, `review_change`'s `include_untracked`): it is listed in
+  `omitted_untracked`, as a nested repository is, and the rest is captured. Git's `--no-index`
+  had followed it and compared `/dev/null` with the file `null` in the directory it points at;
+  nothing of that directory is read now. A link that becomes one after the look still fails the
+  acquisition, as before.
 
 ## [0.11.1] - 2026-11-30
 

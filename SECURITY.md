@@ -1308,7 +1308,8 @@ says when it closed:
   naming only the path as sent, and a repository refused for a directory Git resolved outside the
   roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1
   gave the errno and the resolved path). Git's own words when it cannot read a repository under a
-  root are passed on as before, and can name where that repository's `.git` file points.
+  root are passed on as before, and can name where that repository's `.git` file points. An
+  untracked link to a directory is listed in `omitted_untracked` and not followed.
   The roots are an operator decision: any client of that daemon or MCP server can
   read every change under them, though never write anything.
 - **Closed in 0.4.0: two `daemon start`s cannot race.** Before, between

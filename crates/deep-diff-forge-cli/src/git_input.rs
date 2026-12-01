@@ -145,7 +145,7 @@ pub(crate) fn run(selector: &str, opts: &[String]) {
         acquire_git(std::path::Path::new(&repo), &selection, &options).unwrap_or_else(|e| fail(&e));
     for omitted in acquisition.omitted_untracked() {
         eprintln!(
-            "note: untracked directory not captured (nested repository?): {}",
+            "note: untracked directory not captured (a nested repository, or a link to a directory): {}",
             display_safe(&omitted.display_lossy())
         );
     }

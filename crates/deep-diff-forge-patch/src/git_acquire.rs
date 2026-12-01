@@ -1312,7 +1312,14 @@ pub fn diff_files(
 
 /// Append each untracked, non-ignored file as an addition produced by
 /// `git diff --no-index -- /dev/null <path>`; return the entries that are
-/// directories (nested repositories) and could not be captured.
+/// directories (nested repositories) or symbolic links to a directory and could not be captured.
+///
+/// A link to a directory is listed, not given to Git: `--no-index` follows it and compares
+/// `/dev/null` with the file `null` in the directory it points at, so one such entry failed the
+/// whole acquisition, after Git had read that file (MCP security assessment of 2026-12-01, F4).
+/// What an entry is, is looked at once, before Git runs: an entry that becomes such a link after
+/// the look gives Git's addition of a path in the directory, which is not a single addition of
+/// the entry, and the acquisition fails as before.
 fn capture_untracked(
     runner: &Runner<'_>,
     diff: &mut StructuredDiff,
@@ -1336,6 +1343,13 @@ fn capture_untracked(
             continue;
         }
         let file = os_arg(&path)?;
+        let entry = runner.cwd.join(&file);
+        if std::fs::symlink_metadata(&entry).is_ok_and(|found| found.file_type().is_symlink())
+            && std::fs::metadata(&entry).is_ok_and(|target| target.is_dir())
+        {
+            omitted_untracked.push(path);
+            continue;
+        }
         let remaining = runner
             .options
             .byte_budget

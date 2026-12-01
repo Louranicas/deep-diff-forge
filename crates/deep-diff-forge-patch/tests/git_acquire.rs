@@ -730,6 +730,41 @@ fn an_untracked_nested_repository_is_named_as_omitted() {
     find(&acq, "nested/u.txt");
 }
 
+/// MCP security assessment of 2026-12-01, F4: an untracked symbolic link to a directory is named in
+/// `omitted_untracked`, as a nested repository is, and the rest is captured; nothing of the
+/// directory it points at is in the patch, a file there named `null` included (`--no-index`
+/// compared `/dev/null` with that file). Before, the one link failed the whole acquisition. A link
+/// to a file is still captured as a link (its target's path, never its content).
+#[test]
+fn an_untracked_link_to_a_directory_is_named_as_omitted() {
+    let fx = fixture("dir-link");
+    let outside = fx.root.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("null"), b"MARKER-NULL\n").unwrap();
+    std::fs::write(outside.join("other.txt"), b"MARKER-OTHER\n").unwrap();
+    std::os::unix::fs::symlink(&outside, fx.root.join("dirlink")).unwrap();
+    std::os::unix::fs::symlink(outside.join("other.txt"), fx.root.join("filelink")).unwrap();
+    let acq = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true))
+        .unwrap_or_else(|e| panic!("an untracked link to a directory failed the acquisition: {e}"));
+    let omitted: Vec<&[u8]> = acq
+        .omitted_untracked()
+        .iter()
+        .map(GitPath::as_bytes)
+        .collect();
+    assert_eq!(
+        omitted,
+        [&b"dirlink"[..]],
+        "the link to a directory is not named as omitted"
+    );
+    find(&acq, "nested/u.txt");
+    find(&acq, "filelink");
+    let patch = acq.diff().patch_bytes();
+    assert!(
+        !patch.windows(6).any(|w| w == b"MARKER"),
+        "the patch holds a file of the directory a link points at"
+    );
+}
+
 /// A filter that the repository's own configuration defines never runs: reviewing a repository
 /// someone handed you must not run their code (bug hunt 2026-10-28, H2-01).
 #[test]
