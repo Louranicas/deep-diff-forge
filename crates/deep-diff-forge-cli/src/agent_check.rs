@@ -81,7 +81,7 @@ pub(crate) fn run(args: &[String]) {
                 .as_array()
                 .map_or(0, Vec::len);
             let text = format!(
-                "{0} of {0} units passed here, but this is not the stop's whole answer ({differs} ways a stop of this session judges otherwise, in stop.differences), so a stop can still block, hold or leave a unit UNJUDGED",
+                "{0} of {0} units passed here, but this is not the stop's whole answer: a stop of this session judges otherwise in {differs} way(s), named in stop.differences, so it can still block, hold or leave a unit UNJUDGED",
                 units.len()
             );
             crate::refusal::pending(&[(class, text)]);

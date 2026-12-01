@@ -1140,7 +1140,7 @@ fn require_pass_refuses_when_there_is_no_unit() {
         (code, stderr.trim_end()),
         (
             7,
-            "refused: 1 of 1 units passed here, but this is not the stop's whole answer (2 ways a stop of this session judges otherwise, in stop.differences), so a stop can still block, hold or leave a unit UNJUDGED (--require-pass not_pass)"
+            "refused: 1 of 1 units passed here, but this is not the stop's whole answer: a stop of this session judges otherwise in 2 way(s), named in stop.differences, so it can still block, hold or leave a unit UNJUDGED (--require-pass not_pass)"
         ),
         "a passing unit without a session passed --require-pass"
     );
@@ -1325,7 +1325,7 @@ fn refused_as_not_whole(home: &Path, cwd: &Path, args: &[&str], cause: &str) -> 
     assert_eq!(
         stderr.trim_end(),
         format!(
-            "refused: {n} of {n} units passed here, but this is not the stop's whole answer ({} ways a stop of this session judges otherwise, in stop.differences), so a stop can still block, hold or leave a unit UNJUDGED (--require-pass not_pass)",
+            "refused: {n} of {n} units passed here, but this is not the stop's whole answer: a stop of this session judges otherwise in {} way(s), named in stop.differences, so it can still block, hold or leave a unit UNJUDGED (--require-pass not_pass)",
             differences.len()
         ),
         "{cause}"

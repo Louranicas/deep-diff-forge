@@ -134,8 +134,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   judge, policy or ranker directory that is not the registered Stop hook's, a Stop hook that runs
   another program, or none registered), a check whose units all pass exits 7,
   `require_pass_not_pass`: "refused: N of N units passed here, but this is not the stop's whole
-  answer (K ways a stop of this session judges otherwise, in stop.differences), so a stop can
-  still block, hold or leave a unit UNJUDGED". 0.11.1 exited 0 there; measured on 0.11.1: a
+  answer: a stop of this session judges otherwise in K way(s), named in stop.differences, so it
+  can still block, hold or leave a unit UNJUDGED". 0.11.1 exited 0 there; measured on 0.11.1: a
   session commit with a secret that the stop blocks under the project's accepted policy passed,
   and without a session `--range` read the policy at `HEAD`, which the branch under review can
   loosen. **Changed behaviour:** every such check now exits 7, among them every `--require-pass`
