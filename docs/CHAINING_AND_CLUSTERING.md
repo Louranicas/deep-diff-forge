@@ -35,7 +35,8 @@ For the exact sharding math, worker cap, and cross-section `CarriedShares` invar
 ## Pipe Contracts (`chain-contract v0`)
 
 ```text
-stdin   = read ONLY by --stdin-patch, learn record --stdin, findings verify, review (patch), rpc, and mcp
+stdin   = read ONLY by --stdin-patch, learn record --stdin, findings verify, review (patch), rpc, mcp,
+          agent hook, agent policy-accept (typed digest), and envelope (handed to the wrapped command)
 stdout  = primary machine or human output only
 stderr  = diagnostics, warnings, and exit-7 refusal reason lines
 status  = exit code from the registry (`deep-diff-forge schema exit-codes`)
@@ -46,9 +47,9 @@ Verified guarantees (`cli/src/main.rs::chain_contract`, `cli/src/refusal.rs`):
 
 - `--json` emits one complete JSON document and is never mixed with JSONL events.
 - `--jsonl` runs the two-stage pipeline (`IngestStage` → `RenderStage::jsonl()` in `deep-diff-forge-pipeline`) and emits one `{"event":"diff.file",…}` record per line once the run completes.
-- **Closed-stdout semantics:** A closed stdout pipe (`| head`) exits `0` on normal commands while preserving what the reader read; **verdict refusals (`--fail-on`, `eval`, `agent check`, `agent verify-branch`) preserve exit `7`** even if stdout closes early (closing DDF-2026-010/011). Any other write failure exits `3` (`io`).
+- **Closed-stdout semantics:** A closed stdout pipe (`| head`) exits `0` while preserving what the reader read, and any other write failure exits `3` (`io`), with three exceptions: a pending **verdict refusal exits `7`** with its reasons in both cases (the refusals are listed in [output and exit codes](reference/output-and-exit-codes.md); DDF-2026-010/011); `envelope` keeps the wrapped command's exit code when its reader closes the pipe; and the `review` cockpit exits `6` when its terminal fails.
 - **Empty stdin:** `--stdin-patch` with zero file sections (empty or prose) exits `4` (`no_patch_in_input`) unless `--allow-empty` is passed; Git selections and `<old> <new>` return zero files cleanly.
-- Stdin is never consumed accidentally by commands outside the explicit list above.
+- No other command reads stdin: the list above is every place in `crates/deep-diff-forge-cli/src` that reads stdin or hands it to a child, and `stdin_patch.rs`'s `chain_contract_states_the_shipped_pipe_and_stdin_behaviour` fails when that set changes.
 
 ---
 
