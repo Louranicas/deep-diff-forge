@@ -270,6 +270,7 @@ fn semantic_phrase(kind: SemanticChangeKind) -> &'static str {
 pub(crate) mod adversary {
     use deep_diff_forge_agent::findings::{annotations, verify};
     use deep_diff_forge_core::{AgentAnnotation, ReviewFile};
+    use std::fmt::Write as _;
 
     /// A patch whose one file earns the engine's own note (a public-API surface).
     pub(crate) const PATCH: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n fn k() {}\n-let a = 1;\n+let b = 2;\n";
@@ -316,7 +317,7 @@ pub(crate) mod adversary {
                     ),
                 ] {
                     if !fields.contains(&format!(r#""{key}":"#)) {
-                        line.push_str(&format!(r#","{key}":{value}"#));
+                        let _ = write!(line, r#","{key}":{value}"#);
                     }
                 }
                 line.push_str(r#","severity":"high","path":"src/lib.rs","line":2}"#);
