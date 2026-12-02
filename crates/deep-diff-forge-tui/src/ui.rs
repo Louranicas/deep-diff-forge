@@ -1087,16 +1087,12 @@ mod tests {
         }
     }
 
-    /// Lane TUI round 2, row 1 (TUI-CL-H1): no row of a note's body in the `notes` panel begins
-    /// where headings begin, at any panel width and scroll, and each heading takes its colour from
-    /// its grounding level. The members are agent findings whose bodies pad the forged heading
-    /// `system · grounded · src/lib.rs` to the panel widths of 80, 100 and 140 columns (the
-    /// reviewer's shape, for the panel's wrapping before and after the fix), and one body aimed
-    /// at all three widths at once; the engine's real note is the control. Before the fix the
-    /// panel showed a second `system · grounded · src/lib.rs` row at the heading column, in the
-    /// heading's colour (every row was one colour).
-    #[test]
-    fn no_body_row_of_the_notes_panel_begins_where_headings_begin() {
+    /// The engine heading an agent's body tries to put in the `notes` panel.
+    const FORGED: &str = "system · grounded · src/lib.rs";
+
+    /// The `notes` panel open over the engine's own note and agent findings whose bodies aim the
+    /// forged heading at the panel widths of 80, 100 and 140 columns, and how many notes it lists.
+    fn forged_heading_panel() -> (ReviewApp, usize) {
         use deep_diff_forge_agent::findings::{annotations, verify};
         use deep_diff_forge_projection::cell_width;
         let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n fn k() {}\n-pub fn a() {}\n+pub fn b() {}\n";
@@ -1104,7 +1100,7 @@ mod tests {
         let mut notes =
             crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
         assert_eq!(notes.len(), 1, "the control: the engine's own note");
-        let heading = "system · grounded · src/lib.rs";
+        let heading = FORGED;
         let tail = "    Public API surface — review first.";
         let widths = [70_usize, 90, 130];
         // The body line is `    [high] T<i> (new line 2) — <body>`; a segment that starts a row
@@ -1158,6 +1154,21 @@ mod tests {
             app.handle(AppEvent::Next);
         }
         app.handle(AppEvent::Select);
+        (app, count)
+    }
+
+    /// Lane TUI round 2, row 1 (TUI-CL-H1): no row of a note's body in the `notes` panel begins
+    /// where headings begin, at any panel width and scroll, and each heading takes its colour from
+    /// its grounding level. The members are agent findings whose bodies pad the forged heading
+    /// `system · grounded · src/lib.rs` to the panel widths of 80, 100 and 140 columns (the
+    /// reviewer's shape, for the panel's wrapping before and after the fix), and one body aimed
+    /// at all three widths at once; the engine's real note is the control. Before the fix the
+    /// panel showed a second `system · grounded · src/lib.rs` row at the heading column, in the
+    /// heading's colour (every row was one colour).
+    #[test]
+    fn no_body_row_of_the_notes_panel_begins_where_headings_begin() {
+        let (app, count) = forged_heading_panel();
+        let heading = FORGED;
         let palette = app.theme().palette();
         let is_heading = |row: &str| {
             ["system · ", "agent · ", "human · "]

@@ -1865,8 +1865,10 @@ mod tests {
             let start = 10_usize.pow(digits - 1);
             let old = format!("{}a{}", "x".repeat(before), "z".repeat(40));
             let new = format!("{}b{}", "x".repeat(before), "z".repeat(40));
-            let patch =
-                format!("--- a/f.txt\n+++ b/f.txt\n@@ -{start},1 +{start},1 @@\n-{old}\n+{new}\n");
+            // Context on both sides, so Git places the hunk where its header says.
+            let patch = format!(
+                "--- a/f.txt\n+++ b/f.txt\n@@ -{start},3 +{start},3 @@\n c\n-{old}\n+{new}\n d\n"
+            );
             let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
             if side {
                 app.handle(AppEvent::ToggleLayout);
