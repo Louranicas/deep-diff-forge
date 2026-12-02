@@ -2438,13 +2438,32 @@ pub(crate) fn read_line_budgeted(
     mut permit: Option<&mut crate::mcp_uds::BytePermit>,
 ) -> std::io::Result<Option<Result<Vec<u8>, LineReadError>>> {
     let mut line = Vec::new();
+    let mut pending_cr = false;
     let mut read_error: Option<LineReadError> = None;
     loop {
         let available = input.fill_buf()?;
         if available.is_empty() {
-            return Ok(if let Some(err) = read_error {
-                Some(Err(err))
-            } else if line.is_empty() {
+            if let Some(err) = read_error {
+                return Ok(Some(Err(err)));
+            }
+            if pending_cr {
+                if line.len().saturating_add(1) > cap {
+                    drop(line);
+                    if let Some(p) = permit.as_deref_mut() {
+                        p.release_all();
+                    }
+                    return Ok(Some(Err(LineReadError::OverLineCap)));
+                }
+                if let Some(p) = permit.as_deref_mut()
+                    && p.try_grow(1).is_err()
+                {
+                    drop(line);
+                    p.release_all();
+                    return Ok(Some(Err(LineReadError::BudgetExhausted)));
+                }
+                line.push(b'\r');
+            }
+            return Ok(if line.is_empty() {
                 None
             } else {
                 Some(Ok(line))
@@ -2456,36 +2475,34 @@ pub(crate) fn read_line_budgeted(
         };
         let found = done > chunk.len();
         if read_error.is_none() {
-            let (append, strip_line_cr) = if found && chunk.last() == Some(&b'\r') {
-                (&chunk[..chunk.len().saturating_sub(1)], false)
-            } else if found && chunk.is_empty() && line.last() == Some(&b'\r') {
-                (chunk, true)
+            let commit_cr = pending_cr && !(found && chunk.is_empty());
+            let (append, next_pending_cr) = if chunk.last() == Some(&b'\r') {
+                (&chunk[..chunk.len().saturating_sub(1)], !found)
             } else {
                 (chunk, false)
             };
-            let current_len = if strip_line_cr {
-                line.len().saturating_sub(1)
-            } else {
-                line.len()
-            };
-            if current_len.saturating_add(append.len()) > cap {
+            let add_len = usize::from(commit_cr).saturating_add(append.len());
+            if line.len().saturating_add(add_len) > cap {
                 read_error = Some(LineReadError::OverLineCap);
                 line = Vec::new();
+                pending_cr = false;
                 if let Some(p) = permit.as_deref_mut() {
                     p.release_all();
                 }
-            } else if !append.is_empty()
+            } else if add_len > 0
                 && let Some(p) = permit.as_deref_mut()
-                && p.try_grow(append.len()).is_err()
+                && p.try_grow(add_len).is_err()
             {
                 read_error = Some(LineReadError::BudgetExhausted);
                 line = Vec::new();
+                pending_cr = false;
                 p.release_all();
             } else {
-                if strip_line_cr {
-                    line.pop();
+                if commit_cr {
+                    line.push(b'\r');
                 }
                 line.extend_from_slice(append);
+                pending_cr = next_pending_cr;
             }
         }
         input.consume(done);
@@ -2641,6 +2658,7 @@ fn serve_server_budgeted<R: BufRead, W: Write>(
             // Every line escapes every hidden character of its strings, as the daemon's
             // `diff.diagnostics` line does; the value is the same, and never exceeds LINE_CAP.
             let line = encode_response_line(&response, LINE_CAP);
+            drop(response);
             writeln!(output, "{line}")?;
             output.flush()?;
         }
@@ -2678,6 +2696,7 @@ pub fn serve_server<R: BufRead, W: Write>(
             // Every line escapes every hidden character of its strings, as the daemon's
             // `diff.diagnostics` line does; the value is the same, and never exceeds LINE_CAP.
             let line = encode_response_line(&response, LINE_CAP);
+            drop(response);
             writeln!(output, "{line}")?;
             output.flush()?;
         }
@@ -4722,6 +4741,21 @@ mod tests {
             d2["result"]["structuredContent"]["nogood_hit"], false,
             "different require_files guard must not collide in nogood cache"
         );
+
+        let tok_c = mint_gate_att(&key, uid, 4, risky, false, true, default_mask);
+        let d3 = server2
+            .handle_line(&modern_attested(
+                8,
+                "tools/call",
+                tok_c,
+                &json!({"name": "gyroid_gate_patch", "arguments": {"patch": risky, "require_hunks": true}}),
+            ))
+            .unwrap();
+        assert_eq!(d3["result"]["structuredContent"]["verdict"], "deny");
+        assert_eq!(
+            d3["result"]["structuredContent"]["nogood_hit"], false,
+            "different require_hunks guard must not collide in nogood cache"
+        );
     }
 
     #[test]
@@ -4874,24 +4908,94 @@ mod tests {
         assert_eq!(work_budget.rejected_work_count(), 1);
         assert_eq!(work_budget.in_flight_bytes(), 0);
 
-        // 4. Split CRLF, embedded CR across split, non-CR split, empty line, exact-cap, and over-cap boundaries.
+        // 4. Split CRLF at exact cap & exact budget (B1 regression), 1-byte chunks, embedded CR,
+        // double CR, bare trailing CR at EOF, empty line, and over-cap boundaries.
+        let exact_budget = crate::mcp_uds::ListenerByteBudget::new(3, 1);
+        let mut exact_permit = exact_budget.new_permit();
+        let mut split_exact = std::io::BufReader::with_capacity(4, &b"abc\r\n"[..]);
+        assert_eq!(
+            read_line_budgeted(&mut split_exact, 3, Some(&mut exact_permit)).unwrap(),
+            Some(Ok(b"abc".to_vec())),
+            "split CRLF at exact cap=3 and budget=3 must match unsplit framing"
+        );
+        assert_eq!(exact_budget.in_flight_bytes(), 3);
+        drop(exact_permit);
+        assert_eq!(exact_budget.in_flight_bytes(), 0);
+
+        let one_budget = crate::mcp_uds::ListenerByteBudget::new(1, 1);
+        let mut one_permit = one_budget.new_permit();
+        let mut byte_by_byte = std::io::BufReader::with_capacity(1, &b"a\r\n"[..]);
+        assert_eq!(
+            read_line_budgeted(&mut byte_by_byte, 1, Some(&mut one_permit)).unwrap(),
+            Some(Ok(b"a".to_vec()))
+        );
+        assert_eq!(one_budget.in_flight_bytes(), 1);
+        drop(one_permit);
+
+        let dbl_budget = crate::mcp_uds::ListenerByteBudget::new(3, 1);
+        let mut dbl_permit = dbl_budget.new_permit();
+        let mut dbl_cr = std::io::BufReader::with_capacity(4, &b"ab\r\r\n"[..]);
+        assert_eq!(
+            read_line_budgeted(&mut dbl_cr, 3, Some(&mut dbl_permit)).unwrap(),
+            Some(Ok(b"ab\r".to_vec()))
+        );
+        assert_eq!(dbl_budget.in_flight_bytes(), 3);
+        drop(dbl_permit);
+
         let mut crlf_reader = std::io::BufReader::with_capacity(4, &b"abc\r\nabcd\n\n"[..]);
         assert_eq!(
-            read_line_budgeted(&mut crlf_reader, 5, None).unwrap(),
+            read_line_budgeted(&mut crlf_reader, 4, None).unwrap(),
             Some(Ok(b"abc".to_vec()))
         );
         assert_eq!(
-            read_line_budgeted(&mut crlf_reader, 5, None).unwrap(),
+            read_line_budgeted(&mut crlf_reader, 4, None).unwrap(),
             Some(Ok(b"abcd".to_vec()))
         );
         assert_eq!(
-            read_line_budgeted(&mut crlf_reader, 5, None).unwrap(),
+            read_line_budgeted(&mut crlf_reader, 4, None).unwrap(),
             Some(Ok(Vec::new()))
         );
         let mut embedded_cr_reader = std::io::BufReader::with_capacity(4, &b"abc\rd\n"[..]);
         assert_eq!(
             read_line_budgeted(&mut embedded_cr_reader, 5, None).unwrap(),
             Some(Ok(b"abc\rd".to_vec()))
+        );
+
+        // Bare trailing CR at EOF: over-cap, budget-exhausted, exact-ok, and lone "\r".
+        let eof_over_budget = crate::mcp_uds::ListenerByteBudget::new(4, 1);
+        let mut eof_over_permit = eof_over_budget.new_permit();
+        let mut eof_cr_cap = std::io::BufReader::with_capacity(4, &b"abc\r"[..]);
+        assert_eq!(
+            read_line_budgeted(&mut eof_cr_cap, 3, Some(&mut eof_over_permit)).unwrap(),
+            Some(Err(LineReadError::OverLineCap))
+        );
+        assert_eq!(eof_over_budget.in_flight_bytes(), 0);
+        drop(eof_over_permit);
+
+        let eof_tight_budget = crate::mcp_uds::ListenerByteBudget::new(3, 1);
+        let mut eof_tight_permit = eof_tight_budget.new_permit();
+        let mut eof_cr_tight = std::io::BufReader::with_capacity(4, &b"abc\r"[..]);
+        assert_eq!(
+            read_line_budgeted(&mut eof_cr_tight, 4, Some(&mut eof_tight_permit)).unwrap(),
+            Some(Err(LineReadError::BudgetExhausted))
+        );
+        assert_eq!(eof_tight_budget.in_flight_bytes(), 0);
+        drop(eof_tight_permit);
+
+        let eof_ok_budget = crate::mcp_uds::ListenerByteBudget::new(4, 1);
+        let mut eof_ok_permit = eof_ok_budget.new_permit();
+        let mut eof_cr_ok = std::io::BufReader::with_capacity(4, &b"abc\r"[..]);
+        assert_eq!(
+            read_line_budgeted(&mut eof_cr_ok, 4, Some(&mut eof_ok_permit)).unwrap(),
+            Some(Ok(b"abc\r".to_vec()))
+        );
+        assert_eq!(eof_ok_budget.in_flight_bytes(), 4);
+        drop(eof_ok_permit);
+
+        let mut lone_cr = std::io::BufReader::with_capacity(4, &b"\r"[..]);
+        assert_eq!(
+            read_line_budgeted(&mut lone_cr, 1, None).unwrap(),
+            Some(Ok(b"\r".to_vec()))
         );
 
         let mut cap_reader = std::io::BufReader::with_capacity(16, &b"1234\n12345\n123456\n"[..]);
