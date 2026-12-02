@@ -18682,3 +18682,67 @@ fn another_sessions_files_in_the_tree_are_not_judged_after_a_kept_state() {
         shown(&log)
     );
 }
+
+/// KI-322 (lane AGY-1 of 0.11.2; the idea from `2b94af5c` of pull request 137): every Git call
+/// of the hooks (the session's start, the advice after a tool, and a judged stop, whose patch
+/// for the judge Git makes too) runs with the system attributes file off, also when the client
+/// starts the hook with `GIT_ATTR_NOSYSTEM=0` in its environment. A `git` first in `PATH`
+/// records the value of every call; the judge's log is the control that the stop made its patch.
+#[test]
+fn no_git_call_of_a_hook_reads_the_system_attributes_file() {
+    let scratch = Scratch::new("hook-attr-nosystem");
+    let root = repository(&scratch);
+    let record = scratch.join("git-calls.log");
+    let first = git_with(
+        &scratch,
+        "git-records-attr",
+        &format!(
+            "printf '%s %s\\n' \"${{GIT_ATTR_NOSYSTEM-unset}}\" \"$*\" >> {}",
+            sh_word(&record)
+        ),
+    );
+    let (script, log, _) = judge(
+        &scratch,
+        &verdict("fail", "no-silent-suppression", "check_suppressed", "a.rs"),
+    );
+    let mut dirs = vec![first];
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(dirs).unwrap();
+    let run = |event: &str, extra: &[&str], name: &str| {
+        hook_in(event, extra, &input(name, &root, "s1", false), |command| {
+            command.env("PATH", &path).env("GIT_ATTR_NOSYSTEM", "0");
+        })
+    };
+    let (code, _, stderr) = run("session-start", &[], "SessionStart");
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    std::fs::write(
+        root.join("a.rs"),
+        "fn a() {}\n#[allow(dead_code)]\nfn b() {}\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run("post-tool", &[], "PostToolUse");
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    assert!(stdout.contains("check_suppressed"), "(control) {stdout}");
+    let (code, stdout, stderr) = run("stop", &["--judge", script.to_str().unwrap()], "Stop");
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    let seen = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        seen.contains("PATCH-FILES 1\n"),
+        "(control) the judge did not get the stop's patch: {seen}"
+    );
+    let calls = std::fs::read_to_string(&record).unwrap_or_default();
+    assert!(
+        calls.lines().count() >= 6 && calls.contains(" diff "),
+        "(control) the hooks' Git calls were not recorded: {calls}"
+    );
+    let on: Vec<&str> = calls
+        .lines()
+        .filter(|line| !line.starts_with("1 "))
+        .collect();
+    assert!(
+        on.is_empty(),
+        "a hook's Git call ran without GIT_ATTR_NOSYSTEM=1 (an inherited 0 or none), so it read the system attributes file: {on:?}"
+    );
+}

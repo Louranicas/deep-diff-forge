@@ -51,11 +51,18 @@ pub const ENV_REMOVED: &[&str] = &[
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
-/// a repository's configuration would turn them on.
+/// a repository's configuration would turn them on, and the system's attributes file
+/// (`$(prefix)/etc/gitattributes`, `git var GIT_ATTR_SYSTEM`) is not read, so an attribute the
+/// machine sets for every repository (`* -diff`, a `diff` driver) cannot change what a read shows
+/// (since 0.11.2; before, only the file-pair comparison set it). Set on the command, so an
+/// inherited `GIT_ATTR_NOSYSTEM=0` cannot switch it off. The system's configuration file is still
+/// read: its filters are the user's own (`SECURITY.md`, "The user's own Git configuration is
+/// trusted for filters only").
 pub const ENV_SET: &[(&str, &str)] = &[
     ("GIT_NO_REPLACE_OBJECTS", "1"),
     ("GIT_GRAFT_FILE", "/dev/null"),
     ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ATTR_NOSYSTEM", "1"),
 ];
 
 #[cfg(test)]
@@ -80,5 +87,9 @@ mod tests {
             assert!(ENV_REMOVED.contains(&name), "{name}");
         }
         assert!(ENV_SET.contains(&("GIT_NO_LAZY_FETCH", "1")));
+        assert!(
+            ENV_SET.contains(&("GIT_ATTR_NOSYSTEM", "1")),
+            "the system's attributes file is read by DDF's Git calls"
+        );
     }
 }

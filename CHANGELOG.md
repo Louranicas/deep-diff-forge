@@ -716,6 +716,27 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through
   the table files `reftable/tables.list` names, which this server does not read.
 
+### Security (lane AGY-1: the system's attributes file)
+
+- **No Git call reads the system's attributes file** (register KI-322; the idea from `2b94af5c`
+  of pull request 137). `GIT_ATTR_NOSYSTEM=1` is now in the hardening set every Git call of DDF
+  carries (`deep_diff_forge_core::git::ENV_SET`): the `--git-*` inputs, `review_change` over
+  `mcp`, `rpc` and the socket, every hook's Git call, `deploy doctor` and `agent doctor`, and the
+  council's storage. It is set on the command, so an inherited `GIT_ATTR_NOSYSTEM=0` cannot
+  switch it off. Before, only the file-pair comparison and the hooks' scratch repository set it,
+  and a machine-level `* -diff` in `$(prefix)/etc/gitattributes` turned every captured change
+  into "Binary files differ" (`every_git_call_runs_with_the_system_attributes_file_off`,
+  `the_cli_git_inputs_never_read_the_system_attributes_file`,
+  `review_change_over_mcp_and_rpc_never_reads_the_system_attributes_file`,
+  `the_doctors_never_read_the_system_attributes_file`,
+  `no_git_call_of_a_hook_reads_the_system_attributes_file`,
+  `council_git_calls_never_read_the_system_attributes_file`).
+- **Changed behaviour.** On a machine whose administrator set attributes in the system file
+  (for example a `diff` driver, or `-diff` or `binary` for a file type), a read now gets Git's
+  default reading of those files. To keep such an attribute for a review, put it in the
+  repository's `.gitattributes` or `.git/info/attributes`, or in your own attributes file
+  (`core.attributesFile`, by default `~/.config/git/attributes`).
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

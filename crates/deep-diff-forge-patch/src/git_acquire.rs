@@ -54,7 +54,9 @@
 //!
 //! Repository-redirecting variables (`GIT_DIR`, `GIT_WORK_TREE`,
 //! `GIT_INDEX_FILE`, …) and diff-shaping ones (`GIT_EXTERNAL_DIFF`,
-//! `GIT_DIFF_OPTS`) are removed so the named repository is the one read.
+//! `GIT_DIFF_OPTS`) are removed so the named repository is the one read. `GIT_ATTR_NOSYSTEM=1`
+//! is set on every call (`deep_diff_forge_core::git::ENV_SET`, since 0.11.2), so the machine's
+//! system attributes file cannot change what a read shows; an inherited value of it is replaced.
 //!
 //! # Configuration trust
 //!
@@ -265,7 +267,7 @@ pub(crate) struct Runner<'a> {
     pub(crate) deadline: std::time::Instant,
     /// Configuration passed to every call through `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, which Git
     /// reads at command-line precedence (see [`neutral_filters`]), or [`diff_files`]'s
-    /// `GIT_ATTR_NOSYSTEM`.
+    /// `GIT_ATTR_NOSYSTEM` (which every call has from `ENV_SET` too since 0.11.2).
     pub(crate) config_env: Vec<(OsString, OsString)>,
 }
 
@@ -2263,6 +2265,43 @@ mod runner_tests {
         };
         assert!(stderr.starts_with("fatal: boom"), "{stderr:.40}");
         assert_eq!(stderr.len(), 8 * 1024);
+    }
+
+    /// Every Git call of the acquisition door runs with the system attributes file off
+    /// (`GIT_ATTR_NOSYSTEM=1`), with and without the repository's filters switched off through
+    /// `config_env`: a stub Git prints what it was given (KI-322; the idea and this test from
+    /// `2b94af5c` of pull request 137).
+    #[test]
+    fn every_git_call_runs_with_the_system_attributes_file_off() {
+        let (dir, options) = stub(
+            "attrnosystem",
+            "printf '%s' \"${GIT_ATTR_NOSYSTEM-unset}\"\n",
+        );
+        for config_env in [Vec::new(), neutral_filters(&[b"lfs".to_vec()], 0).unwrap()] {
+            let runner = Runner {
+                options: &options,
+                cwd: dir.path().to_path_buf(),
+                deadline: deadline_after(options.time_limit),
+                config_env,
+            };
+            let mut seen = runner.run("stub", &[], &[0], 100);
+            for _ in 0..100 {
+                match &seen {
+                    Err(GitAcquireError::Spawn { detail, .. })
+                        if detail.contains("os error 26") =>
+                    {
+                        pause_for_busy_stub();
+                        seen = runner.run("stub", &[], &[0], 100);
+                    }
+                    _ => break,
+                }
+            }
+            assert_eq!(
+                String::from_utf8_lossy(&seen.unwrap()),
+                "1",
+                "a Git call read the system attributes file"
+            );
+        }
     }
 
     #[test]
