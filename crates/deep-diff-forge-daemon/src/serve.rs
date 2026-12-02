@@ -3122,10 +3122,18 @@ mod tests {
 
     /// A client that has gone ends its response at once, with the write's own error, not at the
     /// response's limit: a write error other than "no space yet" is not waited out.
+    ///
+    /// The client's end is shut down both ways before it is dropped (KI-250, lane DS round 2).
+    /// Dropping alone closes the socket only when no copy of the descriptor is left, and this test
+    /// binary spawns child processes from other tests: between a spawn's fork and its exec the child
+    /// holds a copy, so the write succeeded into a peer still open. Measured: with a thread
+    /// spawning `/bin/true` beside the body in a loop, 384, 360 and 419 of 200,000 writes were
+    /// reported written (none without the spawner, none of 600,000 with the shutdown).
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test: times the write")]
     fn a_closed_peer_ends_the_response_at_once_not_at_its_limit() {
         let (mut daemon_end, client_end) = UnixStream::pair().unwrap();
+        client_end.shutdown(std::net::Shutdown::Both).unwrap();
         drop(client_end);
         let started = Instant::now();
         let written = write_line_within(&mut daemon_end, "answer", Duration::from_secs(10));
