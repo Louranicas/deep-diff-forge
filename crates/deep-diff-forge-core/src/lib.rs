@@ -4,12 +4,22 @@
 mod deploy;
 pub mod exit;
 pub mod git;
+pub mod mcp_security;
 pub mod process;
 mod release;
 mod seal;
 mod util;
 
 pub use deploy::{DeploymentStatus, GateResult, GateState, MaturityLevel};
+pub use mcp_security::{
+    AdvisoryBundle, BoundedNogoodSet, CAP_GIT_READ, CAP_PATCH_ANALYZE, CAP_PURE_READ,
+    CAP_VAULT_ATTESTED, EffectEvidence, EffectRung, GateVerdict, GyroidDenial, GyroidToolWitness,
+    MAX_MCP_PROBE_STRIKES, MCP_CAPABILITY_LOCKED, MCP_GIT_ALLOWED_CEILING, MCP_STDIO_CEILING,
+    MCP_VAULT_CEILING, McpAntiProbeCircuitBreaker, NOGOOD_CAP, OPAQUE_MCP_REFUSAL_MSG,
+    ReplayWindow64, TOP_GATE_SELF, VaultCapabilityToken, VaultKey, VerifiedEvidence,
+    blind_equivalence_class_hex, constant_time_eq_32, gyroid_authority_gate,
+    gyroid_gate_policy_digest, is_all_zero_key,
+};
 pub use release::{ReleasePlan, ReleaseTarget, TargetState};
 pub use seal::{InputSeal, Sha256, hmac_sha256, hmac_sha256_hex, sha256, sha256_hex};
 pub use util::{

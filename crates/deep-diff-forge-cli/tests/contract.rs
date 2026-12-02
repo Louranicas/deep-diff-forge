@@ -403,6 +403,7 @@ const EXIT_ARM_FILES: &[&str] = &["deep-diff-forge-cli/src/git_input.rs"];
 /// Where a JSON-RPC error code may be written as a number: its named constant, in the daemon's
 /// protocol module or (for MCP's own codes) the MCP server.
 const JSON_RPC_CODE_HOMES: &[&str] = &[
+    "deep-diff-forge-core/src/mcp_security.rs",
     "deep-diff-forge-daemon/src/protocol.rs",
     "deep-diff-forge-cli/src/mcp.rs",
 ];
@@ -800,6 +801,20 @@ fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static st
             vec!["--git-staged", "--repo", repo, "--acquisition-json"],
         ),
         ("--socket", vec!["daemon", "path", "--socket", socket]),
+        (
+            "--unix-socket",
+            vec!["mcp", "--unix-socket", "/dev/null/m.sock"],
+        ),
+        (
+            "--vault-key-file",
+            vec![
+                "mcp",
+                "--unix-socket",
+                "/dev/null/m.sock",
+                "--vault-key-file",
+                "/dev/null/k",
+            ],
+        ),
         (
             "--foreground",
             // `start` alone takes it; an unbindable socket ends the start at once (exit 6).

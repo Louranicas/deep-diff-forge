@@ -574,6 +574,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the budget, the member 5 % over). It passes on Linux; macOS is shown by the CI run of the
   integration branch.
 
+### Security (UDS Vault, Gyroid & Supply-Chain Hardening)
+
+- **System gitattributes isolation (`GIT_ATTR_NOSYSTEM=1`):** `deep_diff_forge_core::git::ENV_SET` now sets `GIT_ATTR_NOSYSTEM=1` on every child Git invocation so host-wide `/etc/gitattributes` cannot alter captured diffs (matching `forge-warden` and `judge_patch`).
+- **Expanded `secret_like` detection (18 -> 24 prefixes):** `deep-diff-forge-graph` now detects AWS STS temporary keys (`ASIA`), Google/Gemini API keys (`AIza`), Anthropic (`sk-ant-api03-`), OpenAI project (`sk-proj-`), PyPI (`pypi-AgEI`), and npm (`npm_`) tokens in linear `O(n)` time without copying token text into evidence.
+- **UDS Vault & Gyroid Ultraplate hardening (H-01, H-03, M-01, M-06, M-07, M-08):** bound `gyroid_gate_patch` capability tokens and v2 nogood keys to `patch_sha256` + `require_files` + `require_hunks` + non-zero `class_mask`; enforced listener-wide `128 MiB` aggregate byte budget and `8`-slot work permits with exact `pending_cr` split-CRLF framing; lifted 5-Shield replay/3-strike lockout/nogood state into listener-scoped `SharedVaultLedger` (`64`-UID fail-closed cap); privatized `VerifiedEvidence` and digest-bound `GyroidToolWitness::consume_for`; replaced `[u8; 32]` keys with non-`Copy` zeroizing `VaultKey`.
+
+### Changed
+
+- **Edition 2024 `resolver = "3"`, tightened lint wall, and sovereign GitLab metadata:** upgraded workspace `resolver = "3"`, enabled `non_ascii_idents = "forbid"`, `text_direction_codepoint_in_literal = "forbid"`, `todo = "deny"`, `unimplemented = "deny"`, `dbg_macro = "deny"`, and `assertions_on_constants = "deny"` across workspace and `fuzz/`, and migrated `Cargo.toml`, `crates/deep-diff-forge-cli/README.md`, and `contract.rs` schema `$id` URIs to `https://gitlab.com/lukeomahoney/deep-diff-forge`.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

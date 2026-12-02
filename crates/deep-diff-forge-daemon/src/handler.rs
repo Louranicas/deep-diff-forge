@@ -1279,6 +1279,109 @@ fn callers_ceiling() -> Option<std::ffi::OsString> {
     std::env::var_os("GIT_CEILING_DIRECTORIES")
 }
 
+/// Maximum entries visited by the bounded `lstat` symlink audit over `.git` and common Git dirs.
+const MAX_GIT_WALK_ENTRIES: usize = 65_536;
+/// Maximum directory depth visited by the bounded `lstat` symlink audit over `.git`.
+const MAX_GIT_WALK_DEPTH: usize = 32;
+
+/// Walk every entry under `git_dir` and `common_dir` with bounded `lstat` (`symlink_metadata`),
+/// refusing any symlink (at any depth, including `packed-refs`, `objects/pack/*`, loose
+/// `objects/XX`, `objects/info/*`, `refs/**`, `shallow`, `HEAD`, `index`, and `commondir`) that
+/// cannot be resolved or resolves outside `allowed`. The resolved foreign target is never echoed.
+///
+/// Note: a filesystem race window remains between this pre-acquisition check and `acquire_git`
+/// if an unprivileged writer concurrently mutates `.git/` while a request is in flight.
+fn refuse_foreign_git_entries(
+    bases: &[&std::path::Path],
+    allowed: &[std::path::PathBuf],
+) -> Result<(), RpcError> {
+    let mut visited_dirs = std::collections::BTreeSet::new();
+    let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf, usize)> = Vec::new();
+    for base in bases {
+        let canonical_base = std::fs::canonicalize(base).map_err(|_| {
+            RpcError::new(
+                INPUT_CONTRACT_REFUSED,
+                "the repository's Git directory cannot be resolved",
+            )
+        })?;
+        if visited_dirs.insert(canonical_base.clone()) {
+            stack.push((canonical_base, std::path::PathBuf::new(), 0));
+        }
+    }
+    let mut visited_entries = 0usize;
+    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+        let read = std::fs::read_dir(&dir).map_err(|_| {
+            RpcError::new(
+                INPUT_CONTRACT_REFUSED,
+                "the repository's Git directory cannot be inspected for foreign symlinks",
+            )
+        })?;
+        for entry_res in read {
+            visited_entries += 1;
+            if visited_entries > MAX_GIT_WALK_ENTRIES {
+                return Err(RpcError::new(
+                    INPUT_CONTRACT_REFUSED,
+                    "the repository's Git directory exceeds the bounded symlink-audit entry limit",
+                ));
+            }
+            let entry = entry_res.map_err(|_| {
+                RpcError::new(
+                    INPUT_CONTRACT_REFUSED,
+                    "the repository's Git directory entry cannot be inspected",
+                )
+            })?;
+            let path = entry.path();
+            let rel = if rel_prefix.as_os_str().is_empty() {
+                std::path::PathBuf::from(entry.file_name())
+            } else {
+                rel_prefix.join(entry.file_name())
+            };
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| {
+                RpcError::new(
+                    INPUT_CONTRACT_REFUSED,
+                    format!(
+                        "the repository's Git entry {} cannot be inspected",
+                        deep_diff_forge_core::display_safe(&rel.to_string_lossy())
+                    ),
+                )
+            })?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                let resolved = std::fs::canonicalize(&path)
+                    .ok()
+                    .filter(|resolved| allowed.iter().any(|root| resolved.starts_with(root)));
+                let Some(resolved) = resolved else {
+                    return Err(RpcError::new(
+                        INPUT_CONTRACT_REFUSED,
+                        format!(
+                            "the repository's Git entry {} is outside the roots this server is allowed to read, or cannot be resolved",
+                            deep_diff_forge_core::display_safe(&rel.to_string_lossy())
+                        ),
+                    ));
+                };
+                if resolved.is_dir() && visited_dirs.insert(resolved.clone()) {
+                    if depth >= MAX_GIT_WALK_DEPTH {
+                        return Err(RpcError::new(
+                            INPUT_CONTRACT_REFUSED,
+                            "the repository's Git directory exceeds the bounded symlink-audit depth limit",
+                        ));
+                    }
+                    stack.push((resolved, rel, depth + 1));
+                }
+            } else if file_type.is_dir() && visited_dirs.insert(path.clone()) {
+                if depth >= MAX_GIT_WALK_DEPTH {
+                    return Err(RpcError::new(
+                        INPUT_CONTRACT_REFUSED,
+                        "the repository's Git directory exceeds the bounded symlink-audit depth limit",
+                    ));
+                }
+                stack.push((path, rel, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The acquisition options of `review.change`: the shorter Git time limit, and untracked files
 /// only when asked for.
 fn change_options(include_untracked: bool) -> deep_diff_forge_patch::GitAcquireOptions {
@@ -1586,6 +1689,184 @@ mod tests {
         let params =
             serde_json::json!({"repo": root.to_str().unwrap(), "selection": "working_tree"});
         refused(&root, &params);
+    }
+
+    /// A repository with one staged change in a self-removing scratch directory: the scratch
+    /// (kept alive by the caller) and its canonical root.
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn change_repo(name: &str) -> (deep_diff_forge_testkit::Scratch, std::path::PathBuf) {
+        let scratch = deep_diff_forge_testkit::Scratch::new(name);
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        git(&["add", "a.rs"]);
+        (scratch, root)
+    }
+
+    fn change_params(root: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({"repo": root.to_str().unwrap(), "selection": "staged"})
+    }
+
+    /// A clean repository inside the allowed root is still read.
+    #[test]
+    fn a_clean_repository_inside_the_root_is_read() {
+        let (_scratch, root) = change_repo("change-clean");
+        let allowed = [root.clone()];
+        let answer = review_change(&change_params(&root), &allowed, Wording::Released).unwrap();
+        assert_eq!(answer["files"][0]["path"], "a.rs");
+    }
+
+    /// P0-1: `.git/objects`, `.git/refs` or `.git/HEAD` replaced by a symlink to a place outside
+    /// the allowed root is refused before Git reads through it, and the refusal does not name
+    /// the foreign target (P2-3).
+    #[test]
+    fn a_git_entry_linked_outside_the_root_is_refused_without_its_target() {
+        for entry in [
+            "objects",
+            "objects/pack",
+            "objects/info",
+            "refs",
+            "index",
+            "HEAD",
+        ] {
+            let (_scratch, root) = change_repo(&format!("change-link-{}", entry.replace('/', "-")));
+            let foreign = deep_diff_forge_testkit::Scratch::new("change-link-foreign");
+            let foreign_root = std::fs::canonicalize(foreign.path()).unwrap();
+            let target = foreign_root.join("foreign-target-marker");
+            let real = root.join(".git").join(entry);
+            std::fs::rename(&real, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &real).unwrap();
+            let allowed = [root.clone()];
+            let error =
+                review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+            // Git itself will not open a `HEAD` that is a link to a file: refused either way.
+            let expected: &[i64] = if entry == "HEAD" {
+                &[INPUT_CONTRACT_REFUSED, crate::protocol::GIT_FAILED]
+            } else {
+                &[INPUT_CONTRACT_REFUSED]
+            };
+            assert!(
+                expected.contains(&error.code),
+                "{entry}: {} {}",
+                error.code,
+                error.message
+            );
+            for leaked in [
+                foreign_root.to_string_lossy().as_ref(),
+                "foreign-target-marker",
+            ] {
+                assert!(
+                    !error.message.contains(leaked),
+                    "{entry} leaks {leaked}: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    /// Deeper symlinks inside `.git` (`packed-refs`, `objects/pack/*`, loose `objects/XX`) that
+    /// point outside `--allow-repo` are also caught by the bounded walk without leaking targets.
+    #[test]
+    fn nested_packed_refs_pack_files_and_loose_objects_linked_outside_are_refused() {
+        let foreign = deep_diff_forge_testkit::Scratch::new("change-nested-foreign");
+        let foreign_root = std::fs::canonicalize(foreign.path()).unwrap();
+        let foreign_pack = foreign_root.join("secret-foreign.pack");
+        let foreign_refs = foreign_root.join("secret-packed-refs");
+        let foreign_loose_dir = foreign_root.join("secret-loose-ab");
+        std::fs::write(&foreign_pack, b"PACK").unwrap();
+        std::fs::write(
+            &foreign_refs,
+            b"0000000000000000000000000000000000000000 refs/heads/p\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&foreign_loose_dir).unwrap();
+
+        for (label, rel, target) in [
+            ("packed-refs", "packed-refs", &foreign_refs),
+            ("pack-file", "objects/pack/pack-0000.pack", &foreign_pack),
+            ("loose-dir", "objects/ab", &foreign_loose_dir),
+        ] {
+            let (_scratch, root) = change_repo(&format!("change-nested-{label}"));
+            let link = root.join(".git").join(rel);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let allowed = [root.clone()];
+            let error =
+                review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+            assert_eq!(
+                error.code, INPUT_CONTRACT_REFUSED,
+                "{label}: {}",
+                error.message
+            );
+            assert!(
+                !error
+                    .message
+                    .contains(foreign_root.to_string_lossy().as_ref()),
+                "{label} leaked foreign root: {}",
+                error.message
+            );
+        }
+    }
+
+    /// A dangling symlink at `.git/objects/pack` cannot be shown to stay inside the root: refused.
+    #[test]
+    fn a_dangling_git_entry_is_refused() {
+        let (_scratch, root) = change_repo("change-dangling");
+        let pack = root.join(".git/objects/pack");
+        std::fs::remove_dir_all(&pack).unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), &pack).unwrap();
+        let allowed = [root.clone()];
+        let error = review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+        assert_eq!(error.code, INPUT_CONTRACT_REFUSED, "{}", error.message);
+        assert!(error.message.contains("objects/pack"), "{}", error.message);
+    }
+
+    /// A symlink that stays inside the allowed root is not refused.
+    #[test]
+    fn a_git_entry_linked_inside_the_root_is_read() {
+        let (_scratch, root) = change_repo("change-link-inside");
+        let moved = root.join("moved-refs");
+        std::fs::rename(root.join(".git/refs"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, root.join(".git/refs")).unwrap();
+        let allowed = [root.clone()];
+        let answer = review_change(&change_params(&root), &allowed, Wording::Released).unwrap();
+        assert_eq!(answer["files"][0]["path"], "a.rs");
+    }
+
+    /// A repository path that resolves outside the roots is refused, naming the path the caller
+    /// gave and not the one it resolved to.
+    #[test]
+    fn a_foreign_repo_target_is_not_echoed() {
+        let (_scratch, outside) = change_repo("change-foreign-repo");
+        let (_inside_scratch, inside) = change_repo("change-foreign-home");
+        let link = inside.join("escape-link-name");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let allowed = [inside.clone()];
+        let error = review_change(&change_params(&link), &allowed, Wording::Released).unwrap_err();
+        assert!(error.message.contains("outside"), "{}", error.message);
+        assert!(
+            error.message.contains("escape-link-name"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains(outside.to_string_lossy().as_ref()),
+            "{}",
+            error.message
+        );
     }
 
     /// `review.change` stops Git after 30 s and reads untracked files only when asked.

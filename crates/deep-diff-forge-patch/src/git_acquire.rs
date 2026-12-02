@@ -54,7 +54,8 @@
 //!
 //! Repository-redirecting variables (`GIT_DIR`, `GIT_WORK_TREE`,
 //! `GIT_INDEX_FILE`, …) and diff-shaping ones (`GIT_EXTERNAL_DIFF`,
-//! `GIT_DIFF_OPTS`) are removed so the named repository is the one read.
+//! `GIT_DIFF_OPTS`) are removed so the named repository is the one read. `GIT_ATTR_NOSYSTEM=1`
+//! is set on every call, so the machine's system-wide attributes file cannot change a capture.
 //!
 //! # Configuration trust
 //!
@@ -2111,6 +2112,30 @@ mod runner_tests {
         };
         assert!(stderr.starts_with("fatal: boom"), "{stderr:.40}");
         assert_eq!(stderr.len(), 8 * 1024);
+    }
+
+    /// Every Git call runs with the system attributes file off (`GIT_ATTR_NOSYSTEM=1`): a stub
+    /// Git prints what it was given.
+    #[test]
+    fn every_git_call_runs_with_the_system_attributes_file_off() {
+        let (dir, options) = stub("attrnosystem", "printf '%s' \"$GIT_ATTR_NOSYSTEM\"\n");
+        let runner = Runner {
+            options: &options,
+            cwd: dir.path().to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        };
+        let mut seen = runner.run("stub", &[], &[0], 100);
+        for _ in 0..100 {
+            match &seen {
+                Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("os error 26") => {
+                    pause_for_busy_stub();
+                    seen = runner.run("stub", &[], &[0], 100);
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(seen, Ok(b"1".to_vec()));
     }
 
     #[test]
