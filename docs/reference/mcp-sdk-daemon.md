@@ -193,7 +193,9 @@ newest it names when it refuses one, in the methods it lists, in values of the r
 an uptime, latencies, an admission wait), in values of the build (`daemon.health`'s
 `retained_bytes` and `daemon.metrics`' `engine.peak_retained_bytes` are estimates from the
 build's memory layout: a client must not compare them across builds), and in what a release's
-register names as changed.
+register names as changed. A view cursor (`next_cursor` of `review.outline`, `review.hunks`,
+`review.change`) is an opaque value; its form changed in 0.11.2, and a cursor from an earlier
+release is refused by name.
 
 ```bash
 deep-diff-forge daemon start --foreground      # terminal 1

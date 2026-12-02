@@ -296,8 +296,10 @@ deep-diff-forge agent doctor            # proves MCP, the daemon and the CLI agr
    hunks verbatim (or `view: "diagnostics"` for paged `diagnostics.v0` findings).
 3. Every answer is sealed (`input_sha256`) and fits `max_bytes`, 32 KiB by default, both copies
    counted, as printed (escapes included). A `next_cursor` continues, and it belongs to that
-   patch and that selection only: a cursor from another patch or selection, or one whose
-   position is outside the selection (no page could have minted it), is refused.
+   patch, that selection and that engine's listing only: a cursor from another patch, selection
+   or engine (another release, or a build that orders the files otherwise), or one whose
+   position is outside the selection (no page could have minted it), is refused; start again
+   without a cursor.
 
 Without `--allow-repo`, `review_outline` and `review_hunks` do the same for a patch the agent
 passes. The same views exist on the CLI (`--outline`, `--hunks`), on the daemon's socket and

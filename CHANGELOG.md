@@ -592,6 +592,33 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the budget, the member 5 % over). It passes on Linux; macOS is shown by the CI run of the
   integration branch.
 
+### Views: a cursor belongs to the engine that listed it (lane VIEWS)
+
+- **A cursor of `review.outline`, `review.hunks` and `review.change` (and `--outline`, `--hunks`,
+  `review_outline`, `review_hunks`, `review_change`) continues a listing only on an engine that
+  lists the same items in the same order** (register KI-277). A cursor was bound to the patch and
+  the selection, not to the engine whose risk order it paged: the published 0.10.0's cursor
+  `2c92f7261aaa5d22.31867882.5.0`, given to 0.11.1 with the same patch, gave an outline that
+  listed `src/f.sh` twice and `src/b.rs` never, and whose last page said it was the last (an
+  upgrade between two pages, or any restart of the MCP server, which keeps no state, was
+  enough). A cursor is still four dot-separated fields; its second is now
+  `<selection key>-<engine part>`, both 16 hex digits: the engine part is the SHA-256 of the
+  scorer's identity (`tool.scorer_sha256` of `rank.v0`, which `diff.diagnostics` cursors bind)
+  and of the listing itself (each file's place in the parse, path, score, signals and hunk count
+  for the outline; each hunk's file, place and line count for hunks), so anything the order
+  depends on (the scorer's sources, the parse, the core crate's helpers) moves it. The selection
+  key reads each name whole (length-prefixed); before, names were joined by a newline, so
+  `paths: ["a", "b"]` and `["a\nb"]` shared a key. **Changed behaviour:** a cursor minted by
+  0.11.1 or earlier is refused with error -32602 (exit 2 on the command line), `invalid cursor:
+  it belongs to another engine (a cursor of release 0.11.1 or earlier); ask for the first page
+  again, without a cursor`, where 0.11.1 continued from it (and misread it when the order had
+  changed); a cursor of another engine of this form is refused with `invalid cursor: it belongs
+  to another engine; ask for the first page again, without a cursor`. A cursor of another patch
+  is still refused as `it belongs to another patch`, a malformed one as `expected four
+  dot-separated fields`, word for word as before. The `protocol_compat` replay of the published
+  0.10.0 transcript names the two cursors it records as changed (each checked to keep its patch
+  part and its positions) and holds that the tree refuses both as another engine's.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
