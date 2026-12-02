@@ -574,10 +574,16 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
 "Not a boundary".** What it holds to:
 
 - **The change is attacker-controlled, and so is everything read from it.** A hook message
-  never repeats the text of a changed line. A path is shown quoted, with control characters
-  escaped, cut at 120 characters, and the message says that paths are data. Rule text comes
-  from the policy a change was judged under (at the session's base, or the project's accepted
-  policy) and is escaped the same way.
+  never repeats the text of a changed line. A path is shown quoted, and no path can close its
+  quotes: `\` is shown `\\`, `"` is shown `\"`, `…` is shown `\u{2026}`, and control, bidi and
+  invisible characters are shown as escapes (`\x0d`, `\u{202e}`), so a carriage return and the
+  text `\x0d` are shown apart and two paths shown whole are never shown alike. A path longer
+  than 120 characters is cut in its middle, at a bare `…` and never inside an escape, and the
+  message says that paths are data
+  (`a_shown_path_is_read_back_by_its_escapes_and_no_cut_parts_an_escape`,
+  `a_name_holding_a_backslash_and_a_quote_stays_inside_its_quotes`). Rule text comes from the
+  policy a change was judged under (at the session's base, or the project's accepted policy),
+  with its control, bidi and invisible characters escaped.
 - **The session cannot move what is judged.** The project and the commit its changes are
   measured from are fixed by the session's first hook and kept in its state: the directory
   the client names (`CLAUDE_PROJECT_DIR`), else the one recorded, else the hook input's

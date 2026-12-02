@@ -658,8 +658,9 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   not instructions), and a fail with no failing rule says that it is for a person to settle:
   it is not repaired by editing the change. It still holds the stop once.
 - **No line of the change is repeated to the agent.** A message holds labels, line numbers
-  and remedy text; a path is quoted, escaped and cut at 120 characters, and the message says
-  that paths are data, not instructions. Where a message bounds a reason (300 characters, 150
+  and remedy text; a path is quoted, escaped so that it cannot close its quotes (the form is
+  stated once, in `SECURITY.md`, "The change is attacker-controlled") and cut at 120
+  characters, and the message says that paths are data, not instructions. Where a message bounds a reason (300 characters, 150
   on the line that counts the commits with no verdict) or a note's name on the line that
   counts (180), the paths the hook quoted in it give way first, each cut in its middle with
   its first and last characters kept, so that the words that say what happened and what to
