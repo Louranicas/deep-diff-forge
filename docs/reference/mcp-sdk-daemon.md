@@ -128,18 +128,24 @@ server on an owner-private Unix domain socket.
   socket that nothing answers on. A live daemon is never displaced, and a regular file,
   directory or symlink is never deleted.
 - **Bounded sessions.** Sessions are capped at 64 sessions (LRU) and 128 MiB of total payload.
-  The payload count leaves out the body of a binary patch, so sessions of binary patches can
-  hold more. Sessions belong to the account, not to a connection: any client reads or closes a
-  session another opened, and 64 successful opens by one client can evict every session other
-  clients hold and have not used since ([`SECURITY.md`, local
+  The payload is the parsed patch a session holds, every field counted (a binary patch's body
+  included, since 0.11.2). Sessions belong to the account, not to a connection: any client reads
+  or closes a session another opened, and 64 successful opens by one client can evict every
+  session other clients hold and have not used since ([`SECURITY.md`, local
   daemon](../../SECURITY.md#local-daemon)).
 - **Bounded connections and work.** At most eight data connections are admitted (two control
-  slots beyond them answer only the `daemon.*` control methods), and their requests run in
-  parallel. A connection keeps its slot while it keeps sending, so one client can hold all
-  eight. The request bytes in flight are capped at 128 MiB, first come, first served, so a
-  heavy request waits rather than multiplying peak memory, and a waiting request is never
-  overtaken. The parse of a request line is bounded by none of these budgets: it can take many
-  times the line's size. Disconnecting does not cancel dispatch. On a data connection the daemon
+  slots beyond them answer only the `daemon.*` control methods, and beyond those a stop is
+  answered), and their requests run in parallel. A client of the daemon's own account can hold
+  every data slot for as long as it keeps sending requests; the control slots still answer
+  daemon.health, daemon.status, daemon.metrics and daemon.shutdown, and beyond them a stop is
+  answered. A request line is parsed only when its parse estimate is at most 8 times its length
+  plus 16 MiB and at most 256 MiB; a denser line is refused `INVALID_REQUEST` (-32600) with its
+  id when one can be read, and MCP gives a dense notification no answer. The request weights in
+  flight are capped at 128 MiB, first come, first served among data requests, a request weighing
+  the larger of its line and its parsed form; a request heavier than the cap runs alone;
+  requests waiting for admission hold their line and parsed form (at most about 1.55 GiB across
+  connections, computed); the four control requests skip the data admission queue. These limits
+  are constants of the build. Disconnecting does not cancel dispatch. On a data connection the daemon
   sets a 30-second execution deadline before processing the request. Dispatch checks it between
   stages, so a stage already running can finish later. The admission permit is released when
   dispatch returns. The connection worker still has to finish handling the response. Control-slot
