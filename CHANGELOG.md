@@ -374,6 +374,69 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that the state directory grows with sessions; and that `agent policy-accept` takes the digest
   from standard input (also an erratum of DDF-2026-012).
 
+### The review cockpit tells what the other surfaces tell (lane TUI)
+
+- **`deep-diff-forge-agent`, `grounding_of`: A note is classified as grounded when its recorded
+  source is the reserved engine ID and its evidence list is nonempty.** An agent's note with
+  evidence (a `review --findings` note with at least one evidence string) was `PartiallyGrounded`,
+  as was an engine note with a nonempty evidence list; now the agent's note is
+  `Ungrounded` and the engine's note with evidence is `Grounded`. `PartiallyGrounded` stays in the
+  enum and is produced for no note; `AnnotationStore::by_grounding` follows. The function
+  classifies a note by its recorded source: the command line admits an agent's note only through
+  the findings check, which names every finding `agent:<name>`, so no findings file reaches the
+  engine's label; a program that builds notes itself vouches for their source and passes outside
+  notes through `AnnotationStore::add_untrusted` (`docs/reference/verified-agent-findings.md`).
+  In the cockpit the engine's notes say `grounded` in green and every agent's note `ungrounded` in
+  the warning colour, also one whose agent names itself as the engine in another case, with white
+  space or with look-alike letters; both said `partially_grounded` in the warning colour before.
+  The `notes` panel colours each heading the same way, indents every row of a note's body and
+  hangs every continuation row of a heading two cells in, so neither an agent's text nor a patch
+  path can stand where a heading stands; every body row of an agent's note box is marked with its source;
+  box-drawing and block characters (U+2500 to U+259F) in it are shown escaped; and the label
+  follows the source in a note's title, before the file name.
+- **The cockpit shows `\` notes**: `\ No newline at end of file` and `\ non-UTF-8 line, shown
+  lossily` wherever the layouts print them (a context line that carries one is never folded), and
+  `\ differs from its pair only in bytes shown alike` when a removed and an added line look the
+  same in the cells the cockpit shows (a trailing space, a tab against four spaces, a change past
+  the pane's or the column's edge, judged with number fields as wide as the file's largest line
+  number and by the text cells really painted: none, in a pane too narrow for the numbers, gives
+  the note). The judgement compares each line's text as the cockpit lays it out; a character the
+  terminal library paints in no cell (a combining mark with no base before it) is not seen by it,
+  so two lines that differ only in such characters carry no note, as in 0.11.1. A per-line note
+  always has a row readable inside the pane. The look-alike note is judged by each surface against its own cells (`--layout inline`
+  advances a tab to the terminal's 8-column stop, the cockpit shows four spaces; the columns
+  differ in width), so the two can differ on it in either direction. A change of only the final
+  newline, or of trailing white space, showed two identical rows.
+- **`review` reads a patch that is not UTF-8** as `--stdin-patch` does (each such line decoded
+  per file and marked); it exited 3. `--findings` seals the bytes read, as `findings verify` does.
+- **`review` with its standard output redirected refuses** with exit 2 and one line on stderr,
+  before it reads the patch or touches the terminal; it put the terminal in raw mode, wrote its
+  escape sequences into the file, waited for `q` and exited 0. The refusal comes before any file
+  is opened (an unreadable `--findings` file exited 3 first). `review --probe` still works with
+  stdout redirected.
+- **One frame grows linearly in files and directories**: the tree's directory groups and each
+  file's notes are indexed once, the start matches ranked files by path through a map, and the
+  command panel builds only the rows in view (15,000 files in 15,000 directories took 1.3 s for
+  one frame).
+- **A signal gives the terminal back.** SIGTERM, SIGHUP (the terminal closing) and SIGINT end a
+  live review with the terminal restored as `q` restores it, and exit with 128 plus the signal's
+  number; the review died and left the terminal raw, in the alternate screen, with mouse capture
+  on and the cursor hidden. Taking the terminal and giving it back follow one order, so a signal
+  during start-up cannot leave raw mode on. After signal registration, the review closes and
+  joins its worker on return, error or unwind. Existing signal-hook handlers remain registered.
+  Removing the review's last action leaves a previously default HUP, INT or TERM effectively
+  ignored. A refusal before registration leaves the dispositions untouched.
+- **`review` says which flag had no effect**: `--cols` or `--rows` without `--probe`, and
+  `--palette` with `--cmd`, each print one `note:` line on stderr; the run is unchanged (they were
+  taken in silence).
+- **Smaller corrections in the cockpit**: `w` wraps side by side too (it showed `w:on` and still
+  cut each row); `Ctrl-C` quits as `q` does (it was ignored); the cursor is shown again after a
+  panic or an error, not only after a clean quit; the mouse wheel moves through the palette; a tab
+  in a file name is shown in a note's title (it was dropped and the box's corner fell short); a row
+  whose line held a terminal escape is shown unstyled, as the painter's rule says (it was
+  syntax-coloured after escaping). The README's cockpit picture is captioned with the command that
+  opens it (`review --side`).
+
 ### Security (lane DS: the daemon's memory bounds)
 
 - **A session's retained size is the parsed patch payload it holds, every field of the model
@@ -422,6 +485,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   copy of every descriptor between its fork and its exec, so the dropped end could still be open:
   with a thread spawning `/bin/true` beside the test's body, 360 to 419 of 200,000 writes were
   reported written (none with the shutdown, of 600,000).
+
 ### Words made true of the code (lane T1.4)
 
 - **`review_change`'s refusal of a link in the Git directory says what it refuses** (register
