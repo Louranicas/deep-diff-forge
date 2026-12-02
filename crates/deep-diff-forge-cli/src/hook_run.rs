@@ -7906,6 +7906,72 @@ fn look_share(left: Duration, trees: usize) -> Duration {
     (left / 2).max(left / u32::try_from(trees.max(1)).unwrap_or(u32::MAX))
 }
 
+/// A count of working trees a stop did not look at, as (how many trees, in how many of them a
+/// failure stands), with one tree more, in which a failure stands when `stands`.
+fn counted(count: (usize, usize), stands: bool) -> (usize, usize) {
+    (count.0 + 1, count.1 + usize::from(stands))
+}
+
+/// How many of the listed other working trees a stop looks at ([`Looks`]): those that are
+/// usable (a working tree still), [`OTHER_TREES`] at most. Each of them is a turn of the
+/// looking time; one tree too few gave a tree that hangs all six seconds (eighth independent
+/// review of the hooks, HR8-L-2), one too many left the last tree without the rest (review of
+/// lane `QA2d`, QA2D-CL-1: the count had no test of its own).
+fn to_look(usable: impl IntoIterator<Item = bool>) -> usize {
+    usable
+        .into_iter()
+        .filter(|usable| *usable)
+        .count()
+        .min(OTHER_TREES)
+}
+
+/// The looks a stop makes at the other working trees `others` ([`listed_others`]): one turn
+/// for each that is usable, [`OTHER_TREES`] at most ([`to_look`]). The one place the count is
+/// taken from the trees, so the caller has nothing to choose (review of lane `QA2d`, closing 3:
+/// a count over another collection, the whole listing, could be written at the call site and
+/// no test saw it).
+fn looks_for(others: &[(&Worktree, String, bool, Vec<String>)]) -> Looks {
+    Looks::new(to_look(others.iter().map(|(tree, _, _, _)| tree.usable)))
+}
+
+/// The turns of the looks at the other working trees ([`other_trees`]), with no clock: what
+/// is left of the looking time is given at each turn. `to_look` trees are still to be looked
+/// at, this one included; `late` counts the trees not looked at for lack of time
+/// ([`counted`]). What depends on the speed of the machine is only how much is left at each
+/// turn, so the rule is tested with chosen times (lane `QA2d` of 0.11.2: the stop's test of
+/// it asked how many trees a machine reached in six seconds).
+struct Looks {
+    to_look: usize,
+    late: (usize, usize),
+}
+
+impl Looks {
+    fn new(to_look: usize) -> Self {
+        Self {
+            to_look,
+            late: (0, 0),
+        }
+    }
+
+    /// The share of the time the next tree's look has when `left` is left ([`look_share`]),
+    /// or `None` when that is under [`LOOK_SHARE`]: then the tree is not looked at and is
+    /// counted as not reached. A share of exactly [`LOOK_SHARE`] is looked at.
+    fn turn(&mut self, left: Duration, stands: bool) -> Option<Duration> {
+        let share = look_share(left, self.to_look);
+        self.to_look = self.to_look.saturating_sub(1);
+        if share < LOOK_SHARE {
+            self.late = counted(self.late, stands);
+            return None;
+        }
+        Some(share)
+    }
+
+    /// A tree whose look did not end in its share: counted as not reached.
+    fn not_reached(&mut self, stands: bool) {
+        self.late = counted(self.late, stands);
+    }
+}
+
 /// Whether the project has anything a stop only looks at ([`LOOK_TIME`]): a linked working
 /// tree, or submodules: a `.gitmodules`, or else a gitlink in the index (`gitlinks`, asked
 /// last). This only sets aside time and decides whether the submodules are asked at all; which
@@ -8080,13 +8146,9 @@ fn other_trees(
         }
     };
     let others = listed_others(&trees, judged, (&place.common, linked, unlisted), blocked);
-    let mut to_look = others
-        .iter()
-        .filter(|(tree, _, _, _)| tree.usable)
-        .count()
-        .min(OTHER_TREES);
+    let mut looks = looks_for(&others);
     // (how many trees, in how many of them a failure stands)
-    let (mut looked_at, mut beyond, mut late) = (0_usize, (0_usize, 0_usize), (0_usize, 0_usize));
+    let (mut looked_at, mut beyond) = (0_usize, (0_usize, 0_usize));
     for (tree, id, stands, olds) in others {
         // That a failure stands is part of the tree's name here, so it is on the line that
         // counts these things at every stop: in the full text alone it was said once
@@ -8147,21 +8209,18 @@ fn other_trees(
         }
         looked_at += 1;
         if looked_at > OTHER_TREES {
-            beyond = (beyond.0 + 1, beyond.1 + usize::from(stands));
+            beyond = counted(beyond, stands);
             continue;
         }
-        let share = look_share(end.left(), to_look);
-        to_look = to_look.saturating_sub(1);
-        if share < LOOK_SHARE {
-            late = (late.0 + 1, late.1 + usize::from(stands));
+        let Some(share) = looks.turn(end.left(), stands) else {
             continue;
-        }
+        };
         match other_tree(stopping, (tree, &id), stands, looked_at, end.within(share)) {
             OtherTree::Nothing => {
                 out.clean.push(id);
                 out.clean.extend(olds);
             }
-            OtherTree::Late => late = (late.0 + 1, late.1 + usize::from(stands)),
+            OtherTree::Late => looks.not_reached(stands),
             OtherTree::Named(what, text) => said.push(Note {
                 name: name(what),
                 text: format!("{text}{standing}"),
@@ -8169,7 +8228,7 @@ fn other_trees(
             }),
         }
     }
-    said.extend(not_looked_at(late, beyond));
+    said.extend(not_looked_at(looks.late, beyond));
     said
 }
 
@@ -8408,6 +8467,32 @@ fn held_for_the_project(at: usize, count: usize, clean: impl FnOnce() -> bool) -
     } else {
         Duration::ZERO
     }
+}
+
+/// Whether the look at the project's tree ([`SECOND_TREE_LOOK`]) says it is clean: only an
+/// answer "nothing uncommitted" does. A look that cannot be done (Git failed, or did not end in
+/// its time) counts as a change, and the project's time is held back for it.
+fn known_clean(look: &Result<bool, GitAcquireError>) -> bool {
+    matches!(look, Ok(false))
+}
+
+/// What the runs of the tree at `at` of the `count` a stop judges leave of its judging for
+/// what is judged after them ([`After::Trees`]): what is held for the project's tree
+/// ([`held_for_the_project`]), twice in a stop that makes two runs a change (`two`), and
+/// `asks`, what the asks owed need ([`asks_kept`]). With no clock: how much is left when the
+/// run starts is the only part that depends on the machine, so the rule is tested with
+/// chosen times (lane `QA2d` of 0.11.2: the stop's test of it, HR10-L-2, needed a judge of 17
+/// seconds to end inside the run's time on the machine that ran it).
+fn kept_after_tree(
+    at: usize,
+    count: usize,
+    two: bool,
+    asks: Duration,
+    clean: impl FnOnce() -> bool,
+) -> Duration {
+    let later = held_for_the_project(at, count, clean);
+    let later = if two { later * 2 } else { later };
+    later + asks
 }
 
 /// Why a staged change has no verdict of its own at a stop ([`tree_units`]).
@@ -9076,17 +9161,12 @@ fn judge_units(
         // its 35 seconds, and with a judge that took 17 it was UNJUDGED with 20 seconds
         // unused (tenth independent review of the hooks, HR10-L-2). One `git status`
         // answers, under a bound of its own; what cannot be found out counts as a change.
-        let later = held_for_the_project(at, count, || {
-            matches!(
-                has_uncommitted_changes(
-                    &place.top,
-                    &stopping.deadline.within(SECOND_TREE_LOOK).git()
-                ),
-                Ok(false)
-            )
+        let after = kept_after_tree(at, count, two, asks, || {
+            known_clean(&has_uncommitted_changes(
+                &place.top,
+                &stopping.deadline.within(SECOND_TREE_LOOK).git(),
+            ))
         });
-        let later = if two { later * 2 } else { later };
-        let after = later + asks;
         tree_units(&mut tribunal, &top, &id, found, blocked, after, &mut out);
     }
     // The session's commits: the ones something names now that none of the commits that
@@ -16964,6 +17044,62 @@ mod tests {
         assert_eq!(held_for_the_project(2, 3, never), Duration::ZERO);
     }
 
+    /// Lane `QA2d` of 0.11.2 (KI-262; tenth independent review of the hooks, HR10-L-2): what the
+    /// run on the change of the linked tree a stop is in leaves for what is judged after it
+    /// (the project's tree, then the owed asks): what the asks need, and the three seconds of
+    /// [`held_for_the_project`] only when the project's tree has a change, twice in a stop with
+    /// two runs a change. So, with chosen times in place of the machine's: of 30 seconds left,
+    /// that run has 27 when the project's tree is clean and 24 when it has a change.
+    #[test]
+    fn the_own_tree_s_run_leaves_for_the_project_s_tree_only_what_its_change_needs() {
+        let never =
+            || -> bool { panic!("the project's tree was looked at when no tree comes after") };
+        let asks = asks_kept(&[], false);
+        assert_eq!(asks, COMMIT_FLOOR);
+        assert_eq!(
+            kept_after_tree(0, 2, true, asks, || false),
+            asks + COMMIT_FLOOR * 2
+        );
+        assert_eq!(
+            kept_after_tree(0, 2, false, asks, || false),
+            asks + COMMIT_FLOOR
+        );
+        assert_eq!(kept_after_tree(0, 2, false, asks, || true), asks);
+        assert_eq!(kept_after_tree(0, 2, true, asks, || true), asks);
+        assert_eq!(kept_after_tree(1, 2, true, asks, never), asks);
+        let seconds = Duration::from_secs;
+        let run = |clean: bool| {
+            run_time(
+                seconds(30),
+                After::Trees(kept_after_tree(0, 2, false, asks, || clean)),
+            )
+        };
+        assert_eq!(run(true), Some(seconds(27)));
+        assert_eq!(run(false), Some(seconds(24)));
+        // At full precision, where six seconds are kept back: under nine left, the run has all
+        // of it (what is kept would leave it under three); from nine, the reserve is taken.
+        // The stop shows these to a tenth, so 8,951 to 8,999 ms are written "9.0" (review
+        // QA2d-A-M2: the integration test reads a shown 9.0 as all that was left).
+        let millis = Duration::from_millis;
+        let changed = After::Trees(kept_after_tree(0, 2, false, asks, || false));
+        for all in [8_949, 8_951, 8_999] {
+            assert_eq!(
+                run_time(millis(all), changed),
+                Some(millis(all)),
+                "{all} ms"
+            );
+        }
+        assert_eq!(run_time(millis(9_000), changed), Some(millis(3_000)));
+        // only "nothing uncommitted" is clean; a look that cannot be done (here: Git did not
+        // end in the look's two seconds) counts as a change
+        assert!(known_clean(&Ok(false)));
+        assert!(!known_clean(&Ok(true)));
+        assert!(!known_clean(&Err(GitAcquireError::TimedOut {
+            command: "git status",
+            limit_ms: 2000,
+        })));
+    }
+
     /// Mutation run on `07df120`, `stop`: what the sentences about memory take of a
     /// message is counted with the line each is on (`-` or `*` for `+` counted less, and
     /// the other notes were given room the message did not have).
@@ -17599,6 +17735,137 @@ mod tests {
         assert_eq!(look_share(seconds(6), 1), seconds(6));
         assert_eq!(look_share(seconds(6), 0), seconds(6));
         assert_eq!(look_share(Duration::ZERO, 3), Duration::ZERO);
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): a tree that is not looked at is counted, one tree more,
+    /// with one failure more where one stands there. (Mutation run on `07df120`, `other_trees`:
+    /// `*` and `-` for `+` in these counts were caught by no test; the stop's test of them
+    /// rested on how many trees a machine reached in six seconds.)
+    #[test]
+    fn a_tree_not_looked_at_is_counted_with_the_failure_that_stands_in_it() {
+        assert_eq!(counted((2, 1), true), (3, 2));
+        assert_eq!(counted((2, 1), false), (3, 1));
+        assert_eq!(counted((0, 0), true), (1, 1));
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): the looks at the other working trees, with chosen times in
+    /// place of the machine's ([`Looks`]). Six trees and six seconds; each of the first four
+    /// looks takes all of its share (its `git status` hangs and is stopped at the share's end):
+    /// the shares are halves of what is left, 3, 1.5, 0.75 and 0.375 seconds; the fifth's would
+    /// be 0.1875, under the 200 ms a look is given at least, so it is not looked at; the sixth,
+    /// the last, has all that is left. The four whose look did not end and the fifth are
+    /// counted as not reached, with the failures that stand in them (in all but the fourth and
+    /// the sixth here).
+    #[test]
+    fn the_looks_halve_what_is_left_skip_a_share_under_the_floor_and_give_the_last_the_rest() {
+        let micros = Duration::from_micros;
+        let stands = [true, true, true, false, true, false];
+        let mut looks = Looks::new(stands.len());
+        let mut left = Duration::from_secs(6);
+        let mut shares = Vec::new();
+        for (n, stands) in stands.into_iter().enumerate() {
+            let share = looks.turn(left, stands);
+            shares.push(share);
+            if let Some(share) = share
+                && n < 4
+            {
+                left -= share;
+                looks.not_reached(stands);
+            }
+        }
+        assert_eq!(
+            shares,
+            [
+                Some(micros(3_000_000)),
+                Some(micros(1_500_000)),
+                Some(micros(750_000)),
+                Some(micros(375_000)),
+                None,
+                Some(micros(375_000)),
+            ],
+            "the shares of six trees in six seconds"
+        );
+        assert_eq!(
+            looks.late,
+            (5, 4),
+            "the trees not reached, and the failures in them"
+        );
+        // a tree that is looked at and whose look ends is not counted
+        let mut looks = Looks::new(1);
+        assert_eq!(looks.turn(micros(375_000), true), Some(micros(375_000)));
+        assert_eq!(looks.late, (0, 0));
+    }
+
+    /// Review of lane `QA2d`, QA2D-CL-1: the trees a stop looks at, of those it lists: the usable
+    /// ones, sixteen at most (`Looks::new(1)` or `max` for `min` here went through every other
+    /// test).
+    #[test]
+    fn the_looks_are_one_turn_for_each_usable_tree_sixteen_at_most() {
+        assert_eq!(to_look([true; 6]), 6);
+        assert_eq!(
+            to_look([true, false, true, false, true, true, true, true]),
+            6
+        );
+        assert_eq!(to_look([false; 3]), 0);
+        assert_eq!(to_look(std::iter::empty()), 0);
+        assert_eq!(to_look([true; 20]), OTHER_TREES);
+        assert_eq!(OTHER_TREES, 16);
+        assert_eq!(to_look(std::iter::repeat_n(true, 16).chain([false; 4])), 16);
+    }
+
+    /// Review of lane `QA2d`, closing 3: the looks are built from the listed other trees
+    /// themselves ([`looks_for`]): six usable trees are six turns, the first with half the
+    /// time; a tree that is no working tree any more is no turn; twenty are sixteen.
+    #[test]
+    fn the_looks_are_built_from_the_listed_trees_themselves() {
+        fn others(trees: &[Worktree]) -> Vec<(&Worktree, String, bool, Vec<String>)> {
+            trees
+                .iter()
+                .map(|tree| (tree, String::new(), true, Vec::new()))
+                .collect()
+        }
+        let trees: Vec<Worktree> = (0..20)
+            .map(|n| Worktree {
+                path: std::path::PathBuf::from(format!("/p/t{n}")),
+                head: None,
+                usable: true,
+                bare: false,
+            })
+            .collect();
+        let mut six = looks_for(&others(&trees[..6]));
+        assert_eq!(six.to_look, 6);
+        assert_eq!(
+            six.turn(Duration::from_secs(6), true),
+            Some(Duration::from_secs(3))
+        );
+        let mut seven = trees[..7].to_vec();
+        seven[2].usable = false;
+        assert_eq!(looks_for(&others(&seven)).to_look, 6);
+        assert_eq!(looks_for(&others(&trees)).to_look, OTHER_TREES);
+        assert_eq!(looks_for(&others(&[])).to_look, 0);
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): a share of exactly [`LOOK_SHARE`] is looked at, and one
+    /// under it is not and is counted (`==` or `<=` for `<` at the floor).
+    #[test]
+    fn a_share_of_exactly_the_floor_is_looked_at_and_one_under_it_is_counted() {
+        let mut looks = Looks::new(2);
+        assert_eq!(looks.turn(LOOK_SHARE * 2, true), Some(LOOK_SHARE));
+        assert_eq!(looks.late, (0, 0));
+        // the floor is 200 ms, by its literal (review QA2d-A-L1: 201 ms passed the line above)
+        assert_eq!(
+            Looks::new(2).turn(Duration::from_millis(400), true),
+            Some(Duration::from_millis(200))
+        );
+        let mut looks = Looks::new(2);
+        // (two trees with 398 ms: a share of 199 ms)
+        let under = Duration::from_millis(398);
+        assert!(under < LOOK_SHARE * 2);
+        assert_eq!(looks.turn(under, true), None);
+        assert_eq!(looks.late, (1, 1));
+        // the turn is counted down either way: the next tree is the last and has all
+        assert_eq!(looks.turn(under, false), Some(under));
+        assert_eq!(looks.late, (1, 1));
     }
 
     /// Package P3 of 0.11.1 (rows 5 to 8 of the reading of the macOS CI run of 0.11.0): under
