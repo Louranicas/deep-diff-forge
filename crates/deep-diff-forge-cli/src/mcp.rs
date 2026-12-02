@@ -82,12 +82,15 @@ impl Server {
         // Before the parse, as the daemon does: a line of tiny values parses into many times its
         // length (lane DS, DS-2: a 64 MiB line of `[0,0,…]` took this server to 1.1 GB).
         if let Err(dense) = deep_diff_forge_daemon::json_bound::check(line) {
-            return Some(error(
-                &Value::Null,
-                INVALID_REQUEST,
-                &dense.to_string(),
-                None,
-            ));
+            // A notification (no top-level `id`) gets no answer, as before the lane; a request
+            // gets its own id back when a linear read finds a valid one (lane DS, round 2).
+            use deep_diff_forge_daemon::json_bound::{TopLevelId, top_level_id};
+            let id = match top_level_id(line.as_bytes()) {
+                TopLevelId::Absent => return None,
+                TopLevelId::Echo(id) if id.is_string() || id.is_i64() || id.is_u64() => id,
+                TopLevelId::Echo(_) | TopLevelId::Unreadable => Value::Null,
+            };
+            return Some(error(&id, INVALID_REQUEST, &dense.to_string(), None));
         }
         let mut message: Value = match serde_json::from_str(line) {
             Ok(value) => value,
@@ -1321,7 +1324,7 @@ mod tests {
         );
         let refused = server.handle_line(&zeros).unwrap();
         assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
-        assert!(refused["id"].is_null(), "{refused}");
+        assert_eq!(refused["id"], 7, "the request's own id (round 2): {refused}");
         assert!(
             refused["error"]["message"]
                 .as_str()
@@ -1347,6 +1350,26 @@ mod tests {
                 .unwrap()["error"]["code"],
             INVALID_REQUEST
         );
+    }
+
+    /// Lane DS, round 2 (DS-A8, DS-CL-L2): in a stream of requests the dense one is answered with
+    /// its own id, so the answers match by id in order, and a dense notification gets no answer,
+    /// as before the lane; the next request is answered.
+    #[test]
+    fn a_dense_request_keeps_its_id_and_a_dense_notification_gets_no_answer() {
+        let mut server = Server::default();
+        let zeros = vec!["0"; 1_100_000].join(",");
+        let lines = [
+            modern("ping", &json!({})),
+            format!(r#"{{"jsonrpc":"2.0","id":"dense","method":"tools/list","params":{{"x":[{zeros}]}}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"x":[{zeros}]}}}}"#),
+            modern("tools/list", &json!({})),
+        ];
+        let answers: Vec<Value> = lines.iter().filter_map(|line| server.handle_line(line)).collect();
+        let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
+        assert_eq!(ids, [&json!(1), &json!("dense"), &json!(1)], "{answers:?}");
+        assert_eq!(answers[1]["error"]["code"], INVALID_REQUEST);
+        assert!(answers[2]["error"].is_null(), "{}", answers[2]);
     }
 
     /// Run `f` on a thread and fail if it does not finish in `seconds`: a reading loop that never

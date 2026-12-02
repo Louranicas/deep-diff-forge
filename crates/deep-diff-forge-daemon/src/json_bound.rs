@@ -104,6 +104,111 @@ pub fn check(line: &str) -> Result<ParseBound, TooDense> {
     }
 }
 
+/// The most bytes of a string `id` a refusal echoes ([`top_level_id`]).
+pub const MAX_ECHOED_ID_BYTES: usize = 256;
+
+/// A refused line's top-level `id` member, read without parsing the line (lane DS, round 2,
+/// DS-A8): so the refusal of a dense line can name the request it answers, and MCP can tell a
+/// notification (no `id`), which gets no answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TopLevelId {
+    /// The line's top-level object has no `id` member written as `"id"` (or the line is not an
+    /// object).
+    Absent,
+    /// A number, `null`, or a string of at most [`MAX_ECHOED_ID_BYTES`] bytes with no escape: the
+    /// last such member, as the parser would keep the last.
+    Echo(Value),
+    /// An `id` the refusal does not repeat: a longer string, one with escapes, an object, an array
+    /// or a boolean.
+    Unreadable,
+}
+
+/// The top-level `id` member of `line`, by one linear read that allocates nothing but the echoed
+/// value. A key written with escapes (`"\u0069d"`) is not recognised: the refusal then carries a
+/// null id, as before the lane.
+#[must_use]
+pub fn top_level_id(line: &[u8]) -> TopLevelId {
+    let first = line.iter().position(|b| !b.is_ascii_whitespace());
+    if first.and_then(|at| line.get(at)) != Some(&b'{') {
+        return TopLevelId::Absent;
+    }
+    let mut found = TopLevelId::Absent;
+    let mut depth = 0usize;
+    let mut value_next = false;
+    let mut i = 0usize;
+    while let Some(&byte) = line.get(i) {
+        match byte {
+            b'"' => {
+                let end = string_end(line, i);
+                let raw = line.get(i + 1..end).unwrap_or_default();
+                if depth == 1 && value_next {
+                    found = if raw.len() <= MAX_ECHOED_ID_BYTES && !raw.contains(&b'\\') {
+                        std::str::from_utf8(raw)
+                            .map_or(TopLevelId::Unreadable, |id| TopLevelId::Echo(Value::from(id)))
+                    } else {
+                        TopLevelId::Unreadable
+                    };
+                    value_next = false;
+                } else if depth == 1 && raw == b"id" {
+                    let after = line
+                        .get(end + 1..)
+                        .and_then(|rest| rest.iter().find(|b| !b.is_ascii_whitespace()));
+                    value_next = after == Some(&b':');
+                }
+                i = end + 1;
+            }
+            b'{' | b'[' => {
+                if depth == 1 && value_next {
+                    found = TopLevelId::Unreadable;
+                    value_next = false;
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' | b't' | b'f' | b'n' if depth == 1 && value_next => {
+                let end = line
+                    .get(i..)
+                    .and_then(|rest| {
+                        rest.iter().position(|b| {
+                            !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+                        })
+                    })
+                    .map_or(line.len(), |at| i + at);
+                let token = line.get(i..end).unwrap_or_default();
+                found = match serde_json::from_slice::<Value>(token) {
+                    Ok(id @ (Value::Number(_) | Value::Null)) => TopLevelId::Echo(id),
+                    _ => TopLevelId::Unreadable,
+                };
+                value_next = false;
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    found
+}
+
+/// The index of the quote that closes the string opening at `open` (or the line's length when it
+/// is not closed); a backslash takes the next byte with it.
+fn string_end(line: &[u8], open: usize) -> usize {
+    let mut j = open + 1;
+    while let Some(at) = line
+        .get(j..)
+        .and_then(|rest| rest.iter().position(|b| matches!(b, b'"' | b'\\')))
+    {
+        j += at;
+        if line[j] == b'"' {
+            return j;
+        }
+        j += 2;
+    }
+    line.len()
+}
+
 #[derive(Clone, Copy)]
 enum Open {
     Array(usize),
@@ -403,6 +508,32 @@ mod tests {
             scan(format!(r#"["{}\n"]"#, "a".repeat(100)).as_bytes()).scratch,
             204
         );
+    }
+
+    /// DS-A8 (round 2): what a refusal echoes as the id, read without parsing.
+    #[test]
+    fn the_top_level_id_is_read_without_parsing() {
+        let id = |line: &str| top_level_id(line.as_bytes());
+        let echo = |v: Value| TopLevelId::Echo(v);
+        assert_eq!(id(r#"{"id":7,"method":"m","params":[0,0]}"#), echo(Value::from(7)));
+        assert_eq!(id(r#" { "method" : "m" , "id" : "s-1" } "#), echo(Value::from("s-1")));
+        assert_eq!(id(r#"{"id":-1.5e3}"#), echo(serde_json::json!(-1.5e3)));
+        assert_eq!(id(r#"{"id":null,"method":"m"}"#), echo(Value::Null));
+        assert_eq!(id(r#"{"id":1,"id":2}"#), echo(Value::from(2)), "the last, as the parser keeps");
+        assert_eq!(id(r#"{"method":"m","params":{"id":5,"x":["id",1]}}"#), TopLevelId::Absent);
+        assert_eq!(id(r#"{"method":"notifications/cancelled","params":[0,0]}"#), TopLevelId::Absent);
+        assert_eq!(id(r#"[{"id":1}]"#), TopLevelId::Absent);
+        assert_eq!(id(r#"{"x":"\"id\":3","method":"m"}"#), TopLevelId::Absent, "inside a string");
+        assert_eq!(id(r#"{"id":"a\"b"}"#), TopLevelId::Unreadable, "an escape");
+        assert_eq!(id(r#"{"id":{"a":1}}"#), TopLevelId::Unreadable);
+        assert_eq!(id(r#"{"id":[1]}"#), TopLevelId::Unreadable);
+        assert_eq!(id(r#"{"id":true}"#), TopLevelId::Unreadable);
+        let long = format!(r#"{{"id":"{}"}}"#, "i".repeat(MAX_ECHOED_ID_BYTES + 1));
+        assert_eq!(id(&long), TopLevelId::Unreadable);
+        let at = format!(r#"{{"id":"{}"}}"#, "i".repeat(MAX_ECHOED_ID_BYTES));
+        assert_eq!(id(&at), echo(Value::from("i".repeat(MAX_ECHOED_ID_BYTES))));
+        assert_eq!(id(r#"{"\u0069d":3}"#), TopLevelId::Absent, "a key with escapes is not read");
+        assert_eq!(id(r#"{"id":5"#), echo(Value::from(5)), "a line cut short");
     }
 
     /// DS-2: the limit, stated once: a line parses into at most 8 times its length plus 16 MiB,

@@ -424,11 +424,15 @@ pub fn process_line(line: &str, engine: &Engine) -> String {
         Err(dense) => {
             let err = RpcError::new(INVALID_REQUEST, dense.to_string());
             metrics.request(None, std::time::Duration::ZERO, Some(err.code));
-            return bounded_response(
-                &Value::Null,
-                error_response(&Value::Null, &err),
-                MAX_RESPONSE_BYTES,
-            );
+            // The request's own id when a linear read finds it, so a client that matches answers
+            // by id can match this one (lane DS, round 2, DS-A8); null otherwise.
+            let id = match crate::json_bound::top_level_id(line.as_bytes()) {
+                crate::json_bound::TopLevelId::Echo(id) => id,
+                crate::json_bound::TopLevelId::Absent | crate::json_bound::TopLevelId::Unreadable => {
+                    Value::Null
+                }
+            };
+            return bounded_response(&id, error_response(&id, &err), MAX_RESPONSE_BYTES);
         }
     };
     let mut request = match parse_request(line) {
@@ -4966,7 +4970,7 @@ mod ds_tests {
         };
         let refused = answer(&process_line(&zeros(1_100_000), &e));
         assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
-        assert!(refused["id"].is_null(), "{refused}");
+        assert_eq!(refused["id"], 1, "the request's own id (round 2): {refused}");
         let words = refused["error"]["message"].as_str().unwrap();
         assert!(
             words.starts_with("request's JSON would take up to")
@@ -4988,6 +4992,38 @@ mod ds_tests {
             u64::try_from(tree).unwrap(),
             "the in-flight weight is the parsed form"
         );
+    }
+
+    /// DS-A8 (lane DS, round 2): four requests pipelined on one connection, the second too dense
+    /// to parse: the answers come in order, each with its request's id (the dense one's
+    /// included), and the connection goes on serving. Before, the dense one was answered with a
+    /// null id.
+    #[test]
+    fn pipelined_requests_with_a_dense_one_are_answered_by_id_in_order() {
+        let (_scratch, sock, server) = server("ds-a8", Engine::new());
+        let stream = UnixStream::connect(&sock).expect("a data slot");
+        crate::test_wait::bound_reads(&stream);
+        let dense = format!(
+            r#"{{"id":2,"method":"daemon.health","params":[{}]}}"#,
+            vec!["0"; 1_100_000].join(",")
+        );
+        let lines = format!(
+            "{}\n{dense}\n{}\n{}\n",
+            r#"{"id":1,"method":"daemon.health"}"#,
+            r#"{"id":3,"method":"daemon.status"}"#,
+            r#"{"id":"s","method":"engine.methods"}"#
+        );
+        std::io::Write::write_all(&mut (&stream), lines.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let answers: Vec<Value> = (0..4)
+            .map(|_| answer(&crate::test_wait::line(&mut reader, "a pipelined answer")))
+            .collect();
+        let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
+        assert_eq!(ids, [&Value::from(1), &Value::from(2), &Value::from(3), &Value::from("s")]);
+        assert_eq!(answers[1]["error"]["code"], INVALID_REQUEST, "{}", answers[1]);
+        drop((reader, stream));
+        let _ = asked(&sock, r#"{"id":4,"method":"daemon.shutdown"}"#, BOUND, "daemon.shutdown");
+        assert!(joined(server).is_ok(), "the daemon did not stop");
     }
 
     /// DS-3: with the in-flight budget held (one request running, one waiting for its turn), the

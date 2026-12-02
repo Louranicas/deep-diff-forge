@@ -107,6 +107,23 @@ mod tests {
         );
     }
 
+    /// Lane DS, round 2 (DS-A8): four requests in one stream, the second too dense to parse: the
+    /// answers come in order and each carries its request's id, the dense one's included.
+    #[test]
+    fn a_dense_request_in_a_stream_is_answered_with_its_id() {
+        let dense = format!(
+            r#"{{"id":2,"method":"daemon.health","params":[{}]}}"#,
+            vec!["0"; 1_100_000].join(",")
+        );
+        let input = format!(
+            "{{\"id\":1,\"method\":\"daemon.health\"}}\n{dense}\n{{\"id\":3,\"method\":\"daemon.status\"}}\n{{\"id\":\"s\",\"method\":\"engine.methods\"}}\n"
+        );
+        let out = run(input.as_bytes(), MAX_REQUEST_BYTES);
+        let ids: Vec<&Value> = out.iter().map(|answer| &answer["id"]).collect();
+        assert_eq!(ids, [&Value::from(1), &Value::from(2), &Value::from(3), &Value::from("s")]);
+        assert_eq!(out[1]["error"]["code"], deep_diff_forge_daemon::INVALID_REQUEST);
+    }
+
     #[test]
     fn shutdown_ends_the_session() {
         let out = run(
