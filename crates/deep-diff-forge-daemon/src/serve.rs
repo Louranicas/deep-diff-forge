@@ -558,10 +558,15 @@ pub(crate) mod test_hooks {
     }
 
     /// The methods that hold; one gate each.
-    pub(crate) const HOLDS: [&str; 3] = ["test.hold", "test.hold_drain", "test.hold_control"];
+    pub(crate) const HOLDS: [&str; 4] = [
+        "test.hold",
+        "test.hold_drain",
+        "test.hold_control",
+        "test.hold_disconnect",
+    ];
 
     fn gate(method: &str) -> Option<&'static (Mutex<bool>, Condvar)> {
-        static GATES: OnceLock<[(Mutex<bool>, Condvar); 3]> = OnceLock::new();
+        static GATES: OnceLock<[(Mutex<bool>, Condvar); 4]> = OnceLock::new();
         let at = HOLDS.iter().position(|hold| *hold == method)?;
         let gates =
             GATES.get_or_init(|| std::array::from_fn(|_| (Mutex::new(false), Condvar::new())));
@@ -5283,6 +5288,21 @@ mod ds_tests {
             "{gone}"
         );
         assert_eq!(gone["error"]["message"], "no such session: s1", "{gone}");
+        // Another client closes A's session by its id (round 2, DS-A6).
+        let second = asked(&sock, open, BOUND, "A's second session.open");
+        let second = second["result"]["session"].as_str().unwrap().to_owned();
+        let close =
+            format!(r#"{{"id":5,"method":"session.close","params":{{"session":"{second}"}}}}"#);
+        let closed = asked(&sock, &close, BOUND, "B's session.close of A's session");
+        assert_eq!(closed["result"]["closed"], true, "{closed}");
+        let read =
+            format!(r#"{{"id":6,"method":"session.snapshot","params":{{"session":"{second}"}}}}"#);
+        let after = asked(&sock, &read, BOUND, "A's snapshot after B closed it");
+        assert_eq!(
+            after["error"]["code"],
+            crate::protocol::SESSION_NOT_FOUND,
+            "{after}"
+        );
         let _ = asked(
             &sock,
             r#"{"id":4,"method":"daemon.shutdown"}"#,
@@ -5290,6 +5310,84 @@ mod ds_tests {
             "daemon.shutdown",
         );
         assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// Stated limit L8a (lane DS, round 2, DS-A6 and DS-CL-M3; KI-093): a disconnect does not
+    /// cancel work. A request whose work has started (it is running, held in a test hook) loses its
+    /// client, fully closed; released, its work finishes: the metrics count it, and its connection
+    /// then ends on the failed write. A client that only closes its writing side still gets its
+    /// answer. It asserts today's behaviour: the sentence and this test change together.
+    #[test]
+    fn stated_limit_l8a_a_disconnect_does_not_cancel_work() {
+        let e = std::sync::Arc::new(Engine::new());
+        let (client, server_end) = UnixStream::pair().expect("socketpair");
+        let connection = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || handle_connection(server_end, &e))
+        };
+        std::io::Write::write_all(
+            &mut (&client),
+            b"{\"id\":1,\"method\":\"test.hold_disconnect\"}\n",
+        )
+        .unwrap();
+        let mut started = false;
+        for _ in 0..1000 {
+            started = e.admission().running() == 1;
+            if started {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(client);
+        let before = answer(&process_line(r#"{"id":2,"method":"daemon.metrics"}"#, &e));
+        let counted_before = before["result"]["methods"]["(unknown)"]["errors"]["method_not_found"].clone();
+        test_hooks::release("test.hold_disconnect");
+        let ended = joined(connection).expect("the connection's worker ended");
+        let metrics = answer(&process_line(r#"{"id":3,"method":"daemon.metrics"}"#, &e));
+        assert!(started, "the request never started");
+        assert!(
+            counted_before.is_null(),
+            "counted before its work ended: {counted_before}"
+        );
+        assert_eq!(
+            metrics["result"]["methods"]["(unknown)"]["errors"]["method_not_found"], 1,
+            "the work of a request whose client had gone did not finish: {metrics}"
+        );
+        assert!(ended.is_err(), "the answer's write to a closed client did not fail");
+        // A half-close: the client closes its writing side after sending, and reads its answer.
+        let (client, server_end) = UnixStream::pair().expect("socketpair");
+        crate::test_wait::bound_reads(&client);
+        let connection = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || handle_connection(server_end, &e))
+        };
+        std::io::Write::write_all(&mut (&client), b"{\"id\":4,\"method\":\"daemon.health\"}\n")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reader = BufReader::new(&client);
+        let health = answer(&crate::test_wait::line(
+            &mut reader,
+            "the half-closed client's answer",
+        ));
+        assert_eq!(health["result"]["status"], "ok", "{health}");
+        assert!(joined(connection).is_ok_and(|served| served.is_ok()));
+    }
+
+    /// DS-V-M1, DS-A1 (lane DS, round 2): `retained_bytes` is the parsed patch payload a session
+    /// holds, as `retained.rs` estimates it, not everything a session costs: a held session of an
+    /// empty patch reports 0 (its id, its table entry and the allocator's overhead are not counted).
+    #[test]
+    fn a_held_session_of_an_empty_patch_retains_zero_payload_bytes() {
+        let e = Engine::new();
+        let opened = answer(&process_line(
+            r#"{"id":1,"method":"session.open","params":{"patch":""}}"#,
+            &e,
+        ));
+        assert!(opened["result"]["session"].is_string(), "{opened}");
+        let health = answer(&process_line(r#"{"id":2,"method":"daemon.health"}"#, &e));
+        assert_eq!(health["result"]["sessions"], 1, "{health}");
+        assert_eq!(health["result"]["retained_bytes"], 0, "{health}");
     }
 
     /// DS-5: a new `--socket` parent is set to 0700 through a handle, never by path. Here the new

@@ -443,7 +443,11 @@ mod tests {
             ),
             (
                 "unicode escapes",
-                health(format!(r#"["{}"]"#, r"é😀".repeat(5_000))),
+                health(format!(r#"["{}"]"#, r"\u00e9\ud83d\ude00\u0000".repeat(5_000))),
+            ),
+            (
+                "the same characters unescaped (the control)",
+                health(format!(r#"["{}"]"#, "\u{e9}\u{1f600}".repeat(5_000))),
             ),
             (
                 "long id",
@@ -474,10 +478,10 @@ mod tests {
                 "{name}: built {built}, bound {bound:?}"
             );
             // Not loose either, but for a repeated key (each counted, one kept) the bound is within
-            // what escapes save (a `\u` escape of 6 bytes decodes to at least 2).
+            // what escapes save (a `\u0000` of 6 bytes decodes to 1 byte).
             if name != "repeated key" {
                 assert!(
-                    bound.tree <= 3 * built + 8192,
+                    bound.tree <= 6 * built + 8192,
                     "{name}: built {built}, bound {bound:?}"
                 );
             }
@@ -507,6 +511,23 @@ mod tests {
         assert_eq!(
             scan(format!(r#"["{}\n"]"#, "a".repeat(100)).as_bytes()).scratch,
             204
+        );
+    }
+
+    /// The bound is read against `serde_json` 1.0.154 built without `preserve_order` (a map is a
+    /// `BTreeMap`, whose nodes `object_bytes` counts) and without `arbitrary_precision` (a number
+    /// holds no heap): a build that switches either on fails here (lane DS, round 2, DS-A3).
+    #[test]
+    fn the_parser_is_built_as_the_bound_assumes() {
+        let map: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
+        assert_eq!(
+            map.as_object().and_then(|map| map.keys().next()).map(String::as_str),
+            Some("a"),
+            "serde_json keeps insertion order: preserve_order is on"
+        );
+        assert!(
+            serde_json::from_str::<Value>("1e400").is_err(),
+            "serde_json accepts 1e400: arbitrary_precision is on"
         );
     }
 
