@@ -743,6 +743,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   These words reach the command line's terminal and, as a Git failure's message (code 3), a
   `review_change` answer with untracked files (an untracked link to a directory)
   (`an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded`).
+- **Stated: a FIFO at an in-repository `.gitattributes` or `.gitignore` holds a read** (register
+  KI-310, threat table L2e; in 0.11.1 too): it holds the read until the 30-second Git limit and
+  ends in the time-out error; nothing outside the roots is read. Not closed in this release:
+  Git's working-tree listing re-reads a stat-dirty or racily clean tracked file and opens its
+  directories' `.gitattributes` (measured), so a check would have to `lstat` the `.gitattributes`
+  of every directory of a tracked path before every working-tree read: built and measured on a
+  repository of 100,000 tracked files and 10,110 directories, it cost 43 ms of a 110 ms read
+  (+39%), and was not kept.
 - **Changed behaviour, refused where 0.11.1 answered** (lane C2.10, each the security fix itself):
   - a read (working tree, staged or range) that compares a path under a directory that is a
     symbolic link resolving outside the roots, also where no `.gitattributes` stands there and
