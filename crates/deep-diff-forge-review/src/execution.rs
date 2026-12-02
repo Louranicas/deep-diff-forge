@@ -392,12 +392,20 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
         None,
         &environment,
     )?;
-    record_provider(
-        &storage::job_dir(directory, &job)?,
+    // The record is written after the job, best effort: a failure to write it is kept beside the
+    // job where it can be and never stops the qualification below (lane CN round 2, row 12).
+    let jobdir = storage::job_dir(directory, &job)?;
+    if let Err(error) = record_provider(
+        &jobdir,
         &argv[0],
         &directory.join("workspace"),
         &environment,
-    )?;
+    ) {
+        let _ = storage::write_new(
+            &jobdir.join("provider-environment-error.txt"),
+            error.to_string().as_bytes(),
+        );
+    }
     if receipt.outcome != Outcome::Passed {
         return Ok(receipt);
     }
@@ -625,11 +633,13 @@ fn record_provider(
 /// For a provider that did not pass: the names it was started with and how to add one, read from
 /// the job's record (a provider that authenticates through `AWS_*` or `GOOGLE_*` needs them named).
 pub(crate) fn provider_remedy(directory: &Path, job: &str) -> Option<String> {
-    let record: serde_json::Value = storage::read_json(
-        &storage::job_dir(directory, job).ok()?.join(PROVIDER_RECORD),
-        storage::REPORT_CAP,
-    )
-    .ok()?;
+    let jobdir = storage::job_dir(directory, job).ok()?;
+    // A protocol failure is the report's, not the environment's.
+    if jobdir.join("protocol-error.txt").exists() {
+        return None;
+    }
+    let record: serde_json::Value =
+        storage::read_json(&jobdir.join(PROVIDER_RECORD), storage::REPORT_CAP).ok()?;
     let names = record["environment_names"]
         .as_array()?
         .iter()
@@ -1341,7 +1351,14 @@ fn refuse_another_image(directory: &Path, image_id: &str) -> Result<()> {
         if !receipt.exists() {
             continue;
         }
-        let earlier: Execution = storage::read_json(&receipt, storage::REPORT_CAP)?;
+        let earlier: Execution =
+            storage::read_json(&receipt, storage::REPORT_CAP).map_err(|error| {
+                ReviewFailure(format!(
+                    "gate image check refused: a receipt of this run could not be read ({}: {}); every gate of one run is compared with the image its earlier jobs ran",
+                    deep_diff_forge_core::display_safe(&receipt.display().to_string()),
+                    error
+                ))
+            })?;
         if let Some(earlier) = earlier.image_id.filter(|id| id != image_id) {
             return Err(ReviewFailure(format!(
                 "gate image changed within this run: its earlier jobs ran image {earlier}, DDF_COUNCIL_GATE_IMAGE now resolves to {image_id}; every gate of one run uses one image, so point the tag back or prepare a new run"

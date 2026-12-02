@@ -194,15 +194,15 @@ impl Sandbox {
             .unwrap_or_default();
         let (id, env) = text.split_once(' ').unwrap_or((&text, ""));
         let id = id.strip_prefix("sha256:").unwrap_or(id);
-        let env = serde_json::from_str::<Option<Vec<String>>>(env);
-        let (true, Ok(env)) = (
+        require(
             id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            env,
-        ) else {
-            return Err(ReviewFailure(
-                "gate sandbox unavailable: image is not present locally (never pulled implicitly) or did not resolve to an image ID and environment in time".into(),
-            ));
-        };
+            "gate sandbox unavailable: image is not present locally (never pulled implicitly) or did not resolve to an image ID in time",
+        )?;
+        let env = serde_json::from_str::<Option<Vec<String>>>(env).map_err(|_| {
+            ReviewFailure(
+                "gate sandbox unavailable: the image's declared environment (`Config.Env` of `podman image inspect`) could not be read".into(),
+            )
+        })?;
         let env = env
             .unwrap_or_default()
             .into_iter()
@@ -256,12 +256,24 @@ impl Sandbox {
         let probe = match &info {
             // Only a rootless Podman is asked to start the probe, and the probe is proved gone.
             Some(answer) if answer.split_whitespace().next() == Some("true") => {
-                let out = self
-                    .control(&args.iter().map(String::as_str).collect::<Vec<_>>())?
-                    .filter(|(status, _)| status.success())
-                    .map(|(_, out)| String::from_utf8_lossy(&out).into_owned());
-                self.remove(&name)?;
-                out
+                let out = self.control(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+                self.remove(&name).map_err(|error| {
+                    ReviewFailure(format!(
+                        "gate sandbox unavailable: the rootless probe container {name}: {error}"
+                    ))
+                })?;
+                match out {
+                    Some((status, _)) if !status.success() => {
+                        return Err(ReviewFailure(format!(
+                            "gate sandbox unavailable: the rootless probe container exited with {}",
+                            status.code().map_or_else(
+                                || "a signal".to_owned(),
+                                |code| format!("status {code}")
+                            )
+                        )));
+                    }
+                    out => out.map(|(_, out)| String::from_utf8_lossy(&out).into_owned()),
+                }
             }
             _ => None,
         };
@@ -1324,6 +1336,9 @@ mod tests {
         assert_eq!(inspect(&format!("sha256:{id} null")), format!("{id} []"));
         assert!(inspect(&format!(r#"sha256:{id} ["HTTPS_PROXY"]"#)).contains("not NAME=value"));
         assert!(inspect(&format!(r#"sha256:{id} ["HTTP*=x"]"#)).contains("not NAME=value"));
-        assert!(inspect(&format!("sha256:{id}")).contains("did not resolve"));
+        // Lane CN round 2, row 12: an environment that cannot be read is said to be that.
+        assert!(inspect(&format!("sha256:{id}")).contains("declared environment"));
+        assert!(inspect(&format!("sha256:{id} [not json")).contains("could not be read"));
+        assert!(inspect("not-an-id []").contains("did not resolve to an image ID"));
     }
 }

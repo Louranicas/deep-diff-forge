@@ -259,6 +259,7 @@ def fds(tag):
 fds('-version' if sys.argv[1:]==['--version'] else '')
 if sys.argv[1:]==['--version']:print('fake-provider 9.9.9');sys.exit(0)
 with open(os.path.join(here,'env-'+os.path.basename(sys.argv[0])+'.json'),'w') as seen:json.dump(dict(os.environ),seen)
+if os.environ.get('DDF_FAKE_MODE')=='exit':sys.exit(3)
 prompt=sys.stdin.read()
 parts=prompt.splitlines()[0].split()
 reviewer=parts[3];run=parts[6].rstrip('.');phase=parts[8].rstrip('.')
@@ -515,7 +516,8 @@ if args[:2]==['image','inspect']:
         # Exit only once the descendant is recorded, so the controller cannot kill it first.
         while not os.path.exists(pidfile):time.sleep(0.01)
     shown='fedcba9876543210'*4 if mode=='other_image' else image_id
-    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8']));sys.exit(0)
+    declared='not json' if mode=='bad_env_json' else json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8'])
+    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+declared);sys.exit(0)
 if args[:1]==['info']:
     print('false null' if mode=='rootful' else 'true '+json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}],'gidmap':[{'container_id':0,'host_id':os.getegid(),'size':1}]}));sys.exit(0)
 if args[:1]==['rm']:control();sys.exit(0)
@@ -526,6 +528,7 @@ if args[:2]==['container','exists']:
     sys.exit(0 if mode=='linger' else 1)
 assert args[0]=='run',args
 if any(a.startswith('--name=') and '-rootless-probe-' in a for a in args):
+    if mode=='probe_fail':sys.exit(125)
     uid=0 if mode=='root_probe' else os.geteuid();gid=os.getegid()
     own='0 5000 1' if mode=='stand_in_map' else '0 1 %d\n%d 0 1'%(uid,uid)
     MOUNTS=[('/run/secrets','tmpfs','/c/userdata/run/secrets'),('/etc/hostname','tmpfs','/c/userdata/hostname'),('/etc/hosts','tmpfs','/c/userdata/hosts'),('/dev/shm','tmpfs','/'),('/etc/passwd','btrfs','/c/userdata/passwd'),('/etc/group','btrfs','/c/userdata/group'),('/run/.containerenv','tmpfs','/c/userdata/.containerenv'),('/dev/null','devtmpfs','/null'),('/dev/zero','devtmpfs','/zero'),('/dev/full','devtmpfs','/full'),('/dev/tty','devtmpfs','/tty'),('/dev/random','devtmpfs','/random'),('/dev/urandom','devtmpfs','/urandom'),('/','overlay','/'),('/run','tmpfs','/'),('/tmp','tmpfs','/'),('/proc','proc','/'),('/dev','tmpfs','/'),('/sys','sysfs','/'),('/var/tmp','tmpfs','/'),('/dev/pts','devpts','/'),('/dev/mqueue','mqueue','/'),('/sys/fs/cgroup','cgroup2','/'),('/proc/acpi','tmpfs','/'),('/proc/scsi','tmpfs','/'),('/proc/kcore','devtmpfs','/null'),('/proc/keys','devtmpfs','/null'),('/proc/latency_stats','devtmpfs','/null'),('/sys/devices/virtual/powercap','tmpfs','/'),('/proc/timer_list','devtmpfs','/null'),('/sys/firmware','tmpfs','/'),('/sys/fs/selinux','tmpfs','/'),('/proc/interrupts','devtmpfs','/null'),('/proc/asound','proc','/asound'),('/proc/bus','proc','/bus'),('/proc/fs','proc','/fs'),('/proc/irq','proc','/irq'),('/proc/sys','proc','/sys'),('/proc/sysrq-trigger','proc','/sysrq-trigger')]
@@ -2738,6 +2741,15 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
         ("stand_in_map", "the probe container's maps put its"),
         ("extra_mount", "/ddf-cn-hostile (ext4)"),
         ("device", "/dev/fuse (devtmpfs)"),
+        (
+            "probe_fail",
+            "the rootless probe container exited with status 125",
+        ),
+        ("linger:rootless-probe", "-rootless-probe-"),
+        (
+            "bad_env_json",
+            "declared environment (`Config.Env` of `podman image inspect`)",
+        ),
     ] {
         let f = Fixture::new();
         f.prepare();
@@ -2992,7 +3004,7 @@ fn a_provider_gets_only_the_allow_listed_environment() {
     assert_eq!(record["cli_version"], "fake-provider 9.9.9");
     assert_eq!(record["cli_version_status"], "exit 0");
     // A failing provider is told the names it had and the way to add one.
-    let failed = f.review("security-claude", "independent", "malformed");
+    let failed = f.review("security-claude", "independent", "exit");
     assert_eq!(failed.status.code(), Some(7));
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(
@@ -3163,6 +3175,23 @@ fn a_provider_starts_with_no_descriptor_of_the_controller() {
     }
 }
 
+/// Lane CN round 2, row 12: a provider whose answer is malformed (a protocol error) is not told
+/// which environment names it had: the environment is not what failed.
+#[test]
+fn a_malformed_answer_gets_no_environment_remedy() {
+    let f = Fixture::new();
+    f.prepare();
+    let malformed = f.review("security-claude", "independent", "malformed");
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert_eq!(malformed.status.code(), Some(7), "{stderr}");
+    assert!(!stderr.contains("the provider ran with only"), "{stderr}");
+    assert!(
+        f.run
+            .join("jobs/review-security-claude-independent/protocol-error.txt")
+            .exists()
+    );
+}
+
 /// KI-022: the operator's list holds exact variable names only; a pattern or another word is
 /// refused at `prepare` with words, before any run exists.
 #[test]
@@ -3220,6 +3249,24 @@ fn a_run_path_with_a_colon_or_comma_is_refused_at_prepare() {
 /// KI-088: every gate of one run uses one image. A gate command whose tag now resolves to another
 /// image is refused under the lock, before its slot; a run whose receipts name two images (as an
 /// earlier controller could write) is held by `status`.
+/// Lane CN round 2, row 12: a receipt the image check cannot read is named in the refusal.
+#[test]
+fn an_unreadable_receipt_is_named_by_the_image_check() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    assert_eq!(f.gate("tests").status.code(), Some(0));
+    let receipt = f.run.join("jobs/gate-tests/execution.json");
+    fs::write(&receipt, "{").unwrap();
+    let refused = f.gate("format");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("gate image check refused: a receipt of this run could not be read"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn every_gate_of_one_run_uses_one_image() {
     let f = Fixture::new();
