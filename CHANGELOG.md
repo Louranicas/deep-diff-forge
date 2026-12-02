@@ -427,14 +427,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Tests and the gate (lane H1)
 
 - **The no-leak canary** (`tests/no_leak_canary.rs`,
-  `no_outside_marker_or_gits_words_reach_an_answer_or_a_hook_message`): three members, the
+  `three_members_put_no_outside_marker_in_a_hunks_answer_or_a_hook_message`): three members, the
   SD-1 layout (`objects` and `refs` linked to a repository outside the root), a value of a file
   outside the root that `include.path` reaches and Git refuses, and a checked-out submodule whose
   `.git` leads outside, each with its control (plain Git prints the marker); `review.change`
-  over `rpc`, MCP and the daemon socket with each selection, and a session's start and stop. No
-  answer and no hook message carries an outside marker or Git's `fatal:`. The same members on
+  over `rpc`, MCP and the daemon socket with each selection and view `hunks`, and a session's
+  start and stop with a stand-in judge (the stop must have given it a patch of the change). No
+  answer and no hook message carries an outside marker (the member's own, the outside
+  directory's path, a word in the outside file's name) or Git's `fatal:`. The same members on
   the published 0.11.1 put one in 23 of the 33 answers and messages. Beside it, the limit test
-  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated` (threat table, L6a).
+  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated` (threat table, L6a,
+  with the submodule's outside HEAD of register KI-252).
 - **The 64 MiB index-listing member runs on macOS** (register KI-251): its fixture made paths of
   about 3,900 bytes, which macOS refuses (1,024 bytes a path); every path is now at most 1,000
   bytes, the temporary root included, with more gitlinks on shorter paths, counted from the

@@ -79,10 +79,30 @@ fn outside_with(dir: &Path, marker: &str) -> String {
     two_commits(dir);
     git(dir, &["reset", "-q", "--hard"]);
     std::fs::write(dir.join("secret.txt"), format!("{marker}\n")).unwrap();
-    git(dir, &["add", "secret.txt"]);
+    // (the outside policy differs from every inside one: the limit test tells which one the judge
+    // was given)
+    std::fs::write(dir.join("warden.toml"), format!("# {OUTSIDE_POLICY}\n")).unwrap();
+    git(dir, &["add", "secret.txt", "warden.toml"]);
     git(dir, &["commit", "-qm", marker]);
     git(dir, &["pack-refs", "--all"]);
     git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+/// The text of every outside repository's policy at its `HEAD` (not a marker: a policy is the
+/// judge's input, and its words are in no answer of these layouts).
+const OUTSIDE_POLICY: &str = "OUTSIDE_POLICY_7305";
+
+/// A word in the name of the outside file `include.path` reaches: Git's words that name the file,
+/// in any form (`fatal:`, `error:`, `warning:`), carry it (ruling 1 row 12 of the lane's review).
+const OUTSIDE_WORD: &str = "H1_OUTSIDE_FILE_7304";
+
+/// The markers every member carries besides its own: the outside top directory's path and
+/// [`OUTSIDE_WORD`].
+fn sentinels(top: &Path) -> Vec<String> {
+    vec![
+        top.join("outside").display().to_string(),
+        OUTSIDE_WORD.to_owned(),
+    ]
 }
 
 /// One member: a repository under a root, laid out so that Git reads something outside it, the
@@ -121,10 +141,10 @@ fn sd1(top: &Path) -> Member {
     Member {
         name: "sd1",
         root,
-        markers: vec![marker.to_owned(), head],
+        markers: [vec![marker.to_owned(), head], sentinels(top)].concat(),
         // (the hooks follow these links, and their messages name the outside commits by id:
         // threat table L6a, held by the limit test below)
-        hook_markers: vec![marker.to_owned()],
+        hook_markers: [vec![marker.to_owned()], sentinels(top)].concat(),
     }
 }
 
@@ -134,7 +154,7 @@ fn words(top: &Path) -> Member {
     let marker = "H1_WORDS_MARKER_7302";
     let outside = top.join("outside/words");
     std::fs::create_dir_all(&outside).unwrap();
-    let leak = outside.join("leak.cfg");
+    let leak = outside.join(format!("leak-{OUTSIDE_WORD}.cfg"));
     std::fs::write(&leak, format!("[diff]\n\trenameLimit = {marker}\n")).unwrap();
     let root = top.join("roots/words");
     two_commits(&root);
@@ -147,8 +167,8 @@ fn words(top: &Path) -> Member {
     Member {
         name: "words",
         root,
-        markers: vec![marker.to_owned()],
-        hook_markers: vec![marker.to_owned()],
+        markers: [vec![marker.to_owned()], sentinels(top)].concat(),
+        hook_markers: [vec![marker.to_owned()], sentinels(top)].concat(),
     }
 }
 
@@ -184,8 +204,8 @@ fn submodule(top: &Path) -> Member {
     Member {
         name: "submodule",
         root,
-        markers: vec![marker.to_owned(), head.clone()],
-        hook_markers: vec![marker.to_owned(), head],
+        markers: [vec![marker.to_owned(), head.clone()], sentinels(top)].concat(),
+        hook_markers: [vec![marker.to_owned(), head], sentinels(top)].concat(),
     }
 }
 
@@ -315,8 +335,9 @@ impl Drop for Daemon {
     }
 }
 
-/// The stand-in judge: it keeps each patch it is given in `dir` (`patch.N`, and in `where.N` the
-/// directory the patch was in), and fails the change with a whole verdict document.
+/// The stand-in judge: it keeps each patch it is given in `dir` (`patch.N`; in `where.N` the
+/// directory the patch was in, in `name.N` its name, in `policy.N` a copy of the policy it was
+/// given), and fails the change with a whole verdict document.
 fn judge(dir: &Path) -> PathBuf {
     const SCRIPT: &str = r#"#!/bin/sh
 if [ "$1" = check ] && [ "$2" = --help ]; then exit 0; fi
@@ -326,7 +347,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 n=$(ls '@DIR@' | grep -c '^patch\.')
-cp "$patch" "@DIR@/patch.$n"; dirname "$patch" > "@DIR@/where.$n"
+cp "$patch" "@DIR@/patch.$n"; dirname "$patch" > "@DIR@/where.$n"; basename "$patch" > "@DIR@/name.$n"; cp "$policy" "@DIR@/policy.$n"
 sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d' ' -f1; }
 p="$(sum "$policy")"; f="$(sum "$patch")"; r="$(sum "$ranker")"
 cat <<EOF
@@ -358,9 +379,19 @@ exit 7
     script
 }
 
+/// The host's `PATH` less every directory that holds a `forge-warden`: the hooks of this file are
+/// given the stand-in judge by `--judge` and must find no other (a host judge on `PATH` changed
+/// what a start said: the review of the lane, T14-CL-L4).
+fn path_without_a_judge() -> std::ffi::OsString {
+    let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| !dir.join("forge-warden").exists())
+        .collect();
+    std::env::join_paths(dirs).unwrap()
+}
+
 /// What a hook of `session` printed (stdout and stderr), run in `cwd` with its own `home`, as
-/// Claude Code runs it.
-fn hook(event: &str, cwd: &Path, session: &str, home: &Path, extra: &[&str]) -> String {
+/// Claude Code runs it, with the stand-in `judge`.
+fn hook(event: &str, cwd: &Path, session: &str, home: &Path, judge: &Path) -> String {
     let input = json!({
         "hook_event_name": if event == "stop" { "Stop" } else { "SessionStart" },
         "session_id": session,
@@ -373,8 +404,9 @@ fn hook(event: &str, cwd: &Path, session: &str, home: &Path, extra: &[&str]) -> 
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("CLAUDE_PROJECT_DIR")
-        .args(["agent", "hook", event, "--client", "claude"])
-        .args(extra)
+        .env("PATH", path_without_a_judge())
+        .args(["agent", "hook", event, "--client", "claude", "--judge"])
+        .arg(judge)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -396,6 +428,25 @@ fn hook(event: &str, cwd: &Path, session: &str, home: &Path, extra: &[&str]) -> 
     )
 }
 
+/// The patch of the change (`change.patch`) the stand-in judge in `dir` was given, with the
+/// directory it lay in and the policy given with it; `None` when it was given none.
+fn change_given(dir: &Path) -> Option<(String, PathBuf, String)> {
+    (0..16).find_map(|n| {
+        let name = std::fs::read_to_string(dir.join(format!("name.{n}"))).ok()?;
+        (name.trim() == "change.patch").then(|| {
+            (
+                std::fs::read_to_string(dir.join(format!("patch.{n}"))).unwrap(),
+                PathBuf::from(
+                    std::fs::read_to_string(dir.join(format!("where.{n}")))
+                        .unwrap()
+                        .trim(),
+                ),
+                std::fs::read_to_string(dir.join(format!("policy.{n}"))).unwrap(),
+            )
+        })
+    })
+}
+
 /// The members' markers and Git's own `fatal:` that `text` carries.
 fn carried(text: &str, markers: &[String]) -> Vec<String> {
     let mut found: Vec<String> = markers
@@ -409,20 +460,29 @@ fn carried(text: &str, markers: &[String]) -> Vec<String> {
     found
 }
 
-/// Plan H1 of 0.11.2. Members: the audit's SD-1 layout (`objects` and `refs` linked to a
-/// repository outside the root), a value of a file outside the root reached through
-/// `include.path` that makes Git fail (Git's words quote it), and a checked-out submodule whose
-/// `.git` leads outside; each with its control (plain Git prints the marker). Each is asked with
-/// all three selections over `rpc`, MCP and the daemon socket, and its session's start and stop
-/// are run; no answer and no hook message carries an outside marker or Git's `fatal:` (the hooks
-/// name the SD-1 commits by id, the stated limit L6a below). A clean repository among the same
-/// roots is answered over each transport (the control that the servers serve). On the published
-/// 0.11.1 the same members (a probe outside this test, the same layouts) put a marker or Git's
-/// words in 23 of the 33 answers and messages: every transport's three SD-1 answers, its three
-/// `include.path` answers and its submodule working-tree answer, and the start and stop of the
-/// `include.path` member.
+/// Plan H1 of 0.11.2, over three members: the audit's SD-1 layout (`objects` and `refs` linked to
+/// a repository outside the root), a value of a file outside the root reached through
+/// `include.path` that makes Git fail (Git's words quote the value and name the file), and a
+/// checked-out submodule whose `.git` leads outside; each with its control (plain Git prints the
+/// marker). Each is asked with all three selections, view `hunks`, over `rpc`, MCP and the daemon
+/// socket, and its session's start and stop are run with the stand-in judge (the stop is checked
+/// to have given the judge a patch of the change). No answer and no hook message carries an
+/// outside marker: the member's own, the outside top directory's path or the word in the outside
+/// file's name (so Git's words that name that file, in any form), or Git's `fatal:`; the hooks
+/// name the SD-1 commits by id, the stated limit L6a below. A clean repository among the same
+/// roots is answered over each transport (the control that the servers serve).
+///
+/// Held by plants (the lane's scratch clone, each red by this test's own assertion): P1, the
+/// daemon's Git failure repeats Git's words (the `include.path` answers on all three
+/// transports); P2, the hooks' Git failure repeats them (that member's start and stop); P3, no
+/// look inside the Git directory (the SD-1 answers); P4, no look at a submodule's Git directory
+/// (the submodule's working-tree answers); P5, a stop that makes no patch (the assertion that the
+/// judge was given one). Asserted without a plant of their own: the SD-1 and submodule members'
+/// hook messages, and the sentinels in the members where 0.11.1 did not carry them. On the
+/// published 0.11.1 the same members (a probe outside this test, the same layouts) put a marker
+/// or Git's words in 23 of the 33 answers and messages.
 #[test]
-fn no_outside_marker_or_gits_words_reach_an_answer_or_a_hook_message() {
+fn three_members_put_no_outside_marker_in_a_hunks_answer_or_a_hook_message() {
     let scratch = Scratch::new("h1-canary");
     let top = std::fs::canonicalize(scratch.path()).unwrap();
     let members = [sd1(&top), words(&top), submodule(&top)];
@@ -483,20 +543,20 @@ fn no_outside_marker_or_gits_words_reach_an_answer_or_a_hook_message() {
     for member in &members {
         let home = top.join(format!("hooks-{}/home", member.name));
         std::fs::create_dir_all(&home).unwrap();
-        let script = judge(&top.join(format!("hooks-{}", member.name)));
+        let dir = top.join(format!("hooks-{}", member.name));
+        let script = judge(&dir);
         let session = format!("h1-{}", member.name);
-        let started = hook("session-start", &member.root, &session, &home, &[]);
+        let started = hook("session-start", &member.root, &session, &home, &script);
         let mut a = std::fs::OpenOptions::new()
             .append(true)
             .open(member.root.join("a.rs"))
             .unwrap();
         writeln!(a, "#[allow(dead_code)]\nfn y() {{}}").unwrap();
-        let stopped = hook(
-            "stop",
-            &member.root,
-            &session,
-            &home,
-            &["--judge", script.to_str().unwrap()],
+        let stopped = hook("stop", &member.root, &session, &home, &script);
+        assert!(
+            change_given(&dir).is_some(),
+            "the stop of {} gave the judge no patch of the change: {stopped}",
+            member.name
         );
         for (event, said) in [("start", &started), ("stop", &stopped)] {
             let found = carried(said, &member.hook_markers);
@@ -513,14 +573,36 @@ fn no_outside_marker_or_gits_words_reach_an_answer_or_a_hook_message() {
     );
 }
 
-/// Stated limit L6a (`SECURITY.md`, threat table row 6), held as a limit test beside the canary:
-/// in the SD-1 layout the hooks' Git follows the links, so the outside repository's history is
-/// the project's to the hooks. A session's start and its stop name the outside `HEAD` by its
-/// abbreviated id, the project's ledger keeps the full id, and the judge is given the outside
-/// content in the patch, which lies in the stop's scratch directory
-/// (`.git/deep-diff-forge/tmp-r…`) while the stop runs and is gone after it (measured on 0.11.1
-/// and 0.11.2). This test fails when the limit stops holding: then L6a, row 6 and this test are
-/// changed together.
+/// The loose objects under `objects`, with their modification times.
+fn loose_objects(objects: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for dir in std::fs::read_dir(objects).unwrap().filter_map(Result::ok) {
+        let name = dir.file_name();
+        if name.len() != 2 || !dir.path().is_dir() {
+            continue;
+        }
+        for object in std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+        {
+            let modified = object.metadata().unwrap().modified().unwrap();
+            found.push((object.path(), modified));
+        }
+    }
+    found
+}
+
+/// Stated limit L6a (`SECURITY.md`, threat table row 6), held as a limit test beside the canary.
+/// In the SD-1 layout the hooks' Git follows the links, so the outside repository's history is
+/// the project's to the hooks: a session's start and its stop name the outside `HEAD` by its
+/// abbreviated id, the project's `ledger.jsonl` and `policy.jsonl` keep the full id, the judge is
+/// given the outside content in the patch and the policy at the outside commit, and staging
+/// refreshes the modification times of existing objects in the outside object store. A
+/// checked-out submodule whose `.git` names an outside Git directory puts that directory's `HEAD`
+/// into the judge's patch and into no hook message (register KI-252). Each patch lies in the
+/// stop's scratch directory (`.git/deep-diff-forge/tmp-r…`) while the stop runs and is gone after
+/// a stop that ends normally (measured on 0.11.1 and 0.11.2). This test fails when the limit
+/// stops holding: then L6a, row 6 and this test are changed together.
 #[test]
 fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
     let scratch = Scratch::new("h1-l6a");
@@ -528,38 +610,61 @@ fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
     let member = sd1(&top);
     let (marker, head) = (&member.markers[0], &member.markers[1]);
     let short = &head[..7];
+    let objects = top.join("outside/sd1/.git/objects");
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    for (object, _) in loose_objects(&objects) {
+        // (Git keeps loose objects read-only; the time of one is set through a writable handle
+        // of its directory's entry, so the mode is opened for that moment)
+        let mode = std::fs::metadata(&object).unwrap().permissions();
+        std::fs::set_permissions(&object, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&object)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        std::fs::set_permissions(&object, mode).unwrap();
+    }
     let dir = top.join("hooks");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let script = judge(&dir);
-    let started = hook("session-start", &member.root, "l6a", &home, &[]);
+    let started = hook("session-start", &member.root, "l6a", &home, &script);
     std::fs::write(member.root.join("a.rs"), "fn a() {}\nfn y() {}\n").unwrap();
-    let stopped = hook(
-        "stop",
-        &member.root,
-        "l6a",
-        &home,
-        &["--judge", script.to_str().unwrap()],
-    );
+    let stopped = hook("stop", &member.root, "l6a", &home, &script);
     for (event, said) in [("start", &started), ("stop", &stopped)] {
         assert!(
             said.contains(&format!("commit {short}")),
             "the limit no longer holds: the {event} does not name the outside HEAD {short}: {said}"
         );
     }
-    let ledger =
-        std::fs::read_to_string(member.root.join(".git/deep-diff-forge/ledger.jsonl")).unwrap();
-    assert!(
-        ledger.contains(head.as_str()),
-        "the limit no longer holds: the ledger does not keep the outside HEAD {head}"
-    );
-    let patch = std::fs::read_to_string(dir.join("patch.0"))
-        .expect("the judge was not given a patch at the stop");
+    for record in ["ledger.jsonl", "policy.jsonl"] {
+        let kept =
+            std::fs::read_to_string(member.root.join(".git/deep-diff-forge").join(record)).unwrap();
+        assert!(
+            kept.contains(head.as_str()),
+            "the limit no longer holds: {record} does not keep the outside HEAD {head}"
+        );
+    }
+    let (patch, at, policy) =
+        change_given(&dir).expect("the judge was not given a patch of the change at the stop");
     assert!(
         patch.contains(marker.as_str()),
         "the limit no longer holds: the judge's patch does not hold the outside content"
     );
-    let at = PathBuf::from(std::fs::read_to_string(dir.join("where.0")).unwrap().trim());
+    assert!(
+        policy.contains(OUTSIDE_POLICY),
+        "the limit no longer holds: the judge was not given the outside commit's policy: {policy}"
+    );
+    let refreshed = loose_objects(&objects)
+        .into_iter()
+        .filter(|(_, modified)| *modified > long_ago)
+        .count();
+    assert!(
+        refreshed > 0,
+        "the limit no longer holds: no existing object of the outside store had its time refreshed"
+    );
     assert!(
         at.starts_with(member.root.join(".git/deep-diff-forge"))
             && at
@@ -571,6 +676,33 @@ fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
     assert!(
         !at.exists(),
         "the stop's scratch directory with the outside content is still there: {}",
+        at.display()
+    );
+    // KI-252: a checked-out submodule whose `.git` names an outside Git directory
+    let sub = submodule(&top);
+    let outside_head = &sub.markers[1];
+    let dir = top.join("hooks-sub");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let script = judge(&dir);
+    let started = hook("session-start", &sub.root, "l6a-sub", &home, &script);
+    std::fs::write(sub.root.join("a.rs"), "fn a() {}\nfn x() {}\n").unwrap();
+    let stopped = hook("stop", &sub.root, "l6a-sub", &home, &script);
+    let (patch, at, _) = change_given(&dir)
+        .expect("the judge was not given a patch of the change at the submodule's stop");
+    assert!(
+        patch.contains(&format!("Subproject commit {outside_head}")),
+        "the limit no longer holds: the judge's patch does not carry the submodule's outside HEAD: {patch}"
+    );
+    for (event, said) in [("start", &started), ("stop", &stopped)] {
+        assert!(
+            !said.contains(outside_head.as_str()),
+            "the submodule's outside HEAD reached the {event}'s message: {said}"
+        );
+    }
+    assert!(
+        !at.exists(),
+        "the submodule stop's scratch directory is still there: {}",
         at.display()
     );
 }
