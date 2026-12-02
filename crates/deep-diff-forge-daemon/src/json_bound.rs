@@ -1,22 +1,38 @@
-// DDF lane DS (2026-12-02): a request's JSON is parsed only when a linear scan bounds what the parse
-// allocates. Design/status: docs/OPERATIONS_AND_DAEMON.md#concurrency
-//! What parsing one request line into JSON values can allocate, read before the parse by a linear
-//! scan that allocates nothing.
+// DDF lane DS (2026-12-02): a request's JSON is parsed only when a linear scan's estimate of what
+// the parse allocates is within the line's limit. Design/status: docs/OPERATIONS_AND_DAEMON.md#concurrency
+//! An admission estimate of what parsing one request line into JSON values allocates, made before
+//! the parse by a linear scan that allocates nothing.
 //!
 //! Before 0.11.2 every line was parsed whole into `serde_json::Value`s before any memory bound: a
 //! 79 MiB line of `[0,0,…]` (two bytes a value, 32 bytes a `Value`) took the daemon to 2.67 GB, and
-//! two such lines to 5.34 GB, while the in-flight budget counted 83 MB (lane DS, DS-2). The scan
-//! counts what the parse builds from the line: each string's bytes, each array's buffer, each
-//! object's tree nodes, and the parser's buffer for a string with escapes. It is an upper bound: a
-//! test holds it at or above what a counting allocator sees for every shape it builds, and it does
-//! not decide whether the line is valid JSON (the parser does, as before).
+//! two such lines to 5.34 GB, while the in-flight budget counted 83 MB (lane DS, DS-2).
 //!
-//! A line is parsed only when its bound is at most [`MAX_PARSE_FACTOR`] times its length plus
-//! [`PARSE_ALLOWANCE`], and at most [`MAX_PARSE_BYTES`]. So before admission a request holds its
-//! line and at most `MAX_PARSE_BYTES` (256 MiB) of parsed form: 336 MiB with an 80 MiB line,
-//! 4.2 times the request limit. A patch, the largest thing a request carries, is one string: its
-//! bound is about three times its length (the string and the parser's escape buffer, which grows
-//! by doubling).
+//! **What it estimates**, for a parse that succeeds: the value storage (each string at its raw
+//! length, which its decoding never exceeds; each array's buffer, a power of two of at least 4
+//! values, as `Vec::push` grows it; each object's `BTreeMap` nodes, at most `(m - 1) / 5 + 1` of
+//! them, each at an internal node's size) and the parser's escape scratch (twice the longest string
+//! with an escape, as the reused buffer grows by doubling). **What it leaves out:** what a parse
+//! that fails allocates for its own error (the line `{` estimates 0 and the error is boxed), the
+//! allocator's overhead per block, the capacity the connection's frame buffer keeps, and what
+//! other connections hold. It does not decide whether the line is valid JSON; the parser does, as
+//! before.
+//!
+//! **Its evidence** is read, not counted: nothing here counts allocations (the workspace forbids
+//! unsafe code). The array, string and scratch sizes were read from `serde_json` 1.0.154's value
+//! visitor and slice reader and the node sizes from the standard library's `BTreeMap`; a test
+//! compares the estimate with the capacities a parsed value holds (with the map nodes at the same
+//! formula), and the release binary's peak memory was measured on every shape. It assumes
+//! `serde_json` without `preserve_order` (a map would be an `IndexMap`, which this under-counts),
+//! `arbitrary_precision` (a number would hold a string) or `float_roundtrip`; a test fails if the
+//! first two are switched on, and the third is said here.
+//!
+//! A line is parsed only when its estimate is at most [`MAX_PARSE_FACTOR`] times its length plus
+//! [`PARSE_ALLOWANCE`], and at most [`MAX_PARSE_BYTES`]. Computed from that, not measured: before
+//! admission a request holds its line and at most 256 MiB of parsed form (336 MiB with an 80 MiB
+//! line, 4.2 times the request limit), and the lines being read (160 MiB) with their parsed forms
+//! at most about 1.55 GiB across connections (a reviewer measured 1.30 GiB with eight). A patch,
+//! the largest thing a request carries, is one string: its estimate is about three times its
+//! length.
 
 use serde_json::Value;
 
@@ -230,8 +246,8 @@ fn array_bytes(n: usize) -> usize {
 /// The bytes of one `serde_json::Map` of `m` members. Without `preserve_order` it is a `BTreeMap`
 /// whose nodes hold 11 entries, every node but the root at least 5 (`MIN_LEN`): at most
 /// `(m - 1) / 5 + 1` nodes, each counted at the size of an internal node (its 11 keys and values,
-/// 12 child pointers and a header). With `preserve_order` it is an `IndexMap`, whose entries and
-/// index table are below that per member too; the counting-allocator test holds either.
+/// 12 child pointers and a header). With `preserve_order` it would be an `IndexMap`, which this
+/// under-counts; `the_parser_is_built_as_the_bound_assumes` fails if that feature is on.
 fn object_bytes(m: usize) -> usize {
     if m == 0 {
         return 0;

@@ -370,33 +370,51 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Security (lane DS: the daemon's memory bounds)
 
-- **A session's retained size counts everything it holds** (`retained.rs`). The estimate left out
-  a binary patch's body, a hunk's heading and the stray text, so 64 sessions of a 66.9 MB binary
-  patch reported 67,520 retained bytes while the daemon held 6.3 GB under the 128 MiB cap. Each
-  such session is now counted at 91,100,229 bytes, so one is held at a time (each open evicts the
-  one before), and the daemon's resident memory after 64 opens was 190 MB. `retained_bytes` and
+- **A session's retained size is the parsed patch payload it holds, every field of the model
+  counted** (`retained.rs`). The estimate left out a binary patch's body, a hunk's heading and the
+  stray text, so 64 sessions of a 66.9 MB binary patch reported 67,520 retained bytes while the
+  daemon held 6.3 GB under the 128 MiB cap. Each such session is now counted at 91,100,229 bytes, so
+  one is held at a time (each open evicts the one before). Measured with that fixture on the lane's
+  release builds, not a bound: 190 to 227 MB resident after 64 opens, at most 473 MB between opens,
+  574 to 668 MB at the peak of an open (the new session is parsed while the one it evicts is still
+  held). Not counted: a session's id and table entry (at most 64), the allocator's overhead, a
+  reader still holding an evicted session; an empty patch's session reports 0. `retained_bytes` and
   `peak_retained_bytes` report the larger figures.
-- **A request line is parsed only when its parse is bounded** (`json_bound.rs`). A linear scan
-  bounds what parsing the line into JSON values allocates; a line whose bound is over 8 times its
-  length plus 16 MiB, or over 256 MiB, is refused unparsed with `INVALID_REQUEST` (-32600, null id,
-  "request's JSON would take up to N bytes to parse, … send fewer values"), on the socket, in
-  `rpc` and in the MCP server. Before, every line was parsed whole first: a 79 MiB line of
-  `[0,0,…]` took the daemon to 2.67 GB and two at once to 5.34 GB (the MCP server 1.1 GB for a
-  64 MiB line). `params` and the id are moved out of a parsed request, not copied (the copy was
-  half of that), and a request weighs the larger of its method's weight and its parsed form in the
-  128 MiB in-flight budget.
-- **The control requests do not wait for admission.** `daemon.health`, `daemon.status`,
-  `daemon.metrics` and `daemon.shutdown`, in a line of at most 4 KiB, are answered at once while
-  the in-flight budget is held; before, `daemon.health` waited 4.4 s behind two large requests and
-  either could be refused busy after 30 s.
+- **A request line is parsed only when a linear scan's estimate of its parse is within the line's
+  limit** (`json_bound.rs`): 8 times its length plus 16 MiB, and at most 256 MiB. A denser line is
+  refused unparsed with `INVALID_REQUEST` (-32600, "request's JSON would take up to N bytes to
+  parse, … send fewer values"), on the socket, in `rpc` and in the MCP server; the refusal carries
+  the request's top-level `id` when a linear read finds it (a number, or a string of at most 256
+  bytes with no escape), else null, and MCP gives a dense notification no answer. Before, every
+  line was parsed whole first: a 79 MiB line of `[0,0,…]` took the daemon to 2.67 GB and two at
+  once to 5.34 GB (the MCP server 1.1 GB for a 64 MiB line). `params` and the id are moved out of a
+  parsed request, not copied (the copy was half of that), and a request weighs the larger of its
+  method's weight and its parsed form in the 128 MiB in-flight budget. Refused now where 0.11.1
+  answered: such dense lines, including `findings.verify` with more than about 17,700 minimal
+  findings, and a request whose patch is near the line cap with other members that parse into more
+  than 16 MiB (10,000 agent-shaped findings beside a 62 MiB escaped patch).
+- **The control requests skip the data admission queue.** `daemon.health`, `daemon.status`,
+  `daemon.metrics` and `daemon.shutdown`, in a line of at most 4 KiB, do not wait behind data
+  requests for the in-flight budget; before, `daemon.health` waited 4.4 s behind two large requests
+  and either could be refused busy after 30 s. They still need a connection: a data slot, one of
+  the two control slots, or beyond them the overflow thread, which answers only `daemon.shutdown`.
+- **Connections beyond every slot no longer hold the accept loop.** One overflow thread reads them
+  without blocking (at most 16 waiting there and 16 handed over; a further arrival closes the
+  longest waiting unanswered), so `daemon.shutdown` is answered as soon as it is sent however many
+  silent connections came first. Before (0.11.1 too), the accept loop read each for 250 ms: a stop
+  behind 12 silent connections took 3.07 s, and arrivals could hold it off without end.
 - **A new `--socket` parent is secured through a handle.** It is created at mode `0700` and set
   through a descriptor opened without following a link; before, it was chmodded by path, so a link
-  put in its place in between had its target chmodded (the bind was refused after).
+  put in its place in between had its target chmodded (the bind was refused after). Under a umask
+  that takes the owner's read permission away (0477), such a directory cannot be opened to be
+  secured: the start is refused, exit 6, with the remedy (create the parent yourself, owner-only, or
+  start with a umask such as 0077), and what it made is removed; 0.11.1 chmodded it by path and
+  served.
 - **With `--log-format json` a panic is one JSON log line** (event `panic`); before, Rust's text
   panic message went to the JSON log.
-- Stated, not changed: a client of the daemon's own account can hold every data slot while it
-  keeps sending, and sessions are the account's, not a connection's (limit L8a; each held by a
-  test of today's behaviour).
+- Stated, not changed (limit L8a, each held by a test of today's behaviour): a client of the
+  daemon's own account can hold every data slot while it keeps sending; sessions are the account's,
+  not a connection's; a disconnect does not cancel a request's work.
 
 ## [0.11.1] - 2026-11-30
 

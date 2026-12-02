@@ -1,14 +1,16 @@
-// DDF lane DS (2026-12-02): a session's retained size counts every heap byte its parsed patch holds.
-// Design/status: docs/OPERATIONS_AND_DAEMON.md#concurrency
-//! The heap bytes a parsed patch holds once it is retained as a session: what the session table
-//! weighs against its 128 MiB budget and what `daemon.health` reports as `retained_bytes`.
+// DDF lane DS (2026-12-02): a session's retained size is the parsed patch payload it holds, every
+// field counted. Design/status: docs/OPERATIONS_AND_DAEMON.md#concurrency
+//! The parsed patch payload a session holds, as estimated here: what the session table weighs
+//! against its 128 MiB budget and what `daemon.health` reports as `retained_bytes`.
 //!
-//! Every type is taken apart field by field with no `..`, so a field added to any of them stops the
-//! build here until it is counted (or shown to hold no heap). Before 0.11.2 the estimate skipped a
-//! binary patch's body and a hunk's heading: 64 sessions of a 66.9 MB binary patch reported 67,520
-//! bytes while the daemon held 6.3 GB (lane DS, DS-1). The count is of the bytes asked of the
-//! allocator (vector capacities, string capacities); the allocator's own bookkeeping per block is
-//! outside it, and a test holds the count equal to what a counting allocator sees.
+//! Every type of the parsed model is taken apart field by field with no `..`, so a field added to
+//! any of them stops the build here until it is counted (or shown to hold no heap). Before 0.11.2
+//! the estimate skipped a binary patch's body and a hunk's heading: 64 sessions of a 66.9 MB binary
+//! patch reported 67,520 bytes while the daemon held 6.3 GB (lane DS, DS-1). The count is of the
+//! bytes the model's vectors and strings hold by capacity. Not counted: the session's id, its
+//! table entry and the table's own storage (at most 64 entries), the allocator's bookkeeping per
+//! block, and a reader still holding a session the table has evicted; an empty patch's session
+//! reports 0. A test makes each field hold more and requires the estimate to grow by as much.
 
 use deep_diff_forge_core::{
     DiffStrategy, FallbackReason, FileStatus, ParseStatus, PatchHunk, PatchLine, PatchTwin,

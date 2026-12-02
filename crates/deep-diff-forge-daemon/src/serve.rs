@@ -412,8 +412,11 @@ struct Sent(());
 /// (`INVALID_REQUEST`). Each request then waits for admission ([`Engine::admission`]): the request
 /// weights running at once stay within the in-flight budget, first come, first served, a request
 /// weighing the larger of its method's weight and its parsed form. A control request (the four
-/// `CONTROL_METHODS`, in a line of at most `CONTROL_REQUEST_BYTES`, 4 KiB) is answered without waiting
-/// for admission: it reads only the engine's counters.
+/// `CONTROL_METHODS`, in a line of at most `CONTROL_REQUEST_BYTES`, 4 KiB, measured here without its
+/// newline) skips the data admission queue: it reads only the engine's counters. It still needs a
+/// connection: a data slot, one of the two control slots (whose reader takes a frame of at most
+/// 4,096 bytes with its newline and classifies it by a parse before this scan), or beyond them
+/// the overflow thread, which answers only `daemon.shutdown`.
 #[must_use]
 pub fn process_line(line: &str, engine: &Engine) -> String {
     let metrics = engine.metrics();
@@ -455,8 +458,9 @@ pub fn process_line(line: &str, engine: &Engine) -> String {
     // 4.4 s and `daemon.shutdown` 1.8 s, and either could be refused busy after 30 s); it is counted
     // as admitted at once, so `admission.admitted` keeps counting every request it counted.
     let permit = if is_control(&request, line) {
-        // It runs beside the requests admitted now, so it counts among `running` (and
-        // `peak_running`) as before; it adds nothing to the bytes in flight.
+        // Sampled, not held: `running` and `peak_running` see the requests running now plus this
+        // one, so two overlapping control requests need not raise the peak to two; it adds
+        // nothing to the bytes in flight.
         let admission = engine.admission();
         metrics.admitted(
             std::time::Duration::ZERO,
@@ -5032,7 +5036,7 @@ mod ds_tests {
     }
 
     /// DS-3: with the in-flight budget held (one request running, one waiting for its turn), the
-    /// four control requests are answered at once, and a line over 4 KiB that names one is not a
+    /// four control requests are answered within 2 s, and a line over 4 KiB that names one is not a
     /// control request. Before, `daemon.health` waited behind the waiting request (4.4 s measured,
     /// out/base-control.txt) and could be refused busy after 30 s, `daemon.shutdown` too.
     #[test]
