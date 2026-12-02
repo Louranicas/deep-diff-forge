@@ -189,17 +189,21 @@ another user before sending anything (CLI exit 6: `cannot use the daemon at PATH
   assertion in `handler.rs` enforces thread safety).
 - **Only the session table is locked, and only for bookkeeping** (`handler.rs`
   `Sessions`): opening, touching and closing a session. A patch is parsed and
-  its retained size estimated (`estimated_session_bytes`) before the lock is
+  its retained size estimated (`estimated_session_bytes` in `retained.rs`: the parsed patch
+  payload, every field of the model counted) before the lock is
   taken, and a snapshot is ranked after the lock is released from a shared
   `Arc<Vec<ReviewFile>>`. `diff.*`, `review.*`, `findings.verify` and `engine.*`
   never lock the session table.
 - **Admission caps the work in flight** (`admission.rs`). Each request is
-  weighed before it runs: by its line length (`Work::Request`), or by
-  `max(line_bytes, 64 MiB)` for `review.change` (`Work::GitAcquisition`), whose
-  Git output can exceed its request line. Running requests stay within
-  `MAX_IN_FLIGHT_BYTES` (128 MiB). Admission is first come, first served, so a
-  waiting heavy request is never overtaken by lighter ones, and a request
-  heavier than the cap runs alone rather than being refused. A `Permit` is
+  weighed before it runs: by the larger of its line length and the bound on its parsed form
+  (`Work::Request`; `json_bound.rs` refuses a line whose parse estimate is over 8 times its
+  length plus 16 MiB or 256 MiB), or by `max(line_bytes, 64 MiB)` for `review.change`
+  (`Work::GitAcquisition`), whose Git output can exceed its request line. Running requests stay
+  within `MAX_IN_FLIGHT_BYTES` (128 MiB). Admission is first come, first served among data
+  requests, so a waiting heavy request is not overtaken by lighter data requests; the four
+  control requests (`daemon.health`, `daemon.status`, `daemon.metrics`, `daemon.shutdown`, in a
+  line of at most 4 KiB) skip it. A request heavier than the cap runs alone rather than being
+  refused, and `peak_in_flight_bytes` then reports more than the cap. A `Permit` is
   returned on drop, panics included.
 - **No request waits forever.** One whose turn has not come within 30 s
   (`ADMISSION_WAIT`, matching the client read deadline) is answered
@@ -381,7 +385,7 @@ deep-diff-forge cache prune --max-size 20GiB
 | Oversized payload | Reject with structured error. | Request over 80 MiB (`MAX_REQUEST_BYTES`, newline counted): `INVALID_REQUEST` (-32600), connection closes. Response over 80 MiB (errors included, measured after `json_line_safe` + newline): `RESOURCE_EXHAUSTED` (8). Error messages are cut at 4 KiB (`MAX_ERROR_MESSAGE_BYTES = 4,096`) on both daemon and MCP. |
 | Client disconnect / slow reader | Cancel work, release slot. | Disconnecting does not cancel dispatch. On a data connection the daemon sets a 30-second execution deadline before processing the request. Dispatch checks it between stages, so a stage already running can finish later. The admission permit is released when dispatch returns. The connection worker still has to finish handling the response. Control-slot requests have no execution deadline. The read reservation is given back when the request is answered, and the worker then finds the connection closed, ends and frees its slot. A response the server cannot write whole within 30 s from the start of its write (`RESPONSE_WRITE_LIMIT`, non-blocking) ends the connection. |
 | Out of budget | Preserve patch truth / fail closed. | Patch input over 64 MiB byte budget or parser line budget is refused (`PATCH_PARSE_FAILED` 4 on daemon, exit 4 on CLI). |
-| Connection saturation (9th+ connection) | Apply backpressure without blocking operators. | Beyond the 8 data slots (`MAX_CONNECTIONS`), 2 control slots (`CONTROL_CONNECTIONS`) accept one request of at most 4 KiB (`CONTROL_REQUEST_BYTES`) within 5 s (`CONTROL_READ_TIMEOUT`). `daemon.health`, `daemon.status`, `daemon.metrics` and `daemon.shutdown` are answered; any other method is refused `RESOURCE_EXHAUSTED` (8) with "connection limit", then the connection closes. If both control slots are also held, an incoming connection gets 250 ms (`FULL_READ_TIMEOUT`) to send `daemon.shutdown` (answered in the accept loop itself); anything else is closed unanswered and the CLI reports `no answer from the daemon at PATH (it may be at its connection limit; retry)` (exit 6). `SIGTERM` / `SIGINT` always stop the daemon cleanly. |
+| Connection saturation (9th+ connection) | Apply backpressure without blocking operators. | Beyond the 8 data slots (`MAX_CONNECTIONS`), 2 control slots (`CONTROL_CONNECTIONS`) accept one request of at most 4 KiB (`CONTROL_REQUEST_BYTES`) within 5 s (`CONTROL_READ_TIMEOUT`). `daemon.health`, `daemon.status`, `daemon.metrics` and `daemon.shutdown` are answered; any other method is refused `RESOURCE_EXHAUSTED` (8) with "connection limit", then the connection closes. If both control slots are also held, an incoming connection goes to the overflow thread. Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. (The deadline is `FULL_READ_TIMEOUT`; at most 16 connections wait in each stage.) If an overflow stage fills, it can discard its own oldest connection, including a partly sent stop. The client must retry that stop. Anything else is closed unanswered and the CLI reports `no answer from the daemon at PATH (it may be at its connection limit; retry)` (exit 6). `SIGTERM` / `SIGINT` always stop the daemon cleanly. |
 
 ## Observability
 
@@ -399,9 +403,10 @@ Implemented:
     taking under `2^i` µs, and the open last bucket `i = 23` holds requests of
     ≥ 2²² µs / ~4.19 s), plus `p50_at_most`, `p95_at_most` and `p99_at_most`
     (bucket upper bounds; `null` means ≥ 2²² µs / ~4.19 s). Unknown methods, unparsable lines, and pre-parse refusals
-    (non-UTF-8, > 80 MiB, or sent during shutdown) count under `(unknown)`.
+    (non-UTF-8, > 80 MiB, too dense to parse, or sent during shutdown) count under `(unknown)`.
   - **`admission`:** `admitted`, `waited`, `wait_us`, `busy` (refused after
-    the 30 s admission wait), `peak_in_flight_bytes` and `peak_running`.
+    the 30 s admission wait), `peak_in_flight_bytes` and `peak_running`. The four control requests take no permit. On a control dispatch, the server increments admitted and samples the number of active data permits plus this control for peak_running. Two overlapping control requests need not raise `peak_running` to two; `peak_in_flight_bytes` passes the 128 MiB cap when a request
+    heavier than it runs alone.
   - **`connections`:** `accepted`, `refused_at_limit`, `refused_peer` (another
     user), and `errors` (read deadline, reset, or client disconnect before
     answer).
@@ -528,9 +533,9 @@ Deployment sizing notes:
   for CLI runs. Under the 128 MiB in-flight cap (`MAX_IN_FLIGHT_BYTES`), up to
   two 64 MiB requests run concurrently (~2.2 GB), plus up to 160 MiB of buffered
   request lines (`MAX_READ_BYTES`) and up to 128 MiB of retained sessions
-  (`MAX_RETAINED_SESSION_BYTES`), which does not count a binary patch's body, so sessions of
-  binary patches hold more; the parse of a request line is outside every one of these bounds
-  and can take many times the line's size.
+  (`MAX_RETAINED_SESSION_BYTES`, the parsed patch payload; the allocator's overhead and the open in progress come on top. For 64 successive opens of this 66,932,430-byte fixture, VmRSS after the last reply was 190,192 KiB on `be05fa5f` and 226,860 KiB on `8838f448`. The maximum post-reply sample across the runs was 473,004 KiB. Process VmHWM reached 668,008 and 574,044 KiB, respectively. These measurements do not bound other runs.) Before admission each request line being read may also hold its parsed form, at most
+  8 times its length plus 16 MiB and at most 256 MiB (about 1.55 GiB across connections,
+  computed).
 - **`/tmp` inodes:** heavy parallel council or mutation runs create many small
   files; set `TMPDIR` to a disk-backed directory if `/tmp` tmpfs inode limits
   are tight.
