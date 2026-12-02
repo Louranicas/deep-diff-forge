@@ -1871,6 +1871,233 @@ fn a_submodules_own_git_directory_is_looked_at_before_a_working_tree_read() {
     }
 }
 
+/// A checked-out embedded submodule at `rel` (a path under `sup`, its directories made), committed
+/// as a gitlink of `sup`. Returns its directory.
+fn embedded_at(sup: &Path, rel: &str) -> PathBuf {
+    let sub = sup.join(rel);
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    git(&sub, &["add", "f.txt"]);
+    git(&sub, &["commit", "-qm", rel]);
+    git(sup, &["-c", "advice.addEmbeddedRepo=false", "add", rel]);
+    git(sup, &["commit", "-qm", rel]);
+    sub
+}
+
+/// Lane C2.8b of 0.11.2, the first step of its brief: every form a working-tree read must still
+/// refuse, written before any of the forms the package answers, green on the base `1327e556` and
+/// in every commit of the package. A form answered later must not switch the look off for these,
+/// nor for another gitlink of the same index (the members with a second gitlink `z`: one benign
+/// form at `m`, a Git directory outside at `z`, `m` first in the index's order).
+///
+/// Members (each with an outside repository whose HEAD and marker must be in no answer):
+/// a `.git` file naming an outside Git directory (no-leak canary's submodule member); a `.git`
+/// link to one; `objects` and `refs` linked outside; a `commondir` naming an outside directory;
+/// a `commondir` that is a link to a file outside; a FIFO at `.git`, in the Git directory, at
+/// `commondir`, at the gitlink's entry and as a component above it; a symbolic link in a
+/// component above the gitlink (Git opens `<component>/.gitattributes` through it, measured
+/// with Git 2.56.1: lane C2.8b, `out/c28b-trace-m1.txt` T7b); a regular file at `m` and a
+/// symbolic link at `m`, each beside a gitfile outside at `z`; a `.git` file whose path holds a
+/// NUL (Git ends the path there), whose joined path is 4,096 bytes or more, or which is larger
+/// than 1 MiB; a final space in a `.git` file's or a `commondir`'s path where that name is a
+/// link outside; a `.git` that is a link to a `.git` file outside the roots, and one inside
+/// them (Git reads two different directories through it, measured: T-form G7); an embedded
+/// submodule whose refs are in reftable.
+///
+/// Not members: a device (making one needs a privilege the tests do not have; the look refuses
+/// any entry that is not a directory, a regular file or a socket); and the concurrent limit: an
+/// entry that is a regular file when the look runs and a directory whose `.git` leads outside
+/// when Git runs is read (`SECURITY.md`, L3b), which no static member can show.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per form that stays refused, built in place"
+)]
+fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
+    let outside = outside_with("still-outside", "STILL_OUTSIDE_6120");
+    let outside_head = head_of(&outside.0);
+    let elsewhere = Scratch::new("still-elsewhere");
+    let elsewhere = std::fs::canonicalize(elsewhere.path()).unwrap();
+    let mkfifo = |path: &Path| {
+        let made = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success(), "mkfifo {}", path.display());
+    };
+    let gitfile_out = format!("gitdir: {}\n", outside.0.join(".git").display());
+    for (n, form) in [
+        "a gitfile naming a Git directory outside",
+        "a .git link to a Git directory outside",
+        "objects and refs linked outside",
+        "a commondir naming a directory outside",
+        "a commondir that is a link to a file outside",
+        "a FIFO at .git",
+        "a FIFO in the Git directory",
+        "a FIFO at commondir",
+        "a FIFO at the gitlink's entry",
+        "a FIFO above the gitlink",
+        "a link above the gitlink",
+        "a regular file at m beside a gitfile outside at z",
+        "a link at m beside a gitfile outside at z",
+        "a gitfile path holding a NUL",
+        "a gitfile path of 4,096 bytes or more",
+        "a gitfile larger than 1 MiB",
+        "a gitfile name with a final space that is a link outside",
+        "a commondir name with a final space that is a link outside",
+        "a .git link to a gitfile outside",
+        "a .git link to a gitfile inside",
+        "an embedded reftable submodule",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sup = two_commits(&format!("still-{n}"));
+        let deep = matches!(
+            form,
+            "a FIFO above the gitlink" | "a link above the gitlink"
+        );
+        let sub = if form == "an embedded reftable submodule" {
+            let sub = sup.0.join("m");
+            std::fs::create_dir(&sub).unwrap();
+            git(&sub, &["init", "-q", "--ref-format=reftable"]);
+            std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+            git(&sub, &["add", "f.txt"]);
+            git(&sub, &["commit", "-qm", "m"]);
+            git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+            git(&sup.0, &["commit", "-qm", "m"]);
+            sub
+        } else {
+            embedded_at(&sup.0, if deep { "p/m" } else { "m" })
+        };
+        let target = elsewhere.join(format!("t{n}"));
+        match form {
+            "a gitfile naming a Git directory outside" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                std::fs::write(sub.join(".git"), &gitfile_out).unwrap();
+            }
+            "a .git link to a Git directory outside" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git")).unwrap();
+            }
+            "objects and refs linked outside" => {
+                for entry in ["objects", "refs"] {
+                    std::fs::remove_dir_all(sub.join(".git").join(entry)).unwrap();
+                    std::os::unix::fs::symlink(
+                        outside.0.join(".git").join(entry),
+                        sub.join(".git").join(entry),
+                    )
+                    .unwrap();
+                }
+                std::fs::copy(outside.0.join(".git/HEAD"), sub.join(".git/HEAD")).unwrap();
+            }
+            "a commondir naming a directory outside" => {
+                std::fs::write(
+                    sub.join(".git/commondir"),
+                    format!("{}\n", outside.0.join(".git").display()),
+                )
+                .unwrap();
+            }
+            "a commondir that is a link to a file outside" => {
+                std::fs::write(&target, format!("{}\n", outside.0.join(".git").display())).unwrap();
+                std::os::unix::fs::symlink(&target, sub.join(".git/commondir")).unwrap();
+            }
+            "a FIFO at .git" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                mkfifo(&sub.join(".git"));
+            }
+            "a FIFO in the Git directory" => mkfifo(&sub.join(".git/FETCH_HEAD")),
+            "a FIFO at commondir" => mkfifo(&sub.join(".git/commondir")),
+            "a FIFO at the gitlink's entry" => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                mkfifo(&sub);
+            }
+            "a FIFO above the gitlink" => {
+                std::fs::remove_dir_all(sup.0.join("p")).unwrap();
+                mkfifo(&sup.0.join("p"));
+            }
+            "a link above the gitlink" => {
+                // (`p` leads to a directory whose `m` is a repository with the outside HEAD, and
+                // whose `.gitattributes` Git would open through the link)
+                std::fs::rename(sup.0.join("p"), &target).unwrap();
+                std::fs::remove_dir_all(target.join("m/.git")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), target.join("m/.git")).unwrap();
+                std::fs::write(target.join(".gitattributes"), "* diff\n").unwrap();
+                std::os::unix::fs::symlink(&target, sup.0.join("p")).unwrap();
+            }
+            "a regular file at m beside a gitfile outside at z"
+            | "a link at m beside a gitfile outside at z" => {
+                let z = embedded_at(&sup.0, "z");
+                std::fs::remove_dir_all(z.join(".git")).unwrap();
+                std::fs::write(z.join(".git"), &gitfile_out).unwrap();
+                std::fs::remove_dir_all(&sub).unwrap();
+                if form.starts_with("a regular file") {
+                    std::fs::write(&sub, &gitfile_out).unwrap();
+                } else {
+                    std::os::unix::fs::symlink(&outside.0, &sub).unwrap();
+                }
+            }
+            "a gitfile path holding a NUL" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(sub.join(".git"), b"gitdir: ../gd\0/../gd-out\n").unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("gd-out")).unwrap();
+            }
+            "a gitfile path of 4,096 bytes or more" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                let mut text = "gitdir: ../gd".to_owned();
+                while text.len() < 4200 {
+                    text.push_str("/.");
+                }
+                text.push('\n');
+                std::fs::write(sub.join(".git"), text).unwrap();
+            }
+            "a gitfile larger than 1 MiB" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                let mut text = b"gitdir: ../gd".to_vec();
+                text.resize(text.len() + (1 << 20), b'\n');
+                std::fs::write(sub.join(".git"), text).unwrap();
+            }
+            "a gitfile name with a final space that is a link outside" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("gd ")).unwrap();
+                std::fs::write(sub.join(".git"), "gitdir: ../gd \n").unwrap();
+            }
+            "a commondir name with a final space that is a link outside" => {
+                std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git/cd ")).unwrap();
+                std::fs::write(sub.join(".git/commondir"), "cd \n").unwrap();
+            }
+            "a .git link to a gitfile outside" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(&target, format!("gitdir: {}\n", sup.0.join("gd").display()))
+                    .unwrap();
+                std::os::unix::fs::symlink(&target, sub.join(".git")).unwrap();
+            }
+            "a .git link to a gitfile inside" => {
+                // (Git reads `gd` through it for HEAD and `x/gd` for the configuration and the
+                // object store: two readings; `x/gd` holds the outside repository's)
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::create_dir_all(sup.0.join("x/y")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("x/gd")).unwrap();
+                std::fs::write(sup.0.join("x/y/gf"), "gitdir: ../gd\n").unwrap();
+                std::os::unix::fs::symlink(sup.0.join("x/y/gf"), sub.join(".git")).unwrap();
+            }
+            _ => {}
+        }
+        let answer = ask_within(&sup.0, &sup.0, "working_tree")
+            .unwrap_or_else(|| panic!("still refused, {form}: no answer within 60 s"));
+        let error = answer
+            .err()
+            .unwrap_or_else(|| panic!("still refused, {form}: a working-tree read was answered"));
+        assert_eq!(
+            error.message,
+            submodule_refusal(&sup.0),
+            "still refused, {form}"
+        );
+        assert!(
+            !error.message.contains(&outside_head) && !error.message.contains("STILL_OUTSIDE"),
+            "still refused, {form}: the outside repository is named in the refusal"
+        );
+    }
+}
+
 /// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a pack hard linked from
 /// outside the root is read (a file under the root is in scope by its name there: threat table
 /// L2c). The marker's commit is in the inside repository only through that pack.
