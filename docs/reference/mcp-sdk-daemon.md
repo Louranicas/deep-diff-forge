@@ -139,8 +139,11 @@ server on an owner-private Unix domain socket.
   eight. The request bytes in flight are capped at 128 MiB, first come, first served, so a
   heavy request waits rather than multiplying peak memory, and a waiting request is never
   overtaken. The parse of a request line is bounded by none of these budgets: it can take many
-  times the line's size. A client that disconnects does not end its request's work, which runs
-  until it is done or the first check after its 30-second deadline.
+  times the line's size. Disconnecting does not cancel dispatch. On a data connection the daemon
+  sets a 30-second execution deadline before processing the request. Dispatch checks it between
+  stages, so a stage already running can finish later. The admission permit is released when
+  dispatch returns. The connection worker still has to finish handling the response. Control-slot
+  requests have no execution deadline.
 - **Bounded I/O.** Each request line has an absolute read deadline, each response a bound on
   its write (`RESPONSE_WRITE_LIMIT`, as [`SECURITY.md`](../../SECURITY.md#local-daemon) states
   it), and both are held to the line cap. A response over the cap becomes a
