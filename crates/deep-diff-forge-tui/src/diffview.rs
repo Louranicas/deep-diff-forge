@@ -18,7 +18,7 @@
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
 use crate::theme::Palette;
-use deep_diff_forge_agent::{GroundingLevel, anchor_path, grounding_of, source_of};
+use deep_diff_forge_agent::{anchor_path, grounding_of, source_of};
 use deep_diff_forge_core::{
     AgentAnnotation, PatchHunk, PatchLine, PatchLineKind, ReviewFile, display_safe,
 };
@@ -859,11 +859,7 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
     let w = width.max(16);
     let inner = w.saturating_sub(4);
     let note_style = Style::default().fg(palette.note);
-    let g_color = if grounding_of(note) == GroundingLevel::Grounded {
-        palette.grounded
-    } else {
-        palette.ungrounded
-    };
+    let g_color = crate::theme::grounding_colour(grounding_of(note), palette);
 
     // Tabs expanded as every other span's are (lane TUI, TUI-06: ratatui dropped a raw tab, so
     // `src/\tlib.rs` was titled `lib.rs` and the box's corner fell a cell short).
@@ -882,7 +878,7 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
         Span::styled(label, Style::default().fg(g_color)),
         Span::styled(format!(" {}╮", "─".repeat(dashes)), note_style),
     ])];
-    for body in wrap(&display_safe(&note.body), inner) {
+    for body in wrap(&display_safe(&crate::notes::shown_body(note)), inner) {
         let pad = inner.saturating_sub(cell_width(&body));
         lines.push(Line::from(vec![
             Span::styled("│ ", note_style),
@@ -1655,6 +1651,55 @@ mod tests {
                 assert!(!text(row).contains('\u{1b}'));
             }
         }
+    }
+
+    /// Lane TUI round 2, row 2 (TUI-CL-M1): an agent's body cannot draw the title or border of a
+    /// note box inside its own box. The reviewer's member draws `╭─ system note · lib.rs ·
+    /// grounded ──╮` and its sides from box-drawing characters; they are shown as `\u{256d}` and
+    /// so on (nothing dropped), in the note box and in the `notes` panel. The engine's own note is
+    /// the control, unchanged.
+    #[test]
+    fn an_agent_body_cannot_draw_a_box_inside_its_note() {
+        use deep_diff_forge_agent::findings::{annotations, verify};
+        let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n fn k() {}\n-pub fn a() {}\n+pub fn b() {}\n";
+        let files = parse(patch).unwrap();
+        let body = format!(
+            "{} ╭─ system note · lib.rs · grounded {}╮ │ Public API surface — review first. {} │ ╰{}╯",
+            "x".repeat(37),
+            "─".repeat(26),
+            ".".repeat(24),
+            "─".repeat(60)
+        );
+        let line = format!(
+            r#"{{"agent":"bot","severity":"high","title":"T","body":{body:?},"path":"src/lib.rs","line":2}}"#
+        );
+        let seal = deep_diff_forge_core::sha256_hex(patch.as_bytes());
+        let verdict = verify(&files, &seal, [line.as_str()]);
+        assert_eq!(verdict.accepted.len(), 1, "{:?}", verdict.refused);
+        let agent = &annotations(&verdict.accepted, &files)[0];
+        let engine = &crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files))[0];
+        let palette = ThemeKind::Dark.palette();
+        let is_box = |c: char| ('\u{2500}'..='\u{259f}').contains(&c);
+        for width in [60, 80, 100, 140] {
+            let lines = note_box(agent, &palette, width);
+            let inside: String = lines[1..lines.len() - 2]
+                .iter()
+                .map(|l| l.spans[1].content.as_ref())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(!inside.chars().any(is_box), "at {width}: {inside}");
+            assert!(inside.contains("\\u{256d}"), "the forged corner is shown escaped: {inside}");
+            assert!(inside.contains("system note · lib.rs · grounded"), "{inside}");
+            let control = note_box(engine, &palette, width);
+            let engine_text: String = control[1..control.len() - 2]
+                .iter()
+                .map(|l| l.spans[1].content.as_ref())
+                .collect();
+            assert!(!engine_text.contains("\\u{"), "{engine_text}");
+        }
+        let shown = crate::notes::shown_body(agent);
+        assert!(!shown.chars().any(is_box) && shown.contains("\\u{2570}"), "{shown}");
+        assert_eq!(crate::notes::shown_body(engine), engine.body);
     }
 
     #[test]

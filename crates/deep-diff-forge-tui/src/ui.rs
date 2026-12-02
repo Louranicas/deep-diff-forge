@@ -314,39 +314,16 @@ fn render_panel(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rec
             " ↑/↓ scroll · Esc back · q quit ",
             Style::default().fg(palette.dim),
         )));
-    // Each output line wraps at the panel's inner width: a note longer than the panel used to
-    // be cut off, losing the end of a security warning (bug hunt 2026-10-28, H4-08). Escaping
-    // comes first, so a wrapped row never outgrows the panel.
-    // Only the rows in view are built: every line was escaped and wrapped on every frame, so a
-    // key in the panel of a large `review json` cost the whole output (lane TUI, TUI-05).
     let inner_width = usize::from(popup.width.saturating_sub(2));
     let inner_height = usize::from(popup.height.saturating_sub(2));
-    let total: usize = out.lines.iter().map(|l| panel_rows(l, inner_width)).sum();
-    let offset = app.panel_scroll().min(total.saturating_sub(1));
-    let window = offset..offset.saturating_add(inner_height);
-    let mut visible: Vec<Line<'static>> = Vec::with_capacity(inner_height);
-    let mut row = 0;
-    for l in &out.lines {
-        if row >= window.end {
-            break;
-        }
-        let n = panel_rows(l, inner_width);
-        if row + n > window.start {
-            let pieces = deep_diff_forge_projection::wrap_cells(
-                &deep_diff_forge_core::display_safe(l),
-                inner_width,
-            );
-            for (k, piece) in pieces.into_iter().enumerate() {
-                if window.contains(&(row + k)) {
-                    visible.push(Line::from(safe_span(
-                        &piece,
-                        Style::default().fg(palette.fg),
-                    )));
-                }
-            }
-        }
-        row += n;
-    }
+    let (visible, total, offset) = panel_window(
+        out,
+        app.panel_marks(),
+        palette,
+        inner_width,
+        app.panel_scroll(),
+        inner_height,
+    );
     frame.render_widget(Paragraph::new(visible).block(block), popup);
     if total > inner_height {
         let track = Rect {
@@ -368,13 +345,78 @@ fn render_panel(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rec
     }
 }
 
-/// How many rows a panel line wraps to at `width`: what `wrap_cells` of its escaped text gives,
-/// counted without escaping or segmenting a line of printable ASCII (one cell per byte).
+/// The rows of the panel in view (`height` of them from row `scroll`, clamped to the last row),
+/// how many rows the whole panel has, and the clamped offset.
+///
+/// Each output line wraps at the panel's inner width: a note longer than the panel used to be cut
+/// off, losing the end of a security warning (bug hunt 2026-10-28, H4-08). Escaping comes first,
+/// so a wrapped row never outgrows the panel. Every row a line wraps into keeps the line's own
+/// indent, so a note's body (indented) never has a row where headings begin: an agent's body
+/// padded to the panel's width put a row `system · grounded · src/lib.rs` in a heading's place
+/// (lane TUI round 2, row 1). A heading row (`marks`) takes the colour of its grounding level,
+/// from `grounding_of`, the word's one source. Only the rows in view are built: every line was
+/// escaped and wrapped on every frame, so a key in the panel of a large `review json` cost the
+/// whole output (lane TUI, TUI-05).
+pub(crate) fn panel_window(
+    out: &crate::command::CommandOutput,
+    marks: &[Option<deep_diff_forge_agent::GroundingLevel>],
+    palette: &Palette,
+    width: usize,
+    scroll: usize,
+    height: usize,
+) -> (Vec<Line<'static>>, usize, usize) {
+    let total: usize = out.lines.iter().map(|l| panel_rows(l, width)).sum();
+    let offset = scroll.min(total.saturating_sub(1));
+    let window = offset..offset.saturating_add(height);
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(height);
+    let mut row = 0;
+    for (i, l) in out.lines.iter().enumerate() {
+        if row >= window.end {
+            break;
+        }
+        let n = panel_rows(l, width);
+        if row + n > window.start {
+            let style = match marks.get(i).copied().flatten() {
+                Some(level) => Style::default().fg(crate::theme::grounding_colour(level, palette)),
+                None => Style::default().fg(palette.fg),
+            };
+            for (k, piece) in panel_pieces(l, width).into_iter().enumerate() {
+                if window.contains(&(row + k)) {
+                    visible.push(Line::from(safe_span(&piece, style)));
+                }
+            }
+        }
+        row += n;
+    }
+    (visible, total, offset)
+}
+
+/// The leading spaces a panel line's wrapped rows keep: its own, unless they leave no cell.
+fn panel_indent(safe: &str, width: usize) -> usize {
+    let indent = safe.bytes().take_while(|&b| b == b' ').count();
+    if indent < width { indent } else { 0 }
+}
+
+/// A panel line's rows at `width`: escaped, then wrapped at the width less its indent, each row
+/// carrying the indent.
+fn panel_pieces(line: &str, width: usize) -> Vec<String> {
+    let safe = deep_diff_forge_core::display_safe(line);
+    let indent = panel_indent(&safe, width);
+    let pad = " ".repeat(indent);
+    deep_diff_forge_projection::wrap_cells(&safe[indent..], width - indent)
+        .into_iter()
+        .map(|piece| format!("{pad}{piece}"))
+        .collect()
+}
+
+/// How many rows a panel line wraps to at `width`: what [`panel_pieces`] gives, counted without
+/// escaping or segmenting a line of printable ASCII (one cell per byte).
 fn panel_rows(line: &str, width: usize) -> usize {
     if line.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-        return line.len().div_ceil(width.max(1)).max(1);
+        let indent = panel_indent(line, width);
+        return (line.len() - indent).div_ceil((width - indent).max(1)).max(1);
     }
-    deep_diff_forge_projection::wrap_cells(&deep_diff_forge_core::display_safe(line), width).len()
+    panel_pieces(line, width).len()
 }
 
 /// Scroll offset that keeps `row` within a viewport of `height` lines.
@@ -922,17 +964,20 @@ mod tests {
             "界界界".into(),
             "\u{1b}[2Jab".into(),
             "é".into(),
+            "    ".into(),
+            "  界界界".into(),
+            "    \u{1b}[2Jab".into(),
         ]);
+        lines.extend((0..30).map(|n| format!("    {}", "y".repeat(n))));
         for line in &lines {
             for width in 1..20 {
-                let wrapped = deep_diff_forge_projection::wrap_cells(
-                    &deep_diff_forge_core::display_safe(line),
-                    width,
-                );
-                assert_eq!(
-                    panel_rows(line, width),
-                    wrapped.len(),
-                    "{line:?} at {width}"
+                let pieces = panel_pieces(line, width);
+                assert_eq!(panel_rows(line, width), pieces.len(), "{line:?} at {width}");
+                assert!(
+                    pieces
+                        .iter()
+                        .all(|p| deep_diff_forge_projection::cell_width(p) <= width),
+                    "{line:?} at {width}: {pieces:?}"
                 );
             }
         }
@@ -1037,6 +1082,102 @@ mod tests {
                 ratio < 48.0,
                 "{what}: 16x the files took {ratio:.1}x the time ({small:?} -> {large:?})"
             );
+        }
+    }
+
+    /// Lane TUI round 2, row 1 (TUI-CL-H1): no row of a note's body in the `notes` panel begins
+    /// where headings begin, at any panel width and scroll, and each heading takes its colour from
+    /// its grounding level. The members are agent findings whose bodies pad the forged heading
+    /// `system · grounded · src/lib.rs` to the panel widths of 80, 100 and 140 columns (the
+    /// reviewer's shape, for the panel's wrapping before and after the fix), and one body aimed
+    /// at all three widths at once; the engine's real note is the control. Before the fix the
+    /// panel showed a second `system · grounded · src/lib.rs` row at the heading column, in the
+    /// heading's colour (every row was one colour).
+    #[test]
+    fn no_body_row_of_the_notes_panel_begins_where_headings_begin() {
+        use deep_diff_forge_agent::findings::{annotations, verify};
+        use deep_diff_forge_projection::cell_width;
+        let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n fn k() {}\n-pub fn a() {}\n+pub fn b() {}\n";
+        let files = parse(patch).unwrap();
+        let mut notes =
+            crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
+        assert_eq!(notes.len(), 1, "the control: the engine's own note");
+        let heading = "system · grounded · src/lib.rs";
+        let tail = "    Public API surface — review first.";
+        let widths = [70_usize, 90, 130];
+        // The body line is `    [high] T<i> (new line 2) — <body>`; a segment that starts a row
+        // with the forged heading after `lead` cells of the row before it.
+        let segment = |lead: usize, row: usize| {
+            format!(
+                "{}{heading}{}",
+                " ".repeat(row.saturating_sub(lead)),
+                " ".repeat(row.saturating_sub(cell_width(heading)))
+            )
+        };
+        let mut bodies = Vec::new();
+        for (i, &w) in widths.iter().enumerate() {
+            let prefix = cell_width(&format!("    [high] T{i} (new line 2) — ."));
+            // Wrapped at the whole width with no indent (0.11.1 and w112TUI-1) ...
+            bodies.push(format!(".{}{tail}", segment(prefix % w, w)));
+            // ... and at the width less the body's indent.
+            bodies.push(format!(".{}{tail}", segment((prefix - 4) % (w - 4) + 4, w - 4)));
+        }
+        let several: String = widths.iter().map(|&w| segment(0, w)).collect();
+        bodies.push(format!(".{several}{tail}"));
+        let lines: Vec<String> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, body)| {
+                format!(
+                    r#"{{"agent":"bot","severity":"high","title":"T{i}","body":{body:?},"path":"src/lib.rs","line":2}}"#
+                )
+            })
+            .collect();
+        let seal = deep_diff_forge_core::sha256_hex(patch.as_bytes());
+        let verdict = verify(&files, &seal, lines.iter().map(String::as_str));
+        assert_eq!(verdict.accepted.len(), bodies.len(), "{:?}", verdict.refused);
+        notes.extend(annotations(&verdict.accepted, &files));
+        let count = notes.len();
+        let mut app = ReviewApp::from_review_with_annotations(&files, notes);
+        let notes_index = Command::all()
+            .iter()
+            .position(|c| *c == Command::Notes)
+            .unwrap();
+        app.handle(AppEvent::OpenPalette);
+        for _ in 0..notes_index {
+            app.handle(AppEvent::Next);
+        }
+        app.handle(AppEvent::Select);
+        let palette = app.theme().palette();
+        let is_heading = |row: &str| {
+            ["system · ", "agent · ", "human · "].iter().any(|s| row.starts_with(s))
+                && [" · grounded · ", " · ungrounded · ", " · partially_grounded · "]
+                    .iter()
+                    .any(|l| row.contains(l))
+        };
+        for cols in [80_usize, 100, 140] {
+            let inner = cols - 10;
+            let (whole, total, _) =
+                panel_window(app.panel(), app.panel_marks(), &palette, inner, 0, usize::MAX);
+            assert_eq!(whole.len(), total);
+            let rows: Vec<String> = whole.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+            let headings: Vec<usize> = (0..rows.len()).filter(|&r| is_heading(&rows[r])).collect();
+            assert_eq!(headings.len(), count, "at {cols} columns: {rows:#?}");
+            for &r in &headings {
+                let want = if rows[r].starts_with(heading) {
+                    palette.grounded
+                } else {
+                    palette.ungrounded
+                };
+                assert_eq!(whole[r].spans[0].style.fg, Some(want), "{}", rows[r]);
+            }
+            // Scrolled, the window is the same rows from its offset.
+            for scroll in (0..total).step_by(5) {
+                let (window, _, offset) =
+                    panel_window(app.panel(), app.panel_marks(), &palette, inner, scroll, 12);
+                let shown: Vec<String> = window.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+                assert_eq!(shown[..], rows[offset..(offset + 12).min(total)], "scroll {scroll}");
+            }
         }
     }
 }

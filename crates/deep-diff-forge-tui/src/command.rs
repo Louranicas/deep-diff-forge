@@ -8,7 +8,7 @@
 //! and patch truth is never mutated.
 
 use crate::state::ReviewApp;
-use deep_diff_forge_agent::{anchor_path, grounding_of, source_of};
+use deep_diff_forge_agent::{GroundingLevel, anchor_path, grounding_of, source_of};
 use deep_diff_forge_cluster::{dimension_label, join_label, parallelism_label, run_risk_cluster};
 use deep_diff_forge_core::{JoinPolicy, MaturityLevel, Parallelism, PatchLineKind};
 use deep_diff_forge_daemon::{SocketLocation, request};
@@ -135,17 +135,27 @@ pub struct CommandOutput {
 /// Run `command` against the loaded review.
 #[must_use]
 pub fn run(command: Command, app: &ReviewApp) -> CommandOutput {
-    match command {
+    run_marked(command, app).0
+}
+
+/// [`run`], with each output line's grounding level when it heads a note (the `notes` panel's
+/// headings, which the panel colours by that level; no other command has marks).
+pub(crate) fn run_marked(
+    command: Command,
+    app: &ReviewApp,
+) -> (CommandOutput, Vec<Option<GroundingLevel>>) {
+    let out = match command {
         Command::Rank => rank_output(app),
         Command::Outline => outline_output(app),
         Command::Cluster => cluster_output(app),
         Command::Summary => summary_output(app),
-        Command::Notes => notes_output(app),
+        Command::Notes => return notes_output(app),
         Command::ReviewJson => review_json_output(app),
         Command::Daemon => daemon_output(),
         Command::Learning => learning_output(),
         Command::Maturity => maturity_output(),
-    }
+    };
+    (out, Vec::new())
 }
 
 fn outline_output(app: &ReviewApp) -> CommandOutput {
@@ -303,24 +313,33 @@ fn summary_output(app: &ReviewApp) -> CommandOutput {
     }
 }
 
-fn notes_output(app: &ReviewApp) -> CommandOutput {
+/// Each note as a heading (source, grounding word, path) and its body indented by four spaces;
+/// the panel keeps that indent on every row the body wraps into, so a body can never put a row
+/// where headings begin, and colours each heading by its level (lane TUI round 2, row 1).
+fn notes_output(app: &ReviewApp) -> (CommandOutput, Vec<Option<GroundingLevel>>) {
     let mut lines = Vec::new();
+    let mut marks = Vec::new();
     for note in app.annotations() {
+        let level = grounding_of(note);
         lines.push(format!(
             "{} · {} · {}",
             source_of(note).label(),
-            grounding_of(note).label(),
+            level.label(),
             anchor_path(&note.anchor),
         ));
-        lines.push(format!("    {}", note.body));
+        marks.push(Some(level));
+        lines.push(format!("    {}", crate::notes::shown_body(note)));
+        marks.push(None);
     }
     if lines.is_empty() {
         lines.push("no engine notes for this review".to_string());
+        marks.push(None);
     }
-    CommandOutput {
+    let out = CommandOutput {
         title: format!("notes · {} annotation(s)", app.annotations().len()),
         lines,
-    }
+    };
+    (out, marks)
 }
 
 fn review_json_output(app: &ReviewApp) -> CommandOutput {

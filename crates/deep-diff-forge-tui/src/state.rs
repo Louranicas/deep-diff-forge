@@ -157,6 +157,9 @@ pub struct ReviewApp {
     overlay: Overlay,
     palette_index: usize,
     panel: CommandOutput,
+    /// For each line of `panel`, the grounding level of the note it heads, if it is a heading of
+    /// the `notes` panel (its colour comes from that level).
+    panel_marks: Vec<Option<deep_diff_forge_agent::GroundingLevel>>,
     panel_scroll: usize,
     running: bool,
 }
@@ -241,6 +244,7 @@ impl ReviewApp {
             overlay: Overlay::default(),
             palette_index: 0,
             panel: CommandOutput::default(),
+            panel_marks: Vec::new(),
             panel_scroll: 0,
             running: true,
         }
@@ -340,7 +344,9 @@ impl ReviewApp {
 
     fn run_selected_command(&mut self) {
         let command = Command::all()[self.palette_index];
-        self.panel = command::run(command, self);
+        let (panel, marks) = command::run_marked(command, self);
+        self.panel = panel;
+        self.panel_marks = marks;
         self.panel_scroll = 0;
         self.overlay = Overlay::Panel;
     }
@@ -484,6 +490,7 @@ impl ReviewApp {
     #[cfg(test)]
     pub(crate) fn set_panel_for_test(&mut self, panel: CommandOutput) {
         self.panel = panel;
+        self.panel_marks = Vec::new();
         self.panel_scroll = 0;
         self.overlay = Overlay::Panel;
     }
@@ -545,6 +552,11 @@ impl ReviewApp {
     #[must_use]
     pub fn palette_index(&self) -> usize {
         self.palette_index
+    }
+
+    /// For each line of the last-run command's panel, the grounding level of the note it heads.
+    pub(crate) fn panel_marks(&self) -> &[Option<deep_diff_forge_agent::GroundingLevel>] {
+        &self.panel_marks
     }
 
     /// The last-run command's result panel.

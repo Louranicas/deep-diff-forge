@@ -15,7 +15,7 @@
 //! These functions never mutate the review model and never fabricate content
 //! that the engine did not derive.
 
-use deep_diff_forge_agent::SYSTEM_AGENT_ID;
+use deep_diff_forge_agent::{AnnotationSource, SYSTEM_AGENT_ID, source_of};
 use deep_diff_forge_core::{
     AgentAnnotation, AnnotationAnchor, AnnotationProvenance, HunkId, ReviewFile, SemanticChangeKind,
 };
@@ -48,6 +48,27 @@ pub fn engine_annotations(files: &[ReviewFile], ranked: &[RankedFile]) -> Vec<Ag
         }
     }
     out
+}
+
+/// A note's body as the cockpit shows it. An agent's body (any note not from the engine's source)
+/// has its box-drawing and block characters (U+2500 to U+259F) written as `\u{XXXX}`, the notation
+/// `display_safe` gives other deceptive characters, so it cannot draw the title or border of a
+/// note box inside its own box (lane TUI round 2, row 2: an agent drew a nested
+/// `system note · … · grounded` box). Nothing is dropped. The engine's own bodies are unchanged.
+pub(crate) fn shown_body(note: &AgentAnnotation) -> std::borrow::Cow<'_, str> {
+    let is_box = |c: char| ('\u{2500}'..='\u{259f}').contains(&c);
+    if source_of(note) == AnnotationSource::System || !note.body.chars().any(is_box) {
+        return std::borrow::Cow::Borrowed(&note.body);
+    }
+    let mut out = String::with_capacity(note.body.len() + 16);
+    for c in note.body.chars() {
+        if is_box(c) {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{{{:04x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// The first path that `files` names more than once, if any. Notes, ranking and the cockpit's
