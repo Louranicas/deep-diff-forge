@@ -356,16 +356,39 @@ struct Judged {
 /// frame judges every pair of the document. A judgement depends only on the two texts, the
 /// language (which splits the spans), the mode and the palette; the answer is a function of
 /// them, so a kept answer is the answer, whichever app or frame asks. Kept outside the app,
-/// which rendering only reads; emptied past [`JUDGED_KEPT`] judgements or for another palette.
-#[derive(Default)]
+/// which rendering only reads; emptied for another palette, and before it would keep more than
+/// [`JUDGED_KEPT`] judgements or more than its budget of text ([`JUDGED_BYTES`]; a pair whose two
+/// texts alone exceed the budget is judged each time and never kept).
 struct JudgedMemo {
     palette: Option<Palette>,
     by_hash: HashMap<u64, Vec<Judged>>,
     count: usize,
+    /// The bytes of text kept: both lines of every kept pair.
+    bytes: usize,
+    /// The most bytes of text it keeps.
+    budget: usize,
+}
+
+impl Default for JudgedMemo {
+    fn default() -> Self {
+        Self {
+            palette: None,
+            by_hash: HashMap::new(),
+            count: 0,
+            bytes: 0,
+            budget: JUDGED_BYTES,
+        }
+    }
 }
 
 /// At most this many judgements are kept on a thread.
 const JUDGED_KEPT: usize = 1 << 17;
+
+/// At most this many bytes of text are kept on a thread: the memo held a copy of both lines of
+/// every pair per mode, by count alone, so megabyte lines judged at every width a resize passed
+/// through kept gigabytes (lane TUI, TUI-04d memo row). 8 MiB keeps every judged pair of a 5.4 MB
+/// diff (8,129 pairs, 1.1 MB of their text) in several modes at once.
+const JUDGED_BYTES: usize = 8 << 20;
 
 thread_local! {
     static JUDGED: RefCell<JudgedMemo> = RefCell::new(JudgedMemo::default());
@@ -395,6 +418,7 @@ fn judged_once(
         if memo.palette != Some(*palette) {
             *memo = JudgedMemo {
                 palette: Some(*palette),
+                budget: memo.budget,
                 ..JudgedMemo::default()
             };
         }
@@ -407,12 +431,18 @@ fn judged_once(
         return alike;
     }
     let alike = judge();
+    let size = old.text.len() + new.text.len();
     JUDGED.with_borrow_mut(|memo| {
-        if memo.count >= JUDGED_KEPT {
+        if size > memo.budget {
+            return;
+        }
+        if memo.count >= JUDGED_KEPT || memo.bytes + size > memo.budget {
             memo.by_hash.clear();
             memo.count = 0;
+            memo.bytes = 0;
         }
         memo.count += 1;
+        memo.bytes += size;
         memo.by_hash.entry(hash).or_default().push(Judged {
             old: old.text.as_str().into(),
             new: new.text.as_str().into(),
@@ -422,6 +452,23 @@ fn judged_once(
         });
     });
     alike
+}
+
+/// This thread's memo emptied, keeping at most `budget` bytes of text from now on (tests).
+#[cfg(test)]
+fn judged_reset(budget: usize) {
+    JUDGED.with_borrow_mut(|memo| {
+        *memo = JudgedMemo {
+            budget,
+            ..JudgedMemo::default()
+        };
+    });
+}
+
+/// The judgements this thread's memo keeps and the bytes of text they hold (tests).
+#[cfg(test)]
+fn judged_kept() -> (usize, usize) {
+    JUDGED.with_borrow(|memo| (memo.count, memo.bytes))
 }
 
 /// Draw `rows` as the diff pane draws its rows into `area`: one row each, unwrapped, left
@@ -2910,6 +2957,75 @@ mod tests {
         let app = ReviewApp::from_review(&parse(&control).unwrap());
         let (doc, _) = diff_document(&app, &ThemeKind::Dark.palette(), width_of(100));
         assert!(!doc.iter().any(|l| text(l).contains(RENDERS_ALIKE)));
+    }
+
+    /// Lane TUI, TUI-04d memo row: the memo keeps at most its budget of text, and the notes are
+    /// the same with it on, emptied, kept to the byte at its budget's edge, one byte under it, and
+    /// off (a budget of nothing keeps nothing); a pair whose texts alone exceed the budget is never
+    /// kept. Each layout, wrap off and on, two widths.
+    #[test]
+    fn the_memo_keeps_at_most_its_budget_and_changes_no_answer() {
+        let long = "x".repeat(3000);
+        let patch = format!(
+            "--- a/m.txt\n+++ b/m.txt\n@@ -1,7 +1,7 @@\n c\n-hello\n-\tz\n-\u{301}X\n-界a\n-{long}a\n-e\u{301}\n+hello \n+    z\n+\u{300}X\n+界b\n+{long}b\n+e\u{300}\n"
+        );
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+        let palette = ThemeKind::Dark.palette();
+        let draw = |app: &ReviewApp| -> Vec<String> {
+            [60, 101]
+                .iter()
+                .flat_map(|&w| diff_document(app, &palette, w).0)
+                .map(|l| text(&l))
+                .collect()
+        };
+        for side in [false, true] {
+            for wrap in [false, true] {
+                if app.wrap_lines() != wrap {
+                    app.handle(AppEvent::ToggleWrap);
+                }
+                if (app.layout() == LayoutMode::SideBySide) != side {
+                    app.handle(AppEvent::ToggleLayout);
+                }
+                let what = format!("side {side}, wrap {wrap}");
+                judged_reset(0);
+                let off = draw(&app);
+                assert_eq!(
+                    judged_kept(),
+                    (0, 0),
+                    "{what}: a budget of nothing keeps nothing"
+                );
+                assert!(
+                    off.iter().any(|l| l.contains("\\ differs")),
+                    "{what}: {off:#?}"
+                );
+                judged_reset(usize::MAX);
+                assert_eq!(draw(&app), off, "{what}: memo on, first draw");
+                assert_eq!(draw(&app), off, "{what}: memo on, from the memo");
+                let (count, full) = judged_kept();
+                assert!(
+                    count > 0 && full > 6000,
+                    "{what}: {count} kept, {full} bytes"
+                );
+                judged_reset(usize::MAX);
+                assert_eq!(draw(&app), off, "{what}: emptied");
+                for budget in [full, full - 1, 6001, 6000, 10] {
+                    judged_reset(budget);
+                    for round in 0..2 {
+                        assert_eq!(draw(&app), off, "{what}: budget {budget}, draw {round}");
+                        let (_, bytes) = judged_kept();
+                        assert!(
+                            bytes <= budget,
+                            "{what}: {bytes} bytes kept over a budget of {budget}"
+                        );
+                    }
+                }
+                // At the edge: everything fits and is kept to the byte.
+                judged_reset(full);
+                draw(&app);
+                assert_eq!(judged_kept().1, full, "{what}: kept to the budget's edge");
+            }
+        }
+        judged_reset(JUDGED_BYTES);
     }
 
     /// Lane TUI, TUI-04c: where no text cell is painted, wrap adds no rows: the changed line keeps
