@@ -21,8 +21,11 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
         return Ok((HELP.into(), exit::COUNCIL_COMPLETED));
     }
     let command = args.first().map_or("help", String::as_str);
-    if matches!(command, "review" | "gate" | "export-tuicr" | "import-tuicr") {
-        start_without_inherited_descriptors()?;
+    if matches!(command, "review" | "gate" | "export-tuicr" | "import-tuicr")
+        && let Some(code) = start_without_inherited_descriptors()?
+    {
+        // The re-started controller has printed its result; this one exits as it exited.
+        return Ok((String::new(), code));
     }
     match command {
         // A template for `prepare` to read, not a result: `Request` refuses unknown fields.
@@ -84,13 +87,15 @@ const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
 /// is `unsafe`, forbidden in this workspace. So a controller that holds any re-starts itself
 /// through `posix_spawn` with a close action for each, waits, and exits as the re-started one
 /// exited. The closing runs in the child between fork and exec, before the child has a thread or
-/// opens a file: race-free whatever this controller's threads do. The re-started controller finds
-/// none and goes on; one that still finds one refuses rather than re-starting again.
+/// opens a file: race-free whatever this controller's threads do. Returns the re-started
+/// controller's exit status (128 plus the signal that ended it), or `None` where this controller
+/// holds no inherited descriptor and goes on. The re-started controller finds none and goes on;
+/// one that still finds one refuses rather than re-starting again.
 #[expect(
     clippy::disallowed_methods,
     reason = "the descriptor door: reads the re-start marker, re-starts the controller and waits for it"
 )]
-fn start_without_inherited_descriptors() -> Result<()> {
+fn start_without_inherited_descriptors() -> Result<Option<i32>> {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
     use nix::sys::wait::{WaitStatus, waitpid};
     use std::os::unix::ffi::OsStringExt as _;
@@ -103,15 +108,16 @@ fn start_without_inherited_descriptors() -> Result<()> {
             starter.to_str() == Some(nix::unistd::getppid().to_string().as_str()),
             "council: the controller that re-started this one is gone",
         )?;
-        return require(
+        require(
             inherited.is_empty(),
             format!(
                 "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
             ),
-        );
+        )?;
+        return Ok(None);
     }
     if inherited.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let c_string = |bytes: Vec<u8>| {
         std::ffi::CString::new(bytes)
@@ -147,8 +153,10 @@ fn start_without_inherited_descriptors() -> Result<()> {
         .map_err(spawn_failure)?;
     loop {
         match waitpid(child, None) {
-            Ok(WaitStatus::Exited(_, code)) => std::process::exit(code),
-            Ok(WaitStatus::Signaled(_, signal, _)) => std::process::exit(128 + signal as i32),
+            Ok(WaitStatus::Exited(_, code)) => return Ok(Some(code)),
+            Ok(WaitStatus::Signaled(_, signal, _)) => {
+                return Ok(Some(128_i32.saturating_add(signal as i32)));
+            }
             Ok(_) | Err(nix::errno::Errno::EINTR) => {}
             Err(error) => return Err(spawn_failure(error)),
         }
