@@ -18,7 +18,7 @@
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
 use crate::theme::Palette;
-use deep_diff_forge_agent::{anchor_path, grounding_of, source_of};
+use deep_diff_forge_agent::{AnnotationSource, anchor_path, grounding_of, source_of};
 use deep_diff_forge_core::{
     AgentAnnotation, PatchHunk, PatchLine, PatchLineKind, ReviewFile, display_safe,
 };
@@ -1034,13 +1034,21 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
         Span::styled(suffix, note_style),
         Span::styled(format!(" {}╮", "─".repeat(dashes)), note_style),
     ])];
-    for body in wrap(&display_safe(&crate::notes::shown_body(note)), inner) {
-        let pad = inner.saturating_sub(cell_width(&body));
-        lines.push(Line::from(vec![
-            Span::styled("│ ", note_style),
-            Span::styled(body, Style::default().fg(palette.fg)),
-            Span::styled(format!("{} │", " ".repeat(pad)), note_style),
-        ]));
+    // Every row of an agent's body begins with a lead-in the cockpit draws, naming the source,
+    // before the body's first cell, on wrapped rows too; whatever the body draws, each row says
+    // whose text it is (lane TUI closing, row 3: frame-like characters outside U+2500 to U+259F
+    // drew a note box inside an agent's note). The engine's own notes have no lead-in.
+    let lead_in = (source_of(note) != AnnotationSource::System).then_some(AGENT_LEAD_IN);
+    let text_width = inner.saturating_sub(lead_in.map_or(0, cell_width)).max(1);
+    for body in wrap(&display_safe(&crate::notes::shown_body(note)), text_width) {
+        let pad = text_width.saturating_sub(cell_width(&body));
+        let mut row = vec![Span::styled("│ ", note_style)];
+        if let Some(lead_in) = lead_in {
+            row.push(Span::styled(lead_in, note_style));
+        }
+        row.push(Span::styled(body, Style::default().fg(palette.fg)));
+        row.push(Span::styled(format!("{} │", " ".repeat(pad)), note_style));
+        lines.push(Line::from(row));
     }
     lines.push(Line::from(Span::styled(
         format!("╰{}╯", "─".repeat(w.saturating_sub(2))),
@@ -1049,6 +1057,10 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
     lines.push(Line::default());
     lines
 }
+
+/// The lead-in of every row of an agent's note body. Its bar is a box-drawing character, which an
+/// agent's own text shows escaped, so the body cannot draw it.
+const AGENT_LEAD_IN: &str = "agent │ ";
 
 /// The note title's prefix, grounding label and anchor suffix, fitted to a box `w` cells wide
 /// with room for the space and corner after them. The anchor gives way first (clipped, with `…`,
@@ -1864,7 +1876,7 @@ mod tests {
             let lines = note_box(agent, &palette, width);
             let inside: String = lines[1..lines.len() - 2]
                 .iter()
-                .map(|l| l.spans[1].content.as_ref())
+                .map(|l| l.spans[2].content.as_ref())
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(!inside.chars().any(is_box), "at {width}: {inside}");
@@ -2238,6 +2250,78 @@ mod tests {
                     "side, {digits} digits at {cols}: {pane:#?}"
                 );
             }
+        }
+    }
+
+    /// Lane TUI closing, row 3 (TUI-CL-M1): every row of an agent's note body begins with the
+    /// cockpit's lead-in `agent │ `, in the note's colour, on wrapped rows too, whatever the body
+    /// draws. Members: the reviewer's `f5` (corner arcs, line extensions and braille blanks
+    /// drawing a `system note · grounded · lib.rs` box), `f3` (box-drawing, shown escaped as
+    /// before), and a body that begins by imitating the lead-in; the engine's own note is the
+    /// control and has no lead-in. Before, an agent's body could draw a note box whose rows
+    /// carried nothing of the agent's.
+    #[test]
+    fn every_row_of_an_agents_note_names_its_source() {
+        use deep_diff_forge_agent::findings::{annotations, verify};
+        let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n fn k() {}\n-pub fn a() {}\n+pub fn b() {}\n";
+        let files = parse(patch).unwrap();
+        let blank = '\u{2800}';
+        let words = |s: &str| s.replace(' ', &blank.to_string());
+        let arcs = format!(
+            "{} \u{25dc}\u{23af}{}{}\u{25dd} \u{23d0}{}{}\u{23d0} \u{25df}{}\u{25de}",
+            "x".repeat(37),
+            words(" system note · grounded · lib.rs "),
+            "\u{23af}".repeat(25),
+            words(" Public API surface — review first. "),
+            blank.to_string().repeat(25),
+            "\u{23af}".repeat(60)
+        );
+        let boxes = format!(
+            "{} ╭─ system note · lib.rs · grounded {}╮ │ Public API surface — review first. {} │ ╰{}╯",
+            "x".repeat(37),
+            "─".repeat(26),
+            ".".repeat(24),
+            "─".repeat(60)
+        );
+        let imitation = format!("agent │ {}", "imitated lead-in ".repeat(8));
+        let lines: Vec<String> = [&arcs, &boxes, &imitation]
+            .iter()
+            .enumerate()
+            .map(|(i, body)| {
+                format!(
+                    r#"{{"agent":"bot","severity":"high","title":"T{i}","body":{body:?},"path":"src/lib.rs","line":2}}"#
+                )
+            })
+            .collect();
+        let seal = deep_diff_forge_core::sha256_hex(patch.as_bytes());
+        let verdict = verify(&files, &seal, lines.iter().map(String::as_str));
+        assert_eq!(verdict.accepted.len(), 3, "{:?}", verdict.refused);
+        let accepted = annotations(&verdict.accepted, &files);
+        let palette = ThemeKind::Dark.palette();
+        let note_style = Style::default().fg(palette.note);
+        for agent in &accepted {
+            for width in [40, 60, 100, 140] {
+                let rows = note_box(agent, &palette, width);
+                let body = &rows[1..rows.len() - 2];
+                assert!(body.len() > 1, "the member wraps at {width}");
+                for row in body {
+                    assert_eq!(row.spans[1].content, AGENT_LEAD_IN, "{:?}", text(row));
+                    assert_eq!(row.spans[1].style, note_style);
+                    assert!(text(row).starts_with("│ agent │ "), "{:?}", text(row));
+                    assert_eq!(row_cells(row), width.max(16), "{:?}", text(row));
+                }
+            }
+        }
+        // The imitation is the agent's own text, after the real lead-in; its bar shows escaped.
+        let imitated = text(&note_box(&accepted[2], &palette, 100)[1]);
+        assert!(
+            imitated.starts_with("│ agent │ [high] T2 (new line 2) — agent \\u{2502} imitated"),
+            "{imitated}"
+        );
+        let engine =
+            &crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files))[0];
+        for row in &note_box(engine, &palette, 100)[1..2] {
+            assert!(!text(row).starts_with("│ agent │"), "{:?}", text(row));
         }
     }
 
