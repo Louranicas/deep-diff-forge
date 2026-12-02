@@ -668,7 +668,8 @@ fn push_side_row(
     col: Col,
     wrap_lines: bool,
 ) {
-    if !wrap_lines {
+    // As inline: no wrapped rows where no text cell is painted.
+    if !wrap_lines || side_text_cells(col) == 0 {
         rows.push(|| side_row(pair, lang, palette, col));
         return;
     }
@@ -727,7 +728,10 @@ fn inline_rows(
     palette: &Palette,
     options: RowOptions,
 ) {
-    if !options.wrap_lines {
+    // With no text cell painted, wrapping would only add rows that paint nothing and push the
+    // notes below them (lane TUI, TUI-04c: a ten-digit gutter at 40 columns wrapped one line into
+    // eighty empty rows): the line keeps one row.
+    if !options.wrap_lines || inline_text_cells(options) == 0 {
         rows.push(|| inline_row(line, lang, palette, options));
         return;
     }
@@ -2541,6 +2545,36 @@ mod tests {
                 readable,
                 "{digits} digits, {cols} columns, side {side}: {pane:#?}"
             );
+        }
+    }
+
+    /// Lane TUI, TUI-04c: where no text cell is painted, wrap adds no rows: the changed line keeps
+    /// one row and its note follows at once, inline (ten digits at 40 columns: the reviewer's
+    /// `d10-k0`) and side by side (nine digits at 40). Before, the line wrapped into one row per
+    /// cell, each painting nothing, and the note stood below a screen of empty rows.
+    #[test]
+    fn no_wrapped_rows_where_no_text_cell_is_painted() {
+        let width = pane_width(40);
+        for (digits, side) in [(10_u32, false), (9, true)] {
+            let start = 10_usize.pow(digits - 1);
+            let x = "x".repeat(80);
+            let patch = format!(
+                "--- a/f.txt\n+++ b/f.txt\n@@ -{start},2 +{start},2 @@\n c\n-{x}\n+Y{}\n",
+                &x[1..]
+            );
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            app.handle(AppEvent::ToggleWrap);
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let pane = painted_pane(&app, width, 200);
+            assert!(
+                !pane.iter().any(|row| row.contains('↳')),
+                "side {side}: {pane:#?}"
+            );
+            let first = pane.iter().take(15).cloned().collect::<Vec<_>>().join(" ");
+            let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(first.contains("\\ differs"), "side {side}: {pane:#?}");
         }
     }
 
