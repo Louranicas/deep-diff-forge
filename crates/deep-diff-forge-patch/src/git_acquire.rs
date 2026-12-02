@@ -813,9 +813,10 @@ pub enum Indirection {
     /// `lstat` failed other than with "no such entry" or "not a directory", a listed path was not
     /// one Git writes, or the time limit ran out ([`acquire_within`], KI-297).
     WayUnlooked,
-    /// With untracked files, an untracked entry is a FIFO or a symbolic link that resolves to
-    /// one: `git diff --no-index` reads it as a pipe instead of reviewing the link as a link
-    /// ([`acquire_within`], lane C2.10 of 0.11.2, KI-308).
+    /// With untracked files, a listed untracked entry is a symbolic link that resolves to a FIFO,
+    /// or was found to be a FIFO when its type was looked at: `git diff --no-index` reads it as a
+    /// pipe instead of reviewing the link as a link ([`acquire_within`], lane C2.10 of 0.11.2,
+    /// KI-308). (A FIFO already present is not listed by Git: absent from the answer, not opened.)
     UntrackedPipe,
     /// With untracked files, a listed untracked entry could not be looked at: its `lstat`, or a
     /// link's `stat`, failed otherwise than by finding nothing there (a name of 4,096 bytes or
@@ -823,9 +824,14 @@ pub enum Indirection {
     /// review of C2.10, F1).
     UntrackedUnlooked,
     /// With untracked files, an untracked directory Git's listing looks into holds a `.git` that
-    /// leads outside what the caller allows or does not resolve, or a Git directory whose `HEAD`
-    /// Git would open is not a regular file ([`acquire_within`], lane C2.10 of 0.11.2, KI-309).
+    /// leads outside what the caller allows or does not resolve ([`acquire_within`], lane C2.10 of
+    /// 0.11.2, KI-309).
     Nested,
+    /// With untracked files, a nested repository's Git directory holds a `HEAD` Git would open
+    /// that is neither a regular file nor a symbolic link, or a `commondir` that is not a regular
+    /// file (a symbolic link among them), which this server does not read through
+    /// ([`acquire_within`], review of C2.10, Astra M1).
+    NestedEntry,
     /// With untracked files, the directories Git's listing looks into could not be looked at:
     /// more than [`NESTED_DIRS`], the time limit, an entry that could not be read, or a `git
     /// check-ignore` that failed ([`acquire_within`], KI-309).
@@ -1644,7 +1650,7 @@ fn nested_git_dir(
         Ok(found) if found.file_type().is_symlink() => std::fs::read_link(&head)
             .is_ok_and(|to| to.as_os_str().as_encoded_bytes().starts_with(b"refs/")),
         Ok(found) if found.file_type().is_file() => head_names_a_ref(&head),
-        Ok(_) => return Err(Indirection::Nested),
+        Ok(_) => return Err(Indirection::NestedEntry),
     };
     if !head_is_a_ref {
         return Ok(Nested::Plain);
@@ -1652,6 +1658,9 @@ fn nested_git_dir(
     let named_common = named.join("commondir");
     let common = match std::fs::symlink_metadata(&named_common) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => named.clone(),
+        // (`named` is a directory: its `HEAD` was found by `lstat`; any other error is not looked
+        // at, not a `commondir` of another kind)
+        Err(_) => return Err(Indirection::NestedUnlooked),
         Ok(found) if found.file_type().is_file() => {
             let common = named_dir(&named, &named_common, b"").ok_or(Indirection::Nested)?;
             if !allowed(&common) {
@@ -1659,7 +1668,9 @@ fn nested_git_dir(
             }
             common
         }
-        _ => return Err(Indirection::Nested),
+        // (a `commondir` that is a link, a FIFO or another non-file: Git would read through it;
+        // this server does not, and says so: review of C2.10, Astra M1)
+        _ => return Err(Indirection::NestedEntry),
     };
     let mut entered = 0;
     for part in ["objects", "refs"] {
@@ -2579,22 +2590,28 @@ fn link_to_nothing(error: &std::io::Error) -> bool {
     ) || error.raw_os_error() == Some(ELOOP)
 }
 
-/// An untracked path as an error's words show it (register KI-305): rendered safe for a terminal
-/// and a reader (control characters, bidirectional and invisible characters escaped, as
-/// `deep_diff_forge_core::display_safe` renders them) and bounded to 1,024 bytes: the name is the
-/// repository's, and these words reach the command line's terminal and, as a Git failure's
-/// message, a `review_change` answer.
+/// An untracked path as an error's words show it (register KI-305): in lane ESC's quoted form,
+/// [`deep_diff_forge_core::shown_name`] (quoted, every control, bidirectional and invisible
+/// character escaped, `\` and `"` escaped so no name closes its own quotes, cut in its middle past
+/// 120 characters): the name is the repository's, and these words reach the command line's
+/// terminal and, as a Git failure's message, a `review_change` answer. (Round 1 put the name
+/// between backticks, rendered by `display_safe_bounded`: a name holding a backtick closed them;
+/// review of C2.10, ruling row 8.)
 fn shown(path: &GitPath) -> String {
-    deep_diff_forge_core::display_safe_bounded(&path.display_lossy(), 1024)
+    deep_diff_forge_core::shown_name(&path.display_lossy())
 }
 
 /// Append each untracked, non-ignored file as an addition produced by
 /// `git diff --no-index -- /dev/null <path>`; return the entries that are
 /// directories (nested repositories) and could not be captured.
 ///
-/// An untracked entry that is a FIFO, or a symbolic link to one, is refused before `git diff
-/// --no-index` is run on it (lane C2.10 of 0.11.2, KI-308; with `way`, as
-/// [`Indirection::UntrackedPipe`]). An untracked symbolic link to a directory is refused before
+/// A listed untracked symbolic link that resolves to a FIFO is refused before `git diff
+/// --no-index` is run on it, and so is a listed path that is found to be a FIFO when its type is
+/// looked at (lane C2.10 of 0.11.2, KI-308; with `way`, as [`Indirection::UntrackedPipe`]). A
+/// FIFO already present in the work tree is not listed by Git and is absent from the answer; it
+/// is not opened (review of C2.10, Vesper L1). A listed entry whose type cannot be read (its
+/// `lstat`, or a link's `stat`, fails otherwise than by finding nothing there) is refused as not
+/// looked at (review of C2.10, F1; with `way`, as [`Indirection::UntrackedUnlooked`]). An untracked symbolic link to a directory is refused before
 /// `git diff --no-index` is run on it, with words that say
 /// what to do: `--no-index` follows it and compares `/dev/null` with the file `null` in the
 /// directory it points at, so the link was never reviewed as a link (MCP security assessment of
@@ -2665,7 +2682,7 @@ fn capture_untracked(
             return Err(GitAcquireError::FileRefused {
                 side: "untracked",
                 detail: format!(
-                    "`{}` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
+                    "{} is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
                     shown(&path)
                 ),
             });
@@ -2684,7 +2701,7 @@ fn capture_untracked(
             return Err(GitAcquireError::FileRefused {
                 side: "untracked",
                 detail: format!(
-                    "`{}` is a FIFO or a symbolic link to one, which `git diff --no-index` would read instead of reviewing it as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
+                    "{} is a FIFO or a symbolic link to one, which `git diff --no-index` would read instead of reviewing it as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
                     shown(&path)
                 ),
             });
@@ -2709,7 +2726,7 @@ fn capture_untracked(
             return Err(GitAcquireError::IdentityMismatch {
                 record: diff.changes().len().saturating_sub(1),
                 detail: format!(
-                    "`--no-index` output for untracked `{}` is not a single addition of that path",
+                    "`--no-index` output for untracked {} is not a single addition of that path",
                     shown(&path)
                 ),
             });

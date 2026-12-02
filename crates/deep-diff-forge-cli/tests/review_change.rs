@@ -3347,7 +3347,7 @@ fn an_untracked_link_to_a_fifo_is_refused_with_its_sentence() {
 /// `.git` that leads outside the roots (lane C2.10 of 0.11.2, KI-309).
 fn nested_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo), does not resolve, or names a Git directory whose HEAD is not a regular file, and Git's listing of untracked files would read it, so this server refuses the read with untracked files",
+        "repo {}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo) or does not resolve, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files",
         sent.display()
     )
 }
@@ -3388,5 +3388,127 @@ fn an_untracked_nested_git_directory_leading_outside_is_refused_with_its_sentenc
             !error.message.contains(&away.display().to_string()),
             "{read}: an outside path in the refusal"
         );
+    }
+}
+
+/// Review of C2.10, rows 1, 6 and 7: each refusal the round added or named apart, asked of
+/// `review.change` with the four reads of [`c210_reads`]: the read with untracked files refused
+/// with its own sentence (code -32602, naming no path but the one sent, and nothing of `away`), the
+/// other three answered.
+fn c210_refused_only_with_untracked(r: &Path, away: &Path, sentence: &str) {
+    for (read, params) in c210_reads(r) {
+        let answer =
+            asked_within(r, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read != "working_tree with untracked" {
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, sentence),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
+}
+
+/// Review of C2.10, F1 (high; round 1 put an outside FIFO's bytes in the answer): an untracked
+/// link to a FIFO outside the roots, at a name of 4,096 bytes or more by its absolute path (its
+/// name relative to the top, as Git names it, is shorter), cannot be looked at by its absolute
+/// name and is refused as not looked at before Git is given it (the FIFO has no writer: a read
+/// that opened it would wait for the Git limit).
+#[test]
+fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-r2-long-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    mkfifo(&away.join("fifo"));
+    let r = two_commits("c210-r2-long");
+    // a directory of about 4,088 bytes by its absolute name (shorter by its relative one), in
+    // components of at most 200 bytes
+    let want = 4088 - r.0.as_os_str().len() - 1;
+    let mut rel = String::new();
+    while rel.len() < want {
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        let n = (want - rel.len()).clamp(1, 200);
+        rel.push_str(&"d".repeat(n));
+    }
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "mkdir -p \"$1\" && cd \"$1\" && ln -s \"$2\" LLLLLLLLLL",
+            "sh",
+        ])
+        .arg(&rel)
+        .arg(away.join("fifo"))
+        .current_dir(&r.0)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert!(r.0.as_os_str().len() + 1 + rel.len() + "/LLLLLLLLLL".len() >= 4096);
+    c210_refused_only_with_untracked(
+        &r.0,
+        &away,
+        &format!(
+            "repo {}: an untracked entry could not be looked at (its type could not be read, as for a name of 4,096 bytes or more), so this server refuses the read with untracked files: rename or remove it, or review without untracked files",
+            r.0.display()
+        ),
+    );
+}
+
+/// Review of C2.10, Astra M1 (0.11.1 and the base answered): an untracked nested repository whose
+/// `commondir` is a symbolic link to a regular file inside the same Git directory is refused, as
+/// round 1 refused it, but with a sentence of its own naming the cause and the remedies that work.
+#[test]
+fn a_nested_repository_entry_not_read_through_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-r2-entry-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    let r = two_commits("c210-r2-entry");
+    let n = r.0.join("n");
+    std::fs::create_dir_all(&n).unwrap();
+    git(&n, &["init", "-q"]);
+    std::fs::write(n.join(".git/commondir.real"), ".\n").unwrap();
+    std::os::unix::fs::symlink("commondir.real", n.join(".git/commondir")).unwrap();
+    std::fs::write(n.join("f"), "nested\n").unwrap();
+    c210_refused_only_with_untracked(
+        &r.0,
+        &away,
+        &format!(
+            "repo {}: an untracked nested repository's Git directory holds a HEAD or commondir that is not a regular file (a symbolic link where Git reads a file, a FIFO, a socket, a directory or a device), which this server does not read through, so it refuses the read with untracked files: make it a regular file, ignore that directory, or review without untracked files",
+            r.0.display()
+        ),
+    );
+}
+
+/// Review of C2.10, Astra M2 (0.11.1 answered): an untracked directory this process cannot search
+/// (mode 000) refuses the read with untracked files as not looked at, with the sentence that names
+/// the remedies (ignore it, restore its search permission, review without untracked files).
+#[test]
+fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-r2-private-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    let r = two_commits("c210-r2-private");
+    let p = r.0.join("private");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(p.join("f"), "p\n").unwrap();
+    let mode = |m: u32| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o000);
+    let sentence = format!(
+        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
+        r.0.display()
+    );
+    let checked =
+        std::panic::catch_unwind(|| c210_refused_only_with_untracked(&r.0, &away, &sentence));
+    mode(0o755);
+    if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
     }
 }

@@ -193,7 +193,7 @@ by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
 | Row | Deployment and adversary | Static or concurrent | May read | May execute | May write | Words returned | Authority | Ways out |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A patch's author; the tools that take a patch (the CLI's patch input, `review_patch`, `rank_patch`, `review_outline`, `review_hunks`, `diagnose_patch`, `verify_findings`, and the socket's and `rpc`'s patch methods) | static | the patch only; no repository and no file it names | nothing | nothing | its paths and lines, escaped for a terminal and in JSON; the text reaches a model as data | the gate flags (`--require-*`) and the judge decide; a review is evidence | defects |
-| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c). The look covers the repository's own Git directories in every selection (it opens and lists the directories under them, an absorbed submodule's among them) and, before a working-tree read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the 67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long paths). Before any Git command that compares content, the directories on the way to every path the read compares are looked at by `lstat` (since C2.10): a symbolic link among them that resolves outside the roots, or does not resolve, refuses the read; Git opens `<directory>/.gitattributes` through such a link in every selection (0.11.1 read it, measured). With untracked files, an untracked entry that is a FIFO or a symbolic link resolving to one refuses the read: `git diff --no-index` reads it as a pipe (0.11.1 put the bytes a writer sent into an outside FIFO in an answer, measured); a link to anything else is shown as its text (since C2.10). With untracked files, every untracked directory Git's listing looks into is looked at for a `.git` first, and one that leads outside the roots (it, the Git directory it names, that directory's `commondir`, `objects`, `refs`), does not resolve, or whose `HEAD` is not a regular file or a link refuses the read: Git's listing reads a nested repository's `HEAD` there (since C2.10; 0.11.1 read an outside one, measured). | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data, and a shared split-index file's modification time (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d, L2e |
+| 2 | A repository's author, its files written before the call; `review_change` under `--allow-repo` | static | what Git reads under the root for the selection; outside the root, Git read it: files the repository's configuration names (L2a), and before the look, files its first Git process reads through a link (L2b); a hard link under the root (L2c). The look covers the repository's own Git directories in every selection (it opens and lists the directories under them, an absorbed submodule's among them) and, before a working-tree read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the 67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long paths). Before any Git command that compares content, the directories on the way to every path the read compares are looked at by `lstat` (since C2.10): a symbolic link among them that resolves outside the roots, or does not resolve, refuses the read; Git opens `<directory>/.gitattributes` through such a link in every selection (0.11.1 read it, measured). A directory on the way that cannot be looked at (a path of 4,096 bytes or more by its absolute name among them) refuses the read as not looked at. With untracked files, a listed untracked symbolic link that resolves to a FIFO refuses the read; a listed path that is found to be a FIFO when its type is looked at also refuses: `git diff --no-index` reads either as a pipe (0.11.1 put the bytes a writer sent into an outside FIFO in an answer, measured). A FIFO already present in the work tree is not listed by Git and is absent from the answer; it is not opened. A link to anything else is shown as its own text, except a link to a directory, which is refused as before (since C2.10). A listed untracked entry whose type cannot be read refuses the read as not looked at. With untracked files, the directories Git's untracked listing probes, and the tracked directories on the way, are looked at for a `.git` first, and one that leads outside the roots (it, the Git directory it names, that directory's `commondir`, `objects`, `refs`) or does not resolve refuses the read, as does a nested Git directory whose `HEAD` is neither a regular file nor a link or whose `commondir` is not a regular file: Git's listing reads a nested repository's `HEAD` there (since C2.10; 0.11.1 read an outside one, measured). An unignored untracked directory whose metadata cannot be inspected can refuse the whole read. Ignore that directory, review tracked changes only, or restore the intended search permissions. | no program the repository's configuration defines; the user's protected filters run where its attributes choose them (row 9) | the index's cached stat data, and a shared split-index file's modification time (L2d) | the review; a refusal names the path as sent and a kind of directory; Git's own words are not repeated | the operator's roots | stated limits L2a, L2b, L2c, L2d, L2e |
 | 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
 | 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
 | 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
@@ -232,8 +232,9 @@ Stated limits by row:
   staged read can update the modification time of a shared split-index file (contents
   unchanged; measured on 0.11.1, the lane's base and this build).
 - **L2e** (row 2): a FIFO (or another file that blocks on open) at a `.gitattributes` or
-  `.gitignore` inside the repository holds a read until the 30-second Git limit and ends in the
-  time-out error; nothing outside the roots is read.
+  `.gitignore` inside the repository can hold a read until the 30-second Git limit when its
+  input does not arrive, and the read then ends in the time-out error; nothing outside the roots
+  is read.
 - **L3a** (row 3): a filter written into the repository's configuration after the server listed
   its filters runs (measured).
 - **L3b** (row 3): a checked path replaced by a link during a call is read, the answer naming the
@@ -1569,34 +1570,54 @@ says when it closed:
   opens no `.gitattributes` behind a link, where the diff and a listing that detects renames
   do), and every directory on the way to each, from the working tree's top, is looked at by
   `lstat`: a symbolic link that resolves outside the roots, or does not resolve, refuses the read
-  with one sentence naming the path as sent; a directory that cannot be looked at, or the time
-  limit, refuses it as not looked at. With untracked files each untracked path is looked at the
+  with one sentence naming the path as sent; a directory that cannot be looked at (a path of
+  4,096 bytes or more by its absolute name, where Git names it relative to the top, among them),
+  or the time limit, refuses it as not looked at. With untracked files each untracked path is looked at the
   same way. Git opens `<directory>/.gitattributes` through a link on the way to a path it
   compares, in every selection, also where the link is the working tree's and the path history's;
   0.11.1 read an outside file there (it changed labels, hunk sections and order) and a FIFO there
   held the read (lane C2.10, `a_link_on_the_way_to_a_compared_path_refuses_every_selection`).
-  With untracked files, an untracked entry that is a FIFO, or a symbolic link that resolves to
-  one, is refused before `git diff --no-index` is given it: Git 2.56.1 reads such a path as a pipe
-  (`diff-no-index.c`), and 0.11.1 put what a writer sent into a FIFO outside the roots in an
-  answer, as an added file (measured). A link to anything else (a regular file, a device, a
-  socket, nothing) is read by `readlink` and shown as a link
-  (`an_untracked_link_is_never_read_through`).
+  With untracked files, a listed untracked symbolic link that resolves to a FIFO refuses the
+  read; a listed path that is found to be a FIFO when its type is looked at also refuses: Git
+  2.56.1 reads such a path as a pipe (`diff-no-index.c`), and 0.11.1 put what a writer sent into
+  a FIFO outside the roots in an answer, as an added file (measured). A FIFO already present in
+  the work tree is not listed by Git and is absent from the answer; it is not opened. A link to
+  anything else (a regular file, a device, a socket, nothing) is read by `readlink` and shown as
+  its own text, except a link to a directory, which is refused as before
+  (`an_untracked_link_is_never_read_through`). A listed entry whose type cannot be read (its
+  `lstat`, or a link's `stat`, fails otherwise than by finding nothing there, as for a name of
+  4,096 bytes or more by its absolute path) refuses the read as not looked at
+  (`an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git`).
   With untracked files, `git ls-files --others` looks at the `.git` of every untracked directory
   it does not ignore as a nested repository, through a `.git` file or a link that leads outside
   the roots too (Git 2.56.1 `dir.c` `treat_directory`; no option turns it off): 0.11.1 read an
   outside `HEAD` that way, a FIFO there held the read, and the answer told whether the outside
   directory was a repository (measured). Before that listing, this server walks the directories
-  the listing walks, never through a link: a directory of a tracked path is entered, a gitlink is
-  not, and any other directory is asked of one `git check-ignore --no-index --stdin` (each path
-  written as `./<path>`, so a name beginning with `:` is not read as pathspec magic): an ignored
-  one is neither looked at nor entered, as the listing neither probes nor enters it; any other has
-  its `.git` looked at and refuses the read where it, the Git directory it names, that
-  directory's `commondir`, `objects` or `refs` lead outside the roots or do not resolve, or where
-  its `HEAD` is neither a regular file nor a link. Measured: the directories looked at are those
-  Git's listing probes, also with a 300,000-file ignored tree (one question) and a directory named
-  `:n`. A walk past 250,000 directories, the time limit, or a `check-ignore` that fails refuses the
+  Git's untracked listing probes, and the tracked directories on the way, never through a link: a
+  directory of a tracked path is entered, a gitlink is not, and any other directory is asked of
+  one `git check-ignore --no-index --stdin` (each path written as `./<path>`, so a name beginning
+  with `:` is not read as pathspec magic): an ignored one is neither looked at nor entered, as the
+  listing neither probes nor enters it; any other has its `.git` looked at and refuses the read
+  where it, the Git directory it names, that directory's `commondir`, `objects` or `refs` lead
+  outside the roots or do not resolve, where its `HEAD` is neither a regular file nor a link, or
+  where its `commondir` is not a regular file (a link to a file inside the same Git directory
+  among them, which Git reads and this server does not read through: "make it a regular file,
+  ignore that directory, or review without untracked files"). A nested `HEAD` is read as Git
+  2.56.1's `validate_headref` reads it, and whenever the server cannot establish that Git takes a
+  directory for a repository it enters it (entering is the safe direction: a directory entered is
+  looked at, one skipped is trusted to be skipped by Git too). Three measurements, each on its own
+  fixture: the directories looked at were those Git's listing probes on an ordinary tree, on one
+  with a 300,000-file ignored tree (which costs one question), and on one with a directory named
+  `:n`. A directory the walk cannot open passes only where Git, opening it by its relative name
+  as the same user, cannot either (it is gone, or its own permission denies the reading); any
+  other error, a walk that enters more than 250,000 directories (ignored ones are not entered and
+  are bounded by the time limit only), the time limit, or a `check-ignore` that fails refuses the
   read as not looked at (`an_untracked_nested_git_directory_that_leads_outside_is_refused`,
-  `what_the_look_at_nested_git_directories_lets_through_is_answered_as_before`).
+  `what_the_look_at_nested_git_directories_lets_through_is_answered_as_before`,
+  `a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either`,
+  `a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory`). An unignored
+  untracked directory whose metadata cannot be inspected can refuse the whole read. Ignore that
+  directory, review tracked changes only, or restore the intended search permissions.
   The roots are an operator decision: any client of that daemon or MCP server can
   read every change under them. DDF does not stage content or update refs during acquisition.
   Stated: Git can refresh cached stat data for a working-tree read (the index, when a tracked

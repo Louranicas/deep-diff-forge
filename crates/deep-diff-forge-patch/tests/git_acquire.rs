@@ -795,7 +795,7 @@ fn an_untracked_link_to_a_directory_is_refused_with_words() {
         refused.as_ref().err(),
         Some(&GitAcquireError::FileRefused {
             side: "untracked",
-            detail: "`dirlink` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)".to_owned(),
+            detail: "\"dirlink\" is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)".to_owned(),
         }),
         "an untracked link to a directory was not refused before Git ran, with its words"
     );
@@ -2052,7 +2052,7 @@ fn an_untracked_link_is_never_read_through() {
             Some(&GitAcquireError::FileRefused {
                 side: "untracked",
                 detail: format!(
-                    "`{name}` is a FIFO or a symbolic link to one, which `git diff --no-index` would read instead of reviewing it as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)"
+                    "\"{name}\" is a FIFO or a symbolic link to one, which `git diff --no-index` would read instead of reviewing it as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)"
                 ),
             }),
             "{form} {name}"
@@ -2176,9 +2176,15 @@ fn outside_repository(top: &Path, fifo_head: bool) -> PathBuf {
 /// two untracked directories down, in an untracked directory under a tracked one, and under a
 /// top-level name beginning with `:` (a name `git check-ignore` would read as pathspec magic, here
 /// beside an ignore rule that ignores the name without it); a nested Git directory whose `objects`
-/// is a link outside, whose `commondir` names an outside repository, or whose `HEAD` is a FIFO.
+/// is a link outside, whose `commondir` names an outside repository, or whose `HEAD` is a FIFO
+/// (`NestedEntry`, as a `commondir` that is a link inside the same Git directory: review of C2.10,
+/// Astra M1).
 /// Without untracked files none of them is looked at, and each is answered.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of layouts, each built in its row, then the same three reads asserted"
+)]
 fn an_untracked_nested_git_directory_that_leads_outside_is_refused() {
     let scratch = Scratch::new("c210-row3-refused");
     let base = std::fs::canonicalize(scratch.path()).unwrap();
@@ -2198,6 +2204,7 @@ fn an_untracked_nested_git_directory_that_leads_outside_is_refused() {
         "objects a link outside",
         "commondir outside",
         "HEAD a FIFO",
+        "commondir a link inside the Git directory",
     ]
     .into_iter()
     .enumerate()
@@ -2250,12 +2257,28 @@ fn an_untracked_nested_git_directory_that_leads_outside_is_refused() {
                 std::fs::remove_file(nested.join(".git/HEAD")).unwrap();
                 fifo(&nested.join(".git/HEAD"));
             }
+            "commondir a link inside the Git directory" => {
+                // (Astra's fixture, review of C2.10 M1: inside the roots, and Git reads it; this
+                // server does not read through a link there, and says so by its own sentence)
+                git_out(&nested, &["init", "-q"]);
+                std::fs::write(nested.join(".git/commondir.real"), ".\n").unwrap();
+                std::os::unix::fs::symlink("commondir.real", nested.join(".git/commondir"))
+                    .unwrap();
+            }
             _ => gitfile(&outside_repository(&top, false)),
         }
         std::fs::write(nested.join("f"), "nested\n").unwrap();
         let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
+        let expected = if matches!(
+            form,
+            "HEAD a FIFO" | "commondir a link inside the Git directory"
+        ) {
+            Indirection::NestedEntry
+        } else {
+            Indirection::Nested
+        };
         assert!(
-            matches!(answer, Ok(Err(Indirection::Nested))),
+            matches!(answer, Ok(Err(why)) if why == expected),
             "{form}: {:?}",
             answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
         );
@@ -2416,12 +2439,13 @@ fn what_the_look_at_nested_git_directories_lets_through_is_answered_as_before() 
     }
 }
 
-/// Register KI-305: an untracked path in an error's words is rendered safe and bounded (as
-/// `display_safe_bounded` renders it), not raw: the name is the repository's, and the words reach
-/// a terminal and, as a Git failure's message, a `review_change` answer. An untracked link to a
-/// directory whose name holds an escape sequence and a right-to-left override is refused with the
-/// name shown as `\x1b` and `\u{202e}`; a name over 1,024 bytes is cut with the count of bytes not
-/// shown.
+/// Register KI-305: an untracked path in an error's words is shown in lane ESC's quoted form
+/// (`deep_diff_forge_core::shown_name`), not raw: the name is the repository's, and the words
+/// reach a terminal and, as a Git failure's message, a `review_change` answer. An untracked link to
+/// a directory whose name holds an escape sequence and a right-to-left override is refused with
+/// the name shown as `\x1b` and `\u{202e}` between quotes; a name holding a quote and a backtick
+/// stays inside its quotes (round 1's backticks were closed by a backtick: review of C2.10, row
+/// 8); a long name is cut in its middle as ESC cuts it.
 #[test]
 fn an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded() {
     let fx = fixture("ki305");
@@ -2434,7 +2458,7 @@ fn an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded() {
         panic!("{refused:?}");
     };
     assert!(
-        detail.starts_with("`a\\x1b[31mb\\u{202e}c` is a symbolic link to a directory"),
+        detail.starts_with("\"a\\x1b[31mb\\u{202e}c\" is a symbolic link to a directory"),
         "{detail}"
     );
     std::fs::remove_file(fx.root.join(name)).unwrap();
@@ -2449,9 +2473,20 @@ fn an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded() {
     };
     assert!(
         detail.starts_with(&format!(
-            "`{}... [77 bytes omitted]` is a symbolic link",
-            &long[..1024]
-        )),
+            "{} is a symbolic link",
+            deep_diff_forge_core::shown_name(&long)
+        )) && detail.starts_with(&format!("\"{}…", &long[..60])),
+        "{detail}"
+    );
+    std::fs::remove_dir_all(fx.root.join("l".repeat(219))).unwrap();
+    let quoted = "x`\"y";
+    std::os::unix::fs::symlink(&outside, fx.root.join(quoted)).unwrap();
+    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
+    let Err(GitAcquireError::FileRefused { detail, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        detail.starts_with("\"x`\\\"y\" is a symbolic link to a directory"),
         "{detail}"
     );
 }
@@ -2544,6 +2579,23 @@ fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
     let within = |dir: &Path| dir.starts_with(&root);
     let without = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(false), &within);
     assert!(matches!(without, Ok(Ok(_))), "{without:?}");
+    // a link's `stat` that fails otherwise than by finding nothing there (its target under a
+    // directory this process cannot search: EACCES) refuses the same way (ruling row 1)
+    let top = top.join("stat");
+    let r = c210_repo(&top, &["d/f"]);
+    let private = top.join("outside/private");
+    std::fs::create_dir_all(&private).unwrap();
+    fifo(&private.join("fifo"));
+    std::os::unix::fs::symlink(private.join("fifo"), r.join("q")).unwrap();
+    chmod(&private, 0o000);
+    let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
+    chmod(&private, 0o755);
+    assert!(
+        matches!(answer, Ok(Err(Indirection::UntrackedUnlooked))),
+        "stat: {:?}",
+        answer.map(|a| a.map(|a| a.diff().changes().len()))
+    );
+    assert!(took < std::time::Duration::from_secs(4), "stat: {took:?}");
 }
 
 /// Review of C2.10, F2 (medium; reproduced on the base and on round 1's build, red first by the
@@ -2655,6 +2707,12 @@ fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
         ),
         ("a link into refs/", Vec::new()),
         ("a link elsewhere", Vec::new()),
+        // (review of C2.10, ruling row 4: each pass of the look on an error, held)
+        ("no HEAD", Vec::new()),
+        ("HEAD unreadable", b"ref: refs/heads/main\n".to_vec()),
+        ("no objects", b"ref: refs/heads/main\n".to_vec()),
+        ("objects not searchable", b"ref: refs/heads/main\n".to_vec()),
+        ("a .git file naming a regular file", Vec::new()),
     ];
     for (n, (form, head)) in forms.into_iter().enumerate() {
         let top = base.join(format!("m{n}"));
@@ -2672,7 +2730,23 @@ fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
             "a link elsewhere" => {
                 std::os::unix::fs::symlink("elsewhere", d.join(".git/HEAD")).unwrap();
             }
+            "no HEAD" => {}
+            "a .git file naming a regular file" => {
+                std::fs::remove_dir_all(d.join(".git")).unwrap();
+                std::fs::write(d.join("plain"), "x\n").unwrap();
+                std::fs::write(
+                    d.join(".git"),
+                    format!("gitdir: {}\n", d.join("plain").display()),
+                )
+                .unwrap();
+            }
             _ => std::fs::write(d.join(".git/HEAD"), &head).unwrap(),
+        }
+        match form {
+            "HEAD unreadable" => chmod(&d.join(".git/HEAD"), 0o000),
+            "no objects" => std::fs::remove_dir(d.join(".git/objects")).unwrap(),
+            "objects not searchable" => chmod(&d.join(".git/objects"), 0o644),
+            _ => {}
         }
         std::fs::create_dir_all(d.join("E")).unwrap();
         std::fs::write(d.join("E/.git"), format!("gitdir: {}\n", outside.display())).unwrap();
@@ -2684,6 +2758,11 @@ fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
             ..options(true)
         };
         let (answer, _) = within_untracked(&r, &top.join("root"), &opts);
+        match form {
+            "HEAD unreadable" => chmod(&d.join(".git/HEAD"), 0o644),
+            "objects not searchable" => chmod(&d.join(".git/objects"), 0o755),
+            _ => {}
+        }
         if git_took_a_repository {
             let acq = answer
                 .unwrap_or_else(|e| panic!("{form}: {e}"))
@@ -2702,5 +2781,147 @@ fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
                 answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
             );
         }
+    }
+}
+
+/// Review of C2.10, ruling row 4: every look of this lane gets a member whose names are past the
+/// system's bound by their absolute path while Git's relative names are not (each look joins the
+/// name to the top; Git names it from the top), and that error refuses as not looked at:
+/// - the look on the way (`OnTheWay`): a tracked file under a directory of 4,100 bytes by its
+///   absolute name, changed, staged and committed: `WayUnlooked` in every selection;
+/// - the look at an untracked entry (`capture_untracked`): F1's member,
+///   `an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git`;
+/// - the walk's `read_dir`: F2's member,
+///   `a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either`;
+/// - the walk's look at a `.git` (`nested_git_dir`): an untracked directory of 4,092 bytes whose
+///   `.git` (4,097) its `lstat` cannot reach: `NestedUnlooked`.
+#[test]
+fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
+    let scratch = Scratch::new("c210-r2-toolong");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = |untracked: bool| GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(untracked)
+    };
+    let in_r = |r: &Path, script: &str, rel: &str| {
+        let made = Command::new("sh")
+            .args(["-c", script, "sh", rel])
+            .current_dir(r)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{script}");
+    };
+    // the look on the way
+    let top = base.join("way");
+    let r = c210_repo(&top, &["f"]);
+    let w = long_dir(&r, 4100, 'w');
+    in_r(&r, "printf 'one\\n' > \"$1/x\"", &w);
+    git_out(&r, &["add", "-A"]);
+    git_out(&r, &["commit", "-qm", "x"]);
+    in_r(&r, "printf 'two\\n' > \"$1/x\"", &w);
+    git_out(&r, &["add", "-A"]);
+    git_out(&r, &["commit", "-qm", "x2"]);
+    in_r(&r, "printf 'three\\n' > \"$1/x\"", &w);
+    git_out(&r, &["add", "-A"]);
+    in_r(&r, "printf 'four\\n' > \"$1/x\"", &w);
+    for (read, selection, untracked) in c210_reads() {
+        let answer = read_within(&r, &top.join("root"), &selection, untracked);
+        assert!(
+            matches!(answer, Ok(Err(Indirection::WayUnlooked))),
+            "way, {read}: {:?}",
+            answer.map(|a| a.map(|a| a.diff().changes().len()))
+        );
+    }
+    // the look at a nested `.git`
+    let top = base.join("nested");
+    let r = c210_repo(&top, &["f"]);
+    let n = long_dir(&r, 4092, 'n');
+    in_r(
+        &r,
+        "printf 'gitdir: /nonexistent-c210\\n' > \"$1/.git\"",
+        &n,
+    );
+    let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
+    assert!(
+        matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
+        "nested: {:?}",
+        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+    );
+    assert!(took < std::time::Duration::from_secs(4), "nested: {took:?}");
+    // an unexpected error of the look inside a nested Git directory: its `HEAD` cannot be looked
+    // at (the Git directory readable, not searchable); Git's `access` of `objects` fails too and
+    // it enters the directory, so this is one of the over-refusals the round states ("an unignored
+    // untracked directory whose metadata cannot be inspected can refuse the whole read")
+    let top = base.join("unsearchable");
+    let r = c210_repo(&top, &["f"]);
+    std::fs::create_dir_all(r.join("D/.git/objects")).unwrap();
+    std::fs::create_dir_all(r.join("D/.git/refs")).unwrap();
+    std::fs::write(r.join("D/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    chmod(&r.join("D/.git"), 0o644);
+    let (answer, _) = within_untracked(&r, &top.join("root"), &quick(true));
+    chmod(&r.join("D/.git"), 0o755);
+    assert!(
+        matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
+        "unsearchable: {:?}",
+        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+    );
+}
+
+/// Review of C2.10, ruling rows 5 and 7, what the round states rather than changes:
+/// - a FIFO already present in the working tree is not listed by Git (`git ls-files --others`
+///   lists no FIFO): the read with untracked files is answered without it, nothing opened (no
+///   writer: a read that opened it would wait for the 5 s limit), and it is not among the omitted
+///   entries either: it is absent from the answer without a word (Vesper L1; a register row);
+/// - an untracked directory whose metadata this process cannot inspect (mode 000) refuses the
+///   whole read with untracked files (`NestedUnlooked`, Astra M2), and each of the three
+///   remedies the sentence names answers it: ignoring that directory, reviewing without
+///   untracked files, restoring its search permission.
+#[test]
+fn a_fifo_already_present_is_absent_and_an_unsearchable_untracked_directory_refuses() {
+    let scratch = Scratch::new("c210-r2-stated");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = |untracked: bool| GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(untracked)
+    };
+    let top = base.join("fifo");
+    let r = c210_repo(&top, &["d/f"]);
+    fifo(&r.join("pipe"));
+    let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
+    let acq = answer
+        .unwrap_or_else(|e| panic!("fifo: {e}"))
+        .unwrap_or_else(|why| panic!("fifo: refused {why:?}"));
+    assert!(took < std::time::Duration::from_secs(4), "fifo: {took:?}");
+    assert!(acq.omitted_untracked().is_empty(), "fifo");
+    assert!(
+        acq.diff()
+            .changes()
+            .iter()
+            .all(|c| c.review_path().map(GitPath::as_bytes) != Some(b"pipe".as_slice())),
+        "fifo: the FIFO is in the answer"
+    );
+    let top = base.join("private");
+    let r = c210_repo(&top, &["d/f"]);
+    std::fs::create_dir_all(r.join("private")).unwrap();
+    std::fs::write(r.join("private/f"), "p\n").unwrap();
+    chmod(&r.join("private"), 0o000);
+    let (refused, _) = within_untracked(&r, &top.join("root"), &quick(true));
+    let without = read_within(&r, &top.join("root"), &GitSelection::WorkingTree, false);
+    std::fs::write(r.join(".gitignore"), "private/\n").unwrap();
+    let (ignored, _) = within_untracked(&r, &top.join("root"), &quick(true));
+    std::fs::remove_file(r.join(".gitignore")).unwrap();
+    chmod(&r.join("private"), 0o755);
+    let (restored, _) = within_untracked(&r, &top.join("root"), &quick(true));
+    assert!(
+        matches!(refused, Ok(Err(Indirection::NestedUnlooked))),
+        "private: {:?}",
+        refused.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+    );
+    for (remedy, answer) in [
+        ("without untracked files", without),
+        ("ignored", ignored),
+        ("restored", restored),
+    ] {
+        assert!(matches!(answer, Ok(Ok(_))), "private, {remedy}: {answer:?}");
     }
 }
