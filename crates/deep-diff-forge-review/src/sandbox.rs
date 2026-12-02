@@ -1434,6 +1434,28 @@ mod tests {
         );
     }
 
+    /// A STATED LIMIT of KI-307 (open; lane CN ruling 3, row 1): a configuration's `volumes` entry at
+    /// one of Podman's own file points whose source path ends as Podman's own does
+    /// (`…/userdata/<name>`) passes both rules, on a host device as here (measured on Podman 6.2.1
+    /// at `/etc/passwd`, `/etc/hostname` and `/run/secrets`). The day it is refused this test fails
+    /// and says so.
+    #[test]
+    fn stated_limit_ki307_a_volume_ending_as_podmans_own_file_passes() {
+        use super::judge_mounts;
+        let host = ["0:9", "0:31", "0:38", "0:92", "0:28"].map(str::to_owned);
+        let own = "1870 2507 0:92 /containers/overlay-containers/c0ffee/userdata/hostname /etc/hostname ro - tmpfs tmpfs rw";
+        let hostile = "1870 2507 0:28 /ddf-cn/userdata/hostname /etc/hostname ro - tmpfs tmpfs rw";
+        assert_eq!(MOUNTINFO.matches(own).count(), 1);
+        let table = format!(
+            "==> /proc/self/mountinfo <==\n{}",
+            MOUNTINFO.replace(own, hostile)
+        );
+        assert!(
+            judge_mounts(&table, &host).is_ok(),
+            "KI-307's stated limit no longer holds: a volume ending as Podman's own file is refused now; close KI-307 and cut this test"
+        );
+    }
+
     /// Lane CN closing, row 4: a short first line the CLI shows whole ("error: " and it within 200
     /// bytes), then each mount point on a line of its own, at most ten, the rest counted.
     #[test]

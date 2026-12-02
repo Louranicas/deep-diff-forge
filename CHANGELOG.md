@@ -451,17 +451,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   descriptors it was started with when it holds any (one more process while they run).
 - A gate refuses when the rootless probe container (started from the same arguments as every
   gate, `--init` and `--image-volume=ignore` included) holds a mount Podman itself does not make,
-  or a mount on a device of the controller's own mount table that Podman does not back from the
-  host: an operator's `volumes`, `mounts` or `devices` entry, a host `/dev/shm`, `/tmp` or `/sys`
-  where Podman mounts its own, or a mount another Podman release makes (the set is measured on
-  Podman 6.2.1 on Fedora and Podman 5.7.0 on CI's Ubuntu runner; on any other release the two rules
-  still apply). The refusal's first line says where to look; each mount point follows on a
-  line of its own (up to ten, then "and N more"). The init program is recorded, not verified.
+  or a host-backed mount at a point where Podman backs none: an operator's `volumes`, `mounts` or
+  `devices` entry, a host `/dev/shm`, `/tmp` or `/sys` where Podman mounts its own, or a mount
+  another Podman release makes (the set is measured on Podman 6.2.1 on Fedora and Podman 5.7.0 on
+  CI's Ubuntu runner; on any other release the two rules still apply). Not refused (KI-307, open):
+  a configuration's `volumes` entry at one of Podman's six own file points (`/etc/passwd`,
+  `/etc/group`, `/etc/hostname`, `/etc/hosts`, `/run/.containerenv`, `/run/secrets`) whose
+  source path ends as Podman's own does (`…/userdata/<name>`). On a mount-list refusal the CLI
+  prints up to ten mount entries, one per line, then "and N more" if needed, followed by the
+  error and where to look. The init program is recorded, not verified. The configuration can
+  change in the seconds between the probe and the gate.
 - A model label holding `[` or `]` is no longer an identity: `export-tuicr` writes `unknown` as
   the note's model and author (0.11.1 wrote the label).
 - The antipatterns gate also fails a nested `.clippy.toml` or `clippy.toml` even when it holds only
   comments, and a Rust source that is not UTF-8 (0.11.1 passed both); a member listed as `.`
-  is the root package (0.11.1's checker crashed).
+  is the root package (0.11.1's checker crashed). An exclusion resolving outside the snapshot now
+  fails the checker, even when it excludes no declared member. Remove it or name an in-snapshot
+  path.
 - A controller ended by a signal after re-starting itself makes the command exit 128 plus that
   signal; `DDF_COUNCIL_RESTARTED_BY` set in the caller's environment is refused ("unset it").
 ### The review cockpit tells what the other surfaces tell (lane TUI)
