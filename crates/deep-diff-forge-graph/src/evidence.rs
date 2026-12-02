@@ -5231,7 +5231,11 @@ mod tests {
             format!("{}{}{}.", "AS", "IA", "QZ27".repeat(4)),
             format!("{}{}{}.", "np", "m_", "aZ09".repeat(9)),
         ];
-        ATOMS.iter().map(|atom| (*atom).to_owned()).chain(exact).collect()
+        ATOMS
+            .iter()
+            .map(|atom| (*atom).to_owned())
+            .chain(exact)
+            .collect()
     }
 
     /// KI-321 (0.11.2): the six forms are added beside release 0.11.1's set, which is not
