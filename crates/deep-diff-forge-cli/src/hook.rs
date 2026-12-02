@@ -1580,12 +1580,12 @@ pub(crate) fn stop_judged(
     match judged(exit, verdict, said, sealed) {
         Judged::Unjudged { reason, .. } if exit == Some(7) => Judged::Fail {
             rules: Vec::new(),
-            said: vec![
-                format!("exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: {reason}")
-                    .chars()
-                    .take(SAID_CHARS)
-                    .collect(),
-            ],
+            said: vec![end_cut(
+                &format!(
+                    "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: {reason}"
+                ),
+                SAID_CHARS,
+            )],
         },
         Judged::Hold { rules, said } if rules.is_empty() => match version_gap(verdict) {
             Some(gap) => gap,
@@ -2799,10 +2799,8 @@ fn within(text: &mut String, cap: usize, mark: &str) {
         return;
     }
     let keep = cap.saturating_sub(mark.chars().count() + 1);
-    let end = text
-        .char_indices()
-        .nth(keep)
-        .map_or(text.len(), |(at, _)| at);
+    // (never inside a shown path or an escape: lane ESC, closing)
+    let end = end_cut(text, keep).len();
     text.truncate(end);
     // back to the end of the last whole line, unless that loses most of what is kept
     match text.rfind('\n') {
@@ -2970,7 +2968,8 @@ pub(crate) fn stop_output_with(decision: &StopDecision, note: Option<&str>) -> O
         if note.chars().count() <= room {
             note.to_owned()
         } else {
-            let cut: String = note.chars().take(room).collect();
+            // (a note can hold shown paths: lane ESC, closing, ESC-CL-6)
+            let cut = end_cut(note, room);
             format!("{cut}…\n(More was said beside the verdict than this message holds.)")
         }
     };
@@ -5121,6 +5120,74 @@ mod tests {
         }
         assert_eq!(end_cut(&text, open + path.len()), format!("before {path}"));
         assert_eq!(end_cut(&text, text.len()), text);
+    }
+
+    /// Lane ESC, closing (rule 2's exit list): every plain cut of text left in the production
+    /// code of the files that print hook, check and doctor text is one the hand-back's table
+    /// reads as cutting text that holds no shown path (ids, the judge's and the policy's words,
+    /// schema text, rule names kept in state; a cut after [`end_cut`] in `within` and
+    /// `counted_name`). A new `.chars().take(…)` or `.truncate(…)` with another bound fails here
+    /// until it is read and listed, or goes through [`end_cut`]. (A new cut with a listed bound
+    /// is not caught: the list is of bounds, not of sites.)
+    #[test]
+    fn every_plain_cut_of_text_is_one_read_as_holding_no_shown_path() {
+        const TAKE: [&str; 12] = [
+            "7",
+            "12",
+            "120",
+            "SAID_CHARS",
+            "SCHEMA_SHOWN",
+            "hook::SCHEMA_SHOWN",
+            "RULE_NAMES-13",
+            "SAID_NAMED",
+            "SAID_BRIEF",
+            "JUDGE_WORDS-1",
+            "most",
+            "RULE_NAME_KEPT",
+        ];
+        const TRUNCATE: [&str; 7] = [
+            "detail.trim_end().len()",
+            "SAID_KEPT",
+            "end",
+            "line+1",
+            "count",
+            "at",
+            "false",
+        ];
+        for (file, text) in [
+            ("hook.rs", include_str!("hook.rs")),
+            ("hook_run.rs", include_str!("hook_run.rs")),
+            ("agent_check.rs", include_str!("agent_check.rs")),
+            ("agent.rs", include_str!("agent.rs")),
+            ("policy_record.rs", include_str!("policy_record.rs")),
+            ("policy_accept.rs", include_str!("policy_accept.rs")),
+            ("fail_on.rs", include_str!("fail_on.rs")),
+            ("ledger.rs", include_str!("ledger.rs")),
+        ] {
+            let production = text.split(concat!("\nmod ", "tests {")).next().unwrap();
+            let compact: String = production.split_whitespace().collect();
+            for (cut, allowed) in [
+                (concat!(".chars()", ".take("), &TAKE[..]),
+                (concat!(".trunc", "ate("), &TRUNCATE[..]),
+            ] {
+                for (at, _) in compact.match_indices(cut) {
+                    let rest = &compact[at + cut.len()..];
+                    let mut depth = 1;
+                    let end = rest
+                        .char_indices()
+                        .find(|&(_, c)| {
+                            depth += i32::from(c == '(') - i32::from(c == ')');
+                            depth == 0
+                        })
+                        .map_or(rest.len(), |(end, _)| end);
+                    let bound = &rest[..end];
+                    assert!(
+                        allowed.contains(&bound),
+                        "{file}: a plain cut `{cut}{bound})` that no table reads: it must go through end_cut or be read and listed"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

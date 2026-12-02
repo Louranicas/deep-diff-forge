@@ -5681,7 +5681,13 @@ fn two_policies_said(words: &Halves) -> Option<String> {
 /// [`hook::ONE_OF_TWO`]. (T8 said "judged under two policies" here: ruling 5, F-O1, and the
 /// implementation review of L1b, F3.)
 fn no_verdict_said(other: Option<&str>, reason: &str) -> String {
-    let reason: String = reason.chars().take(NO_VERDICT_CHARS).collect();
+    // (the reason holds shown paths, such as the policy names of the two halves: its end cut
+    // never splits one; lane ESC, closing, ESC-CL-6)
+    let reason = if reason.chars().count() > NO_VERDICT_CHARS {
+        format!("{}…", hook::end_cut(reason, NO_VERDICT_CHARS - 1))
+    } else {
+        reason.to_owned()
+    };
     match other {
         Some(other) => format!(
             "{}under {other} it got no verdict: {reason}",
@@ -9906,9 +9912,13 @@ fn counted_name(name: &str) -> String {
         .rfind(" (a failure stands")
         .map_or("", |at| &name[at..]);
     let room = NOTE_NAME.saturating_sub(said.chars().count() + 1);
-    let mut head: String = chars[..room].iter().collect();
-    if chars.get(room).is_some_and(|&c| c != ' ')
-        && let Some(at) = head.rfind(' ')
+    // (never inside a shown path or an escape, and back to a word's end only after the last
+    // quote: lane ESC, closing)
+    let mut head = hook::end_cut(name, room);
+    if name[head.len()..].chars().next().is_some_and(|c| c != ' ')
+        && let Some(at) = head
+            .rfind(' ')
+            .filter(|&at| head.rfind('"').is_none_or(|quote| at > quote))
     {
         head.truncate(at);
     }
