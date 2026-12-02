@@ -7912,6 +7912,19 @@ fn counted(count: (usize, usize), stands: bool) -> (usize, usize) {
     (count.0 + 1, count.1 + usize::from(stands))
 }
 
+/// How many of the listed other working trees a stop looks at ([`Looks`]): those that are
+/// usable (a working tree still), [`OTHER_TREES`] at most. Each of them is a turn of the
+/// looking time; one tree too few gave a tree that hangs all six seconds (eighth independent
+/// review of the hooks, HR8-L-2), one too many left the last tree without the rest (review of
+/// lane `QA2d`, QA2D-CL-1: the count had no test of its own).
+fn to_look(usable: impl IntoIterator<Item = bool>) -> usize {
+    usable
+        .into_iter()
+        .filter(|usable| *usable)
+        .count()
+        .min(OTHER_TREES)
+}
+
 /// The turns of the looks at the other working trees ([`other_trees`]), with no clock: what
 /// is left of the looking time is given at each turn. `to_look` trees are still to be looked
 /// at, this one included; `late` counts the trees not looked at for lack of time
@@ -8124,13 +8137,7 @@ fn other_trees(
         }
     };
     let others = listed_others(&trees, judged, (&place.common, linked, unlisted), blocked);
-    let mut looks = Looks::new(
-        others
-            .iter()
-            .filter(|(tree, _, _, _)| tree.usable)
-            .count()
-            .min(OTHER_TREES),
-    );
+    let mut looks = Looks::new(to_look(others.iter().map(|(tree, _, _, _)| tree.usable)));
     // (how many trees, in how many of them a failure stands)
     let (mut looked_at, mut beyond) = (0_usize, (0_usize, 0_usize));
     for (tree, id, stands, olds) in others {
@@ -17778,6 +17785,23 @@ mod tests {
         let mut looks = Looks::new(1);
         assert_eq!(looks.turn(micros(375_000), true), Some(micros(375_000)));
         assert_eq!(looks.late, (0, 0));
+    }
+
+    /// Review of lane `QA2d`, QA2D-CL-1: the trees a stop looks at, of those it lists: the usable
+    /// ones, sixteen at most (`Looks::new(1)` or `max` for `min` here went through every other
+    /// test).
+    #[test]
+    fn the_looks_are_one_turn_for_each_usable_tree_sixteen_at_most() {
+        assert_eq!(to_look([true; 6]), 6);
+        assert_eq!(
+            to_look([true, false, true, false, true, true, true, true]),
+            6
+        );
+        assert_eq!(to_look([false; 3]), 0);
+        assert_eq!(to_look(std::iter::empty()), 0);
+        assert_eq!(to_look([true; 20]), OTHER_TREES);
+        assert_eq!(OTHER_TREES, 16);
+        assert_eq!(to_look(std::iter::repeat_n(true, 16).chain([false; 4])), 16);
     }
 
     /// Lane `QA2d` of 0.11.2 (KI-148): a share of exactly [`LOOK_SHARE`] is looked at, and one
