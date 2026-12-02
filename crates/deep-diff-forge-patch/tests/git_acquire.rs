@@ -2065,7 +2065,15 @@ fn an_untracked_link_is_never_read_through() {
         let without = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(false), &within);
         assert!(matches!(without, Ok(Ok(_))), "{form} {name}: {without:?}");
     }
-    for form in ["device", "socket", "nothing", "file", "staged fifo"] {
+    for form in [
+        "device",
+        "socket",
+        "nothing",
+        "a file as a component",
+        "a loop",
+        "file",
+        "staged fifo",
+    ] {
         let top = base.join(format!("answered-{}", form.replace(' ', "-")));
         // (a socket's path must be shorter than the system's `sun_path`, 108 bytes on Linux: under
         // a long temporary directory, as the local gate's, the socket member is not made; the
@@ -2083,6 +2091,15 @@ fn an_untracked_link_is_never_read_through() {
                 at
             }
             "nothing" => top.join("outside/absent"),
+            // (the `stat` of these fails, ENOTDIR and ELOOP: nothing stands where they lead, as
+            // for a dangling link; Git's `stat` gets the same and reads the link's text: review
+            // of C2.10, F1, the passes on an error)
+            "a file as a component" => {
+                let at = top.join("outside/plain");
+                std::fs::write(&at, "plain\n").unwrap();
+                at.join("x")
+            }
+            "a loop" => r.join("q"),
             "file" => {
                 let at = top.join("outside/x");
                 std::fs::write(&at, "OUTSIDE_FILE_C210\n").unwrap();
@@ -2437,4 +2454,94 @@ fn an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded() {
         )),
         "{detail}"
     );
+}
+
+/// A directory of the repository `r` whose absolute path is `abs` bytes long, made by `mkdir -p`
+/// run in `r` (its relative name is shorter than the system's bound on a path, as Git names it):
+/// components of at most 200 bytes of `letter`. Returns its relative name.
+fn long_dir(r: &Path, abs: usize, letter: char) -> String {
+    let want = abs - r.as_os_str().len() - 1;
+    let (mut parts, mut total) = (Vec::new(), 0);
+    while total < want {
+        let sep = usize::from(!parts.is_empty());
+        let mut n = (want - total - sep).min(200);
+        // (no last piece of a byte or two, which would leave an empty component)
+        if (1..3).contains(&(want - total - sep - n)) {
+            n -= 3;
+        }
+        parts.push(letter.to_string().repeat(n));
+        total += n + sep;
+    }
+    let rel = parts.join("/");
+    let made = Command::new("mkdir")
+        .args(["-p", &rel])
+        .current_dir(r)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    rel
+}
+
+/// `ln -s target name`, run in `dir` (`name` relative, so a long one is made).
+fn link_in(dir: &Path, target: &Path, name: &str) {
+    let made = Command::new("ln")
+        .arg("-s")
+        .arg(target)
+        .arg(name)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+/// Review of C2.10, F1 (high; reproduced on the base and on round 1's build: an outside FIFO's
+/// bytes in the answer): an untracked symbolic link whose absolute name is 4,096 bytes or more,
+/// while Git's relative name is shorter, to a FIFO outside the roots. Round 1's `lstat` of the
+/// absolute name failed (ENAMETOOLONG), the entry passed to `git diff --no-index`, which read the
+/// FIFO through the link. Now an `lstat` or a link's `stat` that fails otherwise than by finding
+/// nothing there refuses the read as not looked at (`UntrackedUnlooked`; the command line names
+/// the entry): the FIFO has no writer, and a read that opened it would wait for the 5 s limit
+/// given here. Without untracked files the read is answered.
+#[test]
+fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
+    let scratch = Scratch::new("c210-r2-f1");
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    let r = c210_repo(&top, &["d/f"]);
+    let d = long_dir(&r, 4090, 'd');
+    std::fs::write(r.join(&d).join("f"), "f\n").unwrap();
+    git_out(&r, &["add", "-A"]);
+    git_out(&r, &["commit", "-qm", "long"]);
+    fifo(&top.join("outside/fifo"));
+    link_in(&r.join(&d), &top.join("outside/fifo"), "LLLLLLLLLL");
+    assert!(
+        r.join(&d).join("LLLLLLLLLL").as_os_str().len() >= 4096,
+        "(control) the link's absolute name is not past the bound"
+    );
+    let quick = |untracked: bool| GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(untracked)
+    };
+    let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
+    assert!(
+        matches!(answer, Ok(Err(Indirection::UntrackedUnlooked))),
+        "{:?}",
+        answer.map(|a| a.map(|a| a.diff().changes().len()))
+    );
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    let words = acquire_git(&r, &GitSelection::WorkingTree, &quick(true));
+    match words {
+        Err(GitAcquireError::FileRefused { side, detail }) => {
+            assert_eq!(side, "untracked");
+            assert!(
+                detail.starts_with('"') && detail.contains("could not be looked at"),
+                "{detail}"
+            );
+        }
+        other => panic!("{:?}", other.map(|a| a.diff().changes().len())),
+    }
+    let dirs = repository_dirs(&r, &quick(false)).unwrap();
+    let root = top.join("root");
+    let within = |dir: &Path| dir.starts_with(&root);
+    let without = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(false), &within);
+    assert!(matches!(without, Ok(Ok(_))), "{without:?}");
 }

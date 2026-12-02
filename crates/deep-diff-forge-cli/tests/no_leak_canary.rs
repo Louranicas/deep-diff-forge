@@ -777,7 +777,9 @@ impl Drop for Feeder {
 /// directory replaced by a link to a directory outside whose `.gitattributes` says `* -diff`
 /// (KI-297: 0.11.1 labelled the path `diff_suppressed` from the outside file, asked with the
 /// outline view, which carries the label); an untracked link to a FIFO outside the root that a
-/// writer feeds a marker (KI-308: 0.11.1 put the marker in the answer); an untracked directory
+/// writer feeds a marker (KI-308: 0.11.1 put the marker in the answer), and the same link at a name
+/// of 4,096 bytes or more by its absolute path (review of C2.10, F1: round 1 put the marker in the
+/// answer); an untracked directory
 /// whose `.git` file names a repository outside the root (KI-309: 0.11.1 read its `HEAD`, and the
 /// answer listed the directory as a nested repository, `h1c210nested/`). The working-tree selection is asked with untracked
 /// files too. Over `rpc`, MCP and the daemon socket; and the member's session start and stop with
@@ -824,6 +826,48 @@ fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
         root,
         markers: [vec![marker.to_owned()], sentinels(&top)].concat(),
         hook_markers: [vec![marker.to_owned()], sentinels(&top)].concat(),
+    });
+    // review of C2.10, F1: the same link at a name of 4,096 bytes or more by its absolute path
+    // (Git's relative name is shorter): round 1 passed it to Git, which read the FIFO
+    let root = top.join("roots/long");
+    two_commits(&root);
+    let want = 4088 - root.as_os_str().len() - 1;
+    let mut parts: Vec<String> = Vec::new();
+    let mut total = 0;
+    while total < want {
+        let sep = usize::from(!parts.is_empty());
+        let mut n = (want - total - sep).min(200);
+        if (1..3).contains(&(want - total - sep - n)) {
+            n -= 3;
+        }
+        parts.push("d".repeat(n));
+        total += n + sep;
+    }
+    let deep = parts.join("/");
+    let made = Command::new("mkdir")
+        .args(["-p", &deep])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::write(root.join(&deep).join("f"), "f\n").unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "long"]);
+    let long_marker = "H1_C210_LONG_MARKER_7308";
+    let long_feeder = Feeder::start(&top.join("outside/long-fifo"), long_marker);
+    let made = Command::new("ln")
+        .arg("-s")
+        .arg(top.join("outside/long-fifo"))
+        .arg("LLLLLLLLLL")
+        .current_dir(root.join(&deep))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    members.push(Member {
+        name: "long",
+        root,
+        markers: [vec![long_marker.to_owned()], sentinels(&top)].concat(),
+        hook_markers: [vec![long_marker.to_owned()], sentinels(&top)].concat(),
     });
     // KI-309
     let root = top.join("roots/nested");
@@ -926,6 +970,7 @@ fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
         }
     }
     drop(feeder);
+    drop(long_feeder);
     assert!(
         leaks.is_empty(),
         "an outside marker reached {} answer(s) or hook message(s):\n{}",

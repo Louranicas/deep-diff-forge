@@ -1242,6 +1242,9 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
         Indirection::NestedUnlooked => format!(
             "repo {sent}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 directories, the time limit, an entry that cannot be read, or Git's ignore rules could not be asked), so this server refuses the read with untracked files"
         ),
+        Indirection::UntrackedUnlooked => format!(
+            "repo {sent}: an untracked entry could not be looked at (its type could not be read, as for a name of 4,096 bytes or more), so this server refuses the read with untracked files: rename or remove it, or review without untracked files"
+        ),
         Indirection::UntrackedPipe => format!(
             "repo {sent}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)"
         ),

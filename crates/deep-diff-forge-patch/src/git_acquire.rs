@@ -817,6 +817,11 @@ pub enum Indirection {
     /// one: `git diff --no-index` reads it as a pipe instead of reviewing the link as a link
     /// ([`acquire_within`], lane C2.10 of 0.11.2, KI-308).
     UntrackedPipe,
+    /// With untracked files, a listed untracked entry could not be looked at: its `lstat`, or a
+    /// link's `stat`, failed otherwise than by finding nothing there (a name of 4,096 bytes or
+    /// more by its absolute path among them), so it is not given to Git ([`acquire_within`],
+    /// review of C2.10, F1).
+    UntrackedUnlooked,
     /// With untracked files, an untracked directory Git's listing looks into holds a `.git` that
     /// leads outside what the caller allows or does not resolve, or a Git directory whose `HEAD`
     /// Git would open is not a regular file ([`acquire_within`], lane C2.10 of 0.11.2, KI-309).
@@ -2505,6 +2510,38 @@ pub fn diff_files(
     Ok(done.stdout)
 }
 
+/// What an untracked entry the look could not look at gives (review of C2.10, F1): with
+/// [`acquire_within`]'s look ([`Indirection::UntrackedUnlooked`]), else the command line's words,
+/// naming the entry in the quoted form of [`deep_diff_forge_core::shown_name`].
+fn untracked_unlooked(
+    looked: bool,
+    path: &GitPath,
+    error: &std::io::Error,
+) -> Result<Result<Vec<GitPath>, Indirection>, GitAcquireError> {
+    if looked {
+        return Ok(Err(Indirection::UntrackedUnlooked));
+    }
+    Err(GitAcquireError::FileRefused {
+        side: "untracked",
+        detail: format!(
+            "{} could not be looked at ({}), so it is not given to Git: rename or remove it, or review without untracked files",
+            deep_diff_forge_core::shown_name(&path.display_lossy()),
+            error.kind()
+        ),
+    })
+}
+
+/// Whether the `stat` of a symbolic link failed because nothing stands where it leads: no
+/// entry, a component of its target that is not a directory, or a loop of links (`ELOOP`).
+fn link_to_nothing(error: &std::io::Error) -> bool {
+    /// `ELOOP`: 40 on Linux, 62 on the BSDs and macOS.
+    const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(ELOOP)
+}
+
 /// An untracked path as an error's words show it (register KI-305): rendered safe for a terminal
 /// and a reader (control characters, bidirectional and invisible characters escaped, as
 /// `deep_diff_forge_core::display_safe` renders them) and bounded to 1,024 bytes: the name is the
@@ -2563,14 +2600,30 @@ fn capture_untracked(
         let file = os_arg(&path)?;
         let entry = runner.cwd.join(&file);
         // What the entry is, looked at once: its own type by `lstat` and, for a link, its target's
-        // by `stat`, which opens nothing.
-        let own = std::fs::symlink_metadata(&entry)
-            .ok()
-            .map(|found| found.file_type());
-        let target = own
-            .filter(std::fs::FileType::is_symlink)
-            .and_then(|_| std::fs::metadata(&entry).ok())
-            .map(|found| found.file_type());
+        // by `stat`, which opens nothing. Only a result the look understood, and that Git reading
+        // the same entry by its own (relative) name must also get, passes (review of C2.10, F1:
+        // an `lstat` that failed for a name of 4,096 bytes or more by its absolute path passed
+        // the entry to `--no-index`, which read an outside FIFO through it by its shorter
+        // relative name). The entry gone (NotFound): it went after the listing, Git's `lstat` of
+        // the same name finds nothing either, and its `--no-index` failure fails the acquisition
+        // as before. Any other error: not looked at, refused.
+        let own = match std::fs::symlink_metadata(&entry) {
+            Ok(found) => Some(found.file_type()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return untracked_unlooked(way.is_some(), &path, &error),
+        };
+        let target = match own.filter(std::fs::FileType::is_symlink) {
+            None => None,
+            Some(_) => match std::fs::metadata(&entry) {
+                Ok(found) => Some(found.file_type()),
+                // a link to nothing: nothing there (NotFound), a component of its target that is
+                // not a directory (ENOTDIR), or a loop; Git's `stat` of the same link resolves the
+                // same text from the same directory, gets the same error, sees no FIFO, and reads
+                // the link's text
+                Err(error) if link_to_nothing(&error) => None,
+                Err(error) => return untracked_unlooked(way.is_some(), &path, &error),
+            },
+        };
         if target.is_some_and(|kind| kind.is_dir()) {
             return Err(GitAcquireError::FileRefused {
                 side: "untracked",
