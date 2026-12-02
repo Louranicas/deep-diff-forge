@@ -12381,13 +12381,15 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     // recorded by where it ran: in the project's tree and nowhere else, in particular not in
     // the tree the stop is in (review of `QA2d`, its question 4: the unit tests cannot see a
     // caller that looks at the wrong tree). The stop makes it only when the project's tree is
-    // judged after the own tree, so in the second stop, where that tree has a change.
+    // judged after the own tree, so in the second stop, where that tree has a change: there it
+    // must be seen (one `git config` comes before its `git status`, in its two seconds: the
+    // positive control of the marker, which matched nothing in this lane's first form).
     let looks = scratch.join("clean-looks");
     let marked = git_with(
         &scratch,
         "git-marks-looks",
         &format!(
-            "case \" $* \" in *\" status \"*\" --porcelain=v1 \"*\" --ignore-submodules=dirty \"*) pwd -P >> '{}';; esac",
+            "case \" $* \" in *\" status --porcelain=v1 \"*\"--ignore-submodules=dirty \"*) pwd -P >> '{}';; esac",
             looks.display()
         ),
     );
@@ -12395,7 +12397,7 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
         std::fs::canonicalize(&root).unwrap(),
         std::fs::canonicalize(&linked).unwrap(),
     );
-    let looked_only_in_the_project = || {
+    let looked_only_in_the_project = || -> usize {
         let dirs = std::fs::read_to_string(&looks)
             .unwrap_or_default()
             .lines()
@@ -12408,6 +12410,7 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
             top.display(),
             side.display()
         );
+        dirs.len()
     };
     // the project's tree is clean: the own tree's run keeps back what the asks need, three
     // seconds, where the look at the project's tree ended in its two seconds, else six (a look
@@ -12435,7 +12438,10 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     secret(&root, "main.rs");
     let decision = stop_with_path(&marked, &linked, "both", &slow);
     let said = stop_words(&decision).to_owned();
-    looked_only_in_the_project();
+    assert!(
+        looked_only_in_the_project() > 0,
+        "the project's tree, which has a change, was not looked at: {said}"
+    );
     match own_run_had(&said, "linked") {
         RunHad::Of { had, left } => assert!(
             (left - had - 6.0).abs() < 0.11,
