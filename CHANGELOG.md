@@ -716,6 +716,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through
   the table files `reftable/tables.list` names, which this server does not read.
 
+### Dependencies
+
+- **`nix` 0.31.3 to 0.32.0** (Dependabot pull request 125, with the fuzz harness's
+  `fuzz/Cargo.lock` and `sbom.spdx.json`, which the pull request did not move): the calls this
+  workspace makes through it (`flock`, `open` and `openat` with `O_NOFOLLOW`, `fstatat`,
+  `renameat`, `linkat`, `unlinkat`, `mkfifo`, `killpg`, `kill`, `getpeereid`, `geteuid`,
+  `getegid`) are unchanged in 0.32.0; no other crate in either lock file moves.
+- **CodeQL action 4.39.1 to 4.39.4** (pull request 126), pinned by the release's commit.
+- **`softprops/action-gh-release` 3.0.3 to 3.0.4** (pull request 126), pinned by the release's
+  commit.
+- **`cargo-deny-action` pinned to the commit of its v2.1.1 release** (pull request 121): the
+  old pin named the tag object of an earlier `v2` (2.0.20), not a commit; the cargo-deny the
+  action runs moves from 0.19.8 to 0.20.2, the version the same jobs already install for the
+  fuzz harness.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
