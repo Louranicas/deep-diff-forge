@@ -1463,7 +1463,8 @@ const fn listed_bytes(path: usize) -> usize {
 /// components of 240 bytes as keep each gitlink's whole path (`root` included, the gate's long
 /// temporary directory with it) within [`PATH_MOST`]; under a temporary root so long that not one
 /// such component fits, one shorter component (more gitlinks then make the same listing). A root
-/// that leaves fewer than 16 bytes is refused with the ceiling named.
+/// that leaves fewer than 16 bytes is refused, naming the ceiling for the canonical fixture
+/// repository path (975 bytes), not for TMPDIR, under which the test makes that repository.
 fn long_prefix(root: &Path) -> String {
     let used = root.as_os_str().len() + "/".len() + "/m000000".len();
     let left = PATH_MOST
@@ -1471,7 +1472,7 @@ fn long_prefix(root: &Path) -> String {
         .filter(|left| *left >= 16)
         .unwrap_or_else(|| {
             panic!(
-                "the temporary root {} ({} bytes) leaves fewer than 16 of the {PATH_MOST} bytes a path of this fixture may have: name a TMPDIR of at most {} bytes",
+                "the fixture repository {} ({} bytes) leaves fewer than 16 of the {PATH_MOST} bytes a path of this fixture may have. The canonical fixture repository path must be at most {} bytes. Choose a shorter TMPDIR to leave room for the generated repository directory.",
                 root.display(),
                 root.as_os_str().len(),
                 PATH_MOST - "/".len() - "/m000000".len() - 16
