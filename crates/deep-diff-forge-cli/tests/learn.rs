@@ -203,10 +203,15 @@ fn the_learn_commands_have_no_way_to_the_network() {
     let main = include_str!("../src/main.rs");
     assert_eq!(
         main.matches("\nfn learn_").count(),
-        3,
+        4,
         "the CLI's learn functions changed: read the new one here"
     );
-    for name in ["learn_cmd", "learn_status", "learn_record"] {
+    for name in [
+        "learn_cmd",
+        "learn_status",
+        "learn_record",
+        "learn_store_error",
+    ] {
         let start = main
             .find(&format!("\nfn {name}("))
             .unwrap_or_else(|| panic!("no fn {name} in main.rs"));
@@ -231,4 +236,109 @@ fn the_learn_commands_have_no_way_to_the_network() {
             assert!(!body.contains(network), "fn {name} names `{network}`");
         }
     }
+}
+
+/// The record budget of the store (`MAX_RECEIPTS`).
+const BUDGET: usize = 100_000;
+
+/// A store of `n` copies of [`RECEIPT`] under `state`, as a hand edit or an earlier build leaves
+/// one (directories 0700, the file 0600). Returns the file's path and its bytes.
+fn store_of(state: &std::path::Path, n: usize) -> (std::path::PathBuf, Vec<u8>) {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let dir = state.join("deep-diff-forge/learning/receipts");
+    std::fs::create_dir_all(&dir).unwrap();
+    for d in [state.join("deep-diff-forge/learning"), dir.clone()] {
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let file = dir.join("strategy.jsonl");
+    let body = format!("{RECEIPT}\n").repeat(n).into_bytes();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .unwrap()
+        .write_all(&body)
+        .unwrap();
+    (file, body)
+}
+
+/// The words every `learn` command gives a user whose store is at or over its record budget.
+const REMEDY: &str = "Deep-Diff-Forge never trims it: move the file aside to start an empty \
+                      store, or delete lines from it yourself.\n";
+
+/// Register KI-279: `learn record` on a store at its record budget is refused (exit 3) with a
+/// sentence that names the store's file, the budget and what its user can do, and writes
+/// nothing; the store stays readable. 0.11.1 wrote record 100,001, said "recorded", and from
+/// then on `learn status` failed for the whole store.
+#[test]
+fn learn_record_at_the_record_budget_is_refused_by_name_and_writes_nothing() {
+    let scratch = Scratch::new("learn-full");
+    let state = scratch.path().to_owned();
+    let (file, before) = store_of(&state, BUDGET);
+    let (code, out, err) = learn(&state, &["record", "--stdin"], RECEIPT);
+    assert_eq!((code, out.as_str()), (3, ""), "{err}");
+    assert!(
+        err.starts_with("error: could not record receipt: the learning store \""),
+        "{err}"
+    );
+    assert!(
+        err.ends_with(&format!(
+            "strategy.jsonl\" holds {BUDGET} receipts, its record budget: one more would make it \
+             unreadable; nothing was recorded. {REMEDY}"
+        )),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the store changed");
+    let (code, out, err) = learn(&state, &["status", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(total(&out), BUDGET as u64);
+}
+
+/// A store already over the budget (written by 0.11.1) is named, with what its user can do, by
+/// `learn status` and by `learn record`, which appends nothing to it. What the sentence offers
+/// is true: the file moved aside, `learn record` starts an empty store; lines deleted by hand,
+/// the store is read again.
+#[test]
+fn a_store_over_the_record_budget_names_its_file_and_what_to_do() {
+    let scratch = Scratch::new("learn-over");
+    let state = scratch.path().to_owned();
+    let (file, before) = store_of(&state, BUDGET + 1);
+    let said = format!(
+        "strategy.jsonl\" holds more than {BUDGET} receipts, its record budget, and cannot be \
+         read{{}} (0.11.1 and earlier could write past the budget). {REMEDY}"
+    );
+    let (code, _, err) = learn(&state, &["status"], "");
+    assert_eq!(code, 3, "{err}");
+    assert!(
+        err.starts_with("error: could not read learning store: the learning store \""),
+        "{err}"
+    );
+    assert!(err.ends_with(&said.replace("{}", "")), "{err}");
+    let (code, _, err) = learn(&state, &["record", "--stdin"], RECEIPT);
+    assert_eq!(code, 3, "{err}");
+    assert!(
+        err.ends_with(&said.replace("{}", "; nothing was recorded")),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the store changed");
+
+    let aside = file.with_extension("jsonl.aside");
+    std::fs::rename(&file, &aside).unwrap();
+    let (code, _, err) = learn(&state, &["record", "--stdin"], RECEIPT);
+    assert_eq!(code, 0, "{err}");
+    let (_, out, _) = learn(&state, &["status", "--json"], "");
+    assert_eq!(total(&out), 1);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    let kept = before.len() - RECEIPT.len() - 1;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(kept as u64)
+        .unwrap();
+    let (code, out, err) = learn(&state, &["status", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(total(&out), BUDGET as u64);
 }

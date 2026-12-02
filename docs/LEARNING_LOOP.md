@@ -23,11 +23,11 @@ Verified from `crates/deep-diff-forge-learning/src/{lib,receipt,store,score,plan
   - `language` (`1..=64` bytes) and `parser_version` (`1..=128` bytes) must contain only ASCII alphanumeric characters and `. _ - + @`.
   - Self-contradicting receipts (`outcome == "revisited"` with `revisited: false`) are refused on both append and load.
   - On load (`from_stored_json`), every line must contain **only** known receipt fields; an extra key such as `"path"` is refused with the offending line number (`learn record` drops unknown keys on deserialization and never writes them). One corrupt or invalid line fails `load_receipts` with exit `3`.
-- **Exit codes:** Unparseable or invalid receipts exit `4` (`invalid_input`). Store resolution, permission, size-cap, or I/O failures exit `3` (`io`).
+- **Exit codes:** Unparseable or invalid receipts exit `4` (`invalid_input`). Store resolution, permission, size-cap, record-cap, or I/O failures exit `3` (`io`).
 - **Hardened local store (`store.rs`):**
   - Path: `$XDG_STATE_HOME/deep-diff-forge/learning/receipts/strategy.jsonl` (fallback `$HOME/.local/state/deep-diff-forge/learning/receipts/strategy.jsonl`). Empty or relative values of either variable are ignored per XDG spec so the store never lands inside a working tree.
   - Security: `learning/` and `receipts/` are enforced `0700` on Unix, owned by the effective UID, non-symlink, with `(dev, ino)` verified between `lstat` and open; `strategy.jsonl` is created `0600`, regular, non-symlink, and refused if group/world-accessible (`mode & 0o077 != 0`).
-  - Budgets: `MAX_RECEIPTS_BYTES = 64 MiB`, `MAX_RECEIPT_LINE_BYTES = 1 MiB` (newline inclusive), `MAX_RECEIPTS = 100,000` records loaded/counted.
+  - Budgets: `MAX_RECEIPTS_BYTES = 64 MiB`, `MAX_RECEIPT_LINE_BYTES = 1 MiB` (newline inclusive), `MAX_RECEIPTS = 100,000` records loaded/counted/kept. `append_receipt` takes an exclusive `flock` of the store (waiting at most 10 s for another writer), reads its lines through the readers' own scan (`scan_lines`) and appends only when the store then holds fewer than `MAX_RECEIPTS` records and the receipt fits the byte budget; otherwise it writes nothing and returns `RecordBudget::Full` (or the size error). A store over a budget (0.11.1 could write one) is refused by every reader and by the writer (`RecordBudget::Over`); `learn` names the file and what its user can do (move it aside, or delete lines from it); nothing trims or rotates it.
   - Torn-write safety: Missing stores read as empty (`0` receipts). If an existing non-empty store does not end with `\n`, `append_receipt` prepends `\n` before appending so records never merge onto one line.
 
 ---

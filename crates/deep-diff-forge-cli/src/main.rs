@@ -892,7 +892,10 @@ fn learn_status(json: bool) {
     let report = match LearningReport::from_dir(&dir) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("error: could not read learning store: {err}");
+            eprintln!(
+                "error: could not read learning store: {}",
+                learn_store_error(&err, "")
+            );
             std::process::exit(exit::IO);
         }
     };
@@ -978,7 +981,10 @@ fn learn_record(opts: &[String]) {
         }
     };
     if let Err(err) = record_receipt(&receipt) {
-        eprintln!("error: could not record receipt: {err}");
+        eprintln!(
+            "error: could not record receipt: {}",
+            learn_store_error(&err, "; nothing was recorded")
+        );
         // A refused receipt is the input's fault and repeats on retry; only the store is I/O.
         // Exhaustive, so a new error kind has to choose its exit code.
         let code = match err {
@@ -993,6 +999,41 @@ fn learn_record(opts: &[String]) {
         receipt.language,
         receipt.outcome.label()
     );
+}
+
+/// What a `learn` command says of a store error: when the store's record budget refused the
+/// call, a fixed sentence that names the store's file (a shown path), the budget and what its
+/// user can do; nothing trims the store but its user (KI-279). Any other error in its own words.
+/// `nothing` follows the budget's words when the call was a write.
+fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &str) -> String {
+    use deep_diff_forge_learning::store::{
+        MAX_RECEIPTS, RecordBudget, learning_dir, receipts_path, record_budget,
+    };
+    let Some(budget) = record_budget(err) else {
+        return err.to_string();
+    };
+    let file = learning_dir()
+        .map(|dir| {
+            format!(
+                " {}",
+                hook::shown_path(&receipts_path(&dir).to_string_lossy())
+            )
+        })
+        .unwrap_or_default();
+    let state = match budget {
+        RecordBudget::Full => format!(
+            "holds {MAX_RECEIPTS} receipts, its record budget: one more would make it \
+             unreadable{nothing}."
+        ),
+        RecordBudget::Over => format!(
+            "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be \
+             read{nothing} (0.11.1 and earlier could write past the budget)."
+        ),
+    };
+    format!(
+        "the learning store{file} {state} Deep-Diff-Forge never trims it: move the file aside \
+         to start an empty store, or delete lines from it yourself."
+    )
 }
 
 /// `review [--probe] [--side] [--palette | --cmd NAME]`: read a patch from stdin

@@ -716,6 +716,32 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through
   the table files `reftable/tables.list` names, which this server does not read.
 
+### Fixed (lane LEARN: the learning store keeps its own budget)
+
+- **`learn record` no longer writes the record that makes the store unreadable** (register
+  KI-279, READ-B-4 of the reading of 2026-12-02). The reader refuses a store of more than
+  100,000 records, and the writer checked only the 64 MiB size: record 100,001 was written,
+  `learn record` said "recorded", and from then on `learn status` (and the cockpit's learning
+  panel) failed for the whole store. Two writers at once could also pass the size budget
+  (measured on 0.11.1: two of eight writers 300 bytes under it appended). The writer now takes an
+  exclusive `flock` of the store, reads its lines through the readers' own scan, and appends only
+  when the store then stays within both budgets; otherwise it writes nothing
+  (`an_append_at_the_record_budget_is_refused_and_writes_nothing`,
+  `writers_at_once_at_the_record_budget_never_pass_it`,
+  `writers_at_once_near_the_size_budget_never_pass_it`,
+  `learn_record_at_the_record_budget_is_refused_by_name_and_writes_nothing`).
+- **Changed behaviour.** `learn record` on a store of 100,000 records exits 3 with "error: could
+  not record receipt: the learning store "PATH" holds 100000 receipts, its record budget: one
+  more would make it unreadable; nothing was recorded. Deep-Diff-Forge never trims it: move the
+  file aside to start an empty store, or delete lines from it yourself." where 0.11.1 wrote and
+  exited 0. On a store over the budget (one 0.11.1 wrote) `learn status` and `learn record` exit 3
+  with "the learning store "PATH" holds more than 100000 receipts, its record budget, and cannot
+  be read" and the same remedy, where 0.11.1's `learn status` said "io error: receipt store
+  exceeds the record-count budget" and its `learn record` appended. `learn record` on a store its
+  reader refuses for a line over 1 MiB or for invalid UTF-8 now refuses (exit 3) instead of
+  appending to it. A writer that waits more than 10 s for another writer's lock refuses (exit 3).
+  Nothing removes records from a store: it is its user's data.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

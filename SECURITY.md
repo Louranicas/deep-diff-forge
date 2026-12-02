@@ -551,7 +551,19 @@ path to mount that is not UTF-8 or holds `:` or `,` is refused before the sandbo
   caught (a process of the same user that can replace a parent directory can replace
   the store itself).
 - The store is capped at 64 MiB, individual JSONL records at 1 MiB, and retained
-  records at 100,000.
+  records at 100,000. `learn record` holds an exclusive `flock` of the store while it
+  reads the store's lines as every reader does and appends, so no sequence of
+  `learn record` calls, one at a time or together, makes a store its reader accepts
+  unreadable: a receipt that would pass the record or size budget is refused (exit 3)
+  and nothing is written (since 0.11.2; 0.11.1 wrote past the record budget, and two
+  writers at once could pass the size budget;
+  `an_append_at_the_record_budget_is_refused_and_writes_nothing`,
+  `writers_at_once_at_the_record_budget_never_pass_it`,
+  `writers_at_once_near_the_size_budget_never_pass_it`). The lock is advisory: a
+  program that writes the file itself is not held by it. A store already over a budget
+  is refused by every reader and by `learn record`, whose sentence names the file;
+  nothing trims or rotates it
+  (`a_store_over_the_record_budget_names_its_file_and_what_to_do`).
 - File identifiers must be redacted lowercase hexadecimal values; language and
   parser-version fields accept bounded token characters rather than paths.
 - The stable FNV identifier is pseudonymous and dictionary-guessable, not a
