@@ -342,3 +342,148 @@ fn a_store_over_the_record_budget_names_its_file_and_what_to_do() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(total(&out), BUDGET as u64);
 }
+
+/// Every character of `text` a terminal would act on is shown as an escape: no control
+/// character but the line feed that ends it, no bidi override, one line.
+fn assert_terminal_safe(text: &str) {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    assert!(
+        !body.chars().any(|c| c.is_control() && c != '\t'),
+        "a raw control character reached the terminal: {text:?}"
+    );
+    assert!(!body.contains('\u{202e}'), "a raw bidi override: {text:?}");
+}
+
+/// The hostile text of KI-280: a window-title escape, a bell, a screen clear, a carriage return
+/// that would let a forged line overwrite the real one, and a bidi override.
+const HOSTILE: &str = "\u{1b}]0;pwned\u{7}\u{1b}[2J\rrecorded: forged\u{202e}evil";
+
+/// Register KI-280: the parser's words for a refused receipt quote the input; they reach the
+/// terminal through `display_safe_bounded`: every control and bidi character as an escape, at
+/// most 1,024 rendered bytes, the cut between whole escapes and the rest counted. Exit 4 and the
+/// sentence's fixed start unchanged. (0.11.1 printed the input raw and whole.)
+#[test]
+fn a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes() {
+    let scratch = Scratch::new("learn-echo");
+    let state = scratch.path().to_owned();
+    let hostile = RECEIPT.replace(
+        r#""strategy":"syntax""#,
+        &format!(
+            r#""strategy":{}"#,
+            serde_json::json!(format!("{HOSTILE}{}", "x".repeat(3000)))
+        ),
+    );
+    let (code, out, err) = learn(&state, &["record", "--stdin"], &hostile);
+    assert_eq!((code, out.as_str()), (4, ""), "{err}");
+    assert_terminal_safe(&err);
+    assert!(
+        err.starts_with(
+            r"error: invalid receipt: deserialize error: unknown variant `\x1b]0;pwned\x07\x1b[2J\x0drecorded: forged\u{202e}evilxxx"
+        ),
+        "{err}"
+    );
+    assert!(err.ends_with(" bytes omitted]\n"), "{err}");
+    let shown = err.trim_start_matches("error: invalid receipt: ");
+    assert!(shown.find("... [").unwrap() <= 1024, "{err}");
+
+    // An escape that would straddle the 1,024th byte is left out whole, never parted: the 36
+    // bytes of "deserialize error: unknown variant `", 986 of `x`, then ESC (4 bytes shown).
+    let straddle = RECEIPT.replace(
+        r#""strategy":"syntax""#,
+        &format!(
+            r#""strategy":{}"#,
+            serde_json::json!(format!("{}\u{1b}{}", "x".repeat(986), "y".repeat(2000)))
+        ),
+    );
+    let (code, _, err) = learn(&state, &["record", "--stdin"], &straddle);
+    assert_eq!(code, 4, "{err}");
+    let head = format!(
+        "error: invalid receipt: deserialize error: unknown variant `{}... [",
+        "x".repeat(986)
+    );
+    assert!(
+        err.starts_with(&head),
+        "an escape was parted or the cut moved: {err:?}"
+    );
+
+    // A string where a number goes: the parser quotes it too.
+    let typed = RECEIPT.replace(
+        r#""elapsed_ms":3"#,
+        &format!(
+            r#""elapsed_ms":{}"#,
+            serde_json::json!(format!("{HOSTILE}{}", "x".repeat(3000)))
+        ),
+    );
+    let (code, _, err) = learn(&state, &["record", "--stdin"], &typed);
+    assert_eq!(code, 4, "{err}");
+    assert_terminal_safe(&err);
+    assert!(err.ends_with(" bytes omitted]\n"), "{err}");
+    let (_, out, _) = learn(&state, &["status", "--json"], "");
+    assert_eq!(total(&out), 0, "a refused receipt was written");
+}
+
+/// Text from the store's own file (a line a user or another program wrote) is quoted by the
+/// reader's error; `learn status` shows it safe and cut as `learn record` shows its input, the
+/// line number and exit 3 unchanged. (0.11.1 printed the stored text raw and whole.)
+#[test]
+fn a_stored_line_reaches_the_terminal_safe_and_cut() {
+    let scratch = Scratch::new("learn-stored-echo");
+    let state = scratch.path().to_owned();
+    let (file, _) = store_of(&state, 1);
+    let line = RECEIPT.replace(
+        r#""strategy":"syntax""#,
+        &format!(
+            r#""strategy":{}"#,
+            serde_json::json!(format!("{HOSTILE}{}", "x".repeat(3000)))
+        ),
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(format!("{line}\n").as_bytes())
+        .unwrap();
+    for args in [&["status"][..], &["status", "--json"][..]] {
+        let (code, out, err) = learn(&state, args, "");
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+        assert_terminal_safe(&err);
+        assert!(
+            err.starts_with(
+                r"error: could not read learning store: io error: receipt store line 2: deserialize error: unknown variant `\x1b]0;pwned\x07"
+            ),
+            "{err}"
+        );
+        assert!(err.ends_with(" bytes omitted]\n"), "{err}");
+    }
+}
+
+/// The store's place comes from `XDG_STATE_HOME`: `learn status` shows it through
+/// `display_safe`, the budget's sentence as a shown path, and `--json` keeps it exact (escaped
+/// once, by the JSON form: its value read back is the directory itself).
+#[test]
+fn the_store_s_place_is_shown_safe_and_kept_exact_in_json() {
+    let scratch = Scratch::new("learn-place");
+    let state = scratch.path().join("st\u{1b}[2Jate\u{202e}");
+    std::fs::create_dir_all(&state).unwrap();
+    let (code, out, err) = learn(&state, &["status"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(r"st\x1b[2Jate\u{202e}/deep-diff-forge/learning"),
+        "{out}"
+    );
+    for line in out.lines() {
+        assert_terminal_safe(line);
+    }
+    let (code, out, err) = learn(&state, &["status", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        value["store"].as_str().unwrap(),
+        state.join("deep-diff-forge/learning").to_str().unwrap()
+    );
+    store_of(&state, BUDGET);
+    let (code, _, err) = learn(&state, &["record", "--stdin"], RECEIPT);
+    assert_eq!(code, 3, "{err}");
+    assert_terminal_safe(&err);
+    assert!(err.contains(r"st\x1b[2Jate\u{202e}/"), "{err}");
+}

@@ -716,7 +716,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through
   the table files `reftable/tables.list` names, which this server does not read.
 
-### Fixed (lane LEARN: the learning store keeps its own budget)
+### Fixed (lane LEARN: the learning store keeps its own budget; its errors are shown safely)
 
 - **`learn record` no longer writes the record that makes the store unreadable** (register
   KI-279, READ-B-4 of the reading of 2026-12-02). The reader refuses a store of more than
@@ -730,6 +730,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `writers_at_once_at_the_record_budget_never_pass_it`,
   `writers_at_once_near_the_size_budget_never_pass_it`,
   `learn_record_at_the_record_budget_is_refused_by_name_and_writes_nothing`).
+- **`learn` shows a refused receipt's and a stored line's error safely** (register KI-280,
+  READ-B-5). The parser's words quote the input (`unknown variant` with the input's text), and
+  `learn record --stdin` and `learn status` printed them with the input's escape sequences,
+  bells, carriage returns and bidi controls raw and whole. They now pass through
+  `display_safe_bounded`: every such character shown as an escape, at most 1,024 rendered bytes,
+  the cut between whole escapes and the rest counted (`... [N bytes omitted]`). The store's place
+  on `learn status`'s `store:` line passes through `display_safe`; `--json` is unchanged
+  (`a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes`,
+  `a_stored_line_reaches_the_terminal_safe_and_cut`,
+  `the_store_s_place_is_shown_safe_and_kept_exact_in_json`).
 - **Changed behaviour.** `learn record` on a store of 100,000 records exits 3 with "error: could
   not record receipt: the learning store "PATH" holds 100000 receipts, its record budget: one
   more would make it unreadable; nothing was recorded. Deep-Diff-Forge never trims it: move the
@@ -740,7 +750,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   exceeds the record-count budget" and its `learn record` appended. `learn record` on a store its
   reader refuses for a line over 1 MiB or for invalid UTF-8 now refuses (exit 3) instead of
   appending to it. A writer that waits more than 10 s for another writer's lock refuses (exit 3).
-  Nothing removes records from a store: it is its user's data.
+  A refused receipt's and a stored line's error words are shown with `\x1b`, `\x07`, `\x0d`,
+  `\u{202e}` and the like for the characters a terminal would act on, and cut after 1,024
+  rendered bytes; a `store:` path holding such a character is shown the same way. Nothing removes
+  records from a store: it is its user's data.
 
 ## [0.11.1] - 2026-11-30
 

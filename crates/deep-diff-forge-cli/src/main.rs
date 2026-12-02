@@ -936,7 +936,7 @@ fn learn_status(json: bool) {
         ));
     } else {
         emitln!("deep-diff-forge learning (L9)");
-        emitln!("store:    {dir_str}");
+        emitln!("store:    {}", display_safe(&dir_str));
         emitln!("receipts: {}", report.total_receipts);
         emitln!(
             "trusted:  {}",
@@ -976,7 +976,12 @@ fn learn_record(opts: &[String]) {
     let receipt = match StrategyReceipt::from_json(input.trim()) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("error: invalid receipt: {err}");
+            // The parser's words quote the input (an unknown variant, a string where a number
+            // goes): shown safe and cut, never raw (register KI-280).
+            eprintln!(
+                "error: invalid receipt: {}",
+                display_safe_bounded(&err.to_string(), LEARN_ECHO_BYTES)
+            );
             std::process::exit(exit::INVALID_INPUT);
         }
     };
@@ -1001,16 +1006,22 @@ fn learn_record(opts: &[String]) {
     );
 }
 
+/// The most rendered bytes of an error's own words a `learn` command prints: the parser's words
+/// quote the receipt, and a stored line's error quotes the store (register KI-280).
+const LEARN_ECHO_BYTES: usize = 1024;
+
 /// What a `learn` command says of a store error: when the store's record budget refused the
 /// call, a fixed sentence that names the store's file (a shown path), the budget and what its
-/// user can do; nothing trims the store but its user (KI-279). Any other error in its own words.
-/// `nothing` follows the budget's words when the call was a write.
+/// user can do; nothing trims the store but its user (KI-279). Any other error in its own words
+/// through `display_safe_bounded`, so a stored line's text (an error quotes it) reaches the
+/// terminal safe and cut (KI-280). `nothing` follows the budget's words when the call was a
+/// write.
 fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &str) -> String {
     use deep_diff_forge_learning::store::{
         MAX_RECEIPTS, RecordBudget, learning_dir, receipts_path, record_budget,
     };
     let Some(budget) = record_budget(err) else {
-        return err.to_string();
+        return display_safe_bounded(&err.to_string(), LEARN_ECHO_BYTES);
     };
     let file = learning_dir()
         .map(|dir| {

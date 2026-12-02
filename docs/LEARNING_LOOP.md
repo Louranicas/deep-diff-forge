@@ -23,7 +23,7 @@ Verified from `crates/deep-diff-forge-learning/src/{lib,receipt,store,score,plan
   - `language` (`1..=64` bytes) and `parser_version` (`1..=128` bytes) must contain only ASCII alphanumeric characters and `. _ - + @`.
   - Self-contradicting receipts (`outcome == "revisited"` with `revisited: false`) are refused on both append and load.
   - On load (`from_stored_json`), every line must contain **only** known receipt fields; an extra key such as `"path"` is refused with the offending line number (`learn record` drops unknown keys on deserialization and never writes them). One corrupt or invalid line fails `load_receipts` with exit `3`.
-- **Exit codes:** Unparseable or invalid receipts exit `4` (`invalid_input`). Store resolution, permission, size-cap, record-cap, or I/O failures exit `3` (`io`).
+- **Exit codes:** Unparseable or invalid receipts exit `4` (`invalid_input`). Store resolution, permission, size-cap, record-cap, or I/O failures exit `3` (`io`). The parser's words for a refused receipt and a stored line's error are shown through `display_safe_bounded` (1,024 rendered bytes).
 - **Hardened local store (`store.rs`):**
   - Path: `$XDG_STATE_HOME/deep-diff-forge/learning/receipts/strategy.jsonl` (fallback `$HOME/.local/state/deep-diff-forge/learning/receipts/strategy.jsonl`). Empty or relative values of either variable are ignored per XDG spec so the store never lands inside a working tree.
   - Security: `learning/` and `receipts/` are enforced `0700` on Unix, owned by the effective UID, non-symlink, with `(dev, ino)` verified between `lstat` and open; `strategy.jsonl` is created `0600`, regular, non-symlink, and refused if group/world-accessible (`mode & 0o077 != 0`).

@@ -564,6 +564,12 @@ path to mount that is not UTF-8 or holds `:` or `,` is refused before the sandbo
   is refused by every reader and by `learn record`, whose sentence names the file;
   nothing trims or rotates it
   (`a_store_over_the_record_budget_names_its_file_and_what_to_do`).
+- `learn` shows the words of an error that quotes a refused receipt or a stored line
+  through `display_safe_bounded`, at most 1,024 rendered bytes and never parting an
+  escape, and the store's place through `display_safe` (since 0.11.2; 0.11.1 printed
+  them raw and whole;
+  `a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes`,
+  `a_stored_line_reaches_the_terminal_safe_and_cut`).
 - File identifiers must be redacted lowercase hexadecimal values; language and
   parser-version fields accept bounded token characters rather than paths.
 - The stable FNV identifier is pseudonymous and dictionary-guessable, not a
