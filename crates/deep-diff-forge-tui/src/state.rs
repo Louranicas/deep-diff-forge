@@ -187,6 +187,12 @@ impl ReviewApp {
 
     /// Build an app from parsed review files plus a set of inline annotations.
     ///
+    /// The caller vouches for each note's recorded source: the cockpit labels a note `grounded`
+    /// by that source (`deep_diff_forge_agent::grounding_of`), and nothing in the value proves
+    /// it. The command line passes the engine's notes and, for `--findings`, only what the
+    /// findings check accepted (named `agent:<name>`); a program with notes from outside passes
+    /// them through `AnnotationStore::add_untrusted` or the findings check first.
+    ///
     /// Ranking determines both the tree order and the selection order; content
     /// is reordered to match so index `i` names the same file in every vector.
     /// Paths must be unique: content and notes are matched by path, so refuse a

@@ -425,7 +425,7 @@ The following algorithms are implemented and unit-tested in `deep-diff-forge-lea
 3. **`AnnotationTrust::fit_trust` (`learning/src/annotation.rs`):**
    - `is_clean_win = (evidence_spans > 0) && accepted && !contradicted && !reviewer_override`.
    - $\text{source\_quality} = \text{clamp}(\text{clean\_wins}/N - \text{contradictions}/N, 0.0, 1.0)$.
-   - Tier thresholds (`MIN_GROUNDED_WINS = 3`, `PROVISIONAL_QUALITY = 0.50`, `TRUSTED_QUALITY = 0.80`): `< 3` clean wins → `Untrusted` (prominence `10`); else `>= 0.80` → `Trusted` (`90`); else `>= 0.50` → `Provisional` (`50`); else `Untrusted` (`10`). Structurally enforces *untrusted until grounded*.
+   - Tier thresholds (`MIN_GROUNDED_WINS = 3`, `PROVISIONAL_QUALITY = 0.50`, `TRUSTED_QUALITY = 0.80`): `< 3` clean wins → `Untrusted` (prominence `10`); else `>= 0.80` → `Trusted` (`90`); else `>= 0.50` → `Provisional` (`50`); else `Untrusted` (`10`). Structurally enforces *untrusted until it has clean wins* (wins that cite evidence; self-cited, not the cockpit's `grounded`).
 4. **`evaluate_promotion` & `PromotionPolicy` (`learning/src/promote.rs`):**
    - Defaults: `max_benchmark_regression = 0.05` (5%), `max_fallback_rate_delta = 0.01` (+1 percentage point), `min_supporting_receipts = 50`.
    - Fails closed on any non-finite (`NaN`/`±∞`) metric or negative policy tolerance, then accumulates **all** blocking reasons without short-circuiting across: unintended corpus regression (`corpus_regression_delta > 0 && !regressions_intentional`), benchmark regression budget, fallback-rate delta budget, `ranking_improvement_supported`, `supporting_receipts`, and `human_inspectable`. Promotes iff `blocking_reasons.is_empty()`.

@@ -71,19 +71,24 @@ impl AnnotationSource {
     }
 }
 
-/// How grounded a note is, decided by who wrote it (its source), never by evidence strings or a
-/// flag its writer fills.
+/// How grounded a note is, by its recorded source, never by evidence strings or a flag its writer
+/// fills.
 ///
-/// **Grounded means: written by this engine from the patch on screen** (the reserved
-/// [`SYSTEM_AGENT_ID`] source, with the names of the engine's own signals that produced it as
-/// evidence); **nothing an agent supplies is checked beyond its anchor.** So a note from the
-/// engine's source with evidence is [`GroundingLevel::Grounded`], and every other note is
+/// **Grounded is decided by a note's recorded source: the engine's own note, made from the patch
+/// on screen with the names of its signals as evidence, is grounded; nothing an agent supplies is
+/// checked beyond its anchor.** So a note whose source is the reserved [`SYSTEM_AGENT_ID`] and
+/// that carries evidence is [`GroundingLevel::Grounded`], and every other note is
 /// [`GroundingLevel::Ungrounded`]: any agent's, with or without evidence strings (they are
-/// self-claimed), whatever its `grounded` flag says, and an engine note without evidence.
-/// No note is [`GroundingLevel::PartiallyGrounded`]. An outside note cannot take the engine's
-/// source: [`findings::annotations`] names every finding `agent:<name>`, and
-/// [`AnnotationStore::add_untrusted`] clears a claimed [`SYSTEM_AGENT_ID`].
-/// Use `evidence::EvidenceRegistry` for checked artifact support and freshness.
+/// self-claimed), whatever its `grounded` flag says, and an engine note without evidence. No note
+/// is [`GroundingLevel::PartiallyGrounded`].
+///
+/// The function reads the note's recorded source; it does not prove who built the value, and no
+/// field of [`AgentAnnotation`] does. The command line admits an agent's note only through
+/// [`findings::annotations`], which names every finding `agent:<name>`, so no findings file reaches
+/// the engine's label. A program that builds [`AgentAnnotation`] values itself vouches for their
+/// source, and passes outside input through [`AnnotationStore::add_untrusted`], which clears a
+/// claimed [`SYSTEM_AGENT_ID`]. Use `evidence::EvidenceRegistry` for checked artifact support and
+/// freshness.
 ///
 /// Before 0.11.2 any note with evidence strings was `PartiallyGrounded`, so an agent's
 /// self-claimed evidence earned the word every engine note had.
@@ -304,17 +309,52 @@ mod tests {
     /// for word, and in [`grounding_of`]'s own documentation.
     #[test]
     fn what_grounded_means_is_said_once_and_held() {
-        let said = "**Grounded means written by this\n  engine from the patch on screen; nothing an agent supplies is checked beyond its anchor**";
-        let doc = include_str!("../../../docs/reference/verified-agent-findings.md");
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = "Grounded is decided by a note's recorded source: the engine's own note, made from the patch on screen with the names of its signals as evidence, is grounded; nothing an agent supplies is checked beyond its anchor";
+        let doc = flat(include_str!(
+            "../../../docs/reference/verified-agent-findings.md"
+        ));
         assert_eq!(doc.matches(said).count(), 1, "verified-agent-findings.md");
-        let source = include_str!("lib.rs");
-        assert!(
-            source.contains(
-                "/// **Grounded means: written by this engine from the patch on screen**"
-            ) && source.contains(
-                "/// evidence); **nothing an agent supplies is checked beyond its anchor.**"
-            ),
+        let production = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        let rustdoc = flat(&production.replace("///", " "));
+        assert_eq!(
+            rustdoc.matches(said).count(),
+            1,
             "grounding_of's documentation"
+        );
+        // Lane TUI round 2, row 11: no second, contrary definition in the current documents
+        // (history and release notes are dated records and stay as written). A definition is
+        // read as "until grounded", "grounded means" or "grounded is decided", in any case.
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let mut definitions = Vec::new();
+        let mut stack = vec![docs.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path
+                    .strip_prefix(&docs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if rel.starts_with("history") || rel.starts_with("release-notes") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if rel.ends_with(".md") {
+                    let text = flat(&std::fs::read_to_string(&path).unwrap()).to_lowercase();
+                    for form in ["until grounded", "grounded means", "grounded is decided"] {
+                        for _ in text.matches(form) {
+                            definitions.push(format!("{rel}: {form}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            definitions,
+            ["reference/verified-agent-findings.md: grounded is decided"],
+            "one definition of grounded in docs/"
         );
     }
 

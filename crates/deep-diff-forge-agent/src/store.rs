@@ -23,7 +23,10 @@ impl AnnotationStore {
 
     /// Add an annotation produced by trusted internal engine code.
     ///
-    /// Callers must be internal (engine, TUI) — never an external wire source.
+    /// Callers must be internal (engine, TUI) — never an external wire source. The caller vouches
+    /// for the note's recorded source: [`crate::grounding_of`] classifies a note by that source
+    /// and nothing in the value proves it, so a note from outside goes through
+    /// [`add_untrusted`][Self::add_untrusted].
     /// Returns false for an empty or duplicate ID; existing resolution is preserved.
     /// For untrusted external input use [`add_untrusted`][Self::add_untrusted].
     pub fn add(&mut self, annotation: AgentAnnotation) -> bool {

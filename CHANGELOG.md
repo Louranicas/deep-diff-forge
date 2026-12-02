@@ -371,25 +371,37 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### The review cockpit tells what the other surfaces tell (lane TUI)
 
 - **`deep-diff-forge-agent`: `grounding_of` decides by who wrote a note, not by its evidence
-  strings.** An agent's note with evidence (every `review --findings` note that has an `evidence`
-  field) was `PartiallyGrounded`, and so was every engine note; now the agent's note is
+  strings.** An agent's note with evidence (a `review --findings` note with at least one evidence
+  string) was `PartiallyGrounded`, and so was every engine note; now the agent's note is
   `Ungrounded` and the engine's note with evidence is `Grounded`. `PartiallyGrounded` stays in the
-  enum and is produced for no note; `AnnotationStore::by_grounding` follows. Grounded means
-  written by this engine from the patch on screen; nothing an agent supplies is checked beyond its
-  anchor (`docs/reference/verified-agent-findings.md`). In the cockpit the engine's notes say
-  `grounded` in green and every agent's note `ungrounded` in the warning colour, also one whose
-  agent names itself as the engine in another case, with white space or with look-alike letters;
-  both said `partially_grounded` in the warning colour before.
-- **The cockpit shows the `\` notes the layouts print**: `\ No newline at end of file`,
-  `\ non-UTF-8 line, shown lossily`, and `\ differs from its pair only in bytes shown alike`
-  when a removed and an added line look the same in the cells the cockpit shows (a trailing space,
-  a tab against four spaces, a change past the pane's or the column's edge). A change of only the
-  final newline, or of trailing white space, showed two identical rows.
+  enum and is produced for no note; `AnnotationStore::by_grounding` follows. The function
+  classifies a note by its recorded source: the command line admits an agent's note only through
+  the findings check, which names every finding `agent:<name>`, so no findings file reaches the
+  engine's label; a program that builds notes itself vouches for their source and passes outside
+  notes through `AnnotationStore::add_untrusted` (`docs/reference/verified-agent-findings.md`).
+  In the cockpit the engine's notes say `grounded` in green and every agent's note `ungrounded` in
+  the warning colour, also one whose agent names itself as the engine in another case, with white
+  space or with look-alike letters; both said `partially_grounded` in the warning colour before.
+  The `notes` panel colours each heading the same way and indents every row of a note's body, so
+  an agent's text can no longer stand where a heading stands; an agent's body shows box-drawing
+  characters escaped, so it cannot draw a note box; and the label follows the source in a note's
+  title, before the file name.
+- **The cockpit shows `\` notes**: `\ No newline at end of file` and `\ non-UTF-8 line, shown
+  lossily` wherever the layouts print them (a context line that carries one is never folded), and
+  `\ differs from its pair only in bytes shown alike` when a removed and an added line look the
+  same in the cells the cockpit shows (a trailing space, a tab against four spaces, a change past
+  the pane's or the column's edge, judged with number fields as wide as the file's largest line
+  number). The look-alike note is judged by each surface against its own cells (`--layout inline`
+  advances a tab to the terminal's 8-column stop, the cockpit shows four spaces; the columns
+  differ in width), so the two can differ on it in either direction. A change of only the final
+  newline, or of trailing white space, showed two identical rows.
 - **`review` reads a patch that is not UTF-8** as `--stdin-patch` does (each such line decoded
   per file and marked); it exited 3. `--findings` seals the bytes read, as `findings verify` does.
 - **`review` with its standard output redirected refuses** with exit 2 and one line on stderr,
   before it reads the patch or touches the terminal; it put the terminal in raw mode, wrote its
-  escape sequences into the file, waited for `q` and exited 0. `review --probe` is unchanged.
+  escape sequences into the file, waited for `q` and exited 0. The refusal comes before any file
+  is opened (an unreadable `--findings` file exited 3 first). `review --probe` still works with
+  stdout redirected.
 - **One frame grows linearly in files and directories**: the tree's directory groups and each
   file's notes are indexed once, the start matches ranked files by path through a map, and the
   command panel builds only the rows in view (15,000 files in 15,000 directories took 1.3 s for
@@ -397,7 +409,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - **A signal gives the terminal back.** SIGTERM, SIGHUP (the terminal closing) and SIGINT end a
   live review with the terminal restored as `q` restores it, and exit with 128 plus the signal's
   number; the review died and left the terminal raw, in the alternate screen, with mouse capture
-  on and the cursor hidden.
+  on and the cursor hidden. Taking the terminal and giving it back follow one order, so a signal
+  during start-up cannot leave raw mode on, and `deep_diff_forge_tui::run` closes and joins its
+  signal worker on every way out.
 - **`review` says which flag had no effect**: `--cols` or `--rows` without `--probe`, and
   `--palette` with `--cmd`, each print one `note:` line on stderr; the run is unchanged (they were
   taken in silence).
