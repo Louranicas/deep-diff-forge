@@ -616,34 +616,6 @@ impl Write for CappedBuf {
     }
 }
 
-/// Bound `requested` for `error.data.requested` so an oversized or hidden-heavy `_meta` version
-/// value cannot amplify outbound frames while short strings like `"1900-01-01"` stay exact.
-fn bounded_requested_version(requested: &Value) -> Value {
-    match requested {
-        Value::Null | Value::Bool(_) | Value::Number(_) => requested.clone(),
-        Value::String(s)
-            if s.len() <= ECHO_BYTES
-                && !s.contains(deep_diff_forge_core::is_unsafe_in_untrusted_text) =>
-        {
-            Value::String(s.clone())
-        }
-        Value::String(s) => {
-            Value::String(deep_diff_forge_core::display_safe_bounded(s, ECHO_BYTES))
-        }
-        other => {
-            let mut writer = CappedBuf {
-                bytes: Vec::with_capacity(ECHO_BYTES + 1),
-                cap: ECHO_BYTES + 1,
-            };
-            let _ = serde_json::to_writer(&mut writer, other);
-            let preview = String::from_utf8_lossy(&writer.bytes);
-            Value::String(deep_diff_forge_core::display_safe_bounded(
-                &preview, ECHO_BYTES,
-            ))
-        }
-    }
-}
-
 /// The era of one request: modern when its `_meta` names a protocol version, legacy when the
 /// handshake happened and it names none.
 fn era_of(params: &Value, legacy: Option<&str>) -> Result<Era, Reject> {
