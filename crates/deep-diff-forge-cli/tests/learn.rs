@@ -519,9 +519,11 @@ fn assert_terminal_safe(text: &str) {
 const HOSTILE: &str = "\u{1b}]0;pwned\u{7}\u{1b}[2J\rrecorded: forged\u{202e}evil";
 
 /// Register KI-280: the parser's words for a refused receipt quote the input; they reach the
-/// terminal through `display_safe_bounded`: every control and bidi character as an escape, at
-/// most 1,024 rendered bytes, the cut between whole escapes and the rest counted. Exit 4 and the
-/// sentence's fixed start unchanged. (0.11.1 printed the input raw and whole.)
+/// terminal through `display_safe_bounded_ends`: every control and bidi character as an escape, up
+/// to 1,024 rendered bytes of the quoted error text (its first and last 512, about), the cut
+/// between whole escapes and the bytes left out counted between them, so the parser's end ("expected
+/// …, at line 1 column N") is kept (review 1 of lane LEARN, row 4). Exit 4 and the sentence's
+/// fixed start unchanged. (0.11.1 printed the input raw and whole.)
 #[test]
 fn a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes() {
     let scratch = Scratch::new("learn-echo");
@@ -542,24 +544,31 @@ fn a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes() {
         ),
         "{err}"
     );
-    assert!(err.ends_with(" bytes omitted]\n"), "{err}");
-    let shown = err.trim_start_matches("error: invalid receipt: ");
-    assert!(shown.find("... [").unwrap() <= 1024, "{err}");
+    assert!(err.contains(" bytes omitted] ...xxx"), "{err}");
+    assert!(
+        err.contains("xxx`, expected one of `patch`, `syntax`, `hybrid` at line 1 column "),
+        "the parser's end was not kept: {err}"
+    );
+    assert!(
+        rendered(err.trim_start_matches("error: invalid receipt: ")) <= 1024,
+        "{err}"
+    );
 
-    // An escape that would straddle the 1,024th byte is left out whole, never parted: the 36
-    // bytes of "deserialize error: unknown variant `", 986 of `x`, then ESC (4 bytes shown).
+    // An escape that would straddle the end of the kept start (512 bytes) is left out whole,
+    // never parted: the 36 bytes of "deserialize error: unknown variant `", 474 of `x`, then ESC
+    // (4 bytes shown).
     let straddle = RECEIPT.replace(
         r#""strategy":"syntax""#,
         &format!(
             r#""strategy":{}"#,
-            serde_json::json!(format!("{}\u{1b}{}", "x".repeat(986), "y".repeat(2000)))
+            serde_json::json!(format!("{}\u{1b}{}", "x".repeat(474), "y".repeat(2000)))
         ),
     );
     let (code, _, err) = learn(&state, &["record", "--stdin"], &straddle);
     assert_eq!(code, 4, "{err}");
     let head = format!(
         "error: invalid receipt: deserialize error: unknown variant `{}... [",
-        "x".repeat(986)
+        "x".repeat(474)
     );
     assert!(
         err.starts_with(&head),
@@ -577,7 +586,8 @@ fn a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes() {
     let (code, _, err) = learn(&state, &["record", "--stdin"], &typed);
     assert_eq!(code, 4, "{err}");
     assert_terminal_safe(&err);
-    assert!(err.ends_with(" bytes omitted]\n"), "{err}");
+    assert!(err.contains(" bytes omitted] ..."), "{err}");
+    assert!(err.contains(", expected u64 at line 1 column "), "{err}");
     let (_, out, _) = learn(&state, &["status", "--json"], "");
     assert_eq!(total(&out), 0, "a refused receipt was written");
 }
@@ -613,7 +623,25 @@ fn a_stored_line_reaches_the_terminal_safe_and_cut() {
             ),
             "{err}"
         );
-        assert!(err.ends_with(" bytes omitted]\n"), "{err}");
+        assert!(err.contains(" bytes omitted] ...xxx"), "{err}");
+        assert!(
+            err.contains("xxx`, expected one of `patch`, `syntax`, `hybrid` at line 1 column "),
+            "the parser's end was not kept: {err}"
+        );
+        assert!(
+            rendered(err.trim_start_matches("error: could not read learning store: ")) <= 1024,
+            "{err}"
+        );
+    }
+}
+
+/// The rendered bytes of the quoted error text in `shown` (one line): without the count of
+/// bytes left out and the line's end.
+fn rendered(shown: &str) -> usize {
+    let shown = shown.strip_suffix('\n').unwrap_or(shown);
+    match (shown.find("... ["), shown.find(" bytes omitted] ...")) {
+        (Some(from), Some(to)) => shown.len() - (to + " bytes omitted] ...".len() - from),
+        _ => shown.len(),
     }
 }
 

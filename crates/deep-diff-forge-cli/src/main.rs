@@ -980,7 +980,7 @@ fn learn_record(opts: &[String]) {
             // goes): shown safe and cut, never raw (register KI-280).
             eprintln!(
                 "error: invalid receipt: {}",
-                display_safe_bounded(&err.to_string(), LEARN_ECHO_BYTES)
+                deep_diff_forge_core::display_safe_bounded_ends(&err.to_string(), LEARN_ECHO_BYTES)
             );
             std::process::exit(exit::INVALID_INPUT);
         }
@@ -1006,14 +1006,16 @@ fn learn_record(opts: &[String]) {
     );
 }
 
-/// The most rendered bytes of an error's own words a `learn` command prints: the parser's words
-/// quote the receipt, and a stored line's error quotes the store (register KI-280).
+/// The most rendered bytes of an error's own words a `learn` command prints (about its first and
+/// its last half, the count of bytes left out between them): the parser's words quote the receipt,
+/// and a stored line's error quotes the store (register KI-280); their end says what was expected
+/// and where (review 1 of lane LEARN, row 4).
 const LEARN_ECHO_BYTES: usize = 1024;
 
 /// What a `learn` command says of a store error. When the store refused the call by one of its
 /// budgets or by its replacement, a fixed sentence that names the store's file (a shown path),
 /// the cause and what its user can do; nothing trims the store but its user (KI-279, review 1 of
-/// lane LEARN). Any other error in its own words through `display_safe_bounded`, so a stored
+/// lane LEARN). Any other error in its own words through `display_safe_bounded_ends`, so a stored
 /// line's text (an error quotes it) reaches the terminal safe and cut (KI-280). `nothing` is
 /// "; nothing was recorded" when the call was a write, else empty.
 fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &str) -> String {
@@ -1021,7 +1023,7 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
         MAX_RECEIPTS, StoreRefusal, learning_dir, receipts_path, store_refusal,
     };
     let Some(why) = store_refusal(err) else {
-        return display_safe_bounded(&err.to_string(), LEARN_ECHO_BYTES);
+        return deep_diff_forge_core::display_safe_bounded_ends(&err.to_string(), LEARN_ECHO_BYTES);
     };
     let file = learning_dir()
         .map(|dir| {
