@@ -27,7 +27,7 @@ Status labels: **shipped** is everything in this list; **planned** (unowned) are
   `--cluster [--parallel serial|auto|N]` runs bounded parallel `patch` and `risk` lanes.
 - **Withdrawn 2026-10-31:** the `chain`, `cluster` and `loom` top-level subcommands, each refused
   with exit 2 and its replacement (`deep-diff-forge --help`, "WITHDRAWN").
-- **No shared cache:** the daemon holds bounded LRU sessions only (64 sessions / 128 MiB retained);
+- **No shared cache:** the daemon holds bounded LRU sessions only (64 sessions / 128 MiB accounted);
   `daemon.health` reports `cache_entries: 0` (`crates/deep-diff-forge-daemon/src/handler.rs`,
   decision D-03).
 
@@ -321,7 +321,7 @@ flowchart LR
     subgraph EngineBox["deep-diff-forge-daemon Engine (Protocol 3)"]
         Admit["admission.rs: 160 MiB shared read budget + 128 MiB FIFO in-flight cap (30 s wait)"]
         Dispatch["handler.rs dispatch: 17 JSON-RPC methods"]
-        Sessions["Sessions table: max 64 LRU / 128 MiB retained (cache_entries: 0)"]
+        Sessions["Sessions table: max 64 LRU / 128 MiB accounted (cache_entries: 0)"]
         Views["views.rs + pages.rs: byte-exact paging + unified invisible-char escaping"]
         Metrics["metrics.rs + exposition.rs: JSON + Prometheus metrics"]
     end

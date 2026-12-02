@@ -52,7 +52,7 @@ statuses, modes and blob IDs from `git diff --raw -z` records. Unlike
 ```bash
 deep-diff-forge --git-working-tree --include-untracked --json  # staged + unstaged + untracked vs HEAD
 deep-diff-forge --git-staged --rank                            # index vs HEAD
-deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --repo ../other --json  # commit range, from the merge base
+deep-diff-forge --git-range "$(git -C ../other merge-base main HEAD)..HEAD" --repo ../other --json  # commit range, from the merge base
 deep-diff-forge --git-working-tree --acquisition-json          # deep-diff-forge.git-acquisition.v0
 ```
 

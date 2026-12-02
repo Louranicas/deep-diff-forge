@@ -329,7 +329,7 @@ CARGO_TARGET_DIR=target cargo test --workspace --locked
 deep-diff-forge --self-test
 deep-diff-forge doctor
 deep-diff-forge agent doctor --json
-deep-diff-forge --git-range "origin/main..HEAD" --diagnostics --json \
+deep-diff-forge --git-range "$(git merge-base origin/main HEAD)..HEAD" --diagnostics --json \
   --require-files --require-hunks --fail-on security,integrity > review-diagnostics.json
 ```
 
