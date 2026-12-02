@@ -12062,7 +12062,7 @@ fn a_tree_whose_look_hangs_is_counted_as_not_reached() {
 /// tree the hook named correctly was not found.) The path is read by the hook's quoting
 /// ([`shown_path_end`]), so a quote in a directory's name does not end it (closing round:
 /// such a `TMPDIR` made the named tree unfound again); each path is given as the hook wrote
-/// it, its quotes escaped.
+/// it, its quotes and backslashes escaped.
 fn shown_paths<'a>(said: &'a str, before: &str, after: &str) -> Vec<&'a str> {
     let closing = after
         .strip_prefix('"')
@@ -12083,17 +12083,20 @@ fn shown_paths<'a>(said: &'a str, before: &str, after: &str) -> Vec<&'a str> {
 }
 
 /// Where a path the hook wrote between quotes ends: the index in `text`, which begins just
-/// after the opening quote, of the closing quote. The rule is `hook::shown_path`'s at this
-/// base, in this one place: it writes a `"` of the path as `\"`; the other escapes it writes
-/// (a control character as `\xHH`, a bidi or invisible one as `\u{XXXX}`, by `display_safe`)
-/// hold no quote and do not end in `\`, so `\"` is a quote of the path and the first other `"`
-/// closes it. A change to how `shown_path` escapes changes this reader with it.
+/// after the opening quote, of the closing quote. The rule is `hook::shown_path`'s since lane
+/// ESC, in this one place: every `\` it writes begins an escape whose next character is `\`,
+/// `"`, `x` or `u` (`\\` a backslash, `\"` a quote, `\x09`, `\x0d` a control character,
+/// `\u{2026}` the cut mark typed in a name, `\u{202e}` a bidi or invisible one), and none of
+/// those escapes holds a quote after its first two characters; so a `\` and the character after
+/// it are skipped, and the first other `"` closes the path. (Before lane ESC a `\` was written
+/// as it was, and a path ending in `\` ended `\"` like an escaped quote.) A change to how
+/// `shown_path` escapes changes this reader with it.
 fn shown_path_end(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
-            b'\\' if bytes.get(at + 1) == Some(&b'"') => at += 2,
+            b'\\' => at += 2,
             b'"' => return Some(at),
             _ => at += 1,
         }
@@ -12206,6 +12209,13 @@ fn the_tests_readers_take_whole_counts_and_paths_cut_in_the_middle() {
     let linked = "/var/q\\\"-x…/linked";
     let timing = format!(
         "deep-diff-forge: UNJUDGED.\nUncommitted changes in \"{linked}\": UNJUDGED\n  not judged: the judge was stopped before it gave a verdict (this run had 20.0 of the 26.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it).\nUncommitted changes in \"/var/q\\\"-x…/repo\": FAIL\n"
+    );
+    // a backslash in a directory's name, and a path that ends in one: since lane ESC the hook
+    // writes `\` as `\\`, so `…\\"` is a backslash and then the closing quote
+    let ends = format!("{before}/var/b\\\\-q/t6\\\\{after}; {before}/s/t5{after}.");
+    assert_eq!(
+        shown_paths(&ends, before, after),
+        ["/var/b\\\\-q/t6\\\\", "/s/t5"]
     );
     assert_eq!(
         shown_paths(&timing, "Uncommitted changes in \"", "\": "),
