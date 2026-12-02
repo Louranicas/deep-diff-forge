@@ -381,7 +381,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   refused unparsed with `INVALID_REQUEST` (-32600, "request's JSON would take up to N bytes to
   parse, … send fewer values"), on the socket, in `rpc` and in the MCP server; the refusal carries
   the request's top-level `id` when a linear read finds it (a number, or a string of at most 256
-  bytes with no escape), else null, and on MCP only a line the scan proves to be a notification (valid JSON, an object whose top-level member names are all written literally, none of them `id`) gets no answer. Before, every
+  bytes with no escape), else null, and on MCP only a line the scan proves to be a notification (valid JSON, an object whose top-level member names are all written literally, none of them `id`) gets no answer. MCP can return a −32600 error with null ID for a genuine density-refused notification when any top-level member name contains a JSON escape. Earlier versions that stayed silent on that spelling include 0.11.1. On the MCP dense refusal path, identifying a possible notification takes additional linear passes over the frame. The syntax pass builds no JSON value tree and uses temporary heap storage proportional to nesting depth. The check is a skipped-value syntax pass: it accepts some number and escape forms the ordinary reader rejects, and it decides only silence, never acceptance. Before, every
   line was parsed whole first: a 79 MiB line of `[0,0,…]` took the daemon to 2.67 GB and two at
   once to 5.34 GB (the MCP server 1.1 GB for a 64 MiB line). `params` and the id are moved out of a
   parsed request, not copied (the copy was half of that), and a request weighs the larger of its
@@ -393,7 +393,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   and either could be refused busy after 30 s. They still need a connection: a data slot, one of
   the two control slots, or beyond them the overflow thread, which answers only `daemon.shutdown`.
 - **Connections beyond every slot no longer hold the accept loop.** One overflow thread reads them
-  without blocking. Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. A further arrival closes the longest-waiting overflow connection, which can be a stop still half sent; the client retries. Before (0.11.1 too), the accept loop read each for 250 ms: a stop
+  without blocking. Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. If an overflow stage fills, it can discard its own oldest connection, including a partly sent stop. The client must retry that stop. Before (0.11.1 too), the accept loop read each for 250 ms: a stop
   behind 12 silent connections took 3.07 s, and arrivals could hold it off without end.
 - **A new `--socket` parent is secured through a handle.** It is created at mode `0700` and set
   through a descriptor opened without following a link; before, it was chmodded by path, so a link

@@ -132,7 +132,8 @@ pub enum TopLevelId {
     /// object).
     Absent,
     /// A number, `null`, or a string of at most [`MAX_ECHOED_ID_BYTES`] bytes with no escape: the
-    /// last such member, as the parser would keep the last.
+    /// last such member read literally. Duplicate names get no correlation guarantee: the refusal
+    /// carries the last readable literal id, or null.
     Echo(Value),
     /// An `id` the refusal does not repeat: a longer string, one with escapes, an object, an array
     /// or a boolean.
@@ -213,9 +214,12 @@ pub fn top_level_id(line: &[u8]) -> TopLevelId {
 /// DS-A8): valid JSON whose first byte that is not white space is `{`, every top-level member name
 /// written literally (no backslash), and none of them `id`. Only such a line, when it is too dense
 /// to parse, gets no answer on MCP; a line this cannot prove (an escaped member name, a batch, a
-/// byte-order mark, a line cut short or malformed) is answered. The validity check skips every
-/// value without keeping it (`serde::de::IgnoredAny`), so it allocates nothing for the line's
-/// values; the member names are read by the same linear walk as [`top_level_id`].
+/// byte-order mark, a line cut short or malformed) is answered. The validity check is a
+/// skipped-value syntax pass (`serde::de::IgnoredAny`): it accepts some number and escape forms the
+/// ordinary reader rejects, and it decides only silence, never acceptance. On the MCP dense refusal
+/// path, identifying a possible notification takes additional linear passes over the frame. The
+/// syntax pass builds no JSON value tree and uses temporary heap storage proportional to nesting
+/// depth. The member names are read by the same linear walk as [`top_level_id`].
 #[must_use]
 pub fn proves_notification(line: &[u8]) -> bool {
     let first = line.iter().position(|b| !b.is_ascii_whitespace());
