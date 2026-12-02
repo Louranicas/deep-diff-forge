@@ -2806,6 +2806,11 @@ fn a_relative_path_entry_is_never_searched() {
         String::from_utf8_lossy(&review.stderr)
     );
     assert!(
+        !String::from_utf8_lossy(&review.stderr).contains("the provider ran"),
+        "a provider that never started was said to have run: {}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert!(
         !marker.exists(),
         "a planted program ran: {}",
         fs::read_to_string(&marker).unwrap()

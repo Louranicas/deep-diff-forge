@@ -41,7 +41,9 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
                 }
             };
             let result = run_reviewer(Path::new(&args[1]), &args[2], round)?;
-            if result.outcome != Outcome::Passed
+            // A provider that never started (not found, or its start failed: `Unavailable`) had
+            // no environment; its job's stderr.log says why it did not start.
+            if !matches!(result.outcome, Outcome::Passed | Outcome::Unavailable)
                 && let Some(remedy) = crate::execution::provider_remedy(
                     &std::fs::canonicalize(&args[1])?,
                     &result.job,
