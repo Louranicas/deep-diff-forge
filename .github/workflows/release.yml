@@ -135,6 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
+            RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS \
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS \
             CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS \
@@ -184,7 +185,10 @@ jobs:
           }
           encoded_rustflags="$(build_flags rust)"
           cflags="$(build_flags c)"
-          CARGO_ENCODED_RUSTFLAGS="${encoded_rustflags}" CFLAGS="${cflags}" CXXFLAGS="${cflags}" cargo build --release --locked -p deep-diff-forge-cli --target "${TARGET}"
+          env -u CFLAGS_x86_64-unknown-linux-gnu -u CFLAGS_aarch64-unknown-linux-gnu \
+            -u CXXFLAGS_x86_64-unknown-linux-gnu -u CXXFLAGS_aarch64-unknown-linux-gnu \
+            CARGO_ENCODED_RUSTFLAGS="${encoded_rustflags}" CFLAGS="${cflags}" CXXFLAGS="${cflags}" \
+            cargo build --release --locked -p deep-diff-forge-cli --target "${TARGET}"
       # The shipped binary must run and review a patch before anything is published from it.
       - name: smoke the release binary
         shell: bash

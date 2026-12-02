@@ -1219,10 +1219,8 @@ fn refuse_foreign_git_dirs(
                         return Foreign::Inside(ind);
                     }
                 } else if meta.file_type().is_file()
-                    && meta.len() <= 4096
-                    && let Ok(text) = std::fs::read_to_string(&dotgit)
-                    && let Some(raw) = text.strip_prefix("gitdir: ")
-                    && let Ok(git_dir) = std::fs::canonicalize(repo.join(raw.trim_end()))
+                    && let Some(raw) = deep_diff_forge_patch::read_gitdir_pointer(&dotgit)
+                    && let Ok(git_dir) = std::fs::canonicalize(repo.join(raw))
                     && allowed.iter().any(|root| git_dir.starts_with(root))
                     && !std::fs::symlink_metadata(git_dir.join("HEAD"))
                         .is_ok_and(|head| head.file_type().is_symlink())

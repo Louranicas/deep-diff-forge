@@ -14,7 +14,7 @@
 
 use deep_diff_forge_patch::{
     GitAcquireError, GitAcquireOptions, GitAcquisition, GitChange, GitChangeKind, GitChangeOrigin,
-    GitPath, GitSelection, StructuredDiff, acquire_git, diff_files, git_version,
+    GitConfinement, GitPath, GitSelection, StructuredDiff, acquire_git, diff_files, git_version,
 };
 use deep_diff_forge_testkit::Scratch;
 use std::ffi::OsString;
@@ -1649,20 +1649,47 @@ fn a_git_helper_that_outlives_git_cannot_stretch_the_acquisition() {
         .status()
         .unwrap();
     assert!(made.success());
-    let opts = GitAcquireOptions {
+    // Part 1: Unconfined path — `sleep 8 &` genuinely outlives the stub and keeps
+    // stdout/stderr open, so `run_git`'s reader-thread join deadline must fire.
+    let unconfined_opts = GitAcquireOptions {
+        git_program: stub.clone().into_os_string(),
+        time_limit: std::time::Duration::from_millis(300),
+        confinement: GitConfinement::Off,
+        ..options(false)
+    };
+    let started = std::time::Instant::now();
+    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &unconfined_opts);
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(4),
+        "a helper that outlived Git stretched the unconfined acquisition to {took:?}: {result:?}"
+    );
+    assert!(
+        matches!(result, Err(GitAcquireError::TimedOut { .. })),
+        "{result:?}"
+    );
+
+    // Part 2: Default (`Auto`) confinement — with Linux `bwrap --unshare-pid`,
+    // PID-1 exit immediately kernel-reaps `sleep 8 &` (producing empty output ->
+    // `InvalidSelection`); on hosts without `bwrap`, the join deadline yields
+    // `TimedOut`. In neither case may the child stretch the acquisition.
+    let auto_opts = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
-    let took = started.elapsed();
+    let auto_result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &auto_opts);
+    let auto_took = started.elapsed();
     assert!(
-        took < std::time::Duration::from_secs(4),
-        "a helper that outlived Git stretched the acquisition to {took:?}: {result:?}"
+        auto_took < std::time::Duration::from_secs(4),
+        "a helper that outlived Git stretched the confined acquisition to {auto_took:?}: {auto_result:?}"
     );
     assert!(
-        matches!(result, Err(GitAcquireError::TimedOut { .. })),
-        "{result:?}"
+        matches!(
+            auto_result,
+            Err(GitAcquireError::TimedOut { .. } | GitAcquireError::InvalidSelection { .. })
+        ),
+        "{auto_result:?}"
     );
 }

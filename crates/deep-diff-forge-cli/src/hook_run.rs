@@ -2016,7 +2016,8 @@ fn try_lock_session_for_prune(at: &At, stem: &str) -> Option<nix::fcntl::Flock<s
             (
                 OFlag::O_WRONLY
                     .union(OFlag::O_CREAT)
-                    .union(OFlag::O_NONBLOCK),
+                    .union(OFlag::O_NONBLOCK)
+                    .union(OFlag::O_NOFOLLOW),
                 Mode::S_IRUSR.union(Mode::S_IWUSR),
             ),
         )

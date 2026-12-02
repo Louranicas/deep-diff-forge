@@ -339,19 +339,21 @@ const MAX_HEAD_SNAPSHOT_BYTES: usize = 64 * 1024;
     )
 ))]
 // O_NOFOLLOW (0o100_000) | O_NONBLOCK (0o4000)
-const O_NOFOLLOW_NONBLOCK: i32 = 0o104_000;
+const O_NOFOLLOW_NONBLOCK: Option<i32> = Some(0o104_000);
 
 #[cfg(all(
     target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
 ))]
 // O_NOFOLLOW (0o400_000) | O_NONBLOCK (0o4000)
-const O_NOFOLLOW_NONBLOCK: i32 = 0o404_000;
+const O_NOFOLLOW_NONBLOCK: Option<i32> = Some(0o404_000);
 
 #[cfg(any(
     target_os = "macos",
@@ -362,12 +364,26 @@ const O_NOFOLLOW_NONBLOCK: i32 = 0o404_000;
     target_os = "dragonfly"
 ))]
 // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
-const O_NOFOLLOW_NONBLOCK: i32 = 0x0104;
+const O_NOFOLLOW_NONBLOCK: Option<i32> = Some(0x0104);
 
 #[cfg(all(
     unix,
     not(any(
-        target_os = "linux",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
@@ -376,7 +392,7 @@ const O_NOFOLLOW_NONBLOCK: i32 = 0x0104;
         target_os = "dragonfly"
     ))
 ))]
-const O_NOFOLLOW_NONBLOCK: i32 = 0;
+const O_NOFOLLOW_NONBLOCK: Option<i32> = None;
 
 static PRIVATE_RUNTIME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -416,19 +432,67 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 }
 
 /// Whether `path` is a forbidden broad root or kernel pseudo-filesystem path that must never be
-/// added as an extra `--ro-bind` in `bwrap` (`R2-B1`).
-#[cfg(target_os = "linux")]
+/// mounted as a `--ro-bind` in `bwrap` (`R2-B1`, `R3-2`). Normalizes lexical `..` first so paths
+/// like `/usr/..` or `/usr/../proc` are rejected fail-closed.
 fn is_forbidden_bwrap_ro_bind(path: &Path) -> bool {
-    !path.is_absolute()
-        || path == Path::new("/")
-        || path == Path::new("/proc")
-        || path.starts_with("/proc/")
-        || path == Path::new("/dev")
-        || path.starts_with("/dev/")
-        || path == Path::new("/sys")
-        || path.starts_with("/sys/")
-        || path == Path::new("/run")
-        || path.starts_with("/run/")
+    if !path.is_absolute() {
+        return true;
+    }
+    let norm = normalize_lexical_path(path);
+    norm == Path::new("/")
+        || norm == Path::new("/proc")
+        || norm.starts_with("/proc/")
+        || norm == Path::new("/dev")
+        || norm.starts_with("/dev/")
+        || norm == Path::new("/sys")
+        || norm.starts_with("/sys/")
+        || norm == Path::new("/run")
+        || norm.starts_with("/run/")
+}
+
+/// Fail closed if any discovered repository directory resolves to `/` or a kernel pseudo-fs
+/// (`/proc`, `/dev`, `/sys`, `/run`) (`R3-2`).
+fn validate_confinement_dirs(dirs: &RepositoryDirs) -> Result<(), GitAcquireError> {
+    if is_forbidden_bwrap_ro_bind(&dirs.top)
+        || is_forbidden_bwrap_ro_bind(&dirs.git_dir)
+        || is_forbidden_bwrap_ro_bind(&dirs.common_dir)
+    {
+        return Err(GitAcquireError::FileRefused {
+            side: "repository",
+            detail: "repository directory resolves to a forbidden root or kernel pseudo-filesystem"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Walk upward from canonical `repo` to locate the nearest ancestor (including `repo` itself)
+/// holding a `.git` entry (checked via `symlink_metadata`).
+fn nearest_dotgit_ancestor(canon_repo: &Path) -> Option<PathBuf> {
+    let mut cur = canon_repo;
+    loop {
+        if std::fs::symlink_metadata(cur.join(".git")).is_ok() {
+            return Some(cur.to_path_buf());
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `options.env` or the process environment explicitly overrides `GIT_DIR` or
+/// `GIT_WORK_TREE`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "checks caller GIT_DIR/GIT_WORK_TREE override before enforcing core.worktree containment"
+)]
+fn has_explicit_git_dir_or_work_tree(options: &GitAcquireOptions) -> bool {
+    let in_opts = options
+        .env
+        .iter()
+        .any(|(k, _)| k == OsStr::new("GIT_DIR") || k == OsStr::new("GIT_WORK_TREE"));
+    in_opts || std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some()
 }
 
 /// Whether `target` (lexically or after canonicalizing its deepest existing ancestor) lies inside
@@ -474,75 +538,143 @@ fn classify_include_target(
     dirs: &RepositoryDirs,
     extra_ro_binds: &[PathBuf],
 ) -> Result<IncludeTargetKind, GitAcquireError> {
-    let norm = normalize_lexical_path(target);
+    use std::path::Component;
     let inside_roots = |p: &Path| {
         p.starts_with(&dirs.top)
             || p.starts_with(&dirs.common_dir)
             || p.starts_with(&dirs.git_dir)
             || extra_ro_binds.iter().any(|b| p.starts_with(b))
     };
-    let lexical_inside = inside_roots(&norm);
 
-    // Resolve the deepest existing ancestor (or `norm` itself) to detect intermediate directory
-    // symlinks pointing outside the repository (e.g. `../linkdir/secret.cfg`).
-    let mut existing_canon: Option<PathBuf> = None;
-    if let Ok(c) = std::fs::canonicalize(&norm) {
-        existing_canon = Some(c);
-    } else {
-        let mut cur = norm.as_path();
-        while let Some(parent) = cur.parent() {
-            if let Ok(c) = std::fs::canonicalize(parent) {
-                existing_canon = Some(c);
-                break;
+    // Walk uncollapsed path components one by one with `symlink_metadata` so neither a dangling
+    // intermediate symlink (`../linkdir/secret.cfg`) nor a `..` collapse across a symlink
+    // (`../sublink/../other.cfg`) can bypass symlink refusal (`R3-3`).
+    let mut cur = PathBuf::new();
+    let mut seen_missing = false;
+    for comp in target.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if seen_missing {
+                    let prev_inside = inside_roots(&cur);
+                    let _ = cur.pop();
+                    if prev_inside || inside_roots(&cur) {
+                        return Err(GitAcquireError::FileRefused {
+                            side: "repository",
+                            detail: "Git config [include] traverses `..` across a non-existent path inside mounted roots"
+                                .to_owned(),
+                        });
+                    }
+                } else {
+                    let _ = cur.pop();
+                }
             }
-            if parent == cur {
-                break;
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if seen_missing {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if inside_roots(&cur) || cur.parent().is_some_and(inside_roots) {
+                            return Err(GitAcquireError::FileRefused {
+                                side: "repository",
+                                detail: "Git config [include] traverses a symlink inside mounted repository roots"
+                                    .to_owned(),
+                            });
+                        }
+                        match std::fs::canonicalize(&cur) {
+                            Ok(resolved) => cur = resolved,
+                            Err(_) => seen_missing = true,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        seen_missing = true;
+                    }
+                    Err(_) => {
+                        if inside_roots(&cur) || cur.parent().is_some_and(inside_roots) {
+                            return Err(GitAcquireError::FileRefused {
+                                side: "repository",
+                                detail: "Git config [include] component could not be verified inside mounted roots"
+                                    .to_owned(),
+                            });
+                        }
+                        seen_missing = true;
+                    }
+                }
             }
-            cur = parent;
         }
     }
-    let canon_inside = existing_canon.as_deref().is_some_and(inside_roots);
 
-    if lexical_inside && !canon_inside {
-        return Err(GitAcquireError::FileRefused {
-            side: "repository",
-            detail: "Git config [include] traverses a symlink outside mounted repository roots"
-                .to_owned(),
-        });
-    }
-    if canon_inside {
-        Ok(IncludeTargetKind::InsideMounts(norm))
+    if inside_roots(&cur) {
+        if is_forbidden_bwrap_ro_bind(&cur) {
+            return Err(GitAcquireError::FileRefused {
+                side: "repository",
+                detail:
+                    "Git config [include] resolves to a forbidden root or kernel pseudo-filesystem"
+                        .to_owned(),
+            });
+        }
+        Ok(IncludeTargetKind::InsideMounts(cur))
     } else {
+        let lex_norm = normalize_lexical_path(target);
+        if inside_roots(&lex_norm) {
+            return Err(GitAcquireError::FileRefused {
+                side: "repository",
+                detail: "Git config [include] traverses a symlink outside mounted repository roots"
+                    .to_owned(),
+            });
+        }
         Ok(IncludeTargetKind::OutsideMounts)
     }
 }
 
-/// Scan all `[section]` / `[section "subsection"]` headers on a Git config line, returning
-/// `(header_count, any_include, final_is_include, remainder_after_last_header)`.
-fn scan_config_section_headers(line: &str) -> Result<(usize, bool, bool, &str), GitAcquireError> {
-    let mut rest = line.trim_start();
+fn trim_git_ascii_ws_start(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c))
+        .map_or(&bytes[0..0], |i| &bytes[i..])
+}
+
+fn trim_git_ascii_ws(bytes: &[u8]) -> &[u8] {
+    let start = trim_git_ascii_ws_start(bytes);
+    start
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c))
+        .map_or(&start[0..0], |i| &start[..=i])
+}
+
+/// Scan all `[section]` / `[section "subsection"]` headers on a raw Git config line byte slice
+/// (matching Git's byte-by-byte `config.c` scanner before UTF-8 validation so non-UTF-8 comments
+/// or subsections on an `[include]` / `[includeIf]` header can never bypass snapshotting; `R3-1`),
+/// returning `(header_count, any_include, final_is_include, remainder_after_last_header)`.
+fn scan_config_section_headers(line: &[u8]) -> Result<(usize, bool, bool, &[u8]), GitAcquireError> {
+    let mut rest = trim_git_ascii_ws_start(line);
     let mut count = 0usize;
     let mut any_include = false;
     let mut last_include = false;
-    while rest.starts_with('[') {
+    while rest.starts_with(b"[") {
         let after_open = &rest[1..];
         let mut in_quotes = false;
         let mut escaped = false;
         let mut close_idx = None;
-        for (idx, ch) in after_open.char_indices() {
+        for (idx, &b) in after_open.iter().enumerate() {
             if escaped {
                 escaped = false;
                 continue;
             }
-            if ch == '\\' && in_quotes {
+            if b == b'\\' && in_quotes {
                 escaped = true;
                 continue;
             }
-            if ch == '"' {
+            if b == b'"' {
                 in_quotes = !in_quotes;
                 continue;
             }
-            if ch == ']' && !in_quotes {
+            if b == b']' && !in_quotes {
                 close_idx = Some(idx);
                 break;
             }
@@ -553,17 +685,17 @@ fn scan_config_section_headers(line: &str) -> Result<(usize, bool, bool, &str), 
                 detail: "unterminated section header in Git config".to_owned(),
             });
         };
-        let header = after_open[..close].trim();
+        let header = trim_git_ascii_ws(&after_open[..close]);
         let section_name = header
-            .split(|c: char| c.is_ascii_whitespace() || c == '"')
+            .split(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b'"' | b'.'))
             .next()
-            .unwrap_or("");
-        let is_inc = section_name.eq_ignore_ascii_case("include")
-            || section_name.eq_ignore_ascii_case("includeif");
+            .unwrap_or(&[]);
+        let is_inc = section_name.eq_ignore_ascii_case(b"include")
+            || section_name.eq_ignore_ascii_case(b"includeif");
         count += 1;
         any_include |= is_inc;
         last_include = is_inc;
-        rest = after_open[close + 1..].trim_start();
+        rest = trim_git_ascii_ws_start(&after_open[close + 1..]);
     }
     Ok((count, any_include, last_include, rest))
 }
@@ -731,19 +863,14 @@ fn snapshot_and_rewrite_config(
             .unwrap_or(raw_line)
             .strip_suffix(b"\r")
             .unwrap_or_else(|| raw_line.strip_suffix(b"\n").unwrap_or(raw_line));
-        let Ok(line_str) = std::str::from_utf8(stripped) else {
-            if in_include {
-                return Err(GitAcquireError::FileRefused {
-                    side: "repository",
-                    detail: "non-UTF-8 line inside Git [include] section".to_owned(),
-                });
-            }
-            rewritten.extend_from_slice(raw_line);
-            continue;
-        };
-        let trimmed = line_str.trim_start();
-        let (header_prefix, body) = if trimmed.starts_with('[') {
-            let (hdr_count, any_inc, last_inc, rest) = scan_config_section_headers(trimmed)?;
+        // Scan section headers at the byte level BEFORE UTF-8 decoding so non-UTF-8 bytes in
+        // `[include] # <0xff>`, `[core][include] # <0xff>`, or `[includeIf "gitdir:<0xff>"]`
+        // cannot bypass snapshotting or multi-header refusal while still allowing `[filter "<0xff>"]`
+        // to reach filter-census UTF-8 refusal (`R3-1`).
+        let trimmed_bytes = trim_git_ascii_ws_start(stripped);
+        let (header_prefix_bytes, body_bytes) = if trimmed_bytes.starts_with(b"[") {
+            let (hdr_count, any_inc, last_inc, rest_bytes) =
+                scan_config_section_headers(trimmed_bytes)?;
             if hdr_count > 1 && any_inc {
                 return Err(GitAcquireError::FileRefused {
                     side: "repository",
@@ -752,14 +879,29 @@ fn snapshot_and_rewrite_config(
                 });
             }
             in_include = last_inc;
-            let prefix_len = line_str.len().saturating_sub(rest.len());
-            (&line_str[..prefix_len], rest)
+            if any_inc && std::str::from_utf8(stripped).is_err() {
+                return Err(GitAcquireError::FileRefused {
+                    side: "repository",
+                    detail: "non-UTF-8 byte on Git [include] section header line".to_owned(),
+                });
+            }
+            let prefix_len = stripped.len().saturating_sub(rest_bytes.len());
+            (&stripped[..prefix_len], rest_bytes)
         } else {
-            ("", line_str)
+            (&stripped[..0], stripped)
         };
 
-        if in_include
-            && let Some(inc_raw) = parse_include_path_assignment(body)?
+        if !in_include {
+            rewritten.extend_from_slice(raw_line);
+            continue;
+        }
+        let Ok(body) = std::str::from_utf8(body_bytes) else {
+            return Err(GitAcquireError::FileRefused {
+                side: "repository",
+                detail: "non-UTF-8 line inside Git [include] section".to_owned(),
+            });
+        };
+        if let Some(inc_raw) = parse_include_path_assignment(body)?
             && !inc_raw.is_empty()
         {
             let resolved = if let Some(rel_home) = inc_raw.strip_prefix("~/") {
@@ -805,8 +947,8 @@ fn snapshot_and_rewrite_config(
                     write_private_file(&inc_dest, b"")?;
                 }
             }
-            if !header_prefix.is_empty() {
-                rewritten.extend_from_slice(header_prefix.as_bytes());
+            if !header_prefix_bytes.is_empty() {
+                rewritten.extend_from_slice(header_prefix_bytes);
                 rewritten.push(b'\n');
             }
             let quoted = quote_git_config_path(&inc_dest)?;
@@ -1045,6 +1187,16 @@ fn read_regular_nofollow_bounded(
     Ok(read_regular_nofollow_bounded_with_mtime(path, max_bytes)?.map(|snap| snap.bytes))
 }
 
+/// Read a regular non-symlink `.git` pointer file (`gitdir: <target>`) using `O_NOFOLLOW |
+/// O_NONBLOCK` and a 4 KiB cap so a swapped FIFO or symlink can never block or escape (N4).
+pub fn read_gitdir_pointer(dotgit: &Path) -> Option<String> {
+    let bytes = read_regular_nofollow_bounded(dotgit, 4096).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let raw = text.strip_prefix("gitdir: ")?;
+    let trimmed = raw.trim_end();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Like [`read_regular_nofollow_bounded`], also returning the opened file descriptor's modification
 /// timestamp so private index copies preserve Git's racy-git `index.mtime` semantics.
 fn read_regular_nofollow_bounded_with_mtime(
@@ -1077,9 +1229,13 @@ fn read_regular_nofollow_bounded_with_mtime(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        if O_NOFOLLOW_NONBLOCK != 0 {
-            open.custom_flags(O_NOFOLLOW_NONBLOCK);
-        }
+        let Some(flags) = O_NOFOLLOW_NONBLOCK else {
+            return Err(GitAcquireError::FileRefused {
+                side: "repository",
+                detail: "O_NOFOLLOW|O_NONBLOCK flags are unsupported on this platform".to_owned(),
+            });
+        };
+        open.custom_flags(flags);
     }
     let file = match open.open(path) {
         Ok(file) => file,
@@ -1354,6 +1510,11 @@ fn build_bwrap_ro_discovery_args(
     let mut argv: Vec<OsString> = Vec::with_capacity(48 + git_args.len());
     argv.extend([
         OsString::from("--unshare-net"),
+        OsString::from("--unshare-pid"),
+        OsString::from("--unshare-ipc"),
+        OsString::from("--unshare-uts"),
+        OsString::from("--cap-drop"),
+        OsString::from("ALL"),
         OsString::from("--die-with-parent"),
         OsString::from("--new-session"),
         OsString::from("--proc"),
@@ -1540,6 +1701,11 @@ fn append_system_runtime_mounts(argv: &mut Vec<OsString>) {
 fn run_bwrap_probe(bwrap_path: &Path, deadline: std::time::Instant) -> Result<(), String> {
     let mut argv = vec![
         OsString::from("--unshare-net"),
+        OsString::from("--unshare-pid"),
+        OsString::from("--unshare-ipc"),
+        OsString::from("--unshare-uts"),
+        OsString::from("--cap-drop"),
+        OsString::from("ALL"),
         OsString::from("--die-with-parent"),
         OsString::from("--new-session"),
         OsString::from("--proc"),
@@ -1667,10 +1833,25 @@ pub(crate) fn build_bwrap_args(
     cwd: &Path,
     git_program: &OsStr,
     git_args: &[&OsStr],
-) -> Vec<OsString> {
+) -> Result<Vec<OsString>, GitAcquireError> {
+    if is_forbidden_bwrap_ro_bind(&mounts.top)
+        || is_forbidden_bwrap_ro_bind(&mounts.git_dir)
+        || is_forbidden_bwrap_ro_bind(&mounts.common_dir)
+    {
+        return Err(GitAcquireError::FileRefused {
+            side: "repository",
+            detail: "repository directory resolves to a forbidden root or kernel pseudo-filesystem"
+                .to_owned(),
+        });
+    }
     let mut argv: Vec<OsString> = Vec::with_capacity(64 + git_args.len());
     argv.extend([
         OsString::from("--unshare-net"),
+        OsString::from("--unshare-pid"),
+        OsString::from("--unshare-ipc"),
+        OsString::from("--unshare-uts"),
+        OsString::from("--cap-drop"),
+        OsString::from("ALL"),
         OsString::from("--die-with-parent"),
         OsString::from("--new-session"),
         OsString::from("--proc"),
@@ -1841,7 +2022,7 @@ pub(crate) fn build_bwrap_args(
     argv.push(OsString::from("--"));
     argv.push(git_program.to_os_string());
     argv.extend(git_args.iter().copied().map(OsStr::to_os_string));
-    argv
+    Ok(argv)
 }
 
 #[cfg(target_os = "linux")]
@@ -1855,10 +2036,10 @@ fn build_bwrap_command(
     cwd: &Path,
     git_program: &OsStr,
     git_args: &[&OsStr],
-) -> Command {
+) -> Result<Command, GitAcquireError> {
     let mut cmd = Command::new(bwrap_program);
-    cmd.args(build_bwrap_args(mounts, cwd, git_program, git_args));
-    cmd
+    cmd.args(build_bwrap_args(mounts, cwd, git_program, git_args)?);
+    Ok(cmd)
 }
 
 pub(crate) struct Runner<'a> {
@@ -2151,7 +2332,7 @@ impl Runner<'_> {
                 &self.cwd,
                 &self.options.git_program,
                 &full_git_args,
-            ),
+            )?,
             Some(BwrapExecMode::ReadOnlyDiscovery(ro_binds)) => {
                 let mut bwrap = Command::new(&self.options.bwrap_program);
                 bwrap.args(build_bwrap_ro_discovery_args(
@@ -2862,7 +3043,7 @@ pub fn acquire(
     let deadline = deadline_after(options.time_limit);
     let use_bwrap = resolve_confinement(options, deadline)?;
     let out = run_rev_parse_dirs(repo, options, deadline, use_bwrap)?;
-    let (reported_root, dirs) = parse_discovered_dirs(repo, &out)?;
+    let (reported_root, dirs) = parse_discovered_dirs(repo, &out, options)?;
     let pinned = with_pinned_dirs(options, &dirs);
     acquire_at(
         reported_root,
@@ -2877,6 +3058,7 @@ pub fn acquire(
 fn parse_discovered_dirs(
     repo: &Path,
     out: &[u8],
+    options: &GitAcquireOptions,
 ) -> Result<(PathBuf, RepositoryDirs), GitAcquireError> {
     let trimmed = out.strip_suffix(b"\n").unwrap_or(out);
     let mut lines = trimmed
@@ -2901,6 +3083,21 @@ fn parse_discovered_dirs(
         git_dir,
         common_dir,
     };
+    validate_confinement_dirs(&dirs)?;
+    if !has_explicit_git_dir_or_work_tree(options) {
+        let canon_repo =
+            std::fs::canonicalize(repo).map_err(|e| GitAcquireError::InvalidSelection {
+                detail: format!("cannot resolve {}: {e}", repo.display()),
+            })?;
+        let nearest = nearest_dotgit_ancestor(&canon_repo);
+        if !canon_repo.starts_with(&dirs.top) || nearest.as_deref() != Some(dirs.top.as_path()) {
+            return Err(GitAcquireError::FileRefused {
+                side: "repository",
+                detail: "repository core.worktree redirects outside the discovered repository root"
+                    .to_owned(),
+            });
+        }
+    }
     Ok((reported_root, dirs))
 }
 
@@ -3036,6 +3233,7 @@ fn acquire_at(
     deadline: std::time::Instant,
     use_bwrap: bool,
 ) -> Result<GitAcquisition, GitAcquireError> {
+    validate_confinement_dirs(dirs)?;
     let mut runtime = PrivateGitRuntime::create_outside(Some(dirs))?;
     if use_bwrap {
         runtime.snapshot_configs(dirs, options)?;
@@ -3787,7 +3985,8 @@ mod tests {
             &mounts.top,
             OsStr::new("/opt/custom/bin/git"),
             &[OsStr::new("diff"), OsStr::new("HEAD")],
-        );
+        )
+        .unwrap();
         let as_str: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -3800,7 +3999,14 @@ mod tests {
                 .windows(3)
                 .position(|w| w[0] == a && w[1] == b && w[2] == c)
         };
-        assert!(has_flag("--unshare-net") && has_flag("--die-with-parent"));
+        assert!(
+            has_flag("--unshare-net")
+                && has_flag("--unshare-pid")
+                && has_flag("--unshare-ipc")
+                && has_flag("--unshare-uts")
+                && pair_pos("--cap-drop", "ALL").is_some()
+                && has_flag("--die-with-parent")
+        );
         assert!(has_flag("--new-session"));
         assert!(pair_pos("--proc", "/proc").is_some());
         assert!(pair_pos("--dev", "/dev").is_some());
@@ -4203,7 +4409,8 @@ mod runner_tests {
             Path::new("/repo"),
             OsStr::new("/tmp/my-git-stub"),
             &[OsStr::new("status")],
-        );
+        )
+        .unwrap();
         let has_ro_pair = |src: &str, dst: &str| {
             argv.windows(3).any(|w| {
                 w[0] == OsStr::new("--ro-bind")
@@ -4242,7 +4449,8 @@ mod runner_tests {
             Path::new("/wt"),
             OsStr::new("/usr/bin/git"),
             &[OsStr::new("status")],
-        );
+        )
+        .unwrap();
         let has_linked_ro = |src: &str| {
             linked_argv
                 .windows(3)
@@ -4342,18 +4550,18 @@ mod runner_tests {
         assert!(is_forbidden_bwrap_ro_bind(Path::new("/run")));
         assert!(!is_forbidden_bwrap_ro_bind(Path::new("/opt/sub-git")));
 
-        // (2) UTF-8 BOM + `[include]` IS rewritten into `private_dir`.
+        // (2) UTF-8 BOM + `[include]` and legacy dotted `[includeIf.gitdir:/x/]` ARE rewritten.
         std::fs::write(
             git_dir.join("config"),
-            b"\xef\xbb\xbf[include]\n\tpath = extra.cfg\n",
+            b"\xef\xbb\xbf[include]\n\tpath = extra.cfg\n[includeIf.gitdir:/x/]\n\tpath = dotted.cfg\n",
         )
         .unwrap();
         let mut rt_bom = PrivateGitRuntime::create().unwrap();
         rt_bom.snapshot_configs(&same_dirs, &default_opts).unwrap();
         let snap_bom = std::fs::read_to_string(rt_bom.snap_config.as_ref().unwrap()).unwrap();
         assert!(
-            snap_bom.contains("snap-inc-0"),
-            "BOM include must be rewritten: {snap_bom}"
+            snap_bom.contains("snap-inc-0") && snap_bom.contains("snap-inc-1"),
+            "BOM + dotted includeIf must be rewritten: {snap_bom}"
         );
 
         // (3) Multi-header `[core][include]` on one line is refused fail-closed.
@@ -4404,7 +4612,8 @@ mod runner_tests {
             Path::new("/repo"),
             OsStr::new("/usr/bin/git"),
             &[OsStr::new("diff")],
-        );
+        )
+        .unwrap();
         let pos = |flag: &str, val: &str| {
             nested_argv
                 .windows(2)
@@ -4427,6 +4636,76 @@ mod runner_tests {
                 .any(|w| w[0] == OsStr::new("--ro-bind") && w[1] == OsStr::new("/repo/.git/common")),
             "host common_dir must never be bind-mounted directly over child tmpfs"
         );
+
+        // R3-1, R3-2, R3-3 regressions:
+        // R3-1: Non-UTF-8 bytes on `[include]` / `[core][include]` / `[includeIf]` header lines
+        // fail closed while non-UTF-8 `[filter "\xff"]` headers still pass through for filter
+        // census UTF-8 refusal.
+        for payload in [
+            b"[include] # \xff\n\tpath = extra.cfg\n".as_slice(),
+            b"[core][include] # \xff\n\tpath = extra.cfg\n".as_slice(),
+            b"[includeIf \"gitdir:\xff/..\"]\n\tpath = extra.cfg\n".as_slice(),
+        ] {
+            std::fs::write(git_dir.join("config"), payload).unwrap();
+            let mut rt_nonutf = PrivateGitRuntime::create().unwrap();
+            assert!(matches!(
+                rt_nonutf.snapshot_configs(&same_dirs, &default_opts),
+                Err(GitAcquireError::FileRefused { .. })
+            ));
+        }
+        std::fs::write(
+            git_dir.join("config"),
+            b"[filter \"\xff\"]\n\tclean = cat\n",
+        )
+        .unwrap();
+        let mut rt_nonutf_filter = PrivateGitRuntime::create().unwrap();
+        rt_nonutf_filter
+            .snapshot_configs(&same_dirs, &default_opts)
+            .unwrap();
+        std::fs::write(git_dir.join("config"), b"[core]\n").unwrap();
+
+        // R3-2: `is_forbidden_bwrap_ro_bind` normalizes `..` first, `build_bwrap_args` refuses
+        // forbidden `mounts.top`, and `parse_discovered_dirs` refuses forged `core.worktree = /`.
+        assert!(is_forbidden_bwrap_ro_bind(Path::new("/usr/..")));
+        assert!(is_forbidden_bwrap_ro_bind(Path::new("/usr/../proc")));
+        assert!(is_forbidden_bwrap_ro_bind(Path::new("/opt/../dev/null")));
+        let mut bad_mounts = nested_mounts.clone();
+        bad_mounts.top = PathBuf::from("/");
+        assert!(matches!(
+            build_bwrap_args(
+                &bad_mounts,
+                Path::new("/"),
+                OsStr::new("/usr/bin/git"),
+                &[OsStr::new("diff")],
+            ),
+            Err(GitAcquireError::FileRefused { .. })
+        ));
+        let forged_out = format!("/\n{}\n{}\n", git_dir.display(), git_dir.display());
+        assert!(matches!(
+            parse_discovered_dirs(dir.path(), forged_out.as_bytes(), &default_opts),
+            Err(GitAcquireError::FileRefused { .. })
+        ));
+
+        // R3-3: Dangling intermediate symlink and `sublink/..` lexical collapse inside mounted
+        // roots are both refused fail-closed.
+        let dangling_link = dir.path().join("dangling_link");
+        std::os::unix::fs::symlink(
+            outside_dir.path().join("does-not-exist-yet"),
+            &dangling_link,
+        )
+        .unwrap();
+        for cfg in [
+            b"[include]\n\tpath = ../dangling_link/secret.cfg\n".as_slice(),
+            b"[include]\n\tpath = ../linkdir/../extra.cfg\n".as_slice(),
+        ] {
+            std::fs::write(git_dir.join("config"), cfg).unwrap();
+            let mut rt_sym = PrivateGitRuntime::create().unwrap();
+            assert!(matches!(
+                rt_sym.snapshot_configs(&same_dirs, &default_opts),
+                Err(GitAcquireError::FileRefused { .. })
+            ));
+        }
+        std::fs::write(git_dir.join("config"), b"[core]\n").unwrap();
 
         // B3 Path 2 regression: strict fail-closed `DDF_CONFINED_GIT` parser.
         assert_eq!(
