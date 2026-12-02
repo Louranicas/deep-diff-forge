@@ -2098,6 +2098,98 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
     }
 }
 
+/// The C2.8b differential: the working-tree answer for `sup` is the acquisition's own, the one
+/// the command line gives for the same repository (`--git-working-tree --outline`, which runs no
+/// submodule look: the reading 0.11.1's server answered with; the three-binary measurement against
+/// the published 0.11.1 is in the lane's record), its files name `changed`, and neither the outline
+/// nor the hunks carry `outside_head` or `marker`.
+fn answered_as_the_acquisition(sup: &Path, what: &str, changed: &str, outside: (&str, &str)) {
+    let engine = allowing(&[sup]);
+    let mut answer = call(&engine, &json!({"repo": sup, "selection": "working_tree"}))
+        .unwrap_or_else(|e| {
+            panic!(
+                "C2.8b, {what}: the working-tree read was refused: {}",
+                e.message
+            )
+        });
+    answer
+        .as_object_mut()
+        .unwrap()
+        .remove("acquisition")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["--git-working-tree", "--outline", "--repo"])
+        .arg(sup)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "C2.8b, {what}: (control) the command line failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        answer, cli,
+        "C2.8b, {what}: the working-tree answer is not the acquisition's own"
+    );
+    assert!(
+        answer["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == changed),
+        "C2.8b, {what}: the answer does not name {changed}: {answer}"
+    );
+    let hunks = call(
+        &engine,
+        &json!({"repo": sup, "selection": "working_tree", "view": "hunks"}),
+    )
+    .unwrap_or_else(|e| panic!("C2.8b, {what}: the hunks view was refused: {}", e.message));
+    for text in [answer.to_string(), hunks.to_string()] {
+        assert!(
+            !text.contains(outside.0) && !text.contains(outside.1),
+            "C2.8b, {what}: the outside repository is in the answer"
+        );
+    }
+}
+
+/// Lane C2.8b of 0.11.2, KI-041: a gitlink whose working-tree entry is a regular file, or lies
+/// under one (the ordinary change from a submodule to a file, not yet staged), is answered as the
+/// acquisition answers it: Git reads it as a type change (or, under a file, a deletion) and opens
+/// nothing at or under it. Measured with Git 2.56.1 on every Git command a working-tree read runs
+/// (lane C2.8b, `out/c28b-trace-m1.txt` T1 and T2: `lstat` and the file's own content, nothing
+/// beneath it; no open outside); Git's source: `ce_match_stat_basic` reads a gitlink's HEAD only
+/// for a directory. 0.11.1 answered both; part two of lane C2 refused them. The file's bytes name
+/// an outside Git directory as a `.git` file would: nothing reads them so.
+#[test]
+fn a_gitlink_entry_that_is_a_regular_file_or_lies_under_one_is_answered() {
+    let outside = outside_with("file-entry-outside", "FILE_ENTRY_OUTSIDE_2207");
+    let outside_head = head_of(&outside.0);
+    let gitfile_out = format!("gitdir: {}\n", outside.0.join(".git").display());
+    for (n, (form, gitlink, replaced)) in [
+        ("a regular file at the entry", "m", "m"),
+        ("a regular file above the entry", "p/m", "p"),
+        ("a regular file beside a checked-out submodule", "m", "m"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sup = two_commits(&format!("file-entry-{n}"));
+        embedded_at(&sup.0, gitlink);
+        if form.ends_with("checked-out submodule") {
+            embedded_at(&sup.0, "z");
+        }
+        std::fs::remove_dir_all(sup.0.join(replaced)).unwrap();
+        std::fs::write(sup.0.join(replaced), &gitfile_out).unwrap();
+        answered_as_the_acquisition(
+            &sup.0,
+            form,
+            gitlink,
+            (&outside_head, "FILE_ENTRY_OUTSIDE_2207"),
+        );
+    }
+}
+
 /// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a pack hard linked from
 /// outside the root is read (a file under the root is in scope by its name there: threat table
 /// L2c). The marker's commit is in the inside repository only through that pack.

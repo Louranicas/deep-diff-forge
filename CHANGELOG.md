@@ -274,13 +274,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review." Answered as before: an embedded submodule
   (its `.git` a directory under the root), an absorbed one (a `.git` file `gitdir: ../.git/modules/NAME`
   in the exact form), a `.git` file in the exact form or a link naming a Git directory under the
-  root that holds no link, FIFO or device, reached with no link on the way to the gitlink's entry; a submodule not checked out. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. The entry and depth bounds hold per walked
+  root that holds no link, FIFO or device, reached with no link on the way to the gitlink's entry; a submodule not checked out; a gitlink whose working-tree entry is a regular file or lies under one (since C2.8b, below). Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. The entry and depth bounds hold per walked
   directory and one time limit holds for the whole look, checked before each gitlink and after
   each walk: a superproject with very many submodules is refused by the time limit, not by a
   count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. An over-budget index listing or a failed git ls-files command returns code 3.): refused where a submodule's Git directory or its `commondir` lies outside the
-  roots, holds a symbolic link, a FIFO or a device, or cannot be looked through; where a
-  gitlink's working-tree entry is a regular file or lies under one (a submodule changed to a
-  file, not yet staged); where a gitlink's working-tree entry is a symbolic link, or lies under one, the working-tree read is refused (Git reads an entry that is a link as a type change, and one under a link as deleted; 0.11.1 answered); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's Git
+  roots, holds a symbolic link, a FIFO or a device, or cannot be looked through; where a gitlink's working-tree entry is a symbolic link, or lies under one, the working-tree read is refused (Git reads an entry that is a link as a type change, and one under a link as deleted; 0.11.1 answered); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's Git
   directory's name ends in white space or is not UTF-8, or its `.git` is a link to a `.git`
   file, and every `.git` or `commondir` form the exact reading refuses (a final space, tab or
   `\r`, two final newlines, more than 4,096 bytes); where the index listing passes 64 MiB
@@ -527,6 +525,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   more gitlinks on shorter paths, counted from the bytes the listing holds (the control 7 % under
   the budget, the member 5 % over). It passes on Linux; macOS is shown by the CI run of the
   integration branch.
+
+### Security (lane C2.8b: submodule forms answered where Git reads nothing outside)
+
+- **A working-tree read answers a gitlink whose entry is a regular file, or lies under one**
+  (lane C2.8b, register KI-041): the ordinary change from a submodule to a file, not yet staged.
+  0.11.1 answered it; C2.8 refused it ("a gitlink's working-tree entry is a regular file or lies
+  under one"). Git reads such a gitlink as a type change (under a file, as a deletion): it reads a
+  gitlink's HEAD only where the entry is a directory (`ce_match_stat_basic`), and measured with
+  Git 2.56.1, no Git command of a working-tree read opens anything at or under the entry (the
+  file's own content is the change). The answer is the acquisition's own, as the command line
+  gives it (`a_gitlink_entry_that_is_a_regular_file_or_lies_under_one_is_answered`). Every other
+  form stays refused, also beside such an entry in the same index
+  (`what_a_working_tree_read_still_refuses_among_submodule_forms`). A path that is a regular file
+  when the look runs and a directory whose `.git` leads outside when Git runs is read: a look
+  followed by a use (`SECURITY.md`, L3b).
 
 ## [0.11.1] - 2026-11-30
 

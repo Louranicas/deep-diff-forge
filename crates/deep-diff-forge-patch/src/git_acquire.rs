@@ -906,7 +906,9 @@ impl Look {
 ///
 /// Which submodules: the index's gitlinks (mode 160000, at any stage), listed by one `git
 /// ls-files --stage` of the whole index, run with the checked `GIT_DIR` and `GIT_WORK_TREE`
-/// (a listing over 64 MiB is refused). For each with a `<path>/.git` entry: that entry is a
+/// (a listing over 64 MiB is refused). A gitlink whose working-tree entry is a regular file, or
+/// lies under one, is passed: Git reads it as a type change or a deletion and opens nothing at or
+/// under it (C2.8b). For each with a `<path>/.git` entry: that entry is a
 /// directory, a link (followed), or a regular file in the one form `exact_name` reads; the Git
 /// directory it names must satisfy `allowed` before anything in it is opened; its `commondir`,
 /// where there is one, must be a regular file `exact_name` reads and name a directory that
@@ -984,7 +986,11 @@ pub fn look_at_submodules(
         // that does not exist is not checked out; Git reads a link there as a type change)
         match no_link_on_the_way(&dirs.top, &relative) {
             Way::Plain => {}
-            Way::Absent => continue,
+            // (C2.8b, KI-041: an entry that is a regular file, or lies under one, is read by Git
+            // as a type change or a deletion: `ce_match_stat_basic` resolves a gitlink's HEAD
+            // only for a directory, and `lstat` under a file fails with ENOTDIR; measured with
+            // Git 2.56.1, every command of a working-tree read opens nothing at or under it)
+            Way::Absent | Way::File => continue,
             Way::Refused => return Ok(Err(Indirection::Submodule)),
         }
         let at = dirs.top.join(&relative);
@@ -1053,6 +1059,9 @@ enum Way {
     Plain,
     /// A component does not exist: the gitlink is not checked out.
     Absent,
+    /// The entry, or a component above it, is a regular file (by `lstat`): Git reads the gitlink
+    /// as a type change or a deletion and opens nothing at or under it (C2.8b).
+    File,
     /// A component is a symbolic link, is not a directory where one goes on beneath it, or could
     /// not be looked at.
     Refused,
@@ -1071,6 +1080,7 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Way::Absent,
             Err(_) => return Way::Refused,
             Ok(found) if found.file_type().is_symlink() => return Way::Refused,
+            Ok(found) if found.file_type().is_file() => return Way::File,
             Ok(found) if !found.is_dir() && parts.peek().is_some() => return Way::Refused,
             Ok(_) => {}
         }
