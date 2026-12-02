@@ -21,6 +21,9 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
         return Ok((HELP.into(), exit::COUNCIL_COMPLETED));
     }
     let command = args.first().map_or("help", String::as_str);
+    if matches!(command, "review" | "gate" | "export-tuicr" | "import-tuicr") {
+        start_without_inherited_descriptors()?;
+    }
     match command {
         // A template for `prepare` to read, not a result: `Request` refuses unknown fields.
         "example" if args.len() == 1 => output(&example(), true),
@@ -70,6 +73,107 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
             "invalid council command or missing explicit --execute; use council help".into(),
         )),
     }
+}
+/// The variable a re-started controller carries: the process id of the controller that started it.
+const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
+/// A command that starts other programs (a provider and its `--version` run, Podman, tuicr) runs
+/// in a controller that holds no descriptor but 0, 1 and 2 (lane CN round 2, row 1), so none of
+/// them is started with one. The descriptors a controller opens itself are close-on-exec (Rust's
+/// standard library opens each so); the ones it was started with may not be, and would reach every
+/// program it starts. Closing or marking one in place needs a descriptor made from a number, which
+/// is `unsafe`, forbidden in this workspace. So a controller that holds any re-starts itself
+/// through `posix_spawn` with a close action for each, waits, and exits as the re-started one
+/// exited. The closing runs in the child between fork and exec, before the child has a thread or
+/// opens a file: race-free whatever this controller's threads do. The re-started controller finds
+/// none and goes on; one that still finds one refuses rather than re-starting again.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the descriptor door: reads the re-start marker, re-starts the controller and waits for it"
+)]
+fn start_without_inherited_descriptors() -> Result<()> {
+    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
+    use nix::sys::wait::{WaitStatus, waitpid};
+    use std::os::unix::ffi::OsStringExt as _;
+    let inherited = inherited_descriptors()?;
+    if let Some(starter) = std::env::var_os(RESTARTED_BY) {
+        // Stop when the controller that waits for this one stops.
+        #[cfg(target_os = "linux")]
+        nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM).map_err(spawn_failure)?;
+        require(
+            starter.to_str() == Some(nix::unistd::getppid().to_string().as_str()),
+            "council: the controller that re-started this one is gone",
+        )?;
+        return require(
+            inherited.is_empty(),
+            format!(
+                "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
+            ),
+        );
+    }
+    if inherited.is_empty() {
+        return Ok(());
+    }
+    let c_string = |bytes: Vec<u8>| {
+        std::ffi::CString::new(bytes)
+            .map_err(|_| ReviewFailure("council: an argument or variable holds a NUL byte".into()))
+    };
+    let args = std::env::args_os()
+        .map(|arg| c_string(arg.into_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut env = std::env::vars_os()
+        .filter(|(key, _)| key != RESTARTED_BY)
+        .map(|(key, value)| {
+            let mut pair = key.into_vec();
+            pair.push(b'=');
+            pair.extend(value.into_vec());
+            c_string(pair)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    env.push(c_string(
+        format!("{RESTARTED_BY}={}", nix::unistd::getpid()).into_bytes(),
+    )?);
+    let mut actions = PosixSpawnFileActions::init().map_err(spawn_failure)?;
+    for descriptor in &inherited {
+        actions.add_close(*descriptor).map_err(spawn_failure)?;
+    }
+    let attributes = PosixSpawnAttr::init().map_err(spawn_failure)?;
+    // Linux names this very executable even if its file was replaced since it started.
+    let program = if cfg!(target_os = "linux") {
+        std::path::PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe()?
+    };
+    let child = posix_spawn(program.as_path(), &actions, &attributes, &args, &env)
+        .map_err(spawn_failure)?;
+    loop {
+        match waitpid(child, None) {
+            Ok(WaitStatus::Exited(_, code)) => std::process::exit(code),
+            Ok(WaitStatus::Signaled(_, signal, _)) => std::process::exit(128 + signal as i32),
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(error) => return Err(spawn_failure(error)),
+        }
+    }
+}
+/// The descriptors above 2 this process holds, from `/dev/fd` (Linux and macOS list a process's
+/// own there); the listing's own descriptor is closed again by the time they are returned.
+fn inherited_descriptors() -> Result<Vec<std::os::fd::RawFd>> {
+    let listed: Vec<std::os::fd::RawFd> = std::fs::read_dir("/dev/fd")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    Ok(listed
+        .into_iter()
+        .filter(|fd| {
+            *fd > 2
+                && Path::new(&format!("/dev/fd/{fd}"))
+                    .symlink_metadata()
+                    .is_ok()
+        })
+        .collect())
+}
+fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
+    ReviewFailure(format!(
+        "council: could not re-start the controller without its inherited descriptors: {error}"
+    ))
 }
 const HELP: &str = "council example | prepare <request.json> <new-run-dir> | status <run-dir> | review <run-dir> <reviewer-id> <independent|challenge> --execute | gate <run-dir> <format|check|clippy|pedantic|tests|antipatterns|fuzz|mutation> --execute | import <run-dir> <report.json> | export-tuicr <run-dir> --session <tuicr-session.json> [--allow-review-level] [--execute] | import-tuicr <run-dir> --session <tuicr-session.json> [--execute]\n";
 /// The schema of a council result that had none: `deep-diff-forge.council-<command>.v1`, for

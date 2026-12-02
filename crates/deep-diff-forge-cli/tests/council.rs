@@ -247,6 +247,16 @@ impl Fixture {
 const FAKE: &str = r"#!/usr/bin/python3
 import sys,json,os,time
 here=os.path.dirname(os.path.abspath(sys.argv[0]))
+def fds(tag):
+    if not os.path.isdir('/proc/self/fd'):return
+    seen={}
+    for fd in os.listdir('/proc/self/fd'):
+        try:seen[fd]=os.readlink('/proc/self/fd/'+fd)
+        except OSError:seen[fd]=None
+    try:nine=os.read(9,64).decode()
+    except OSError as e:nine='errno %d'%e.errno
+    with open(os.path.join(here,'fds-'+os.path.basename(sys.argv[0])+tag+'.json'),'w') as f:json.dump({'fds':seen,'fd9':nine},f)
+fds('-version' if sys.argv[1:]==['--version'] else '')
 if sys.argv[1:]==['--version']:print('fake-provider 9.9.9');sys.exit(0)
 with open(os.path.join(here,'env-'+os.path.basename(sys.argv[0])+'.json'),'w') as seen:json.dump(dict(os.environ),seen)
 prompt=sys.stdin.read()
@@ -3015,6 +3025,75 @@ fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
     assert_eq!(claude["ANTHROPIC_X"], "cn022-anthropic-control");
     assert_eq!(claude["CLAUDE_CONFIG_DIR"], "/cn022/claude-config");
     assert_eq!(claude["DDF_CN_OPERATOR_NAME"], "operator-control");
+}
+
+/// Lane CN round 2, row 1: a provider starts, in its review and in its `--version` run, with
+/// descriptors 0, 1 and 2 only, whatever the controller was started with. Here the controller is
+/// started with descriptor 9 open on a canary file and inheritable; the control shows that a
+/// program started that way reads the canary.
+#[test]
+fn a_provider_starts_with_no_descriptor_of_the_controller() {
+    let f = Fixture::new();
+    f.prepare();
+    let canary = f.root.join("fd-canary");
+    fs::write(&canary, "cn-r2-fd-canary").unwrap();
+    // `exec 9<file` opens descriptor 9 without close-on-exec, and `exec "$@"` keeps it.
+    let with_nine = |inner: &Command| {
+        let mut outer = Command::new("/bin/sh");
+        outer
+            .arg("-c")
+            .arg("exec 9<\"$0\"; exec \"$@\"")
+            .arg(&canary)
+            .arg(inner.get_program())
+            .args(inner.get_args());
+        for (key, value) in inner.get_envs() {
+            match value {
+                Some(value) => outer.env(key, value),
+                None => outer.env_remove(key),
+            };
+        }
+        outer
+    };
+    let record = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(f.bin.join(name)).unwrap()).unwrap()
+    };
+    let mut control = Command::new(f.bin.join("codex"));
+    control.arg("--version");
+    assert!(with_nine(&control).output().unwrap().status.success());
+    assert_eq!(record("fds-codex-version.json")["fd9"], "cn-r2-fd-canary");
+    fs::remove_file(f.bin.join("fds-codex-version.json")).unwrap();
+    let review = with_nine(&f.command(
+        &[
+            "review",
+            f.run.to_str().unwrap(),
+            "correctness-codex",
+            "independent",
+            "--execute",
+        ],
+        "normal",
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    for name in ["fds-codex.json", "fds-codex-version.json"] {
+        let seen = record(name);
+        assert_eq!(
+            seen["fd9"], "errno 9",
+            "{name}: descriptor 9 reached the provider"
+        );
+        // Every descriptor but 0, 1 and 2 is the listing's own, closed again when read.
+        for (fd, target) in seen["fds"].as_object().unwrap() {
+            assert!(
+                ["0", "1", "2"].contains(&fd.as_str()) || target.is_null(),
+                "{name}: descriptor {fd} -> {target} reached the provider"
+            );
+        }
+    }
 }
 
 /// KI-022: the operator's list holds exact variable names only; a pattern or another word is
