@@ -1044,7 +1044,7 @@ const TREES_BYTES: usize = 256 * 1024;
 /// choose a file name.
 fn state_file(dir: &Path, session: &str) -> PathBuf {
     let hash = deep_diff_forge_core::sha256_hex(session.as_bytes());
-    dir.join(format!("session-{}.json", &hash[..32]))
+    dir.join(format!("session-{}.json", hook::short_id(&hash, 32)))
 }
 
 /// Where the state files of this user's sessions are: `deep-diff-forge/hooks` under an absolute
@@ -2003,12 +2003,12 @@ fn load_list(
     file.take(TIPS_CAP)
         .read_to_string(&mut text)
         .map_err(|e| refused(&format!("cannot be read ({e})")))?;
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if lines.len() < count || (whole && lines.len() != count) {
+    let read = text.lines().count();
+    if read < count || (whole && read != count) {
         return Err(refused("is not the list this session recorded"));
     }
     // What a hook wrote after the state it could not save is not the state's.
-    lines.truncate(count);
+    let lines: Vec<String> = text.lines().take(count).map(str::to_owned).collect();
     if tips_text(&lines).1 != sha256 || !lines.iter().all(|line| valid(line)) {
         return Err(refused("is not the list this session recorded"));
     }
@@ -2503,9 +2503,9 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
             return Err(Why::new(
                 git_class(&error),
                 format!(
-                    "the commits that are there as the session begins could not be listed, so its own could not be told from them: {} (`{} agent doctor --gate` checks this as the link `commits`; when it is ready, start a new session)",
+                    "the commits that are there as the session begins could not be listed, so its own could not be told from them: {} ({} checks this as the link `commits`; when it is ready, start a new session)",
                     git_words(&error),
-                    hook::this_binary()
+                    hook::command_named("agent doctor --gate")
                 ),
             ));
         }
@@ -2597,7 +2597,7 @@ fn begin_in_ledger(
 /// What a session's start says when it wrote the project's baseline (F13.b): the project is
 /// recorded from the commit `HEAD` names, and what was there before is not judged.
 fn first_record_words(id: &str) -> String {
-    let short: String = id.chars().take(7).collect();
+    let short = hook::short_id(id, 7);
     format!(
         "- This start is the first record of this project in its ledger: the project is recorded from commit {short}, and commits that were in the repository before it are not judged by these hooks. The ledger is a file of the repository's Git directory that the agent can write; the pull request's judge is the boundary.\n"
     )
@@ -2950,11 +2950,13 @@ fn excerpt(bytes: &[u8], policy: &str) -> Result<hook::Excerpt, String> {
     // the files and, within each kind, of the items is the document's.
     let refused = items.iter().filter(|i| i.code.is_empty()).count();
     let mut order = std::collections::HashMap::new();
-    for item in &items[refused..] {
+    for item in items.iter().skip(refused) {
         let next = order.len();
         order.entry(item.path.clone()).or_insert(next);
     }
-    items[refused..].sort_by_key(|i| (order[&i.path], !i.side.is_empty()));
+    if let Some(located) = items.get_mut(refused..) {
+        located.sort_by_key(|i| (order[&i.path], !i.side.is_empty()));
+    }
     let texts = document["texts"].as_object().into_iter().flatten();
     let cut = document["cut"].as_array().into_iter().flatten();
     Ok(hook::Excerpt {
@@ -3179,7 +3181,7 @@ fn not_made(error: JudgePatchError, called: &str, base: &str) -> (Why, Option<Re
                 class,
                 format!(
                     "{called} ({}) can no longer be read from the repository",
-                    base.chars().take(7).collect::<String>()
+                    hook::short_id(base, 7)
                 ),
             ),
             None,
@@ -3820,7 +3822,7 @@ fn judge_words(stderr: &[u8]) -> Option<String> {
     if words.chars().count() <= JUDGE_WORDS {
         return Some(words);
     }
-    let mut kept: String = words.chars().take(JUDGE_WORDS - 1).collect();
+    let mut kept = hook::end_cut(&words, JUDGE_WORDS - 1);
     kept.push('…');
     Some(kept)
 }
@@ -3978,16 +3980,13 @@ fn claims_of(judged: Judged, verdict: Option<&Value>, bound: &Bound) -> Judged {
         return judged;
     }
     let said = claims.map_or_else(String::new, |c| {
-        deep_diff_forge_core::display_safe(&c.to_string())
-            .chars()
-            .take(120)
-            .collect()
+        hook::end_cut(&deep_diff_forge_core::display_safe(&c.to_string()), 120)
     });
     Judged::Unjudged {
         reason: format!(
             "no verified verdict on this commit: the judge was asked about commit {} against its parent {} in bound mode, and its verdict claims another pair or none verified ({said})",
-            &bound.head[..12.min(bound.head.len())],
-            &bound.base[..12.min(bound.base.len())],
+            hook::short_id(&bound.head, 12),
+            hook::short_id(&bound.base, 12),
         ),
         class: ReasonClass::ChainNotAVerdict,
     }
@@ -4181,23 +4180,27 @@ impl<'a> Bench<'a> {
                     // kept for what is judged after it", where three of those were kept
                     // and the rest is this bound: eleventh independent review, HR11-L-6)
                     *reason = format!(
-                        "{reason} (this run had {had:.1} seconds, the most one run of the judge has)"
+                        "{reason} (this run had {} seconds, the most one run of the judge has)",
+                        hook::seconds(f64::from(had))
                     );
                 } else if time < left {
                     *reason = format!(
-                        "{reason} (this run had {had:.1} of the {:.1} seconds that were left of the stop's judging: the rest is kept for what is judged after it)",
-                        left.as_secs_f32()
+                        "{reason} (this run had {} of the {} seconds that were left of the stop's judging: the rest is kept for what is judged after it)",
+                        hook::seconds(f64::from(had)),
+                        hook::seconds(f64::from(left.as_secs_f32()))
                     );
                 } else if time < COMMIT_FLOOR {
                     *reason = format!(
-                        "{reason} (the stop had {had:.1} seconds left for this run of the judge: what came before took its time)"
+                        "{reason} (the stop had {} seconds left for this run of the judge: what came before took its time)",
+                        hook::seconds(f64::from(had))
                     );
                 } else {
                     // (a run that had all that was left, three seconds or more, was written
                     // with no time: "with the time it had" was not true of it, eleventh
                     // independent review of the hooks, HR11-L-6)
                     *reason = format!(
-                        "{reason} (this run had {had:.1} seconds, all that was left of the stop's judging)"
+                        "{reason} (this run had {} seconds, all that was left of the stop's judging)",
+                        hook::seconds(f64::from(had))
                     );
                 }
             }
@@ -4939,7 +4942,10 @@ fn instance_of(admin: &Path) -> Option<String> {
         Some((made.ino(), made.mtime(), made.mtime_nsec()))
     };
     let words = instance_words(dir.ino(), born, made)?;
-    Some(deep_diff_forge_core::sha256_hex(words.as_bytes())[..16].to_owned())
+    Some(hook::short_id(
+        &deep_diff_forge_core::sha256_hex(words.as_bytes()),
+        16,
+    ))
 }
 
 /// What a linked working tree is known by: the inode of its administrative directory with
@@ -4999,7 +5005,10 @@ fn tree_instance(place: &Place) -> String {
 fn by_path(top: &Path) -> String {
     format!(
         "x{}",
-        &deep_diff_forge_core::sha256_hex(top.as_os_str().as_encoded_bytes())[..15]
+        hook::short_id(
+            &deep_diff_forge_core::sha256_hex(top.as_os_str().as_encoded_bytes()),
+            15,
+        )
     )
 }
 
@@ -5424,7 +5433,7 @@ impl<'a> Judge<'a> {
 
     /// The words that name the two policies of the stop ([`Halves`]).
     fn words(&self) -> Halves {
-        let short = |id: &str| id.chars().take(7).collect::<String>();
+        let short = |id: &str| hook::short_id(id, 7);
         Halves {
             names: self.stop.names,
             base: match self.stop.first {
@@ -5681,7 +5690,13 @@ fn two_policies_said(words: &Halves) -> Option<String> {
 /// [`hook::ONE_OF_TWO`]. (T8 said "judged under two policies" here: ruling 5, F-O1, and the
 /// implementation review of L1b, F3.)
 fn no_verdict_said(other: Option<&str>, reason: &str) -> String {
-    let reason: String = reason.chars().take(NO_VERDICT_CHARS).collect();
+    // (the reason holds shown paths, such as the policy names of the two halves: its end cut
+    // never splits one; lane ESC, closing, ESC-CL-6)
+    let reason = if reason.chars().count() > NO_VERDICT_CHARS {
+        format!("{}…", hook::end_cut(reason, NO_VERDICT_CHARS - 1))
+    } else {
+        reason.to_owned()
+    };
     match other {
         Some(other) => format!(
             "{}under {other} it got no verdict: {reason}",
@@ -6366,7 +6381,7 @@ fn ledger_unreadable() -> Why {
 
 /// The first seven characters of a commit id, as the texts name a commit.
 fn seven(id: &str) -> String {
-    id.chars().take(7).collect()
+    hook::short_id(id, 7)
 }
 
 /// Why the accepted policy cannot be read when the project's policy record and its ledger
@@ -6380,7 +6395,7 @@ fn disagreement(binding: &crate::policy_record::Binding, now: &str) -> Why {
             "this project's policy record and its ledger disagree, so the accepted policy cannot be read: the record was made beside a first record of the ledger that named {}, and {now} (as after the ledger was removed or replaced) (`place.base_gone`)",
             binding.baseline_head.as_ref().map_or_else(
                 || "no commit".to_owned(),
-                |head| format!("commit {}", &head[..12])
+                |head| format!("commit {}", hook::short_id(head, 12))
             )
         ),
     )
@@ -6397,7 +6412,7 @@ fn now_words(
             "the ledger's first record now names {}",
             now.head.as_ref().map_or_else(
                 || "no commit".to_owned(),
-                |head| format!("commit {}", &head[..12])
+                |head| format!("commit {}", hook::short_id(head, 12))
             )
         ),
         Some(_) => "the ledger's first record now names that commit with other commits beside it"
@@ -6415,7 +6430,7 @@ fn applies(
     acceptance: &crate::policy_record::Acceptance,
     git: &GitAcquireOptions,
 ) -> Result<Result<Vec<u8>, String>, GitAcquireError> {
-    let commit = &acceptance.commit[..12];
+    let commit = &hook::short_id(&acceptance.commit, 12);
     let name = hook::shown_path(&acceptance.policy);
     Ok(
         match file_at_commit(&place.top, &acceptance.commit, &acceptance.policy, git)? {
@@ -6511,7 +6526,7 @@ fn accepted_policy(
     let mut sealed = BTreeSet::new();
     let mut none = NoAccepted::NullHead;
     if let Some(head) = &baseline.head {
-        let short = &head[..12];
+        let short = &hook::short_id(head, 12);
         // A shallow clone whose history may be cut before the baseline's commit: what lies
         // between is not known, so the accepted policy is not tied to HEAD (R6 c2). The cause
         // decides the words (the implementation review of L1b, F3): the commit is not in the
@@ -6585,7 +6600,7 @@ fn accepted_policy(
         let at = current.as_ref().map(|c| c.0.as_str());
         // first: is it of this tree's history at all (ruling 11, F3)? One of another branch is
         // never a disagreement and never fails the doctor's link
-        let short = &acceptance.commit[..12];
+        let short = &hook::short_id(&acceptance.commit, 12);
         match head_contains(&place.top, &acceptance.commit, &git) {
             Ok(true) => {}
             Ok(false) => {
@@ -6627,7 +6642,7 @@ fn accepted_policy(
                         format!(
                             "it is in this tree's history and does not follow from the accepted policy reached before it: it binds {} where an acceptance of commit {}, not in its history, bound {}",
                             hook::shown_path(&acceptance.policy),
-                            &previous[..12],
+                            hook::short_id(previous, 12),
                             hook::shown_path(&bound)
                         ),
                         false,
@@ -6721,9 +6736,12 @@ fn accepted_policy(
     if !disagreeing.is_empty() {
         let reached = current.as_ref().map_or_else(
             || "no accepted policy".to_owned(),
-            |c| format!("the one at commit {}", &c.1[..12]),
+            |c| format!("the one at commit {}", hook::short_id(&c.1, 12)),
         );
-        let commits: Vec<&str> = disagreeing.iter().map(|a| &a.commit[..12]).collect();
+        let commits: Vec<String> = disagreeing
+            .iter()
+            .map(|a| hook::short_id(&a.commit, 12))
+            .collect();
         let why = Why::new(
             ReasonClass::ChainPolicyMissing,
             format!(
@@ -7129,9 +7147,13 @@ fn mark_frontier(units: &mut [TreeJudged], frontier: &BTreeSet<String>) {
         let Some(rest) = unit.what.strip_prefix("Commit ") else {
             continue;
         };
-        let short: String = rest.chars().take(12).collect();
+        let short = hook::short_id(rest, 12);
         if short.len() == 12 && frontier.iter().any(|id| id.starts_with(&short)) {
-            unit.what = format!("Commit {short}{}{}", hook::FRONTIER_MARK, &rest[12..]);
+            unit.what = format!(
+                "Commit {short}{}{}",
+                hook::FRONTIER_MARK,
+                hook::id_after(rest, 12)
+            );
         }
     }
 }
@@ -7282,8 +7304,8 @@ const RULE_NAME_KEPT: usize = 64;
 /// named `builtin_<name>` at the later stops, a rule the judge does not have (S3.21.d).
 fn kept_reason(rules: &[hook::RuleOutcome], failed: bool) -> String {
     let plain = |text: &str, most: usize| -> String {
-        text.chars()
-            .take(most)
+        hook::end_cut(text, most)
+            .chars()
             .map(|c| {
                 if c.is_control() || ",;|".contains(c) {
                     '_'
@@ -7328,7 +7350,7 @@ fn reason_kept(kept: &str, all_held: bool) -> (Vec<hook::RuleOutcome>, ReasonCla
             .filter(|name| !name.is_empty())
             .take(RULES_KEPT + 1)
             .map(|name| hook::RuleOutcome {
-                id: name.chars().take(RULE_NAME_KEPT).collect(),
+                id: hook::end_cut(name, RULE_NAME_KEPT),
                 why: String::new(),
                 held,
                 violations: Vec::new(),
@@ -7906,6 +7928,72 @@ fn look_share(left: Duration, trees: usize) -> Duration {
     (left / 2).max(left / u32::try_from(trees.max(1)).unwrap_or(u32::MAX))
 }
 
+/// A count of working trees a stop did not look at, as (how many trees, in how many of them a
+/// failure stands), with one tree more, in which a failure stands when `stands`.
+fn counted(count: (usize, usize), stands: bool) -> (usize, usize) {
+    (count.0 + 1, count.1 + usize::from(stands))
+}
+
+/// How many of the listed other working trees a stop looks at ([`Looks`]): those that are
+/// usable (a working tree still), [`OTHER_TREES`] at most. Each of them is a turn of the
+/// looking time; one tree too few gave a tree that hangs all six seconds (eighth independent
+/// review of the hooks, HR8-L-2), one too many left the last tree without the rest (review of
+/// lane `QA2d`, QA2D-CL-1: the count had no test of its own).
+fn to_look(usable: impl IntoIterator<Item = bool>) -> usize {
+    usable
+        .into_iter()
+        .filter(|usable| *usable)
+        .count()
+        .min(OTHER_TREES)
+}
+
+/// The looks a stop makes at the other working trees `others` ([`listed_others`]): one turn
+/// for each that is usable, [`OTHER_TREES`] at most ([`to_look`]). The one place the count is
+/// taken from the trees, so the caller has nothing to choose (review of lane `QA2d`, closing 3:
+/// a count over another collection, the whole listing, could be written at the call site and
+/// no test saw it).
+fn looks_for(others: &[(&Worktree, String, bool, Vec<String>)]) -> Looks {
+    Looks::new(to_look(others.iter().map(|(tree, _, _, _)| tree.usable)))
+}
+
+/// The turns of the looks at the other working trees ([`other_trees`]), with no clock: what
+/// is left of the looking time is given at each turn. `to_look` trees are still to be looked
+/// at, this one included; `late` counts the trees not looked at for lack of time
+/// ([`counted`]). What depends on the speed of the machine is only how much is left at each
+/// turn, so the rule is tested with chosen times (lane `QA2d` of 0.11.2: the stop's test of
+/// it asked how many trees a machine reached in six seconds).
+struct Looks {
+    to_look: usize,
+    late: (usize, usize),
+}
+
+impl Looks {
+    fn new(to_look: usize) -> Self {
+        Self {
+            to_look,
+            late: (0, 0),
+        }
+    }
+
+    /// The share of the time the next tree's look has when `left` is left ([`look_share`]),
+    /// or `None` when that is under [`LOOK_SHARE`]: then the tree is not looked at and is
+    /// counted as not reached. A share of exactly [`LOOK_SHARE`] is looked at.
+    fn turn(&mut self, left: Duration, stands: bool) -> Option<Duration> {
+        let share = look_share(left, self.to_look);
+        self.to_look = self.to_look.saturating_sub(1);
+        if share < LOOK_SHARE {
+            self.late = counted(self.late, stands);
+            return None;
+        }
+        Some(share)
+    }
+
+    /// A tree whose look did not end in its share: counted as not reached.
+    fn not_reached(&mut self, stands: bool) {
+        self.late = counted(self.late, stands);
+    }
+}
+
 /// Whether the project has anything a stop only looks at ([`LOOK_TIME`]): a linked working
 /// tree, or submodules: a `.gitmodules`, or else a gitlink in the index (`gitlinks`, asked
 /// last). This only sets aside time and decides whether the submodules are asked at all; which
@@ -8080,13 +8168,9 @@ fn other_trees(
         }
     };
     let others = listed_others(&trees, judged, (&place.common, linked, unlisted), blocked);
-    let mut to_look = others
-        .iter()
-        .filter(|(tree, _, _, _)| tree.usable)
-        .count()
-        .min(OTHER_TREES);
+    let mut looks = looks_for(&others);
     // (how many trees, in how many of them a failure stands)
-    let (mut looked_at, mut beyond, mut late) = (0_usize, (0_usize, 0_usize), (0_usize, 0_usize));
+    let (mut looked_at, mut beyond) = (0_usize, (0_usize, 0_usize));
     for (tree, id, stands, olds) in others {
         // That a failure stands is part of the tree's name here, so it is on the line that
         // counts these things at every stop: in the full text alone it was said once
@@ -8147,21 +8231,18 @@ fn other_trees(
         }
         looked_at += 1;
         if looked_at > OTHER_TREES {
-            beyond = (beyond.0 + 1, beyond.1 + usize::from(stands));
+            beyond = counted(beyond, stands);
             continue;
         }
-        let share = look_share(end.left(), to_look);
-        to_look = to_look.saturating_sub(1);
-        if share < LOOK_SHARE {
-            late = (late.0 + 1, late.1 + usize::from(stands));
+        let Some(share) = looks.turn(end.left(), stands) else {
             continue;
-        }
+        };
         match other_tree(stopping, (tree, &id), stands, looked_at, end.within(share)) {
             OtherTree::Nothing => {
                 out.clean.push(id);
                 out.clean.extend(olds);
             }
-            OtherTree::Late => late = (late.0 + 1, late.1 + usize::from(stands)),
+            OtherTree::Late => looks.not_reached(stands),
             OtherTree::Named(what, text) => said.push(Note {
                 name: name(what),
                 text: format!("{text}{standing}"),
@@ -8169,7 +8250,7 @@ fn other_trees(
             }),
         }
     }
-    said.extend(not_looked_at(late, beyond));
+    said.extend(not_looked_at(looks.late, beyond));
     said
 }
 
@@ -8408,6 +8489,32 @@ fn held_for_the_project(at: usize, count: usize, clean: impl FnOnce() -> bool) -
     } else {
         Duration::ZERO
     }
+}
+
+/// Whether the look at the project's tree ([`SECOND_TREE_LOOK`]) says it is clean: only an
+/// answer "nothing uncommitted" does. A look that cannot be done (Git failed, or did not end in
+/// its time) counts as a change, and the project's time is held back for it.
+fn known_clean(look: &Result<bool, GitAcquireError>) -> bool {
+    matches!(look, Ok(false))
+}
+
+/// What the runs of the tree at `at` of the `count` a stop judges leave of its judging for
+/// what is judged after them ([`After::Trees`]): what is held for the project's tree
+/// ([`held_for_the_project`]), twice in a stop that makes two runs a change (`two`), and
+/// `asks`, what the asks owed need ([`asks_kept`]). With no clock: how much is left when the
+/// run starts is the only part that depends on the machine, so the rule is tested with
+/// chosen times (lane `QA2d` of 0.11.2: the stop's test of it, HR10-L-2, needed a judge of 17
+/// seconds to end inside the run's time on the machine that ran it).
+fn kept_after_tree(
+    at: usize,
+    count: usize,
+    two: bool,
+    asks: Duration,
+    clean: impl FnOnce() -> bool,
+) -> Duration {
+    let later = held_for_the_project(at, count, clean);
+    let later = if two { later * 2 } else { later };
+    later + asks
 }
 
 /// Why a staged change has no verdict of its own at a stop ([`tree_units`]).
@@ -8679,7 +8786,9 @@ fn tree_units(
     // (the units are the uncommitted change and, when it has one, the staged change)
     for (at, unit) in units.iter().enumerate() {
         let (patch, kind, seals) = match named.get(at) {
-            Some((patch, kind, seals)) if unit.tag.ends_with(&kind[..1]) => {
+            Some((patch, kind, seals))
+                if kind.chars().next().is_some_and(|c| unit.tag.ends_with(c)) =>
+            {
                 (patch.clone(), *kind, seals.clone())
             }
             // (a cause that holds once is the uncommitted change's: F12)
@@ -9076,17 +9185,12 @@ fn judge_units(
         // its 35 seconds, and with a judge that took 17 it was UNJUDGED with 20 seconds
         // unused (tenth independent review of the hooks, HR10-L-2). One `git status`
         // answers, under a bound of its own; what cannot be found out counts as a change.
-        let later = held_for_the_project(at, count, || {
-            matches!(
-                has_uncommitted_changes(
-                    &place.top,
-                    &stopping.deadline.within(SECOND_TREE_LOOK).git()
-                ),
-                Ok(false)
-            )
+        let after = kept_after_tree(at, count, two, asks, || {
+            known_clean(&has_uncommitted_changes(
+                &place.top,
+                &stopping.deadline.within(SECOND_TREE_LOOK).git(),
+            ))
         });
-        let later = if two { later * 2 } else { later };
-        let after = later + asks;
         tree_units(&mut tribunal, &top, &id, found, blocked, after, &mut out);
     }
     // The session's commits: the ones something names now that none of the commits that
@@ -9121,7 +9225,9 @@ fn judge_units(
             let first = out.units.len();
             judge_commits(stopping, &mut tribunal, &listed, known, &mut out)?;
             let frontier = std::mem::take(&mut out.frontier);
-            mark_frontier(&mut out.units[first..], &frontier);
+            if let Some(units) = out.units.get_mut(first..) {
+                mark_frontier(units, &frontier);
+            }
             out.frontier = frontier;
         }
         Err(reason) => out.units.push(TreeJudged {
@@ -9854,7 +9960,7 @@ fn file_sha256(path: &Path, deadline: std::time::Instant) -> Result<String, &'st
         left = left
             .checked_sub(u64::try_from(read).unwrap_or(u64::MAX))
             .ok_or("is over 256 MiB")?;
-        hasher.update(&piece[..read]);
+        hasher.update(piece.get(..read).unwrap_or_default());
     }
 }
 
@@ -9906,9 +10012,13 @@ fn counted_name(name: &str) -> String {
         .rfind(" (a failure stands")
         .map_or("", |at| &name[at..]);
     let room = NOTE_NAME.saturating_sub(said.chars().count() + 1);
-    let mut head: String = chars[..room].iter().collect();
-    if chars.get(room).is_some_and(|&c| c != ' ')
-        && let Some(at) = head.rfind(' ')
+    // (never inside a shown path or an escape, and back to a word's end only after the last
+    // quote: lane ESC, closing)
+    let mut head = hook::end_cut(name, room);
+    if name[head.len()..].chars().next().is_some_and(|c| c != ' ')
+        && let Some(at) = head
+            .rfind(' ')
+            .filter(|&at| head.rfind('"').is_none_or(|quote| at > quote))
     {
         head.truncate(at);
     }
@@ -10776,7 +10886,7 @@ fn attribute(place: &Place, units: &mut [TreeJudged]) {
         let Some(short) = unit
             .what
             .strip_prefix("Commit ")
-            .map(|rest| rest.chars().take(12).collect::<String>())
+            .map(|rest| hook::short_id(rest, 12))
         else {
             continue;
         };
@@ -10914,7 +11024,7 @@ fn stateless_head(
         ),
         Accepted::Policy { commit, .. } if two => format!(
             " The tree was judged under the policy at HEAD and under the project's accepted policy (the one at commit {}), whose files differ; the stricter answer stands.",
-            commit.chars().take(7).collect::<String>()
+            hook::short_id(commit, 7)
         ),
         Accepted::Unreadable(why) => format!(
             " The project's accepted policy cannot be had ({}): a change is UNJUDGED unless the policy at HEAD fails or holds it.",
@@ -11349,8 +11459,8 @@ fn companion(
     let this = this.as_deref().and_then(Path::to_str);
     let mut close: Option<String> = None;
     let not_printed = format!(
-        "is not the command `{} agent setup --client claude --hooks` prints",
-        hook::this_binary()
+        "is not the command {} prints",
+        hook::command_named("agent setup --client claude --hooks")
     );
     for file in settings_files(&place.top) {
         let Some(settings) = settings(&file) else {
@@ -11371,13 +11481,13 @@ fn companion(
                 Some(_) if hook.matcher.is_some() => "has a matcher, so it does not run every time",
                 Some(_) => return Ok(file),
             };
-            close.get_or_insert(format!("{}: a {event} hook {why}", file.display()));
+            close.get_or_insert(format!("{}: a {event} hook {why}", shown(&file)));
         }
     }
     Err(close.unwrap_or_else(|| {
         format!(
-            "no Claude Code settings file registers a {event} hook of this program: {READ_HERE} (`{} agent setup --client claude --hooks` prints the block)",
-            hook::this_binary()
+            "no Claude Code settings file registers a {event} hook of this program: {READ_HERE} ({} prints the block)",
+            hook::command_named("agent setup --client claude --hooks")
         )
     }))
 }
@@ -11415,7 +11525,7 @@ fn state_directory_check(place: Option<&Place>) -> GateCheck {
         "state_directory",
         found.is_ok(),
         match found {
-            Ok(dir) => format!("{}", dir.display()),
+            Ok(dir) => shown(&dir),
             Err(why) => why,
         },
     )
@@ -11433,8 +11543,8 @@ fn not_this_chain(
 ) -> Option<String> {
     let Some(read) = hook::stop_command(command) else {
         return Some(format!(
-            "is not the command `{} agent setup --client claude --hooks` prints (this program by its absolute path with the event stop and --client claude, then only --judge, --policy and --ranker-dir)",
-            hook::this_binary()
+            "is not the command {} prints (this program by its absolute path with the event stop and --client claude, then only --judge, --policy and --ranker-dir)",
+            hook::command_named("agent setup --client claude --hooks")
         ));
     };
     // The word itself, not what it leads to: a shell runs `A=ddf agent …` as the program
@@ -11518,15 +11628,15 @@ fn registered(
             match not_this_chain(&hook.command, judge, policy, args) {
                 None => return Ok((file, hook.timeout)),
                 Some(why) => {
-                    close.get_or_insert(format!("{}: a Stop hook {why}", file.display()));
+                    close.get_or_insert(format!("{}: a Stop hook {why}", shown(&file)));
                 }
             }
         }
     }
     Err(close.unwrap_or_else(|| {
         format!(
-            "no Claude Code settings file registers a stop hook: {READ_HERE} (`{} agent setup --client claude --hooks` prints the block)",
-            hook::this_binary()
+            "no Claude Code settings file registers a stop hook: {READ_HERE} ({} prints the block)",
+            hook::command_named("agent setup --client claude --hooks")
         )
     }))
 }
@@ -11712,7 +11822,7 @@ pub(crate) fn accepted_differs(
     match accepted.second_half(&place, base, &name, deadline) {
         Some(SecondHalf::Policy { commit, .. }) => said.push(format!(
             "a stop of this session also judges every unit under the project's accepted policy (the one at commit {}), whose file differs from the one at the session's base, and the stricter answer stands; this check judges under the policy at the session's base alone",
-            commit.chars().take(7).collect::<String>()
+            hook::short_id(&commit, 7)
         )),
         Some(SecondHalf::Unreadable(why)) => said.push(format!(
             "a stop of this session cannot read the project's accepted policy ({}), so a unit that passes here is UNJUDGED at the stop",
@@ -12087,7 +12197,7 @@ pub(crate) fn policy_accept_plan(
         ));
     }
     let commit = commit_of(&place, deadline, commit).map_err(|why| (INVALID_INPUT, why))?;
-    let short = &commit[..12];
+    let short = &hook::short_id(&commit, 12);
     match head_contains(&place.top, &commit, &deadline.git()) {
         Ok(true) => {}
         Ok(false) => {
@@ -12168,7 +12278,7 @@ pub(crate) fn policy_accept_plan(
                     INVALID_INPUT,
                     format!(
                         "commit {short} does not have in its history commit {}, whose acceptance disagrees with the accepted policy reached: accept at a commit that has every disagreeing acceptance in its history",
-                        &earlier.commit[..12]
+                        hook::short_id(&earlier.commit, 12)
                     ),
                 ));
             }
@@ -12241,7 +12351,7 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
             INVALID_INPUT,
             format!(
                 "commit {} is no longer an ancestor of HEAD in {}: nothing was written",
-                &plan.commit[..12],
+                hook::short_id(&plan.commit, 12),
                 shown(&place.top)
             ),
         ));
@@ -12274,7 +12384,7 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
         Accepted::Policy { sha256, .. } if *sha256 == plan.to => format!(
             "Accepted: the policy {} at commit {} (sha256 {}) is now this project's accepted policy; one acceptance record was appended to {}. Units not yet judged are judged under it from the next stop; a commit a stop already passed under an earlier accepted policy keeps that pass, and no commit is verified by this.",
             hook::shown_path(&plan.name),
-            &plan.commit[..12],
+            hook::short_id(&plan.commit, 12),
             plan.to,
             plan.record
         ),
@@ -12932,7 +13042,7 @@ fn chain_checks(name: &str, verdict: &Result<ProbeVerdict, String>, bound: bool)
             match verdict {
                 Ok((ranker, code, read, _, _)) => format!(
                     "the judge gave a verdict (exit {code}) with ranker {}: {read}, read by this build, which reads {}",
-                    ranker.display(),
+                    shown(ranker),
                     crate::verdict_v2::READS
                 ),
                 Err(why) => why.clone(),
@@ -13060,7 +13170,7 @@ fn settings_checks(
         match &disabled {
             Some(Some(file)) => format!(
                 "{} sets disableAllHooks: no hook runs, whatever is registered",
-                file.display()
+                shown(file)
             ),
             Some(None) => "no settings file read here switches hooks off".to_owned(),
             None => not_checked("it needs the repository"),
@@ -13096,7 +13206,7 @@ fn settings_checks(
         "hooks_registered",
         registered.is_ok(),
         match &registered {
-            Ok((file, _)) => format!("{}", file.display()),
+            Ok((file, _)) => shown(file),
             Err(why) => why.clone(),
         },
     );
@@ -13109,7 +13219,7 @@ fn settings_checks(
             name,
             found.is_ok(),
             match found {
-                Ok(file) => format!("{}", file.display()),
+                Ok(file) => shown(&file),
                 Err(why) if why.starts_with(NOT_CHECKED) => why,
                 Err(why) => format!("{why}; {without}"),
             },
@@ -13156,7 +13266,7 @@ fn gate_in(
             id,
             format!(
                 "the commit this session began from ({})",
-                id.chars().take(7).collect::<String>()
+                hook::short_id(id, 7)
             ),
         ),
         None => ("HEAD", "HEAD".to_owned()),
@@ -13178,7 +13288,7 @@ fn gate_in(
             "repository",
             place.is_ok(),
             match place {
-                Ok(place) => format!("{}", place.top.display()),
+                Ok(place) => shown(&place.top),
                 Err(why) => why.to_owned(),
             },
         ),
@@ -13207,7 +13317,7 @@ fn gate_in(
         "judge",
         program.is_ok(),
         match &program {
-            Ok(path) => format!("{}", path.display()),
+            Ok(path) => shown(path),
             Err(why) => why.clone(),
         },
     ));
@@ -13274,12 +13384,12 @@ fn commits_check(place: Option<&Place>, deadline: Deadline) -> GateCheck {
 
 /// The version of forge-warden that a judge's document says wrote it, bounded and safe to show.
 fn judge_version(document: &Value) -> String {
-    let version: String = document["tool"]["version"]
-        .as_str()
-        .unwrap_or("of no stated version")
-        .chars()
-        .take(hook::SCHEMA_SHOWN)
-        .collect();
+    let version = hook::end_cut(
+        document["tool"]["version"]
+            .as_str()
+            .unwrap_or("of no stated version"),
+        hook::SCHEMA_SHOWN,
+    );
     deep_diff_forge_core::display_safe(&version).into_owned()
 }
 
@@ -16964,6 +17074,62 @@ mod tests {
         assert_eq!(held_for_the_project(2, 3, never), Duration::ZERO);
     }
 
+    /// Lane `QA2d` of 0.11.2 (KI-262; tenth independent review of the hooks, HR10-L-2): what the
+    /// run on the change of the linked tree a stop is in leaves for what is judged after it
+    /// (the project's tree, then the owed asks): what the asks need, and the three seconds of
+    /// [`held_for_the_project`] only when the project's tree has a change, twice in a stop with
+    /// two runs a change. So, with chosen times in place of the machine's: of 30 seconds left,
+    /// that run has 27 when the project's tree is clean and 24 when it has a change.
+    #[test]
+    fn the_own_tree_s_run_leaves_for_the_project_s_tree_only_what_its_change_needs() {
+        let never =
+            || -> bool { panic!("the project's tree was looked at when no tree comes after") };
+        let asks = asks_kept(&[], false);
+        assert_eq!(asks, COMMIT_FLOOR);
+        assert_eq!(
+            kept_after_tree(0, 2, true, asks, || false),
+            asks + COMMIT_FLOOR * 2
+        );
+        assert_eq!(
+            kept_after_tree(0, 2, false, asks, || false),
+            asks + COMMIT_FLOOR
+        );
+        assert_eq!(kept_after_tree(0, 2, false, asks, || true), asks);
+        assert_eq!(kept_after_tree(0, 2, true, asks, || true), asks);
+        assert_eq!(kept_after_tree(1, 2, true, asks, never), asks);
+        let seconds = Duration::from_secs;
+        let run = |clean: bool| {
+            run_time(
+                seconds(30),
+                After::Trees(kept_after_tree(0, 2, false, asks, || clean)),
+            )
+        };
+        assert_eq!(run(true), Some(seconds(27)));
+        assert_eq!(run(false), Some(seconds(24)));
+        // At full precision, where six seconds are kept back: under nine left, the run has all
+        // of it (what is kept would leave it under three); from nine, the reserve is taken.
+        // The stop shows these to a tenth, so 8,951 to 8,999 ms are written "9.0" (review
+        // QA2d-A-M2: the integration test reads a shown 9.0 as all that was left).
+        let millis = Duration::from_millis;
+        let changed = After::Trees(kept_after_tree(0, 2, false, asks, || false));
+        for all in [8_949, 8_951, 8_999] {
+            assert_eq!(
+                run_time(millis(all), changed),
+                Some(millis(all)),
+                "{all} ms"
+            );
+        }
+        assert_eq!(run_time(millis(9_000), changed), Some(millis(3_000)));
+        // only "nothing uncommitted" is clean; a look that cannot be done (here: Git did not
+        // end in the look's two seconds) counts as a change
+        assert!(known_clean(&Ok(false)));
+        assert!(!known_clean(&Ok(true)));
+        assert!(!known_clean(&Err(GitAcquireError::TimedOut {
+            command: "git status",
+            limit_ms: 2000,
+        })));
+    }
+
     /// Mutation run on `07df120`, `stop`: what the sentences about memory take of a
     /// message is counted with the line each is on (`-` or `*` for `+` counted less, and
     /// the other notes were given room the message did not have).
@@ -17599,6 +17765,137 @@ mod tests {
         assert_eq!(look_share(seconds(6), 1), seconds(6));
         assert_eq!(look_share(seconds(6), 0), seconds(6));
         assert_eq!(look_share(Duration::ZERO, 3), Duration::ZERO);
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): a tree that is not looked at is counted, one tree more,
+    /// with one failure more where one stands there. (Mutation run on `07df120`, `other_trees`:
+    /// `*` and `-` for `+` in these counts were caught by no test; the stop's test of them
+    /// rested on how many trees a machine reached in six seconds.)
+    #[test]
+    fn a_tree_not_looked_at_is_counted_with_the_failure_that_stands_in_it() {
+        assert_eq!(counted((2, 1), true), (3, 2));
+        assert_eq!(counted((2, 1), false), (3, 1));
+        assert_eq!(counted((0, 0), true), (1, 1));
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): the looks at the other working trees, with chosen times in
+    /// place of the machine's ([`Looks`]). Six trees and six seconds; each of the first four
+    /// looks takes all of its share (its `git status` hangs and is stopped at the share's end):
+    /// the shares are halves of what is left, 3, 1.5, 0.75 and 0.375 seconds; the fifth's would
+    /// be 0.1875, under the 200 ms a look is given at least, so it is not looked at; the sixth,
+    /// the last, has all that is left. The four whose look did not end and the fifth are
+    /// counted as not reached, with the failures that stand in them (in all but the fourth and
+    /// the sixth here).
+    #[test]
+    fn the_looks_halve_what_is_left_skip_a_share_under_the_floor_and_give_the_last_the_rest() {
+        let micros = Duration::from_micros;
+        let stands = [true, true, true, false, true, false];
+        let mut looks = Looks::new(stands.len());
+        let mut left = Duration::from_secs(6);
+        let mut shares = Vec::new();
+        for (n, stands) in stands.into_iter().enumerate() {
+            let share = looks.turn(left, stands);
+            shares.push(share);
+            if let Some(share) = share
+                && n < 4
+            {
+                left -= share;
+                looks.not_reached(stands);
+            }
+        }
+        assert_eq!(
+            shares,
+            [
+                Some(micros(3_000_000)),
+                Some(micros(1_500_000)),
+                Some(micros(750_000)),
+                Some(micros(375_000)),
+                None,
+                Some(micros(375_000)),
+            ],
+            "the shares of six trees in six seconds"
+        );
+        assert_eq!(
+            looks.late,
+            (5, 4),
+            "the trees not reached, and the failures in them"
+        );
+        // a tree that is looked at and whose look ends is not counted
+        let mut looks = Looks::new(1);
+        assert_eq!(looks.turn(micros(375_000), true), Some(micros(375_000)));
+        assert_eq!(looks.late, (0, 0));
+    }
+
+    /// Review of lane `QA2d`, QA2D-CL-1: the trees a stop looks at, of those it lists: the usable
+    /// ones, sixteen at most (`Looks::new(1)` or `max` for `min` here went through every other
+    /// test).
+    #[test]
+    fn the_looks_are_one_turn_for_each_usable_tree_sixteen_at_most() {
+        assert_eq!(to_look([true; 6]), 6);
+        assert_eq!(
+            to_look([true, false, true, false, true, true, true, true]),
+            6
+        );
+        assert_eq!(to_look([false; 3]), 0);
+        assert_eq!(to_look(std::iter::empty()), 0);
+        assert_eq!(to_look([true; 20]), OTHER_TREES);
+        assert_eq!(OTHER_TREES, 16);
+        assert_eq!(to_look(std::iter::repeat_n(true, 16).chain([false; 4])), 16);
+    }
+
+    /// Review of lane `QA2d`, closing 3: the looks are built from the listed other trees
+    /// themselves ([`looks_for`]): six usable trees are six turns, the first with half the
+    /// time; a tree that is no working tree any more is no turn; twenty are sixteen.
+    #[test]
+    fn the_looks_are_built_from_the_listed_trees_themselves() {
+        fn others(trees: &[Worktree]) -> Vec<(&Worktree, String, bool, Vec<String>)> {
+            trees
+                .iter()
+                .map(|tree| (tree, String::new(), true, Vec::new()))
+                .collect()
+        }
+        let trees: Vec<Worktree> = (0..20)
+            .map(|n| Worktree {
+                path: std::path::PathBuf::from(format!("/p/t{n}")),
+                head: None,
+                usable: true,
+                bare: false,
+            })
+            .collect();
+        let mut six = looks_for(&others(&trees[..6]));
+        assert_eq!(six.to_look, 6);
+        assert_eq!(
+            six.turn(Duration::from_secs(6), true),
+            Some(Duration::from_secs(3))
+        );
+        let mut seven = trees[..7].to_vec();
+        seven[2].usable = false;
+        assert_eq!(looks_for(&others(&seven)).to_look, 6);
+        assert_eq!(looks_for(&others(&trees)).to_look, OTHER_TREES);
+        assert_eq!(looks_for(&others(&[])).to_look, 0);
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): a share of exactly [`LOOK_SHARE`] is looked at, and one
+    /// under it is not and is counted (`==` or `<=` for `<` at the floor).
+    #[test]
+    fn a_share_of_exactly_the_floor_is_looked_at_and_one_under_it_is_counted() {
+        let mut looks = Looks::new(2);
+        assert_eq!(looks.turn(LOOK_SHARE * 2, true), Some(LOOK_SHARE));
+        assert_eq!(looks.late, (0, 0));
+        // the floor is 200 ms, by its literal (review QA2d-A-L1: 201 ms passed the line above)
+        assert_eq!(
+            Looks::new(2).turn(Duration::from_millis(400), true),
+            Some(Duration::from_millis(200))
+        );
+        let mut looks = Looks::new(2);
+        // (two trees with 398 ms: a share of 199 ms)
+        let under = Duration::from_millis(398);
+        assert!(under < LOOK_SHARE * 2);
+        assert_eq!(looks.turn(under, true), None);
+        assert_eq!(looks.late, (1, 1));
+        // the turn is counted down either way: the next tree is the last and has all
+        assert_eq!(looks.turn(under, false), Some(under));
+        assert_eq!(looks.late, (1, 1));
     }
 
     /// Package P3 of 0.11.1 (rows 5 to 8 of the reading of the macOS CI run of 0.11.0): under

@@ -577,10 +577,21 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
 "Not a boundary".** What it holds to:
 
 - **The change is attacker-controlled, and so is everything read from it.** A hook message
-  never repeats the text of a changed line. A path is shown quoted, with control characters
-  escaped, cut at 120 characters, and the message says that paths are data. Rule text comes
-  from the policy a change was judged under (at the session's base, or the project's accepted
-  policy) and is escaped the same way.
+  never repeats the text of a changed line. A path is shown quoted, and no path can close its
+  quotes: `\` is shown `\\`, `"` is shown `\"`, `…` is shown `\u{2026}`, a tab is shown `\x09`,
+  and every other control, bidi and invisible character is shown as an escape (`\x0d`,
+  `\u{202e}`), so a carriage return and the text `\x0d` are shown apart. Two names shown whole
+  are never shown alike, where both are valid UTF-8 (a name that is not is shown with `�` for
+  what is not, so two such names can be shown alike:
+  `stated_limit_ki303_names_that_are_not_utf8_can_be_shown_alike`); a long name is cut and two
+  long names can share their cut form. A path whose escaped form is longer than 120 characters
+  is cut (60, the cut mark, 60: up to 123 characters with its quotes), at a bare `…` and never
+  inside an escape (`a_shown_path_is_read_back_by_its_escapes_and_no_cut_parts_an_escape`,
+  `a_name_holding_a_backslash_and_a_quote_stays_inside_its_quotes`). The session-start message
+  and the advice after a tool call say that paths are data; a notice that no advice was given
+  does not, and a stop's message says it only where it shows rule text. Rule text comes from the policy a change was judged under (at the session's base,
+  or the project's accepted policy), with its control characters other than the horizontal tab,
+  and its bidi and invisible characters, escaped.
 - **The session cannot move what is judged.** The project and the commit its changes are
   measured from are fixed by the session's first hook and kept in its state: the directory
   the client names (`CLAUDE_PROJECT_DIR`), else the one recorded, else the hook input's
@@ -1169,7 +1180,10 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   and the rules of a stop's message say, for each label, the change that answers it, never a
   substitute that does not count (0.9.0 named the first of them, and some no label raises: a
   list of what the tool will not catch), and the agent is not pointed at `explain signal`.
-  Every command a hook names is this binary's own absolute path, quoted for the shell.
+  Every command a hook names is this binary's own absolute path, quoted for the shell, in a
+  code span only when no character of the path can close it; otherwise the command holds the
+  plain program name and the path is named beside it as every path is (the set of characters:
+  `docs/reference/agent-hooks.md`).
 - **The gate reads the notes of the judge's verdict on its probe.** A note `claims_unverified`
   (a policy that requires verified claims) fails the link `claims_verified` of `agent doctor
   --gate`. With a judge that takes bound mode (0.11.0, S3.25.b) a commit with one parent is
