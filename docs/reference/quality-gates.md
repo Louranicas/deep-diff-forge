@@ -179,9 +179,11 @@ per-round history. This section is a map, not a copy.
     keep Podman from adding any of the host's (measured on Podman 6.2.1: by default it passes the
     host's proxy variables);
   - runs as `--user=<uid>:<gid>` from the operator's effective IDs (`geteuid`/`getegid`), and only
-    when measured rootless before any job slot: a controller running as root, a Podman reporting
-    `rootless=false` or a probe container not running as the controller's uid is refused, and the
-    record's `rootless` object holds the measurement.
+    when judged rootless before any job slot: a controller running as root, a Podman reporting
+    `rootless=false`, Podman id mappings that are missing, unparseable or do not put container id 0
+    on the controller's ids, or a probe container whose own maps do not lead its ids through
+    Podman's to the controller's is refused, and the record's `rootless` object holds the judged
+    values.
 
   Twelve planted-breach probes run in CI.
 - **Diff-scoped mutation.** cargo-mutants runs `--in-diff` against a scope built from the

@@ -489,7 +489,8 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// (the container never goes away) and `hang_exists`; `mode:job` limits a removal fault to containers
 /// whose name contains `job`. A name listed in `fake-bin/occupied-names` is
 /// refused as in use, like a container another invocation still holds. `info` answers rootless
-/// (`rootful`: not), the rootless probe container reports the caller's uid (`root_probe`: 0), and
+/// (`rootful`: not), the rootless probe container reports the caller's uid (`root_probe`: 0) and
+/// maps it to id 0 of Podman's namespace (`stand_in_map`: its uid map is `0 5000 1`), and
 /// `other_image` resolves the tag to another image ID.
 const FAKE_RUNTIME: &str = r"#!/usr/bin/python3
 import json,os,re,shutil,subprocess,sys,time
@@ -514,7 +515,7 @@ if args[:2]==['image','inspect']:
     shown='fedcba9876543210'*4 if mode=='other_image' else image_id
     print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8']));sys.exit(0)
 if args[:1]==['info']:
-    print('false null' if mode=='rootful' else 'true '+json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}]}));sys.exit(0)
+    print('false null' if mode=='rootful' else 'true '+json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}],'gidmap':[{'container_id':0,'host_id':os.getegid(),'size':1}]}));sys.exit(0)
 if args[:1]==['rm']:control();sys.exit(0)
 if args[:2]==['container','exists']:
     control()
@@ -523,8 +524,9 @@ if args[:2]==['container','exists']:
     sys.exit(0 if mode=='linger' else 1)
 assert args[0]=='run',args
 if any(a.startswith('--name=') and '-rootless-probe-' in a for a in args):
-    uid=0 if mode=='root_probe' else os.geteuid()
-    print('Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n         0          1       %d'%(uid,uid,uid,uid,os.getegid(),os.getegid(),os.getegid(),os.getegid(),os.geteuid()));sys.exit(0)
+    uid=0 if mode=='root_probe' else os.geteuid();gid=os.getegid()
+    own='0 5000 1' if mode=='stand_in_map' else '0 1 %d\n%d 0 1'%(uid,uid)
+    print('==> /proc/self/status <==\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n\n==> /proc/self/uid_map <==\n%s\n\n==> /proc/self/gid_map <==\n0 1 %d\n%d 0 1'%(uid,uid,uid,uid,gid,gid,gid,gid,own,gid,gid));sys.exit(0)
 mounts={};env={};workdir=None;name=None;i=1
 while args[i].startswith('--'):
     flag,_,value=args[i].partition('=')
@@ -2719,13 +2721,15 @@ fn the_gate_container_environment_is_the_recorded_list() {
     }
 }
 
-/// KI-021: rootless is measured before any job slot; a rootful Podman or a probe container that
-/// runs as root refuses with words and makes no job directory. The measurement is recorded.
+/// KI-021: rootless is judged before any job slot; a rootful Podman, a probe container that runs
+/// as root, or one whose own map does not lead its uid to the controller's (lane CN round 2, row 3)
+/// refuses with words and makes no job directory. The judged values are recorded.
 #[test]
 fn a_gate_runs_only_under_measured_rootless_podman() {
     for (mode, words) in [
         ("rootful", "Podman reports rootless=false"),
         ("root_probe", "the probe container ran as 0:"),
+        ("stand_in_map", "the probe container's maps put its"),
     ] {
         let f = Fixture::new();
         f.prepare();

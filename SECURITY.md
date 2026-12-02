@@ -515,10 +515,13 @@ flowchart LR
 Council quality gates run candidate code only inside a rootless Podman
 container (`crates/deep-diff-forge-review/src/sandbox.rs`; design and threat
 model: [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)). Rootless
-is measured before every gate command, before any job slot: a controller whose
-effective uid is 0, a Podman that reports `rootless=false`, or a probe container
-that does not run as the controller's uid is refused ("gate sandbox refused"),
-and each job's `environment.json` records the measurement under `rootless`. The
+is judged before every gate command, before any job slot: a controller whose
+effective uid is 0, a Podman that reports `rootless=false`, Podman id mappings
+that are missing, unparseable or do not put container id 0 on the controller's
+uid and gid, or a probe container whose own `uid_map` and `gid_map` do not lead
+its ids through Podman's mappings to the controller's is refused ("gate sandbox
+refused"), and each gate-container job's `environment.json` records the judged
+values under `rootless`. The
 container is started with `--rm --pull=never --read-only --cap-drop=all
 --security-opt=no-new-privileges --userns=keep-id --log-driver=none
 --http-proxy=false --env-host=false --unsetenv-all --init --pids-limit=8192

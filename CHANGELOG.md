@@ -377,9 +377,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   with `--http-proxy=false --env-host=false --unsetenv-all`, the image's own variables are passed
   explicitly, and `environment.json`'s `environment` is the container's whole environment, compared
   with the real container's by `council_sandbox.rs`.
-- **Rootless is measured, not assumed** (KI-021): a gate command refuses, before any job slot, a
-  controller running as root, a Podman reporting `rootless=false`, or a probe container not running
-  as the controller's uid; `environment.json` records the measurement under `rootless`.
+- **Rootless is judged, not assumed** (KI-021): a gate command refuses, before any job slot, a
+  controller running as root, a Podman reporting `rootless=false`, a Podman whose id mappings are
+  missing, unparseable or do not put container id 0 on the controller's uid and gid, or a probe
+  container whose own `uid_map` and `gid_map` do not lead its ids, through Podman's mappings, to the
+  controller's; `environment.json` records the judged values under `rootless`.
 - **Programs are found in absolute `PATH` entries only** (KI-023): `podman`, `codex`, `claude` and a
   relative `DDF_COUNCIL_PODMAN` were found through a relative entry such as `.` (a planted
   `./podman` ran with `PATH=.:…` on 0.11.1).

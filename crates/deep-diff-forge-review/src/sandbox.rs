@@ -180,9 +180,12 @@ impl Sandbox {
         })
     }
     /// Measure, before any job slot, that gates will run under rootless Podman as the operator
-    /// (KI-021): the controller's effective uid is not 0, Podman itself reports rootless, and a
-    /// probe container started with the gates' isolation flags runs as the controller's uid. Any
-    /// other answer, or none in time, refuses; the measurement goes into every job's record.
+    /// (KI-021; lane CN round 2, row 3): the controller's effective uid is not 0, Podman itself
+    /// reports rootless and maps container id 0 to the controller's uid and gid, and a probe
+    /// container started with the gates' isolation flags finds its own uid and gid mapped, through
+    /// its `uid_map` and `gid_map` and then Podman's mappings, to the controller's. Any other
+    /// answer, a missing or unparseable one, or none in time refuses; the judged values go into
+    /// every job's record.
     pub(crate) fn rootless(&self, run_id: &str, image: &Image) -> Result<serde_json::Value> {
         let (uid, gid) = (
             nix::unistd::geteuid().as_raw(),
@@ -208,7 +211,7 @@ impl Sandbox {
         ]);
         args.extend(image.env.iter().map(|(k, v)| format!("--env={k}={v}")));
         args.push(image.id.clone());
-        args.extend(["cat", "/proc/self/status", "/proc/self/uid_map"].map(str::to_owned));
+        args.extend(PROBE_COMMAND.map(str::to_owned));
         let probe = match &info {
             // Only a rootless Podman is asked to start the probe, and the probe is proved gone.
             Some(answer) if answer.split_whitespace().next() == Some("true") => {
@@ -380,9 +383,73 @@ fn judge_controller(uid: u32) -> Result<()> {
         "gate sandbox refused: the controller runs as root (effective uid 0); council gates run only under rootless Podman, as an unprivileged user",
     )
 }
+/// The probe container's command: each file it reads under a `==> FILE <==` header, so the maps
+/// cannot be told apart wrongly.
+const PROBE_COMMAND: [&str; 7] = [
+    "head",
+    "-v",
+    "-n",
+    "100000",
+    "/proc/self/status",
+    "/proc/self/uid_map",
+    "/proc/self/gid_map",
+];
+/// The lines of one file in the probe's output, by its `==> FILE <==` header; `None` without one.
+fn probe_section<'a>(probe: &'a str, file: &str) -> Option<Vec<&'a str>> {
+    let header = format!("==> {file} <==");
+    let mut lines = probe.lines().skip_while(|line| line.trim() != header);
+    lines.next()?;
+    Some(
+        lines
+            .take_while(|line| !line.starts_with("==> "))
+            .filter(|line| !line.trim().is_empty())
+            .collect(),
+    )
+}
+/// An id map: `(inside, outside, count)` ranges, from Podman's JSON or a `/proc/*/uid_map` file.
+type IdMap = Vec<(u64, u64, u64)>;
+/// Where `id` lands through `map`, if a range holds it.
+fn map_id(map: &IdMap, id: u64) -> Option<u64> {
+    map.iter()
+        .find(|(inside, _, count)| id >= *inside && id - inside < *count)
+        .map(|(inside, outside, _)| outside + (id - inside))
+}
+/// Podman's `uidmap` or `gidmap` (`[{container_id, host_id, size}, …]`), or `None` when it is not
+/// that shape or empty.
+fn podman_map(mappings: &serde_json::Value, key: &str) -> Option<IdMap> {
+    let ranges = mappings.get(key)?.as_array()?;
+    let map = ranges
+        .iter()
+        .map(|range| {
+            let field = |name| range.get(name)?.as_u64();
+            Some((field("container_id")?, field("host_id")?, field("size")?))
+        })
+        .collect::<Option<IdMap>>()?;
+    (!map.is_empty()).then_some(map)
+}
+/// A `/proc/*/uid_map` or `gid_map` file's ranges, or `None` when a line is not three numbers or
+/// there is none.
+fn proc_map(lines: &[&str]) -> Option<IdMap> {
+    let map = lines
+        .iter()
+        .map(|line| {
+            let fields = line
+                .split_whitespace()
+                .map(str::parse::<u64>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()?;
+            let [inside, outside, count] = fields[..] else {
+                return None;
+            };
+            Some((inside, outside, count))
+        })
+        .collect::<Option<IdMap>>()?;
+    (!map.is_empty()).then_some(map)
+}
 /// The rootless verdict from what was measured: `info` is Podman's answer
-/// (`<rootless> <id mappings JSON>`), `probe` the probe container's `/proc/self/status` followed by
-/// its `/proc/self/uid_map`. Returns the record of the measurement, or a refusal with words.
+/// (`<rootless> <id mappings JSON>`), `probe` the probe container's output of [`PROBE_COMMAND`].
+/// Returns the record of the judged values, or a refusal whose words name the measurement that
+/// failed.
 pub(crate) fn judge_rootless(
     uid: u32,
     gid: u32,
@@ -409,14 +476,15 @@ pub(crate) fn judge_rootless(
             ));
         }
     }
+    let (mappings, podman_users, podman_groups) = judge_podman_maps(uid, gid, mappings)?;
     let probe = probe.ok_or_else(|| {
         ReviewFailure(
             "gate sandbox unavailable: the rootless probe container did not run in time".into(),
         )
     })?;
     let effective = |field: &str| {
-        probe
-            .lines()
+        probe_section(probe, "/proc/self/status")?
+            .into_iter()
             .find_map(|line| line.strip_prefix(field))
             .and_then(|ids| ids.split_whitespace().nth(1)?.parse::<u32>().ok())
     };
@@ -432,23 +500,82 @@ pub(crate) fn judge_rootless(
             "gate sandbox refused: the probe container ran as {inside_user}:{inside_group}, not as the controller's {uid}:{gid}"
         ),
     )?;
-    let uid_map = probe
-        .lines()
-        .filter(|line| {
-            let fields = line.split_whitespace().collect::<Vec<_>>();
-            fields.len() == 3 && fields.iter().all(|f| f.parse::<u64>().is_ok())
-        })
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>();
+    let section = |file| probe_section(probe, file).and_then(|lines| proc_map(&lines));
+    let (Some(uid_map), Some(gid_map)) =
+        (section("/proc/self/uid_map"), section("/proc/self/gid_map"))
+    else {
+        return Err(unreadable("the probe container's uid_map or gid_map"));
+    };
+    // The probe's ids land in Podman's namespace through its own maps, then on the host
+    // through Podman's: both must land on the controller's.
+    let on_host = |inside: u32, own: &IdMap, podman: &IdMap| {
+        map_id(own, u64::from(inside)).and_then(|parent| map_id(podman, parent))
+    };
+    let (host_user, host_group) = (
+        on_host(inside_user, &uid_map, &podman_users),
+        on_host(inside_group, &gid_map, &podman_groups),
+    );
+    require(
+        host_user == Some(u64::from(uid)) && host_group == Some(u64::from(gid)),
+        format!(
+            "gate sandbox refused: the probe container's maps put its {inside_user}:{inside_group} on host ids {}:{}, not on the controller's {uid}:{gid}",
+            shown(host_user),
+            shown(host_group)
+        ),
+    )?;
+    let ranges = |map: &IdMap| {
+        map.iter()
+            .map(|(inside, outside, count)| format!("{inside} {outside} {count}"))
+            .collect::<Vec<_>>()
+    };
     Ok(serde_json::json!({
         "controller_uid": uid,
         "controller_gid": gid,
         "podman_rootless": true,
-        "podman_id_mappings": serde_json::from_str::<serde_json::Value>(mappings).unwrap_or(serde_json::Value::Null),
+        "podman_id_mappings": mappings,
+        "podman_container_root_on_host": format!("{uid}:{gid}"),
         "container_uid": inside_user,
         "container_gid": inside_group,
-        "container_uid_map": uid_map,
+        "container_uid_map": ranges(&uid_map),
+        "container_gid_map": ranges(&gid_map),
+        "container_ids_on_host": format!("{uid}:{gid}"),
     }))
+}
+/// A refusal for a measurement that could not be read.
+fn unreadable(what: &str) -> ReviewFailure {
+    ReviewFailure(format!(
+        "gate sandbox refused: {what} could not be read, so rootless cannot be judged"
+    ))
+}
+/// Podman's id mappings (`podman info`), judged: they parse, hold a `uidmap` and a `gidmap`, and
+/// put container id 0 on the controller's uid and gid. Returns them, parsed, with both maps.
+fn judge_podman_maps(
+    uid: u32,
+    gid: u32,
+    mappings: &str,
+) -> Result<(serde_json::Value, IdMap, IdMap)> {
+    let mappings = serde_json::from_str::<serde_json::Value>(mappings)
+        .map_err(|_| unreadable("Podman's id mappings (`podman info`)"))?;
+    let (Some(users), Some(groups)) = (
+        podman_map(&mappings, "uidmap"),
+        podman_map(&mappings, "gidmap"),
+    ) else {
+        return Err(unreadable("Podman's uidmap or gidmap (`podman info`)"));
+    };
+    let (root_user, root_group) = (map_id(&users, 0), map_id(&groups, 0));
+    require(
+        root_user == Some(u64::from(uid)) && root_group == Some(u64::from(gid)),
+        format!(
+            "gate sandbox refused: Podman's id mappings put container id 0 on host ids {}:{}, not on the controller's {uid}:{gid}",
+            shown(root_user),
+            shown(root_group)
+        ),
+    )?;
+    Ok((mappings, users, groups))
+}
+/// An id in a refusal: the number, or `none` where no range held it.
+fn shown(id: Option<u64>) -> String {
+    id.map_or_else(|| "none".to_owned(), |id| id.to_string())
 }
 
 pub(crate) struct Spec<'a> {
@@ -742,13 +869,18 @@ mod tests {
     #[test]
     fn rootless_is_measured_or_refused() {
         use super::judge_rootless;
-        let info = r#"true {"uidmap":[{"container_id":0,"host_id":1000,"size":1}]}"#;
-        let probe = "Name:\tcat\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n         0          1       1000\n      1000          0          1\n";
+        let info = r#"true {"uidmap":[{"container_id":0,"host_id":1000,"size":1},{"container_id":1,"host_id":524288,"size":65536}],"gidmap":[{"container_id":0,"host_id":1000,"size":1},{"container_id":1,"host_id":524288,"size":65536}]}"#;
+        // What Podman 6.2.1 (rootless, --userns=keep-id) showed: the probe's 1000 is id 0 of
+        // Podman's namespace, which is the controller's 1000 on the host.
+        let probe = "==> /proc/self/status <==\nName:\thead\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n\n==> /proc/self/uid_map <==\n         0          1       1000\n      1000          0          1\n      1001       1001      64536\n\n==> /proc/self/gid_map <==\n         0          1       1000\n      1000          0          1\n      1001       1001      64536\n";
         let record = judge_rootless(1000, 1000, Some(info), Some(probe)).unwrap();
         assert_eq!(record["podman_rootless"], true);
         assert_eq!(record["container_uid"], 1000);
         assert_eq!(record["controller_uid"], 1000);
         assert_eq!(record["container_uid_map"][1], "1000 0 1");
+        assert_eq!(record["container_gid_map"][1], "1000 0 1");
+        assert_eq!(record["container_ids_on_host"], "1000:1000");
+        assert_eq!(record["podman_container_root_on_host"], "1000:1000");
         assert_eq!(record["podman_id_mappings"]["uidmap"][0]["host_id"], 1000);
         let refused = |uid, info: Option<&str>, probe: Option<&str>| {
             judge_rootless(uid, 1000, info, probe)
@@ -763,11 +895,60 @@ mod tests {
         assert!(refused(1000, None, Some(probe)).contains("did not say in time"));
         assert!(refused(1000, Some("maybe"), Some(probe)).contains("not true or false"));
         assert!(refused(1000, Some(info), None).contains("probe container did not run"));
-        assert!(refused(1000, Some(info), Some("Uid:\n")).contains("did not report its uid"));
+        assert!(
+            refused(1000, Some(info), Some("==> /proc/self/status <==\nUid:\n"))
+                .contains("did not report its uid")
+        );
         let as_root = probe.replace("Uid:\t1000\t1000", "Uid:\t0\t0");
         assert!(
             refused(1000, Some(info), Some(&as_root))
                 .contains("the probe container ran as 0:1000, not as the controller's 1000:1000")
+        );
+        // Podman's mappings: null, unparseable, without a gidmap, or container 0 elsewhere.
+        for (bad, words) in [
+            (
+                "true null",
+                "Podman's uidmap or gidmap (`podman info`) could not be read",
+            ),
+            (
+                "true {not json",
+                "Podman's id mappings (`podman info`) could not be read",
+            ),
+            (
+                r#"true {"uidmap":[{"container_id":0,"host_id":1000,"size":1}]}"#,
+                "Podman's uidmap or gidmap",
+            ),
+            (
+                r#"true {"uidmap":[{"container_id":0,"host_id":2000,"size":1}],"gidmap":[{"container_id":0,"host_id":1000,"size":1}]}"#,
+                "put container id 0 on host ids 2000:1000, not on the controller's 1000:1000",
+            ),
+        ] {
+            assert!(
+                refused(1000, Some(bad), Some(probe)).contains(words),
+                "{bad}"
+            );
+        }
+        // The probe's own maps: `0 5000 1` (its 1000 held by no range), a missing gid_map line,
+        // a missing file, or a map that leads to another id of Podman's namespace.
+        let stand_in = probe.replace(
+            "         0          1       1000\n      1000          0          1\n      1001       1001      64536\n\n==> /proc/self/gid_map",
+            "         0       5000          1\n\n==> /proc/self/gid_map",
+        );
+        assert!(
+            refused(1000, Some(info), Some(&stand_in))
+                .contains("put its 1000:1000 on host ids none:1000")
+        );
+        let no_gid_lines = &probe[..probe.find("==> /proc/self/gid_map <==").unwrap() + 27];
+        assert!(
+            refused(1000, Some(info), Some(no_gid_lines))
+                .contains("the probe container's uid_map or gid_map could not be read")
+        );
+        let no_gid_file = probe.replace("==> /proc/self/gid_map <==", "==> /proc/self/other <==");
+        assert!(refused(1000, Some(info), Some(&no_gid_file)).contains("could not be read"));
+        let elsewhere = probe.replace("      1000          0          1\n      1001       1001      64536\n\n==> /proc/self/gid_map", "      1000          5          1\n      1001       1001      64536\n\n==> /proc/self/gid_map");
+        assert!(
+            refused(1000, Some(info), Some(&elsewhere))
+                .contains("put its 1000:1000 on host ids 524292:1000")
         );
     }
 

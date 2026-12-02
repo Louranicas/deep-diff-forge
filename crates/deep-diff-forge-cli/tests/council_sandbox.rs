@@ -648,11 +648,20 @@ fn environment_is_the_record(run: &Path, log: &str, environment: &serde_json::Va
             }
         }
     }
-    // KI-021: rootless was measured, not assumed.
+    // KI-021: rootless was judged, not assumed: the probe's ids land on the controller's.
     let rootless = &environment["rootless"];
     assert_eq!(rootless["podman_rootless"], true, "{environment}");
     assert_eq!(rootless["container_uid"], uid, "{environment}");
     assert_ne!(rootless["controller_uid"], 0, "{environment}");
+    let controller = format!(
+        "{}:{}",
+        rootless["controller_uid"], rootless["controller_gid"]
+    );
+    assert_eq!(rootless["container_ids_on_host"], controller.as_str());
+    assert_eq!(
+        rootless["podman_container_root_on_host"],
+        controller.as_str()
+    );
 }
 
 /// A witness reached through a container-written directory symlink is refused, not followed.
