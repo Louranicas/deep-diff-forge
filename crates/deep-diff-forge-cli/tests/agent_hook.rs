@@ -11690,19 +11690,17 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
         seen
     };
     let (asked, hung) = (trees_in(&asked), trees_in(&hung));
-    // At least one tree is asked, and the first tree whose `git status` was asked hung: that
-    // holds while the listing of the trees and the first tree's first Git call end inside the
-    // looks' six seconds (a listing delayed 5.65 s still left it: review of `QA2d`, closing 3).
-    // How many trees are asked depends on the time left and is the unit tests' matter
-    // (`Looks`, `looks_for`, `to_look`): "two at least" failed on a correct product whose
-    // listing took most of the six seconds. An empty `hung` would make "a hung tree is never
-    // named" say nothing (QA2D-CL-4). (The stand-in matches the trees' own directories,
-    // `*/t<digit>`, not every path holding such a component: CL-5.)
+    // A tree is recorded as asked when it enters `git status` within its own share, after its
+    // `rev-parse` and its `git config`; whether any tree does depends on the time the machine
+    // takes (review of `QA2d`, closing 4, R5-M1: with those two calls 1.6 s slower none did,
+    // and the hook rightly counted all six), so here nothing is demanded of how many: what is
+    // named was asked and did not hang, named and counted make six, and what hung was asked.
+    // That a hung look is counted is held where nothing else is slow:
+    // `a_tree_whose_look_hangs_is_counted_as_not_reached`. How many trees a time allows is the
+    // unit tests' matter (`Looks`, `looks_for`, `to_look`). (The stand-in matches the trees' own
+    // directories, `*/t<digit>`, not every path holding such a component: CL-5.)
     assert!(
-        (1..=6).contains(&asked.len())
-            && !hung.is_empty()
-            && hung.iter().all(|name| asked.contains(name))
-            && hung.len() <= 4,
+        asked.len() <= 6 && hung.iter().all(|name| asked.contains(name)) && hung.len() <= 4,
         "asked {asked:?}, hung {hung:?}: {said}"
     );
     // the trees named for their change, by what of their path survives the hook's cut: each
@@ -11738,6 +11736,44 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
             )
         ),
         (Some(not_reached), Some(not_reached)),
+        "{said}"
+    );
+}
+
+/// Lane `QA2d`, closing 4 (review QA2d-A-R5-M1): the positive control of a look that hangs,
+/// which test 1 cannot keep at every speed. One linked tree, where a failure stands; its `git
+/// status` hangs and nothing else is slow: the tree is asked, hangs, and is counted as not
+/// reached, with its failure. It holds while the tree's calls before its status (`rev-parse`,
+/// `git config`) end within its share, which is all six seconds of the looks.
+#[test]
+fn a_tree_whose_look_hangs_is_counted_as_not_reached() {
+    let scratch = Scratch::new("hook-late-tree");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    start(&root, "s");
+    trees_where_a_failure_stands(&scratch, &root, &script, 1);
+    let (asked, hung) = (scratch.join("asked"), scratch.join("hung"));
+    let slow = git_with(
+        &scratch,
+        "slow-status",
+        &format!(
+            "case \"$(pwd)\" in */t0) case \" $* \" in *\" status \"*) pwd >> '{asked}'; pwd >> '{hung}'; sleep 30;; esac;; esac",
+            asked = asked.display(),
+            hung = hung.display()
+        ),
+    );
+    let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
+    let lines = |file: &Path| {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert_eq!((lines(&asked), lines(&hung)), (1, 1), "{said}");
+    assert!(
+        said.contains("1 working tree of this project was not reached in that time")
+            && said
+                .contains("A failure that has blocked a stop of this session stands in 1 of them"),
         "{said}"
     );
 }
@@ -12465,9 +12501,11 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     )
     .unwrap();
     // Where the look at the project's tree (`known_clean`, in its two seconds) runs, from the
-    // stand-in's record of every Git call: the directory and the arguments, written when the
-    // call is made, before Git runs (review of `QA2d`, its question 4: the unit tests cannot
-    // see a caller that looks at the wrong tree). A stop made from a linked tree reads that
+    // stand-in's record of every Git call (`look_recorder`): where it was made and what it is,
+    // as labels, written when the call is made, before Git runs (review of `QA2d`, its question
+    // 4: the unit tests cannot see a caller that looks at the wrong tree; closing 4, R5-M2: no
+    // byte of a directory's name is in the record, so a tab or a newline in one changes
+    // nothing). A stop made from a linked tree reads that
     // tree first and then looks at the project's, whatever the project's tree holds (QA2D-CL-2),
     // so in both stops:
     // - the look began in the project's tree: the first call made there after the stop's first
@@ -12481,19 +12519,8 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     //   (no other call of these stops has those arguments), ran in the project's tree: at any
     //   speed, as it says nothing when none was made.
     let calls = scratch.join("calls");
-    let marked = git_with(
-        &scratch,
-        "git-marks-looks",
-        &format!(
-            "printf '%s\\t%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'",
-            calls.display()
-        ),
-    );
-    let (top, side) = (
-        std::fs::canonicalize(&root).unwrap(),
-        std::fs::canonicalize(&linked).unwrap(),
-    );
-    let looked_in_the_project = || look_began_in_the_project(&calls, &top, &side);
+    let marked = look_recorder(&scratch, &calls, &root, &linked);
+    let looked_in_the_project = || look_began_in_the_project(&calls);
     // the project's tree is clean: the own tree's run keeps back what the asks need, three
     // seconds, where the look at the project's tree ended in its two seconds, else six (a look
     // that cannot be done counts as a change: `known_clean`); or it has the most one run has,
@@ -12534,45 +12561,122 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     }
 }
 
-/// The checks of test 2 on the stand-in's record of a stop's Git calls (`calls`: a line for
-/// each call, its directory and its arguments): the first call made in the project's tree
-/// (`top`) after the stop's first call in the linked tree (`side`) is the look's first, its
-/// `git config --list …`; and every call with the look's `git status` arguments ran in the
-/// project's tree. The record is emptied for the next stop.
-fn look_began_in_the_project(calls: &Path, top: &Path, side: &Path) {
-    let text = std::fs::read_to_string(calls).unwrap_or_default();
-    std::fs::write(calls, "").unwrap();
-    let made: Vec<(PathBuf, &str)> = text
+/// A stand-in Git (`git_with`) that writes one line to `record` for every call, before Git
+/// runs: where it is made, `project` in the project's tree `top`, `linked` in the tree `side`,
+/// else `other` (decided by `test -ef`: no byte of a directory's name is written or read, so a
+/// tab or a newline in one changes nothing), and what it is: `look-config` (`git config --list
+/// --includes --show-scope --null --name-only`, the first call of the look at the project's
+/// tree, `repository_filters_off`), `look-status` (`git status --porcelain=v1 …
+/// --ignore-submodules=dirty`, the look's own), else `other`.
+fn look_recorder(scratch: &Scratch, record: &Path, top: &Path, side: &Path) -> PathBuf {
+    git_with(
+        scratch,
+        "git-marks-looks",
+        &format!(
+            "if [ . -ef {top} ]; then w=project; elif [ . -ef {side} ]; then w=linked; else w=other; fi; case \" $* \" in *\" config --list --includes --show-scope --null --name-only \") o=look-config;; *\" status --porcelain=v1 \"*\" --ignore-submodules=dirty \"*) o=look-status;; *) o=other;; esac; echo \"$w $o\" >> {record}",
+            top = sh_word(top),
+            side = sh_word(side),
+            record = sh_word(record)
+        ),
+    )
+}
+
+/// `path` as one word of `sh`: between single quotes, a quote in it closed, escaped and
+/// opened again.
+fn sh_word(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+}
+
+/// What is wrong with a record of [`look_recorder`] for one stop made from the linked tree:
+/// the first call made in the project's tree after the stop's first call in the linked tree is
+/// not the look's `git config` (the order of a stop's calls is its code's, not the machine's),
+/// or a call with the look's `git status` arguments was made outside the project's tree.
+fn look_record_fault(record: &str) -> Option<String> {
+    let made: Vec<(&str, &str)> = record
         .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(dir, args)| (PathBuf::from(dir), args))
+        .filter_map(|line| line.split_once(' '))
         .collect();
     let began = made
         .iter()
-        .skip_while(|(dir, _)| dir != side)
-        .find(|(dir, _)| dir == top)
-        .map(|(_, args)| *args);
-    assert!(
-        began.is_some_and(|args| {
-            args.ends_with(" config --list --includes --show-scope --null --name-only")
-        }),
-        "the first Git call in the project's tree ({}) after the linked tree's ({}) was not the look's: {began:?}",
-        top.display(),
-        side.display()
+        .skip_while(|(place, _)| *place != "linked")
+        .find(|(place, _)| *place == "project")
+        .map(|(_, what)| *what);
+    if began != Some("look-config") {
+        return Some(format!(
+            "the first Git call in the project's tree after the linked tree's was not the look's: {began:?}"
+        ));
+    }
+    made.iter()
+        .find(|(place, what)| *what == "look-status" && *place != "project")
+        .map(|(place, _)| format!("the look at the project's tree ran in another place: {place}"))
+}
+
+/// The checks of test 2 on [`look_recorder`]'s record of one stop, which is then emptied for
+/// the next stop.
+fn look_began_in_the_project(record: &Path) {
+    let text = std::fs::read_to_string(record).unwrap_or_default();
+    std::fs::write(record, "").unwrap();
+    if let Some(fault) = look_record_fault(&text) {
+        panic!("{fault}; the record:\n{text}");
+    }
+}
+
+/// Lane `QA2d`, closing 4 (review QA2d-A-R5-M2): the recorder of test 2 and its reader, in
+/// directories whose names hold a tab, a newline and a quote: the stand-in run from each, with
+/// the look's two kinds of call, records labels only, and the reader finds the look's first
+/// call where it was made; a record with the look in the wrong place is a fault.
+#[test]
+fn the_look_recorder_survives_any_byte_of_a_directory_s_name() {
+    let scratch = Scratch::new("hook-look-recorder");
+    let (top, side, other) = (
+        scratch.join("pro\tject"),
+        scratch.join("lin\nked"),
+        scratch.join("o'ther"),
     );
-    let elsewhere: Vec<&PathBuf> = made
-        .iter()
-        .filter(|(_, args)| {
-            args.contains(" status --porcelain=v1 ") && args.contains(" --ignore-submodules=dirty ")
-        })
-        .map(|(dir, _)| dir)
-        .filter(|dir| *dir != top)
-        .collect();
-    assert!(
-        elsewhere.is_empty(),
-        "the look at the project's tree ({}) ran elsewhere: {elsewhere:?}",
-        top.display()
+    for dir in [&top, &side, &other] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let record = scratch.join("record");
+    let stand_in = look_recorder(&scratch, &record, &top, &side).join("git");
+    let config = [
+        "config",
+        "--list",
+        "--includes",
+        "--show-scope",
+        "--null",
+        "--name-only",
+    ];
+    let status = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignore-submodules=dirty",
+        "--untracked-files=normal",
+    ];
+    for (dir, args) in [
+        (&other, &["--version"][..]),
+        (&side, &["--version"][..]),
+        (&other, &config[..]),
+        (&top, &config[..]),
+        (&top, &status[..]),
+    ] {
+        Command::new(&stand_in)
+            .current_dir(dir)
+            .envs(ISOLATE)
+            .args(args)
+            .output()
+            .unwrap();
+    }
+    let text = std::fs::read_to_string(&record).unwrap();
+    assert_eq!(
+        text,
+        "other other\nlinked other\nother look-config\nproject look-config\nproject look-status\n"
     );
+    assert_eq!(look_record_fault(&text), None);
+    assert!(look_record_fault("linked other\nproject other\nproject look-config\n").is_some());
+    assert!(look_record_fault("linked other\nproject look-config\nlinked look-status\n").is_some());
+    assert!(look_record_fault("project look-config\n").is_some());
 }
 
 /// What a stop says a run of the judge that it stopped had ([`own_run_had`]).
