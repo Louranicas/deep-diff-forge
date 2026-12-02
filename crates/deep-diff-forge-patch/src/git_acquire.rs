@@ -906,9 +906,15 @@ impl Look {
 ///
 /// Which submodules: the index's gitlinks (mode 160000, at any stage), listed by one `git
 /// ls-files --stage` of the whole index, run with the checked `GIT_DIR` and `GIT_WORK_TREE`
-/// (a listing over 64 MiB is refused). For each with a `<path>/.git` entry: that entry is a
-/// directory, a link (followed), or a regular file in the one form `exact_name` reads; the Git
-/// directory it names must satisfy `allowed` before anything in it is opened; its `commondir`,
+/// (a listing over 64 MiB is refused). A gitlink whose working-tree entry is a regular file or a
+/// symbolic link, or lies under a regular file, is passed: Git reads it as a type change or a
+/// deletion, can open a regular file at the entry for its contents, does not descend into it as a
+/// submodule, and reads nothing through a link at the entry (C2.8b; measured with Git 2.56.1); a
+/// symbolic link in a component above the entry refuses. For each with a `<path>/.git` entry: that entry is a
+/// directory, a link (followed), or a regular file whose prefix and final line ends `exact_name`
+/// reads as Git does, keeping the name's bytes; the directory is then resolved by this server's own
+/// rules; the Git directory it names must satisfy `allowed` before anything in it is opened; its
+/// `commondir`,
 /// where there is one, must be a regular file `exact_name` reads and name a directory that
 /// satisfies `allowed`; each is then walked as [`look_inside`] walks (no symbolic link, FIFO or
 /// device; nothing passed by name; no `reftable/tables.list`), unless it lies at or under a
@@ -972,7 +978,8 @@ pub fn look_at_submodules(
         // row 3): the deadline; `lstat` of `<path>/.git`; the Git directory it names; that
         // directory under a root before anything in it is opened; its `commondir`; that one
         // under a root; the walks. The only reads are the two of `exact_name`, each of a regular
-        // file by `lstat` and at most 4,096 bytes (a FIFO at `commondir` held a read with no end).
+        // file by `lstat` and at most `NAME_FILE_MOST` bytes (a FIFO at `commondir` held a read
+        // with no end).
         if passed() {
             return Ok(Err(Indirection::Submodule));
         }
@@ -984,7 +991,15 @@ pub fn look_at_submodules(
         // that does not exist is not checked out; Git reads a link there as a type change)
         match no_link_on_the_way(&dirs.top, &relative) {
             Way::Plain => {}
-            Way::Absent => continue,
+            // (C2.8b, KI-041: an entry that is a regular file, or lies under one, is read by Git
+            // as a type change or a deletion: `ce_match_stat_basic` resolves a gitlink's HEAD
+            // only for a directory, and `lstat` under a file fails with ENOTDIR; measured with
+            // Git 2.56.1, Git opens a regular file at the entry for its contents and nothing
+            // under it; above the entry, a read with untracked files reads it as untracked.
+            // KI-042: an entry that is itself a symbolic link is a type change too, and Git
+            // only `lstat`s it and reads the link's text; a link in a component above the entry
+            // is refused, since Git opens `<component>/.gitattributes` through it, measured)
+            Way::Absent | Way::File | Way::Link => continue,
             Way::Refused => return Ok(Err(Indirection::Submodule)),
         }
         let at = dirs.top.join(&relative);
@@ -1005,10 +1020,7 @@ pub fn look_at_submodules(
         let common = match std::fs::symlink_metadata(&named) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
             Ok(found) if found.file_type().is_file() => {
-                let Some(common) = exact_name(&named, "")
-                    .and_then(|name| std::fs::canonicalize(git_dir.join(name)).ok())
-                    .filter(|dir| dir.is_dir())
-                else {
+                let Some(common) = named_dir(&git_dir, &named, b"") else {
                     return Ok(Err(Indirection::Submodule));
                 };
                 common
@@ -1053,6 +1065,14 @@ enum Way {
     Plain,
     /// A component does not exist: the gitlink is not checked out.
     Absent,
+    /// The entry, or a component above it, is a regular file (by `lstat`): Git reads the gitlink
+    /// as a type change or a deletion; it can open a regular file at the entry for its contents,
+    /// and does not descend into it as a submodule (C2.8b).
+    File,
+    /// The entry itself is a symbolic link (by `lstat`; no component above it is one): Git reads
+    /// the gitlink as a type change, `lstat`s the entry and reads the link's text, and opens
+    /// nothing through it (C2.8b).
+    Link,
     /// A component is a symbolic link, is not a directory where one goes on beneath it, or could
     /// not be looked at.
     Refused,
@@ -1070,7 +1090,11 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
         match std::fs::symlink_metadata(&at) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Way::Absent,
             Err(_) => return Way::Refused,
+            Ok(found) if found.file_type().is_symlink() && parts.peek().is_none() => {
+                return Way::Link;
+            }
             Ok(found) if found.file_type().is_symlink() => return Way::Refused,
+            Ok(found) if found.file_type().is_file() => return Way::File,
             Ok(found) if !found.is_dir() && parts.peek().is_some() => return Way::Refused,
             Ok(_) => {}
         }
@@ -1079,32 +1103,103 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
 }
 
 /// The Git directory a submodule's `<at>/.git` of `kind` names, canonical and a directory: the
-/// directory itself; a link, followed; a regular file in the one form [`exact_name`] reads,
-/// `gitdir: PATH` (relative to `at`). `None` for anything else.
+/// directory itself; a link, followed; a regular file [`exact_name`] reads, `gitdir: PATH`
+/// (relative to `at`, the directory of the `.git` file, as Git joins it; unless [`base_reads`]
+/// accepts the file with the same name, the joined path shorter than [`JOINED_MOST`]). `None` for
+/// anything else, a link to a `.git` file among them (Git 2.56.1
+/// reads two directories through one: HEAD relative to the link's directory, the configuration
+/// and the object store relative to the file's; measured, lane C2.8b).
 fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Option<PathBuf> {
-    let named = if kind.is_file() {
-        at.join(exact_name(dotgit, "gitdir: ")?)
+    if kind.is_file() {
+        named_dir(at, dotgit, b"gitdir: ")
     } else if kind.is_dir() || kind.is_symlink() {
-        dotgit.to_path_buf()
+        std::fs::canonicalize(dotgit)
+            .ok()
+            .filter(|dir| dir.is_dir())
     } else {
-        return None;
-    };
-    std::fs::canonicalize(named).ok().filter(|dir| dir.is_dir())
+        None
+    }
 }
 
-/// The most bytes of a `.git` file or a `commondir` file [`exact_name`] reads.
-const NAME_FILE_MOST: u64 = 4096;
+/// The directory the `.git` file or `commondir` `file` names ([`exact_name`] with `prefix`),
+/// joined to `base` as Git joins it (a name that starts with `/` stands alone), canonical and a
+/// directory; unless the earlier reader ([`base_reads`]) accepts the file's bytes with the same
+/// name, the joined path shorter than [`JOINED_MOST`].
+fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
+    let (name, as_before) = exact_name(file, prefix)?;
+    let joined = base.join(name);
+    if !as_before && joined.as_os_str().len() >= JOINED_MOST {
+        return None;
+    }
+    std::fs::canonicalize(joined)
+        .ok()
+        .filter(|dir| dir.is_dir())
+}
+
+/// The most bytes of a `.git` file or a `commondir` file [`exact_name`] reads: Git's own bound for
+/// a `.git` file (`read_gitfile_raw`, 1 MiB; a larger one names no directory to Git). Git reads a
+/// `commondir` of any length; a longer one is refused here.
+const NAME_FILE_MOST: u64 = 1 << 20;
+
+/// The largest `.git` file or `commondir` file the earlier reader ([`base_reads`], C2.8) read.
+const BASE_FILE_MOST: u64 = 4096;
+
+/// This server's own bound, for every `.git` file or `commondir` the earlier reader
+/// ([`base_reads`]) does not accept with the same name (read only since C2.8b): a name joined to
+/// the directory it is read against into a path of this many bytes or more is refused. It is not
+/// Git's: Git can resolve such a `commondir`. An unchanged regular file whose whole read has the
+/// length `lstat` gave, and which the earlier reader's parser accepts, is resolved as then, with no bound on the joined path: the base's answers are kept, and nothing else is
+/// exempt (review of C2.8b, ruling 1 row 1 and the closing ruling row 1: a 4,096-byte `commondir`
+/// the base answered was refused by a bound on every file; then a short file in a form only
+/// C2.8b reads, two final line feeds, was exempt by its size alone).
+const JOINED_MOST: usize = 4096;
+
+/// Whether `bytes`, read whole from a file, have the length `looked` that `lstat` gave it just
+/// before: a file whose length changes between the look and the read is refused, shorter or
+/// longer (the earlier reader parsed a shorter read; review of C2.8b, Vesper's re-read of the
+/// closing row 1).
+fn read_as_looked(looked: u64, bytes: &[u8]) -> bool {
+    bytes.len() as u64 == looked
+}
+
+/// The earlier reader's parser, verbatim from `1327e556` (C2.8's `exact_name`) as a function of
+/// the file's original bytes, for an unchanged regular file whose whole read has the length
+/// `lstat` gave ([`read_as_looked`]; the earlier reader also parsed a shorter read, which is
+/// refused here): at most [`BASE_FILE_MOST`] bytes, valid UTF-8, `prefix`, then the name and
+/// nothing or one `\n`; the name not empty, holding no `char::is_control` character and not ending
+/// in a `char::is_whitespace` character. It decides one thing only: whether [`named_dir`] may
+/// skip [`JOINED_MOST`] (the closing ruling of C2.8b, row 1).
+fn base_reads(bytes: &[u8], prefix: &str) -> Option<String> {
+    if bytes.len() as u64 > BASE_FILE_MOST {
+        return None;
+    }
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let rest = text.strip_prefix(prefix)?;
+    let name = rest.strip_suffix('\n').unwrap_or(rest);
+    let plain = !name.is_empty()
+        && !name.chars().any(char::is_control)
+        && !name.ends_with(char::is_whitespace);
+    plain.then(|| name.to_owned())
+}
 
 /// The path a `.git` file (`prefix` `gitdir: `) or a `commondir` file (`prefix` empty) names,
-/// read exactly or not at all (review of part two, C2P2-CL-H2; ruling 3 row 2): a regular file
-/// by `lstat`, read whole and refused when longer than [`NAME_FILE_MOST`] bytes (never a
-/// prefix of it), valid UTF-8, exactly `prefix` + PATH + one optional final `\n`; PATH not empty,
-/// holding no control character and not ending in white space. Git strips only final `\n` and
-/// `\r`, and keeps a final space as part of the path: `gitdir: ../clean \n` named `clean `, a
-/// link outside, where a trimmed read named `clean`. A form this server and Git could read
-/// differently is refused, never interpreted; nothing is trimmed. (A file replaced between the
-/// `lstat` and the open is read as it is then: `SECURITY.md`, L3b.)
-fn exact_name(file: &Path, prefix: &str) -> Option<String> {
+/// its prefix and final line ends read as Git 2.56.1 reads them and its name's bytes unchanged
+/// (the directory is then resolved by this server's rules, which refuse some names Git
+/// resolves), or not at all (review of part two, C2P2-CL-H2;
+/// ruling 3 row 2; lane C2.8b, KI-044): a regular file by `lstat` (never a link, FIFO or device),
+/// at most [`NAME_FILE_MOST`] bytes, read whole and refused when what was read is not exactly the
+/// size `lstat` gave (never a prefix); it starts with `prefix`; every final `\n` and `\r` is
+/// dropped, as Git drops them (`read_gitfile_raw`, `get_common_dir_noenv`), and nothing else: a
+/// final space or tab, a control byte, a byte that is not UTF-8 are part of the name, as they are
+/// to Git (`gitdir: ../clean \n` names `clean `; a trimmed read named `clean`, a link outside,
+/// in C2P2-CL-H2). Refused: an empty name, and a name holding a NUL (Git's path ends there, where
+/// this name would not; a second guard: the system's path conversion refuses it too). The name is the bytes themselves, never a lossy text (off Unix, where a
+/// path is text, a name that is not UTF-8 is refused). (A file replaced between the `lstat` and the
+/// open is read as it is then: `SECURITY.md`, L3b.)
+/// A file whose length changes between the look and the read is refused (the earlier reader
+/// parsed a shorter read): see [`read_as_looked`].
+/// Returns the name, and whether [`base_reads`] accepts the same bytes with the same name.
+fn exact_name(file: &Path, prefix: &[u8]) -> Option<(OsString, bool)> {
     use std::io::Read as _;
     let looked = std::fs::symlink_metadata(file).ok()?;
     if !looked.file_type().is_file() || looked.len() > NAME_FILE_MOST {
@@ -1116,16 +1211,34 @@ fn exact_name(file: &Path, prefix: &str) -> Option<String> {
         .take(NAME_FILE_MOST + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > NAME_FILE_MOST {
+    if !read_as_looked(looked.len(), &bytes) {
         return None;
     }
-    let text = String::from_utf8(bytes).ok()?;
-    let rest = text.strip_prefix(prefix)?;
-    let name = rest.strip_suffix('\n').unwrap_or(rest);
-    let plain = !name.is_empty()
-        && !name.chars().any(char::is_control)
-        && !name.ends_with(char::is_whitespace);
-    plain.then(|| name.to_owned())
+    // (decided on the original bytes, before any line end is dropped: after it, one final `\n`
+    // and two look alike)
+    let earlier = std::str::from_utf8(prefix)
+        .ok()
+        .and_then(|text| base_reads(&bytes, text));
+    let rest = bytes.strip_prefix(prefix)?;
+    let end = rest
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
+        .map_or(0, |last| last + 1);
+    let name = &rest[..end];
+    if name.is_empty() || name.contains(&0) {
+        return None;
+    }
+    // (on Unix the bytes themselves; off Unix a path is text, and a name that is not UTF-8 is
+    // refused, never decoded lossily)
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt as _;
+        OsString::from_vec(name.to_vec())
+    };
+    #[cfg(not(unix))]
+    let name = OsString::from(String::from_utf8(name.to_vec()).ok()?);
+    let as_before = earlier.is_some_and(|earlier| OsStr::new(&earlier) == name.as_os_str());
+    Some((name, as_before))
 }
 
 /// A socket cannot be opened as a file, so Git reads nothing through one (fsmonitor's, where a
@@ -1918,6 +2031,45 @@ mod runner_tests {
             ..GitAcquireOptions::default()
         };
         (dir, options)
+    }
+
+    /// Review of C2.8b, Vesper's re-read of the closing row 1: a read whose length is not the
+    /// length looked at is refused, shorter or longer; the equal length is read.
+    #[test]
+    fn a_read_of_another_length_than_was_looked_at_is_refused() {
+        assert!(
+            !read_as_looked(4096, &[b'g'; 13]),
+            "a shorter read than was looked at was accepted"
+        );
+        assert!(
+            !read_as_looked(13, &[b'g'; 4096]),
+            "a longer read than was looked at was accepted"
+        );
+        assert!(
+            read_as_looked(13, &[b'g'; 13]),
+            "(control) a read of the length looked at was refused"
+        );
+    }
+
+    /// Review of C2.8b, ruling 1 row 8: a name holding a NUL is refused by `exact_name` itself
+    /// (the system's path conversion refuses it too: this is held here, not only there); the
+    /// same name without the NUL is read, and its final line ends dropped.
+    #[test]
+    fn a_name_holding_a_nul_is_refused_by_the_reader() {
+        let dir = Scratch::new("exact-name-nul");
+        let file = dir.join("gitfile");
+        std::fs::write(&file, b"gitdir: ../gd\0/../o\n").unwrap();
+        assert_eq!(
+            exact_name(&file, b"gitdir: "),
+            None,
+            "a name holding a NUL was read"
+        );
+        std::fs::write(&file, b"gitdir: ../gd/../o\r\n").unwrap();
+        assert_eq!(
+            exact_name(&file, b"gitdir: ").map(|(name, _)| name),
+            Some(OsString::from("../gd/../o")),
+            "(control) the same name without the NUL"
+        );
     }
 
     /// Directories laid out as a Git directory for [`look_within`]: `.git` under a top level,
