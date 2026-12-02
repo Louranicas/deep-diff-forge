@@ -335,18 +335,48 @@ fn partners(lines: &[PatchLine]) -> Vec<Option<usize>> {
     paired
 }
 
-/// The cells an inline row prints of a line's text: terminal-safe, tabs as four spaces, and
-/// unwrapped cut at the pane's edge (ratatui clips the row there).
-fn inline_shown(text: &str, options: RowOptions) -> String {
-    let painted = inline_text_cells(options);
-    let safe = display_safe(text);
+/// The payload rows a line paints with `painted` text cells: none when there is no cell; with
+/// wrap on, the rows `wrap_cells` gives at that width (a grapheme wider than it painted as `?`,
+/// tabs as four spaces); else the one row cut at the edge. Trailing rows that paint only blanks
+/// are left out.
+fn painted_rows(text: &str, painted: usize, wrap_lines: bool) -> Vec<String> {
     if painted == 0 {
-        String::new()
-    } else if options.wrap_lines {
-        expand_tabs(&safe).into_owned()
-    } else {
-        clip_cells(&safe, painted)
+        return Vec::new();
     }
+    let safe = display_safe(text);
+    let mut rows = if wrap_lines {
+        wrap_cells(&safe, painted)
+    } else {
+        vec![clip_cells(&safe, painted)]
+    };
+    while rows
+        .last()
+        .is_some_and(|row| row.is_empty() || renders_alike(row, "", str::to_owned))
+    {
+        rows.pop();
+    }
+    rows
+}
+
+/// Whether two different lines paint the same payload rows in this mode: the look-alike
+/// judgement on the rows as they will be painted (after tab expansion, cutting or wrapping, and
+/// the `?` for a grapheme wider than the cells left), old against new, row for row, each row's
+/// trailing blanks and space separators read as blanks (lane TUI, TUI-04c: with wrap on and one
+/// text cell, `界` against `国` painted `?` twice with no note, because the judgement read the
+/// text before wrapping). The quick "no" of [`surely_differs`] holds in every mode: an ASCII
+/// glyph in a painted cell is painted as itself.
+fn paints_alike(old: &str, new: &str, painted: usize, wrap_lines: bool) -> bool {
+    if old == new || surely_differs(old, new, judged_limit(painted, wrap_lines)) {
+        return false;
+    }
+    let (a, b) = (
+        painted_rows(old, painted, wrap_lines),
+        painted_rows(new, painted, wrap_lines),
+    );
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| x == y || renders_alike(x, y, str::to_owned))
 }
 
 /// The limit of the look-alike judgement: the text cells really painted, none included, and no
@@ -380,9 +410,14 @@ fn inline_notes(
     palette: &Palette,
     options: RowOptions,
 ) {
-    let limit = judged_limit(inline_text_cells(options), options.wrap_lines);
-    let alike = pair
-        .is_some_and(|old| looks_alike(&old.text, &line.text, limit, |t| inline_shown(t, options)));
+    let alike = pair.is_some_and(|old| {
+        paints_alike(
+            &old.text,
+            &line.text,
+            inline_text_cells(options),
+            options.wrap_lines,
+        )
+    });
     for note in line_notes(line.lossy, line.no_newline).chain(alike.then_some(RENDERS_ALIKE)) {
         let indent = note_indent(inline_note_indent(options), options.width, note);
         let room = options.width.saturating_sub(indent).max(1);
@@ -397,23 +432,20 @@ fn inline_notes(
     }
 }
 
-/// [`renders_alike`] over the cells `show` prints, with a quick "no" for the common pair: the
-/// first byte where the lines differ follows printable ASCII (one cell each, unchanged by
-/// escaping), lies inside the `limit` cells shown, is printable ASCII in both lines and a
-/// visible glyph in at least one, so the two rows differ in that cell (a glyph against another
-/// glyph or a blank). The count walk judges every pair on every frame.
-fn looks_alike(old: &str, new: &str, limit: Option<usize>, show: impl Fn(&str) -> String) -> bool {
+/// The quick "no" of the look-alike judgement, for the common pair: the first byte where the
+/// lines differ follows printable ASCII (one cell each, unchanged by escaping), lies inside the
+/// `limit` cells shown, is printable ASCII in both lines and a visible glyph in at least one, so
+/// the two rows differ in that cell (a glyph against another glyph or a blank), cut or wrapped.
+/// The count walk judges every pair on every frame.
+fn surely_differs(old: &str, new: &str, limit: Option<usize>) -> bool {
     let (a, b) = (old.as_bytes(), new.as_bytes());
-    if let Some(at) = a.iter().zip(b).position(|(x, y)| x != y)
-        && limit.is_none_or(|limit| at < limit)
-        && a[..at].iter().all(|c| (0x20..0x7f).contains(c))
-        && (0x20..0x7f).contains(&a[at])
-        && (0x20..0x7f).contains(&b[at])
-        && (a[at].is_ascii_graphic() || b[at].is_ascii_graphic())
-    {
-        return false;
-    }
-    renders_alike(old, new, show)
+    a.iter().zip(b).position(|(x, y)| x != y).is_some_and(|at| {
+        limit.is_none_or(|limit| at < limit)
+            && a[..at].iter().all(|c| (0x20..0x7f).contains(c))
+            && (0x20..0x7f).contains(&a[at])
+            && (0x20..0x7f).contains(&b[at])
+            && (a[at].is_ascii_graphic() || b[at].is_ascii_graphic())
+    })
 }
 
 /// An inline note starts at the marker column: after the bar and the two number fields.
@@ -577,19 +609,8 @@ fn side_notes(
     }
     // What the column prints: nothing when no text cell is painted, all of it with wrap on, else
     // cut at its edge.
-    let painted = side_text_cells(col);
-    let shown = |t: &str| {
-        if painted == 0 {
-            String::new()
-        } else if wrap_lines {
-            expand_tabs(&display_safe(t)).into_owned()
-        } else {
-            fit_cells(&display_safe(t), painted)
-        }
-    };
-    let limit = judged_limit(painted, wrap_lines);
     if let (Some(l), Some(r)) = pair
-        && looks_alike(&l.text, &r.text, limit, shown)
+        && paints_alike(&l.text, &r.text, side_text_cells(col), wrap_lines)
     {
         notes.push((Some(RENDERS_ALIKE), Some(RENDERS_ALIKE)));
     }
@@ -1694,7 +1715,7 @@ mod tests {
         }
     }
 
-    /// The quick "no" of [`looks_alike`] never answers otherwise than [`renders_alike`].
+    /// The quick "no" ([`surely_differs`]) never answers otherwise than [`renders_alike`].
     #[test]
     fn the_quick_no_agrees_with_renders_alike() {
         let texts = [
@@ -1737,7 +1758,7 @@ mod tests {
                         None => expand_tabs(&display_safe(t)).into_owned(),
                     };
                     assert_eq!(
-                        looks_alike(old, new, limit, show),
+                        !surely_differs(old, new, limit) && renders_alike(old, new, show),
                         renders_alike(old, new, show),
                         "{old:?} {new:?} {limit:?}"
                     );
@@ -2322,6 +2343,204 @@ mod tests {
             &crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files))[0];
         for row in &note_box(engine, &palette, 100)[1..2] {
             assert!(!text(row).starts_with("│ agent │"), "{:?}", text(row));
+        }
+    }
+
+    /// The diff pane's width inside its border at `cols` columns, read from a painted frame.
+    fn pane_width(cols: u16) -> usize {
+        let app =
+            ReviewApp::from_review(&parse("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n").unwrap());
+        pane_rows(&app, cols, 12)[0].chars().count()
+    }
+
+    /// The rows of the diff pane as painted: the document's rows from the top, each cut at the
+    /// pane's edge as ratatui cuts it (a grapheme that does not fit is not drawn) and padded to
+    /// the pane's width with the blanks of its background.
+    fn painted_pane(app: &ReviewApp, width: usize, height: usize) -> Vec<String> {
+        diff_window(app, &ThemeKind::Dark.palette(), width, 0, height)
+            .lines
+            .iter()
+            .map(|line| fit_cells(&text(line), width))
+            .collect()
+    }
+
+    /// The payload rows a pane paints for the line whose marker is `marker`: its first row and the
+    /// `↳` rows after it, the cells after `lead`, trailing blanks dropped; with `cell` the side's
+    /// cells of a side-by-side row (`(start, width)`). None painted when the marker column is not
+    /// in the pane.
+    fn painted_payload(
+        pane: &[String],
+        marker: char,
+        marker_at: usize,
+        lead: usize,
+        cell: Option<(usize, usize)>,
+    ) -> Vec<String> {
+        let cut = |row: &String| -> Vec<char> {
+            let cells: Vec<char> = row.chars().collect();
+            match cell {
+                Some((start, width)) => cells.into_iter().skip(start).take(width).collect(),
+                None => cells,
+            }
+        };
+        let mut rows = Vec::new();
+        let mut inside = false;
+        for row in pane {
+            let cells = cut(row);
+            match cells.get(marker_at) {
+                Some(&m) if m == marker && !inside => inside = true,
+                Some('↳') if inside => {}
+                _ if inside => break,
+                _ => continue,
+            }
+            let payload: String = cells.iter().skip(lead).collect();
+            rows.push(payload.trim_end().to_string());
+        }
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows
+    }
+
+    /// One member of the painted-rows sweep, in its four modes: whenever the pair's painted
+    /// payload rows are the same, the look-alike note reads whole in the pane; whenever a note
+    /// is in the document, it reads whole in the pane. Returns how many modes it checked.
+    fn painted_rows_member(
+        name: &str,
+        digits: u32,
+        (old, new): (&str, &str),
+        (cols, width): (u16, usize),
+    ) -> usize {
+        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut cases = 0;
+        let start = 10_usize.pow(digits - 1);
+        let patch = format!(
+            "--- a/n.txt\n+++ b/n.txt\n@@ -{start},3 +{start},3 @@\n c\n-{old}\n+{new}\n d\n"
+        );
+        let gutter = (digits as usize).max(4);
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+        for side in [false, true] {
+            for wrap in [false, true] {
+                if app.wrap_lines() != wrap {
+                    app.handle(AppEvent::ToggleWrap);
+                }
+                if (app.layout() == LayoutMode::SideBySide) != side {
+                    app.handle(AppEvent::ToggleLayout);
+                }
+                cases += 1;
+                let what =
+                    format!("{name}, {digits} digits, {cols} columns, side {side}, wrap {wrap}");
+                let pane = painted_pane(&app, width, 200);
+                let (doc, _) = diff_document(&app, &ThemeKind::Dark.palette(), width);
+                let in_doc = doc.iter().any(|l| text(l).contains('\\'));
+                let (old_rows, new_rows, readable) = if side {
+                    let col = (width - 3) / 2;
+                    let (marker_at, lead) = (gutter + 2, gutter + 4);
+                    (
+                        painted_payload(&pane, '-', marker_at, lead, Some((0, col))),
+                        painted_payload(&pane, '+', marker_at, lead, Some((col + 3, col))),
+                        side_text(&pane, false).contains(RENDERS_ALIKE)
+                            && side_text(&pane, true).contains(RENDERS_ALIKE),
+                    )
+                } else {
+                    let num = gutter.max(5);
+                    let (marker_at, lead) = (1 + 2 * (num + 1), 1 + 2 * (num + 1) + 2);
+                    (
+                        painted_payload(&pane, '-', marker_at, lead, None),
+                        painted_payload(&pane, '+', marker_at, lead, None),
+                        normal(&pane.join(" ")).contains(RENDERS_ALIKE),
+                    )
+                };
+                if old_rows == new_rows {
+                    assert!(
+                        readable,
+                        "{what}: the pair paints {old_rows:?} twice and no note: {pane:#?}"
+                    );
+                }
+                if in_doc {
+                    assert!(
+                        readable,
+                        "{what}: a note in the document is not whole in the pane: {pane:#?}"
+                    );
+                }
+            }
+        }
+        cases
+    }
+
+    /// Lane TUI, TUI-04c: in every mode the cockpit has (inline and side by side, wrap off and on)
+    /// and at every width, the look-alike decision is made on the payload rows as painted. Swept:
+    /// panes of 40 to 50 columns and 60, 100 and 160; line numbers of 1, 5, 7, 9 and 10 digits;
+    /// both layouts; wrap off and on; payloads of ASCII, two-cell characters, a combining
+    /// sequence and a tab (against the spaces it is shown as); the change at the first, a middle
+    /// and the last unit. Asserted on the painted pane: whenever the pair's painted payload rows
+    /// are the same, the look-alike note is there; and whenever a note is in the document, it
+    /// reads whole inside the pane (on both sides, side by side). Members named first: Astra's
+    /// live cases, `界` against `国` with wrap on at one text cell (inline, ten digits, 41
+    /// columns; side by side, seven digits, 42 and 44 columns), which painted `?` twice with no
+    /// note. Each sweep cell names itself in its failure.
+    #[test]
+    fn the_look_alike_note_follows_the_painted_rows_in_every_mode() {
+        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let widths: Vec<u16> = (40..=50).chain([60, 100, 160]).collect();
+        let panes: Vec<(u16, usize)> = widths.iter().map(|&c| (c, pane_width(c))).collect();
+        let classes: [(&str, &str, &str); 4] = [
+            ("ascii", "a", "b"),
+            ("two-cell", "界", "国"),
+            ("combining", "e\u{301}", "o\u{301}"),
+            ("tab", "\t", "    "),
+        ];
+        let units = 6;
+        let mut cases = 0;
+        let width_of = |cols: u16| panes.iter().find(|(c, _)| *c == cols).unwrap().1;
+        for (name, digits, cols) in [
+            ("Astra inline 界/国", 10, 41),
+            ("Astra side 界/国", 7, 42),
+            ("Astra side 界/国", 7, 44),
+        ] {
+            cases += painted_rows_member(name, digits, ("界", "国"), (cols, width_of(cols)));
+        }
+        for &(cols, width) in &panes {
+            for digits in [1_u32, 5, 7, 9, 10] {
+                for (class, unit, changed) in classes {
+                    for at in [0, units / 2, units - 1] {
+                        let old = unit.repeat(units);
+                        let new: String = (0..units)
+                            .map(|i| if i == at { changed } else { unit })
+                            .collect();
+                        let lead = if class == "tab" { "x" } else { "" };
+                        cases += painted_rows_member(
+                            &format!("{class} at unit {at}"),
+                            digits,
+                            (&format!("{lead}{old}"), &format!("{lead}{new}")),
+                            (cols, width),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4 * (3 + panes.len() * 5 * 4 * 3));
+        // Astra's members once more on the frame ratatui paints (wrap on).
+        for (digits, cols, side) in [(10_u32, 41_u16, false), (7, 42, true), (7, 44, true)] {
+            let start = 10_usize.pow(digits - 1);
+            let patch = format!(
+                "--- a/n.txt\n+++ b/n.txt\n@@ -{start},3 +{start},3 @@\n before\n-界\n+国\n after\n"
+            );
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            app.handle(AppEvent::ToggleWrap);
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let pane = pane_rows(&app, cols, 40);
+            let readable = if side {
+                side_text(&pane, false).contains(RENDERS_ALIKE)
+                    && side_text(&pane, true).contains(RENDERS_ALIKE)
+            } else {
+                normal(&pane.join(" ")).contains(RENDERS_ALIKE)
+            };
+            assert!(
+                readable,
+                "{digits} digits, {cols} columns, side {side}: {pane:#?}"
+            );
         }
     }
 
