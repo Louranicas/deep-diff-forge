@@ -440,17 +440,29 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `exclude`d crate is not checked; a root package is).
 - `prepare` refuses a run directory whose whole resolved path is not UTF-8, parent directories
   included (0.11.1 accepted it).
-- After a review, each provider is also run once with `--version` under the same environment,
-  bounded at 10 s: a wrapper standing in for `codex` or `claude` must answer it.
+- After a review, each provider is also run once with `--version` under the same environment. The
+  controller attempts a separate version query with a ten-second deadline and records its outcome.
+  A failed query does not invalidate an otherwise qualified review.
 - An exemption-oracle container not proved gone is not read and is refused in words of its own
   (0.11.1 ended with a generic "File exists").
 - Gate receipts (`environment.json`) carry the judged `rootless` object (with `probe_mounts`) and
   the image's declared environment (`image_environment`): new fields for schema consumers.
 - `council review`, `gate`, `export-tuicr` and `import-tuicr` re-start the controller without the
   descriptors it was started with when it holds any (one more process while they run).
-- A gate refuses when the rootless probe container shows a mount Podman 6.2.1 does not make: an
-  operator's `volumes`, `mounts` or `devices` entry, or a mount another Podman release makes that
-  the measured set does not know (the refusal names the mount points and where to look).
+- A gate refuses when the rootless probe container (started from the same arguments as every
+  gate, `--init` and `--image-volume=ignore` included) holds a mount Podman itself does not make,
+  or a mount on a device of the controller's own mount table that Podman does not back from the
+  host: an operator's `volumes`, `mounts` or `devices` entry, a host `/dev/shm`, `/tmp` or `/sys`
+  where Podman mounts its own, or a mount another Podman release makes (the set is measured on
+  Podman 6.2.1 only). The refusal's first line says where to look; each mount point follows on a
+  line of its own (up to ten, then "and N more"). The init program is recorded, not verified.
+- A model label holding `[` or `]` is no longer an identity: `export-tuicr` writes `unknown` as
+  the note's model and author (0.11.1 wrote the label).
+- The antipatterns gate also fails a nested `.clippy.toml` or `clippy.toml` even when it holds only
+  comments, and a Rust source that is not UTF-8 (0.11.1 passed both); a member listed as `.`
+  is the root package (0.11.1's checker crashed).
+- A controller ended by a signal after re-starting itself makes the command exit 128 plus that
+  signal; `DDF_COUNCIL_RESTARTED_BY` set in the caller's environment is refused ("unset it").
 ### The review cockpit tells what the other surfaces tell (lane TUI)
 
 - **`deep-diff-forge-agent`, `grounding_of`: A note is classified as grounded when its recorded

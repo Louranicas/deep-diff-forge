@@ -533,17 +533,21 @@ the `environment` list of `environment.json`: Podman adds none of the host's
 the controller passes every variable, the image's declared ones included, with
 `--env`. The candidate source, the
 vendored dependencies and the Cargo home are mounted read-only; only the job's
-scratch directory is writable. No other mount is admitted: before any job slot
-the rootless probe container, which carries the gates' flags, image and the
-operator's Podman configuration but none of the controller's volumes, has its
-`/proc/self/mountinfo` judged, and every mount point must be one Podman itself
-makes, by point, filesystem type and source (the set measured on Podman
-6.2.1). A `volumes`, `mounts` or `devices` entry of a `containers.conf` or
-`mounts.conf` is refused (measured: such an entry reached the gate container,
-and code there read a host file); a mount of Podman's own that the set does
-not know, as another Podman release may make, is refused too, with words that
-say where to look. The controller removes the container by name and proves it
-gone before reading anything it wrote.
+scratch directory is writable. The rootless probe and every gate are started
+from one argument builder, so a mount a configuration or a flag adds to a gate
+is in the probe too; before any job slot the probe's `/proc/self/mountinfo` is
+judged by two rules: every mount is one Podman itself makes (by point,
+filesystem type and source root; the set is measured on Podman 6.2.1, and on a
+release whose own mounts differ every gate is refused with each unknown mount
+named), and no mount on a device of the controller's own mount table except
+the few Podman itself backs from the host. A `volumes`, `mounts` or `devices`
+entry of a configuration, or a host instance where Podman mounts its own
+(`/dev/shm`, `/tmp`, `/sys`), is refused (measured: such an entry reached the
+gate container, and code there read a host file). The init program (`--init`)
+is the trusted runtime's configuration: recorded, not verified. The
+configuration can change in the seconds between the probe and the gate. The
+controller removes the container by name and proves it gone before reading
+anything it wrote.
 
 The container runs as the controller's own `uid:gid`, taken from
 `geteuid()`/`getegid()` (`operator()` in `sandbox.rs`). Before 2026-10-28 it was
