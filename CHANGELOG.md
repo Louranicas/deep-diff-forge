@@ -23,6 +23,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `next_cursor` in the crate's tests ends within its bound and fails with a sentence naming what
   did not happen (one helper, `test_wait.rs`). Under an engine per connection (lane T3b's plant)
   `inspect`'s live-daemon test had waited past 900 s for a daemon that never stopped.
+- **The local gate runs per commit what each commit can break, and the release runs it all**
+  (lane QA2a; gate only, no product change): `scripts/ci_local.sh` runs the release-script
+  self-test (about 170 s) only when a file it exercises differs from the last release tag (the
+  release tool and what it runs, the part of the gate `--sbom-gate` runs, the build's
+  configuration beyond the version and the dev and test profiles, an added `env!` line in a
+  crate's source), and always with `DDF_GATE_FULL=1`, which the owner's release tool sets; no
+  reachable tag runs it. A step not run is a `SKIP` line with its reason, recorded as `SKIP` in
+  the receipt and counted apart in a new line before `steps failed:`, which keeps its form. The
+  generated differential runs 8 fixed seeds per commit (`scripts/test_step.sh`; 10.8 s against
+  51 to 70 s for seeds 1 to 64 here): every seed the repository records as a first failure (8,
+  10, 16, 24) and four more, so that each parser plant of lane S3a that fails on particular seeds
+  (four of its six: `Files … differ` as text, a bare header's name, `new mode` after `new file
+  mode`, a binary marker's carriage return) fails on at least two of them;
+  `DDF_GATE_FULL=1` runs seeds 1 to 64, and the test step's `skipped:` names the 56 it left out.
+  The graph crate is optimized in debug builds (`opt-level = 2`, overflow checks on): its tests
+  as the gate runs them took 221 s and take 29 s; its scan-cost tests now judge the optimized
+  scan, as the release binary runs it.
+
 ### Security
 
 - **A hook whose session lock file was found removed or replaced writes nothing over another
