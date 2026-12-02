@@ -4776,7 +4776,7 @@ mod ds_tests {
     }
 
     /// DS-3 over the socket: every data slot held (one connection's request running with the
-    /// in-flight budget held, one waiting for admission, six that sent and were answered), then
+    /// in-flight budget held, one waiting for admission, six stalled after a request's first byte), then
     /// `daemon.health` and `daemon.shutdown` on control slots are answered within 2 s, the control
     /// path's own bound. Before, the control slot's request waited in admission behind the
     /// waiting one (2.0 s measured with real requests; here until the hold's own 10 s).
@@ -4797,14 +4797,13 @@ mod ds_tests {
             r#","params":{"patch":""}"#,
             900,
         )));
-        for id in 3..9 {
-            let mut stream = send(&format!(r#"{{"id":{id},"method":"daemon.status"}}"#));
-            crate::test_wait::bound_reads(&stream);
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let _ = crate::test_wait::line(&mut reader, "a data slot's answer");
-            let _ = &mut stream;
+        // Six stalled clients: each sent the first byte of a request and nothing more.
+        for _ in 3..9 {
+            let mut stream = UnixStream::connect(&sock).expect("a data slot");
+            std::io::Write::write_all(&mut stream, b"{").unwrap();
             held.push(stream);
         }
+        thread::park_timeout(Duration::from_millis(200));
         let health = asked(
             &sock,
             r#"{"id":20,"method":"daemon.health"}"#,
