@@ -239,22 +239,45 @@ def inspect(workspace, members, catalogue, clippy=None):
     return errors
 
 
+def workspace_members(root, workspace):
+    """The workspace's members as its manifests state them (KI-025; lane CN round 2, row 7): the
+    `members` globs less `exclude` (a path at or under an excluded one), plus the root package
+    where the root manifest has `[package]`. Cargo is not called: the checker reads the snapshot.
+    Returns ([(name, manifest)], errors); a pattern that matches nothing on disk, or a member
+    without a manifest or outside the root, is an error."""
+    root = pathlib.Path(root).resolve()
+    table = workspace.get("workspace", {})
+    excluded = [pathlib.PurePosixPath(path) for path in table.get("exclude", [])]
+    members, errors = [], []
+    if "package" in workspace:
+        members.append((".", workspace))
+    for pattern in table.get("members", []):
+        paths = sorted(root.glob(pattern))
+        if not paths:
+            errors.append(f"workspace member {pattern} matches nothing on disk")
+            continue
+        for path in paths:
+            relative = pathlib.PurePosixPath(path.relative_to(root).as_posix())
+            if any(relative == gone or gone in relative.parents for gone in excluded):
+                continue
+            manifest = (path / "Cargo.toml").resolve()
+            if not manifest.is_relative_to(root):
+                errors.append(f"workspace member {relative} escapes the repository")
+            elif not manifest.is_file():
+                errors.append(f"workspace member {relative} has no Cargo.toml")
+            elif str(relative) not in [name for name, _ in members]:
+                members.append((str(relative), tomllib.loads(manifest.read_text())))
+    return members, errors
+
+
 def main():
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
-    members = []
-    for pattern in workspace["workspace"]["members"]:
-        paths = sorted(ROOT.glob(pattern))
-        if not paths:
-            raise ValueError(f"member pattern matches nothing: {pattern}")
-        for path in paths:
-            manifest = (path / "Cargo.toml").resolve()
-            if not manifest.is_relative_to(ROOT):
-                raise ValueError("workspace member escapes repository")
-            members.append((str(path.relative_to(ROOT)), tomllib.loads(manifest.read_text())))
+    members, member_errors = workspace_members(ROOT, workspace)
     catalogue = json.loads((ROOT / "crates/deep-diff-forge-review/policy/antipatterns.json").read_text(), object_pairs_hook=unique_object)
     clippy_toml = ROOT / "clippy.toml"
     clippy = tomllib.loads(clippy_toml.read_text()) if clippy_toml.exists() else None
     errors = inspect(workspace, members, catalogue, clippy)
+    errors.extend(member_errors)
     errors.extend(waiver_errors(ROOT, candidate_files(ROOT)))
     provenance = json.loads((ROOT / "review-policy/provenance.json").read_text(), object_pairs_hook=unique_object)
     for entry in provenance["files"]:
@@ -262,7 +285,7 @@ def main():
             digest = hashlib.sha256((ROOT / entry["destination"]).read_bytes()).hexdigest()
             if digest != entry["sha256"]:
                 errors.append("pstack reference drift: " + entry["destination"])
-    report = {"schema": "deep-diff-forge.antipattern-contracts.v1", "state": "failed" if errors else "passed", "workspace_members_checked": len(members), "advisory_catalogue_entries": len(catalogue), "semantic_detectors_qualified": 0, "ddf_enforced": sorted(row["id"] for row in catalogue if "ddf_enforcement" in row), "errors": errors}
+    report = {"schema": "deep-diff-forge.antipattern-contracts.v1", "state": "failed" if errors else "passed", "workspace_members_checked": len(members), "workspace_members": [name for name, _ in members], "advisory_catalogue_entries": len(catalogue), "semantic_detectors_qualified": 0, "ddf_enforced": sorted(row["id"] for row in catalogue if "ddf_enforcement" in row), "errors": errors}
     print(json.dumps(report, sort_keys=True))
     return 1 if errors else 0
 
@@ -314,6 +337,48 @@ class NegativeControls(unittest.TestCase):
     def test_duplicate_json_keys_refuse(self):
         with self.assertRaises(ValueError):
             json.loads('{"state":"hold","state":"pass"}', object_pairs_hook=unique_object)
+
+
+class MembershipControls(unittest.TestCase):
+    """Lane CN round 2, row 7: the members are the manifests' (Astra's fixture, CN-A-M2)."""
+
+    LINTS = '[lints]\nworkspace = true\n'
+
+    def tree(self, root_manifest, members):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "Cargo.toml").write_text(root_manifest)
+        for name, text in members.items():
+            (root / name).mkdir(parents=True)
+            (root / name / "Cargo.toml").write_text(text)
+        return root, tomllib.loads(root_manifest)
+
+    def root_manifest(self, extra=""):
+        return ('[package]\nname = "rootapp"\nversion = "0.1.0"\n' + extra +
+                '[workspace]\nmembers = ["crates/m*"]\nexclude = ["crates/misc"]\n'
+                '[workspace.lints.rust]\nunsafe_code = "forbid"\n'
+                '[workspace.lints.clippy]\nunwrap_in_result = "deny"\npanic_in_result_fn = "deny"\n')
+
+    def members_of(self, root_manifest):
+        root, workspace = self.tree(root_manifest, {
+            "crates/member": '[package]\nname = "member"\nversion = "0.1.0"\n' + self.LINTS,
+            "crates/misc": '[package]\nname = "misc"\nversion = "0.1.0"\n'})
+        members, errors = workspace_members(root, workspace)
+        catalogue = [{"id": "AP-01", "status": "SOURCE_REGISTER_PRESENT__HEE5_ENFORCEMENT_UNVERIFIED", "authoritative_source": "pinned", "basis": "unverified"}]
+        return [name for name, _ in members], errors + inspect(workspace, members, catalogue)
+
+    def test_an_excluded_crate_is_not_refused_for_its_lints(self):
+        names, errors = self.members_of(self.root_manifest(self.LINTS))
+        self.assertEqual(names, [".", "crates/member"])
+        self.assertEqual(errors, [])
+
+    def test_the_root_package_is_checked(self):
+        names, errors = self.members_of(self.root_manifest())
+        self.assertIn(".", names)
+        self.assertEqual(errors, [".: missing inherited workspace lint boundary"])
+
+    def test_a_member_missing_on_disk_is_refused(self):
+        root, workspace = self.tree('[workspace]\nmembers = ["crates/gone"]\n', {})
+        self.assertEqual(workspace_members(root, workspace), ([], ["workspace member crates/gone matches nothing on disk"]))
 
 
 class WaiverControls(unittest.TestCase):
@@ -403,6 +468,14 @@ class WaiverControls(unittest.TestCase):
     def test_a_source_that_is_not_utf8_or_unterminated_is_refused(self):
         self.assertIn("not UTF-8", self.refused("crates/x/src/lib.rs", b"\xff#![allow(x)]\n")[0])
         self.assertIn("unterminated", self.refused("crates/x/src/lib.rs", "#![allow(x)]\n/* open\n")[0])
+
+    def test_stated_limit_a_crate_attribute_spelled_in_a_macro_argument_is_refused(self):
+        # The reader reads tokens, not the compiled program (a stated limit): this sets no lint.
+        self.refused("crates/x/src/lib.rs", "pub const TEXT: &str = stringify!(#![allow(dead_code)]);\n")
+
+    def test_stated_limit_a_lint_attribute_spelled_in_a_doc_attribute_is_refused(self):
+        # Also a stated limit: a documentation attribute that spells a lint attribute sets no lint.
+        self.refused("crates/x/src/lib.rs", "#![cfg_attr(all(), doc = stringify!(allow(dead_code)))]\npub fn f() {}\n")
 
     def test_the_real_tree_passes(self):
         if not (ROOT / "Cargo.toml").exists():
