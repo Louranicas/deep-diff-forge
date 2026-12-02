@@ -1324,7 +1324,10 @@ mod tests {
         );
         let refused = server.handle_line(&zeros).unwrap();
         assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
-        assert_eq!(refused["id"], 7, "the request's own id (round 2): {refused}");
+        assert_eq!(
+            refused["id"], 7,
+            "the request's own id (round 2): {refused}"
+        );
         assert!(
             refused["error"]["message"]
                 .as_str()
@@ -1361,11 +1364,18 @@ mod tests {
         let zeros = vec!["0"; 1_100_000].join(",");
         let lines = [
             modern("ping", &json!({})),
-            format!(r#"{{"jsonrpc":"2.0","id":"dense","method":"tools/list","params":{{"x":[{zeros}]}}}}"#),
-            format!(r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"x":[{zeros}]}}}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"dense","method":"tools/list","params":{{"x":[{zeros}]}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"x":[{zeros}]}}}}"#
+            ),
             modern("tools/list", &json!({})),
         ];
-        let answers: Vec<Value> = lines.iter().filter_map(|line| server.handle_line(line)).collect();
+        let answers: Vec<Value> = lines
+            .iter()
+            .filter_map(|line| server.handle_line(line))
+            .collect();
         let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
         assert_eq!(ids, [&json!(1), &json!("dense"), &json!(1)], "{answers:?}");
         assert_eq!(answers[1]["error"]["code"], INVALID_REQUEST);

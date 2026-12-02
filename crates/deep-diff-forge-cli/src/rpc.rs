@@ -120,8 +120,19 @@ mod tests {
         );
         let out = run(input.as_bytes(), MAX_REQUEST_BYTES);
         let ids: Vec<&Value> = out.iter().map(|answer| &answer["id"]).collect();
-        assert_eq!(ids, [&Value::from(1), &Value::from(2), &Value::from(3), &Value::from("s")]);
-        assert_eq!(out[1]["error"]["code"], deep_diff_forge_daemon::INVALID_REQUEST);
+        assert_eq!(
+            ids,
+            [
+                &Value::from(1),
+                &Value::from(2),
+                &Value::from(3),
+                &Value::from("s")
+            ]
+        );
+        assert_eq!(
+            out[1]["error"]["code"],
+            deep_diff_forge_daemon::INVALID_REQUEST
+        );
     }
 
     #[test]

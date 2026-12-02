@@ -159,8 +159,9 @@ pub fn top_level_id(line: &[u8]) -> TopLevelId {
                 let raw = line.get(i + 1..end).unwrap_or_default();
                 if depth == 1 && value_next {
                     found = if raw.len() <= MAX_ECHOED_ID_BYTES && !raw.contains(&b'\\') {
-                        std::str::from_utf8(raw)
-                            .map_or(TopLevelId::Unreadable, |id| TopLevelId::Echo(Value::from(id)))
+                        std::str::from_utf8(raw).map_or(TopLevelId::Unreadable, |id| {
+                            TopLevelId::Echo(Value::from(id))
+                        })
                     } else {
                         TopLevelId::Unreadable
                     };
@@ -459,7 +460,10 @@ mod tests {
             ),
             (
                 "unicode escapes",
-                health(format!(r#"["{}"]"#, r"\u00e9\ud83d\ude00\u0000".repeat(5_000))),
+                health(format!(
+                    r#"["{}"]"#,
+                    r"\u00e9\ud83d\ude00\u0000".repeat(5_000)
+                )),
             ),
             (
                 "the same characters unescaped (the control)",
@@ -537,7 +541,9 @@ mod tests {
     fn the_parser_is_built_as_the_bound_assumes() {
         let map: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
         assert_eq!(
-            map.as_object().and_then(|map| map.keys().next()).map(String::as_str),
+            map.as_object()
+                .and_then(|map| map.keys().next())
+                .map(String::as_str),
             Some("a"),
             "serde_json keeps insertion order: preserve_order is on"
         );
@@ -552,15 +558,35 @@ mod tests {
     fn the_top_level_id_is_read_without_parsing() {
         let id = |line: &str| top_level_id(line.as_bytes());
         let echo = |v: Value| TopLevelId::Echo(v);
-        assert_eq!(id(r#"{"id":7,"method":"m","params":[0,0]}"#), echo(Value::from(7)));
-        assert_eq!(id(r#" { "method" : "m" , "id" : "s-1" } "#), echo(Value::from("s-1")));
+        assert_eq!(
+            id(r#"{"id":7,"method":"m","params":[0,0]}"#),
+            echo(Value::from(7))
+        );
+        assert_eq!(
+            id(r#" { "method" : "m" , "id" : "s-1" } "#),
+            echo(Value::from("s-1"))
+        );
         assert_eq!(id(r#"{"id":-1.5e3}"#), echo(serde_json::json!(-1.5e3)));
         assert_eq!(id(r#"{"id":null,"method":"m"}"#), echo(Value::Null));
-        assert_eq!(id(r#"{"id":1,"id":2}"#), echo(Value::from(2)), "the last, as the parser keeps");
-        assert_eq!(id(r#"{"method":"m","params":{"id":5,"x":["id",1]}}"#), TopLevelId::Absent);
-        assert_eq!(id(r#"{"method":"notifications/cancelled","params":[0,0]}"#), TopLevelId::Absent);
+        assert_eq!(
+            id(r#"{"id":1,"id":2}"#),
+            echo(Value::from(2)),
+            "the last, as the parser keeps"
+        );
+        assert_eq!(
+            id(r#"{"method":"m","params":{"id":5,"x":["id",1]}}"#),
+            TopLevelId::Absent
+        );
+        assert_eq!(
+            id(r#"{"method":"notifications/cancelled","params":[0,0]}"#),
+            TopLevelId::Absent
+        );
         assert_eq!(id(r#"[{"id":1}]"#), TopLevelId::Absent);
-        assert_eq!(id(r#"{"x":"\"id\":3","method":"m"}"#), TopLevelId::Absent, "inside a string");
+        assert_eq!(
+            id(r#"{"x":"\"id\":3","method":"m"}"#),
+            TopLevelId::Absent,
+            "inside a string"
+        );
         assert_eq!(id(r#"{"id":"a\"b"}"#), TopLevelId::Unreadable, "an escape");
         assert_eq!(id(r#"{"id":{"a":1}}"#), TopLevelId::Unreadable);
         assert_eq!(id(r#"{"id":[1]}"#), TopLevelId::Unreadable);
@@ -569,7 +595,11 @@ mod tests {
         assert_eq!(id(&long), TopLevelId::Unreadable);
         let at = format!(r#"{{"id":"{}"}}"#, "i".repeat(MAX_ECHOED_ID_BYTES));
         assert_eq!(id(&at), echo(Value::from("i".repeat(MAX_ECHOED_ID_BYTES))));
-        assert_eq!(id(r#"{"\u0069d":3}"#), TopLevelId::Absent, "a key with escapes is not read");
+        assert_eq!(
+            id(r#"{"\u0069d":3}"#),
+            TopLevelId::Absent,
+            "a key with escapes is not read"
+        );
         assert_eq!(id(r#"{"id":5"#), echo(Value::from(5)), "a line cut short");
     }
 

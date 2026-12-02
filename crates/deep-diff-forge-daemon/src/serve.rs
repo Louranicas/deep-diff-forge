@@ -431,9 +431,8 @@ pub fn process_line(line: &str, engine: &Engine) -> String {
             // by id can match this one (lane DS, round 2, DS-A8); null otherwise.
             let id = match crate::json_bound::top_level_id(line.as_bytes()) {
                 crate::json_bound::TopLevelId::Echo(id) => id,
-                crate::json_bound::TopLevelId::Absent | crate::json_bound::TopLevelId::Unreadable => {
-                    Value::Null
-                }
+                crate::json_bound::TopLevelId::Absent
+                | crate::json_bound::TopLevelId::Unreadable => Value::Null,
             };
             return bounded_response(&id, error_response(&id, &err), MAX_RESPONSE_BYTES);
         }
@@ -1075,7 +1074,10 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
             Err(err) => return Err(undone(&made, err)),
         }
     }
-    match std::fs::DirBuilder::new().mode(SECURE_DIR_MODE).create(leaf) {
+    match std::fs::DirBuilder::new()
+        .mode(SECURE_DIR_MODE)
+        .create(leaf)
+    {
         Ok(()) => made.push(leaf),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
         Err(err) => return Err(undone(&made, err)),
@@ -1084,7 +1086,10 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     test_hooks::after_create(leaf);
     match secure_new_dir(leaf) {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && err.raw_os_error().is_some() => {
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                && err.raw_os_error().is_some() =>
+        {
             let remedy = std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
@@ -1501,7 +1506,13 @@ impl Pending {
         let mut chunk = [0u8; 1024];
         loop {
             match (&self.stream).read(&mut chunk) {
-                Ok(0) => return if self.buf.is_empty() { ReadOutcome::Gone } else { ReadOutcome::Line },
+                Ok(0) => {
+                    return if self.buf.is_empty() {
+                        ReadOutcome::Gone
+                    } else {
+                        ReadOutcome::Line
+                    };
+                }
                 Ok(n) => {
                     self.buf.extend_from_slice(&chunk[..n]);
                     if let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
@@ -1516,7 +1527,9 @@ impl Pending {
                         return ReadOutcome::Gone;
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return ReadOutcome::Waiting,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    return ReadOutcome::Waiting;
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return ReadOutcome::Gone,
             }
@@ -1534,7 +1547,11 @@ impl Pending {
         if let Some(line) = stop {
             let answering = engine.answering().start();
             let response = process_line(line, engine);
-            let _ = write_line_within(&mut self.stream, &json_line_safe(&response), FULL_READ_TIMEOUT);
+            let _ = write_line_within(
+                &mut self.stream,
+                &json_line_safe(&response),
+                FULL_READ_TIMEOUT,
+            );
             drop(answering);
         }
     }
@@ -1575,7 +1592,11 @@ fn serve_overflow(shared: &OverflowShared, woken: &UnixStream, engine: &Engine, 
             .and_then(|left| Timespec::try_from(left).ok());
         let ready: Vec<bool> = {
             let mut fds: Vec<PollFd<'_>> = std::iter::once(PollFd::new(woken, PollFlags::IN))
-                .chain(pending.iter().map(|waiting| PollFd::new(&waiting.stream, PollFlags::IN)))
+                .chain(
+                    pending
+                        .iter()
+                        .map(|waiting| PollFd::new(&waiting.stream, PollFlags::IN)),
+                )
                 .collect();
             match poll(&mut fds, timeout.as_ref()) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -1586,7 +1607,10 @@ fn serve_overflow(shared: &OverflowShared, woken: &UnixStream, engine: &Engine, 
                     continue;
                 }
             }
-            fds.iter().skip(1).map(|fd| !fd.revents().is_empty()).collect()
+            fds.iter()
+                .skip(1)
+                .map(|fd| !fd.revents().is_empty())
+                .collect()
         };
         drain_wake(woken);
         let mut kept = std::collections::VecDeque::with_capacity(pending.len());
@@ -2796,7 +2820,8 @@ mod tests {
         assert!(
             answer.contains("\"status\":\"ok\""),
             "the daemon's own user was not served: sent {sent:?}, read {read:?}, answer {answer:?}"
-        );        overflow.finish();
+        );
+        overflow.finish();
     }
 
     /// SECURITY.md (daemon): "The daemon is Unix-only and listens on a filesystem Unix-domain
@@ -4979,7 +5004,10 @@ mod ds_tests {
         };
         let refused = answer(&process_line(&zeros(1_100_000), &e));
         assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
-        assert_eq!(refused["id"], 1, "the request's own id (round 2): {refused}");
+        assert_eq!(
+            refused["id"], 1,
+            "the request's own id (round 2): {refused}"
+        );
         let words = refused["error"]["message"].as_str().unwrap();
         assert!(
             words.starts_with("request's JSON would take up to")
@@ -5028,10 +5056,27 @@ mod ds_tests {
             .map(|_| answer(&crate::test_wait::line(&mut reader, "a pipelined answer")))
             .collect();
         let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
-        assert_eq!(ids, [&Value::from(1), &Value::from(2), &Value::from(3), &Value::from("s")]);
-        assert_eq!(answers[1]["error"]["code"], INVALID_REQUEST, "{}", answers[1]);
+        assert_eq!(
+            ids,
+            [
+                &Value::from(1),
+                &Value::from(2),
+                &Value::from(3),
+                &Value::from("s")
+            ]
+        );
+        assert_eq!(
+            answers[1]["error"]["code"], INVALID_REQUEST,
+            "{}",
+            answers[1]
+        );
         drop((reader, stream));
-        let _ = asked(&sock, r#"{"id":4,"method":"daemon.shutdown"}"#, BOUND, "daemon.shutdown");
+        let _ = asked(
+            &sock,
+            r#"{"id":4,"method":"daemon.shutdown"}"#,
+            BOUND,
+            "daemon.shutdown",
+        );
         assert!(joined(server).is_ok(), "the daemon did not stop");
     }
 
@@ -5202,7 +5247,10 @@ mod ds_tests {
                 took < Duration::from_secs(1),
                 "behind {queued} silent connections (and {arrived} arriving) the stop took {took:?}"
             );
-            assert!(arrived > 0, "no connection arrived while the stop was pending");
+            assert!(
+                arrived > 0,
+                "no connection arrived while the stop was pending"
+            );
             drop((held, silent));
             assert!(joined(server).is_ok(), "the daemon did not stop");
         }
@@ -5345,7 +5393,8 @@ mod ds_tests {
         client.shutdown(std::net::Shutdown::Both).unwrap();
         drop(client);
         let before = answer(&process_line(r#"{"id":2,"method":"daemon.metrics"}"#, &e));
-        let counted_before = before["result"]["methods"]["(unknown)"]["errors"]["method_not_found"].clone();
+        let counted_before =
+            before["result"]["methods"]["(unknown)"]["errors"]["method_not_found"].clone();
         test_hooks::release("test.hold_disconnect");
         let ended = joined(connection).expect("the connection's worker ended");
         let metrics = answer(&process_line(r#"{"id":3,"method":"daemon.metrics"}"#, &e));
@@ -5358,7 +5407,10 @@ mod ds_tests {
             metrics["result"]["methods"]["(unknown)"]["errors"]["method_not_found"], 1,
             "the work of a request whose client had gone did not finish: {metrics}"
         );
-        assert!(ended.is_err(), "the answer's write to a closed client did not fail");
+        assert!(
+            ended.is_err(),
+            "the answer's write to a closed client did not fail"
+        );
         // A half-close: the client closes its writing side after sending, and reads its answer.
         let (client, server_end) = UnixStream::pair().expect("socketpair");
         crate::test_wait::bound_reads(&client);
@@ -5438,14 +5490,23 @@ mod ds_tests {
     /// is given, and write what happened to the outcome file it is given ("MASK SOCKET OUTCOME").
     #[test]
     #[ignore = "run only as the child of a_new_socket_parent_under_each_umask"]
-    #[expect(clippy::disallowed_methods, reason = "test: the child reads its case from the parent")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the child reads its case from the parent"
+    )]
     fn umask_child() {
         let Some(spec) = std::env::var_os(UMASK_CHILD_ENV) else {
             return;
         };
         let spec = spec.into_string().expect("a UTF-8 case");
         let mut parts = spec.splitn(3, ' ');
-        let (mask, sock, outcome) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let (mask, sock, outcome) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        // Opened before the umask is set, so the parent can read it whatever the mask.
+        let mut report = std::fs::File::create(outcome).unwrap();
         let mask = rustix::fs::RawMode::try_from(u32::from_str_radix(mask, 8).unwrap()).unwrap();
         rustix::process::umask(rustix::fs::Mode::from_bits_truncate(mask));
         let said = match bind_explicit(Path::new(sock)) {
@@ -5455,7 +5516,7 @@ mod ds_tests {
             }
             Err(err) => format!("refused: {err}"),
         };
-        std::fs::write(outcome, said).unwrap();
+        std::io::Write::write_all(&mut report, said.as_bytes()).unwrap();
     }
 
     /// DS-A2 (lane DS, round 2): a new `--socket` parent under umask 0077 and 0277 is made 0700 and
@@ -5478,11 +5539,20 @@ mod ds_tests {
             ("477", true, false),
         ] {
             let top = scratch.join(format!("m{mask}-{nested}"));
-            let parent = if nested { top.join("deeper") } else { top.clone() };
+            let parent = if nested {
+                top.join("deeper")
+            } else {
+                top.clone()
+            };
             let sock = parent.join("d.sock");
             let outcome = scratch.join(format!("outcome-{mask}-{nested}"));
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "serve::ds_tests::umask_child", "--ignored", "--test-threads=1"])
+                .args([
+                    "--exact",
+                    "serve::ds_tests::umask_child",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
                 .env(
                     UMASK_CHILD_ENV,
                     format!("{mask} {} {}", sock.display(), outcome.display()),
@@ -5504,11 +5574,18 @@ mod ds_tests {
                 }
                 thread::park_timeout(Duration::from_millis(10));
             };
-            assert!(status.is_some_and(|s| s.success()), "umask {mask}: the child failed: {status:?}");
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "umask {mask}: the child failed: {status:?}"
+            );
             let said = std::fs::read_to_string(&outcome).expect("the child's outcome");
             if served {
                 assert_eq!(said, "bound", "umask {mask}");
-                let mode = std::fs::symlink_metadata(&parent).unwrap().permissions().mode() & 0o777;
+                let mode = std::fs::symlink_metadata(&parent)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
                 assert_eq!(mode, 0o700, "umask {mask}: the new parent's mode");
             } else {
                 assert!(
@@ -5516,7 +5593,11 @@ mod ds_tests {
                         && said.contains("Create the socket's parent directory yourself, owner-only (mode 0700), or start the daemon with a umask that leaves the owner read, write and search"),
                     "umask {mask}: {said}"
                 );
-                assert!(!top.exists(), "umask {mask}: {} was left behind", top.display());
+                assert!(
+                    !top.exists(),
+                    "umask {mask}: {} was left behind",
+                    top.display()
+                );
             }
         }
     }
