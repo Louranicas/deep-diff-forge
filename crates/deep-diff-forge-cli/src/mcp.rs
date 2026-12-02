@@ -443,7 +443,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_outline",
             "title": "Outline a patch for review",
-            "description": format!("Start here. Every file in review-risk order with its score, signals and hunks (address, line ranges, @@ heading, counts), and no line text: the deep-diff-forge.review-outline.v0 document, sealed over the patch bytes. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); pass next_cursor back as cursor for the rest. A page is over its budget only when its smallest step (one file's entry with its first hunk, or one hunk of a file continued, with the page's own members and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it. Then fetch what matters with review_hunks: the outline has no lines, and only the start anchor shows without them.{RANGES}{UNTRUSTED}"),
+            "description": format!("Start here. Every file in review-risk order with its score, signals and hunks (address, line ranges, @@ heading, counts), and no line text: the deep-diff-forge.review-outline.v0 document, sealed over the patch bytes. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); pass next_cursor back as cursor for the rest. A page is over its budget only when its smallest step (one file's entry with its first hunk, or one hunk of a file continued, with the page's own members and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it. A page may hold fewer items than would fit in the budget; every item arrives exactly once along the chain of cursors. Then fetch what matters with review_hunks: the outline has no lines, and only the start anchor shows without them.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -462,7 +462,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_hunks",
             "title": "Read chosen hunks of a patch",
-            "description": format!("The chosen hunks verbatim, line by line, with each hunk's address, path, ranges and @@ heading: the deep-diff-forge.review-hunks.v0 document, sealed over the patch bytes. Choose by addresses (from review_outline) or by paths, or neither for every hunk in review-risk order. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); a long hunk continues at a line (complete: false), and next_cursor fetches the rest. A page is over its budget only when its smallest step (one hunk's header with its first line, or one line of a hunk continued, with the page's own members and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
+            "description": format!("The chosen hunks verbatim, line by line, with each hunk's address, path, ranges and @@ heading: the deep-diff-forge.review-hunks.v0 document, sealed over the patch bytes. Choose by addresses (from review_outline) or by paths, or neither for every hunk in review-risk order. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); a long hunk continues at a line (complete: false), and next_cursor fetches the rest. A page is over its budget only when its smallest step (one hunk's header with its first line, or one line of a hunk continued, with the page's own members and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it. A page may hold fewer items than would fit in the budget; every item arrives exactly once along the chain of cursors.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -502,7 +502,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_change",
             "title": "Review a change straight from Git",
-            "description": format!("Read the staged change, the working tree or a commit range from a Git repository and answer with its outline (default; no lines, fetch them with view hunks), chosen hunks, or its diagnostics (view diagnostics: the deep-diff-forge.diagnostics.v0 pages diagnose_patch gives, max_bytes from {MCP_DIAGNOSTICS_MIN_BYTES}, page.next_cursor fetches the rest), sealed over the exact bytes Git returned, with an acquisition member (base, target). No patch to paste. Only repositories at or under a root the operator allowed (`deep-diff-forge mcp --allow-repo PATH`) can be read; Git is stopped after 30 s. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); next_cursor fetches the rest. A page is over its budget only when its smallest step (for the outline one file's entry with its first hunk, or one hunk of a file continued; for hunks one hunk's header with its first line, or one line of a hunk continued, with the page's own members, the acquisition and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
+            "description": format!("Read the staged change, the working tree or a commit range from a Git repository and answer with its outline (default; no lines, fetch them with view hunks), chosen hunks, or its diagnostics (view diagnostics: the deep-diff-forge.diagnostics.v0 pages diagnose_patch gives, max_bytes from {MCP_DIAGNOSTICS_MIN_BYTES}, page.next_cursor fetches the rest), sealed over the exact bytes Git returned, with an acquisition member (base, target). No patch to paste. Only repositories at or under a root the operator allowed (`deep-diff-forge mcp --allow-repo PATH`) can be read; Git is stopped after 30 s. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); next_cursor fetches the rest. A page is over its budget only when its smallest step (for the outline one file's entry with its first hunk, or one hunk of a file continued; for hunks one hunk's header with its first line, or one line of a hunk continued, with the page's own members, the acquisition and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it. A page may hold fewer items than would fit in the budget; every item arrives exactly once along the chain of cursors.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3618,5 +3618,46 @@ mod tests {
             (refused["error"]["code"].clone(), refused["id"].clone()),
             (json!(RESOURCE_EXHAUSTED), Value::Null)
         );
+    }
+
+    /// Round 2 closing: the halving below the request floor, held by the function itself (no
+    /// end-to-end input found reaches it: 9,180 MCP cases answered alike with and without it).
+    /// A synthetic view whose steps fit its inner budget less the envelope, each step adding
+    /// `step` bytes to the result: when even one step is over `max_bytes`, the result is that
+    /// step alone, marked, with a cursor to the rest; when one step fits but more do not at the
+    /// request floor, the result holds the most steps that fit, unmarked.
+    #[test]
+    fn below_the_floor_a_result_is_fitted_to_whole_steps() {
+        use deep_diff_forge_daemon::views::{MIN_MAX_BYTES, STEP_FLOOR, fit_emitted};
+        let page = |inner: usize, step: usize| -> Result<Value, ()> {
+            let steps = (inner.saturating_sub(STEP_FLOOR) / 100).clamp(1, 7);
+            Ok(json!({
+                "schema": "deep-diff-forge.review-hunks.v0",
+                "steps": steps,
+                "pad": "x".repeat(steps * step),
+                "next_cursor": (steps < 7).then(|| format!("cursor.{steps}")),
+            }))
+        };
+        let measure = |value: &Value| emitted(&structured(unmarked(value)));
+        let max_bytes = MCP_MIN_BYTES;
+        // One step is over the budget: the first step alone, marked, with the rest to come.
+        let first =
+            fit_emitted(max_bytes, 2, STEP_FLOOR, measure, |inner| page(inner, 1500)).unwrap();
+        assert_eq!(first["steps"], 1, "{first}");
+        assert_eq!(first["next_cursor"], "cursor.1");
+        let marked = marked_result(&first, max_bytes);
+        assert_eq!(marked["structuredContent"]["over_budget"], true);
+        // At the request floor five steps are over, one fits: the most that fit, unmarked.
+        let at_floor = page(MIN_MAX_BYTES, 300).unwrap();
+        assert!(measure(&at_floor) > max_bytes);
+        let fitted =
+            fit_emitted(max_bytes, 2, STEP_FLOOR, measure, |inner| page(inner, 300)).unwrap();
+        let steps = usize::try_from(fitted["steps"].as_u64().unwrap()).unwrap();
+        assert!((1..5).contains(&steps), "{steps} steps");
+        assert!(measure(&fitted) <= max_bytes);
+        assert!(measure(&page(STEP_FLOOR + 100 * (steps + 1), 300).unwrap()) > max_bytes);
+        let marked = marked_result(&fitted, max_bytes);
+        assert!(marked["structuredContent"].get("over_budget").is_none());
+        assert!(fitted["next_cursor"].is_string());
     }
 }

@@ -29,8 +29,10 @@ pub const MIN_PAGE_BYTES: usize = 4096;
 pub enum PageError {
     /// `max_bytes` is outside [`MIN_PAGE_BYTES`]..=[`MAX_MAX_BYTES`].
     Budget(usize),
-    /// The cursor is not one this document's pages could have minted; the reason is a fixed
-    /// sentence that holds no byte of the cursor.
+    /// The cursor is malformed, belongs to another patch or engine, or its position is outside
+    /// the document. A cursor is a position in a listing, not a proof of what was read: its
+    /// position is checked to exist, not that a page issued it. The reason is a fixed sentence
+    /// that holds no byte of the cursor.
     Cursor(String),
     /// The first diagnostic the page must hold does not fit `max_bytes` with the header.
     Item {

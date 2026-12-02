@@ -691,7 +691,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   both copies) is larger than the budget: it then holds that one step, and `next_cursor`
   continues after it. On MCP `review_change` the page keeps the acquisition's room (before, a
   page of three short lines was returned over 2,048 bytes where two fitted), and a result still
-  over at the 1,024-byte request floor is fitted below it by whole steps, down to its first step. The member is absent on every page within the budget (the 0.10.0
+  over at the 1,024-byte request floor is fitted below it by whole steps, down to its first step.
+  A page may hold fewer items than would fit in the budget; every item arrives exactly once along
+  the chain of cursors. The member is absent on every page within the budget (the 0.10.0
   transcript's pages are unchanged). The tool descriptions, `commands.md` and `API_AND_IPC.md` said "the whole answer
   fits max_bytes" with no exception. **Changed behaviour (reports differently):** such a page has
   one member more; 0.11.1 returned the same page unmarked (an outline of a 3,008-byte path at
