@@ -910,8 +910,9 @@ impl Look {
 /// symbolic link, or lies under a regular file, is passed: Git reads it as a type change or a
 /// deletion and opens nothing at or under it, nor through the link (C2.8b); a symbolic link in a
 /// component above the entry refuses. For each with a `<path>/.git` entry: that entry is a
-/// directory, a link (followed), or a regular file in the one form `exact_name` reads; the Git
-/// directory it names must satisfy `allowed` before anything in it is opened; its `commondir`,
+/// directory, a link (followed), or a regular file `exact_name` reads byte for byte as Git reads
+/// it; the Git directory it names must satisfy `allowed` before anything in it is opened; its
+/// `commondir`,
 /// where there is one, must be a regular file `exact_name` reads and name a directory that
 /// satisfies `allowed`; each is then walked as [`look_inside`] walks (no symbolic link, FIFO or
 /// device; nothing passed by name; no `reftable/tables.list`), unless it lies at or under a
@@ -975,7 +976,8 @@ pub fn look_at_submodules(
         // row 3): the deadline; `lstat` of `<path>/.git`; the Git directory it names; that
         // directory under a root before anything in it is opened; its `commondir`; that one
         // under a root; the walks. The only reads are the two of `exact_name`, each of a regular
-        // file by `lstat` and at most 4,096 bytes (a FIFO at `commondir` held a read with no end).
+        // file by `lstat` and at most `NAME_FILE_MOST` bytes (a FIFO at `commondir` held a read
+        // with no end).
         if passed() {
             return Ok(Err(Indirection::Submodule));
         }
@@ -1015,10 +1017,7 @@ pub fn look_at_submodules(
         let common = match std::fs::symlink_metadata(&named) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
             Ok(found) if found.file_type().is_file() => {
-                let Some(common) = exact_name(&named, "")
-                    .and_then(|name| std::fs::canonicalize(git_dir.join(name)).ok())
-                    .filter(|dir| dir.is_dir())
-                else {
+                let Some(common) = named_dir(&git_dir, &named, b"") else {
                     return Ok(Err(Indirection::Submodule));
                 };
                 common
@@ -1100,32 +1099,60 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
 }
 
 /// The Git directory a submodule's `<at>/.git` of `kind` names, canonical and a directory: the
-/// directory itself; a link, followed; a regular file in the one form [`exact_name`] reads,
-/// `gitdir: PATH` (relative to `at`). `None` for anything else.
+/// directory itself; a link, followed; a regular file [`exact_name`] reads, `gitdir: PATH`
+/// (relative to `at`, the directory of the `.git` file, as Git joins it), the joined path shorter
+/// than [`JOINED_MOST`]. `None` for anything else, a link to a `.git` file among them (Git 2.56.1
+/// reads two directories through one: HEAD relative to the link's directory, the configuration
+/// and the object store relative to the file's; measured, lane C2.8b).
 fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Option<PathBuf> {
-    let named = if kind.is_file() {
-        at.join(exact_name(dotgit, "gitdir: ")?)
+    if kind.is_file() {
+        named_dir(at, dotgit, b"gitdir: ")
     } else if kind.is_dir() || kind.is_symlink() {
-        dotgit.to_path_buf()
+        std::fs::canonicalize(dotgit)
+            .ok()
+            .filter(|dir| dir.is_dir())
     } else {
-        return None;
-    };
-    std::fs::canonicalize(named).ok().filter(|dir| dir.is_dir())
+        None
+    }
 }
 
-/// The most bytes of a `.git` file or a `commondir` file [`exact_name`] reads.
-const NAME_FILE_MOST: u64 = 4096;
+/// The directory the `.git` file or `commondir` `file` names ([`exact_name`] with `prefix`),
+/// joined to `base` as Git joins it (a name that starts with `/` stands alone), the joined path
+/// shorter than [`JOINED_MOST`], canonical and a directory.
+fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
+    let joined = base.join(exact_name(file, prefix)?);
+    if joined.as_os_str().len() >= JOINED_MOST {
+        return None;
+    }
+    std::fs::canonicalize(joined)
+        .ok()
+        .filter(|dir| dir.is_dir())
+}
+
+/// The most bytes of a `.git` file or a `commondir` file [`exact_name`] reads: Git's own bound for
+/// a `.git` file (`read_gitfile_raw`, 1 MiB; a larger one names no directory to Git). Git reads a
+/// `commondir` of any length; a longer one is refused here.
+const NAME_FILE_MOST: u64 = 1 << 20;
+
+/// A path [`exact_name`]'s name makes, joined to the directory it is read against, of this many
+/// bytes or more is refused: Git hands the path it joins to the system whole, and Linux refuses one
+/// of 4,096 bytes or more (`PATH_MAX`), where a resolution component by component could still
+/// succeed; Git's path, relative to the work tree's top, is never longer than this one.
+const JOINED_MOST: usize = 4096;
 
 /// The path a `.git` file (`prefix` `gitdir: `) or a `commondir` file (`prefix` empty) names,
-/// read exactly or not at all (review of part two, C2P2-CL-H2; ruling 3 row 2): a regular file
-/// by `lstat`, read whole and refused when longer than [`NAME_FILE_MOST`] bytes (never a
-/// prefix of it), valid UTF-8, exactly `prefix` + PATH + one optional final `\n`; PATH not empty,
-/// holding no control character and not ending in white space. Git strips only final `\n` and
-/// `\r`, and keeps a final space as part of the path: `gitdir: ../clean \n` named `clean `, a
-/// link outside, where a trimmed read named `clean`. A form this server and Git could read
-/// differently is refused, never interpreted; nothing is trimmed. (A file replaced between the
-/// `lstat` and the open is read as it is then: `SECURITY.md`, L3b.)
-fn exact_name(file: &Path, prefix: &str) -> Option<String> {
+/// read byte for byte as Git 2.56.1 reads it, or not at all (review of part two, C2P2-CL-H2;
+/// ruling 3 row 2; lane C2.8b, KI-044): a regular file by `lstat` (never a link, FIFO or device),
+/// at most [`NAME_FILE_MOST`] bytes, read whole and refused when what was read is not exactly the
+/// size `lstat` gave (never a prefix); it starts with `prefix`; every final `\n` and `\r` is
+/// dropped, as Git drops them (`read_gitfile_raw`, `get_common_dir_noenv`), and nothing else: a
+/// final space or tab, a control byte, a byte that is not UTF-8 are part of the name, as they are
+/// to Git (`gitdir: ../clean \n` names `clean `; a trimmed read named `clean`, a link outside,
+/// in C2P2-CL-H2). Refused: an empty name, and a name holding a NUL (Git's path ends there, where
+/// this name would not). The name is the bytes themselves, never a lossy text (off Unix, where a
+/// path is text, a name that is not UTF-8 is refused). (A file replaced between the `lstat` and the
+/// open is read as it is then: `SECURITY.md`, L3b.)
+fn exact_name(file: &Path, prefix: &[u8]) -> Option<OsString> {
     use std::io::Read as _;
     let looked = std::fs::symlink_metadata(file).ok()?;
     if !looked.file_type().is_file() || looked.len() > NAME_FILE_MOST {
@@ -1137,16 +1164,28 @@ fn exact_name(file: &Path, prefix: &str) -> Option<String> {
         .take(NAME_FILE_MOST + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > NAME_FILE_MOST {
+    if bytes.len() as u64 != looked.len() {
         return None;
     }
-    let text = String::from_utf8(bytes).ok()?;
-    let rest = text.strip_prefix(prefix)?;
-    let name = rest.strip_suffix('\n').unwrap_or(rest);
-    let plain = !name.is_empty()
-        && !name.chars().any(char::is_control)
-        && !name.ends_with(char::is_whitespace);
-    plain.then(|| name.to_owned())
+    let rest = bytes.strip_prefix(prefix)?;
+    let end = rest
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
+        .map_or(0, |last| last + 1);
+    let name = &rest[..end];
+    if name.is_empty() || name.contains(&0) {
+        return None;
+    }
+    // (on Unix the bytes themselves; off Unix a path is text, and a name that is not UTF-8 is
+    // refused, never decoded lossily)
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt as _;
+        Some(OsString::from_vec(name.to_vec()))
+    };
+    #[cfg(not(unix))]
+    let name = String::from_utf8(name.to_vec()).ok().map(OsString::from);
+    name
 }
 
 /// A socket cannot be opened as a file, so Git reads nothing through one (fsmonitor's, where a

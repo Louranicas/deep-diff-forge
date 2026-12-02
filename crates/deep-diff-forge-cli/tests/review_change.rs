@@ -1284,11 +1284,14 @@ fn moved_submodule(name: &str, outside: &Path) -> (Dir, PathBuf) {
 /// Review of part two, C2P2-CL-H2 (ruling 3 row 2): a submodule's `.git` file and a `commondir`
 /// file are read exactly as Git reads them, or the working-tree read is refused. Git keeps a
 /// final space or tab as part of the path and strips only final `\n` and `\r`; a trimmed read
-/// took `gitdir: ../gd \n`, where `gd ` is a link outside, for the clean `gd`. Each form is
-/// refused (working tree; the outside HEAD in no answer; staged and range answered), beside a
-/// plain-named control (`gd-out`, outside: refused) and a clean control (answered). The long
-/// member is 5,000 bytes whose first 4,096 name the clean directory and whose whole names the
-/// outside one: a prefix read is not enough.
+/// took `gitdir: ../gd \n`, where `gd ` is a link outside, for the clean `gd`. The trailing space
+/// and tab members (their names links outside) and the long member are refused (working tree;
+/// the outside HEAD in no answer; staged and range answered), beside a plain-named control
+/// (`gd-out`, outside: refused) and a clean control (answered). The long member is about 4,100
+/// bytes whose first 4,096 name the clean directory and whose whole names the outside one: a
+/// prefix read is not enough (its path is refused whole: 4,096 bytes or more). Rule 4, lane C2.8b
+/// (KI-044): the carriage-return and two-final-newline members name the clean directory as Git
+/// reads them (every final `\n` and `\r` dropped): old refused, new answered.
 #[test]
 fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
     let outside = outside_with("exact-outside", "EXACT_OUTSIDE_7733");
@@ -1325,7 +1328,7 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
         exact_member(
             &sup.0,
             &format!(".git file, {form}"),
-            *form == "clean",
+            matches!(*form, "clean" | "carriage return" | "two final newlines"),
             &outside_head,
         );
     }
@@ -1355,7 +1358,7 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
         exact_member(
             &sup.0,
             &format!("commondir, {form}"),
-            *form == "clean",
+            matches!(*form, "clean" | "carriage return" | "two final newlines"),
             &outside_head,
         );
     }
@@ -2208,6 +2211,186 @@ fn a_gitlink_entry_that_is_a_regular_file_or_lies_under_one_is_answered() {
             gitlink,
             (&outside_head, "FILE_ENTRY_OUTSIDE_2207"),
         );
+    }
+}
+
+/// A KI-044 member: a superproject whose checked-out submodule `m` has a commit its gitlink does
+/// not record; its Git directory (`commondir` false) or its objects, refs and configuration (true)
+/// moved to `<sup>/<real>`; `m/.git` (a file) or `m/.git/commondir` holding `bytes`; and a link
+/// `<sup>/<decoy>` to `outside`'s Git directory where another reading of `bytes` would land.
+/// Returns the superproject and the submodule's HEAD.
+fn named_by(
+    n: usize,
+    commondir: bool,
+    bytes: &[u8],
+    (real, decoy): (&[u8], Option<&[u8]>),
+    outside: &Path,
+) -> (Dir, String) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let sup = two_commits(&format!("named-{commondir}-{n}"));
+    let sub = embedded_at(&sup.0, "m");
+    std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+    git(&sub, &["commit", "-qam", "m2"]);
+    let head = head_of(&sub);
+    let real = sup.0.join(std::ffi::OsStr::from_bytes(real));
+    if commondir {
+        std::fs::create_dir(&real).unwrap();
+        for entry in ["objects", "refs", "config", "packed-refs"] {
+            if sub.join(".git").join(entry).exists() {
+                std::fs::rename(sub.join(".git").join(entry), real.join(entry)).unwrap();
+            }
+        }
+        std::fs::create_dir(sub.join(".git/refs")).unwrap();
+        std::fs::write(sub.join(".git/commondir"), bytes).unwrap();
+    } else {
+        std::fs::rename(sub.join(".git"), &real).unwrap();
+        std::fs::write(sub.join(".git"), bytes).unwrap();
+    }
+    if let Some(decoy) = decoy {
+        std::os::unix::fs::symlink(
+            outside.join(".git"),
+            sup.0.join(std::ffi::OsStr::from_bytes(decoy)),
+        )
+        .unwrap();
+    }
+    (sup, head)
+}
+
+/// Lane C2.8b of 0.11.2, KI-044: a submodule's `.git` file and `commondir` are read byte for byte
+/// as Git 2.56.1 reads them (`read_gitfile_raw`, `get_common_dir_noenv`: every final `\n` and `\r`
+/// dropped, nothing else; a final space or tab, a control byte, a byte that is not UTF-8 kept;
+/// a `.git` file up to 1 MiB), and each such form is answered as the acquisition answers it,
+/// carrying the submodule's own HEAD. Measured: Git reads the directory these bytes name and not
+/// the one another reading would (lane C2.8b, `out/c28b-trace-m1.txt` G1 to G6, G9, G10, C1 to
+/// C6). Each member has a decoy: a link to an outside Git directory at the name a trimmed, a
+/// one-newline or a lossy reading lands on, so a reader that differs from Git's reads outside and
+/// is refused (or answers with the outside HEAD). 0.11.1 answered each; C2.8 refused each.
+/// One KI-044 member: its name, whether the bytes are a `commondir`, the bytes, the name Git
+/// reads them as, and the decoy's name.
+type NamedForm<'a> = (&'a str, bool, Vec<u8>, &'a [u8], Option<&'a [u8]>);
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per byte form, at `.git` and at `commondir`"
+)]
+fn submodule_git_file_and_commondir_forms_git_reads_are_answered() {
+    let outside = outside_with("named-outside", "NAMED_OUTSIDE_5150");
+    let outside_head = head_of(&outside.0);
+    let mut many_newlines = b"gitdir: ../gd".to_vec();
+    many_newlines.resize(5000, b'\n');
+    let mut forms: Vec<NamedForm> = vec![
+        (
+            "a final space",
+            false,
+            b"gitdir: ../gd \n".to_vec(),
+            b"gd ",
+            Some(b"gd"),
+        ),
+        (
+            "a final tab",
+            false,
+            b"gitdir: ../gd\t\n".to_vec(),
+            b"gd\t",
+            Some(b"gd"),
+        ),
+        (
+            "a final \\r\\n",
+            false,
+            b"gitdir: ../gd\r\n".to_vec(),
+            b"gd",
+            Some(b"gd\r"),
+        ),
+        (
+            "two final newlines",
+            false,
+            b"gitdir: ../gd\n\n".to_vec(),
+            b"gd",
+            Some(b"gd\n"),
+        ),
+        (
+            "final \\n\\r\\n\\r",
+            false,
+            b"gitdir: ../gd\n\r\n\r".to_vec(),
+            b"gd",
+            Some(b"gd\n"),
+        ),
+        (
+            "a control byte",
+            false,
+            b"gitdir: ../g\x01d\n".to_vec(),
+            b"g\x01d",
+            Some(b"gd"),
+        ),
+        ("a file of 5,000 bytes", false, many_newlines, b"gd", None),
+        (
+            "commondir, a final space",
+            true,
+            b"../../cd \n".to_vec(),
+            b"cd ",
+            Some(b"cd"),
+        ),
+        (
+            "commondir, a final tab",
+            true,
+            b"../../cd\t\n".to_vec(),
+            b"cd\t",
+            Some(b"cd"),
+        ),
+        (
+            "commondir, a final \\r\\n",
+            true,
+            b"../../cd\r\n".to_vec(),
+            b"cd",
+            Some(b"cd\r"),
+        ),
+        (
+            "commondir, two final newlines",
+            true,
+            b"../../cd\n\n".to_vec(),
+            b"cd",
+            Some(b"cd\n"),
+        ),
+    ];
+    // (a name that is not UTF-8: Linux keeps its bytes; macOS file systems refuse such a name)
+    if cfg!(target_os = "linux") {
+        forms.push((
+            "a byte that is not UTF-8",
+            false,
+            b"gitdir: ../gd\xff\n".to_vec(),
+            b"gd\xff",
+            Some("gd\u{fffd}".as_bytes()),
+        ));
+        forms.push((
+            "commondir, a byte that is not UTF-8",
+            true,
+            b"../../cd\xff\n".to_vec(),
+            b"cd\xff",
+            Some("cd\u{fffd}".as_bytes()),
+        ));
+    }
+    for (n, (form, commondir, bytes, real, decoy)) in forms.into_iter().enumerate() {
+        let (sup, head) = named_by(n, commondir, &bytes, (real, decoy), &outside.0);
+        let answer = ask_within(&sup.0, &sup.0, "working_tree")
+            .unwrap_or_else(|| panic!("C2.8b, {form}: no answer within 60 s"))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "C2.8b, {form}: the working-tree read was refused: {}",
+                    e.message
+                )
+            });
+        assert!(
+            answer.to_string().contains(&head) || {
+                let hunks = call(
+                    &allowing(&[&sup.0]),
+                    &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+                )
+                .unwrap();
+                hunks.to_string().contains(&head)
+            },
+            "C2.8b, {form}: the submodule's own HEAD is not in the answer"
+        );
+        answered_as_the_acquisition(&sup.0, form, "m", (&outside_head, "NAMED_OUTSIDE_5150"));
     }
 }
 
