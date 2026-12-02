@@ -191,7 +191,7 @@ fn review_with_its_output_redirected_refuses_before_touching_the_terminal() {
     let (status, terminal) = text.split_once('\n').expect("a status line");
     assert_eq!(status, "exit=2 timed_out=False", "terminal: {terminal:?}");
     let written = std::fs::read(&file).expect("the redirect file exists");
-    assert!(written.is_empty(), "the file got {written:?}");
+    assert_eq!(written.len(), 0, "the file got {written:?}");
     assert!(
         terminal.contains("standard output is not a terminal"),
         "{terminal:?}"

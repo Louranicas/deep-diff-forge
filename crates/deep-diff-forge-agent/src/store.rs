@@ -223,7 +223,7 @@ mod tests {
         let grounded = s.by_grounding(GroundingLevel::Grounded);
         assert_eq!(grounded.len(), 1);
         assert_eq!(grounded[0].id, "c");
-        assert!(s.by_grounding(GroundingLevel::PartiallyGrounded).is_empty());
+        assert_eq!(s.by_grounding(GroundingLevel::PartiallyGrounded).len(), 0);
     }
 
     #[test]
@@ -256,7 +256,7 @@ mod tests {
             true,
         ));
         assert_eq!(s.by_grounding(GroundingLevel::Ungrounded).len(), 1);
-        assert!(s.by_grounding(GroundingLevel::Grounded).is_empty());
+        assert_eq!(s.by_grounding(GroundingLevel::Grounded).len(), 0);
     }
 
     #[test]

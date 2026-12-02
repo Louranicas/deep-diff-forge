@@ -1461,7 +1461,7 @@ mod tests {
                 );
             }
             if expected.is_empty() {
-                assert!(note_texts(&inline).is_empty() && note_texts(&side).is_empty());
+                assert_eq!((note_texts(&inline).len(), note_texts(&side).len()), (0, 0));
             }
         }
         // A tab against the four spaces the cockpit shows it as: the cockpit notes it in both
@@ -1497,8 +1497,9 @@ mod tests {
                 "side {side}"
             );
             app.handle(AppEvent::ToggleWrap);
-            assert!(
-                note_texts(&render(&app, 160)).is_empty(),
+            assert_eq!(
+                note_texts(&render(&app, 160)).len(),
+                0,
                 "side {side}, wrapped"
             );
             app.handle(AppEvent::ToggleWrap);
