@@ -26,6 +26,11 @@ pub const MAX_FINDINGS: usize = 10_000;
 pub const MAX_FINDINGS_BYTES: usize = 8 * 1024 * 1024;
 /// The longest title, in characters.
 pub const MAX_TITLE_CHARS: usize = 200;
+/// The longest `agent`, `model` or `id`, in characters, after cleaning (hidden and control
+/// characters removed, the ends trimmed): a longer one is refused as `too_long`, never cut, so
+/// two agents are never merged into one duplicate key (register KI-281: they were cut to 4,096
+/// characters, and an agent of only hidden characters was accepted as the empty name).
+pub const MAX_IDENTITY_CHARS: usize = 200;
 /// The longest body, in characters (the annotation body limit).
 pub const MAX_FINDING_BODY_CHARS: usize = crate::MAX_BODY_LEN;
 /// The most evidence strings a finding carries, and the longest one, in characters.
@@ -291,6 +296,17 @@ fn string_field<'v>(object: &'v Map<String, Value>, key: &str) -> Result<Option<
     }
 }
 
+/// An `agent`, `model` or `id` as it is kept: hidden and control characters removed and the ends
+/// trimmed, as `sanitize_body` cleans, and never cut ([`MAX_IDENTITY_CHARS`] refuses a longer
+/// one).
+fn identity(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !deep_diff_forge_core::is_unsafe_in_untrusted_text(*c))
+        .collect();
+    cleaned.trim().to_owned()
+}
+
 fn required(object: &Map<String, Value>, key: &str) -> Result<String, Refusal> {
     string_field(object, key)?
         .map(str::to_owned)
@@ -344,9 +360,16 @@ fn check(
     };
     let address = string_field(&object, "address")?;
     let path = string_field(&object, "path")?;
-    let model = string_field(&object, "model")?.map(str::to_owned);
-    let id = string_field(&object, "id")?.map(str::to_owned);
-    if agent.trim().is_empty() || (address.is_none() && path.is_none()) {
+    // The identity is judged as it will be kept: after cleaning.
+    let agent = identity(&agent);
+    let model = string_field(&object, "model")?.map(identity);
+    let id = string_field(&object, "id")?.map(identity);
+    let identities = || {
+        std::iter::once(&agent)
+            .chain(model.as_ref())
+            .chain(id.as_ref())
+    };
+    if identities().any(String::is_empty) || (address.is_none() && path.is_none()) {
         return Err(Refusal::Malformed);
     }
     if let Some(review) = string_field(&object, "review")?
@@ -355,6 +378,7 @@ fn check(
         return Err(Refusal::StaleReview);
     }
     if title.chars().count() > MAX_TITLE_CHARS
+        || identities().any(|text| text.chars().count() > MAX_IDENTITY_CHARS)
         || body.chars().count() > MAX_FINDING_BODY_CHARS
         || evidence.len() > MAX_EVIDENCE_ITEMS
         || evidence
@@ -374,9 +398,9 @@ fn check(
     let clean = |text: &str| crate::sanitize_body(text);
     Ok(Accepted {
         index,
-        agent: clean(&agent),
-        model: model.as_deref().map(clean),
-        id: id.as_deref().map(clean),
+        agent,
+        model,
+        id,
         severity,
         title: clean(&title),
         body: clean(&body),
@@ -1061,5 +1085,69 @@ mod tests {
             assert_eq!(Severity::parse(s.label()), Some(s));
         }
         assert_eq!(Severity::parse("HIGH"), None);
+    }
+
+    /// Register KI-281: `agent`, `model` and `id` are judged as they are kept, after hidden and
+    /// control characters are removed and the ends trimmed: empty is `malformed`, longer than
+    /// [`MAX_IDENTITY_CHARS`] is `too_long`, never cut. The audit's three inputs: an agent of one
+    /// zero-width space (accepted as the empty name before), and two agents of 5,001 characters
+    /// that differ in the last (cut to one 4,096-character name before, so the second was refused
+    /// as a duplicate of the first).
+    #[test]
+    fn an_identity_is_judged_after_cleaning_and_never_cut() {
+        let long = |last: char| format!("{}{last}", "A".repeat(5000));
+        let lines: Vec<String> = [
+            with("agent", json!("\u{200b}")),
+            with("agent", json!(long('1'))),
+            with("agent", json!(long('2'))),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect();
+        let verdict = verify(&files(), SEAL, lines.iter().map(String::as_str));
+        assert!(verdict.accepted.is_empty(), "{:?}", verdict.accepted);
+        let reasons: Vec<(usize, Refusal)> = verdict
+            .refused
+            .iter()
+            .map(|r| (r.index, r.reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                (0, Refusal::Malformed),
+                (1, Refusal::TooLong),
+                (2, Refusal::TooLong)
+            ]
+        );
+        for member in ["agent", "model", "id"] {
+            for empty in ["", "  ", "\u{200b}\u{202e}", "\u{7}"] {
+                assert_eq!(
+                    one(&with(member, json!(empty))),
+                    Err(Refusal::Malformed),
+                    "{member}: {empty:?}"
+                );
+            }
+            let at = "b".repeat(MAX_IDENTITY_CHARS);
+            let hidden = format!("\u{200b}{at}\u{202e} ");
+            let kept = one(&with(member, json!(hidden))).unwrap();
+            let value = match member {
+                "agent" => Some(kept.agent),
+                "model" => kept.model,
+                _ => kept.id,
+            };
+            assert_eq!(value.as_deref(), Some(at.as_str()), "{member}: kept whole");
+            assert_eq!(
+                one(&with(member, json!(format!("{at}b")))),
+                Err(Refusal::TooLong),
+                "{member}"
+            );
+        }
+        // Two agents whose names differ only past where a cut was are two agents.
+        let first = format!("{}x", "a".repeat(MAX_IDENTITY_CHARS - 1));
+        let second = format!("{}y", "a".repeat(MAX_IDENTITY_CHARS - 1));
+        let both =
+            [with("agent", json!(first)), with("agent", json!(second))].map(|f| f.to_string());
+        let verdict = verify(&files(), SEAL, both.iter().map(String::as_str));
+        assert_eq!((verdict.accepted.len(), verdict.refused.len()), (2, 0));
     }
 }

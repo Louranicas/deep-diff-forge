@@ -635,6 +635,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that is present and not a string (`5`, `[]`, `true`) is error -32602, `view must be outline,
   hunks, review or rank, not 5`; 0.11.1 answered the outline. No request of the published 0.10.0
   transcript changes its answer.
+- **`findings.verify` judges an agent's identity as it keeps it** (register KI-281; the daemon,
+  `rpc`, MCP `verify_findings`, `findings verify` and the Python SDK alike): `agent`, `model` and
+  `id` are cleaned (hidden and control characters removed, the ends trimmed) and then judged.
+  **Changed behaviour, refused where 0.11.1 accepted:** one that is empty after cleaning is
+  `malformed` (0.11.1 accepted an agent of only a zero-width space as the empty name, and an
+  empty or blank `model` or `id`); one longer than 200 characters (`MAX_IDENTITY_CHARS`) is
+  `too_long` (0.11.1 cut it to 4,096 characters silently, so of two 5,001-character agents that
+  differ in the last, the second was refused as a `duplicate` of the first; now both are
+  `too_long`). An identity of at most 200 characters is kept whole, as before.
 
 ## [0.11.1] - 2026-11-30
 
