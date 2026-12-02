@@ -11670,46 +11670,150 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
         ),
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
-    let trees_in = |file: &Path| -> std::collections::BTreeSet<String> {
-        std::fs::read_to_string(file)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| {
-                line.rsplit('/')
-                    .find(|part| part.len() == 2 && part.starts_with('t'))
-                    .map(str::to_owned)
-            })
-            .collect()
+    // the fixture trees as Git was asked about them, in the order of their first call
+    let fixture_trees: Vec<String> = trees
+        .iter()
+        .map(|tree| tree.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    let trees_in = |file: &Path| -> Vec<String> {
+        let mut seen = Vec::new();
+        for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
+            if let Some(name) = line
+                .rsplit('/')
+                .next()
+                .filter(|name| fixture_trees.iter().any(|n| n == name))
+                && !seen.iter().any(|s| s == name)
+            {
+                seen.push(name.to_owned());
+            }
+        }
+        seen
     };
     let (asked, hung) = (trees_in(&asked), trees_in(&hung));
     assert!(
-        (1..=6).contains(&asked.len()) && hung.is_subset(&asked) && hung.len() <= 4,
+        (1..=6).contains(&asked.len())
+            && hung.iter().all(|name| asked.contains(name))
+            && hung.len() <= 4,
         "asked {asked:?}, hung {hung:?}: {said}"
     );
-    // the trees named for their change: none whose `git status` hung, and the last alone
-    let named: Vec<String> = trees
-        .iter()
-        .map(|tree| tree.file_name().unwrap().to_str().unwrap().to_owned())
-        .filter(|name| {
-            said.contains(&format!(
-                "{}\" of this project has changes that are not committed",
-                std::fs::canonicalize(scratch.join(name)).unwrap().display()
-            ))
-        })
-        .collect();
+    // the trees named for their change, by what of their path survives the hook's cut: each
+    // was asked, did not hang, and is the last tree asked (the looks' order); at most one
+    let named: Vec<&str> = shown_paths(
+        &said,
+        "The working tree \"",
+        "\" of this project has changes that are not committed",
+    )
+    .into_iter()
+    .filter_map(|shown| shown.rsplit('/').next())
+    .collect();
     assert!(
-        named.len() <= 1 && named.iter().all(|name| !hung.contains(name)),
-        "named {named:?}, hung {hung:?}: {said}"
+        named.len() <= 1
+            && named.iter().all(|name| {
+                asked.last().is_some_and(|last| last == name) && !hung.iter().any(|h| h == name)
+            }),
+        "named {named:?}, asked {asked:?}, hung {hung:?}: {said}"
     );
-    // every other tree is counted as not reached, with the failure that stands in it
+    // every other tree is counted as not reached, with the failure that stands in it, by
+    // whole numbers
     let not_reached = 6 - named.len();
-    assert!(
-        said.contains(&format!(
-            "{not_reached} working trees of this project were not reached in that time"
-        )) && said.contains(&format!(
-            "Failures that have blocked a stop of this session stand in {not_reached} of them"
-        )),
+    assert_eq!(
+        (
+            number_before(
+                &said,
+                " working trees of this project were not reached in that time"
+            ),
+            number_after(
+                &said,
+                "Failures that have blocked a stop of this session stand in ",
+                " of them"
+            )
+        ),
+        (Some(not_reached), Some(not_reached)),
         "{said}"
+    );
+}
+
+/// The paths a message shows in its sentences `{before}<path>{after}`, as the hook shows them:
+/// a path over 120 characters loses its middle there (`hook::shown_path`), and its end stays,
+/// so a test recognises a fixture tree by its last component. (Lane `QA2d`, round 2, review
+/// QA2d-A-M1: under a long `TMPDIR` the whole canonical path a test looked for was cut, and a
+/// tree the hook named correctly was not found.) A candidate with a quote in it is not a path
+/// of these sentences: the next `before` is tried.
+fn shown_paths<'a>(said: &'a str, before: &str, after: &str) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut rest = said;
+    while let Some(at) = rest.find(before) {
+        let tail = &rest[at + before.len()..];
+        match tail.find(after) {
+            Some(end) if !tail[..end].contains('"') => {
+                found.push(&tail[..end]);
+                rest = &tail[end..];
+            }
+            Some(_) => rest = tail,
+            None => break,
+        }
+    }
+    found
+}
+
+/// The whole number written just before `after` in `said`: every digit before it, none
+/// left out (review QA2d-A-M3: "16 working trees" held the text of "6 working trees").
+fn number_before(said: &str, after: &str) -> Option<usize> {
+    let at = said.find(after)?;
+    let digits = said[..at]
+        .bytes()
+        .rev()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    said[at - digits..at].parse().ok()
+}
+
+/// The whole number written just after `before` in `said`, which `then` follows.
+fn number_after(said: &str, before: &str, then: &str) -> Option<usize> {
+    let at = said.find(before)? + before.len();
+    let digits = said[at..].bytes().take_while(u8::is_ascii_digit).count();
+    said[at + digits..]
+        .starts_with(then)
+        .then(|| said[at..at + digits].parse().ok())
+        .flatten()
+}
+
+/// Lane `QA2d`, round 2: the readers test 1 and test 2 use. A count is read whole ("6", "16"
+/// and "60" are three numbers), and a path is found by its end whether or not the hook cut its
+/// middle (a short path, and one of 200 characters shown as the hook shows it: its first 60
+/// characters, `…`, its last 60).
+#[test]
+fn the_tests_readers_take_whole_counts_and_paths_cut_in_the_middle() {
+    let late = " working trees of this project were not reached in that time";
+    for n in [6, 16, 60] {
+        assert_eq!(number_before(&format!("x: {n}{late}."), late), Some(n));
+        assert_eq!(
+            number_after(&format!("stand in {n} of them."), "stand in ", " of them"),
+            Some(n)
+        );
+    }
+    assert_eq!(number_before("no count here", late), None);
+    assert_eq!(
+        number_after("stand in 6 more", "stand in ", " of them"),
+        None
+    );
+    let (before, after) = (
+        "The working tree \"",
+        "\" of this project has changes that are not committed",
+    );
+    let short = "/s/t5";
+    let long = format!("/{}/t5", "d".repeat(196));
+    assert_eq!(long.chars().count(), 200);
+    let cut = format!("{}…{}", &long[..60], &long[long.len() - 60..]);
+    let said = format!(
+        "The working tree \"/s/t3\" of this project is gone. {before}{short}{after}, and the session's directory is not in it. {before}{cut}{after}."
+    );
+    let found = shown_paths(&said, before, after);
+    assert_eq!(found, [short, cut.as_str()]);
+    assert!(
+        found
+            .iter()
+            .all(|shown| shown.rsplit('/').next() == Some("t5"))
     );
 }
 
@@ -12272,31 +12376,67 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
         "const KEY: &str = \"SECRET\"; // SLOWLINKED\n",
     )
     .unwrap();
-    let own = uncommitted_in(&std::fs::canonicalize(&linked).unwrap());
+    // The look at the project's tree (`known_clean`: `git status --porcelain=v1
+    // --ignore-submodules=dirty`, the arguments no other call of these stops has) is
+    // recorded by where it ran: in the project's tree and nowhere else, in particular not in
+    // the tree the stop is in (review of `QA2d`, its question 4: the unit tests cannot see a
+    // caller that looks at the wrong tree). The stop makes it only when the project's tree is
+    // judged after the own tree, so in the second stop, where that tree has a change.
+    let looks = scratch.join("clean-looks");
+    let marked = git_with(
+        &scratch,
+        "git-marks-looks",
+        &format!(
+            "case \" $* \" in *\" status \"*\" --porcelain=v1 \"*\" --ignore-submodules=dirty \"*) pwd -P >> '{}';; esac",
+            looks.display()
+        ),
+    );
+    let (top, side) = (
+        std::fs::canonicalize(&root).unwrap(),
+        std::fs::canonicalize(&linked).unwrap(),
+    );
+    let looked_only_in_the_project = || {
+        let dirs = std::fs::read_to_string(&looks)
+            .unwrap_or_default()
+            .lines()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        std::fs::write(&looks, "").unwrap();
+        assert!(
+            dirs.iter().all(|dir| *dir == top),
+            "the look at the project's tree ({}) ran elsewhere ({} is the tree the stop is in): {dirs:?}",
+            top.display(),
+            side.display()
+        );
+    };
     // the project's tree is clean: the own tree's run keeps back what the asks need, three
     // seconds, where the look at the project's tree ended in its two seconds, else six (a look
     // that cannot be done counts as a change: `known_clean`); or it has the most one run has,
     // 30. Which of the two a machine gets depends on its speed, so "three when clean" is the
-    // unit tests' (`kept_after_tree`, `known_clean`): here, only that it is one of them.
+    // unit tests' (`kept_after_tree`, `known_clean`): here, only that it is one of them. "All
+    // that was left" is under nine seconds, shown to a tenth: 9.0 at most (review
+    // QA2d-A-M2).
     start(&root, "clean");
-    let decision = stop_from(&linked, "clean", &slow);
+    let decision = stop_with_path(&marked, &linked, "clean", &slow);
     let said = stop_words(&decision).to_owned();
-    match own_run_had(&said, &own) {
+    looked_only_in_the_project();
+    match own_run_had(&said, "linked") {
         RunHad::Of { had, left } => assert!(
             (left - had - 3.0).abs() < 0.11 || (left - had - 6.0).abs() < 0.11,
             "the own tree's run kept back {:.1} seconds where the project's tree is clean: {said}",
             left - had
         ),
         RunHad::Most => {}
-        RunHad::All { had } => assert!(had < 9.0, "{said}"),
+        RunHad::All { had } => assert!(had <= 9.0, "{said}"),
     }
     // the project's tree has a change too: the own tree is first, and three seconds more are
     // kept back for the project's tree
     start(&root, "both");
     secret(&root, "main.rs");
-    let decision = stop_from(&linked, "both", &slow);
+    let decision = stop_with_path(&marked, &linked, "both", &slow);
     let said = stop_words(&decision).to_owned();
-    match own_run_had(&said, &own) {
+    looked_only_in_the_project();
+    match own_run_had(&said, "linked") {
         RunHad::Of { had, left } => assert!(
             (left - had - 6.0).abs() < 0.11,
             "the own tree's run kept back {:.1} seconds where the project's tree has a change: {said}",
@@ -12305,7 +12445,7 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
         RunHad::Most => panic!(
             "the own tree's run had the most a run has, with nothing kept back for the project's tree: {said}"
         ),
-        RunHad::All { had } => assert!(had < 9.0, "{said}"),
+        RunHad::All { had } => assert!(had <= 9.0, "{said}"),
     }
 }
 
@@ -12319,13 +12459,17 @@ enum RunHad {
     All { had: f64 },
 }
 
-/// What the stop's words `said` say the run of the judge on the unit `unit` had, where the
-/// stop stopped it: in the unit's lines (its name, then its indented lines); panics when they
-/// say no such thing.
-fn own_run_had(said: &str, unit: &str) -> RunHad {
-    let at = said
-        .find(&format!("{unit}: "))
-        .unwrap_or_else(|| panic!("no line of {unit}: {said}"));
+/// What the stop's words `said` say the run of the judge on the uncommitted change of the tree
+/// whose path ends in `/{last}` had, where the stop stopped it: in the unit's lines (its name,
+/// then its indented lines); panics when they say no such thing. The tree is found by the end
+/// of its path, which the hook's cut of a long path keeps ([`shown_paths`]).
+fn own_run_had(said: &str, last: &str) -> RunHad {
+    let shown = shown_paths(said, "Uncommitted changes in \"", "\": ")
+        .into_iter()
+        .find(|shown| shown.rsplit('/').next() == Some(last))
+        .unwrap_or_else(|| panic!("no line of the tree {last}: {said}"));
+    let unit = format!("Uncommitted changes in \"{shown}\": ");
+    let at = said.find(&unit).unwrap();
     let mut lines = said[at..].lines();
     let first = lines.next().unwrap_or_default();
     let line = std::iter::once(first)
@@ -17401,9 +17545,15 @@ fn an_advice_hook_writes_no_state_through_a_link_put_at_the_state_directory() {
         Vec::<PathBuf>::new(),
         "the advice hook wrote through a link put at the state directory's name: {said:?}"
     );
+    // the hook under test ended well and said, in the advice hook's own words, that it could
+    // not record the session's state because of the link (review of `QA2d`, row 7)
+    assert_eq!((said.0, said.2.as_str()), (0, ""), "{said:?}");
     assert!(
         said.1
-            .contains("is not a directory of its own (a symbolic link or a file stands there)"),
+            .contains("no advice was given because this hook could not record its session state")
+            && said
+                .1
+                .contains("is not a directory of its own (a symbolic link or a file stands there)"),
         "{said:?}"
     );
 }

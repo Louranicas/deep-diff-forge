@@ -17060,6 +17060,20 @@ mod tests {
         };
         assert_eq!(run(true), Some(seconds(27)));
         assert_eq!(run(false), Some(seconds(24)));
+        // At full precision, where six seconds are kept back: under nine left, the run has all
+        // of it (what is kept would leave it under three); from nine, the reserve is taken.
+        // The stop shows these to a tenth, so 8,951 to 8,999 ms are written "9.0" (review
+        // QA2d-A-M2: the integration test reads a shown 9.0 as all that was left).
+        let millis = Duration::from_millis;
+        let changed = After::Trees(kept_after_tree(0, 2, false, asks, || false));
+        for all in [8_949, 8_951, 8_999] {
+            assert_eq!(
+                run_time(millis(all), changed),
+                Some(millis(all)),
+                "{all} ms"
+            );
+        }
+        assert_eq!(run_time(millis(9_000), changed), Some(millis(3_000)));
         // only "nothing uncommitted" is clean; a look that cannot be done (here: Git did not
         // end in the look's two seconds) counts as a change
         assert!(known_clean(&Ok(false)));
@@ -17773,6 +17787,11 @@ mod tests {
         let mut looks = Looks::new(2);
         assert_eq!(looks.turn(LOOK_SHARE * 2, true), Some(LOOK_SHARE));
         assert_eq!(looks.late, (0, 0));
+        // the floor is 200 ms, by its literal (review QA2d-A-L1: 201 ms passed the line above)
+        assert_eq!(
+            Looks::new(2).turn(Duration::from_millis(400), true),
+            Some(Duration::from_millis(200))
+        );
         let mut looks = Looks::new(2);
         // (two trees with 398 ms: a share of 199 ms)
         let under = Duration::from_millis(398);
