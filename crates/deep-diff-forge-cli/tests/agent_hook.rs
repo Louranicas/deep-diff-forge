@@ -11663,7 +11663,7 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
         &scratch,
         "slow-status",
         &format!(
-            "case \"$(pwd)\" in */t[0-9]*) case \" $* \" in *\" status \"*) pwd >> '{asked}';; *) if [ -f '{calls}' ]; then pwd >> '{asked}'; fi;; esac;; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then pwd >> '{hung}'; sleep 30; fi;; esac;; esac",
+            "case \"$(pwd)\" in */t[0-9]) case \" $* \" in *\" status \"*) pwd >> '{asked}';; *) if [ -f '{calls}' ]; then pwd >> '{asked}'; fi;; esac;; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then pwd >> '{hung}'; sleep 30; fi;; esac;; esac",
             asked = asked.display(),
             calls = calls.display(),
             hung = hung.display()
@@ -11690,8 +11690,15 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
         seen
     };
     let (asked, hung) = (trees_in(&asked), trees_in(&hung));
+    // At least two trees are asked and the first hung: the first look begins with all six
+    // seconds and its `git status` hangs until its share ends, and the second's first Git call
+    // starts at once in its share of about 1.5 seconds, at any speed at which the first was
+    // asked (review of `QA2d`, QA2D-CL-1: `Looks::new(1)`, a hanging tree given all six seconds,
+    // passed "one to six"; CL-4: an empty `hung` passed). (The stand-in matches the trees'
+    // own directories, `*/t<digit>`, not every path holding such a component: CL-5.)
     assert!(
-        (1..=6).contains(&asked.len())
+        (2..=6).contains(&asked.len())
+            && !hung.is_empty()
             && hung.iter().all(|name| asked.contains(name))
             && hung.len() <= 4,
         "asked {asked:?}, hung {hung:?}: {said}"
@@ -11763,9 +11770,10 @@ fn shown_paths<'a>(said: &'a str, before: &str, after: &str) -> Vec<&'a str> {
 
 /// Where a path the hook wrote between quotes ends: the index in `text`, which begins just
 /// after the opening quote, of the closing quote. The rule is `hook::shown_path`'s at this
-/// base, in this one place: it writes a `"` of the path as `\"` and escapes nothing else, so
-/// `\"` is a quote of the path and the first other `"` closes it. A change to how
-/// `shown_path` escapes changes this reader with it.
+/// base, in this one place: it writes a `"` of the path as `\"`; the other escapes it writes
+/// (a control character as `\xHH`, a bidi or invisible one as `\u{XXXX}`, by `display_safe`)
+/// hold no quote and do not end in `\`, so `\"` is a quote of the path and the first other `"`
+/// closes it. A change to how `shown_path` escapes changes this reader with it.
 fn shown_path_end(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -12458,10 +12466,12 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     // --ignore-submodules=dirty`, the arguments no other call of these stops has) is
     // recorded by where it ran: in the project's tree and nowhere else, in particular not in
     // the tree the stop is in (review of `QA2d`, its question 4: the unit tests cannot see a
-    // caller that looks at the wrong tree). The stop makes it only when the project's tree is
-    // judged after the own tree, so in the second stop, where that tree has a change: there it
-    // must be seen (one `git config` comes before its `git status`, in its two seconds: the
-    // positive control of the marker, which matched nothing in this lane's first form).
+    // caller that looks at the wrong tree). A stop made from a linked tree judges that tree and
+    // then the project's, whatever the project's tree holds, so it makes the look in both stops
+    // here, and in both it must be seen (one `git config` comes before its `git status`, in its
+    // two seconds): the positive control of the marker, which matched nothing in this lane's
+    // first form. (Review of `QA2d`, QA2D-CL-2: this comment and the lane's account said the
+    // clean stop made no look; the frozen binary made it once there.)
     let looks = scratch.join("clean-looks");
     let marked = git_with(
         &scratch,
@@ -12500,7 +12510,10 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     start(&root, "clean");
     let decision = stop_with_path(&marked, &linked, "clean", &slow);
     let said = stop_words(&decision).to_owned();
-    looked_only_in_the_project();
+    assert!(
+        looked_only_in_the_project() >= 1,
+        "the project's tree was not looked at in the clean stop: {said}"
+    );
     match own_run_had(&said, "linked") {
         RunHad::Of { had, left } => assert!(
             (left - had - 3.0).abs() < 0.11 || (left - had - 6.0).abs() < 0.11,
@@ -12517,7 +12530,7 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     let decision = stop_with_path(&marked, &linked, "both", &slow);
     let said = stop_words(&decision).to_owned();
     assert!(
-        looked_only_in_the_project() > 0,
+        looked_only_in_the_project() >= 1,
         "the project's tree, which has a change, was not looked at: {said}"
     );
     match own_run_had(&said, "linked") {
