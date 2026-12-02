@@ -1010,17 +1010,17 @@ fn learn_record(opts: &[String]) {
 /// quote the receipt, and a stored line's error quotes the store (register KI-280).
 const LEARN_ECHO_BYTES: usize = 1024;
 
-/// What a `learn` command says of a store error: when the store's record budget refused the
-/// call, a fixed sentence that names the store's file (a shown path), the budget and what its
-/// user can do; nothing trims the store but its user (KI-279). Any other error in its own words
-/// through `display_safe_bounded`, so a stored line's text (an error quotes it) reaches the
-/// terminal safe and cut (KI-280). `nothing` follows the budget's words when the call was a
-/// write.
+/// What a `learn` command says of a store error. When the store refused the call by one of its
+/// budgets or by its replacement, a fixed sentence that names the store's file (a shown path),
+/// the cause and what its user can do; nothing trims the store but its user (KI-279, review 1 of
+/// lane LEARN). Any other error in its own words through `display_safe_bounded`, so a stored
+/// line's text (an error quotes it) reaches the terminal safe and cut (KI-280). `nothing` is
+/// "; nothing was recorded" when the call was a write, else empty.
 fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &str) -> String {
     use deep_diff_forge_learning::store::{
-        MAX_RECEIPTS, RecordBudget, learning_dir, receipts_path, record_budget,
+        MAX_RECEIPTS, StoreRefusal, learning_dir, receipts_path, store_refusal,
     };
-    let Some(budget) = record_budget(err) else {
+    let Some(why) = store_refusal(err) else {
         return display_safe_bounded(&err.to_string(), LEARN_ECHO_BYTES);
     };
     let file = learning_dir()
@@ -1031,20 +1031,43 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
             )
         })
         .unwrap_or_default();
-    let state = match budget {
-        RecordBudget::Full => format!(
+    let to_read = format!(
+        "Deep-Diff-Forge never trims it: remove complete receipts until the store is within its \
+         budgets ({MAX_RECEIPTS} receipts, 64 MiB), or move the file aside to start an empty store."
+    );
+    let to_write = format!(
+        "Deep-Diff-Forge never trims it: to record more, the store needs fewer than \
+         {MAX_RECEIPTS} receipts and room for the record; remove complete receipts from it, or \
+         move the file aside to start an empty store."
+    );
+    let said = match why {
+        StoreRefusal::RecordsFull => format!(
             "holds {MAX_RECEIPTS} receipts, its record budget: one more would make it \
-             unreadable{nothing}."
+             unreadable{nothing}. {to_write}"
         ),
-        RecordBudget::Over => format!(
+        StoreRefusal::NoRoom { free, needed } => format!(
+            "has {free} bytes left of its 64 MiB size budget and this receipt needs \
+             {needed}{nothing}. {to_write}"
+        ),
+        StoreRefusal::LastLineFull => format!(
+            "ends in a line without a final newline that is at the 1 MiB per-record budget: the \
+             newline this receipt needs would take that line over{nothing}. Deep-Diff-Forge never \
+             trims it: remove that line yourself, or move the file aside to start an empty store."
+        ),
+        StoreRefusal::RecordsOver => format!(
             "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be read \
-             (0.11.1 and earlier could write past the budget){nothing}."
+             (0.11.1 and earlier could write past the budget){nothing}. {to_read}"
+        ),
+        StoreRefusal::BytesOver => format!(
+            "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
+             earlier at once could write past it){nothing}. {to_read}"
+        ),
+        StoreRefusal::Replaced => format!(
+            "was replaced or moved while this write waited for its lock{nothing}. Run the command \
+             again to record into the store that is there now."
         ),
     };
-    format!(
-        "the learning store{file} {state} Deep-Diff-Forge never trims it: move the file aside \
-         to start an empty store, or delete lines from it yourself."
-    )
+    format!("the learning store{file} {said}")
 }
 
 /// `review [--probe] [--side] [--palette | --cmd NAME]`: read a patch from stdin

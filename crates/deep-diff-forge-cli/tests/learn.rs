@@ -263,9 +263,15 @@ fn store_of(state: &std::path::Path, n: usize) -> (std::path::PathBuf, Vec<u8>) 
     (file, body)
 }
 
-/// The words every `learn` command gives a user whose store is at or over its record budget.
-const REMEDY: &str = "Deep-Diff-Forge never trims it: move the file aside to start an empty \
-                      store, or delete lines from it yourself.\n";
+/// What every `learn` command tells a user whose store cannot be read for a budget.
+const TO_READ: &str = "Deep-Diff-Forge never trims it: remove complete receipts until the store \
+                       is within its budgets (100000 receipts, 64 MiB), or move the file aside to \
+                       start an empty store.\n";
+
+/// What `learn record` tells a user whose store has no room for a record.
+const TO_WRITE: &str = "Deep-Diff-Forge never trims it: to record more, the store needs fewer \
+                        than 100000 receipts and room for the record; remove complete receipts \
+                        from it, or move the file aside to start an empty store.\n";
 
 /// Register KI-279: `learn record` on a store at its record budget is refused (exit 3) with a
 /// sentence that names the store's file, the budget and what its user can do, and writes
@@ -285,7 +291,7 @@ fn learn_record_at_the_record_budget_is_refused_by_name_and_writes_nothing() {
     assert!(
         err.ends_with(&format!(
             "strategy.jsonl\" holds {BUDGET} receipts, its record budget: one more would make it \
-             unreadable; nothing was recorded. {REMEDY}"
+             unreadable; nothing was recorded. {TO_WRITE}"
         )),
         "{err}"
     );
@@ -306,7 +312,7 @@ fn a_store_over_the_record_budget_names_its_file_and_what_to_do() {
     let (file, before) = store_of(&state, BUDGET + 1);
     let said = format!(
         "strategy.jsonl\" holds more than {BUDGET} receipts, its record budget, and cannot be read \
-         (0.11.1 and earlier could write past the budget){{}}. {REMEDY}"
+         (0.11.1 and earlier could write past the budget){{}}. {TO_READ}"
     );
     let (code, _, err) = learn(&state, &["status"], "");
     assert_eq!(code, 3, "{err}");
@@ -391,7 +397,10 @@ fn learn_record_refuses_a_store_replaced_while_it_waits() {
         "{err}"
     );
     assert!(
-        err.contains("was replaced or moved while this write waited"),
+        err.ends_with(
+            "strategy.jsonl\" was replaced or moved while this write waited for its lock; nothing \
+             was recorded. Run the command again to record into the store that is there now.\n"
+        ),
         "{err}"
     );
     assert_eq!(std::fs::read(&file).unwrap(), before, "the store changed");
@@ -401,6 +410,97 @@ fn learn_record_refuses_a_store_replaced_while_it_waits() {
         old, before,
         "a record went into the replaced (unlinked) file"
     );
+}
+
+/// A store of `records` copies of [`RECEIPT`] padded with lines of spaces to `size` bytes.
+fn store_at(state: &std::path::Path, records: usize, size: usize) -> (std::path::PathBuf, Vec<u8>) {
+    let (file, mut body) = store_of(state, records);
+    while body.len() < size {
+        let line = (size - body.len()).min(1024);
+        body.extend(std::iter::repeat_n(b' ', line - 1));
+        body.push(b'\n');
+    }
+    std::fs::write(&file, &body).unwrap();
+    (file, body)
+}
+
+/// Review 1 of lane LEARN, row 3 (Astra's fixtures): every budget refusal names the file, the
+/// cause and what to do, and `learn status` and `learn record` name the same first cause. Over the
+/// size budget by a byte: "larger than its 64 MiB size budget", on `status`, `status --json` and
+/// `record`. Exactly at the size budget with 100,001 records: the record budget on both (round 1's
+/// `record` said the size). With 100,000: `status` reads it and `record` is refused by the record
+/// budget. Ten bytes free: the bytes left and the bytes needed. No refusal changes the store.
+#[test]
+fn every_budget_refusal_names_the_file_the_cause_and_the_remedy() {
+    const MIB64: usize = 64 * 1024 * 1024;
+    let larger = "strategy.jsonl\" is larger than its 64 MiB size budget and cannot be read (two \
+                  writers of 0.11.1 or earlier at once could write past it)";
+    let over = format!(
+        "strategy.jsonl\" holds more than {BUDGET} receipts, its record budget, and cannot be read \
+         (0.11.1 and earlier could write past the budget)"
+    );
+    let line = RECEIPT.len() + 1;
+    let cases: [(usize, usize, Option<String>, String); 4] = [
+        (
+            0,
+            MIB64 + 1,
+            Some(format!("{larger}. {TO_READ}")),
+            format!("{larger}; nothing was recorded. {TO_READ}"),
+        ),
+        (
+            BUDGET + 1,
+            MIB64,
+            Some(format!("{over}. {TO_READ}")),
+            format!("{over}; nothing was recorded. {TO_READ}"),
+        ),
+        (
+            BUDGET,
+            MIB64,
+            None,
+            format!(
+                "strategy.jsonl\" holds {BUDGET} receipts, its record budget: one more would make it \
+                 unreadable; nothing was recorded. {TO_WRITE}"
+            ),
+        ),
+        (
+            1,
+            MIB64 - 10,
+            None,
+            format!(
+                "strategy.jsonl\" has 10 bytes left of its 64 MiB size budget and this receipt needs \
+                 {line}; nothing was recorded. {TO_WRITE}"
+            ),
+        ),
+    ];
+    for (records, size, read, write) in cases {
+        let scratch = Scratch::new("learn-budgets");
+        let state = scratch.path().to_owned();
+        let (file, before) = store_at(&state, records, size);
+        for args in [&["status"][..], &["status", "--json"][..]] {
+            let (code, out, err) = learn(&state, args, "");
+            match &read {
+                Some(said) => {
+                    assert_eq!((code, out.as_str()), (3, ""), "{err}");
+                    assert!(
+                        err.starts_with(
+                            "error: could not read learning store: the learning store \""
+                        ),
+                        "{err}"
+                    );
+                    assert!(err.ends_with(said.as_str()), "{args:?} {err}");
+                }
+                None => assert_eq!(code, 0, "{err}"),
+            }
+        }
+        let (code, out, err) = learn(&state, &["record", "--stdin"], RECEIPT);
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+        assert!(
+            err.starts_with("error: could not record receipt: the learning store \""),
+            "{err}"
+        );
+        assert!(err.ends_with(write.as_str()), "{err}");
+        assert!(std::fs::read(&file).unwrap() == before, "the store changed");
+    }
 }
 
 /// Every character of `text` a terminal would act on is shown as an escape: no control
