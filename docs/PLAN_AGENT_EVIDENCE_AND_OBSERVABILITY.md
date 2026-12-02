@@ -122,7 +122,7 @@ A and B fit together. A makes DDF say *where the danger is*, with an address. B 
   - Daemon: `findings.verify` (`Work::Request`). It is protocol 2: `PROTOCOL_VERSION` goes up, and older clients still negotiate 0 and 1.
   - `rpc`: the same method.
   - Python SDK: `verify_findings(patch, findings)`.
-  - TUI: `review --findings FILE` shows accepted findings as agent notes (`Agent` source, `PartiallyGrounded` at most), and the status line shows how many were refused.
+  - TUI: `review --findings FILE` shows accepted findings as agent notes (`Agent` source, `Ungrounded` since 0.11.2; `PartiallyGrounded` with evidence before), and the status line shows how many were refused.
 - **Code location.** A new `agent/src/findings.rs` holds parsing and verification as a pure library over `&[ReviewFile]` and the seal. The CLI, MCP, daemon and TUI only adapt input and output.
 - **Tests.** One per refusal reason, plus:
   - a test that findings change nothing in the review output: the review document's bytes are the same with and without them;

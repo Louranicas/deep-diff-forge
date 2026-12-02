@@ -958,9 +958,11 @@ mod tests {
         let notes = annotations(&verdict.accepted, &files);
         assert_eq!(notes.len(), 2);
         assert_eq!(crate::source_of(&notes[0]), crate::AnnotationSource::Agent);
+        // Rule 4 (lane TUI, TUI-01): a finding named as the engine, with evidence, was
+        // `PartiallyGrounded` before 0.11.2 (the word of every engine note); now `Ungrounded`.
         assert_eq!(
             crate::grounding_of(&notes[0]),
-            crate::GroundingLevel::PartiallyGrounded
+            crate::GroundingLevel::Ungrounded
         );
         assert!(!notes[0].grounded);
         assert_eq!(

@@ -326,6 +326,7 @@ dependencies = [
  "deep-diff-forge-projection",
  "deep-diff-forge-syntax",
  "ratatui",
+ "signal-hook 0.4.6",
 ]
 
 [[package]]
