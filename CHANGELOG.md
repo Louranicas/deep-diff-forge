@@ -415,6 +415,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - Stated, not changed (limit L8a, each held by a test of today's behaviour): a client of the
   daemon's own account can hold every data slot while it keeps sending; sessions are the account's,
   not a connection's; a disconnect does not cancel a request's work.
+- The daemon's sentences in `SECURITY.md`, `docs/reference/mcp-sdk-daemon.md`,
+  `docs/OPERATIONS_AND_DAEMON.md`, `docs/API_AND_IPC.md`, `docs/ARCHITECTURE.md`,
+  `docs/PERFORMANCE_AND_NOVELTY.md` and `docs/reference/verified-agent-findings.md` say the above;
+  "a waiting request is never overtaken" became "among data requests", and findings past 10,000
+  are counted as `over_limit` only within the parse limit (about 17,000 findings of a few short
+  members).
+- Test repair (KI-250): `a_closed_peer_ends_the_response_at_once_not_at_its_limit` shuts the
+  client's end down both ways before dropping it. A child process that another test spawns holds a
+  copy of every descriptor between its fork and its exec, so the dropped end could still be open:
+  with a thread spawning `/bin/true` beside the test's body, 360 to 419 of 200,000 writes were
+  reported written (none with the shutdown, of 600,000).
 ### Words made true of the code (lane T1.4)
 
 - **`review_change`'s refusal of a link in the Git directory says what it refuses** (register
