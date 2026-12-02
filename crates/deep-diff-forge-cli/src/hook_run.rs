@@ -1044,7 +1044,7 @@ const TREES_BYTES: usize = 256 * 1024;
 /// choose a file name.
 fn state_file(dir: &Path, session: &str) -> PathBuf {
     let hash = deep_diff_forge_core::sha256_hex(session.as_bytes());
-    dir.join(format!("session-{}.json", &hash[..32]))
+    dir.join(format!("session-{}.json", hook::short_id(&hash, 32)))
 }
 
 /// Where the state files of this user's sessions are: `deep-diff-forge/hooks` under an absolute
@@ -2003,12 +2003,12 @@ fn load_list(
     file.take(TIPS_CAP)
         .read_to_string(&mut text)
         .map_err(|e| refused(&format!("cannot be read ({e})")))?;
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if lines.len() < count || (whole && lines.len() != count) {
+    let read = text.lines().count();
+    if read < count || (whole && read != count) {
         return Err(refused("is not the list this session recorded"));
     }
     // What a hook wrote after the state it could not save is not the state's.
-    lines.truncate(count);
+    let lines: Vec<String> = text.lines().take(count).map(str::to_owned).collect();
     if tips_text(&lines).1 != sha256 || !lines.iter().all(|line| valid(line)) {
         return Err(refused("is not the list this session recorded"));
     }
@@ -2597,7 +2597,7 @@ fn begin_in_ledger(
 /// What a session's start says when it wrote the project's baseline (F13.b): the project is
 /// recorded from the commit `HEAD` names, and what was there before is not judged.
 fn first_record_words(id: &str) -> String {
-    let short: String = id.chars().take(7).collect();
+    let short = hook::short_id(id, 7);
     format!(
         "- This start is the first record of this project in its ledger: the project is recorded from commit {short}, and commits that were in the repository before it are not judged by these hooks. The ledger is a file of the repository's Git directory that the agent can write; the pull request's judge is the boundary.\n"
     )
@@ -2950,11 +2950,13 @@ fn excerpt(bytes: &[u8], policy: &str) -> Result<hook::Excerpt, String> {
     // the files and, within each kind, of the items is the document's.
     let refused = items.iter().filter(|i| i.code.is_empty()).count();
     let mut order = std::collections::HashMap::new();
-    for item in &items[refused..] {
+    for item in items.iter().skip(refused) {
         let next = order.len();
         order.entry(item.path.clone()).or_insert(next);
     }
-    items[refused..].sort_by_key(|i| (order[&i.path], !i.side.is_empty()));
+    if let Some(located) = items.get_mut(refused..) {
+        located.sort_by_key(|i| (order[&i.path], !i.side.is_empty()));
+    }
     let texts = document["texts"].as_object().into_iter().flatten();
     let cut = document["cut"].as_array().into_iter().flatten();
     Ok(hook::Excerpt {
@@ -3179,7 +3181,7 @@ fn not_made(error: JudgePatchError, called: &str, base: &str) -> (Why, Option<Re
                 class,
                 format!(
                     "{called} ({}) can no longer be read from the repository",
-                    base.chars().take(7).collect::<String>()
+                    hook::short_id(base, 7)
                 ),
             ),
             None,
@@ -3820,7 +3822,7 @@ fn judge_words(stderr: &[u8]) -> Option<String> {
     if words.chars().count() <= JUDGE_WORDS {
         return Some(words);
     }
-    let mut kept: String = words.chars().take(JUDGE_WORDS - 1).collect();
+    let mut kept = hook::end_cut(&words, JUDGE_WORDS - 1);
     kept.push('…');
     Some(kept)
 }
@@ -3978,16 +3980,13 @@ fn claims_of(judged: Judged, verdict: Option<&Value>, bound: &Bound) -> Judged {
         return judged;
     }
     let said = claims.map_or_else(String::new, |c| {
-        deep_diff_forge_core::display_safe(&c.to_string())
-            .chars()
-            .take(120)
-            .collect()
+        hook::end_cut(&deep_diff_forge_core::display_safe(&c.to_string()), 120)
     });
     Judged::Unjudged {
         reason: format!(
             "no verified verdict on this commit: the judge was asked about commit {} against its parent {} in bound mode, and its verdict claims another pair or none verified ({said})",
-            &bound.head[..12.min(bound.head.len())],
-            &bound.base[..12.min(bound.base.len())],
+            hook::short_id(&bound.head, 12),
+            hook::short_id(&bound.base, 12),
         ),
         class: ReasonClass::ChainNotAVerdict,
     }
@@ -4181,23 +4180,27 @@ impl<'a> Bench<'a> {
                     // kept for what is judged after it", where three of those were kept
                     // and the rest is this bound: eleventh independent review, HR11-L-6)
                     *reason = format!(
-                        "{reason} (this run had {had:.1} seconds, the most one run of the judge has)"
+                        "{reason} (this run had {} seconds, the most one run of the judge has)",
+                        hook::seconds(f64::from(had))
                     );
                 } else if time < left {
                     *reason = format!(
-                        "{reason} (this run had {had:.1} of the {:.1} seconds that were left of the stop's judging: the rest is kept for what is judged after it)",
-                        left.as_secs_f32()
+                        "{reason} (this run had {} of the {} seconds that were left of the stop's judging: the rest is kept for what is judged after it)",
+                        hook::seconds(f64::from(had)),
+                        hook::seconds(f64::from(left.as_secs_f32()))
                     );
                 } else if time < COMMIT_FLOOR {
                     *reason = format!(
-                        "{reason} (the stop had {had:.1} seconds left for this run of the judge: what came before took its time)"
+                        "{reason} (the stop had {} seconds left for this run of the judge: what came before took its time)",
+                        hook::seconds(f64::from(had))
                     );
                 } else {
                     // (a run that had all that was left, three seconds or more, was written
                     // with no time: "with the time it had" was not true of it, eleventh
                     // independent review of the hooks, HR11-L-6)
                     *reason = format!(
-                        "{reason} (this run had {had:.1} seconds, all that was left of the stop's judging)"
+                        "{reason} (this run had {} seconds, all that was left of the stop's judging)",
+                        hook::seconds(f64::from(had))
                     );
                 }
             }
@@ -4939,7 +4942,10 @@ fn instance_of(admin: &Path) -> Option<String> {
         Some((made.ino(), made.mtime(), made.mtime_nsec()))
     };
     let words = instance_words(dir.ino(), born, made)?;
-    Some(deep_diff_forge_core::sha256_hex(words.as_bytes())[..16].to_owned())
+    Some(hook::short_id(
+        &deep_diff_forge_core::sha256_hex(words.as_bytes()),
+        16,
+    ))
 }
 
 /// What a linked working tree is known by: the inode of its administrative directory with
@@ -4999,7 +5005,10 @@ fn tree_instance(place: &Place) -> String {
 fn by_path(top: &Path) -> String {
     format!(
         "x{}",
-        &deep_diff_forge_core::sha256_hex(top.as_os_str().as_encoded_bytes())[..15]
+        hook::short_id(
+            &deep_diff_forge_core::sha256_hex(top.as_os_str().as_encoded_bytes()),
+            15,
+        )
     )
 }
 
@@ -5424,7 +5433,7 @@ impl<'a> Judge<'a> {
 
     /// The words that name the two policies of the stop ([`Halves`]).
     fn words(&self) -> Halves {
-        let short = |id: &str| id.chars().take(7).collect::<String>();
+        let short = |id: &str| hook::short_id(id, 7);
         Halves {
             names: self.stop.names,
             base: match self.stop.first {
@@ -6372,7 +6381,7 @@ fn ledger_unreadable() -> Why {
 
 /// The first seven characters of a commit id, as the texts name a commit.
 fn seven(id: &str) -> String {
-    id.chars().take(7).collect()
+    hook::short_id(id, 7)
 }
 
 /// Why the accepted policy cannot be read when the project's policy record and its ledger
@@ -6386,7 +6395,7 @@ fn disagreement(binding: &crate::policy_record::Binding, now: &str) -> Why {
             "this project's policy record and its ledger disagree, so the accepted policy cannot be read: the record was made beside a first record of the ledger that named {}, and {now} (as after the ledger was removed or replaced) (`place.base_gone`)",
             binding.baseline_head.as_ref().map_or_else(
                 || "no commit".to_owned(),
-                |head| format!("commit {}", &head[..12])
+                |head| format!("commit {}", hook::short_id(head, 12))
             )
         ),
     )
@@ -6403,7 +6412,7 @@ fn now_words(
             "the ledger's first record now names {}",
             now.head.as_ref().map_or_else(
                 || "no commit".to_owned(),
-                |head| format!("commit {}", &head[..12])
+                |head| format!("commit {}", hook::short_id(head, 12))
             )
         ),
         Some(_) => "the ledger's first record now names that commit with other commits beside it"
@@ -6421,7 +6430,7 @@ fn applies(
     acceptance: &crate::policy_record::Acceptance,
     git: &GitAcquireOptions,
 ) -> Result<Result<Vec<u8>, String>, GitAcquireError> {
-    let commit = &acceptance.commit[..12];
+    let commit = &hook::short_id(&acceptance.commit, 12);
     let name = hook::shown_path(&acceptance.policy);
     Ok(
         match file_at_commit(&place.top, &acceptance.commit, &acceptance.policy, git)? {
@@ -6517,7 +6526,7 @@ fn accepted_policy(
     let mut sealed = BTreeSet::new();
     let mut none = NoAccepted::NullHead;
     if let Some(head) = &baseline.head {
-        let short = &head[..12];
+        let short = &hook::short_id(head, 12);
         // A shallow clone whose history may be cut before the baseline's commit: what lies
         // between is not known, so the accepted policy is not tied to HEAD (R6 c2). The cause
         // decides the words (the implementation review of L1b, F3): the commit is not in the
@@ -6591,7 +6600,7 @@ fn accepted_policy(
         let at = current.as_ref().map(|c| c.0.as_str());
         // first: is it of this tree's history at all (ruling 11, F3)? One of another branch is
         // never a disagreement and never fails the doctor's link
-        let short = &acceptance.commit[..12];
+        let short = &hook::short_id(&acceptance.commit, 12);
         match head_contains(&place.top, &acceptance.commit, &git) {
             Ok(true) => {}
             Ok(false) => {
@@ -6633,7 +6642,7 @@ fn accepted_policy(
                         format!(
                             "it is in this tree's history and does not follow from the accepted policy reached before it: it binds {} where an acceptance of commit {}, not in its history, bound {}",
                             hook::shown_path(&acceptance.policy),
-                            &previous[..12],
+                            hook::short_id(previous, 12),
                             hook::shown_path(&bound)
                         ),
                         false,
@@ -6727,9 +6736,12 @@ fn accepted_policy(
     if !disagreeing.is_empty() {
         let reached = current.as_ref().map_or_else(
             || "no accepted policy".to_owned(),
-            |c| format!("the one at commit {}", &c.1[..12]),
+            |c| format!("the one at commit {}", hook::short_id(&c.1, 12)),
         );
-        let commits: Vec<&str> = disagreeing.iter().map(|a| &a.commit[..12]).collect();
+        let commits: Vec<String> = disagreeing
+            .iter()
+            .map(|a| hook::short_id(&a.commit, 12))
+            .collect();
         let why = Why::new(
             ReasonClass::ChainPolicyMissing,
             format!(
@@ -7135,9 +7147,13 @@ fn mark_frontier(units: &mut [TreeJudged], frontier: &BTreeSet<String>) {
         let Some(rest) = unit.what.strip_prefix("Commit ") else {
             continue;
         };
-        let short: String = rest.chars().take(12).collect();
+        let short = hook::short_id(rest, 12);
         if short.len() == 12 && frontier.iter().any(|id| id.starts_with(&short)) {
-            unit.what = format!("Commit {short}{}{}", hook::FRONTIER_MARK, &rest[12..]);
+            unit.what = format!(
+                "Commit {short}{}{}",
+                hook::FRONTIER_MARK,
+                hook::id_after(rest, 12)
+            );
         }
     }
 }
@@ -7288,8 +7304,8 @@ const RULE_NAME_KEPT: usize = 64;
 /// named `builtin_<name>` at the later stops, a rule the judge does not have (S3.21.d).
 fn kept_reason(rules: &[hook::RuleOutcome], failed: bool) -> String {
     let plain = |text: &str, most: usize| -> String {
-        text.chars()
-            .take(most)
+        hook::end_cut(text, most)
+            .chars()
             .map(|c| {
                 if c.is_control() || ",;|".contains(c) {
                     '_'
@@ -7334,7 +7350,7 @@ fn reason_kept(kept: &str, all_held: bool) -> (Vec<hook::RuleOutcome>, ReasonCla
             .filter(|name| !name.is_empty())
             .take(RULES_KEPT + 1)
             .map(|name| hook::RuleOutcome {
-                id: name.chars().take(RULE_NAME_KEPT).collect(),
+                id: hook::end_cut(name, RULE_NAME_KEPT),
                 why: String::new(),
                 held,
                 violations: Vec::new(),
@@ -8685,7 +8701,9 @@ fn tree_units(
     // (the units are the uncommitted change and, when it has one, the staged change)
     for (at, unit) in units.iter().enumerate() {
         let (patch, kind, seals) = match named.get(at) {
-            Some((patch, kind, seals)) if unit.tag.ends_with(&kind[..1]) => {
+            Some((patch, kind, seals))
+                if kind.chars().next().is_some_and(|c| unit.tag.ends_with(c)) =>
+            {
                 (patch.clone(), *kind, seals.clone())
             }
             // (a cause that holds once is the uncommitted change's: F12)
@@ -9127,7 +9145,9 @@ fn judge_units(
             let first = out.units.len();
             judge_commits(stopping, &mut tribunal, &listed, known, &mut out)?;
             let frontier = std::mem::take(&mut out.frontier);
-            mark_frontier(&mut out.units[first..], &frontier);
+            if let Some(units) = out.units.get_mut(first..) {
+                mark_frontier(units, &frontier);
+            }
             out.frontier = frontier;
         }
         Err(reason) => out.units.push(TreeJudged {
@@ -9860,7 +9880,7 @@ fn file_sha256(path: &Path, deadline: std::time::Instant) -> Result<String, &'st
         left = left
             .checked_sub(u64::try_from(read).unwrap_or(u64::MAX))
             .ok_or("is over 256 MiB")?;
-        hasher.update(&piece[..read]);
+        hasher.update(piece.get(..read).unwrap_or_default());
     }
 }
 
@@ -10786,7 +10806,7 @@ fn attribute(place: &Place, units: &mut [TreeJudged]) {
         let Some(short) = unit
             .what
             .strip_prefix("Commit ")
-            .map(|rest| rest.chars().take(12).collect::<String>())
+            .map(|rest| hook::short_id(rest, 12))
         else {
             continue;
         };
@@ -10924,7 +10944,7 @@ fn stateless_head(
         ),
         Accepted::Policy { commit, .. } if two => format!(
             " The tree was judged under the policy at HEAD and under the project's accepted policy (the one at commit {}), whose files differ; the stricter answer stands.",
-            commit.chars().take(7).collect::<String>()
+            hook::short_id(commit, 7)
         ),
         Accepted::Unreadable(why) => format!(
             " The project's accepted policy cannot be had ({}): a change is UNJUDGED unless the policy at HEAD fails or holds it.",
@@ -11722,7 +11742,7 @@ pub(crate) fn accepted_differs(
     match accepted.second_half(&place, base, &name, deadline) {
         Some(SecondHalf::Policy { commit, .. }) => said.push(format!(
             "a stop of this session also judges every unit under the project's accepted policy (the one at commit {}), whose file differs from the one at the session's base, and the stricter answer stands; this check judges under the policy at the session's base alone",
-            commit.chars().take(7).collect::<String>()
+            hook::short_id(&commit, 7)
         )),
         Some(SecondHalf::Unreadable(why)) => said.push(format!(
             "a stop of this session cannot read the project's accepted policy ({}), so a unit that passes here is UNJUDGED at the stop",
@@ -12097,7 +12117,7 @@ pub(crate) fn policy_accept_plan(
         ));
     }
     let commit = commit_of(&place, deadline, commit).map_err(|why| (INVALID_INPUT, why))?;
-    let short = &commit[..12];
+    let short = &hook::short_id(&commit, 12);
     match head_contains(&place.top, &commit, &deadline.git()) {
         Ok(true) => {}
         Ok(false) => {
@@ -12178,7 +12198,7 @@ pub(crate) fn policy_accept_plan(
                     INVALID_INPUT,
                     format!(
                         "commit {short} does not have in its history commit {}, whose acceptance disagrees with the accepted policy reached: accept at a commit that has every disagreeing acceptance in its history",
-                        &earlier.commit[..12]
+                        hook::short_id(&earlier.commit, 12)
                     ),
                 ));
             }
@@ -12251,7 +12271,7 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
             INVALID_INPUT,
             format!(
                 "commit {} is no longer an ancestor of HEAD in {}: nothing was written",
-                &plan.commit[..12],
+                hook::short_id(&plan.commit, 12),
                 shown(&place.top)
             ),
         ));
@@ -12284,7 +12304,7 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
         Accepted::Policy { sha256, .. } if *sha256 == plan.to => format!(
             "Accepted: the policy {} at commit {} (sha256 {}) is now this project's accepted policy; one acceptance record was appended to {}. Units not yet judged are judged under it from the next stop; a commit a stop already passed under an earlier accepted policy keeps that pass, and no commit is verified by this.",
             hook::shown_path(&plan.name),
-            &plan.commit[..12],
+            hook::short_id(&plan.commit, 12),
             plan.to,
             plan.record
         ),
@@ -13166,7 +13186,7 @@ fn gate_in(
             id,
             format!(
                 "the commit this session began from ({})",
-                id.chars().take(7).collect::<String>()
+                hook::short_id(id, 7)
             ),
         ),
         None => ("HEAD", "HEAD".to_owned()),
@@ -13284,12 +13304,12 @@ fn commits_check(place: Option<&Place>, deadline: Deadline) -> GateCheck {
 
 /// The version of forge-warden that a judge's document says wrote it, bounded and safe to show.
 fn judge_version(document: &Value) -> String {
-    let version: String = document["tool"]["version"]
-        .as_str()
-        .unwrap_or("of no stated version")
-        .chars()
-        .take(hook::SCHEMA_SHOWN)
-        .collect();
+    let version = hook::end_cut(
+        document["tool"]["version"]
+            .as_str()
+            .unwrap_or("of no stated version"),
+        hook::SCHEMA_SHOWN,
+    );
     deep_diff_forge_core::display_safe(&version).into_owned()
 }
 

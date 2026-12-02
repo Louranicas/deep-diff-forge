@@ -544,10 +544,9 @@ fn unit_text(unit: &Value, out: &mut Vec<String>) {
     };
     let name = match (unit["unit"].as_str(), unit["commit"].as_str()) {
         (Some("staged"), _) => "The staged change".to_owned(),
-        (Some("commit"), Some(id)) => format!(
-            "Commit {}",
-            display_safe(&id.chars().take(12).collect::<String>())
-        ),
+        (Some("commit"), Some(id)) => {
+            format!("Commit {}", display_safe(&crate::hook::short_id(id, 12)))
+        }
         _ => "The uncommitted change".to_owned(),
     };
     {

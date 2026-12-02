@@ -644,7 +644,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the bare one (in `agent doctor --json` too). A binary installed under a path with a character
   outside the set above is named beside `deep-diff-forge` in a hook's commands. A session that
   began under an earlier build can receive once more a notice it was already given, where the
-  notice quotes a path whose spelling changed (a backslash, an ellipsis, a tab in the name).
+  notice quotes a path whose spelling changed (a backslash, an ellipsis, a tab in the name). A
+  reason cut at its end now ends with the cut mark and drops a quoted name whole where the cut
+  would fall inside it.
 - **Not changed here, in the register:** a name that is not valid UTF-8 is shown with `�` for
   what is not, so two such names can be shown alike (KI-303,
   `stated_limit_ki303_names_that_are_not_utf8_can_be_shown_alike`); `agent policy-accept` prints a

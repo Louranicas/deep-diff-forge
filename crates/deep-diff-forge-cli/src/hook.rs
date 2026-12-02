@@ -183,7 +183,7 @@ fn key() -> &'static [u8; 32] {
 pub(crate) fn key_id(key: &[u8; 32]) -> String {
     let mut bytes = b"ddf-hook-key\0".to_vec();
     bytes.extend_from_slice(key);
-    deep_diff_forge_core::sha256_hex(&bytes)[..16].to_owned()
+    short_id(&deep_diff_forge_core::sha256_hex(&bytes), 16)
 }
 
 /// The id of this process's key ([`key_id`]).
@@ -473,6 +473,24 @@ pub(crate) fn end_cut(text: &str, len: usize) -> String {
     text[..bytes].to_owned()
 }
 
+/// The first `n` characters of `id`, an ASCII hex commit id, digest or key: never a message's
+/// text, which is cut by [`end_cut`]. With [`id_after`] and [`seconds`], the named functions
+/// in which the hooks' files may cut a value plainly (lane ESC, closing 2; the scan test
+/// `no_plain_cut_of_text_outside_the_named_cut_functions` holds it).
+pub(crate) fn short_id(id: &str, n: usize) -> String {
+    id.chars().take(n).collect()
+}
+
+/// `id` (an ASCII hex id or key) without its first `n` characters.
+pub(crate) fn id_after(id: &str, n: usize) -> &str {
+    id.char_indices().nth(n).map_or("", |(at, _)| &id[at..])
+}
+
+/// A time in seconds with one decimal, as a message gives it.
+pub(crate) fn seconds(seconds: f64) -> String {
+    format!("{seconds:.1}")
+}
+
 /// The line that says what answers a signal: its first accepted repair, and nothing else.
 ///
 /// It also named the first substitute that does not count, and some of those no label raises:
@@ -552,7 +570,7 @@ pub(crate) struct Advice {
 /// committed before is not in the range. `moved`: `HEAD` no longer contains the commit (a
 /// reset, a rebase, another branch); its tree is still what the working tree is compared with.
 pub(crate) fn range_words(base: &str, first_seen_now: bool, moved: bool) -> String {
-    let short: String = base.chars().take(7).collect();
+    let short = short_id(base, 7);
     // The range is everything between that commit and now, whoever made it: a pull or a merge
     // brings other people's commits into it, and a message must not call them the session's
     // (second independent review of the hooks, HR2-M-4).
@@ -833,7 +851,7 @@ pub(crate) fn contract(
     let doctor = command_named("agent doctor --gate");
     match base {
         StartBase::Commit { id, resumed } => {
-            let short: String = id.chars().take(7).collect();
+            let short = short_id(id, 7);
             let _ = writeln!(
                 text,
                 "- When you stop, your uncommitted and staged changes, and each commit made since this session began (commit {short}{}) that your branches, tags, stash, HEAD or their history name, with each commit those name that came after the project's ledger first recorded the project and has no stop's verdict there (a session that ended before its stop left it), are judged by forge-warden against the policy at that commit{ACCEPTED_TOO}: each commit once, by its own change, so a later commit does not undo an earlier one. A fail holds the stop once. A hold is for a person. UNJUDGED means no verdict was made; it is not a pass. One stop has as many commits judged as fit in its time, and the rest at the next stop. Not judged: a commit that was already in this repository when the project's ledger first recorded the project (else when the session began), or made before the session began with a stop's verdict in that ledger, also when you pull, merge, rebase onto or reset to it (one fetched during the session and brought onto your branch is judged); a commit that only a remote-tracking ref names; a commit gone from every ref and from the reflog; another repository.",
@@ -854,7 +872,7 @@ pub(crate) fn contract(
                         let safe = display_safe(detail);
                         let mut detail = end_cut(&safe, LINK_CHARS);
                         if safe.chars().nth(LINK_CHARS).is_some() {
-                            detail.truncate(detail.trim_end().len());
+                            detail = detail.trim_end().to_owned();
                             detail.push_str(LINK_CUT);
                         }
                         format!("{}: {detail}", display_safe(name))
@@ -1080,13 +1098,17 @@ pub(crate) const ONCE_BOUND: usize = 3;
 
 /// The key of the cause whose words are `words` ([`once_lines`]): `w` and 23 hex digits.
 pub(crate) fn once_name(words: &str) -> String {
-    format!("w{}", &line_key(words)[..23])
+    format!("w{}", short_id(&line_key(words), 23))
 }
 
 /// The key of the state `state` of the cause known by `name`: `v`, eleven digits of the name
 /// and twelve of the state, so that the states of a cause are found by its name.
 fn once_state(name: &str, state: &str) -> String {
-    format!("v{}{}", &name[1..12], &line_key(state)[..12])
+    format!(
+        "v{}{}",
+        short_id(id_after(name, 1), 11),
+        short_id(&line_key(state), 12)
+    )
 }
 
 /// Whether a remembered key is one of a cause that holds once, not a failing line.
@@ -1197,9 +1219,10 @@ fn said_beside_rules(document: &Value, waivers: bool) -> Vec<String> {
             None => format!("note {}: {}", text(&note["code"]), text(&note["detail"])),
         });
     }
-    said.truncate(SAID_KEPT);
+    // (an entry can hold a shown path: `note … at "…"`, the exit-7 words: lane ESC, closing 2)
     said.into_iter()
-        .map(|words| words.chars().take(SAID_CHARS).collect())
+        .take(SAID_KEPT)
+        .map(|words| end_cut(&words, SAID_CHARS))
         .collect()
 }
 
@@ -1239,7 +1262,7 @@ fn not_a_verdict(
     let version = match (Version::named_by(document), document["schema"].as_str()) {
         (Some(version), _) => version,
         (None, Some(other)) => {
-            let other: String = other.chars().take(SCHEMA_SHOWN).collect();
+            let other = end_cut(other, SCHEMA_SHOWN);
             return Some(format!(
                 "its document names the schema {}, which this build does not read (it reads {READS})",
                 display_safe(&other)
@@ -1435,7 +1458,7 @@ pub(crate) fn hook_command(command: &str, word: &str) -> Option<StopCommand> {
         program: program.clone(),
         ..StopCommand::default()
     };
-    for option in rest[fixed.len()..].chunks(2) {
+    for option in rest.get(fixed.len()..).unwrap_or_default().chunks(2) {
         let [name, value] = option else {
             return None;
         };
@@ -1841,7 +1864,7 @@ pub(crate) const LINES_KEPT: usize = 256;
 /// judge said beside its rules, a cause that holds once by its name and its state
 /// ([`once_name`], [`once_state`]) and the mark of many lines ([`mark_of`]).
 fn line_key(words: &str) -> String {
-    keyed_hex("line", words.as_bytes())[..24].to_owned()
+    short_id(&keyed_hex("line", words.as_bytes()), 24)
 }
 
 /// The words of the line a violation of `rule` belongs to: the rule, the signal and the path.
@@ -1930,7 +1953,7 @@ pub(crate) fn mark_of<K: std::borrow::Borrow<str> + Ord>(
         .map(|(key, count)| format!("{}:{count}", key.borrow()))
         .collect();
     (
-        format!("all{}", &line_key(&all.join("\n"))[..21]),
+        format!("all{}", short_id(&line_key(&all.join("\n")), 21)),
         lines.len(),
     )
 }
@@ -2316,7 +2339,7 @@ fn rule_names(rules: &[RuleOutcome], failed: bool) -> String {
         let room = RULE_NAMES.saturating_sub(if left > 1 { 12 } else { 0 });
         if all.chars().count() + lead.len() + name.chars().count() > room {
             if at == 0 {
-                let cut: String = name.chars().take(RULE_NAMES - 13).collect();
+                let cut = end_cut(name, RULE_NAMES - 13);
                 all = format!("{lead}{cut}…");
                 if left > 1 {
                     let _ = write!(all, " (+{} more)", left - 1);
@@ -2356,7 +2379,7 @@ fn named_with_rules(unit: &TreeJudged) -> String {
             )
         }
         Some(Judged::Hold { said, .. } | Judged::Fail { said, .. }) if !said.is_empty() => {
-            let first: String = display_safe(&said[0]).chars().take(SAID_NAMED).collect();
+            let first = end_cut(&display_safe(&said[0]), SAID_NAMED);
             let more = match said.len() - 1 {
                 0 => String::new(),
                 more => format!(" (+{more} more)"),
@@ -2411,7 +2434,7 @@ fn unit_within(
     // What the judge said beside its rules keeps one line: the shorter form dropped it with
     // no word that it had (sixth independent review of the hooks, suspected).
     let beside = said.first().map_or_else(String::new, |first| {
-        let first: String = display_safe(first).chars().take(SAID_BRIEF).collect();
+        let first = end_cut(&display_safe(first), SAID_BRIEF);
         let more = match said.len() - 1 {
             0 => String::new(),
             more => format!(" (and {more} more)"),
@@ -5122,38 +5145,92 @@ mod tests {
         assert_eq!(end_cut(&text, text.len()), text);
     }
 
-    /// Lane ESC, closing (rule 2's exit list): every plain cut of text left in the production
-    /// code of the files that print hook, check and doctor text is one the hand-back's table
-    /// reads as cutting text that holds no shown path (ids, the judge's and the policy's words,
-    /// schema text, rule names kept in state; a cut after [`end_cut`] in `within` and
-    /// `counted_name`). A new `.chars().take(…)` or `.truncate(…)` with another bound fails here
-    /// until it is read and listed, or goes through [`end_cut`]. (A new cut with a listed bound
-    /// is not caught: the list is of bounds, not of sites.)
+    /// The functions of [`no_plain_cut_of_text_outside_the_named_cut_functions`]'s files that
+    /// may cut plainly, each for its reason: the escape-aware cuts themselves; `short_id`,
+    /// `id_after` (hex ids, digests, keys) and `seconds` (a number); `within` (its cut is
+    /// [`end_cut`]'s length, then a line end, and a shown form holds no raw newline);
+    /// `counted_name` (around one shown form, by [`middle_cut`] and [`end_cut`]); `sections`
+    /// (a patch parted whole at its section starts).
+    const CUT_FUNCTIONS: [(&str, &str); 12] = [
+        ("hook.rs", "escape_len"),
+        ("hook.rs", "cut_escaped"),
+        ("hook.rs", "middle_cut"),
+        ("hook.rs", "quoted_cut"),
+        ("hook.rs", "end_cut"),
+        ("hook.rs", "short_id"),
+        ("hook.rs", "id_after"),
+        ("hook.rs", "seconds"),
+        ("hook.rs", "within"),
+        ("hook.rs", "shown_spans"),
+        ("hook_run.rs", "counted_name"),
+        ("hook_run.rs", "sections"),
+    ];
+
+    /// The plain cuts `body` (one function's text, comment lines left out) holds: a
+    /// `.chars().take(`, a `.truncate(` of anything but a flag, a precision format (`{:.N}`,
+    /// `{name:.N}`), an index range slice other than the whole (`[..]`) outside string literals.
+    fn plain_cuts(body: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        // (a quote as a character is not a string's quote)
+        let body = body.replace("'\"'", "'q'").replace("'\\\"'", "'q'");
+        // string literals out (a precision format is looked for inside them)
+        let (mut code, mut literal, mut formats) = (String::new(), false, String::new());
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            match (literal, c) {
+                (_, '"') => literal = !literal,
+                (true, '\\') => {
+                    formats.push(c);
+                    formats.extend(chars.next());
+                }
+                (true, _) => formats.push(c),
+                (false, _) if !c.is_whitespace() => code.push(c),
+                (false, _) => {}
+            }
+        }
+        if code.contains(".chars().take(") {
+            found.push(".chars().take(".to_owned());
+        }
+        for (at, _) in code.match_indices(".truncate(") {
+            let rest = &code[at + ".truncate(".len()..];
+            if !rest.starts_with("false)") && !rest.starts_with("true)") {
+                found.push(".truncate(".to_owned());
+            }
+        }
+        for piece in formats.split('{').skip(1) {
+            let field = piece.split('}').next().unwrap_or_default();
+            if field.contains(":.") && !field.contains(char::is_whitespace) {
+                found.push(format!("{{{field}}}"));
+            }
+        }
+        for (at, _) in code.match_indices('[') {
+            let inner: String = code[at + 1..]
+                .chars()
+                .scan(1_i32, |depth, c| {
+                    *depth += i32::from(c == '[') - i32::from(c == ']');
+                    (*depth > 0).then_some(c)
+                })
+                .collect();
+            if inner != ".." && inner.replace("...", "").contains("..") {
+                found.push(format!("[{inner}]"));
+            }
+        }
+        found
+    }
+
+    /// Lane ESC, closing 2, by construction: three tables of "which cuts can hold a shown path"
+    /// were each wrong once. So no message text is cut plainly in the files that print hook,
+    /// check and doctor text: outside [`CUT_FUNCTIONS`], their production code holds no
+    /// `.chars().take(`, no `.truncate(` of text, no precision format and no index range slice
+    /// ([`plain_cuts`]); message text is cut by [`end_cut`], ids and digests by `short_id`.
+    /// Limits: a function is found by a line that begins `fn` (with its visibility), so a
+    /// closure's cut is charged to the function around it; an iterator kept in a variable and
+    /// cut later (`let mut it = text.chars(); it.by_ref().take(n)`), `.chars().skip(n)`,
+    /// `str::get(..n)`, `split_at`, `char_indices().nth(n)` and the like are not seen; a cut in
+    /// a macro other than through these spellings is not seen.
     #[test]
-    fn every_plain_cut_of_text_is_one_read_as_holding_no_shown_path() {
-        const TAKE: [&str; 12] = [
-            "7",
-            "12",
-            "120",
-            "SAID_CHARS",
-            "SCHEMA_SHOWN",
-            "hook::SCHEMA_SHOWN",
-            "RULE_NAMES-13",
-            "SAID_NAMED",
-            "SAID_BRIEF",
-            "JUDGE_WORDS-1",
-            "most",
-            "RULE_NAME_KEPT",
-        ];
-        const TRUNCATE: [&str; 7] = [
-            "detail.trim_end().len()",
-            "SAID_KEPT",
-            "end",
-            "line+1",
-            "count",
-            "at",
-            "false",
-        ];
+    fn no_plain_cut_of_text_outside_the_named_cut_functions() {
+        let mut found = Vec::new();
         for (file, text) in [
             ("hook.rs", include_str!("hook.rs")),
             ("hook_run.rs", include_str!("hook_run.rs")),
@@ -5165,29 +5242,43 @@ mod tests {
             ("ledger.rs", include_str!("ledger.rs")),
         ] {
             let production = text.split(concat!("\nmod ", "tests {")).next().unwrap();
-            let compact: String = production.split_whitespace().collect();
-            for (cut, allowed) in [
-                (concat!(".chars()", ".take("), &TAKE[..]),
-                (concat!(".trunc", "ate("), &TRUNCATE[..]),
-            ] {
-                for (at, _) in compact.match_indices(cut) {
-                    let rest = &compact[at + cut.len()..];
-                    let mut depth = 1;
-                    let end = rest
-                        .char_indices()
-                        .find(|&(_, c)| {
-                            depth += i32::from(c == '(') - i32::from(c == ')');
-                            depth == 0
-                        })
-                        .map_or(rest.len(), |(end, _)| end);
-                    let bound = &rest[..end];
-                    assert!(
-                        allowed.contains(&bound),
-                        "{file}: a plain cut `{cut}{bound})` that no table reads: it must go through end_cut or be read and listed"
+            let (mut name, mut body) = ("(top)".to_owned(), String::new());
+            let mut check = |name: &str, body: &str| {
+                if !CUT_FUNCTIONS.contains(&(file, name)) {
+                    found.extend(
+                        plain_cuts(body)
+                            .into_iter()
+                            .map(|cut| format!("{file} {name}: {cut}")),
                     );
                 }
+            };
+            for line in production.lines() {
+                let words = line.trim_start();
+                if words.starts_with("//") {
+                    continue;
+                }
+                let head = words
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub ")
+                    .trim_start_matches("const ");
+                if let Some(rest) = head.strip_prefix("fn ") {
+                    check(&name, &body);
+                    name = rest
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    body.clear();
+                }
+                body.push_str(line);
+                body.push('\n');
             }
+            check(&name, &body);
         }
+        assert!(
+            found.is_empty(),
+            "a plain cut outside the named cut functions (message text goes through end_cut, an id through short_id): {found:#?}"
+        );
     }
 
     #[test]
