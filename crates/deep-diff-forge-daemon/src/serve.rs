@@ -412,7 +412,7 @@ struct Sent(());
 /// (`INVALID_REQUEST`). Each request then waits for admission ([`Engine::admission`]): the request
 /// weights running at once stay within the in-flight budget, first come, first served, a request
 /// weighing the larger of its method's weight and its parsed form. A control request (the four
-/// [`CONTROL_METHODS`], in a line of at most [`CONTROL_REQUEST_BYTES`]) is answered without waiting
+/// `CONTROL_METHODS`, in a line of at most `CONTROL_REQUEST_BYTES`, 4 KiB) is answered without waiting
 /// for admission: it reads only the engine's counters.
 #[must_use]
 pub fn process_line(line: &str, engine: &Engine) -> String {
