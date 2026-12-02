@@ -209,6 +209,54 @@ pub fn top_level_id(line: &[u8]) -> TopLevelId {
     found
 }
 
+/// Whether `line` is proved to be a notification, read without building it (lane DS, closing,
+/// DS-A8): valid JSON whose first byte that is not white space is `{`, every top-level member name
+/// written literally (no backslash), and none of them `id`. Only such a line, when it is too dense
+/// to parse, gets no answer on MCP; a line this cannot prove (an escaped member name, a batch, a
+/// byte-order mark, a line cut short or malformed) is answered. The validity check skips every
+/// value without keeping it (`serde::de::IgnoredAny`), so it allocates nothing for the line's
+/// values; the member names are read by the same linear walk as [`top_level_id`].
+#[must_use]
+pub fn proves_notification(line: &[u8]) -> bool {
+    let first = line.iter().position(|b| !b.is_ascii_whitespace());
+    if first.and_then(|at| line.get(at)) != Some(&b'{') {
+        return false;
+    }
+    if serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err() {
+        return false;
+    }
+    // Valid JSON from here: at depth 1 a string followed by `:` is a member name.
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while let Some(&byte) = line.get(i) {
+        match byte {
+            b'"' => {
+                let end = string_end(line, i);
+                if depth == 1 {
+                    let after = line
+                        .get(end + 1..)
+                        .and_then(|rest| rest.iter().find(|b| !b.is_ascii_whitespace()));
+                    let name = line.get(i + 1..end).unwrap_or_default();
+                    if after == Some(&b':') && (name.contains(&b'\\') || name == b"id") {
+                        return false;
+                    }
+                }
+                i = end + 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 /// The index of the quote that closes the string opening at `open` (or the line's length when it
 /// is not closed); a backslash takes the next byte with it.
 fn string_end(line: &[u8], open: usize) -> usize {
@@ -551,6 +599,42 @@ mod tests {
             serde_json::from_str::<Value>("1e400").is_err(),
             "serde_json accepts 1e400: arbitrary_precision is on"
         );
+    }
+
+    /// Closing, DS-A8: only a line proved to be a notification is one; everything the read cannot
+    /// prove is not, so MCP answers it.
+    #[test]
+    fn a_notification_is_proved_or_the_line_is_answered() {
+        let proves = |line: &str| proves_notification(line.as_bytes());
+        assert!(proves(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":[0,0]}"#
+        ));
+        assert!(
+            proves(r#" { "method" : "m" , "params" : {"id":5} } "#),
+            "a nested id is not the request's"
+        );
+        assert!(!proves(r#"{"jsonrpc":"2.0","id":1,"method":"m"}"#), "an id");
+        assert!(
+            !proves(r#"{"jsonrpc":"2.0","\u0069d":1,"method":"m"}"#),
+            "an escaped member name"
+        );
+        assert!(
+            !proves(r#"{"jsonrpc":"2.0","m\u0065thod":"m"}"#),
+            "any escaped member name"
+        );
+        assert!(!proves("\u{feff}{\"method\":\"m\"}"), "a byte-order mark");
+        assert!(!proves(r#"[{"method":"m"}]"#), "a batch");
+        assert!(
+            !proves(r#"{"method":"m","params":[0,0"#),
+            "a line cut short"
+        );
+        assert!(
+            !proves(r#"{"method":"m","params":[0,,0]}"#),
+            "malformed inside a value"
+        );
+        assert!(!proves(r#"{"method":"m"} x"#), "trailing bytes");
+        assert!(!proves(r"{1:2}"), "not a member name");
+        assert!(!proves(""), "nothing");
     }
 
     /// DS-A8 (round 2): what a refusal echoes as the id, read without parsing.

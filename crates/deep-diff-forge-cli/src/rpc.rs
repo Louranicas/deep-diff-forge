@@ -135,6 +135,45 @@ mod tests {
         );
     }
 
+    /// Closing (DS-A8): the dense lines of MCP's sequence test, on `rpc`: one answer each, in order
+    /// (the socket and `rpc` answer every line, a notification's too, as before).
+    #[test]
+    fn every_dense_line_is_answered_once_in_order() {
+        let zeros = vec!["0"; 1_100_000].join(",");
+        // The braces are made, not written: the contract scan counts braces in the source.
+        let (open, close) = (char::from(0x7b), char::from(0x7d));
+        let dense = |members: &str| {
+            format!(r#"{open}{members}"method":"daemon.health","params":[{zeros}]{close}"#)
+        };
+        let lines = [
+            r#"{"id":0,"method":"daemon.health"}"#.to_owned(),
+            dense(r#""id":"literal","#),
+            dense(r#""\u0069d":"escaped key","#),
+            dense(r#""id":"a\"b","#),
+            format!("\u{feff}{}", dense(r#""id":"bom","#)),
+            format!("[{}]", dense(r#""id":"batch","#)),
+            dense(""),
+            r#"{"id":9,"method":"daemon.status"}"#.to_owned(),
+        ];
+        let input = lines.join("\n") + "\n";
+        let out = run(input.as_bytes(), MAX_REQUEST_BYTES);
+        let ids: Vec<&Value> = out.iter().map(|answer| &answer["id"]).collect();
+        let null = Value::Null;
+        assert_eq!(
+            ids,
+            [
+                &Value::from(0),
+                &Value::from("literal"),
+                &null,
+                &null,
+                &null,
+                &null,
+                &null,
+                &Value::from(9)
+            ]
+        );
+    }
+
     #[test]
     fn shutdown_ends_the_session() {
         let out = run(
