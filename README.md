@@ -295,12 +295,12 @@ deep-diff-forge agent doctor            # proves MCP, the daemon and the CLI agr
 2. **`review_change`** with `view: "hunks"` and the `addresses` it cares about returns those
    hunks verbatim (or `view: "diagnostics"` for paged `diagnostics.v0` findings).
 3. Every answer is sealed (`input_sha256`) and fits `max_bytes`, 32 KiB by default, both copies
-   counted, as printed (escapes included); a page whose one item (a long path, one long line) is
-   alone larger is returned alone, over the budget, and marked `over_budget: true`. A `next_cursor` continues, and it belongs to that
-   patch, that selection and that engine's listing only: a cursor from another patch, selection
-   or engine (another release, or a build that orders the files otherwise), or one whose
-   position is outside the selection (no page could have minted it), is refused; start again
-   without a cursor.
+   counted, as printed (escapes included), unless its smallest step (a file entry with its first
+   hunk, a hunk header with its first line, or one line) is larger: it then holds that step
+   alone, marked `over_budget: true`. A `next_cursor` continues on that patch, selection and
+   engine's listing: a cursor from another patch, selection or engine (another release, or a
+   build that lists otherwise), or whose position is outside the selection, is refused; start
+   again without a cursor.
 
 Without `--allow-repo`, `review_outline` and `review_hunks` do the same for a patch the agent
 passes. The same views exist on the CLI (`--outline`, `--hunks`), on the daemon's socket and

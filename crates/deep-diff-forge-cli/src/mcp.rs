@@ -443,7 +443,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_outline",
             "title": "Outline a patch for review",
-            "description": format!("Start here. Every file in review-risk order with its score, signals and hunks (address, line ranges, @@ heading, counts), and no line text: the deep-diff-forge.review-outline.v0 document, sealed over the patch bytes. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); pass next_cursor back as cursor for the rest. A page whose one item (a file entry with a long path, one long line) is alone larger than the budget is returned alone, over it, and marked over_budget: true; it is complete for that item, and next_cursor continues after it. Then fetch what matters with review_hunks: the outline has no lines, and only the start anchor shows without them.{RANGES}{UNTRUSTED}"),
+            "description": format!("Start here. Every file in review-risk order with its score, signals and hunks (address, line ranges, @@ heading, counts), and no line text: the deep-diff-forge.review-outline.v0 document, sealed over the patch bytes. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); pass next_cursor back as cursor for the rest. A page is over its budget only when its smallest step (one file's entry with its first hunk, or one hunk of a file continued, with the page's own members and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it. Then fetch what matters with review_hunks: the outline has no lines, and only the start anchor shows without them.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -462,7 +462,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_hunks",
             "title": "Read chosen hunks of a patch",
-            "description": format!("The chosen hunks verbatim, line by line, with each hunk's address, path, ranges and @@ heading: the deep-diff-forge.review-hunks.v0 document, sealed over the patch bytes. Choose by addresses (from review_outline) or by paths, or neither for every hunk in review-risk order. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); a long hunk continues at a line (complete: false), and next_cursor fetches the rest. A page whose one item (a file entry with a long path, one long line) is alone larger than the budget is returned alone, over it, and marked over_budget: true; it is complete for that item, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
+            "description": format!("The chosen hunks verbatim, line by line, with each hunk's address, path, ranges and @@ heading: the deep-diff-forge.review-hunks.v0 document, sealed over the patch bytes. Choose by addresses (from review_outline) or by paths, or neither for every hunk in review-risk order. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); a long hunk continues at a line (complete: false), and next_cursor fetches the rest. A page is over its budget only when its smallest step (one hunk's header with its first line, or one line of a hunk continued, with the page's own members and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -502,7 +502,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_change",
             "title": "Review a change straight from Git",
-            "description": format!("Read the staged change, the working tree or a commit range from a Git repository and answer with its outline (default; no lines, fetch them with view hunks), chosen hunks, or its diagnostics (view diagnostics: the deep-diff-forge.diagnostics.v0 pages diagnose_patch gives, max_bytes from {MCP_DIAGNOSTICS_MIN_BYTES}, page.next_cursor fetches the rest), sealed over the exact bytes Git returned, with an acquisition member (base, target). No patch to paste. Only repositories at or under a root the operator allowed (`deep-diff-forge mcp --allow-repo PATH`) can be read; Git is stopped after 30 s. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); next_cursor fetches the rest. An outline or hunks page whose one item (a file entry with a long path, one long line) is alone larger than the budget is returned alone, over it, and marked over_budget: true; it is complete for that item, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
+            "description": format!("Read the staged change, the working tree or a commit range from a Git repository and answer with its outline (default; no lines, fetch them with view hunks), chosen hunks, or its diagnostics (view diagnostics: the deep-diff-forge.diagnostics.v0 pages diagnose_patch gives, max_bytes from {MCP_DIAGNOSTICS_MIN_BYTES}, page.next_cursor fetches the rest), sealed over the exact bytes Git returned, with an acquisition member (base, target). No patch to paste. Only repositories at or under a root the operator allowed (`deep-diff-forge mcp --allow-repo PATH`) can be read; Git is stopped after 30 s. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); next_cursor fetches the rest. A page is over its budget only when its smallest step (for the outline one file's entry with its first hunk, or one hunk of a file continued; for hunks one hunk's header with its first line, or one line of a hunk continued, with the page's own members, the acquisition and both copies of the result) is larger than the budget; it then holds that one step, is marked over_budget: true, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -661,12 +661,20 @@ fn daemon_value_in(
     arguments: Map<String, Value>,
     allowed: &[std::path::PathBuf],
 ) -> Result<Value, Value> {
+    daemon_value_with(Engine::new(), method, arguments, allowed)
+}
+
+/// [`daemon_value_in`] on `engine` (a view tool's pages by whole steps,
+/// [`Engine::paging_by_steps`]).
+fn daemon_value_with(
+    engine: Engine,
+    method: &str,
+    arguments: Map<String, Value>,
+    allowed: &[std::path::PathBuf],
+) -> Result<Value, Value> {
     // A model reads every answer of this server: a parse failure names where the patch failed
     // and none of its text (`PatchParseError::without_input`), on every tool.
-    let engine = match Engine::new()
-        .without_input_in_errors()
-        .allowing_repos(allowed)
-    {
+    let engine = match engine.without_input_in_errors().allowing_repos(allowed) {
         Ok(engine) => engine,
         Err((root, e)) => {
             return Err(tool_error(&format!(
@@ -930,33 +938,44 @@ fn view_tool(
         },
     };
     // The answer carries the document twice, once as escaped text, so start at half the budget
-    // and re-page smaller while the whole tool result is still over it.
+    // and re-page smaller while the whole tool result is still over it; below the request floor,
+    // by whole steps (the daemon pages from `STEP_FLOOR` for this engine).
     deep_diff_forge_daemon::views::fit_emitted(
         max_bytes,
         2,
+        deep_diff_forge_daemon::views::STEP_FLOOR,
         // Measured as the line writes it: the escape lengthens every hidden character, once in
-        // `structuredContent` and again in the text copy, which holds it escaped already.
-        |value| emitted(&structured(value.clone())),
+        // `structuredContent` and again in the text copy, which holds it escaped already. The
+        // daemon's mark is for its inner budget, not this one: it is not counted.
+        |value| emitted(&structured(unmarked(value))),
         |inner| {
             let mut arguments = arguments.clone();
             arguments.insert("max_bytes".into(), json!(inner));
-            daemon_value_in(method, arguments, allowed)
+            daemon_value_with(Engine::new().paging_by_steps(), method, arguments, allowed)
         },
     )
     .map_or_else(
         |error| error,
-        |mut value| {
-            // Marked when the whole result, both copies, is still over `max_bytes`: a page whose
-            // one item alone does not fit (register KI-276). The daemon marks its page against
-            // the inner budget, half of `max_bytes`; a result within `max_bytes` holds two copies
-            // of the page, each at least the page's own size as the daemon measures it, so its
-            // page is never marked.
+        |value| {
+            // `over_budget` if and only if the whole result, both copies, is over `max_bytes`
+            // (register KI-276, round 2): the daemon's mark, made against a smaller inner
+            // budget, is dropped first (it marked 164 of 4,232 results that fit).
+            let mut value = unmarked(&value);
             if emitted(&structured(value.clone())) > max_bytes {
                 value["over_budget"] = json!(true);
             }
             structured(value)
         },
     )
+}
+
+/// A view page without the daemon's `over_budget` member.
+fn unmarked(value: &Value) -> Value {
+    let mut value = value.clone();
+    if let Some(members) = value.as_object_mut() {
+        members.remove("over_budget");
+    }
+    value
 }
 
 /// `review_patch`: the daemon's `diff.compute`, limited to `paths` if given, and returned in full
@@ -3022,11 +3041,17 @@ mod tests {
         for max in [MCP_MIN_BYTES, 8192, 32_768] {
             let arguments: Map<String, Value> =
                 serde_json::from_value(json!({"patch": patch})).unwrap();
-            let old = deep_diff_forge_daemon::views::fit_emitted(max, 2, before, |inner| {
-                let mut arguments = arguments.clone();
-                arguments.insert("max_bytes".into(), json!(inner));
-                daemon_value_in("review.hunks", arguments, &[])
-            })
+            let old = deep_diff_forge_daemon::views::fit_emitted(
+                max,
+                2,
+                deep_diff_forge_daemon::views::MIN_MAX_BYTES,
+                before,
+                |inner| {
+                    let mut arguments = arguments.clone();
+                    arguments.insert("max_bytes".into(), json!(inner));
+                    daemon_value_in("review.hunks", arguments, &[])
+                },
+            )
             .unwrap();
             let lines = served(
                 &[("review_hunks", json!({"patch": patch, "max_bytes": max}))],
@@ -3347,5 +3372,166 @@ mod tests {
         .unwrap();
         assert!(emitted(&over) > MCP_MIN_BYTES, "{}", emitted(&over));
         assert_eq!(over["structuredContent"]["over_budget"], true);
+    }
+
+    /// Register KI-276, round 2 (VIEWS-CL-1): over MCP `over_budget` is present if and only if
+    /// the tool result as written, both copies, is larger than `max_bytes`. The reviewer's grid:
+    /// a hunk of an ASCII line and a line of bidi characters, 4,232 cases from 4,096 to 16,384
+    /// bytes. Before, the daemon's mark from a smaller inner budget was kept: 164 results within
+    /// `max_bytes` were marked.
+    #[test]
+    fn a_view_result_is_marked_if_and_only_if_it_is_over() {
+        let mut cases = 0;
+        for max_bytes in [4096_usize, 6144, 8192, 12_288, 16_384] {
+            for ascii in (500..max_bytes / 2).step_by(40) {
+                for bidi in [40, 60, 80, 100, 130, 160, 200, 260] {
+                    let patch = format!(
+                        "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1,3 @@\n+{}\n+{}\n c\n",
+                        "x".repeat(ascii),
+                        "\u{202e}".repeat(bidi)
+                    );
+                    let result = call_tool(
+                        json!({"name": "review_hunks", "arguments": {"patch": patch, "max_bytes": max_bytes}}),
+                        &[],
+                    )
+                    .unwrap();
+                    let page = &result["structuredContent"];
+                    let marked = page.get("over_budget").is_some();
+                    let bare = structured(unmarked(page));
+                    assert_eq!(
+                        marked,
+                        emitted(&bare) > max_bytes,
+                        "ascii {ascii} bidi {bidi} at {max_bytes}: {} bytes",
+                        emitted(&bare)
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 4232);
+    }
+
+    /// Register KI-276, round 2 (VIEWS-A-M2): below the request floor a view result is fitted by
+    /// whole steps. Astra's repository: seven staged lines of 18 `x`s; `review_change` view hunks
+    /// at 2,048 bytes returns the two lines that fit, unmarked, with a cursor to the third (before:
+    /// three lines, 2,196 bytes, marked).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn below_the_request_floor_a_result_is_fitted_by_whole_steps() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("mcp-steps");
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        std::fs::write(
+            root.join("test.txt"),
+            format!("{}\n", "x".repeat(18)).repeat(7),
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        let allowed = vec![root.clone()];
+        let at = |max_bytes: usize, cursor: Option<&str>| {
+            let mut arguments = json!({"repo": root.to_str().unwrap(), "selection": "staged", "view": "hunks", "max_bytes": max_bytes});
+            if let Some(cursor) = cursor {
+                arguments["cursor"] = json!(cursor);
+            }
+            call_tool(
+                json!({"name": "review_change", "arguments": arguments}),
+                &allowed,
+            )
+            .unwrap()
+        };
+        let result = at(MCP_MIN_BYTES, None);
+        assert_eq!(result["isError"], false, "{result}");
+        let page = &result["structuredContent"];
+        assert!(emitted(&result) <= MCP_MIN_BYTES, "{}", emitted(&result));
+        assert!(page.get("over_budget").is_none(), "{page}");
+        let lines = page["hunks"][0]["lines"].as_array().unwrap().len();
+        let next = page["next_cursor"].as_str().unwrap().to_owned();
+        // The most steps that fit: one more line would not.
+        let more = at(MCP_MAX_BYTES, None);
+        let mut bigger = more["structuredContent"].clone();
+        bigger["hunks"][0]["lines"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(lines + 1);
+        bigger["hunks"][0]["complete"] = json!(false);
+        bigger["next_cursor"] = json!(next.clone());
+        bigger["remaining_hunks"] = page["remaining_hunks"].clone();
+        assert!(
+            emitted(&structured(bigger)) > MCP_MIN_BYTES,
+            "{lines} lines; one more fitted"
+        );
+        // Every line once along the chain.
+        let (mut seen, mut cursor) = (lines, Some(next));
+        while let Some(at_cursor) = cursor {
+            let result = at(MCP_MIN_BYTES, Some(&at_cursor));
+            let page = &result["structuredContent"];
+            seen += page["hunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["lines"].as_array().unwrap().len())
+                .sum::<usize>();
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(seen, 7);
+    }
+
+    /// Round 2: the same seven lines given as a patch: at every budget from 2,048 up, the result
+    /// fits unless it holds one step alone, and one more line would not have fitted.
+    #[test]
+    fn a_view_result_holds_the_most_lines_that_fit() {
+        let patch = format!(
+            "--- /dev/null\n+++ b/test.txt\n@@ -0,0 +1,7 @@\n{}",
+            format!("+{}\n", "x".repeat(18)).repeat(7)
+        );
+        for max_bytes in (MCP_MIN_BYTES..2600).step_by(8) {
+            let call = |max_bytes: usize| {
+                call_tool(
+                    json!({"name": "review_hunks", "arguments": {"patch": patch, "max_bytes": max_bytes}}),
+                    &[],
+                )
+                .unwrap()
+            };
+            let result = call(max_bytes);
+            let page = &result["structuredContent"];
+            let lines = page["hunks"][0]["lines"].as_array().unwrap().len();
+            assert!(
+                emitted(&result) <= max_bytes || lines == 1,
+                "{lines} lines at {max_bytes}"
+            );
+            if lines < 7 {
+                let mut bigger = call(MCP_MAX_BYTES)["structuredContent"].clone();
+                bigger["hunks"][0]["lines"]
+                    .as_array_mut()
+                    .unwrap()
+                    .truncate(lines + 1);
+                bigger["hunks"][0]["complete"] = json!(lines + 1 == 7);
+                bigger["next_cursor"] = page["next_cursor"].clone();
+                bigger["remaining_hunks"] = page["remaining_hunks"].clone();
+                assert!(
+                    emitted(&structured(bigger)) > max_bytes,
+                    "{lines} lines at {max_bytes}: one more fitted"
+                );
+            }
+        }
     }
 }

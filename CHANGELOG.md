@@ -671,13 +671,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   answered:** an answer line over 65 MiB is error 8 (no such answer was measured on 0.11.1; the
   bound is the one every request line already has).
 - **A view page over its budget says so** (register KI-276): `deep-diff-forge.review-outline.v0`
-  and `deep-diff-forge.review-hunks.v0` carry `over_budget: true` when the page as emitted is
-  over `max_bytes`, which happens only when its one item (a file entry with a long path, one long
-  line) is alone larger than the budget: the item is returned alone, the page is complete for
-  it, and `next_cursor` continues after it. The member is absent on every page within the budget
-  (the 0.10.0 transcript's pages are unchanged). On MCP (`review_outline`, `review_hunks`,
-  `review_change`) it is set when the whole tool result, both copies counted, is still over
-  `max_bytes`. The tool descriptions, `commands.md` and `API_AND_IPC.md` said "the whole answer
+  and `deep-diff-forge.review-hunks.v0` carry `over_budget: true` if and only if the answer as
+  written is larger than `max_bytes`: on `review.change` with its `acquisition` member (whose
+  room the page keeps), and on MCP the whole tool result with both copies (the daemon's own mark,
+  made against a smaller inner budget, is dropped). A page is over its budget only when its
+  smallest step (an outline's file entry with its first hunk, or one hunk continued; one hunk's
+  header with its first line, or one line continued; with the page's own members and, over MCP,
+  both copies) is larger than the budget: it then holds that one step, and `next_cursor`
+  continues after it. Below the request floor of 1,024 bytes MCP fits a page by whole steps (the
+  most that fit, at least one; before, a page of three short lines was returned over 2,048 bytes
+  where two fitted). The member is absent on every page within the budget (the 0.10.0
+  transcript's pages are unchanged). The tool descriptions, `commands.md` and `API_AND_IPC.md` said "the whole answer
   fits max_bytes" with no exception. **Changed behaviour (reports differently):** such a page has
   one member more; 0.11.1 returned the same page unmarked (an outline of a 3,008-byte path at
   `--max-bytes 1024` printed 3,624 bytes).

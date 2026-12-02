@@ -36,30 +36,136 @@ const SECTION_VIEW_BYTES: usize = 256;
 /// re-encodes an answer (MCP's escaped text copy, the CLI's pretty print) keeps the bound on
 /// what it writes (bug hunt 2026-10-28, H2-06 and H5-02). Each retry shrinks the inner budget
 /// in proportion to the overshoot and by at least a quarter, at most [`FIT_ATTEMPTS`] times
-/// (a `review.change` retry re-reads Git); at [`MIN_MAX_BYTES`], or after the last attempt,
-/// the answer is returned as it is, the case of a single line larger than the page.
+/// (a `review.change` retry re-reads Git), down to [`MIN_MAX_BYTES`]. A caller that may page
+/// below it (`least`, at most [`STEP_FLOOR`], with a view of [`Bounds::least`] that low) then
+/// fits by whole steps: it halves between `least` and the smallest budget tried for the largest
+/// one whose answer fits, and returns the answer at `least`, its first step alone, when none
+/// does (register KI-276, round 2: before, the adapter stopped at [`MIN_MAX_BYTES`] and returned
+/// a page of three short lines where two would have fitted). Such a caller's first answer that
+/// fits, when it has more to give, is grown ([`grow`]) to the largest one found that still fits.
+/// A caller with `least` at [`MIN_MAX_BYTES`] gets the answers as released.
 ///
 /// # Errors
 /// Whatever `view` returns.
 pub fn fit_emitted<E>(
     max_bytes: usize,
     copies: usize,
+    least: usize,
     emitted: impl Fn(&Value) -> usize,
     mut view: impl FnMut(usize) -> Result<Value, E>,
 ) -> Result<Value, E> {
+    let fits = |answer: &Value| emitted(answer) <= max_bytes;
     let start = max_bytes / copies.max(1);
     let mut inner = start.clamp(MIN_MAX_BYTES, max_bytes.max(MIN_MAX_BYTES));
-    for _ in 1..FIT_ATTEMPTS {
+    let mut over = (inner, None);
+    for _ in 0..FIT_ATTEMPTS {
         let answer = view(inner)?;
         let size = emitted(&answer);
-        if size <= max_bytes || inner == MIN_MAX_BYTES {
-            return Ok(answer);
+        if size <= max_bytes {
+            if least >= MIN_MAX_BYTES || answer["next_cursor"].is_null() {
+                return Ok(answer);
+            }
+            return grow(
+                max_bytes,
+                (inner, answer, size),
+                over.1.map(|_| over.0),
+                &emitted,
+                &mut view,
+            );
+        }
+        over = (inner, Some(answer));
+        if inner == MIN_MAX_BYTES {
+            break;
         }
         let proportional = inner.saturating_mul(max_bytes) / size;
         inner = proportional.min(inner - inner / 4).max(MIN_MAX_BYTES);
     }
-    // The last attempt's answer is returned as it is.
-    view(inner)
+    let (high, answer) = over;
+    let Some(answer) = answer else {
+        return view(high);
+    };
+    if least >= high || least >= MIN_MAX_BYTES {
+        return Ok(answer);
+    }
+    let first = view(least)?;
+    if !fits(&first) {
+        return Ok(first);
+    }
+    let (mut low, mut high, mut best) = (least, high, first);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        let answer = view(mid)?;
+        if fits(&answer) {
+            low = mid;
+            best = answer;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(best)
+}
+
+/// [`fit_emitted`] after an answer that fits and has more to give, for a caller that fits by
+/// whole steps: at most [`GROW_ATTEMPTS`] views more, the first at the budget in proportion to the
+/// room left and then halving towards the smallest budget known over (`over`, or `max_bytes`),
+/// keeping the largest answer that fits. The view keeps back room for its envelope, so the
+/// first answer that fits can hold fewer steps than the result's budget allows (register KI-276,
+/// round 2: Astra's two lines that fitted were returned as one).
+fn grow<E>(
+    max_bytes: usize,
+    fitted: (usize, Value, usize),
+    over: Option<usize>,
+    emitted: &impl Fn(&Value) -> usize,
+    view: &mut impl FnMut(usize) -> Result<Value, E>,
+) -> Result<Value, E> {
+    let (mut low, mut best, size) = fitted;
+    let mut high = over.unwrap_or(max_bytes.min(MAX_MAX_BYTES) + 1);
+    let mut guess = Some(low.saturating_mul(max_bytes) / size.max(1));
+    for _ in 0..GROW_ATTEMPTS {
+        if high - low <= 1 || best["next_cursor"].is_null() {
+            break;
+        }
+        let mid = guess
+            .take()
+            .filter(|g| *g > low && *g < high)
+            .unwrap_or(low + (high - low) / 2);
+        let answer = view(mid)?;
+        if emitted(&answer) <= max_bytes {
+            low = mid;
+            best = answer;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(best)
+}
+
+/// How many views [`grow`] runs at most.
+pub const GROW_ATTEMPTS: usize = 4;
+
+/// The smallest inner budget a caller in this process may page a view at ([`Bounds::least`]):
+/// the bytes kept back for a page's envelope, so that a page at it holds its first step alone
+/// (one outline entry with its first hunk, one hunk continued, one hunk's header with its first
+/// line, or one line continued).
+pub const STEP_FLOOR: usize = ENVELOPE_BYTES;
+
+/// How a caller pages a view: the smallest `max_bytes` it accepts, and the bytes of the members
+/// it adds to the page after (`review.change`'s `acquisition`), kept out of the page's room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// The smallest `max_bytes` accepted: [`MIN_MAX_BYTES`] for a request, down to
+    /// [`STEP_FLOOR`] for an in-process caller that fits a page by whole steps.
+    pub least: usize,
+    /// The bytes the caller adds to the page as written.
+    pub reserve: usize,
+}
+
+impl Bounds {
+    /// A request's bounds: the documented range, nothing added.
+    pub const REQUEST: Self = Self {
+        least: MIN_MAX_BYTES,
+        reserve: 0,
+    };
 }
 
 /// How many times [`fit_emitted`] runs a view at most.
@@ -592,12 +698,17 @@ pub fn outline_cursor(review: &SealedReview, item: usize, inner: usize) -> Strin
     cursor(review.seal(), &binding, item, inner)
 }
 
-/// `over_budget: true` on `answer` when, as emitted, it is over `max_bytes`: a page makes
-/// progress, so one whose first item (a file entry with a long path, one line) alone is larger
-/// than the budget holds that item alone, over the budget. The member says so; it is absent on
-/// every page within the budget. The page is complete for that item and `next_cursor` continues
-/// after it. Before (register KI-276), nothing in such a page marked it.
-fn mark_over_budget(answer: &mut Value, max_bytes: usize) {
+/// `over_budget: true` on `answer` if and only if `answer` without it, as emitted, is larger
+/// than `max_bytes`; any mark it carried is dropped first. A page makes progress, so one whose
+/// smallest step (one outline entry with its first hunk or one hunk continued; one hunk's header
+/// with its first line or one line continued; with the page's own members) is larger than the
+/// budget holds that step alone, over the budget, and `next_cursor` continues after it. A caller
+/// that adds members to a page (`review.change`'s `acquisition`) marks the final answer with it.
+/// Before (register KI-276), nothing in such a page marked it.
+pub fn mark_over_budget(answer: &mut Value, max_bytes: usize) {
+    if let Some(members) = answer.as_object_mut() {
+        members.remove("over_budget");
+    }
     if size(answer) > max_bytes {
         answer["over_budget"] = json!(true);
     }
@@ -611,11 +722,12 @@ fn mark_over_budget(answer: &mut Value, max_bytes: usize) {
 /// in another engine's listing lists one item twice and another never.
 fn resume(
     page: &Page,
+    least: usize,
     seal: &InputSeal,
     binding: &Binding,
     inner_len: impl Fn(usize) -> Option<usize>,
 ) -> Result<(usize, usize), ViewError> {
-    if !(MIN_MAX_BYTES..=MAX_MAX_BYTES).contains(&page.max_bytes) {
+    if !(least.max(STEP_FLOOR)..=MAX_MAX_BYTES).contains(&page.max_bytes) {
         return Err(ViewError::Budget(page.max_bytes));
     }
     let Some(text) = page.cursor.as_deref() else {
@@ -669,11 +781,24 @@ fn position(text: &str) -> Option<usize> {
 /// # Errors
 /// [`ViewError::Budget`] or [`ViewError::Cursor`] for a bad page request.
 pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
+    outline_within(review, page, Bounds::REQUEST)
+}
+
+/// [`outline`] within `bounds`: a smaller `max_bytes` for an in-process caller that fits by whole
+/// steps, and room kept for members the caller adds.
+///
+/// # Errors
+/// [`ViewError::Budget`] or [`ViewError::Cursor`] for a bad page request.
+pub fn outline_within(
+    review: &SealedReview,
+    page: &Page,
+    bounds: Bounds,
+) -> Result<Value, ViewError> {
     let (files, seal) = (review.files(), review.seal());
     let scans = Scans::of(files);
     let order = risk_order(&scans);
     let binding = outline_binding(files, &order);
-    let (start_file, start_hunk) = resume(page, seal, &binding, |item| {
+    let (start_file, start_hunk) = resume(page, bounds.least, seal, &binding, |item| {
         order
             .get(item)
             .map(|(index, _, _)| files[*index].patch_twin.hunks.len())
@@ -685,7 +810,9 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
         .flat_map(|f| &f.patch_twin.hunks)
         .map(line_counts)
         .fold((0, 0), |(a, d), (x, y)| (a + x, d + y));
-    let mut budget = page.max_bytes - ENVELOPE_BYTES;
+    let mut budget = page
+        .max_bytes
+        .saturating_sub(ENVELOPE_BYTES + bounds.reserve);
     let mut entries: Vec<Value> = Vec::new();
     let mut next = None;
     'files: for (position, (index, score, signals)) in order.iter().enumerate().skip(start_file) {
@@ -747,7 +874,7 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
         "files_listed": listed,
         "next_cursor": next,
     });
-    mark_over_budget(&mut answer, page.max_bytes);
+    mark_over_budget(&mut answer, page.max_bytes.saturating_sub(bounds.reserve));
     Ok(answer)
 }
 
@@ -763,7 +890,20 @@ pub fn hunks(
     selection: &Selection,
     page: &Page,
 ) -> Result<Value, ViewError> {
-    hunks_with(review, &Scans::of(review.files()), selection, page)
+    hunks_within(review, selection, page, Bounds::REQUEST)
+}
+
+/// [`hunks`] within `bounds` (see [`outline_within`]).
+///
+/// # Errors
+/// [`ViewError`] for a bad page request, an unknown address or an unknown path.
+pub fn hunks_within(
+    review: &SealedReview,
+    selection: &Selection,
+    page: &Page,
+    bounds: Bounds,
+) -> Result<Value, ViewError> {
+    hunks_with(review, &Scans::of(review.files()), selection, page, bounds)
 }
 
 /// [`hunks`], with the scans it makes left for the caller to see (a test looks at which files
@@ -773,6 +913,7 @@ fn hunks_with(
     scans: &Scans,
     selection: &Selection,
     page: &Page,
+    bounds: Bounds,
 ) -> Result<Value, ViewError> {
     let (files, seal) = (review.files(), review.seal());
     let (units, key) = select(scans, selection)?;
@@ -780,13 +921,15 @@ fn hunks_with(
     // Only the listing of every hunk scans every file (for the order): then the labels are
     // those scans'. A selection scans what it shows.
     let whole = matches!(selection, Selection::All);
-    let (start_unit, start_line) = resume(page, seal, &binding, |item| {
+    let (start_unit, start_line) = resume(page, bounds.least, seal, &binding, |item| {
         units
             .get(item)
             .map(|&(f, h)| files[f].patch_twin.hunks[h].lines.len())
     })?;
     let (input_sha256, tool) = seal_members(seal);
-    let mut budget = page.max_bytes - ENVELOPE_BYTES;
+    let mut budget = page
+        .max_bytes
+        .saturating_sub(ENVELOPE_BYTES + bounds.reserve);
     let mut out = Vec::new();
     let mut next = None;
     for (position, &(f, h)) in units.iter().enumerate().skip(start_unit) {
@@ -842,7 +985,7 @@ fn hunks_with(
         "remaining_hunks": remaining,
         "next_cursor": next,
     });
-    mark_over_budget(&mut answer, page.max_bytes);
+    mark_over_budget(&mut answer, page.max_bytes.saturating_sub(bounds.reserve));
     Ok(answer)
 }
 
@@ -1361,13 +1504,21 @@ mod tests {
             ),
         ] {
             let scans = Scans::of(files);
-            let answer = hunks_with(&r, &scans, &selection, &Page::default()).unwrap();
+            let answer =
+                hunks_with(&r, &scans, &selection, &Page::default(), Bounds::REQUEST).unwrap();
             assert_eq!(labels(&answer), expected, "{selection:?}");
             assert_eq!(scanned(&scans), [false, false], "{selection:?}");
         }
         // every hunk, in risk order: each file is scanned, once, and the labels are the same
         let scans = Scans::of(files);
-        let all = hunks_with(&r, &scans, &Selection::All, &Page::default()).unwrap();
+        let all = hunks_with(
+            &r,
+            &scans,
+            &Selection::All,
+            &Page::default(),
+            Bounds::REQUEST,
+        )
+        .unwrap();
         assert_eq!(scanned(&scans), [true, true]);
         let mut seen = labels(&all);
         seen.sort_by_key(Value::to_string);
@@ -2127,23 +2278,29 @@ mod tests {
             Ok(json!(inner))
         };
         let twice = |v: &Value| usize::try_from(v.as_u64().unwrap()).unwrap() * 2;
-        let fitted = fit_emitted(10_000, 1, twice, doubled).unwrap();
+        let fitted = fit_emitted(10_000, 1, MIN_MAX_BYTES, twice, doubled).unwrap();
         assert!(twice(&fitted) <= 10_000, "{fitted}");
         assert_eq!(calls.borrow()[0], 10_000);
         assert_eq!(calls.borrow().len(), 2, "{:?}", calls.borrow());
         // Exactly at the budget is a fit.
         calls.borrow_mut().clear();
-        assert_eq!(fit_emitted(4000, 2, twice, doubled).unwrap(), 2000);
+        assert_eq!(
+            fit_emitted(4000, 2, MIN_MAX_BYTES, twice, doubled).unwrap(),
+            2000
+        );
         assert_eq!(*calls.borrow(), [2000]);
         // Never below the minimum: an answer that cannot fit is returned at MIN_MAX_BYTES.
         let huge = |_: &Value| usize::MAX;
         calls.borrow_mut().clear();
-        assert_eq!(fit_emitted(4096, 1, huge, doubled).unwrap(), MIN_MAX_BYTES);
+        assert_eq!(
+            fit_emitted(4096, 1, MIN_MAX_BYTES, huge, doubled).unwrap(),
+            MIN_MAX_BYTES
+        );
         assert_eq!(*calls.borrow(), [4096, MIN_MAX_BYTES]);
         // At most FIT_ATTEMPTS views, even when each shrink is the minimum quarter.
         let over = |_: &Value| MAX_MAX_BYTES;
         calls.borrow_mut().clear();
-        let _ = fit_emitted(MAX_MAX_BYTES - 1, 1, over, doubled);
+        let _ = fit_emitted(MAX_MAX_BYTES - 1, 1, MIN_MAX_BYTES, over, doubled);
         assert_eq!(calls.borrow().len(), FIT_ATTEMPTS);
         // A small overshoot still shrinks by a quarter each time, not by a byte.
         let seen = calls.borrow().clone();
@@ -2151,7 +2308,10 @@ mod tests {
             assert_eq!(pair[1], pair[0] - pair[0] / 4, "{seen:?}");
         }
         let failing = |_: usize| -> Result<Value, &str> { Err("refused") };
-        assert_eq!(fit_emitted(4096, 1, twice, failing), Err("refused"));
+        assert_eq!(
+            fit_emitted(4096, 1, MIN_MAX_BYTES, twice, failing),
+            Err("refused")
+        );
     }
 
     #[test]

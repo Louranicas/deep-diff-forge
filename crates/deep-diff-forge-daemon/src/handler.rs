@@ -224,6 +224,8 @@ pub struct Engine {
     write_limit: std::time::Duration,
     /// How a parse failure is worded in the protocol-2 methods' errors.
     wording: Wording,
+    /// The smallest `max_bytes` a view accepts ([`crate::views::Bounds::least`]).
+    view_least: usize,
 }
 
 /// How an error worded from a [`deep_diff_forge_patch::PatchParseError`] reads: as released (the
@@ -282,6 +284,7 @@ impl Engine {
             log_format: crate::log::LogFormat::Text,
             write_limit: crate::serve::RESPONSE_WRITE_LIMIT,
             wording: Wording::Released,
+            view_least: crate::views::MIN_MAX_BYTES,
         }
     }
 
@@ -302,6 +305,16 @@ impl Engine {
     #[must_use]
     pub const fn without_input_in_errors(mut self) -> Self {
         self.wording = Wording::WithoutInput;
+        self
+    }
+
+    /// Let a view page at any `max_bytes` from [`crate::views::STEP_FLOOR`] (a page at it holds
+    /// its first step alone), for an in-process caller that fits a page by whole steps (MCP's,
+    /// whose answer carries the page twice). A socket or `rpc` engine keeps the documented
+    /// range from [`crate::views::MIN_MAX_BYTES`].
+    #[must_use]
+    pub const fn paging_by_steps(mut self) -> Self {
+        self.view_least = crate::views::STEP_FLOOR;
         self
     }
 
@@ -707,12 +720,9 @@ pub fn dispatch(request: &Request, engine: &Engine) -> Result<Value, RpcError> {
             crate::pages::page(&sealed(request, wording)?, &page)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))
         }
-        "review.change" => review_change(&request.params, &engine.allowed_repos, wording),
-        "review.outline" => {
-            let page = page_param(&request.params, crate::views::MIN_MAX_BYTES)?;
-            crate::views::outline(&sealed(request, wording)?, &page).map_err(|e| view_error(&e))
-        }
-        "review.hunks" => review_hunks(request, wording),
+        "review.change" => change_request(&request.params, engine, wording),
+        "review.outline" => review_outline(request, wording, engine.view_least),
+        "review.hunks" => review_hunks(request, wording, engine.view_least),
         "session.open" => session_open(request, engine),
         "session.snapshot" => {
             let id = str_param(&request.params, "session")?;
@@ -812,11 +822,26 @@ fn sealed(
     Ok(review)
 }
 
+/// `review.change` on `engine`: its allowed roots and the smallest `max_bytes` its views take.
+fn change_request(params: &Value, engine: &Engine, wording: Wording) -> Result<Value, RpcError> {
+    review_change_within(params, &engine.allowed_repos, wording, engine.view_least)
+}
+
+/// `review.outline`: the outline of the sealed patch, one page.
+fn review_outline(request: &Request, wording: Wording, least: usize) -> Result<Value, RpcError> {
+    let page = page_param(&request.params, least)?;
+    let bounds = crate::views::Bounds { least, reserve: 0 };
+    crate::views::outline_within(&sealed(request, wording)?, &page, bounds)
+        .map_err(|e| view_error(&e))
+}
+
 /// `review.hunks`: the chosen hunks of the sealed patch, one page.
-fn review_hunks(request: &Request, wording: Wording) -> Result<Value, RpcError> {
+fn review_hunks(request: &Request, wording: Wording, least: usize) -> Result<Value, RpcError> {
     let selection = selection_param(&request.params)?;
-    let page = page_param(&request.params, crate::views::MIN_MAX_BYTES)?;
-    crate::views::hunks(&sealed(request, wording)?, &selection, &page).map_err(|e| view_error(&e))
+    let page = page_param(&request.params, least)?;
+    let bounds = crate::views::Bounds { least, reserve: 0 };
+    crate::views::hunks_within(&sealed(request, wording)?, &selection, &page, bounds)
+        .map_err(|e| view_error(&e))
 }
 
 /// `diff.compute`: the review document the CLI's `--stdin-patch --json` prints for the same patch.
@@ -949,10 +974,24 @@ const NOT_REPEATED: &str =
 /// is written by DDF (Git, for a working-tree selection, can refresh the timestamp cache of the
 /// repository's index, as a plain `git diff` does). A repository outside every allowed root is
 /// refused before Git reads content; Git finds it once, no higher than its root.
+#[cfg(test)]
 fn review_change(
     params: &Value,
     allowed: &[std::path::PathBuf],
     wording: Wording,
+) -> Result<Value, RpcError> {
+    review_change_within(params, allowed, wording, crate::views::MIN_MAX_BYTES)
+}
+
+/// [`review_change`] on an engine whose views accept `max_bytes` from `least`. A view's page
+/// keeps room for the `acquisition` member it will carry, and is marked `over_budget` on the
+/// final answer with it (register KI-276, round 2: before, the page was measured and marked
+/// without it, and an answer one byte over `max_bytes` went unmarked).
+fn review_change_within(
+    params: &Value,
+    allowed: &[std::path::PathBuf],
+    wording: Wording,
+    least: usize,
 ) -> Result<Value, RpcError> {
     let (review, acquisition) = acquire_change(params, allowed, wording)?;
     // Absent (or `null`) is the outline; a value that is not a string is refused, never read as
@@ -967,10 +1006,19 @@ fn review_change(
             )));
         }
     };
-    let page = || page_param(params, crate::views::MIN_MAX_BYTES);
+    let page = || page_param(params, least);
+    // The member as the answer writes it: `"acquisition":` and its value, and one comma.
+    let bounds = crate::views::Bounds {
+        least,
+        reserve: "\"acquisition\":,".len()
+            + deep_diff_forge_core::json_line_safe(&acquisition.to_string()).len(),
+    };
+    let paged = matches!(view, "outline" | "hunks");
     let mut answer = match view {
-        "outline" => crate::views::outline(&review, &page()?).map_err(|e| view_error(&e))?,
-        "hunks" => crate::views::hunks(&review, &selection_param(params)?, &page()?)
+        "outline" => {
+            crate::views::outline_within(&review, &page()?, bounds).map_err(|e| view_error(&e))?
+        }
+        "hunks" => crate::views::hunks_within(&review, &selection_param(params)?, &page()?, bounds)
             .map_err(|e| view_error(&e))?,
         "review" => review_document(&review)?,
         "rank" => rank_document(&review),
@@ -982,6 +1030,9 @@ fn review_change(
         }
     };
     answer["acquisition"] = acquisition;
+    if paged {
+        crate::views::mark_over_budget(&mut answer, page()?.max_bytes);
+    }
     Ok(answer)
 }
 
@@ -2737,6 +2788,106 @@ mod tests {
                 over["next_cursor"].is_null(),
                 "{method}: complete for its item"
             );
+        }
+    }
+
+    /// A repository under a fresh scratch directory, with `files` staged (`stage`) or changed in
+    /// the working tree after one commit of empty versions of them.
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn repository(
+        name: &str,
+        files: &[(&str, String)],
+        stage: bool,
+    ) -> (deep_diff_forge_testkit::Scratch, std::path::PathBuf) {
+        let scratch = deep_diff_forge_testkit::Scratch::new(name);
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            if !stage {
+                std::fs::write(&file, "").unwrap();
+                git(&["add", "-A"]);
+                git(&["commit", "-q", "--no-gpg-sign", "-m", "empty"]);
+            }
+            std::fs::write(&file, text).unwrap();
+        }
+        if stage {
+            git(&["add", "-A"]);
+        }
+        (scratch, root)
+    }
+
+    /// Register KI-276, round 2 (VIEWS-A-M1, VIEWS-CL-2): `review.change`'s page keeps room for
+    /// the `acquisition` member it carries and is marked on the final answer: `over_budget` if and
+    /// only if the answer as written is over `max_bytes`. Astra's repository (one staged file of
+    /// 2,600 `a`s: before, an answer one byte over went unmarked), at its own size and one byte
+    /// below, both views; and the reviewer's sweep (a file three 120-byte directories deep, 47
+    /// budgets from 1,024): none over and unmarked, none marked and within.
+    #[test]
+    fn a_change_is_marked_on_the_answer_it_returns() {
+        let emitted =
+            |answer: &Value| deep_diff_forge_core::json_line_safe(&answer.to_string()).len();
+        // Astra's file, under a directory whose name puts the outline over the request floor.
+        let name = format!("{0}/{0}/test.txt", "d".repeat(200));
+        let (_one, root) = repository(
+            "change-budget",
+            &[(name.as_str(), format!("{}\n", "a".repeat(2600)))],
+            true,
+        );
+        let roots = [root.clone()];
+        let change = |view: &str, selection: &str, max_bytes: usize| {
+            let params = json!({"repo": root.to_str().unwrap(), "selection": selection, "view": view, "max_bytes": max_bytes});
+            review_change(&params, &roots, Wording::Released).unwrap()
+        };
+        for view in ["outline", "hunks"] {
+            let whole = change(view, "staged", crate::views::MAX_MAX_BYTES);
+            let size = emitted(&whole);
+            assert!(whole.get("over_budget").is_none(), "{view}");
+            let at = change(view, "staged", size);
+            assert_eq!((emitted(&at), &at), (size, &whole), "{view} at {size}");
+            let below = change(view, "staged", size - 1);
+            assert_eq!(below["over_budget"], true, "{view} at {}", size - 1);
+        }
+        let deep = format!("{0}/{0}/{0}/f.rs", "d".repeat(120));
+        let (_two, root) = repository(
+            "change-sweep",
+            &[(deep.as_str(), "fn a() {}\n".to_owned())],
+            false,
+        );
+        let roots = [root.clone()];
+        for view in ["outline", "hunks"] {
+            for max_bytes in (1024..=1392).step_by(8) {
+                let params = json!({"repo": root.to_str().unwrap(), "selection": "working_tree", "view": view, "max_bytes": max_bytes});
+                let answer = review_change(&params, &roots, Wording::Released).unwrap();
+                let mut bare = answer.clone();
+                bare.as_object_mut().unwrap().remove("over_budget");
+                assert_eq!(
+                    answer.get("over_budget") == Some(&json!(true)),
+                    emitted(&bare) > max_bytes,
+                    "{view} at {max_bytes}: {} bytes",
+                    emitted(&bare)
+                );
+            }
         }
     }
 }
