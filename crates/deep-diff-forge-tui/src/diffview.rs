@@ -480,7 +480,8 @@ pub(crate) fn draw_rows(rows: Vec<Line<'static>>, area: Rect, buf: &mut Buffer) 
 }
 
 /// The cells [`draw_rows`] writes for `rows`, `width` cells wide: of each row, for each of
-/// `ranges`, the symbols of the cells in that range, joined.
+/// `ranges`, the symbols of the cells in that range, joined, each column read once (a wide
+/// grapheme stands for the cells it covers, as the probe's frame serializer reads them).
 fn drawn_cells(
     rows: Vec<Line<'static>>,
     width: usize,
@@ -496,14 +497,28 @@ fn drawn_cells(
         .map(|range| {
             (0..h)
                 .map(|y| {
-                    (range.start..range.end.min(usize::from(w)))
-                        .filter_map(|x| u16::try_from(x).ok())
-                        .map(|x| buf[(x, y)].symbol())
-                        .collect()
+                    let mut row = String::new();
+                    let mut x = range.start;
+                    while let Some(at) = u16::try_from(x).ok().filter(|&at| x < range.end && at < w)
+                    {
+                        let symbol = buf[(at, y)].symbol();
+                        row.push_str(symbol);
+                        // The cells a wide grapheme covers are its own: each column is read
+                        // once (lane TUI, TUI-04d row 1: a two-cell space separator was read
+                        // as itself and the blank it covers, three blanks for two columns).
+                        x += columns_of(symbol);
+                    }
+                    row
                 })
                 .collect()
         })
         .collect()
+}
+
+/// The columns a drawn grapheme takes: its cells, at least one (the cells after the first are
+/// covered by it).
+fn columns_of(symbol: &str) -> usize {
+    cell_width(symbol).max(1)
 }
 
 /// Whether two sides' drawn text cells read the same, row for row: equal symbols, a row missing
@@ -2656,7 +2671,7 @@ mod tests {
         marker_at: usize,
         text: Range<usize>,
         cell: Option<(usize, usize)>,
-    ) -> Vec<String> {
+    ) -> Vec<Vec<String>> {
         let mut rows = Vec::new();
         let mut inside = false;
         // The file's header row (its bar, then the name) and the rule under it come first.
@@ -2672,9 +2687,60 @@ mod tests {
                 _ if inside => break,
                 _ => continue,
             }
-            rows.push(cells[text.start.min(cells.len())..text.end.min(cells.len())].concat());
+            rows.push(cells[text.start.min(cells.len())..text.end.min(cells.len())].to_vec());
         }
+        rows
+    }
+
+    /// A frame's text cells as the judgement joins them: each row's symbols, a wide grapheme's
+    /// covered cells skipped, then as [`normal_cells`].
+    fn joined(rows: &[Vec<String>]) -> Vec<String> {
+        let rows: Vec<String> = rows
+            .iter()
+            .map(|cells| {
+                let mut row = String::new();
+                let mut x = 0;
+                while let Some(symbol) = cells.get(x) {
+                    row.push_str(symbol);
+                    x += cell_width(symbol).max(1);
+                }
+                row
+            })
+            .collect();
         normal_cells(&rows)
+    }
+
+    /// What a reader sees in each physical column of a frame's text cells, computed from the
+    /// columns and not from joined text (lane TUI, TUI-04d row 1): a grapheme of blanks (spaces
+    /// and space separators) is a blank in every column it takes; any other grapheme stands in
+    /// its first column and leaves its other columns empty. Trailing blank columns and trailing
+    /// empty rows are dropped.
+    fn columns(rows: &[Vec<String>]) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = rows
+            .iter()
+            .map(|cells| {
+                let mut row = Vec::new();
+                let mut x = 0;
+                while let Some(symbol) = cells.get(x) {
+                    let width = cell_width(symbol).max(1);
+                    if symbol.chars().all(char::is_whitespace) {
+                        row.extend(std::iter::repeat_n(" ".to_string(), width));
+                    } else {
+                        row.push(symbol.clone());
+                        row.extend(std::iter::repeat_n(String::new(), width - 1));
+                    }
+                    x += width;
+                }
+                while row.last().is_some_and(|c| c == " ") {
+                    row.pop();
+                }
+                row
+            })
+            .collect();
+        while out.last().is_some_and(Vec::is_empty) {
+            out.pop();
+        }
+        out
     }
 
     /// The pair's text cells as the judgement draws them (its rows built and drawn by the pane's
@@ -2685,7 +2751,7 @@ mod tests {
         lang: Language,
         palette: &Palette,
         options: RowOptions,
-    ) -> (Vec<Vec<String>>, [Vec<String>; 2], usize) {
+    ) -> (Cells, [Cells; 2], usize) {
         let width = options.width;
         if options.side {
             let col = options.col();
@@ -2737,11 +2803,33 @@ mod tests {
         }
     }
 
+    /// A frame's or the judgement's text cells: per row, per column.
+    type Cells = Vec<Vec<String>>;
+
+    /// The sweep's payload classes: a name, the unit repeated, the unit changed once.
+    const DRAWN_CLASSES: [(&str, &str, &str); 15] = [
+        ("ascii", "a", "b"),
+        ("two-cell", "界", "国"),
+        ("combining", "e\u{301}", "o\u{301}"),
+        ("tab", "\t", "    "),
+        ("standalone mark before a letter", "\u{301}X", "\u{300}X"),
+        ("marks only", "\u{301}", "\u{300}"),
+        ("zero-width joiner", "a", "a\u{200d}"),
+        ("zero-width space", "a", "\u{200b}a"),
+        ("variation selector", "\u{2764}", "\u{2764}\u{fe0f}"),
+        ("three-cell", "\u{17d8}", "界"),
+        ("attached mark (control)", "e\u{301}", "e\u{300}"),
+        ("two-cell space against two spaces", "\u{3000}X", "  X"),
+        ("two-cell space against three spaces", "\u{3000}X", "   X"),
+        ("one-cell space against a space", "\u{a0}X", " X"),
+        ("one-cell space against two spaces", "\u{a0}X", "  X"),
+    ];
+
     /// One member of the drawn-cells sweep, in its four modes, on frames ratatui paints:
     /// - the judgement's cells (the pair's rows built and drawn by the functions the pane uses)
     ///   equal the frame's cells of those rows;
     /// - the look-alike note is in the document exactly when the frame draws the same text cells
-    ///   for the pair (none of the payloads here holds a space separator, and none of the lines
+    ///   in every column for the pair, read column by column ([`columns`]; none of the lines
     ///   carries another note), and then it reads whole inside the pane (both sides, side by
     ///   side);
     /// - where the quick "no" answers, the frame's cells differ.
@@ -2803,10 +2891,12 @@ mod tests {
                 let judged: Vec<Vec<String>> =
                     judged.iter().map(|rows| normal_cells(rows)).collect();
                 assert_eq!(
-                    judged, drawn,
+                    judged,
+                    drawn.iter().map(|rows| joined(rows)).collect::<Vec<_>>(),
                     "{what}: the judgement's cells are not the frame's"
                 );
-                let same = drawn[0] == drawn[1];
+                // The expectation, from the frame's columns.
+                let same = columns(&drawn[0]) == columns(&drawn[1]);
                 // The note in the frame (wrapped over rows, read whole again): on a side for
                 // `noted`, on both for `readable`.
                 let (left, right) = if side {
@@ -2848,27 +2938,17 @@ mod tests {
     /// characters, an attached combining mark, a tab (against the spaces it is shown as), a
     /// standalone combining mark before a letter, marks only, a zero-width joiner, a zero-width
     /// space, a variation selector, a three-cell grapheme, and the control of an attached mark
-    /// changed (`e`+U+0301 against `e`+U+0300: different cells, no note); the change at the
-    /// first, a middle and the last unit. Members named first: Astra's live cases of reports 3
-    /// and 4. Each case names itself in its failure.
+    /// changed (`e`+U+0301 against `e`+U+0300: different cells, no note), and space separators
+    /// of one and two cells against ASCII spaces, as wide and one wider (TUI-04d row 1); the
+    /// change at the first, a middle and the last unit. The expectation is computed from the
+    /// frame's columns ([`columns`]). Members named first: Astra's live cases of reports 3 and 4.
+    /// Each case names itself in its failure.
     #[test]
     fn the_look_alike_note_follows_the_drawn_cells_in_every_mode() {
         let widths: Vec<u16> = (40..=50).chain([60, 100, 160]).collect();
         let panes: Vec<(u16, usize)> = widths.iter().map(|&c| (c, pane_width(c))).collect();
         let width_of = |cols: u16| panes.iter().find(|(c, _)| *c == cols).unwrap().1;
-        let classes: [(&str, &str, &str); 11] = [
-            ("ascii", "a", "b"),
-            ("two-cell", "界", "国"),
-            ("combining", "e\u{301}", "o\u{301}"),
-            ("tab", "\t", "    "),
-            ("standalone mark before a letter", "\u{301}X", "\u{300}X"),
-            ("marks only", "\u{301}", "\u{300}"),
-            ("zero-width joiner", "a", "a\u{200d}"),
-            ("zero-width space", "a", "\u{200b}a"),
-            ("variation selector", "\u{2764}", "\u{2764}\u{fe0f}"),
-            ("three-cell", "\u{17d8}", "界"),
-            ("attached mark (control)", "e\u{301}", "e\u{300}"),
-        ];
+        let classes = DRAWN_CLASSES;
         let units = 6;
         let mut cases = 0;
         let hunk = |digits: u32, old: &str, new: &str| {
@@ -3026,6 +3106,73 @@ mod tests {
             }
         }
         judged_reset(JUDGED_BYTES);
+    }
+
+    /// Lane TUI, TUI-04d row 1 (Astra's report 5): a two-cell space separator takes two columns,
+    /// once. Removed `A`, U+3000, `X`; added `A` and two spaces then `X`: the `X` stands in the
+    /// same column on both sides and the look-alike note is there, whole on both sides; with three
+    /// spaces the `X` is one column further right and there is no note. Pinned on the frame's
+    /// coordinates, inline and side by side, wrap off and on, at 100 columns (Astra's fixtures).
+    #[test]
+    fn a_two_cell_space_takes_its_two_columns_once() {
+        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (spaces, alike) in [(2, true), (3, false)] {
+            let patch = format!(
+                "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n c0\n-A\u{3000}X\n+A{}X\n",
+                " ".repeat(spaces)
+            );
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            let width = pane_width(100);
+            for side in [false, true] {
+                for wrap in [false, true] {
+                    if app.wrap_lines() != wrap {
+                        app.handle(AppEvent::ToggleWrap);
+                    }
+                    if (app.layout() == LayoutMode::SideBySide) != side {
+                        app.handle(AppEvent::ToggleLayout);
+                    }
+                    let what = format!("{spaces} spaces, side {side}, wrap {wrap}");
+                    let frame = frame_pane(&app, 100, 30);
+                    let pane: Vec<String> = frame.iter().map(|row| row.concat()).collect();
+                    let gutter = 4;
+                    let (old, new) = if side {
+                        let col = (width - 3) / 2;
+                        let text = gutter + 4..col;
+                        (
+                            frame_payload(&frame, "-", gutter + 2, text.clone(), Some((0, col))),
+                            frame_payload(&frame, "+", gutter + 2, text, Some((col + 3, col))),
+                        )
+                    } else {
+                        let marker_at = 1 + 2 * (gutter.max(5) + 1);
+                        let text = marker_at + 2..width;
+                        (
+                            frame_payload(&frame, "-", marker_at, text.clone(), None),
+                            frame_payload(&frame, "+", marker_at, text, None),
+                        )
+                    };
+                    let x_at = |rows: &[Vec<String>]| rows[0].iter().position(|c| c == "X");
+                    let (old_x, new_x) = (x_at(&old), x_at(&new));
+                    assert_eq!(old_x, Some(3), "{what}: {pane:#?}");
+                    assert_eq!(new_x, Some(spaces + 1), "{what}: {pane:#?}");
+                    let (left, right) = if side {
+                        (side_text(&pane, false), side_text(&pane, true))
+                    } else {
+                        let all = normal(&pane.join(" "));
+                        (all.clone(), all)
+                    };
+                    assert_eq!(
+                        left.contains(RENDERS_ALIKE) && right.contains(RENDERS_ALIKE),
+                        alike,
+                        "{what}: {pane:#?}"
+                    );
+                    assert_eq!(
+                        left.contains(RENDERS_ALIKE) || right.contains(RENDERS_ALIKE),
+                        alike,
+                        "{what}: {pane:#?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Lane TUI, TUI-04c: where no text cell is painted, wrap adds no rows: the changed line keeps
