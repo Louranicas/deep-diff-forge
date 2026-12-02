@@ -660,6 +660,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   whole); a full document is returned below the same 256 KiB as before. **Refused where 0.11.1
   answered:** an answer line over 65 MiB is error 8 (no such answer was measured on 0.11.1; the
   bound is the one every request line already has).
+- **A view page over its budget says so** (register KI-276): `deep-diff-forge.review-outline.v0`
+  and `deep-diff-forge.review-hunks.v0` carry `over_budget: true` when the page as emitted is
+  over `max_bytes`, which happens only when its one item (a file entry with a long path, one long
+  line) is alone larger than the budget: the item is returned alone, the page is complete for
+  it, and `next_cursor` continues after it. The member is absent on every page within the budget
+  (the 0.10.0 transcript's pages are unchanged). On MCP (`review_outline`, `review_hunks`,
+  `review_change`) it is set when the whole tool result, both copies counted, is still over
+  `max_bytes`. The tool descriptions, `commands.md` and `API_AND_IPC.md` said "the whole answer
+  fits max_bytes" with no exception. **Changed behaviour (reports differently):** such a page has
+  one member more; 0.11.1 returned the same page unmarked (an outline of a 3,008-byte path at
+  `--max-bytes 1024` printed 3,624 bytes).
 
 ## [0.11.1] - 2026-11-30
 

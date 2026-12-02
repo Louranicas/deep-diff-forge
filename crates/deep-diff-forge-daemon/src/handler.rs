@@ -2698,4 +2698,45 @@ mod tests {
             );
         }
     }
+
+    /// Register KI-276: a view page whose one item alone is larger than `max_bytes` (a file entry
+    /// with a 1,500-byte path in the outline; a 3,000-byte line, its hunk's only line, in the
+    /// hunks) is returned alone, over the budget, and marked `over_budget: true`; at exactly its
+    /// size the same page fits and carries no mark. Before, nothing marked such a page.
+    #[test]
+    fn a_page_over_its_budget_is_marked_and_one_at_it_is_not() {
+        let e = Engine::new();
+        let long = format!("src/{}.rs", "p".repeat(1500));
+        let patch = format!(
+            "--- /dev/null\n+++ b/{long}\n@@ -0,0 +1 @@\n+{}\n",
+            "x".repeat(3000)
+        );
+        for method in ["review.outline", "review.hunks"] {
+            let at = |max_bytes: usize| {
+                answer(&e, method, &json!({"patch": patch, "max_bytes": max_bytes})).unwrap()
+            };
+            let emitted =
+                |page: &Value| deep_diff_forge_core::json_line_safe(&page.to_string()).len();
+            let whole = at(crate::views::MAX_MAX_BYTES);
+            let size = emitted(&whole);
+            assert!(size > crate::views::MIN_MAX_BYTES, "{method}: {size}");
+            assert!(whole.get("over_budget").is_none(), "{method}");
+            let fits = at(size);
+            assert_eq!(
+                (emitted(&fits), &fits),
+                (size, &whole),
+                "{method} at {size}"
+            );
+            let over = at(size - 1);
+            assert_eq!(over["over_budget"], true, "{method} at {}", size - 1);
+            assert!(emitted(&over) > size - 1);
+            let mut unmarked = over.clone();
+            unmarked.as_object_mut().unwrap().remove("over_budget");
+            assert_eq!(unmarked, whole, "{method}: the same one item");
+            assert!(
+                over["next_cursor"].is_null(),
+                "{method}: complete for its item"
+            );
+        }
+    }
 }

@@ -549,6 +549,17 @@ pub fn outline_cursor(review: &SealedReview, item: usize, inner: usize) -> Strin
     cursor(review.seal(), &binding, item, inner)
 }
 
+/// `over_budget: true` on `answer` when, as emitted, it is over `max_bytes`: a page makes
+/// progress, so one whose first item (a file entry with a long path, one line) alone is larger
+/// than the budget holds that item alone, over the budget. The member says so; it is absent on
+/// every page within the budget. The page is complete for that item and `next_cursor` continues
+/// after it. Before (register KI-276), nothing in such a page marked it.
+fn mark_over_budget(answer: &mut Value, max_bytes: usize) {
+    if size(answer) > max_bytes {
+        answer["over_budget"] = json!(true);
+    }
+}
+
 /// The `(item, inner)` position a page starts at. A cursor must be one this patch's pages could
 /// have minted for this selection on this engine: canonical decimal positions, an `item` inside
 /// the selection, and an `inner` position that is `0` or inside that item (`inner_len(item)` is
@@ -682,7 +693,7 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
         entries.push(entry);
     }
     let listed = entries.len();
-    Ok(json!({
+    let mut answer = json!({
         "schema": "deep-diff-forge.review-outline.v0",
         "input_sha256": input_sha256,
         "tool": tool,
@@ -695,7 +706,9 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
         "files": entries,
         "files_listed": listed,
         "next_cursor": next,
-    }))
+    });
+    mark_over_budget(&mut answer, page.max_bytes);
+    Ok(answer)
 }
 
 /// `deep-diff-forge.review-hunks.v0`: the selected hunks, verbatim, each with its address, path,
@@ -783,7 +796,7 @@ fn hunks_with(
     }
     let finished = out.iter().filter(|e| e["complete"] == true).count();
     let remaining = units.len() - start_unit.min(units.len()) - finished;
-    Ok(json!({
+    let mut answer = json!({
         "schema": "deep-diff-forge.review-hunks.v0",
         "input_sha256": input_sha256,
         "tool": tool,
@@ -791,7 +804,9 @@ fn hunks_with(
         "selected_hunks": units.len(),
         "remaining_hunks": remaining,
         "next_cursor": next,
-    }))
+    });
+    mark_over_budget(&mut answer, page.max_bytes);
+    Ok(answer)
 }
 
 /// The (file, hunk) pairs a selection names, in order, and the key its cursor is bound to

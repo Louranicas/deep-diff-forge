@@ -443,7 +443,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_outline",
             "title": "Outline a patch for review",
-            "description": format!("Start here. Every file in review-risk order with its score, signals and hunks (address, line ranges, @@ heading, counts), and no line text: the deep-diff-forge.review-outline.v0 document, sealed over the patch bytes. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); pass next_cursor back as cursor for the rest. Then fetch what matters with review_hunks: the outline has no lines, and only the start anchor shows without them.{RANGES}{UNTRUSTED}"),
+            "description": format!("Start here. Every file in review-risk order with its score, signals and hunks (address, line ranges, @@ heading, counts), and no line text: the deep-diff-forge.review-outline.v0 document, sealed over the patch bytes. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); pass next_cursor back as cursor for the rest. A page whose one item (a file entry with a long path, one long line) is alone larger than the budget is returned alone, over it, and marked over_budget: true; it is complete for that item, and next_cursor continues after it. Then fetch what matters with review_hunks: the outline has no lines, and only the start anchor shows without them.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -462,7 +462,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_hunks",
             "title": "Read chosen hunks of a patch",
-            "description": format!("The chosen hunks verbatim, line by line, with each hunk's address, path, ranges and @@ heading: the deep-diff-forge.review-hunks.v0 document, sealed over the patch bytes. Choose by addresses (from review_outline) or by paths, or neither for every hunk in review-risk order. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); a long hunk continues at a line (complete: false), and next_cursor fetches the rest.{RANGES}{UNTRUSTED}"),
+            "description": format!("The chosen hunks verbatim, line by line, with each hunk's address, path, ranges and @@ heading: the deep-diff-forge.review-hunks.v0 document, sealed over the patch bytes. Choose by addresses (from review_outline) or by paths, or neither for every hunk in review-risk order. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); a long hunk continues at a line (complete: false), and next_cursor fetches the rest. A page whose one item (a file entry with a long path, one long line) is alone larger than the budget is returned alone, over it, and marked over_budget: true; it is complete for that item, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -502,7 +502,7 @@ fn view_tools() -> Vec<Value> {
         json!({
             "name": "review_change",
             "title": "Review a change straight from Git",
-            "description": format!("Read the staged change, the working tree or a commit range from a Git repository and answer with its outline (default; no lines, fetch them with view hunks), chosen hunks, or its diagnostics (view diagnostics: the deep-diff-forge.diagnostics.v0 pages diagnose_patch gives, max_bytes from {MCP_DIAGNOSTICS_MIN_BYTES}, page.next_cursor fetches the rest), sealed over the exact bytes Git returned, with an acquisition member (base, target). No patch to paste. Only repositories at or under a root the operator allowed (`deep-diff-forge mcp --allow-repo PATH`) can be read; Git is stopped after 30 s. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); next_cursor fetches the rest.{RANGES}{UNTRUSTED}"),
+            "description": format!("Read the staged change, the working tree or a commit range from a Git repository and answer with its outline (default; no lines, fetch them with view hunks), chosen hunks, or its diagnostics (view diagnostics: the deep-diff-forge.diagnostics.v0 pages diagnose_patch gives, max_bytes from {MCP_DIAGNOSTICS_MIN_BYTES}, page.next_cursor fetches the rest), sealed over the exact bytes Git returned, with an acquisition member (base, target). No patch to paste. Only repositories at or under a root the operator allowed (`deep-diff-forge mcp --allow-repo PATH`) can be read; Git is stopped after 30 s. The whole answer fits max_bytes (default {MCP_DEFAULT_BYTES}); next_cursor fetches the rest. An outline or hunks page whose one item (a file entry with a long path, one long line) is alone larger than the budget is returned alone, over it, and marked over_budget: true; it is complete for that item, and next_cursor continues after it.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -935,15 +935,36 @@ fn view_tool(
         max_bytes,
         2,
         // Measured as the line writes it: the escape lengthens every hidden character, once in
-        // `structuredContent` and again in the text copy, which holds it escaped already.
-        |value| emitted(&structured(value.clone())),
+        // `structuredContent` and again in the text copy, which holds it escaped already. The
+        // daemon's `over_budget` mark is for its own budget, half of this one: it is not counted.
+        |value| emitted(&structured(unmarked(value))),
         |inner| {
             let mut arguments = arguments.clone();
             arguments.insert("max_bytes".into(), json!(inner));
             daemon_value_in(method, arguments, allowed)
         },
     )
-    .map_or_else(|error| error, structured)
+    .map_or_else(
+        |error| error,
+        |value| {
+            // Marked when the whole result, both copies, is still over `max_bytes`: a page whose
+            // one item alone does not fit (register KI-276).
+            let mut value = unmarked(&value);
+            if emitted(&structured(value.clone())) > max_bytes {
+                value["over_budget"] = json!(true);
+            }
+            structured(value)
+        },
+    )
+}
+
+/// A view page without the daemon's `over_budget` member.
+fn unmarked(value: &Value) -> Value {
+    let mut value = value.clone();
+    if let Some(members) = value.as_object_mut() {
+        members.remove("over_budget");
+    }
+    value
 }
 
 /// `review_patch`: the daemon's `diff.compute`, limited to `paths` if given, and returned in full
@@ -3271,5 +3292,42 @@ mod tests {
                 && message.contains("over this server's 4096-byte line cap"),
             "{message}"
         );
+    }
+
+    /// Register KI-276 on MCP: a view result whose one item alone is larger than `max_bytes`,
+    /// both copies counted, is returned alone and marked `over_budget: true`; a result of exactly
+    /// `max_bytes` carries no mark, whatever the daemon's own page (at half the budget) said.
+    #[test]
+    fn a_view_result_over_its_budget_is_marked_and_one_at_it_is_not() {
+        let long = format!("src/{}.rs", "p".repeat(1500));
+        let patch = format!(
+            "--- /dev/null\n+++ b/{long}\n@@ -0,0 +1 @@\n+{}\n",
+            "x".repeat(3000)
+        );
+        for name in ["review_outline", "review_hunks"] {
+            let at = |max_bytes: usize| {
+                call_tool(
+                    json!({"name": name, "arguments": {"patch": patch, "max_bytes": max_bytes}}),
+                    &[],
+                )
+                .unwrap()
+            };
+            let whole = at(MCP_MAX_BYTES);
+            assert_eq!(whole["isError"], false, "{name}: {whole}");
+            assert!(whole["structuredContent"].get("over_budget").is_none());
+            let size = emitted(&whole);
+            assert!(size > MCP_MIN_BYTES, "{name}: {size}");
+            let fits = at(size);
+            assert_eq!((emitted(&fits), &fits), (size, &whole), "{name} at {size}");
+            let over = at(size - 1);
+            assert_eq!(over["structuredContent"]["over_budget"], true, "{name}");
+            assert!(emitted(&over) > size - 1);
+            let text: Value =
+                serde_json::from_str(over["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                text, over["structuredContent"],
+                "{name}: the text copy says it too"
+            );
+        }
     }
 }

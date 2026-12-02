@@ -183,3 +183,28 @@ fn params_are_read_as_their_schema_says() {
         serde_json::json!({"code": -32602, "message": "view must be outline, hunks, review or rank, not 5"})
     );
 }
+
+/// Register KI-276 over real stdio: a view page whose one item alone is larger than `max_bytes`
+/// is marked `over_budget: true`, and the same page at exactly its size is not.
+#[test]
+fn a_page_over_its_budget_is_marked_and_one_at_it_is_not() {
+    let long = format!("src/{}.rs", "p".repeat(1500));
+    let patch = format!(
+        "--- /dev/null\n+++ b/{long}\n@@ -0,0 +1 @@\n+{}\n",
+        "x".repeat(3000)
+    );
+    for method in ["review.outline", "review.hunks"] {
+        let request = |max_bytes: usize| serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {"patch": patch, "max_bytes": max_bytes}});
+        let whole = answers(&[], &[request(16_777_216)]).remove(0);
+        let size = whole["result"].to_string().len();
+        let got = answers(&[], &[request(size), request(size - 1)]);
+        assert_eq!(got[0], whole, "{method} at {size}");
+        assert!(whole["result"].get("over_budget").is_none(), "{method}");
+        assert_eq!(
+            got[1]["result"]["over_budget"],
+            true,
+            "{method} at {}",
+            size - 1
+        );
+    }
+}
