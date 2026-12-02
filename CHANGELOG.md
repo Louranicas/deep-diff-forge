@@ -370,9 +370,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### The review cockpit tells what the other surfaces tell (lane TUI)
 
-- **`deep-diff-forge-agent`: `grounding_of` decides by who wrote a note, not by its evidence
-  strings.** An agent's note with evidence (a `review --findings` note with at least one evidence
-  string) was `PartiallyGrounded`, and so was every engine note; now the agent's note is
+- **`deep-diff-forge-agent`, `grounding_of`: A note is classified as grounded when its recorded
+  source is the reserved engine ID and its evidence list is nonempty.** An agent's note with
+  evidence (a `review --findings` note with at least one evidence string) was `PartiallyGrounded`,
+  as was an engine note with a nonempty evidence list; now the agent's note is
   `Ungrounded` and the engine's note with evidence is `Grounded`. `PartiallyGrounded` stays in the
   enum and is produced for no note; `AnnotationStore::by_grounding` follows. The function
   classifies a note by its recorded source: the command line admits an agent's note only through
@@ -382,16 +383,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   In the cockpit the engine's notes say `grounded` in green and every agent's note `ungrounded` in
   the warning colour, also one whose agent names itself as the engine in another case, with white
   space or with look-alike letters; both said `partially_grounded` in the warning colour before.
-  The `notes` panel colours each heading the same way and indents every row of a note's body, so
-  an agent's text can no longer stand where a heading stands; an agent's body shows box-drawing
-  characters escaped, so it cannot draw a note box; and the label follows the source in a note's
-  title, before the file name.
+  The `notes` panel colours each heading the same way, indents every row of a note's body and
+  hangs every continuation row of a heading two cells in, so neither an agent's text nor a patch
+  path can stand where a heading stands; every row of an agent's note is marked with its source;
+  box-drawing and block characters (U+2500 to U+259F) in it are shown escaped; and the label
+  follows the source in a note's title, before the file name.
 - **The cockpit shows `\` notes**: `\ No newline at end of file` and `\ non-UTF-8 line, shown
   lossily` wherever the layouts print them (a context line that carries one is never folded), and
   `\ differs from its pair only in bytes shown alike` when a removed and an added line look the
   same in the cells the cockpit shows (a trailing space, a tab against four spaces, a change past
   the pane's or the column's edge, judged with number fields as wide as the file's largest line
-  number). The look-alike note is judged by each surface against its own cells (`--layout inline`
+  number and by the text cells really painted: none, in a pane too narrow for the numbers, gives
+  the note). A per-line note always has a row readable inside the pane. The look-alike note is judged by each surface against its own cells (`--layout inline`
   advances a tab to the terminal's 8-column stop, the cockpit shows four spaces; the columns
   differ in width), so the two can differ on it in either direction. A change of only the final
   newline, or of trailing white space, showed two identical rows.
@@ -410,8 +413,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   live review with the terminal restored as `q` restores it, and exit with 128 plus the signal's
   number; the review died and left the terminal raw, in the alternate screen, with mouse capture
   on and the cursor hidden. Taking the terminal and giving it back follow one order, so a signal
-  during start-up cannot leave raw mode on, and `deep_diff_forge_tui::run` closes and joins its
-  signal worker on every way out.
+  during start-up cannot leave raw mode on. After signal registration, the review closes and
+  joins its worker on return, error or unwind. Existing signal-hook handlers remain registered.
+  Removing the review's last action leaves a previously default HUP, INT or TERM effectively
+  ignored. A refusal before registration leaves the dispositions untouched.
 - **`review` says which flag had no effect**: `--cols` or `--rows` without `--probe`, and
   `--palette` with `--cmd`, each print one `note:` line on stderr; the run is unchanged (they were
   taken in silence).

@@ -37,7 +37,7 @@ Underneath sits one rule. The apply-able patch is truth, and nothing may rewrite
 <p align="center">
   <img src="assets/review-cockpit.png" alt="The review cockpit: a risk-ranked file sidebar, a side-by-side syntax-highlighted diff, and the top menu bar" width="100%">
   <br>
-  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with the engine's grounded notes, and the menu bar (from an earlier build, whose status line said <code>v viewed</code> where it now says <code>v reviewed</code>). <code>git diff | deep-diff-forge review --side</code></sub>
+  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with the engine's grounded notes, and the menu bar (from an earlier build: the picture predates this release's note titles, source · word · file, and labels, and its status line says <code>v viewed</code> where it now says <code>v reviewed</code>). <code>git diff | deep-diff-forge review --side</code></sub>
 </p>
 
 ---

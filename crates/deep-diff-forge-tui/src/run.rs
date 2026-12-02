@@ -76,12 +76,11 @@ impl<W: Write> Drop for TerminalGuard<W> {
 /// itself in a pseudo-terminal. The terminal is always restored, even on error or panic.
 ///
 /// While it runs it takes SIGTERM, SIGHUP and SIGINT for the process: each gives the terminal
-/// back as `q` does and exits with 128 plus the signal's number. On every way out (return, error,
-/// unwind) the signal worker is closed and joined, so none outlives the call and a handler the
-/// caller registered through `signal-hook` sees the signals again. A caller with no handler of its
-/// own finds the three signals ignored after the call: `signal-hook`'s registry does not put the
-/// default action back when the last action is removed (its documented limit). The command line
-/// exits after the call.
+/// back as `q` does and exits with 128 plus the signal's number. After signal registration, the
+/// review closes and joins its worker on return, error or unwind. Existing signal-hook handlers
+/// remain registered. Removing the review's last action leaves a previously default HUP, INT or
+/// TERM effectively ignored. A refusal before registration leaves the dispositions untouched. The
+/// command line exits after the call.
 ///
 /// # Errors
 ///

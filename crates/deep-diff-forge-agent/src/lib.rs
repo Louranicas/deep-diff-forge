@@ -71,8 +71,8 @@ impl AnnotationSource {
     }
 }
 
-/// How grounded a note is, by its recorded source, never by evidence strings or a flag its writer
-/// fills.
+/// A note is classified as grounded when its recorded source is the reserved engine ID and its
+/// evidence list is nonempty.
 ///
 /// **Grounded is decided by a note's recorded source: the engine's own note, made from the patch
 /// on screen with the names of its signals as evidence, is grounded; nothing an agent supplies is

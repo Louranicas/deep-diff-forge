@@ -203,7 +203,7 @@ Large historical corpora and benchmark archives remain outside the Git tree (e.g
 
 - Never upload source snippets or receipts by default; the learning store is strictly local.
 - Receipts never store paths or code: `file_hash` is a `RedactedId` (16-hex FNV-1a token). Because FNV-1a is unkeyed and vulnerable to dictionary testing, confidentiality relies on the owner-only `0700`/`0600` local store (unlike agent hook state, which uses keyed RFC 2104 HMAC-SHA-256).
-- Agent annotations remain untrusted until they cite at least one evidence span (`evidence_spans > 0`: self-cited; not the cockpit's `grounded`, which only the engine's own notes are; `claim_verified: false` in `findings.v0`).
+- Agent annotations stay untrusted; citing at least one evidence span (`evidence_spans > 0`, self-cited; not the cockpit's `grounded`) is one condition of a clean win in the learning tiers.
 - Every trust or promotion decision is explainable through explicit thresholds and inspectable receipts.
 
 ## Deployment Link
