@@ -23,6 +23,8 @@ mod fail_on;
 mod file_pair;
 mod git_input;
 mod mcp;
+#[cfg(unix)]
+mod mcp_uds;
 mod refusal;
 mod regular;
 mod rpc;
@@ -2131,8 +2133,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "mcp",
-        "deep-diff-forge mcp [--allow-repo PATH]...",
-        "Serve the read-only MCP tools over stdio; --allow-repo lets review_change read those repositories.",
+        MCP_USAGE,
+        "Serve the read-only MCP tools over stdio or an owner-private Unix socket; --allow-repo lets review_change read those repositories; --vault-key-file enables attested vault tools over --unix-socket.",
     ),
     (
         "rpc",
@@ -2342,9 +2344,31 @@ fn run_rpc(args: &[String]) {
     }
 }
 
-/// `mcp`: serve the read-only MCP tools over stdio until stdin closes.
+const MCP_USAGE: &str =
+    "deep-diff-forge mcp [--allow-repo PATH]... [--unix-socket PATH [--vault-key-file PATH]]";
+
+/// `mcp`: serve the read-only MCP tools over stdio or an owner-private `AF_UNIX` socket.
 fn run_mcp(args: &[String]) {
-    let roots = allowed_repos_or_exit(args, "deep-diff-forge mcp [--allow-repo PATH]...");
+    args::admit_or_exit(
+        args,
+        &args::Spec {
+            flags: &[],
+            valued: &["--allow-repo", "--unix-socket", "--vault-key-file"],
+            positionals: 0,
+        },
+        MCP_USAGE,
+    );
+    let unix_socket = flag_value(args, "--unix-socket");
+    let vault_key_file = flag_value(args, "--vault-key-file");
+    if vault_key_file.is_some() && unix_socket.is_none() {
+        eprintln!("error: --vault-key-file requires --unix-socket");
+        eprintln!("usage: {MCP_USAGE}");
+        std::process::exit(exit::USAGE);
+    }
+    let roots: Vec<std::path::PathBuf> = flag_values(args, "--allow-repo")
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect();
     // Resolve every root now, so a typo fails at start rather than at the first call.
     let canonical: Vec<std::path::PathBuf> = roots
         .iter()
@@ -2358,6 +2382,53 @@ fn run_mcp(args: &[String]) {
             })
         })
         .collect();
+    #[cfg(unix)]
+    if let Some(socket_arg) = unix_socket {
+        let check_path = if socket_arg == "default" {
+            let Some(path) = deep_diff_forge_daemon::default_mcp_socket_path() else {
+                eprintln!(
+                    "error: $XDG_RUNTIME_DIR is unset or relative; refusing an insecure world-writable /tmp socket."
+                );
+                std::process::exit(exit::USAGE);
+            };
+            path
+        } else {
+            std::path::PathBuf::from(&socket_arg)
+        };
+        if let Some(refusal) = doctor::socket_path_refusal(&check_path) {
+            eprintln!("error: {refusal}");
+            std::process::exit(exit::USAGE);
+        }
+        let vault_key = vault_key_file.map(|key_path| {
+            match mcp_uds::load_vault_key_file(std::path::Path::new(&key_path)) {
+                Ok(key) => std::sync::Arc::new(key),
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    eprintln!(
+                        "error: invalid vault key {}: {err}",
+                        display_safe(&key_path)
+                    );
+                    std::process::exit(exit::INVALID_INPUT);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "error: cannot read vault key {}: {err}",
+                        display_safe(&key_path)
+                    );
+                    std::process::exit(exit::IO);
+                }
+            }
+        });
+        if let Err(err) = mcp_uds::serve_unix_socket(&socket_arg, canonical, vault_key) {
+            eprintln!("error: mcp unix socket transport failed: {err}");
+            std::process::exit(exit::IO);
+        }
+        return;
+    }
+    #[cfg(not(unix))]
+    if unix_socket.is_some() {
+        eprintln!("error: --unix-socket and --vault-key-file require a Unix host");
+        std::process::exit(exit::USAGE);
+    }
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     let served = if canonical.is_empty() {
         mcp::serve(&mut input, &mut output)
@@ -2447,10 +2518,12 @@ fn claude_code_contract() {
 deep-diff-forge claude-code-contract v0
 
 GUARANTEES:
-  - stdout is machine-readable for contract commands unless --human is added later.
+  - a contract command takes no arguments and prints the same fixed text on stdout.
   - non-zero exit code means the requested contract failed.
   - patch truth is never replaced by agent annotations.
-  - future JSON/JSONL modes will use stable file, hunk, span, and annotation ids.
+  - the review document (--json, review.v0) gives each hunk an `address` (SHA-256
+    over its path, ranges and body) and a `body_sha256`; the same input gives
+    byte-identical output.
 
 BOOTSTRAP COMMANDS:
   deep-diff-forge --self-test
@@ -2467,12 +2540,18 @@ deep-diff-forge chain-contract v0
 
 GUARANTEES:
   - stdin is read only by --stdin-patch, learn record --stdin, findings verify and
-    review (each takes the patch or receipt there), and rpc and mcp (their protocol).
+    review (each takes the patch or receipt there), rpc and mcp (their protocol),
+    agent hook (the client's event), agent policy-accept (the typed digest, at a
+    terminal or with --yes-from-pipe), and envelope, which hands it to the command
+    it wraps.
   - stdout carries primary records; stderr carries diagnostics and progress.
   - JSON output is one complete document; JSONL output is one event per line.
   - every JSON document names its schema; every JSONL record names its event.
   - a closed stdout pipe (`| head`) exits 0 and the reader keeps what it read;
-    any other write failure exits 3 (io).
+    any other write failure exits 3 (io). Except: a verdict refusal that is
+    pending exits 7 with its reasons in both cases; envelope keeps the wrapped
+    command's exit code when its reader closes the pipe; and the review cockpit
+    exits 6 when its terminal fails.
 
 SHIPPED MODES (each one command; the shell joins them):
   deep-diff-forge --git-working-tree --json

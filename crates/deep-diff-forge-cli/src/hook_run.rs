@@ -251,27 +251,33 @@ fn ceiling_without(ceiling: &OsStr, trees: &[PathBuf]) -> OsString {
 /// A Git failure in words that do not change from one hook to the next: the time limit of a
 /// call is whatever its hook had left, and a reason that named it would be a new reason at
 /// every tool call ([`notice`] tells each reason once).
+///
+/// A failing Git command is named with its exit status and a fixed sentence, never with Git's
+/// own words (lane C2 of 0.11.2, `SECURITY.md`'s threat table, row 6): its last `fatal:` or
+/// `error:` line was repeated, and it can quote a value of a file the repository's configuration
+/// includes from outside the agent's workspace (Vesper's M3 input, measured in C1 for
+/// `review.change`). `review.change` says the same since C1.
 fn git_words(error: &GitAcquireError) -> String {
     match error {
         GitAcquireError::TimedOut { command, .. } => {
             format!("`{command}` did not finish in the time a hook has and was stopped")
         }
-        // Git's reason is its `fatal:` or `error:` line; a hint it prints first used to be all
-        // that a message had room for (fifth independent review of the hooks, HR5-L-4).
         GitAcquireError::CommandFailed {
-            command, stderr, ..
+            command,
+            code,
+            stderr,
         } => {
-            let lines = || {
-                stderr
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
+            let ended = code.map_or_else(
+                || "was stopped by a signal".to_owned(),
+                |code| format!("exited with status {code}"),
+            );
+            // (one cause is said in DDF's own words, found in Git's: what a person can repair)
+            let owner = if stderr.contains("detected dubious ownership") {
+                ": Git refuses a repository of dubious ownership (another user owns it; see `git config safe.directory`)"
+            } else {
+                ""
             };
-            let reason = lines()
-                .rfind(|line| line.starts_with("fatal:") || line.starts_with("error:"))
-                .or_else(|| lines().next_back())
-                .unwrap_or("it wrote no reason");
-            format!("`{command}` failed: {reason}")
+            format!("`{command}` {ended}{owner} ({GIT_WORDS_KEPT})")
         }
         // (a refusal of the hooks' own, with its reason: "invalid Git selection:" in front
         // of it said nothing of it)
@@ -279,6 +285,21 @@ fn git_words(error: &GitAcquireError) -> String {
         other => other.to_string(),
     }
 }
+
+/// [`git_words`] for a patch that could not be made: a Git failure as [`git_words`] says it, the
+/// other causes in their own words.
+fn patch_words(error: &JudgePatchError) -> String {
+    match error {
+        JudgePatchError::Failed(error) | JudgePatchError::Unreadable { error, .. } => {
+            git_words(error)
+        }
+        other => other.to_string(),
+    }
+}
+
+/// What [`git_words`] says in place of Git's own words.
+const GIT_WORDS_KEPT: &str =
+    "Git's words are not repeated here: run the command in the repository to see them";
 
 /// `agent hook <event> --client claude […]`.
 pub(crate) fn run(args: &[String]) {
@@ -762,9 +783,7 @@ impl Scratch {
                 }
                 Ok(_) | Err(Errno::EWOULDBLOCK | Errno::ENOENT) => {}
                 // a file system with no locks: as before 0.11.0, with no owner to tell
-                Err(Errno::ENOLCK | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
-                    return Ok(Self(dir, None));
-                }
+                Err(errno) if no_locks_here(errno) => return Ok(Self(dir, None)),
                 Err(errno) => return Err(made(&errno)),
             }
         }
@@ -1414,8 +1433,7 @@ fn urandom_key() -> std::io::Result<[u8; 32]> {
 /// Put the new key `key` in place in `dir` (made already): written to a partial file of its
 /// own (mode 0600, made new, no link followed), then linked as `key`, which refuses a name
 /// that is there. When another hook put its key there first, that key is the hooks' key and is
-/// returned; a state this hook writes then names its own key, which the next hook finds is
-/// not the file's, and empties its keyed members ([`align_key`]).
+/// returned; [`Session::keep`] then writes nothing (its records are keyed with its own key).
 fn keep_key(dir: &Path, key: &[u8; 32]) -> Result<[u8; 32], String> {
     At::open(dir, true)
         .map_err(|error| format!("the hooks' key could not be kept: {error}"))
@@ -1666,6 +1684,46 @@ impl At {
         )?)
     }
 
+    /// The directory's write turn (P5e, V2): an exclusive `flock` on the directory itself, waited
+    /// for at most `wait`, held while a hook looks at its lock's name and the state there and
+    /// writes ([`Session::keep`]), so that no two hooks of any session that take it write in it
+    /// at once. `Ok(None)` where the file system gives no lock on a directory (an answer of
+    /// [`no_locks_here`], or EBADF: over NFS an exclusive lock on a directory is refused, as it
+    /// is not open for writing; not measured on a real NFS): the hook then writes without a
+    /// turn, as before, and two saves can overlap there, the session's lock file locked or not.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the write turn: a hook waits a bounded time, in short sleeps, for another hook's write"
+    )]
+    fn write_turn(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<nix::fcntl::Flock<std::fs::File>>, String> {
+        use nix::errno::Errno;
+        use nix::fcntl::{Flock, FlockArg};
+        let until = Deadline::after(wait);
+        let cannot = |cause: &dyn std::fmt::Display| {
+            format!("the state directory's write turn cannot be had ({cause}); nothing was written")
+        };
+        let mut dir = self.dir.try_clone().map_err(|e| cannot(&e))?;
+        loop {
+            match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
+                Ok(turn) => return Ok(Some(turn)),
+                Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) if !until.left().is_zero() => {
+                    dir = back;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err((_, Errno::EWOULDBLOCK)) => {
+                    return Err("the state directory's write turn was not free within this hook's wait; nothing was written".to_owned());
+                }
+                Err((_, errno)) if no_locks_here(errno) || errno == Errno::EBADF => {
+                    return Ok(None);
+                }
+                Err((_, errno)) => return Err(cannot(&errno)),
+            }
+        }
+    }
+
     /// Whether it was opened through a symbolic link at its name.
     fn through_link(&self) -> bool {
         self.follow
@@ -1686,6 +1744,29 @@ impl At {
             nix::sys::stat::fstatat(&self.dir, file, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW),
             Err(nix::errno::Errno::ENOENT)
         )
+    }
+
+    /// Size and modification time of `file` in `self` if and only if it is a regular file
+    /// (never following symlinks, queried strictly via dirfd-relative `fstatat`).
+    fn regular_file_stat(&self, file: &Path) -> Option<(u64, std::time::SystemTime)> {
+        use nix::sys::stat::SFlag;
+        let st = nix::sys::stat::fstatat(&self.dir, file, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+            .ok()?;
+        let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+        if kind != SFlag::S_IFREG {
+            return None;
+        }
+        let len = u64::try_from(st.st_size).ok()?;
+        let mtime = if st.st_mtime >= 0 {
+            let secs = u64::try_from(st.st_mtime).ok()?;
+            let nanos = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+            std::time::UNIX_EPOCH
+                .checked_add(Duration::new(secs, nanos))
+                .unwrap_or(std::time::UNIX_EPOCH)
+        } else {
+            std::time::UNIX_EPOCH
+        };
+        Some((len, mtime))
     }
 }
 
@@ -1885,6 +1966,240 @@ fn newer_written(path: &Path, number: u32) -> String {
     )
 }
 
+/// The most inactive session state files kept in the hooks' state directory after a save
+/// (Vesper audit L-01).
+pub(crate) const MAX_RETAINED_SESSIONS: usize = 256;
+
+/// The most total bytes of inactive session state files kept in the hooks' state directory after
+/// a save (512 MiB; Vesper audit L-01).
+pub(crate) const MAX_RETAINED_SESSION_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Minimum idle age before a session state file becomes eligible for automatic pruning (24 hours;
+/// protects live sessions that are idle between tool calls so `stop` never loses a live session's
+/// `base` commit, preserving `HR2-M-1`).
+pub(crate) const MIN_PRUNE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Summary of one bounded lifetime retention pass over the hooks' state directory
+/// ([`prune_inactive_sessions_at`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PruneReport {
+    removed_files: usize,
+    removed_bytes: u64,
+    retained_files: usize,
+    retained_bytes: u64,
+}
+
+/// Whether `stem` matches a session state file stem as [`state_file`] writes one:
+/// `session-` followed by 32 lowercase hex digits.
+fn is_session_stem(stem: &str) -> bool {
+    stem.strip_prefix("session-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Acquire a non-blocking exclusive `flock` on `<stem>.lock` in `at` (creating it with mode 0600
+/// if absent so a concurrent `session_lock` cannot race a missing `.lock` file), never following
+/// symlinks. Returns `None` on contention (`EWOULDBLOCK`), symlinks (`ELOOP`), non-regular files,
+/// inode replacement, or unexpected I/O errors.
+fn try_lock_session_for_prune(at: &At, stem: &str) -> Option<nix::fcntl::Flock<std::fs::File>> {
+    use nix::fcntl::{Flock, FlockArg, OFlag};
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let lock_name = PathBuf::from(format!("{stem}.lock"));
+    let opened = at
+        .file(
+            &lock_name,
+            (
+                OFlag::O_WRONLY
+                    .union(OFlag::O_CREAT)
+                    .union(OFlag::O_NONBLOCK)
+                    .union(OFlag::O_NOFOLLOW),
+                Mode::S_IRUSR.union(Mode::S_IWUSR),
+            ),
+        )
+        .ok()?;
+    let meta = opened.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let guard = Flock::lock(opened, FlockArg::LockExclusiveNonblock).ok()?;
+    let same_file = match (guard.metadata(), at.identity_of(&lock_name)) {
+        (Ok(held), Ok(there)) => (i128::from(held.dev()), i128::from(held.ino())) == there,
+        _ => false,
+    };
+    if !same_file {
+        return None;
+    }
+    Some(guard)
+}
+
+/// One candidate session (its regular `.json` if present, plus any regular `.tips`/`.judged`
+/// companion files) discovered in the hooks' state directory via dirfd-relative `fstatat`.
+struct SessionCandidate {
+    stem: String,
+    json_name: Option<String>,
+    modified: std::time::SystemTime,
+    json_bytes: u64,
+    companions: Vec<(String, u64)>,
+}
+
+/// Scan `at` (statting every entry strictly via dirfd-relative `fstatat` without following
+/// symlinks) for regular `session-<32hex>.json` sessions and orphaned `.tips`/`.judged`
+/// companions other than `keep_stem`.
+fn collect_inactive_sessions(at: &At, keep_stem: &str) -> Option<(Vec<SessionCandidate>, u64)> {
+    if !at.still_named() {
+        return None;
+    }
+    let entries = std::fs::read_dir(&at.name).ok()?;
+    let mut by_stem: std::collections::BTreeMap<String, SessionCandidate> =
+        std::collections::BTreeMap::new();
+    let mut retained_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        let (stem, is_json) = if let Some(stem) = name.strip_suffix(".json") {
+            (stem, true)
+        } else if let Some(stem) = name
+            .strip_suffix(".tips")
+            .or_else(|| name.strip_suffix(".judged"))
+        {
+            (stem, false)
+        } else {
+            continue;
+        };
+        if !is_session_stem(stem) || stem == keep_stem {
+            continue;
+        }
+        let Some((bytes, mtime)) = at.regular_file_stat(Path::new(name)) else {
+            continue;
+        };
+        retained_bytes = retained_bytes.saturating_add(bytes);
+        let cand = by_stem
+            .entry(stem.to_owned())
+            .or_insert_with(|| SessionCandidate {
+                stem: stem.to_owned(),
+                json_name: None,
+                modified: mtime,
+                json_bytes: 0,
+                companions: Vec::new(),
+            });
+        if mtime > cand.modified {
+            cand.modified = mtime;
+        }
+        if is_json {
+            cand.json_name = Some(name.to_owned());
+            cand.json_bytes = bytes;
+        } else {
+            cand.companions.push((name.to_owned(), bytes));
+        }
+    }
+
+    Some((by_stem.into_values().collect(), retained_bytes))
+}
+
+/// Best-effort bounded lifetime retention for stale ended session state files in `at` (Vesper
+/// audit L-01).
+///
+/// Must be called ONLY while holding the state directory's write-turn lock (`At::write_turn`).
+/// Reuses the locked [`At`] directory file descriptor for every `fstatat` and `unlinkat` (never
+/// re-opens by path; never follows symlinks; never deletes symlinks, subdirectories, `key`,
+/// `.gitignore`, `README*`, `.partial`, or `.tmp*` files).
+///
+/// Never removes `keep_stem`, never removes any session modified more recently than `min_age`
+/// before `reference_time` (protecting live sessions idle between tool calls so `stop` never
+/// loses a live session's `base` commit), and always acquires an exclusive non-blocking `flock`
+/// on `<stem>.lock` before unlinking `<stem>.json`, its `.tips`/`.judged` companions, and its
+/// stale `<stem>.lock`.
+fn prune_inactive_sessions_at(
+    at: &At,
+    keep_stem: &str,
+    max_sessions: usize,
+    max_bytes: u64,
+    min_age: Duration,
+    reference_time: std::time::SystemTime,
+) -> PruneReport {
+    if at.through_link() || !at.still_named() {
+        return PruneReport::default();
+    }
+    let keep_stem = keep_stem.strip_suffix(".json").unwrap_or(keep_stem);
+    let Some((mut candidates, retained_bytes)) = collect_inactive_sessions(at, keep_stem) else {
+        return PruneReport::default();
+    };
+
+    let retained_files = candidates.iter().filter(|c| c.json_name.is_some()).count();
+    let mut report = PruneReport {
+        removed_files: 0,
+        removed_bytes: 0,
+        retained_files,
+        retained_bytes,
+    };
+
+    candidates.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.stem.cmp(&b.stem))
+    });
+
+    for candidate in candidates {
+        let is_orphan_only = candidate.json_name.is_none();
+        if !is_orphan_only
+            && report.retained_files <= max_sessions
+            && report.retained_bytes <= max_bytes
+        {
+            continue;
+        }
+        let age = reference_time
+            .duration_since(candidate.modified)
+            .unwrap_or(Duration::ZERO);
+        if age < min_age {
+            continue;
+        }
+        if !at.still_named() {
+            break;
+        }
+        let Some(guard) = try_lock_session_for_prune(at, &candidate.stem) else {
+            continue;
+        };
+        let mut pruned_any = false;
+        if let Some(json_name) = &candidate.json_name {
+            let json_path = Path::new(json_name);
+            if at.regular_file_stat(json_path).is_some() && at.remove(json_path).is_ok() {
+                pruned_any = true;
+                report.removed_files = report.removed_files.saturating_add(1);
+                report.retained_files = report.retained_files.saturating_sub(1);
+                report.removed_bytes = report.removed_bytes.saturating_add(candidate.json_bytes);
+                report.retained_bytes = report.retained_bytes.saturating_sub(candidate.json_bytes);
+            }
+        }
+        if pruned_any || is_orphan_only {
+            for (comp_name, comp_bytes) in &candidate.companions {
+                let comp_path = Path::new(comp_name);
+                if at.regular_file_stat(comp_path).is_some() && at.remove(comp_path).is_ok() {
+                    pruned_any = true;
+                    report.removed_bytes = report.removed_bytes.saturating_add(*comp_bytes);
+                    report.retained_bytes = report.retained_bytes.saturating_sub(*comp_bytes);
+                }
+            }
+            if pruned_any {
+                let lock_path = PathBuf::from(format!("{}.lock", candidate.stem));
+                if at.regular_file_stat(&lock_path).is_some() {
+                    let _ = at.remove(&lock_path);
+                }
+            }
+        }
+        drop(guard);
+    }
+
+    report
+}
+
 /// A session's tips file, beside its state file: one commit id a line.
 fn tips_file(state_file: &Path) -> PathBuf {
     state_file.with_extension("tips")
@@ -1995,7 +2310,7 @@ struct Session {
     /// The judged commits with what this hook added, not written yet.
     judged: Option<Vec<String>>,
     /// A key this hook drew because the state directory has none, put in place by the first
-    /// [`Session::keep`] ([`keep_key`]).
+    /// [`Session::keep`] that gets that far ([`keep_key`]), and pending until one did.
     new_key: Option<[u8; 32]>,
 }
 
@@ -2086,7 +2401,20 @@ impl Session {
     /// the last look goes into the directory the lock was taken in, never into the other.
     /// Before the key and the state it makes the directory's `.gitignore` when none is there
     /// ([`ignore_everything_at`], P5d).
-    fn keep(&mut self, writable: &Writable<'_>) -> Result<(), String> {
+    ///
+    /// It writes in the state directory's write turn ([`At::write_turn`], waited for at most
+    /// `wait`) and, under it, only if at that one look the lock file's name names the lock this
+    /// hook holds, and only over the state this hook read (P5e, V2): a cleanup or another process
+    /// that removed or replaced the lock file let a second hook of the session take a lock and
+    /// write, and the first then wrote over it. A hook that finds otherwise writes nothing and
+    /// says why. The look is one moment: a removal undone before it (the same file back at the
+    /// name) or a change of the name after it is not seen; that hook is then the one writer, and
+    /// the hook whose lock the name no longer names writes nothing (review of P5e, A1). Nothing
+    /// at the state's name, where this hook read a state, is no other hook's write (hooks do not
+    /// remove a state): the state is written again, as before P5e (review of P5e, B2). Where the
+    /// directory gives no write turn ([`At::write_turn`]), the look and the comparison narrow the
+    /// race and do not close it.
+    fn keep(&mut self, writable: &Writable<'_>, wait: Duration) -> Result<(), String> {
         if self.nothing_to_keep() {
             return Ok(());
         }
@@ -2112,17 +2440,56 @@ impl Session {
                 shown(&self.dir)
             )
         };
+        // (held to the end of the writes and bounded retention pass)
+        let turn = at.write_turn(wait).map_err(saved)?;
         if !at.still_named() {
             return Err(saved(format!("{}; nothing was written", moved())));
         }
+        if !writable.lock_named() {
+            return Err(saved(format!(
+                "the session's lock file in {} was removed or replaced while this hook held it (a cleanup or another process), and another hook may have kept the session's state since; nothing was written",
+                shown(&self.dir)
+            )));
+        }
         let name = |file: &Path| PathBuf::from(file.file_name().unwrap_or_default());
         let state = name(&self.file);
-        if let Some(number) = newer_there_at(at, &state) {
-            return Err(saved(newer_written(&self.file, number)));
+        match load_read_at(at, &state) {
+            Err(StateRefusal::Newer(number)) => {
+                return Err(saved(newer_written(&self.file, number)));
+            }
+            // (the state there is the one this hook read, or none where it read none; or none,
+            // removed since: no hook removes a state, and its lock is still the one named)
+            Ok(there)
+                if there
+                    .as_ref()
+                    .is_none_or(|(state, _)| Some(state) == self.kept.as_ref()) => {}
+            Ok(_) => {
+                return Err(saved(format!(
+                    "another hook kept this session's state in {} after this hook read it; nothing was written",
+                    shown(&self.dir)
+                )));
+            }
+            Err(refusal) => {
+                return Err(saved(format!(
+                    "this session's state file {} is no longer the state this hook read ({refusal}); nothing was written",
+                    shown(&self.file)
+                )));
+            }
         }
         ignore_everything_at(at);
-        if let Some(key) = self.new_key.take() {
-            keep_key_at(at, &key).map_err(saved)?;
+        // (the key stays pending until it is in place: a later keep tries it again, and a key
+        // that still cannot be put in place is that keep's error; review of P5e, R3-M1). Where
+        // another hook put its key in place first, what this hook keyed is under a key on no
+        // disk: nothing is written, and the key stays pending, so every later keep of this hook
+        // says so too (review of C1, Astra M1). The session's next hook reads the key in place.
+        if let Some(key) = self.new_key {
+            if keep_key_at(at, &key).map_err(saved)? != key {
+                return Err(saved(format!(
+                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; no session state or lists were written",
+                    shown(&self.dir)
+                )));
+            }
+            self.new_key = None;
         }
         // (the state names the key its digests were made with)
         self.state.key_id = hook::current_key_id();
@@ -2143,6 +2510,23 @@ impl Session {
                 moved()
             ));
         }
+        // Best-effort bounded lifetime retention of stale inactive session state files (L-01),
+        // run ONLY while the state-directory write-turn flock is held, reusing `at` directly and
+        // anchoring the 24-hour grace floor to the saved state file's own filesystem mtime.
+        if turn.is_some()
+            && let Some(keep_stem) = state.file_stem().and_then(OsStr::to_str)
+            && let Some((_, saved_mtime)) = at.regular_file_stat(&state)
+        {
+            let _ = prune_inactive_sessions_at(
+                at,
+                keep_stem,
+                MAX_RETAINED_SESSIONS,
+                MAX_RETAINED_SESSION_BYTES,
+                MIN_PRUNE_AGE,
+                saved_mtime,
+            );
+        }
+        drop(turn);
         self.kept = Some(self.state.clone());
         self.upgrade = false;
         self.tips = None;
@@ -2159,11 +2543,11 @@ impl Session {
                 || (self.kept.is_none() && self.state == State::default()))
     }
 
-    /// [`Session::keep`] in `turn`: with its token, or, when the turn gives none, why the
-    /// state is not kept (when there is anything to keep).
-    fn keep_in(&mut self, turn: &Turn) -> Result<(), String> {
+    /// [`Session::keep`] in `turn`, waiting at most `wait` for the write turn: with its token,
+    /// or, when the turn gives none, why the state is not kept (when there is anything to keep).
+    fn keep_in(&mut self, turn: &Turn, wait: Duration) -> Result<(), String> {
         match turn.writable() {
-            Some(writable) => self.keep(&writable),
+            Some(writable) => self.keep(&writable, wait),
             None if self.nothing_to_keep() => Ok(()),
             None => Err(turn.unkept()),
         }
@@ -2178,7 +2562,7 @@ impl Session {
     /// written back from the older copy: that brought a failure back that a stop had seen
     /// repaired and forgotten (seventh independent review of the hooks, HR7-L-4). `Ok(false)`
     /// when the lock could not be had in [`ADVICE_LOCK_WAIT`]: nothing is written.
-    fn keep_advice(&mut self, id: &str) -> Result<bool, String> {
+    fn keep_advice(&mut self, id: &str, deadline: Deadline) -> Result<bool, String> {
         let unchanged = self.tips.is_none()
             && (self.kept.as_ref() == Some(&self.state)
                 || (self.kept.is_none() && self.state == State::default()));
@@ -2233,7 +2617,7 @@ impl Session {
                 self.state.guards.insert(key);
             }
         }
-        self.keep_in(&turn).map(|()| true)
+        self.keep_in(&turn, write_wait(deadline)).map(|()| true)
     }
 
     /// The session's tips: the ones this hook recorded and could not write yet, else the ones
@@ -3183,6 +3567,12 @@ const MARKS_KEPT: usize = 256;
 /// confirm a guessed reason without any key, and are removed when one is met: such a reason is
 /// said once more.
 fn said_beside(own: Option<&Path>, session: &str, reason: &str) -> Option<String> {
+    mark_said(own, session, reason).map(|()| hook::notice_output(reason, false))
+}
+
+/// The mark [`said_beside`] makes, by itself: `Some` when it was made now, so that what it
+/// stands for is said now (and not again).
+fn mark_said(own: Option<&Path>, session: &str, reason: &str) -> Option<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let own = own?;
     own_directory(own).ok()?;
@@ -3210,7 +3600,7 @@ fn said_beside(own: Option<&Path>, session: &str, reason: &str) -> Option<String
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(own.join(format!("said-{mark}")))
         .ok()
-        .map(|_| hook::notice_output(reason, false))
+        .map(|_| ())
 }
 
 /// A mark of a build before F6: `said-`, 16 lowercase hex digits, `-`, 16 more.
@@ -3268,19 +3658,22 @@ fn post_tool(input: &Input, args: &[String]) -> Option<String> {
         Ok(advice) => advice,
         Err(reason) => notice(&mut session.state, &reason),
     };
-    match session.keep_advice(&input.session) {
+    match session.keep_advice(&input.session, deadline) {
         Ok(true) => out,
         // Another hook of the session holds its state: nothing is written, so nothing is
         // said either. What would have been said is new again after the next tool call.
         Ok(false) => None,
         // What was to be said is not: the state would not remember it, and it would be said
-        // again after every tool call.
-        Err(why) => said_beside(
+        // again after every tool call. It is said that no advice was given because the session's
+        // state could not be recorded, and why: no more than the hook knows (review of P5e, B3,
+        // E2: the change may not have been read, nothing may have been found).
+        Err(why) => mark_said(
             own.or_else(|| own_without_state(input, deadline))
                 .as_deref(),
             &input.session,
             &why,
-        ),
+        )
+        .map(|()| hook::unrecorded_output(&why)),
     }
 }
 
@@ -3428,7 +3821,7 @@ fn session_start(input: &Input, args: &[String]) -> Option<String> {
             "another hook of this session was running, so this start recorded nothing".to_owned()
         })
     } else {
-        session.keep_in(&turn).err()
+        session.keep_in(&turn, write_wait(deadline)).err()
     };
     // the checks that follow take time and write nothing of the session
     drop(turn);
@@ -4711,6 +5104,9 @@ struct Stopping<'a> {
     deadline: Deadline,
     /// When that looking must be done: [`STOP_RESERVE`] before the stop's own deadline.
     look: Deadline,
+    /// The project has something a stop only looks at ([`has_more_to_look_at`]); without it the
+    /// submodules are not asked (no gitlink in the index, no `.gitmodules`).
+    more: bool,
     /// Which stop of the session this is, counted from one: what a commit that is asked about
     /// is marked with, so that the one asked about least recently can be found.
     number: u64,
@@ -7757,15 +8153,21 @@ const LOOK_SHARE: Duration = Duration::from_millis(200);
 
 /// When a stop's judging must be done, and when its looking at what it only names: the
 /// second is [`STOP_RESERVE`] before the stop's own deadline, the first [`LOOK_TIME`] before
-/// that when the project has something to look at.
-fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline) {
+/// that when the project has something to look at; and whether it has ([`Stopping::more`]).
+/// Whether the index records a submodule is asked of Git, within [`LOOK_SHARE`]; an answer
+/// that cannot be had counts as yes.
+fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline, bool) {
     let look = deadline.sooner_by(STOP_RESERVE);
-    let judging = if has_more_to_look_at(place) {
+    let more = has_more_to_look_at(place, || {
+        deep_diff_forge_patch::has_gitlinks(&place.top, &look.within(LOOK_SHARE).git())
+            .unwrap_or(true)
+    });
+    let judging = if more {
         look.sooner_by(LOOK_TIME)
     } else {
         look
     };
-    (judging, look)
+    (judging, look, more)
 }
 
 /// The time one working tree's `git status` may take when `left` is left for looking and
@@ -7779,11 +8181,15 @@ fn look_share(left: Duration, trees: usize) -> Duration {
 }
 
 /// Whether the project has anything a stop only looks at ([`LOOK_TIME`]): a linked working
-/// tree, or submodules.
-fn has_more_to_look_at(place: &Place) -> bool {
-    place.top.join(".gitmodules").exists()
-        || std::fs::read_dir(place.common.join("worktrees"))
-            .is_ok_and(|mut entries| entries.next().is_some())
+/// tree, or submodules: a `.gitmodules`, or else a gitlink in the index (`gitlinks`, asked
+/// last). This only sets aside time and decides whether the submodules are asked at all; which
+/// submodules there are, and with what filters, is read from the index's gitlinks (review of C2
+/// part one, C2-CL-H1: `.gitmodules` alone passed a repository added with `git add` over).
+fn has_more_to_look_at(place: &Place, gitlinks: impl FnOnce() -> bool) -> bool {
+    std::fs::read_dir(place.common.join("worktrees"))
+        .is_ok_and(|mut entries| entries.next().is_some())
+        || place.top.join(".gitmodules").exists()
+        || gitlinks()
 }
 
 /// A number of working trees, as a note names them.
@@ -9004,8 +9410,10 @@ fn judge_units(
     }
     // Last, in a time of its own: what is only looked at and named.
     let end = stopping.look.within(LOOK_TIME);
-    out.beside
-        .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    if stopping.more {
+        out.beside
+            .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    }
     let others = other_trees(
         stopping,
         (&judged, unfound.as_ref()),
@@ -9557,14 +9965,10 @@ fn shown_tree(top: &Path) -> String {
 
 /// What to say of the project's submodules that have changes not committed in them: the
 /// project's patch shows a submodule only as the commit it is at, so those changes are in no
-/// patch (second independent review of the hooks, HR2-M-3). Nothing is asked of Git when the
-/// project has no `.gitmodules` file.
+/// patch (second independent review of the hooks, HR2-M-3). Which submodules there are is read
+/// from the index's gitlinks by [`dirty_submodules`], `.gitmodules` or not: a repository added
+/// with `git add` and no `.gitmodules` line was passed over (review of C2 part one, C2-CL-H1).
 fn submodules_with_changes(place: &Place, deadline: Deadline) -> Vec<Note> {
-    // (no such file: no submodules. A file that cannot be looked at is not "no file": Git
-    // is asked, and says)
-    if matches!(place.top.join(".gitmodules").try_exists(), Ok(false)) {
-        return Vec::new();
-    }
     match dirty_submodules(&place.top, &deadline.git()) {
         Ok(paths) => paths
             .iter()
@@ -9895,7 +10299,6 @@ mod lock {
     /// away again by a hook that leaves the session with no state (a stop where there is no
     /// repository), so that a session the hooks have nothing to do with leaves no file behind.
     pub(super) struct Held {
-        #[expect(dead_code, reason = "held for its lock")]
         lock: nix::fcntl::Flock<std::fs::File>,
         /// The directory the lock was taken in, open.
         at: At,
@@ -9906,18 +10309,30 @@ mod lock {
         state_name: PathBuf,
     }
 
+    impl Held {
+        /// Whether the lock file's name still names the file this lock is on (P5e, V2): a
+        /// cleanup or another process may have removed it, and another hook made a new one.
+        pub(super) fn named(&self) -> bool {
+            at_its_name(&self.lock, &self.at, &self.file).0
+        }
+    }
+
     impl Drop for Held {
         fn drop(&mut self) {
             // still locked here: whoever waits on this file finds another at its path, or
-            // none, and takes that one ([`session_lock`])
-            if !self.at.has(&self.state_name) {
+            // none, and takes that one ([`session_lock`]); only where the name names this lock's
+            // own file at the look (P5e, V2: after a cleanup took it, another hook may hold a new
+            // one at the name). A look, then a removal by the name: best effort. A process that
+            // changes the name between the two can have a new lock file removed; the next keep of
+            // the hook that holds it then writes nothing and says so (review of P5e, A1).
+            if !self.at.has(&self.state_name) && self.named() {
                 let _ = self.at.remove(&self.file);
             }
         }
     }
 
-    /// The state directory, open, where `flock` refused for another cause than another holder
-    /// ([`Turn::NoLocks`]).
+    /// The state directory, open, where `flock` refused with the answer of a file system that
+    /// has no locks ([`Turn::NoLocks`]).
     pub(super) struct NoFlock {
         at: At,
         state: PathBuf,
@@ -9927,9 +10342,9 @@ mod lock {
     pub(super) enum Turn {
         /// It has, for as long as this is held.
         Mine(Held),
-        /// `flock` refused the lock file for another cause than another holder: a file system
-        /// with no locks is the case this is for, and any other refusal is taken the same way.
-        /// The state is written without a lock, as before 0.11.1 (stated).
+        /// `flock` refused the lock file with the answer of a file system that has no locks
+        /// ([`super::no_locks_here`]). The state is written without a lock, as before 0.11.1
+        /// (stated). Until P5e any other refusal was taken the same way.
         NoLocks(NoFlock),
         /// Another hook of the session holds it and did not let go in the time given.
         Taken,
@@ -9938,7 +10353,9 @@ mod lock {
         /// says so too). Why, in the words a hook says of a state it could not keep.
         NoDirectory(String),
         /// The state directory is there, and the lock cannot be taken in it: the directory or
-        /// the session's lock file cannot be opened. No state is written. Why, as a cause.
+        /// the session's lock file cannot be opened, or `flock` refused the file for a cause that
+        /// is neither another holder nor a file system without locks (P5e, L1). No state is
+        /// written. Why, as a cause.
         Unlockable(String),
     }
 
@@ -9948,6 +10365,8 @@ mod lock {
     pub(super) struct Writable<'turn> {
         at: &'turn At,
         state: &'turn Path,
+        /// The lock held; none where the file system has no locks.
+        held: Option<&'turn Held>,
     }
 
     impl Writable<'_> {
@@ -9961,11 +10380,21 @@ mod lock {
             self.state
         }
 
+        /// Whether the lock this token came from is still the one at its name (P5e, V2;
+        /// always, where there are no locks).
+        pub(super) fn lock_named(&self) -> bool {
+            self.held.is_none_or(Held::named)
+        }
+
         /// A token for the state file `state` in `at` with no lock: for the unit tests of the
         /// writer alone.
         #[cfg(test)]
         pub(super) fn for_test<'turn>(at: &'turn At, state: &'turn Path) -> Writable<'turn> {
-            Writable { at, state }
+            Writable {
+                at,
+                state,
+                held: None,
+            }
         }
     }
 
@@ -9976,10 +10405,12 @@ mod lock {
                 Self::Mine(held) => Some(Writable {
                     at: &held.at,
                     state: &held.state,
+                    held: Some(held),
                 }),
                 Self::NoLocks(none) => Some(Writable {
                     at: &none.at,
                     state: &none.state,
+                    held: None,
                 }),
                 Self::Taken | Self::NoDirectory(_) | Self::Unlockable(_) => None,
             }
@@ -10030,7 +10461,16 @@ mod lock {
     /// directory is held open from before the lock file is opened ([`At`]), and the lock file
     /// is opened, checked and removed through it: the token it gives writes there.
     pub(super) fn session_lock(session: &str, wait: Duration) -> Turn {
-        lock_in(&super::sessions_dir(), session, wait, |_| {})
+        lock_in(&super::sessions_dir(), session, wait, |_| {}, exclusive)
+    }
+
+    /// What `flock` answered for a file: the lock, or the file back with the errno.
+    pub(super) type Flocked =
+        Result<nix::fcntl::Flock<std::fs::File>, (std::fs::File, nix::errno::Errno)>;
+
+    /// `flock(LOCK_EX | LOCK_NB)` of `file`: the call [`lock_in`] makes in a hook.
+    pub(super) fn exclusive(file: std::fs::File) -> Flocked {
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
     }
 
     /// Where [`lock_in`] stands when it calls its `between`: a seam where a test puts what
@@ -10047,7 +10487,9 @@ mod lock {
         Reopen,
     }
 
-    /// [`session_lock`] in the state directory `named` names; `between` runs at each [`Phase`].
+    /// [`session_lock`] in the state directory `named` names; `between` runs at each [`Phase`],
+    /// and `flock` is the call that locks the lock file ([`exclusive`] in a hook; a test puts an
+    /// errno there, which `between` cannot).
     ///
     /// A directory or a lock file that is not there when it is opened is looked for again, the
     /// directory decided again, until the wait is over: two first stops of a session make the
@@ -10059,7 +10501,10 @@ mod lock {
     /// the wait ends while the lock file taken is no longer at its name and none stands there
     /// (removed each time), that is said as the cause, not as another hook's lock (review of
     /// P5c round 3, L1); only a lock file another holds, or another file at its name, is
-    /// [`Turn::Taken`].
+    /// [`Turn::Taken`]. A lock file taken from its name is opened again after a pause, as every
+    /// other look again is (P5e, L3: a process that removed it at every turn kept the hook
+    /// turning at full speed for its whole wait). `flock` interrupted by a signal is tried again
+    /// within the wait (P5e, L1).
     #[expect(
         clippy::disallowed_methods,
         reason = "the session-lock door: a hook waits a bounded time, in short sleeps, for another hook of its session"
@@ -10069,8 +10514,10 @@ mod lock {
         session: &str,
         wait: Duration,
         between: impl Fn(Phase),
+        flock: impl Fn(std::fs::File) -> Flocked,
     ) -> Turn {
-        use nix::fcntl::{Flock, FlockArg, OFlag};
+        use nix::errno::Errno;
+        use nix::fcntl::OFlag;
         let until = Deadline::after(wait);
         let pause = || std::thread::sleep(Duration::from_millis(25));
         let gone = |error: &std::io::Error| {
@@ -10129,7 +10576,7 @@ mod lock {
             };
             loop {
                 between(Phase::Lock);
-                match Flock::lock(opened, FlockArg::LockExclusiveNonblock) {
+                match flock(opened) {
                     Ok(lock) => {
                         let (same, vanished) = at_its_name(&lock, &at, &file);
                         if same {
@@ -10145,6 +10592,7 @@ mod lock {
                         if until.left().is_zero() {
                             return vanished.map_or(Turn::Taken, Turn::Unlockable);
                         }
+                        pause();
                         between(Phase::Reopen);
                         opened = match open() {
                             Ok(again) => again,
@@ -10155,15 +10603,29 @@ mod lock {
                             Err(error) => return unopened(error),
                         };
                     }
-                    Err((back, nix::errno::Errno::EWOULDBLOCK)) if !until.left().is_zero() => {
+                    Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) if !until.left().is_zero() => {
                         opened = back;
                         pause();
                     }
-                    Err((_, nix::errno::Errno::EWOULDBLOCK)) => return Turn::Taken,
-                    // a file system with no locks: as before
-                    Err(_) => return Turn::NoLocks(NoFlock { at, state }),
+                    Err((_, Errno::EWOULDBLOCK)) => return Turn::Taken,
+                    Err((_, errno)) => return refused(errno, at, &file, state),
                 }
             }
+        }
+    }
+
+    /// What a hook has where `flock` refused the session's lock file `file` in `at` with
+    /// `errno`, another holder aside (P5e, L1): a file system that has no locks, where the state
+    /// is written without one as before; for any other answer a lock that cannot be taken, with
+    /// the errno in the words (0.11.0 and 0.11.1 took every answer as no locks, and wrote).
+    fn refused(errno: nix::errno::Errno, at: At, file: &Path, state: PathBuf) -> Turn {
+        if super::no_locks_here(errno) {
+            Turn::NoLocks(NoFlock { at, state })
+        } else {
+            Turn::Unlockable(format!(
+                "the session's lock file {} cannot be locked ({errno})",
+                super::shown(&at.path(file))
+            ))
         }
     }
 
@@ -10195,6 +10657,41 @@ mod lock {
     }
 }
 use lock::{Turn, Writable, session_lock};
+
+/// Whether `flock` answered `errno` because the file system has no locks (P5e, L1): NFS
+/// without a lock manager (ENOLCK), a file system that does not support them (EOPNOTSUPP; on
+/// macOS also ENOTSUP, another number there), a FUSE file system (the document portal answers
+/// ENOSYS, measured). Any other answer is a refusal, not a file system without locks.
+fn no_locks_here(errno: nix::errno::Errno) -> bool {
+    use nix::errno::Errno;
+    // (on Linux ENOTSUP is EOPNOTSUPP)
+    #[cfg(target_vendor = "apple")]
+    if errno == Errno::ENOTSUP {
+        return true;
+    }
+    matches!(errno, Errno::ENOLCK | Errno::EOPNOTSUPP | Errno::ENOSYS)
+}
+
+/// How long [`Session::keep`] waits at most for the state directory's write turn
+/// ([`At::write_turn`]): another hook holds it for the milliseconds of its write.
+const WRITE_TURN_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a hook with `deadline` waits for the write turn: [`WRITE_TURN_WAIT`], or what is
+/// left of its time when that is less, but never under a tenth of a second, so that a stop
+/// whose judging took its time still has its turn after another hook's write.
+fn write_wait(deadline: Deadline) -> Duration {
+    turn_wait(deadline.left())
+}
+
+/// [`write_wait`] of a hook with `left` of its time.
+fn turn_wait(left: Duration) -> Duration {
+    WRITE_TURN_WAIT.min(left).max(WRITE_TURN_FLOOR)
+}
+
+/// The least [`write_wait`] gives: a stop past its time still waits this long for its write
+/// turn. With it an advice hook ends within [`ADVICE_LIMIT`], the session lock's
+/// [`ADVICE_LOCK_WAIT`] and this, under the five seconds its client waits (a test holds it).
+const WRITE_TURN_FLOOR: Duration = Duration::from_millis(100);
 
 /// What a stop says in a repository that has no commit: it has no base, so nothing in it is
 /// judged, and its files are in the project all the same. They are said, as everything is
@@ -10256,7 +10753,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     }
     let _ = begin_in_ledger(input, &mut session, &mut work, deadline);
     // The project and the base are recorded before anything else can fail.
-    let mut unsaved = session.keep_in(&turn).err();
+    let mut unsaved = session.keep_in(&turn, write_wait(deadline)).err();
     let mut beside: Vec<Note> = Vec::new();
     let mut memory: Vec<String> = Vec::new();
     // what the project's ledger records of this stop (F11): a stop that judged nothing is one
@@ -10344,7 +10841,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     let second = accepted.second_half(&work.place, &base, &name, deadline);
                     let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
                     let number = session.state.stops.saturating_add(1);
-                    let (judging, look) = stop_deadlines(&work.place, deadline);
+                    let (judging, look, more) = stop_deadlines(&work.place, deadline);
                     let stopping = Stopping {
                         work: &work,
                         cwd: &input.cwd,
@@ -10356,6 +10853,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         args,
                         deadline: judging,
                         look,
+                        more,
                         number,
                         recorded: &session.state.trees,
                         active: input.stop_hook_active,
@@ -10413,8 +10911,16 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         hook::room_beside(&decision).saturating_sub(lines_taken(&memory)),
     );
     notes.append(&mut memory);
-    if let Err(why) = session.keep_in(&turn) {
-        unsaved = Some(why);
+    // What a stop says and decides about saving follows its last keep (review of P5e, E1): a
+    // keep that writes the session's state clears an earlier keep's error (a write turn busy only
+    // at the first). Nothing to write leaves it. A new key the first keep could not put in place
+    // is still pending: this keep puts it in place before the state, or fails (R3-M1); one that
+    // lost to another hook's key fails every keep (review of C1, Astra M1).
+    let pending = !session.nothing_to_keep();
+    match session.keep_in(&turn, write_wait(deadline)) {
+        Ok(()) if pending => unsaved = None,
+        Ok(()) => {}
+        Err(why) => unsaved = Some(why),
     }
     // A state that cannot be saved must not hide the decision, and is said with it: the same
     // failure then blocks at every stop, which used to happen with no word of why
@@ -10427,21 +10933,28 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         if input.stop_hook_active
             && let StopDecision::Block { reason } = &decision
         {
-            // (recorded as standing, with no blocked turn: F11)
-            for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-                (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
-                unit.blocked = false;
-            }
+            let failed = let_through(&mut records);
+            let (head, answer) = if failed {
+                (
+                    "FAIL STANDS. What this stop would have blocked is not blocked",
+                    "The judge's answer",
+                )
+            } else {
+                (
+                    "HOLD. What this stop would have held is not held",
+                    "What it would have said",
+                )
+            };
             decision = StopDecision::Allow {
                 message: Some(format!(
-                    "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook cannot keep its own record of what has blocked; it is left for a person. The judge's answer:\n{reason}"
+                    "deep-diff-forge: {head}, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. {answer}:\n{reason}"
                 )),
             };
         }
         // (where the lock cannot be taken, its cause leads instead: below)
         if turn.unlockable().is_none() {
             notes.push(format!(
-                "The hook could not keep its state ({}): the same failure can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
+                "The hook could not keep its state ({}): what blocked or held can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
                 deep_diff_forge_core::display_safe(&why)
             ));
         }
@@ -10801,7 +11314,7 @@ fn stateless_stop(
     let two = matches!(second, Some(SecondHalf::Policy { .. }));
     let head = stateless_head(why, (accepted, two, &name), commits);
     let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
-    let (judging, look) = stop_deadlines(&work.place, deadline);
+    let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
     let no_commits = crate::ledger::Frontier::default();
     let stopping = Stopping {
@@ -10819,6 +11332,7 @@ fn stateless_stop(
         args,
         deadline: judging,
         look,
+        more,
         number: 1,
         recorded: &none,
         active: input.stop_hook_active,
@@ -10849,14 +11363,18 @@ fn stateless_stop(
     if input.stop_hook_active
         && let StopDecision::Block { reason } = &decision
     {
-        for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
-            unit.blocked = false;
-        }
-        decision = StopDecision::Allow {
-            message: Some(format!(
+        // (as a stop whose last save failed: [`let_through`]; review of C1, Astra M2)
+        let message = if let_through(&mut records) {
+            format!(
                 "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person, and it blocks again at the next turn's stop while it stands. The judge's answer:\n{reason}"
-            )),
+            )
+        } else {
+            format!(
+                "deep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person. What it would have said:\n{reason}"
+            )
+        };
+        decision = StopDecision::Allow {
+            message: Some(message),
         };
     }
     let mut notes: Vec<String> = judging.beside.into_iter().map(|note| note.text).collect();
@@ -10894,6 +11412,24 @@ fn stateless_stop(
     };
     let said = (!notes.is_empty()).then(|| notes.join("\n"));
     Ok(hook::stop_output_with(&decision, said.as_deref()))
+}
+
+/// The records of a stop that follows a block and is let through, as it blocks nothing (F11): a
+/// failure that would have blocked is recorded as standing (`fail.unsaved_continuing`), and no
+/// unit has a blocked turn. `true` when a failure would have blocked (its message is FAIL
+/// STANDS); otherwise what would have blocked is a commit's hold for a label the judge does not
+/// know, said as a hold (review of P5e, R3-L1): a cause of the working tree that holds once never
+/// holds a stop that follows a block ([`hook::once_lines`]). Both a stop whose last save failed
+/// and a stop that works without the session's state ([`stateless_stop`]) use it.
+fn let_through(records: &mut [crate::ledger::Unit]) -> bool {
+    let failed = records.iter().any(|unit| unit.outcome == "fail");
+    for unit in records {
+        if unit.outcome == "fail" {
+            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
+        }
+        unit.blocked = false;
+    }
+    failed
 }
 
 /// The most a stop waits for the lock of the project's ledger (F11).
@@ -11319,14 +11855,26 @@ pub(crate) struct SessionSeen {
     pub(crate) tips: Result<Vec<String>, String>,
     /// The commits of the session that have their answer.
     pub(crate) answered: Vec<String>,
+    /// Those of them whose recorded answer is not a pass: a hold, a fail or a final UNJUDGED, which
+    /// a stop reports without asking the judge again, and a no-verdict, which a stop asks about
+    /// again only in its turn and can leave UNJUDGED at the next stop.
+    pub(crate) answered_not_pass: Vec<String>,
+    /// Why a stop of the session cannot use its state (the state directory is not the user's own,
+    /// or the hooks' key cannot be used), so that it judges as a stateless stop does; `None`
+    /// where it can. Read as a stop reads them: no key is made, no link followed for writing.
+    pub(crate) unusable: Option<String>,
 }
 
 /// The state of `session`, read only: the file is opened for reading as every hook reads it
 /// ([`load_read`]); no lock is taken and nothing is made or written, the state directory
 /// included. `agent check` is no hook of the session and must leave its record as it is.
 pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
-    let dir = match state_dir(false) {
-        StateDir::Own(dir) | StateDir::NotOwn { dir, .. } => dir,
+    let (dir, not_own) = match state_dir(false) {
+        StateDir::Own(dir) => (dir, None),
+        StateDir::NotOwn { dir, .. } => {
+            let why = not_own_words(&dir);
+            (dir, Some(why))
+        }
         StateDir::None(why) => return Err(why.kept_words()),
     };
     let file = state_file(&dir, session);
@@ -11355,6 +11903,15 @@ pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
     };
     Ok(SessionSeen {
         tips,
+        answered_not_pass: answered
+            .iter()
+            .filter_map(|entry| match answer(entry)? {
+                (_, Answer::Pass) => None,
+                (id, _) => Some(id.to_owned()),
+            })
+            .collect(),
+        // (a key a stop would make where there is none is no cause: nothing is made here)
+        unusable: not_own.or_else(|| hook_key(&dir, || Ok([0; 32])).err()),
         answered: answered
             .iter()
             .filter_map(|entry| Some(entry.split_once(':')?.0.to_owned()))
@@ -11388,25 +11945,74 @@ pub(crate) fn project_of(dir: &Path) -> Result<(PathBuf, String), String> {
 }
 
 /// How a stop of a session at `top` whose base is `base` differs from `agent check --session`
-/// by the project's accepted policy (release 0.11.1), which the check does not read: the stop
-/// also judges every unit under it where its file differs from the one at `base`, or cannot read
-/// it. `None` when the stop judges under the policy at `base` alone, as the check does.
-pub(crate) fn accepted_differs(top: &Path, base: &str, args: &[String]) -> Option<String> {
+/// by what it reads of the project that the check does not: the project lock (a stop that cannot
+/// take it has no accepted policy), the project's accepted policy (release 0.11.1: the stop also
+/// judges every unit under it where its file differs from the one at `base`, or cannot read it),
+/// and the edge of a shallow clone among `commits`, the commits the check judged (a stop gives
+/// such a commit no verdict). Empty when none of these applies.
+pub(crate) fn accepted_differs(
+    top: &Path,
+    base: &str,
+    args: &[String],
+    commits: &[String],
+) -> Vec<String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(top, deadline).ok()?;
+    let Ok(place) = place_of(top, deadline) else {
+        return Vec::new();
+    };
+    let mut said = Vec::new();
+    // (P5e: a stop that cannot take the project lock has no accepted policy, so what the policy
+    // at the base passes is UNJUDGED there; the doctor's look, which makes nothing. A lock another
+    // holds now is the doctor's "ready", but a stop waits for it only so long)
+    let held = std::cell::Cell::new(false);
+    let trouble = project_lock_trouble(&place.own, |file| {
+        let got = lock::exclusive(file);
+        held.set(matches!(got, Err((_, nix::errno::Errno::EWOULDBLOCK))));
+        got
+    });
+    if let Some(trouble) = trouble {
+        said.push(format!(
+            "a stop of this session cannot take the project lock, so {trouble}"
+        ));
+    } else if held.get() {
+        said.push(format!(
+            "another process holds the project lock now: a stop waits at most {} seconds for it, and if it is still held then, what the policy would pass is UNJUDGED at that stop",
+            PROJECT_LOCK_WAIT.as_secs()
+        ));
+    }
     let name = policy_name(args);
     let read = crate::ledger::frontier(&place.own);
     let accepted = project_policy(&place, read.as_ref().ok(), &name, deadline, None).accepted;
-    match accepted.second_half(&place, base, &name, deadline)? {
-        SecondHalf::Policy { commit, .. } => Some(format!(
+    match accepted.second_half(&place, base, &name, deadline) {
+        Some(SecondHalf::Policy { commit, .. }) => said.push(format!(
             "a stop of this session also judges every unit under the project's accepted policy (the one at commit {}), whose file differs from the one at the session's base, and the stricter answer stands; this check judges under the policy at the session's base alone",
             commit.chars().take(7).collect::<String>()
         )),
-        SecondHalf::Unreadable(why) => Some(format!(
+        Some(SecondHalf::Unreadable(why)) => said.push(format!(
             "a stop of this session cannot read the project's accepted policy ({}), so a unit that passes here is UNJUDGED at the stop",
             deep_diff_forge_core::display_safe(&why.text)
         )),
+        None => {}
     }
+    // (a commit at the edge of a shallow clone: its own change cannot be read, and a stop gives it
+    // no verdict; a true root commit is no such commit)
+    if !commits.is_empty() {
+        match shallow_commits(&place.common) {
+            Ok(edge) => {
+                let cut = commits.iter().filter(|id| edge.contains(*id)).count();
+                if cut > 0 {
+                    said.push(format!(
+                        "{cut} of the commits judged here are at the edge of this shallow clone: a stop cannot read their own change and gives them no verdict (`git fetch --unshallow` gets the history); this check judged each as if it added the whole tree"
+                    ));
+                }
+            }
+            Err(why) => said.push(format!(
+                "a stop of this session gives a commit with no parent no verdict here: {}",
+                deep_diff_forge_core::display_safe(&why)
+            )),
+        }
+    }
+    said
 }
 
 /// How many commits a stop of a session at `top` judges by the project's frontier (F13.b) that
@@ -12025,14 +12631,17 @@ pub(crate) struct Checked {
     pub(crate) recorded: Option<Result<(), String>>,
 }
 
-/// The units a stop judges, judged as it judges them, in its order: the uncommitted change of
-/// the working tree at `top` against the commit its `HEAD` names, the staged change when it is
-/// another, then each commit by its own patch (from its first parent): those of `range`
-/// (`A..B`, which must be one line of commits, each the parent of the next) or, with `tips` (a
-/// session's), the session's commits. With `tips` the range must hold only the session's
-/// commits. All in a scratch directory under the hooks' own directory, by the policy at the
-/// commit `base` names, with the judge and rankers `args` names; `no_judge` says why there is no
-/// judge to run, and then nothing is staged and nothing is looked up on `PATH`.
+/// The working-tree, staged and selected commit units the check reconstructs, in a stop's order:
+/// the uncommitted change of the working tree at `top` against the commit its `HEAD` names, the
+/// staged change when it is another, then each commit by its own patch (from its first parent):
+/// those of `range` (`A..B`, which must be one line of commits, each the parent of the next) or,
+/// with `tips` (a session's), the session's commits. With `tips` the range must hold only the
+/// session's commits. All in a scratch directory under the hooks' own directory, by the policy at
+/// the commit `base` names alone (a stop also judges under the project's accepted policy, and can
+/// reuse, defer or decline units: [`accepted_differs`] and `agent_check` name what is tracked of
+/// that), with the judge and rankers `args` names; `no_judge` says why there is no judge to run,
+/// and then no judge or ranker is looked up and no scratch staging begins (Git still resolves the
+/// repository and the revisions).
 #[expect(
     clippy::too_many_lines,
     reason = "the units in the stop's order: the tree, the index, then each commit"
@@ -12157,7 +12766,7 @@ pub(crate) fn check_units(
                         None,
                         unjudged(Why::new(
                             patch_error_class(&e),
-                            format!("what is staged cannot be judged: {e}"),
+                            format!("what is staged cannot be judged: {}", patch_words(&e)),
                         )),
                     )),
                 }
@@ -12179,7 +12788,7 @@ pub(crate) fn check_units(
                     Ok(bytes) => judge(&bytes, bound.as_ref()),
                     Err(e) => unjudged(Why::new(
                         patch_error_class(&e),
-                        format!("the commit could not be read from Git: {e}"),
+                        format!("the commit could not be read from Git: {}", patch_words(&e)),
                     )),
                 };
             units.push(("commit", Some(id.clone()), judged));
@@ -12483,7 +13092,81 @@ fn accepted_check(place: &Place, args: &[String], deadline: Deadline) -> GateChe
     facts.push(format!(
         "the binding and the acceptance history are in {path} ({holds}), a file any process running as this user can write: a local convention, not authentication"
     ));
+    if let Some(trouble) = project_lock_trouble(&place.own, lock::exclusive) {
+        ok = false;
+        facts.push(trouble);
+    }
     check("policy_accepted", ok, facts.join("; "))
+}
+
+/// Why no stop in the project whose hooks' own directory is `own` can take the project lock
+/// ([`crate::policy_record::lock`]), for the link `policy_accepted` (P5e): a stop then says
+/// UNJUDGED where the policy would pass, never a pass, and the doctor said "ready". `None` where
+/// a stop can take it: nothing there (a hook makes it), or a regular file that `flock` locks, or
+/// that another holds now. It is opened as a stop opens it, with no link followed and nothing
+/// made, and locked with `flock` (a test puts an errno there). What stands there is left as it
+/// is: it could be a trap.
+fn project_lock_trouble(
+    own: &Path,
+    flock: impl Fn(std::fs::File) -> lock::Flocked,
+) -> Option<String> {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::FileTypeExt as _;
+    let path = own.join(crate::policy_record::LOCK);
+    let unjudged =
+        |why: String| format!("every stop here that the policy would pass is UNJUDGED: {why}");
+    let kind = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(unjudged(format!(
+                "the project lock {} cannot be looked at ({e})",
+                shown(&path)
+            )));
+        }
+        Ok(found) => found.file_type(),
+    };
+    let what = if kind.is_file() {
+        None
+    } else if kind.is_dir() {
+        Some("a directory")
+    } else if kind.is_symlink() {
+        Some("a symbolic link")
+    } else if kind.is_fifo() {
+        Some("a FIFO")
+    } else {
+        Some("not a regular file")
+    };
+    if let Some(what) = what {
+        return Some(unjudged(format!(
+            "the project lock {} is {what}; a person removes it",
+            shown(&path)
+        )));
+    }
+    let opened = nix::fcntl::open(
+        &path,
+        OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    );
+    let file = match opened {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(errno) => {
+            return Some(unjudged(format!(
+                "the project lock {} cannot be opened ({errno})",
+                shown(&path)
+            )));
+        }
+    };
+    match flock(file) {
+        Ok(_) | Err((_, nix::errno::Errno::EWOULDBLOCK)) => None,
+        Err((_, errno)) if no_locks_here(errno) => Some(unjudged(format!(
+            "this file system has no file locks (the project lock {} cannot be locked: {errno})",
+            shown(&path)
+        ))),
+        Err((_, errno)) => Some(unjudged(format!(
+            "the project lock {} cannot be locked ({errno})",
+            shown(&path)
+        ))),
+    }
 }
 
 /// What [`gate_in`] found.
@@ -15764,7 +16447,9 @@ mod tests {
             ]),
         };
         let at = At::open(&dir, false).unwrap();
-        let said = session.keep(&Writable::for_test(&at, &file)).unwrap_err();
+        let said = session
+            .keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT)
+            .unwrap_err();
         assert!(
             said.contains("is now of schema v14, written by a newer deep-diff-forge")
                 && said.contains("nothing was written over it"),
@@ -16322,18 +17007,27 @@ mod tests {
         };
         let (top, git) = (root.join("p2"), root.join("p2/.git"));
         std::fs::create_dir_all(&git).unwrap();
-        assert!(!has_more_to_look_at(&place(&top, &git)));
+        let none = || false;
+        assert!(!has_more_to_look_at(&place(&top, &git), none));
         std::fs::create_dir(git.join("worktrees")).unwrap();
         assert!(
-            !has_more_to_look_at(&place(&top, &git)),
+            !has_more_to_look_at(&place(&top, &git), none),
             "an empty directory"
         );
         std::fs::write(top.join(".gitmodules"), "").unwrap();
-        assert!(has_more_to_look_at(&place(&top, &git)), "submodules alone");
+        assert!(
+            has_more_to_look_at(&place(&top, &git), none),
+            "submodules alone"
+        );
         std::fs::remove_file(top.join(".gitmodules")).unwrap();
+        // (review of C2 part one, C2-CL-H1: a gitlink with no `.gitmodules`)
+        assert!(
+            has_more_to_look_at(&place(&top, &git), || true),
+            "a gitlink alone"
+        );
         std::fs::create_dir(git.join("worktrees/t")).unwrap();
         assert!(
-            has_more_to_look_at(&place(&top, &git)),
+            has_more_to_look_at(&place(&top, &git), none),
             "a linked tree alone"
         );
     }
@@ -17914,14 +18608,14 @@ mod tests {
             );
         };
         let other_file = state_file(&other, "s");
-        let said = session.keep(&Writable::for_test(&other_at, &other_file));
+        let said = session.keep(&Writable::for_test(&other_at, &other_file), WRITE_TURN_WAIT);
         refused(
             said,
             "not of this session's state",
             "the token of another directory",
         );
         let another = state_file(&dir, "t");
-        let said = session.keep(&Writable::for_test(&at, &another));
+        let said = session.keep(&Writable::for_test(&at, &another), WRITE_TURN_WAIT);
         refused(
             said,
             "the lock held is the one of",
@@ -17932,7 +18626,7 @@ mod tests {
         let held = scratch.join("hooks-held");
         std::fs::rename(&dir, &held).unwrap();
         std::fs::create_dir(&dir).unwrap();
-        let said = session.keep(&Writable::for_test(&at, &file));
+        let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
         refused(
             said,
             "is no longer the directory the session's lock was taken in (another process moved it away or put another in its place while this hook ran); nothing was written",
@@ -17942,7 +18636,9 @@ mod tests {
         // (positive control) its own token, in its own directory
         std::fs::remove_dir(&dir).unwrap();
         std::fs::rename(&held, &dir).unwrap();
-        session.keep(&Writable::for_test(&at, &file)).unwrap();
+        session
+            .keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT)
+            .unwrap();
         assert_eq!(load(&file), Ok(Some(session.state.clone())));
     }
 
@@ -17966,17 +18662,23 @@ mod tests {
             (Phase::Reopen, "the open again after the name check"),
         ] {
             let (once, taken_away) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
-            let turn = lock::lock_in(&Ok(dir.clone()), "s", Duration::from_secs(2), |at| {
-                if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true) {
-                    std::fs::remove_file(&lock_file).unwrap();
-                }
-                if at == phase && once.replace(false) {
-                    std::fs::remove_dir(&dir).unwrap();
-                    if phase != Phase::Directory {
-                        std::fs::create_dir(&dir).unwrap();
+            let turn = lock::lock_in(
+                &Ok(dir.clone()),
+                "s",
+                Duration::from_secs(2),
+                |at| {
+                    if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true) {
+                        std::fs::remove_file(&lock_file).unwrap();
                     }
-                }
-            });
+                    if at == phase && once.replace(false) {
+                        std::fs::remove_dir(&dir).unwrap();
+                        if phase != Phase::Directory {
+                            std::fs::create_dir(&dir).unwrap();
+                        }
+                    }
+                },
+                lock::exclusive,
+            );
             assert!(!once.get(), "{what}: the moment was never reached");
             assert!(
                 matches!(turn, Turn::Mine(_)) && lock_file.is_file(),
@@ -17997,13 +18699,288 @@ mod tests {
         }
     }
 
+    /// A session `s`'s state in `dir` with `stops` stops, read from no file (P5e tests).
+    fn fresh_session(dir: &Path, stops: u64) -> Session {
+        Session {
+            dir: dir.to_path_buf(),
+            file: state_file(dir, "s"),
+            state: State {
+                stops,
+                ..State::default()
+            },
+            kept: None,
+            upgrade: false,
+            new_key: None,
+            tips: None,
+            judged: None,
+        }
+    }
+
+    /// P5e, V2: the held lock file is removed (a cleanup, another process) and a second hook
+    /// takes a lock on a new file at its name and keeps the session's state. The first hook then
+    /// writes nothing and says why, before the second's write and after it; the state at its name
+    /// is the second's. First the positive control: while the first holds, a second is refused.
+    #[test]
+    fn a_lock_file_removed_while_held_lets_the_first_hook_write_nothing() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-v2");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let lock_file = file.with_extension("lock");
+        let take = || {
+            lock::lock_in(
+                &Ok(dir.clone()),
+                "s",
+                Duration::ZERO,
+                |_| {},
+                lock::exclusive,
+            )
+        };
+        let first = take();
+        assert!(matches!(first, Turn::Mine(_)), "{}", turn_words(&first));
+        let busy = take();
+        assert!(
+            matches!(busy, Turn::Taken),
+            "(control) a second hook took the lock the first holds: {}",
+            turn_words(&busy)
+        );
+        std::fs::remove_file(&lock_file).unwrap();
+        let second = take();
+        assert!(matches!(second, Turn::Mine(_)), "{}", turn_words(&second));
+        let refused = |said: &Result<(), String>| {
+            said.as_ref()
+                .is_err_and(|said| said.contains("was removed or replaced while this hook held it"))
+        };
+        // the first writes before the second: it holds a lock that is no longer at its name
+        let mut a = fresh_session(&dir, 7);
+        let said = a.keep(&first.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            refused(&said),
+            "the first hook wrote after its lock file was removed: {said:?}"
+        );
+        assert_eq!(
+            load(&file),
+            Ok(None),
+            "the first hook's state is at its name"
+        );
+        let mut b = fresh_session(&dir, 2);
+        b.keep(&second.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        // and after the second's write, with what it read then
+        a.kept = load(&file).unwrap();
+        let said = a.keep(&first.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            refused(&said),
+            "the first hook wrote over the second's state after its lock file was removed: {said:?}"
+        );
+        assert_eq!(
+            load(&file),
+            Ok(Some(b.state.clone())),
+            "the state at its name is not the second hook's"
+        );
+    }
+
+    /// P5e, V2: a hook writes only over the state it read. Two copies read the same (no) state
+    /// under one lock; the first writes; the second, whose read is now old, writes nothing and
+    /// says why. (Control: read again, it writes.) Nor over a file that is no state any more.
+    #[test]
+    fn a_state_kept_by_another_since_it_was_read_is_not_written_over() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-cas");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let turn = lock::lock_in(
+            &Ok(dir.clone()),
+            "s",
+            Duration::ZERO,
+            |_| {},
+            lock::exclusive,
+        );
+        let (mut one, mut two) = (fresh_session(&dir, 4), fresh_session(&dir, 9));
+        one.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        let said = two.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.as_ref().is_err_and(|said| said
+                .contains("another hook kept this session's state in")
+                && said.contains("after this hook read it; nothing was written")),
+            "a state read before another hook's write was written over it: {said:?}"
+        );
+        assert_eq!(
+            load(&file),
+            Ok(Some(one.state.clone())),
+            "the first write was lost"
+        );
+        two.kept = load(&file).unwrap();
+        two.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        assert_eq!(
+            load(&file),
+            Ok(Some(two.state.clone())),
+            "(control) not written"
+        );
+        std::fs::write(&file, "not a state").unwrap();
+        two.state.stops += 1;
+        let said = two.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.as_ref()
+                .is_err_and(|said| said.contains("is no longer the state this hook read")),
+            "a file that is no state any more was written over: {said:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a state");
+    }
+
+    /// P5e, V2: a hook that leaves no state removes its lock file only where, at its look, that
+    /// name names the file it holds: after a cleanup removed it and a second hook made and holds a new
+    /// one, the first hook's end leaves the second's file, and a third is refused.
+    #[test]
+    fn a_hook_s_end_removes_only_its_own_lock_file() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-drop");
+        let dir = scratch.join("hooks");
+        let lock_file = state_file(&dir, "s").with_extension("lock");
+        let take = || {
+            lock::lock_in(
+                &Ok(dir.clone()),
+                "s",
+                Duration::ZERO,
+                |_| {},
+                lock::exclusive,
+            )
+        };
+        let first = take();
+        assert!(matches!(first, Turn::Mine(_)), "{}", turn_words(&first));
+        std::fs::remove_file(&lock_file).unwrap();
+        let second = take();
+        assert!(matches!(second, Turn::Mine(_)), "{}", turn_words(&second));
+        drop(first);
+        assert!(
+            lock_file.is_file(),
+            "the first hook's end removed the lock file the second holds"
+        );
+        let third = take();
+        assert!(
+            matches!(third, Turn::Taken),
+            "a third hook took the lock the second holds: {}",
+            turn_words(&third)
+        );
+        drop(second);
+        assert!(
+            !lock_file.exists(),
+            "(control) the second hook's end left its lock file"
+        );
+    }
+
+    /// P5e, V2: the state directory's write turn. While another hook holds it, a keep waits its
+    /// bound and writes nothing; (control) let go, the keep writes. The first assertion is also
+    /// the measurement, on each platform the suite runs on, that a directory can be locked there
+    /// (where it cannot, the turn falls back to none: this test then fails and says so).
+    #[test]
+    fn no_two_hooks_write_in_the_state_directory_at_once() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-turn");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let turn = lock::lock_in(
+            &Ok(dir.clone()),
+            "s",
+            Duration::ZERO,
+            |_| {},
+            lock::exclusive,
+        );
+        let mut session = fresh_session(&dir, 3);
+        let other = At::open(&dir, false).unwrap();
+        let held = other.write_turn(Duration::ZERO).unwrap();
+        assert!(
+            held.is_some(),
+            "(control) the state directory's write turn was not had on {}: a directory gives no lock there, and the turn falls back to none",
+            std::env::consts::OS
+        );
+        let said = session.keep(&turn.writable().unwrap(), Duration::from_millis(50));
+        assert!(
+            said.as_ref().is_err_and(|said| said.contains(
+                "the state directory's write turn was not free within this hook's wait; nothing was written"
+            )),
+            "a state was written while another hook held the directory's write turn: {said:?}"
+        );
+        assert_eq!(load(&file), Ok(None), "the state was written");
+        drop(held);
+        session
+            .keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        assert_eq!(load(&file), Ok(Some(session.state.clone())));
+    }
+
+    /// Review of P5e, B2: only the state file removed while a hook holds the session's lock (the
+    /// lock file stays, and is still its own): nothing there is no other hook's write (hooks do
+    /// not remove a state), so the hook writes its state, as 0.11.1 did; it said "another hook
+    /// kept this session's state", which was false, and the session lost its memory. (Control:
+    /// a different state there is still not written over.)
+    #[test]
+    fn a_state_removed_while_its_lock_is_held_is_written_again() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-removed-state");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let turn = lock::lock_in(
+            &Ok(dir.clone()),
+            "s",
+            Duration::ZERO,
+            |_| {},
+            lock::exclusive,
+        );
+        let mut first = fresh_session(&dir, 4);
+        first
+            .keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        let mut again = fresh_session(&dir, 5);
+        again.kept = load(&file).unwrap();
+        let mut other = fresh_session(&dir, 6);
+        other.kept = load(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let said = again.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.is_ok() && load(&file) == Ok(Some(again.state.clone())),
+            "a state removed while its lock was held was not written again: {said:?}"
+        );
+        let said = other.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.as_ref()
+                .is_err_and(|said| said.contains("another hook kept this session's state in")),
+            "(control) a state kept since it was read was written over: {said:?}"
+        );
+    }
+
+    /// Review of P5e, D1: the wait for the write turn is a second, or what is left of the
+    /// hook's time when that is less, but never under [`WRITE_TURN_FLOOR`] (a stop past its time
+    /// still has its turn after another hook's write); and an advice hook still ends within the
+    /// five seconds its client waits (B3).
+    #[test]
+    fn the_write_turn_is_waited_for_within_the_hook_s_time_and_never_under_its_floor() {
+        assert_eq!(
+            write_wait(Deadline::after(Duration::from_secs(30))),
+            WRITE_TURN_WAIT
+        );
+        assert_eq!(
+            write_wait(Deadline::after(Duration::ZERO)),
+            Duration::from_millis(100),
+            "a hook past its time does not wait the floor for its write turn"
+        );
+        // (a wait between the floor and a second, from a fixed time left, not from a clock that
+        // may run on before it is read: review of P5e, E4)
+        assert_eq!(
+            turn_wait(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert!(
+            ADVICE_LIMIT + ADVICE_LOCK_WAIT + WRITE_TURN_FLOOR < Duration::from_secs(5),
+            "an advice hook can outlast the five seconds its client waits"
+        );
+    }
+
     /// Review of P5c round 3, L1 and L2: what is not there each time it is looked for ends the
     /// wait as a lock that cannot be taken, with its cause: the directory removed before its open,
     /// or the lock file taken from its name each time it is locked (that is no other hook's lock:
-    /// it was said as `state.lock_busy`). The wait ends on time (at most 100 ms past it; the
-    /// seam fails the test past a second, so a wait that never ends is a red assertion and not a
-    /// hang) and, where a directory is missing, pauses between looks (at most one look every
-    /// 25 ms or so).
+    /// it was said as `state.lock_busy`). The wait ends (the seam fails the test 30 s past it, so
+    /// a wait that never ends is a red assertion and not a hang: a guard, not a margin, review of
+    /// P5e, D3) and pauses between looks (at most one look every 25 ms or so), the look again after
+    /// the name check too (P5e, L3: it looked thousands of times in the wait). The bound on
+    /// looks is an upper bound: a slow machine only looks fewer times.
     #[test]
     fn what_is_gone_each_time_ends_the_wait_with_its_cause() {
         use lock::Phase;
@@ -18017,10 +18994,11 @@ mod tests {
         ] {
             let clock = Deadline::after(Duration::from_secs(60));
             let looks = std::cell::Cell::new(0_u32);
-            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, |at| {
+            let seam = |at: Phase| {
                 let spent = Duration::from_secs(60).saturating_sub(clock.left());
+                // (a guard against a wait that never ends, not a margin: review of P5e, D3)
                 assert!(
-                    spent <= wait + Duration::from_secs(1),
+                    spent <= wait + Duration::from_secs(30),
                     "{phase:?}: the looks did not end with the wait ({spent:?})"
                 );
                 if at == phase {
@@ -18030,7 +19008,8 @@ mod tests {
                         _ => std::fs::remove_file(&lock_file).unwrap(),
                     }
                 }
-            });
+            };
+            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, seam, lock::exclusive);
             let spent = Duration::from_secs(60).saturating_sub(clock.left());
             assert!(
                 matches!(&turn, Turn::Unlockable(why) if why.contains(cause)),
@@ -18038,15 +19017,115 @@ mod tests {
                 turn_words(&turn)
             );
             assert!(
-                spent <= wait + Duration::from_millis(100),
+                spent <= wait + Duration::from_secs(30),
                 "{phase:?}: the wait was {wait:?} and it took {spent:?}"
             );
-            // (the look again after the name check does not pause: a busy loop as in 0.11.0,
-            // left for the follow-up P5e by the orchestrator's ruling of round 4)
             assert!(
-                phase != Phase::Directory || looks.get() <= 30,
+                looks.get() <= 30,
                 "{phase:?}: {} looks in {wait:?}: the looks do not pause",
                 looks.get()
+            );
+        }
+    }
+
+    /// P5e (the project lock): what the doctor's link `policy_accepted` says of each answer of
+    /// `flock` for the project lock, put at its `flock`: another holder, or a lock had, is
+    /// nothing to say; the answers of a file system without locks say so; any other answer says
+    /// the lock cannot be taken, with the errno. Every stop that the policy would pass is then
+    /// UNJUDGED, which the link says first. (The shapes: `agent_hook.rs`.)
+    #[test]
+    fn the_doctor_says_why_no_stop_can_take_the_project_lock() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-doctor-project-lock");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert_eq!(
+            project_lock_trouble(&own, lock::exclusive),
+            None,
+            "(control) nothing there"
+        );
+        std::fs::write(own.join(crate::policy_record::LOCK), "").unwrap();
+        assert_eq!(
+            project_lock_trouble(&own, lock::exclusive),
+            None,
+            "(control) a regular file"
+        );
+        let unjudged = "every stop here that the policy would pass is UNJUDGED: ";
+        for (errno, said) in [
+            (Errno::EWOULDBLOCK, None),
+            (Errno::ENOSYS, Some("this file system has no file locks")),
+            (Errno::ENOLCK, Some("this file system has no file locks")),
+            (
+                Errno::EOPNOTSUPP,
+                Some("this file system has no file locks"),
+            ),
+            (Errno::EIO, Some("cannot be locked (EIO")),
+            (Errno::EBADF, Some("cannot be locked (EBADF")),
+        ] {
+            let trouble = project_lock_trouble(&own, |file| Err((file, errno)));
+            match said {
+                None => assert_eq!(trouble, None, "{errno}"),
+                Some(words) => assert!(
+                    trouble
+                        .as_ref()
+                        .is_some_and(|t| t.starts_with(unjudged) && t.contains(words)),
+                    "{errno}: the doctor did not say a stop cannot take the project lock: {trouble:?}"
+                ),
+            }
+        }
+    }
+
+    /// P5e, L1: what each answer of `flock` for the session's lock file makes of the turn,
+    /// through [`lock::lock_in`] with the answer put at its `flock`. Interrupted once, it is tried
+    /// again and the lock is had; interrupted at the end of the wait, it is a lock that cannot be
+    /// taken. The answers of a file system without locks are [`Turn::NoLocks`]; every other answer
+    /// is a lock that cannot be taken, with the errno in the words (0.11.0 and 0.11.1 took every
+    /// answer as no locks and wrote).
+    #[test]
+    fn each_answer_of_flock_makes_the_turn_it_means() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-lock-errno");
+        let dir = scratch.join("hooks");
+        #[cfg_attr(
+            not(target_vendor = "apple"),
+            expect(unused_mut, reason = "one row more on macOS")
+        )]
+        let mut rows = vec![
+            (Errno::EINTR, true, "Mine"),
+            (Errno::EINTR, false, "Unlockable"),
+            (Errno::ENOLCK, false, "NoLocks"),
+            (Errno::EOPNOTSUPP, false, "NoLocks"),
+            (Errno::ENOSYS, false, "NoLocks"),
+            (Errno::EIO, false, "Unlockable"),
+            (Errno::EBADF, false, "Unlockable"),
+            (Errno::EINVAL, false, "Unlockable"),
+        ];
+        #[cfg(target_vendor = "apple")]
+        rows.push((Errno::ENOTSUP, false, "NoLocks"));
+        for (errno, once, meant) in rows {
+            let calls = std::cell::Cell::new(0_u32);
+            let flock = |file: std::fs::File| {
+                calls.set(calls.get() + 1);
+                if once && calls.get() > 1 {
+                    lock::exclusive(file)
+                } else {
+                    Err((file, errno))
+                }
+            };
+            // (once: a wait to try again in; every time: none, so the first answer is the end)
+            let wait = if once {
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            };
+            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, |_| {}, flock);
+            let words = turn_words(&turn);
+            assert!(calls.get() >= 1, "(control) {errno}: flock was not reached");
+            assert!(
+                words.starts_with(meant)
+                    && (meant != "Unlockable"
+                        || words.contains(&format!("cannot be locked ({errno})"))),
+                "{errno} (once: {once}): the turn is {words}, not {meant}"
             );
         }
     }
@@ -18077,12 +19156,14 @@ mod tests {
             judged: None,
         };
         let at = At::open(&dir, false).unwrap();
-        session().keep(&Writable::for_test(&at, &file)).unwrap();
+        session()
+            .keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT)
+            .unwrap();
         assert!(file.is_file(), "(control) the state was not written");
         std::fs::rename(&dir, scratch.join("hooks-away")).unwrap();
         std::os::unix::fs::symlink(&target, &dir).unwrap();
         let through = At::open(&dir, true).unwrap();
-        let said = session().keep(&Writable::for_test(&through, &file));
+        let said = session().keep(&Writable::for_test(&through, &file), WRITE_TURN_WAIT);
         assert!(
             said.as_ref().is_err_and(|said| said.contains(
                 "is not a directory of its own (a symbolic link or a file stands there)"
@@ -18090,6 +19171,125 @@ mod tests {
             "a state was kept through a link at the state directory: {said:?}"
         );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// Review of P5e, R3-M1: a new key that a keep could not put in place stays pending. Here a
+    /// directory stands at the key's name at the first keep (as one put there after the hook
+    /// looked for a key): that keep says why and writes no state. Taken away, the next keep puts
+    /// this hook's key in place and then the state, so the next hook reads the key the state was
+    /// written under. Left there, the next keep fails too, with the key's cause, and writes no
+    /// state. (Before: the first keep used the key up, and the next wrote the state with no key.)
+    #[test]
+    fn a_new_key_that_could_not_be_kept_is_kept_by_the_next_keep_or_fails_it() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-refused");
+        for row in ["refused once", "refused twice"] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            std::fs::create_dir(dir.join(KEY_FILE)).unwrap();
+            let refused = |said: &Result<(), String>| {
+                said.as_ref().is_err_and(|said| {
+                    said.starts_with("its state could not be saved: the hooks' key file ")
+                        && said.ends_with(" is not a regular file")
+                })
+            };
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            assert!(
+                refused(&said) && !file.exists(),
+                "{row}: (control) the first keep was not refused at the key: {said:?}"
+            );
+            if row == "refused once" {
+                std::fs::remove_dir(dir.join(KEY_FILE)).unwrap();
+            }
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            if row == "refused once" {
+                assert!(
+                    said.is_ok() && std::fs::read(dir.join(KEY_FILE)).ok() == Some(vec![7; 32]),
+                    "{row}: the next keep did not put the pending key in place: {said:?}"
+                );
+                assert_eq!(
+                    hook_key(&dir, || Err(std::io::Error::other("no key drawn"))),
+                    Ok(([7; 32], false)),
+                    "{row}: the next hook does not read the key the state was kept under"
+                );
+                assert!(
+                    load(&file).is_ok_and(|kept| kept == Some(session.state.clone())),
+                    "{row}: the state was not kept"
+                );
+            } else {
+                assert!(
+                    refused(&said) && !file.exists(),
+                    "{row}: a keep that could not put the pending key in place said it kept the state: {said:?}"
+                );
+            }
+        }
+    }
+
+    /// Review of C1, Astra M1: a keep whose pending key is not the key in place (another hook of
+    /// any session put its own there first) writes no state, says so, and leaves that key as it
+    /// is; the key stays pending, so a later keep says so again. With no key there (the control)
+    /// the same keep puts its key in place and writes the state.
+    #[test]
+    fn a_keep_whose_key_lost_to_another_writes_nothing() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-lost");
+        for (row, other) in [
+            ("no key there", None),
+            ("another key there", Some([9_u8; 32])),
+        ] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            if let Some(other) = other {
+                std::fs::write(dir.join(KEY_FILE), other).unwrap();
+            }
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            for keep in ["first keep", "second keep"] {
+                let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+                if other.is_none() {
+                    assert!(
+                        said.is_ok() && file.exists(),
+                        "(control) {row}, {keep}: {said:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    said.as_ref().is_err_and(|said| said.starts_with(
+                        "its state could not be saved: another hook put the hooks' key in place in "
+                    ) && said.ends_with(
+                        " first, and this hook's records are keyed with its own; no session state or lists were written"
+                    )) && !file.exists(),
+                    "{row}, {keep}: a keep wrote a state under a key that is not the one in place: {said:?}"
+                );
+                assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), vec![9; 32]);
+            }
+        }
     }
 
     /// A write of a state of session `s` in the directory `dir` (a fresh `stops`, with a new key
@@ -18103,14 +19303,15 @@ mod tests {
                 stops,
                 ..State::default()
             },
-            kept: None,
+            // (a writer writes over the state it read: P5e, V2)
+            kept: load(&file).ok().flatten(),
             upgrade: false,
             new_key,
             tips: None,
             judged: None,
         };
         let at = At::open(dir, false).unwrap();
-        let said = session.keep(&Writable::for_test(&at, &file));
+        let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
         assert!(
             said.is_ok() && load(&file).is_ok_and(|kept| kept == Some(session.state.clone())),
             "{row}: the state was not kept: {said:?}"
@@ -18162,7 +19363,8 @@ mod tests {
         let dir = scratch.join("earlier");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("key"), [7; 32]).unwrap();
-        std::fs::write(state_file(&dir, "s"), b"{}").unwrap();
+        // (a state the hooks read: a writer writes only over the state it read, P5e, V2)
+        std::fs::write(state_file(&dir, "s"), state_text(&State::default())).unwrap();
         keep_a_state("earlier", &dir, 2, None);
         assert_eq!(
             std::fs::read(dir.join(".gitignore")).ok().as_deref(),
@@ -18454,6 +19656,38 @@ mod tests {
         assert!(git_words(&timed_out(1)).contains("`git add` did not finish"));
         let other = GitAcquireError::BudgetExceeded { limit_bytes: 9 };
         assert_eq!(git_words(&other), other.to_string());
+    }
+
+    /// Lane C2 of 0.11.2 (threat table, row 6): a failing Git command is named with its exit
+    /// status, or the signal that stopped it, and a fixed sentence; none of Git's words.
+    #[test]
+    fn a_failing_git_command_is_named_without_gits_words() {
+        let failed = |code| GitAcquireError::CommandFailed {
+            command: "git diff",
+            code,
+            stderr: "hint: x\nfatal: bad numeric config value 'SECRET_7719' for 'diff.renamelimit'"
+                .to_owned(),
+        };
+        assert_eq!(
+            git_words(&failed(Some(128))),
+            format!("`git diff` exited with status 128 ({GIT_WORDS_KEPT})"),
+            "a hook repeated Git's words"
+        );
+        assert_eq!(
+            git_words(&failed(None)),
+            format!("`git diff` was stopped by a signal ({GIT_WORDS_KEPT})")
+        );
+        let owner = GitAcquireError::CommandFailed {
+            command: "git rev-parse",
+            code: Some(128),
+            stderr: "fatal: detected dubious ownership in repository at '/SECRET_PATH'".to_owned(),
+        };
+        let said = git_words(&owner);
+        assert!(
+            said.contains("Git refuses a repository of dubious ownership")
+                && !said.contains("SECRET"),
+            "{said}"
+        );
     }
 
     /// Independent review of the hooks, HR-L-1: the scratch directory of a process that is
@@ -19082,5 +20316,460 @@ mod tests {
                 ("1".to_owned(), "chain.judge_exit"),
             ]
         );
+    }
+
+    /// Helper for L-01 retention unit tests: create a valid `session-<32hex>.json` file with exact
+    /// byte length and deterministic modification timestamp.
+    fn write_test_session_file(dir: &Path, stem: &str, size: usize, epoch_secs: u64) -> PathBuf {
+        let path = dir.join(format!("{stem}.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &vec![b'x'; size]).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(epoch_secs))
+            .unwrap();
+        path
+    }
+
+    /// Test wrapper opening `dir` with `O_NOFOLLOW` and evaluating retention at a far-future
+    /// reference timestamp so explicitly backdated test fixtures exceed [`MIN_PRUNE_AGE`].
+    fn prune_inactive_sessions(
+        dir: &Path,
+        keep_stem: &str,
+        max_sessions: usize,
+        max_bytes: u64,
+    ) -> PruneReport {
+        let Ok(at) = At::open(dir, false) else {
+            return PruneReport::default();
+        };
+        prune_inactive_sessions_at(
+            &at,
+            keep_stem,
+            max_sessions,
+            max_bytes,
+            MIN_PRUNE_AGE,
+            std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+        )
+    }
+
+    /// Vesper audit L-01: count cap prunes the oldest inactive sessions first (with deterministic
+    /// filename tie-breaking) and removes their regular companion `.tips`/`.judged` files while
+    /// keeping the newest sessions and `keep_stem`.
+    #[test]
+    fn prune_inactive_sessions_enforces_count_cap_oldest_first() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-count-cap");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 0_u32);
+        write_test_session_file(&dir, &keep_stem, 128, 1_700_000_000);
+
+        let stems: Vec<String> = (1_u32..=6).map(|i| format!("session-{i:032x}")).collect();
+        for (idx, stem) in stems.iter().enumerate() {
+            // Give stems[0] and stems[1] the exact same timestamp to verify filename tie-break.
+            let secs = if idx < 2 {
+                1_700_000_100
+            } else {
+                1_700_000_100 + u64::try_from(idx).unwrap() * 10
+            };
+            write_test_session_file(&dir, stem, 200, secs);
+        }
+        // Attach companion `.tips` and `.judged` files to the oldest inactive session (`stems[0]`).
+        let oldest_mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        for (ext, byte, len) in [("tips", b't', 50usize), ("judged", b'j', 25usize)] {
+            let p = dir.join(format!("{}.{ext}", stems[0]));
+            let mut f = std::fs::File::create(&p).unwrap();
+            std::io::Write::write_all(&mut f, &vec![byte; len]).unwrap();
+            f.set_modified(oldest_mtime).unwrap();
+        }
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 3, u64::MAX);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 3,
+                removed_bytes: 3 * 200 + 50 + 25,
+                retained_files: 3,
+                retained_bytes: 3 * 200,
+            }
+        );
+
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+        for pruned in &stems[..3] {
+            assert!(
+                !dir.join(format!("{pruned}.json")).exists(),
+                "expected oldest inactive session {pruned} to be pruned"
+            );
+        }
+        assert!(!dir.join(format!("{}.tips", stems[0])).exists());
+        assert!(!dir.join(format!("{}.judged", stems[0])).exists());
+        for kept in &stems[3..] {
+            assert!(
+                dir.join(format!("{kept}.json")).is_file(),
+                "expected newer inactive session {kept} to be retained"
+            );
+        }
+    }
+
+    /// Vesper audit L-01: byte cap triggers oldest-first pruning even when session count is already
+    /// within `max_sessions`.
+    #[test]
+    fn prune_inactive_sessions_enforces_byte_cap_oldest_first() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-byte-cap");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 99_u32);
+        write_test_session_file(&dir, &keep_stem, 1_024, 1_700_000_000);
+
+        let stems: Vec<String> = (1_u32..=4).map(|i| format!("session-{i:032x}")).collect();
+        for (idx, stem) in stems.iter().enumerate() {
+            write_test_session_file(
+                &dir,
+                stem,
+                1_024,
+                1_700_000_100 + u64::try_from(idx).unwrap() * 10,
+            );
+        }
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 10, 2_048);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 2,
+                removed_bytes: 2_048,
+                retained_files: 2,
+                retained_bytes: 2_048,
+            }
+        );
+        assert!(!dir.join(format!("{}.json", stems[0])).exists());
+        assert!(!dir.join(format!("{}.json", stems[1])).exists());
+        assert!(dir.join(format!("{}.json", stems[2])).is_file());
+        assert!(dir.join(format!("{}.json", stems[3])).is_file());
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+    }
+
+    /// Vesper audit L-01: a session whose `.lock` file is held via `flock` is active and MUST
+    /// NEVER be pruned even when it is the oldest session in the directory.
+    #[test]
+    fn prune_inactive_sessions_skips_actively_locked_sessions() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-locked");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 50_u32);
+        write_test_session_file(&dir, &keep_stem, 100, 1_700_000_500);
+
+        let stems: Vec<String> = (1_u32..=4).map(|i| format!("session-{i:032x}")).collect();
+        for (idx, stem) in stems.iter().enumerate() {
+            write_test_session_file(
+                &dir,
+                stem,
+                100,
+                1_700_000_100 + u64::try_from(idx).unwrap() * 10,
+            );
+        }
+
+        // Hold an exclusive flock on the oldest session (`stems[0]`).
+        let lock_path = dir.join(format!("{}.lock", stems[0]));
+        let lock_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let active_guard =
+            nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+                .unwrap_or_else(|(_, errno)| panic!("could not lock test session: {errno}"));
+
+        // Cap at 2: must skip locked `stems[0]`, prune `stems[1]` and `stems[2]`, keep `stems[0]` + `stems[3]`.
+        let report = prune_inactive_sessions(&dir, &keep_stem, 2, u64::MAX);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 2,
+                removed_bytes: 200,
+                retained_files: 2,
+                retained_bytes: 200,
+            }
+        );
+        assert!(dir.join(format!("{}.json", stems[0])).is_file());
+        assert!(lock_path.is_file());
+        assert!(!dir.join(format!("{}.json", stems[1])).exists());
+        assert!(!dir.join(format!("{}.json", stems[2])).exists());
+        assert!(dir.join(format!("{}.json", stems[3])).is_file());
+
+        // Even with max_sessions = 0 and max_bytes = 0, locked `stems[0]` is STILL never pruned.
+        let zero_report = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            zero_report,
+            PruneReport {
+                removed_files: 1,
+                removed_bytes: 100,
+                retained_files: 1,
+                retained_bytes: 100,
+            }
+        );
+        assert!(dir.join(format!("{}.json", stems[0])).is_file());
+        assert!(!dir.join(format!("{}.json", stems[3])).exists());
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+
+        // Once unlocked, `stems[0]` becomes eligible for pruning and its stale `.lock` is cleaned.
+        drop(active_guard);
+        let after_unlock = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            after_unlock,
+            PruneReport {
+                removed_files: 1,
+                removed_bytes: 100,
+                retained_files: 0,
+                retained_bytes: 0,
+            }
+        );
+        assert!(!dir.join(format!("{}.json", stems[0])).exists());
+        assert!(!lock_path.exists());
+    }
+
+    /// Vesper audit L-01: the currently saving session (`keep_stem`) is NEVER pruned even when
+    /// `max_sessions = 0` or `max_bytes = 0`.
+    #[test]
+    fn prune_inactive_sessions_never_removes_current_session() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-keep-stem");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 1_u32);
+        let keep_json = write_test_session_file(&dir, &keep_stem, 4_096, 1_700_000_000);
+        let keep_tips = dir.join(format!("{keep_stem}.tips"));
+        let keep_judged = dir.join(format!("{keep_stem}.judged"));
+        std::fs::write(&keep_tips, "tips-keep\n").unwrap();
+        std::fs::write(&keep_judged, "judged-keep\n").unwrap();
+
+        for i in 2_u32..=4 {
+            write_test_session_file(
+                &dir,
+                &format!("session-{i:032x}"),
+                256,
+                1_700_000_100 + u64::from(i) * 10,
+            );
+        }
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 3,
+                removed_bytes: 3 * 256,
+                retained_files: 0,
+                retained_bytes: 0,
+            }
+        );
+        assert!(keep_json.is_file());
+        assert_eq!(std::fs::read_to_string(&keep_tips).unwrap(), "tips-keep\n");
+        assert_eq!(
+            std::fs::read_to_string(&keep_judged).unwrap(),
+            "judged-keep\n"
+        );
+    }
+
+    /// Vesper audit L-01: non-state files (symlinks, subdirectories, `key`, `.gitignore`,
+    /// `README*`, `.lock`, `.partial`, `.tmp*`, non-hex names) are NEVER removed or followed, and
+    /// a symlinked state directory path is refused without touching its target.
+    #[test]
+    fn prune_inactive_sessions_never_removes_or_follows_non_state_files() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-non-state");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 0_u32);
+        write_test_session_file(&dir, &keep_stem, 64, 1_700_000_000);
+
+        // Two genuine inactive sessions that SHOULD be pruned.
+        let real_a = format!("session-{:032x}", 0xaa_u32);
+        let real_b = format!("session-{:032x}", 0xbb_u32);
+        write_test_session_file(&dir, &real_a, 128, 1_700_000_010);
+        write_test_session_file(&dir, &real_b, 128, 1_700_000_020);
+
+        // Symlinked companion `.tips` on a pruned session MUST NOT be deleted or followed.
+        let outside_tips = scratch.join("outside-tips.txt");
+        std::fs::write(&outside_tips, "do-not-touch-tips").unwrap();
+        let symlinked_tips = dir.join(format!("{real_a}.tips"));
+        std::os::unix::fs::symlink(&outside_tips, &symlinked_tips).unwrap();
+
+        // Non-state regular files, directories, and symlinks masquerading as session files.
+        let key_path = dir.join(KEY_FILE);
+        let ignore_path = dir.join(IGNORE_FILE);
+        let readme_path = dir.join("README.md");
+        let tmp_path = dir.join(".tmp-scratch");
+        let keep_lock_path = dir.join(format!("{keep_stem}.lock"));
+        let partial_path = dir.join(format!("{real_b}.0123456789abcdef.partial"));
+        let non_hex_path = dir.join("session-not-a-valid-hex-digest.json");
+        let subdir_path = dir.join("subdir");
+        let session_named_dir = dir.join(format!("session-{:032x}.json", 0xcc_u32));
+        let outside_target = scratch.join("outside-target.json");
+        let session_named_link = dir.join(format!("session-{:032x}.json", 0xdd_u32));
+
+        std::fs::write(&key_path, [5_u8; 32]).unwrap();
+        std::fs::write(&ignore_path, IGNORE_TEXT).unwrap();
+        std::fs::write(&readme_path, "hooks state dir\n").unwrap();
+        std::fs::write(&tmp_path, "temp\n").unwrap();
+        std::fs::write(&keep_lock_path, b"").unwrap();
+        std::fs::write(&partial_path, "partial").unwrap();
+        std::fs::write(&non_hex_path, "{}").unwrap();
+        std::fs::create_dir(&subdir_path).unwrap();
+        std::fs::create_dir(&session_named_dir).unwrap();
+        std::fs::write(&outside_target, "external-secret").unwrap();
+        std::os::unix::fs::symlink(&outside_target, &session_named_link).unwrap();
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 2,
+                removed_bytes: 256,
+                retained_files: 0,
+                retained_bytes: 0,
+            }
+        );
+
+        assert!(!dir.join(format!("{real_a}.json")).exists());
+        assert!(!dir.join(format!("{real_b}.json")).exists());
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+        for preserved in [
+            &key_path,
+            &ignore_path,
+            &readme_path,
+            &tmp_path,
+            &keep_lock_path,
+            &partial_path,
+            &non_hex_path,
+        ] {
+            assert!(
+                preserved.is_file(),
+                "non-state file {} must never be removed",
+                preserved.display()
+            );
+        }
+        assert!(subdir_path.is_dir());
+        assert!(session_named_dir.is_dir());
+        assert!(
+            std::fs::symlink_metadata(&session_named_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_target).unwrap(),
+            "external-secret"
+        );
+        assert!(
+            std::fs::symlink_metadata(&symlinked_tips)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_tips).unwrap(),
+            "do-not-touch-tips"
+        );
+
+        // Calling prune on a symlinked directory path must be a no-op.
+        let dir_link = scratch.join("hooks-link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        let kept_again = format!("session-{:032x}", 0xee_u32);
+        write_test_session_file(&dir, &kept_again, 64, 1_700_000_050);
+        let noop = prune_inactive_sessions(&dir_link, &keep_stem, 0, 0);
+        assert_eq!(noop, PruneReport::default());
+        assert!(dir.join(format!("{kept_again}.json")).is_file());
+    }
+
+    #[test]
+    fn prune_constants_stem_validation_and_lock_guard_fail_closed() {
+        use nix::fcntl::{Flock, FlockArg};
+
+        assert_eq!(MAX_RETAINED_SESSIONS, 256);
+        assert_eq!(MAX_RETAINED_SESSION_BYTES, 536_870_912);
+        assert_eq!(MIN_PRUNE_AGE, Duration::from_secs(86_400));
+
+        assert!(is_session_stem(&format!("session-{:032x}", 0x1a2b_u32)));
+        assert!(!is_session_stem("session-abc"));
+        assert!(!is_session_stem("session-0000000000000000000000000000000g"));
+        assert!(!is_session_stem("other-00000000000000000000000000000001"));
+
+        let tmp = deep_diff_forge_testkit::Scratch::new("prune-lock-guard");
+        let dir = tmp.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+        let at = At::open(&dir, false).unwrap();
+
+        // Missing `.lock` MUST create and acquire an exclusive flock (never proceed unlocked).
+        let missing_stem = format!("session-{:032x}", 1_u32);
+        let guard = try_lock_session_for_prune(&at, &missing_stem);
+        assert!(guard.is_some());
+        assert!(dir.join(format!("{missing_stem}.lock")).is_file());
+        drop(guard);
+
+        let symlink_stem = format!("session-{:032x}", 2_u32);
+        let outside = tmp.join("outside.lock");
+        std::fs::write(&outside, b"").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(format!("{symlink_stem}.lock"))).unwrap();
+        assert!(try_lock_session_for_prune(&at, &symlink_stem).is_none());
+
+        let dir_lock_stem = format!("session-{:032x}", 3_u32);
+        std::fs::create_dir(dir.join(format!("{dir_lock_stem}.lock"))).unwrap();
+        assert!(try_lock_session_for_prune(&at, &dir_lock_stem).is_none());
+
+        let regular_stem = format!("session-{:032x}", 4_u32);
+        let lock_path = dir.join(format!("{regular_stem}.lock"));
+        std::fs::write(&lock_path, b"").unwrap();
+        let holder = Flock::lock(
+            std::fs::File::open(&lock_path).unwrap(),
+            FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap();
+        assert!(try_lock_session_for_prune(&at, &regular_stem).is_none());
+        drop(holder);
+        assert!(try_lock_session_for_prune(&at, &regular_stem).is_some());
+    }
+
+    /// Blinded audit B4 + N3 regression: sessions modified within `MIN_PRUNE_AGE` (idle between
+    /// tool calls) are NEVER pruned even when caps are 0, while stale sessions and stale orphaned
+    /// `.tips`/`.judged` companions ARE pruned safely under the `.lock` flock.
+    #[test]
+    fn prune_respects_grace_age_protects_live_sessions_and_cleans_orphans() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-grace-age");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+        let at = At::open(&dir, false).unwrap();
+
+        let ref_secs = 1_750_000_000_u64;
+        let ref_time = std::time::UNIX_EPOCH + Duration::from_secs(ref_secs);
+        let keep_stem = format!("session-{:032x}", 0_u32);
+        let live_idle = format!("session-{:032x}", 1_u32);
+        let stale_ended = format!("session-{:032x}", 2_u32);
+        let stale_orphan = format!("session-{:032x}", 3_u32);
+
+        write_test_session_file(&dir, &keep_stem, 64, ref_secs);
+        // Modified 1 hour ago: live session idle between tool calls -> MUST survive!
+        write_test_session_file(&dir, &live_idle, 128, ref_secs - 3_600);
+        // Modified 25 hours ago: stale session -> MUST be pruned!
+        write_test_session_file(&dir, &stale_ended, 256, ref_secs - 90_000);
+        // Orphaned `.tips` without `.json`, modified 25 hours ago -> MUST be pruned!
+        let orphan_tips = dir.join(format!("{stale_orphan}.tips"));
+        let mut f = std::fs::File::create(&orphan_tips).unwrap();
+        std::io::Write::write_all(&mut f, b"deadbeef\n").unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(ref_secs - 90_000))
+            .unwrap();
+
+        let report = prune_inactive_sessions_at(&at, &keep_stem, 0, 0, MIN_PRUNE_AGE, ref_time);
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(report.removed_bytes, 256 + 9);
+        assert_eq!(report.retained_files, 1);
+        assert_eq!(report.retained_bytes, 128);
+        assert!(dir.join(format!("{live_idle}.json")).is_file());
+        assert!(!dir.join(format!("{stale_ended}.json")).exists());
+        assert!(!orphan_tips.exists());
     }
 }

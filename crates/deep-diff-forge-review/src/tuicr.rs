@@ -402,6 +402,25 @@ fn observed_model(provider: Provider, stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 /// An admitted report with the evidence identifying it.
+/// Why a report whose model text holds a note tag is not exported (KI-024).
+const FORGED_TAG: &str = "model text holds a council note tag (`[DDF-COUNCIL ` or `[ddf:`), which would pass for a note's header or link the note to another finding on import; not exported";
+/// Whether any model-written text of `report` holds one of the tags the import reads as a
+/// finding's identity (`journal::tagged_keys`). Escaping cannot help here: the import finds a tag
+/// anywhere in a note, so such a report is refused, not exported.
+fn forges_a_tag(report: &Report) -> bool {
+    let tagged = |text: &str| text.contains("[DDF-COUNCIL ") || text.contains("[ddf:");
+    tagged(&report.summary)
+        || report.findings.iter().any(|f| {
+            tagged(&f.id)
+                || tagged(&f.claim)
+                || tagged(&f.falsifier)
+                || f.citations.iter().any(|c| tagged(&c.artifact_id))
+        })
+        || report
+            .responses
+            .iter()
+            .any(|r| tagged(&r.finding_id) || tagged(&r.rationale))
+}
 struct Admitted {
     report: Report,
     reviewer: Reviewer,
@@ -465,6 +484,13 @@ fn admitted_reports(
                 return Err(refuse(
                     "provider transcript does not match its execution receipt".into(),
                 ));
+            }
+            if forges_a_tag(&report) {
+                skipped.push(SkippedReport {
+                    report: file,
+                    reason: FORGED_TAG.into(),
+                });
+                continue;
             }
             admitted.push(Admitted {
                 model: observed_model(reviewer.provider, &stdout, &stderr),
@@ -560,6 +586,21 @@ impl Binding<'_> {
     }
 }
 
+/// Model text in a note (KI-024), by the project's terminal escaping
+/// ([`deep_diff_forge_core::display_safe`]): an escape sequence, another control character or a
+/// bidi or invisible character shows as `\xHH` or `\u{XXXX}`. One-line fields keep no line feed;
+/// a block keeps its line feeds but every line is quoted with `> `, so no model line can stand at
+/// the start of a line and pass for the note's `[DDF-COUNCIL …]` header.
+fn inline(text: &str) -> String {
+    deep_diff_forge_core::display_safe(text.trim()).into_owned()
+}
+fn quoted(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|line| format!("> {}", deep_diff_forge_core::display_safe(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn header(run_id: &str, admitted: &Admitted, item: &str, severity: &str) -> String {
     let requested = admitted
         .reviewer
@@ -596,7 +637,14 @@ fn finding_content(
     let citations = finding
         .citations
         .iter()
-        .map(|c| format!("- {}:{}-{}", c.artifact_id, c.start_line, c.end_line))
+        .map(|c| {
+            format!(
+                "- {}:{}-{}",
+                inline(&c.artifact_id),
+                c.start_line,
+                c.end_line
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let anchor = match (target, downgraded) {
@@ -618,11 +666,11 @@ fn finding_content(
         header(
             &binding.manifest.run_id,
             a,
-            &format!("finding={}", finding.id),
+            &format!("finding={}", inline(&finding.id)),
             severity_label(finding.severity)
         ),
-        finding.claim.trim(),
-        finding.falsifier.trim(),
+        quoted(&finding.claim),
+        inline(&finding.falsifier),
         if checks.is_empty() { "none" } else { &checks },
     )
 }
@@ -663,7 +711,7 @@ fn plan(
                 header(run_id, a, "finding=(report summary)", "n/a"),
                 report.verdict,
                 report.findings.len(),
-                report.summary.trim()
+                quoted(&report.summary)
             ),
         ));
         for finding in &report.findings {
@@ -691,9 +739,9 @@ fn plan(
                 .map(|r| {
                     format!(
                         "- {}: {}: {}",
-                        r.finding_id,
+                        inline(&r.finding_id),
                         r.disposition.label(),
-                        r.rationale.trim()
+                        inline(&r.rationale)
                     )
                 })
                 .collect::<Vec<_>>()

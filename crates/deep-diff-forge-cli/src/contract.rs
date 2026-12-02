@@ -294,7 +294,7 @@ fn outcomes() -> Vec<&'static str> {
 fn result_schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://github.com/Louranicas/deep-diff-forge/schemas/ddf.result.v1.json",
+        "$id": "https://gitlab.com/lukeomahoney/deep-diff-forge/-/raw/main/schemas/ddf.result.v1.json",
         "title": RESULT_SCHEMA,
         "description": "What one deep-diff-forge CLI process did, as reported by `deep-diff-forge envelope -- <command…>`. A parsed stdout is the command's JSON value re-serialised (key order and number text may differ); byte-exact consumers read the command directly. The envelope sets no deadline of its own.",
         "type": "object",
@@ -391,7 +391,7 @@ fn diagnostics_schema() -> Value {
     );
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["$id"] = json!(format!(
-        "https://github.com/Louranicas/deep-diff-forge/schemas/{DIAGNOSTICS_SCHEMA}.json"
+        "https://gitlab.com/lukeomahoney/deep-diff-forge/-/raw/main/schemas/{DIAGNOSTICS_SCHEMA}.json"
     ));
     schema["title"] = json!(DIAGNOSTICS_SCHEMA);
     schema["description"] = json!(
@@ -752,6 +752,14 @@ mod tests {
     fn schema_names_its_documents() {
         let v: Value = serde_json::from_str(&schema(&[]).unwrap()).unwrap();
         assert_eq!(v["title"], RESULT_SCHEMA);
+        assert_eq!(
+            result_schema()["$id"],
+            "https://gitlab.com/lukeomahoney/deep-diff-forge/-/raw/main/schemas/ddf.result.v1.json"
+        );
+        assert_eq!(
+            diagnostics_schema()["$id"],
+            "https://gitlab.com/lukeomahoney/deep-diff-forge/-/raw/main/schemas/deep-diff-forge.diagnostics.v0.json"
+        );
         let v: Value = serde_json::from_str(&schema(&args(&["exit-codes"])).unwrap()).unwrap();
         assert_eq!(v["codes"].as_array().unwrap().len(), EXIT_CODES.len());
         assert_eq!(

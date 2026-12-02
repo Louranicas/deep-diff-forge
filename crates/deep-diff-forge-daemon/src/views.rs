@@ -754,6 +754,7 @@ mod unplaced;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_wait::MAX_PAGES;
     use deep_diff_forge_patch::InputGuards;
 
     /// Six files, one with a 400-line hunk and one line longer than the smallest budget.
@@ -1602,17 +1603,23 @@ mod tests {
             }
         }
 
-        /// Every page of a view, each a request held at the bound, checked.
+        /// Every page of a view, each a request held at the bound, checked; a cursor that comes
+        /// again, or more pages than `MAX_PAGES`, fails the test instead of paging forever.
         fn pages(&mut self, what: &str, mut view: impl FnMut(Option<String>) -> Value) -> usize {
             let (mut cursor, mut pages) = (None, 0);
+            let mut seen = std::collections::HashSet::new();
             loop {
                 let (answer, _) = carried_by(|| view(cursor.take()));
                 self.check(what, &Self::units(&answer));
                 pages += 1;
                 cursor = answer["next_cursor"].as_str().map(str::to_owned);
-                if cursor.is_none() {
+                let Some(next) = &cursor else {
                     return pages;
-                }
+                };
+                assert!(
+                    seen.insert(next.clone()) && pages < MAX_PAGES,
+                    "the pages of {what} did not end: next_cursor {next} after {pages} pages"
+                );
             }
         }
     }

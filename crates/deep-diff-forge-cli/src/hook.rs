@@ -748,7 +748,7 @@ pub(crate) fn contract(
     if let Some(why) = unsaved {
         let _ = writeln!(
             text,
-            "- The start of this session could not be recorded ({}): a later hook takes the commit HEAD names then, so commits made before it are not judged.",
+            "- The start of this session could not be recorded ({}): this session's own baseline was not saved, so a later hook takes the commit HEAD names then as its base; a commit made before that is still judged at a stop where the project's ledger shows it was made after the project was first recorded and it has no stop's verdict there.",
             display_safe(why)
         );
     }
@@ -763,7 +763,9 @@ pub(crate) fn contract(
 /// stop is judged. Before, every such start said nothing (HR-M-1).
 pub(crate) fn contract_trouble(why: &reason::Why) -> String {
     use reason::ReasonClass as C;
-    let judged = "each stop judges the working tree without the session's memory (a failing tree blocks once in each turn; the commits the project's ledger has no verdict for are judged when it has the project's baseline)";
+    // (register KI-072: it said "each stop judges the working tree" also where a stop is
+    // UNJUDGED, in a directory that is no Git repository and in a repository with no commit)
+    let judged = "each stop judges the working tree without the session's memory where the project is a Git repository with a commit (in a directory that is no Git repository, or in a repository with no commit, a stop is UNJUDGED; a failing tree blocks once in each turn; the commits the project's ledger has no verdict for are judged when it has the project's baseline)";
     let (what, end) = match why.class {
         C::StateNoDirectory | C::StateDamaged | C::StateOlder | C::StateNewer => (
             format!("this session's state cannot be used, so no advice will be given and {judged}"),
@@ -822,6 +824,22 @@ pub(crate) fn notice_output(reason: &str, last: bool) -> String {
     json!({
         "systemMessage": message,
         "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context},
+    })
+    .to_string()
+}
+
+/// What an advice hook prints, once per session and reason, when it could not record the
+/// session's state (`reason`, the cause): no advice is given, since advice that cannot be
+/// recorded would be given again after every tool call. It says no more than the hook knows: not
+/// whether the change was read or anything was found (review of P5e, B3 and E2).
+pub(crate) fn unrecorded_output(reason: &str) -> String {
+    let reason = display_safe(reason);
+    let text = format!(
+        "deep-diff-forge: no advice was given because this hook could not record its session state: {reason}. (Said once in this session.)"
+    );
+    json!({
+        "systemMessage": text,
+        "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text},
     })
     .to_string()
 }
@@ -4441,6 +4459,20 @@ mod tests {
             );
             assert!(said.contains(": why"), "{said}");
             assert!(!said.contains('\u{1b}'), "{said}");
+        }
+        // (KI-072, lane T1.4 of 0.11.2: old "… each stop judges the working tree without the
+        // session's memory (a failing tree blocks once in each turn; …)", untrue where a stop is
+        // UNJUDGED; new: the same, said where the project is a repository with a commit, and
+        // UNJUDGED elsewhere)
+        for class in [
+            reason::ReasonClass::StateDamaged,
+            reason::ReasonClass::StateListsDamaged,
+        ] {
+            let said = contract_trouble(&reason::Why::new(class, "why"));
+            assert!(
+                said.contains("each stop judges the working tree without the session's memory where the project is a Git repository with a commit (in a directory that is no Git repository, or in a repository with no commit, a stop is UNJUDGED; a failing tree blocks once in each turn;"),
+                "{said}"
+            );
         }
     }
 

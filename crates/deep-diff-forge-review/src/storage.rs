@@ -649,11 +649,21 @@ fn verify_analysis(analysis: &serde_json::Value, request: &Request) -> Result<St
     )?;
     Ok(review_id)
 }
+/// Every gate mounts paths under the run directory, and Podman's `--volume` splits its value at
+/// `:` and its options at `,`: such a run would pass every review round and then have each gate
+/// refused after the vendoring slot is spent (KI-087). `prepare` refuses it before anything exists.
+fn mountable_run_path(directory: &Path) -> Result<()> {
+    require(
+        directory.to_str().is_some_and(|p| !p.contains([':', ','])),
+        "run directory path is not UTF-8 or holds ':' or ','; council gates mount paths under it and Podman's --volume splits at ':' and ','; choose another run directory",
+    )
+}
 /// Capture a validated analysis, decision and caller-selected context into a new private run.
 /// # Errors
 /// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs.
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
     validate_request(&request)?;
+    crate::execution::provider_environment()?; // the operator's names (KI-022), before any run
     let repository = fs::canonicalize(&request.repository)?;
     require(repository.is_dir(), "repository must be a directory")?;
     request.repository = repository.display().to_string();
@@ -681,6 +691,7 @@ pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
             .file_name()
             .ok_or_else(|| ReviewFailure("run directory must end in a new name".into()))?,
     );
+    mountable_run_path(directory)?;
     let inventory = inventory(&repository)?;
     let tree_before = fingerprint_tree(&repository, &inventory)?;
     let policy_bytes = POLICY.iter().map(|(_, text)| text.len()).sum::<usize>();

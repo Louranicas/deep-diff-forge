@@ -475,3 +475,307 @@ fn diagnose_patch_and_the_change_view_are_the_cli_document_by_bytes() {
         .collect();
     assert_eq!(reassembled(&without), cli);
 }
+
+#[cfg(unix)]
+#[test]
+fn mcp_vault_and_unix_socket_cli_guards_fail_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = deep_diff_forge_testkit::Scratch::new("u-cli");
+    let sock = scratch.join("m.sock");
+    let key_file = scratch.write("v.key", [7_u8; 32]);
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // --vault-key-file without --unix-socket -> exit 2 (USAGE)
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["mcp", "--vault-key-file"])
+        .arg(&key_file)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+
+    // Overlong --unix-socket (> sun_path) -> exit 2 (USAGE)
+    let overlong = format!("/{}", "s".repeat(140));
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["mcp", "--unix-socket", &overlong])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+
+    // All-zero key file -> exit 4 (INVALID_INPUT)
+    let zero_key = scratch.write("zero.key", [0_u8; 32]);
+    std::fs::set_permissions(&zero_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["mcp", "--unix-socket"])
+        .arg(&sock)
+        .arg("--vault-key-file")
+        .arg(&zero_key)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+
+    // World-readable (0644) key file -> exit 3 (IO / PermissionDenied)
+    let open_key = scratch.write("open.key", [9_u8; 32]);
+    std::fs::set_permissions(&open_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["mcp", "--unix-socket"])
+        .arg(&sock)
+        .arg("--vault-key-file")
+        .arg(&open_key)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
+    use deep_diff_forge_core::mcp_security::{
+        MCP_CAPABILITY_LOCKED, MCP_VAULT_CEILING, OPAQUE_MCP_REFUSAL_MSG, VaultCapabilityToken,
+        gyroid_gate_policy_digest,
+    };
+    use deep_diff_forge_core::sha256;
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+
+    let scratch = deep_diff_forge_testkit::Scratch::new("u-live");
+    let sock = scratch.join("m.sock");
+    let key = [0x5a_u8; 32];
+    let key_file = scratch.write("vault.key", key);
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let repo_dir = scratch.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .arg("mcp")
+        .arg("--unix-socket")
+        .arg(&sock)
+        .arg("--vault-key-file")
+        .arg(&key_file)
+        .arg("--allow-repo")
+        .arg(&repo_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait up to 5s for the 0600 Unix socket to appear and accept a connection.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let stream = loop {
+        if let Ok(s) = UnixStream::connect(&sock) {
+            break s;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut err = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            panic!("mcp --unix-socket exited early ({status}): {err}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for MCP UDS socket {}",
+            sock.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    };
+
+    let sock_mode = std::fs::symlink_metadata(&sock)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600);
+
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let euid = deep_diff_forge_daemon::current_euid();
+
+    let mut send_crlf = |req: &Value| -> Value {
+        let frame = format!("{req}\r\n");
+        writer.write_all(frame.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+
+    let mint_meta_digest = |uid: u32, nonce: u64, scope: &str, digest: &[u8; 32]| -> Value {
+        let tok = VaultCapabilityToken::mint(&key, uid, nonce, scope, digest).unwrap();
+        let mut m = meta();
+        m["io.deep-diff-forge/vaultAttestation"] = json!({"nonce": nonce, "mac": tok.mac_hex()});
+        m
+    };
+    let mint_meta = |uid: u32, nonce: u64, scope: &str, payload: &[u8]| -> Value {
+        mint_meta_digest(uid, nonce, scope, &sha256(payload))
+    };
+
+    // 1. Unattested tools/list -> 9 baseline tools (progressive cloaking).
+    let list9 = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {"_meta": meta()}
+    }));
+    assert_eq!(list9["result"]["tools"].as_array().unwrap().len(), 9);
+
+    // 2. Attested tools/list -> 11 tools.
+    let list11 = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {"_meta": mint_meta(euid, 1, "tools/list", b"tools/list")}
+    }));
+    assert_eq!(list11["result"]["tools"].as_array().unwrap().len(), 11);
+
+    // 3. gyroid_gate_patch erases extreme advisory hints and populates BoundedNogoodSet.
+    let unsafe_patch = "--- a/src/u.rs\n+++ b/src/u.rs\n@@ -1 +1 @@\n-fn x() {}\n+fn x() { unsafe { core::ptr::null::<u8>().read() }; }\n";
+    let default_policy =
+        gyroid_gate_policy_digest(&sha256(unsafe_patch.as_bytes()), false, false, 0b11).unwrap();
+    let gate1 = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "_meta": mint_meta_digest(euid, 2, "gyroid_gate_patch", &default_policy),
+            "name": "gyroid_gate_patch",
+            "arguments": {
+                "patch": unsafe_patch,
+                "advisory": {"jev_rank": 1_000_000_000.0, "agent_votes": u64::MAX}
+            }
+        }
+    }));
+    assert_eq!(gate1["result"]["structuredContent"]["verdict"], "deny");
+    assert_eq!(
+        gate1["result"]["structuredContent"]["advisory_erased"],
+        true
+    );
+    assert_eq!(gate1["result"]["structuredContent"]["nogood_hit"], false);
+
+    let gate2 = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "_meta": mint_meta_digest(euid, 3, "gyroid_gate_patch", &default_policy),
+            "name": "gyroid_gate_patch",
+            "arguments": {"patch": unsafe_patch}
+        }
+    }));
+    assert_eq!(gate2["result"]["structuredContent"]["verdict"], "deny");
+    assert_eq!(gate2["result"]["structuredContent"]["nogood_hit"], true);
+
+    // 4. security_posture_report reports live UDS + SO_PEERCRED + vault ceiling + nogood count.
+    let posture = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "_meta": mint_meta(euid, 4, "security_posture_report", b"security_posture_report"),
+            "name": "security_posture_report",
+            "arguments": {}
+        }
+    }));
+    let p = &posture["result"]["structuredContent"];
+    assert_eq!(p["transport"], "unix_domain_socket");
+    assert_eq!(p["peer_uid_bound"], true);
+    assert_eq!(p["vault_active"], true);
+    assert_eq!(p["capability_ceiling"], MCP_VAULT_CEILING);
+    assert_eq!(p["effect_ceiling"], "proc");
+    assert_eq!(p["allowed_repo_count"], 1);
+    assert_eq!(p["nogood_cache"]["entries"], 1);
+
+    // 5. Three invalid probes (replay nonce 4, wrong SO_PEERCRED UID, unattested vault tool) lock session (-32043).
+    let strike1 = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "_meta": mint_meta(euid, 4, "security_posture_report", b"security_posture_report"),
+            "name": "security_posture_report",
+            "arguments": {}
+        }
+    }));
+    assert_eq!(strike1["error"]["code"], MCP_CAPABILITY_LOCKED);
+    assert_eq!(strike1["error"]["message"], OPAQUE_MCP_REFUSAL_MSG);
+
+    let strike2 = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/list",
+        "params": {"_meta": mint_meta(euid.wrapping_add(1), 99, "tools/list", b"tools/list")}
+    }));
+    assert_eq!(strike2["error"]["code"], MCP_CAPABILITY_LOCKED);
+
+    let strike3 = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "_meta": meta(),
+            "name": "security_posture_report",
+            "arguments": {}
+        }
+    }));
+    assert_eq!(strike3["error"]["code"], MCP_CAPABILITY_LOCKED);
+
+    // Locked session refuses even baseline ping with -32043.
+    let locked_ping = send_crlf(&json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "ping",
+        "params": {"_meta": meta()}
+    }));
+    assert_eq!(locked_ping["error"]["code"], MCP_CAPABILITY_LOCKED);
+
+    drop(reader);
+    drop(writer);
+
+    // M-01: A fresh reconnect on a second UnixStream MUST remain locked (-32043) and reject
+    // replayed tokens because replay/breaker state is listener-scoped per peer UID.
+    let reconn = UnixStream::connect(&sock).unwrap();
+    reconn
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut reconn_w = reconn.try_clone().unwrap();
+    let mut reconn_r = BufReader::new(reconn);
+    let reconn_req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "ping",
+        "params": {"_meta": meta()}
+    });
+    reconn_w
+        .write_all(format!("{reconn_req}\r\n").as_bytes())
+        .unwrap();
+    reconn_w.flush().unwrap();
+    let mut reconn_line = String::new();
+    reconn_r.read_line(&mut reconn_line).unwrap();
+    let reconn_resp: Value = serde_json::from_str(&reconn_line).unwrap();
+    assert_eq!(reconn_resp["error"]["code"], MCP_CAPABILITY_LOCKED);
+    drop(reconn_r);
+    drop(reconn_w);
+
+    if child.kill().is_ok() {
+        drop(child.wait());
+    }
+}
