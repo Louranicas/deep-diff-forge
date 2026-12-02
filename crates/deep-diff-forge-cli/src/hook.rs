@@ -10,7 +10,7 @@
 //!   could read like an instruction.
 //! - **A path is data.** It is also chosen by the author of the change, so it is shown quoted,
 //!   with `\`, `"` and control characters escaped (no path closes its quotes), cut at
-//!   [`PATH_SHOWN`] characters, and the message says so ([`shown_path`]).
+//!   [`PATH_SHOWN`](deep_diff_forge_core::PATH_SHOWN) characters, and the message says so ([`shown_path`]).
 //! - **Only a failed verdict can hold a stop, and only while it changes.** A hold is for a
 //!   person, a verdict that could not be made is said to be unjudged, and neither is a pass.
 //!
@@ -29,6 +29,9 @@ use reason::ReasonClass;
 #[path = "reason.rs"]
 pub(crate) mod reason;
 use deep_diff_forge_core::display_safe;
+#[cfg(test)]
+use deep_diff_forge_core::{PATH_SHOWN, quoted_escape};
+use deep_diff_forge_core::{cut_escaped, escape_len, shown_name as shown_form};
 use deep_diff_forge_graph::{remedy, signal_named};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,8 +39,6 @@ use std::sync::{Mutex, PoisonError};
 
 /// The most findings one message lists; the rest are counted.
 pub(crate) const MAX_FINDINGS: usize = 20;
-/// The most characters of a path a message shows.
-pub(crate) const PATH_SHOWN: usize = 120;
 /// The most characters of one message. Claude Code cuts injected text at 10,000 characters.
 pub(crate) const MESSAGE_CAP: usize = 6_000;
 
@@ -212,16 +213,17 @@ pub(crate) fn fresh<'a>(findings: &'a [Finding], reported: &BTreeSet<String>) ->
 }
 
 /// A path as a message shows it: quoted, escaped, and cut when its escaped form is longer than
-/// [`PATH_SHOWN`] characters.
+/// [`PATH_SHOWN`](deep_diff_forge_core::PATH_SHOWN) characters.
 ///
-/// Each character is written as one escape or as itself ([`quoted_escape`]): `\` as `\\`, `"`
+/// Each character is written as one escape or as itself
+/// ([`quoted_escape`](deep_diff_forge_core::quoted_escape)): `\` as `\\`, `"`
 /// as `\"`, `…` as `\u{2026}`, a tab as `\x09`, each other control, bidi and invisible
 /// character as [`display_safe`] writes it (`\x0d`, `\u{202e}`). So no path closes its own
 /// quotes, a carriage return (`\x0d`) and the text `\x0d` (`\\x0d`) are told apart, and two
 /// names shown whole are never shown alike where both are valid UTF-8 (a name that is not is
 /// converted lossily before it gets here: register KI-303): read back by those escapes, the
 /// text between the quotes is the path. A bare `…` is a cut: a path whose escaped form is
-/// longer than [`PATH_SHOWN`] characters keeps the most whole escapes of its start and of its
+/// longer than [`PATH_SHOWN`](deep_diff_forge_core::PATH_SHOWN) characters keeps the most whole escapes of its start and of its
 /// end that fit in 60 characters each, with the cut mark between (up to 123 characters with its
 /// quotes), so two long names can share their cut form; the cut never parts an escape
 /// ([`cut_escaped`]).
@@ -234,97 +236,6 @@ pub(crate) fn shown_path(path: &str) -> String {
         kept.insert(shown.clone());
     }
     shown
-}
-
-/// What [`shown_path`] writes for `path`, without keeping it in [`SHOWN`].
-fn shown_form(path: &str) -> String {
-    let escaped: Vec<char> = quoted_escape(path).chars().collect();
-    let cut: String = if escaped.len() > PATH_SHOWN {
-        // the middle goes, the end stays: the file's name is what a reader looks for
-        let tail = PATH_SHOWN / 2;
-        cut_escaped(&escaped, PATH_SHOWN - tail, tail)
-    } else {
-        escaped.into_iter().collect()
-    };
-    format!("\"{cut}\"")
-}
-
-/// `text` as it stands between the quotes [`shown_path`] writes, uncut: `\` as `\\`, `"` as
-/// `\"`, `…` (the mark of a cut) as `\u{2026}`, a tab as `\x09`, every other character as
-/// [`display_safe`] writes it. Every `\` it writes begins an escape, so the text read back by those escapes is
-/// `text`.
-fn quoted_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    let mut one = [0u8; 4];
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '…' => out.push_str("\\u{2026}"),
-            // (display_safe keeps a tab for source text; in a quoted name it is a control
-            // character like the others: lane ESC, review 1, ESC-A-H1)
-            '\t' => out.push_str("\\x09"),
-            _ => out.push_str(&display_safe(c.encode_utf8(&mut one))),
-        }
-    }
-    out
-}
-
-/// The characters of the escape that begins at `at` in text [`quoted_escape`] wrote: `\x`
-/// and two hex digits, `\u{…}`, `\` and the one character after it, or one character that is
-/// not `\`. Total over any text: a `\` at the end is one character.
-fn escape_len(text: &[char], at: usize) -> usize {
-    if text[at] != '\\' {
-        return 1;
-    }
-    match text.get(at + 1) {
-        None => 1,
-        Some('x') => {
-            2 + text[at + 2..]
-                .iter()
-                .take(2)
-                .take_while(|c| c.is_ascii_hexdigit())
-                .count()
-        }
-        Some('u') if text.get(at + 2) == Some(&'{') => text[at + 3..]
-            .iter()
-            .take(7)
-            .position(|&c| c == '}')
-            .map_or(2, |end| end + 4),
-        Some(_) => 2,
-    }
-}
-
-/// `text` (escaped as [`quoted_escape`] writes it) cut in its middle: its first escapes while
-/// they fit in `head` characters, `…`, and its last escapes while they fit in `tail`, so no
-/// escape is parted at either side of the cut. `text` is longer than `head + tail`.
-fn cut_escaped(text: &[char], head: usize, tail: usize) -> String {
-    let mut starts = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        starts.push(at);
-        at += escape_len(text, at);
-    }
-    let head_end = starts
-        .iter()
-        .chain([&text.len()])
-        .take_while(|&&start| start <= head)
-        .last()
-        .copied()
-        .unwrap_or(0);
-    let tail_from = starts
-        .iter()
-        .rev()
-        .take_while(|&&start| text.len() - start <= tail)
-        .last()
-        .copied()
-        .unwrap_or(text.len())
-        .max(head_end);
-    text[..head_end]
-        .iter()
-        .chain(['…'].iter())
-        .chain(&text[tail_from..])
-        .collect()
 }
 
 /// The most paths [`SHOWN`] keeps: far more than a hook, a check or a command shows. A path

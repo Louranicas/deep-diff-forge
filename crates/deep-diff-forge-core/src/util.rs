@@ -304,6 +304,108 @@ fn push_rendered(out: &mut String, c: char) {
     }
 }
 
+/// The most characters of a path a message shows.
+pub const PATH_SHOWN: usize = 120;
+
+/// A name as a message shows it (moved here from the CLI's hooks, where `shown_path` writes it
+/// and keeps it, lane ESC; lane C2.10 shows untracked names in the acquisition's words with it):
+/// quoted, escaped by [`quoted_escape`], and cut by [`cut_escaped`] in its middle when its escaped
+/// form is longer than [`PATH_SHOWN`] characters. No name closes its own quotes, and two names
+/// shown whole are never shown alike where both are valid UTF-8.
+#[must_use]
+pub fn shown_name(path: &str) -> String {
+    let escaped: Vec<char> = quoted_escape(path).chars().collect();
+    let cut: String = if escaped.len() > PATH_SHOWN {
+        // the middle goes, the end stays: the file's name is what a reader looks for
+        let tail = PATH_SHOWN / 2;
+        cut_escaped(&escaped, PATH_SHOWN - tail, tail)
+    } else {
+        escaped.into_iter().collect()
+    };
+    format!("\"{cut}\"")
+}
+
+/// `text` as it stands between the quotes [`shown_name`] writes, uncut: `\` as `\\`, `"` as
+/// `\"`, `…` (the mark of a cut) as `\u{2026}`, a tab as `\x09`, every other character as
+/// [`display_safe`] writes it. Every `\` it writes begins an escape, so the text read back by those escapes is
+/// `text`.
+#[must_use]
+pub fn quoted_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    let mut one = [0u8; 4];
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '…' => out.push_str("\\u{2026}"),
+            // (display_safe keeps a tab for source text; in a quoted name it is a control
+            // character like the others: lane ESC, review 1, ESC-A-H1)
+            '\t' => out.push_str("\\x09"),
+            _ => out.push_str(&display_safe(c.encode_utf8(&mut one))),
+        }
+    }
+    out
+}
+
+/// The characters of the escape that begins at `at` in text [`quoted_escape`] wrote: `\x`
+/// and two hex digits, `\u{…}`, `\` and the one character after it, or one character that is
+/// not `\`. Total over any text: a `\` at the end is one character.
+#[must_use]
+pub fn escape_len(text: &[char], at: usize) -> usize {
+    if text[at] != '\\' {
+        return 1;
+    }
+    match text.get(at + 1) {
+        None => 1,
+        Some('x') => {
+            2 + text[at + 2..]
+                .iter()
+                .take(2)
+                .take_while(|c| c.is_ascii_hexdigit())
+                .count()
+        }
+        Some('u') if text.get(at + 2) == Some(&'{') => text[at + 3..]
+            .iter()
+            .take(7)
+            .position(|&c| c == '}')
+            .map_or(2, |end| end + 4),
+        Some(_) => 2,
+    }
+}
+
+/// `text` (escaped as [`quoted_escape`] writes it) cut in its middle: its first escapes while
+/// they fit in `head` characters, `…`, and its last escapes while they fit in `tail`, so no
+/// escape is parted at either side of the cut. `text` is longer than `head + tail`.
+#[must_use]
+pub fn cut_escaped(text: &[char], head: usize, tail: usize) -> String {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        starts.push(at);
+        at += escape_len(text, at);
+    }
+    let head_end = starts
+        .iter()
+        .chain([&text.len()])
+        .take_while(|&&start| start <= head)
+        .last()
+        .copied()
+        .unwrap_or(0);
+    let tail_from = starts
+        .iter()
+        .rev()
+        .take_while(|&&start| text.len() - start <= tail)
+        .last()
+        .copied()
+        .unwrap_or(text.len())
+        .max(head_end);
+    text[..head_end]
+        .iter()
+        .chain(['…'].iter())
+        .chain(&text[tail_from..])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
