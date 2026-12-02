@@ -158,6 +158,42 @@ pub enum GitConfinement {
     Required,
 }
 
+impl GitConfinement {
+    /// Parse an explicit `DDF_CONFINED_GIT` environment value, failing closed on any unknown or
+    /// malformed value (never silently degrading to `BestEffort`).
+    ///
+    /// # Errors
+    /// Returns [`GitAcquireError::ConfinementUnavailable`] for any value other than `"1"`,
+    /// `"required"`, `"true"`, `"0"`, `"off"`, `"false"`, `"best_effort"`, or `"best-effort"`.
+    pub fn parse_env_value(value: &OsStr) -> Result<Self, GitAcquireError> {
+        match value.to_str() {
+            Some("1" | "required" | "true") => Ok(Self::Required),
+            Some("0" | "off" | "false") => Ok(Self::Off),
+            Some("best_effort" | "best-effort") => Ok(Self::BestEffort),
+            _ => Err(GitAcquireError::ConfinementUnavailable {
+                detail: "invalid DDF_CONFINED_GIT value; expected 1/required/true, 0/off/false, or best_effort".to_owned(),
+            }),
+        }
+    }
+
+    /// Read `DDF_CONFINED_GIT` from the process environment, defaulting to [`Self::BestEffort`]
+    /// only when unset and failing closed on any invalid value.
+    ///
+    /// # Errors
+    /// Returns [`GitAcquireError::ConfinementUnavailable`] if `DDF_CONFINED_GIT` is set to an
+    /// unrecognized value.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the Git-confinement door: reads operator DDF_CONFINED_GIT policy with fail-closed parsing"
+    )]
+    pub fn from_env() -> Result<Self, GitAcquireError> {
+        match std::env::var_os("DDF_CONFINED_GIT") {
+            None => Ok(Self::BestEffort),
+            Some(value) => Self::parse_env_value(&value),
+        }
+    }
+}
+
 /// Acquisition options.
 #[derive(Debug, Clone)]
 pub struct GitAcquireOptions {
@@ -178,6 +214,9 @@ pub struct GitAcquireOptions {
     pub confinement: GitConfinement,
     /// Path to the `bwrap` (bubblewrap) executable used when confinement is active.
     pub bwrap_program: OsString,
+    /// Additional verified canonical paths to bind read-only inside `bwrap` (e.g., approved
+    /// submodule Git directories discovered by [`look_at_submodules_collecting`]).
+    pub extra_ro_binds: Vec<PathBuf>,
 }
 
 /// The default [`GitAcquireOptions::time_limit`].
@@ -193,6 +232,7 @@ impl Default for GitAcquireOptions {
             time_limit: DEFAULT_GIT_TIME_LIMIT,
             confinement: GitConfinement::BestEffort,
             bwrap_program: OsString::from("/usr/bin/bwrap"),
+            extra_ro_binds: Vec::new(),
         }
     }
 }
@@ -352,17 +392,310 @@ struct PrivateGitRuntime {
     snap_worktree_config: Option<PathBuf>,
 }
 
+/// Maximum recursion depth when snapshotting `[include]` / `[includeIf]` chains inside a
+/// repository's Git configuration (H-04).
+const MAX_CONFIG_INCLUDE_DEPTH: usize = 8;
+
+/// Maximum number of included repository config files snapshotted per acquisition (H-04).
+const MAX_CONFIG_INCLUDE_FILES: usize = 64;
+
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether `target` (lexically or after canonicalizing its deepest existing ancestor) lies inside
+/// the repository (`dirs.top`, `dirs.common_dir`, or `dirs.git_dir`).
+fn path_is_inside_repo(target: &Path, dirs: &RepositoryDirs) -> bool {
+    let norm = normalize_lexical_path(target);
+    let inside = |p: &Path| {
+        p.starts_with(&dirs.top) || p.starts_with(&dirs.common_dir) || p.starts_with(&dirs.git_dir)
+    };
+    if inside(&norm) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(&norm)
+        && inside(&canon)
+    {
+        return true;
+    }
+    let mut cur = norm.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Ok(canon) = std::fs::canonicalize(parent) {
+            return inside(&canon);
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Parse a Git config `[section]` / `[section "subsection"]` header at the start of `trimmed`,
+/// returning `(is_include_section, remainder_after_closing_bracket)`.
+fn parse_config_section_header(trimmed: &str) -> Option<(bool, &str)> {
+    let rest = trimmed.strip_prefix('[')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ']' && !in_quotes {
+            close_idx = Some(idx);
+            break;
+        }
+    }
+    let close = close_idx?;
+    let header = rest[..close].trim();
+    let section_name = header
+        .split(|c: char| c.is_ascii_whitespace() || c == '"')
+        .next()
+        .unwrap_or("");
+    let is_include = section_name.eq_ignore_ascii_case("include")
+        || section_name.eq_ignore_ascii_case("includeif");
+    Some((is_include, &rest[close + 1..]))
+}
+
+/// Parse a Git config key/value assignment inside an `[include]` / `[includeIf]` section.
+/// Rejects line continuations or unparseable escape/quote syntax so an attacker cannot smuggle an
+/// unrewritten repo-local `[include] path` past the snapshotter.
+fn parse_include_path_assignment(line: &str) -> Result<Option<String>, GitAcquireError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return Ok(None);
+    }
+    if trimmed.ends_with('\\') {
+        return Err(GitAcquireError::FileRefused {
+            side: "repository",
+            detail: "unsupported multiline continuation inside Git [include] section".to_owned(),
+        });
+    }
+    let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+        return Ok(None);
+    };
+    if !raw_key.trim().eq_ignore_ascii_case("path") {
+        return Ok(None);
+    }
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut trailing_ws = 0usize;
+    for ch in raw_val.trim_start().chars() {
+        if escaped {
+            match ch {
+                '\\' | '"' => out.push(ch),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                _ => {
+                    return Err(GitAcquireError::FileRefused {
+                        side: "repository",
+                        detail: "unsupported escape sequence in Git [include] path".to_owned(),
+                    });
+                }
+            }
+            escaped = false;
+            trailing_ws = 0;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            trailing_ws = 0;
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        if !in_quotes && ch.is_ascii_whitespace() {
+            out.push(ch);
+            trailing_ws += ch.len_utf8();
+        } else {
+            out.push(ch);
+            trailing_ws = 0;
+        }
+    }
+    if in_quotes || escaped {
+        return Err(GitAcquireError::FileRefused {
+            side: "repository",
+            detail: "unterminated quote or escape in Git [include] path".to_owned(),
+        });
+    }
+    if trailing_ws > 0 {
+        out.truncate(out.len().saturating_sub(trailing_ws));
+    }
+    Ok(Some(out))
+}
+
+/// Format an absolute private snapshot path safely as a Git config double-quoted string.
+fn quote_git_config_path(path: &Path) -> Result<String, GitAcquireError> {
+    let text = path.to_str().ok_or_else(|| GitAcquireError::FileRefused {
+        side: "private runtime",
+        detail: "non-UTF-8 private config snapshot path".to_owned(),
+    })?;
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' | '\r' | '\0' => {
+                return Err(GitAcquireError::FileRefused {
+                    side: "private runtime",
+                    detail: "control character in private config snapshot path".to_owned(),
+                });
+            }
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+/// Recursively snapshot a repository Git config file into `out_path` and rewrite any repo-local
+/// `[include]` / `[includeIf]` `path = ...` entries to point at immutable snapshots inside
+/// `private_dir` (defeating host `rename(2)` config-swap TOCTOU on included files, H-04).
+fn snapshot_and_rewrite_config(
+    source: &Path,
+    dirs: &RepositoryDirs,
+    private_dir: &Path,
+    counter: &mut usize,
+    depth: usize,
+    out_path: &Path,
+) -> Result<bool, GitAcquireError> {
+    if depth > MAX_CONFIG_INCLUDE_DEPTH {
+        return Err(GitAcquireError::FileRefused {
+            side: "repository",
+            detail: "Git config [include] nesting depth exceeds limit".to_owned(),
+        });
+    }
+    let Some(bytes) = read_regular_nofollow_bounded(source, MAX_CONFIG_SNAPSHOT_BYTES)? else {
+        return Ok(false);
+    };
+    let source_dir = source.parent().unwrap_or(&dirs.common_dir);
+    let mut rewritten = Vec::with_capacity(bytes.len());
+    let mut in_include = false;
+
+    for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+        let stripped = raw_line
+            .strip_suffix(b"\n")
+            .unwrap_or(raw_line)
+            .strip_suffix(b"\r")
+            .unwrap_or_else(|| raw_line.strip_suffix(b"\n").unwrap_or(raw_line));
+        let Ok(line_str) = std::str::from_utf8(stripped) else {
+            if in_include {
+                return Err(GitAcquireError::FileRefused {
+                    side: "repository",
+                    detail: "non-UTF-8 line inside Git [include] section".to_owned(),
+                });
+            }
+            rewritten.extend_from_slice(raw_line);
+            continue;
+        };
+        let trimmed = line_str.trim_start();
+        let (header_prefix, body) = if trimmed.starts_with('[') {
+            if let Some((is_inc, rest)) = parse_config_section_header(trimmed) {
+                in_include = is_inc;
+                let prefix_len = line_str.len().saturating_sub(rest.len());
+                (&line_str[..prefix_len], rest)
+            } else {
+                ("", line_str)
+            }
+        } else {
+            ("", line_str)
+        };
+
+        if in_include
+            && let Some(inc_raw) = parse_include_path_assignment(body)?
+            && !inc_raw.is_empty()
+            && !inc_raw.starts_with("~/")
+        {
+            let resolved = if Path::new(&inc_raw).is_absolute() {
+                PathBuf::from(&inc_raw)
+            } else {
+                source_dir.join(&inc_raw)
+            };
+            if path_is_inside_repo(&resolved, dirs) {
+                if *counter >= MAX_CONFIG_INCLUDE_FILES {
+                    return Err(GitAcquireError::FileRefused {
+                        side: "repository",
+                        detail: "Git config [include] file count exceeds limit".to_owned(),
+                    });
+                }
+                let inc_dest = private_dir.join(format!("snap-inc-{}", *counter));
+                *counter += 1;
+                let existed = snapshot_and_rewrite_config(
+                    &resolved,
+                    dirs,
+                    private_dir,
+                    counter,
+                    depth + 1,
+                    &inc_dest,
+                )?;
+                if !existed {
+                    // Snapshot nonexistent targets as an empty immutable file so a post-census
+                    // host `rename(2)` onto that path cannot materialize a live config file.
+                    write_private_file(&inc_dest, b"")?;
+                }
+                if !header_prefix.is_empty() {
+                    rewritten.extend_from_slice(header_prefix.as_bytes());
+                    rewritten.push(b'\n');
+                }
+                let quoted = quote_git_config_path(&inc_dest)?;
+                rewritten.extend_from_slice(format!("\tpath = {quoted}\n").as_bytes());
+                continue;
+            }
+        }
+        rewritten.extend_from_slice(raw_line);
+    }
+
+    write_private_file(out_path, &rewritten)?;
+    Ok(true)
+}
+
 impl PrivateGitRuntime {
-    /// Create a fresh owner-private (`0o700` on Unix) temporary directory that is removed on drop.
+    /// Create a fresh owner-private (`0o700` on Unix) temporary directory outside `dirs` (so
+    /// `TMPDIR` pointing inside a working tree can never pollute `capture_untracked`), removed
+    /// automatically on drop.
     #[expect(
         clippy::disallowed_methods,
         reason = "the private-git-runtime door: RAII owner-private 0700 directory for ephemeral index and config snapshots"
     )]
-    fn create() -> Result<Self, GitAcquireError> {
+    fn create_outside(dirs: Option<&RepositoryDirs>) -> Result<Self, GitAcquireError> {
+        let fallback = PathBuf::from("/tmp");
         let base = std::env::var_os("TMPDIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+            .filter(|candidate| match dirs {
+                Some(d) => !path_is_inside_repo(candidate, d),
+                None => true,
+            })
+            .unwrap_or(fallback);
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = PRIVATE_RUNTIME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -397,29 +730,39 @@ impl PrivateGitRuntime {
         })
     }
 
-    /// Snapshot `<common_dir>/config` and `<git_dir>/config.worktree` (if present) via `O_NOFOLLOW`
-    /// bounded reads so filter census and subsequent Git commands see one immutable snapshot.
+    #[cfg(test)]
+    fn create() -> Result<Self, GitAcquireError> {
+        Self::create_outside(None)
+    }
+
+    /// Snapshot `<common_dir>/config`, `<git_dir>/config.worktree`, and any repo-local `[include]`
+    /// / `[includeIf]` targets via `O_NOFOLLOW` bounded reads so filter census and subsequent Git
+    /// commands see one immutable snapshot tree (H-04).
     fn snapshot_configs(&mut self, dirs: &RepositoryDirs) -> Result<(), GitAcquireError> {
+        let mut inc_counter = 0usize;
         let common_cfg = dirs.common_dir.join("config");
-        if let Some(bytes) = read_regular_nofollow_bounded(&common_cfg, MAX_CONFIG_SNAPSHOT_BYTES)?
-        {
-            let dest = self.dir.join("snap-config");
-            write_private_file(&dest, &bytes)?;
+        let dest = self.dir.join("snap-config");
+        if snapshot_and_rewrite_config(&common_cfg, dirs, &self.dir, &mut inc_counter, 0, &dest)? {
             self.snap_config = Some(dest);
         }
         let worktree_cfg = dirs.git_dir.join("config.worktree");
-        if let Some(bytes) =
-            read_regular_nofollow_bounded(&worktree_cfg, MAX_CONFIG_SNAPSHOT_BYTES)?
-        {
-            let dest = self.dir.join("snap-config.worktree");
-            write_private_file(&dest, &bytes)?;
-            self.snap_worktree_config = Some(dest);
+        let wt_dest = self.dir.join("snap-config.worktree");
+        if snapshot_and_rewrite_config(
+            &worktree_cfg,
+            dirs,
+            &self.dir,
+            &mut inc_counter,
+            0,
+            &wt_dest,
+        )? {
+            self.snap_worktree_config = Some(wt_dest);
         }
         Ok(())
     }
 
     /// Copy `<git_dir>/index` (and any `sharedindex.<40-or-64-hex>` base files for split-index
-    /// repositories) into the private directory via `O_NOFOLLOW` bounded reads.
+    /// repositories) into the private directory via `O_NOFOLLOW` bounded reads, failing closed if
+    /// any `sharedindex.*` entry is a symlink, FIFO, or non-regular file.
     fn prepare_private_index(&mut self, dirs: &RepositoryDirs) -> Result<(), GitAcquireError> {
         let mut remaining = MAX_PRIVATE_INDEX_BYTES;
         let source_index = dirs.git_dir.join("index");
@@ -445,11 +788,17 @@ impl PrivateGitRuntime {
             if !is_shared_index_name(&file_name) {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
+            let kind = entry
+                .file_type()
+                .map_err(|e| GitAcquireError::FileUnreadable {
+                    side: "repository",
+                    detail: format!("{}: {e}", entry.path().display()),
+                })?;
             if !kind.is_file() {
-                continue;
+                return Err(GitAcquireError::FileRefused {
+                    side: "repository",
+                    detail: format!("{} is not a regular file", entry.path().display()),
+                });
             }
             if let Some(shared_bytes) = read_regular_nofollow_bounded(&entry.path(), remaining)? {
                 remaining = remaining.saturating_sub(shared_bytes.len());
@@ -696,12 +1045,197 @@ fn collect_git_dir_bind_entries(dir: &Path) -> Vec<OsString> {
     names.into_iter().collect()
 }
 
+/// Bubblewrap confinement mode for one Git command execution (H-04).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+enum BwrapExecMode {
+    /// Full acquisition confinement with tmpfs-backed config snapshots and a single writable
+    /// private runtime directory.
+    Full(ConfinementMounts),
+    /// Strictly read-only discovery confinement (e.g., `git rev-parse`) with zero writable mounts.
+    ReadOnlyDiscovery(Vec<PathBuf>),
+}
+
 /// Execution context for one acquisition's Git commands (private index + optional confinement).
 struct AcquireExecContext {
     private_index: Option<PathBuf>,
     disable_split_index: bool,
     #[cfg(target_os = "linux")]
-    bwrap: Option<ConfinementMounts>,
+    bwrap: Option<BwrapExecMode>,
+}
+
+/// Collect existing regular protected Git configuration files (system/global) so protected user
+/// filters (e.g. Git LFS) and global `core.excludesFile` remain visible read-only inside `bwrap`
+/// without exposing `$HOME` or `/etc` broadly (B2).
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the protected-git-config door: discovers user/system Git config files to bind read-only in bwrap"
+)]
+fn collect_protected_git_config_ro_binds(options: &GitAcquireOptions) -> Vec<PathBuf> {
+    let env_val = |key: &str| -> Option<OsString> {
+        options
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == OsStr::new(key))
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var_os(key))
+    };
+    let mut candidates = Vec::new();
+    let nosystem = env_val("GIT_CONFIG_NOSYSTEM")
+        .as_deref()
+        .is_some_and(|v| v == OsStr::new("1") || v == OsStr::new("true"));
+    if !nosystem {
+        if let Some(sys) = env_val("GIT_CONFIG_SYSTEM") {
+            if !sys.is_empty() && sys != OsStr::new("/dev/null") {
+                candidates.push(PathBuf::from(sys));
+            }
+        } else {
+            candidates.push(PathBuf::from("/etc/gitconfig"));
+        }
+    }
+    if let Some(global) = env_val("GIT_CONFIG_GLOBAL") {
+        if !global.is_empty() && global != OsStr::new("/dev/null") {
+            candidates.push(PathBuf::from(global));
+        }
+    } else {
+        if let Some(xdg) = env_val("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(xdg).join("git/config"));
+        } else if let Some(home) = env_val("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(home).join(".config/git/config"));
+        }
+        if let Some(home) = env_val("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(home).join(".gitconfig"));
+        }
+    }
+    let mut out = Vec::new();
+    for path in candidates {
+        if path.is_absolute() && std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Collect minimal read-only mounts for confined `git rev-parse` discovery (B3): locates the
+/// nearest ancestor holding `.git` without crossing `GIT_CEILING_DIRECTORIES`, plus any gitdir /
+/// commondir targets referenced by a regular `.git` file, and protected global/system configs.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the discovery-ceiling door: respects GIT_CEILING_DIRECTORIES when locating read-only binds for rev-parse"
+)]
+fn collect_discovery_ro_binds(repo: &Path, options: &GitAcquireOptions) -> (PathBuf, Vec<PathBuf>) {
+    let canonical_repo = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let ceiling_raw = options
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == OsStr::new("GIT_CEILING_DIRECTORIES"))
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os("GIT_CEILING_DIRECTORIES"));
+    let ceilings: Vec<PathBuf> = ceiling_raw
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut binds = Vec::new();
+    let mut cur = canonical_repo.as_path();
+    let mut found_root = false;
+    loop {
+        let dotgit = cur.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dotgit) {
+            binds.push(cur.to_path_buf());
+            if meta.file_type().is_file()
+                && let Some(target) = exact_name(&dotgit, "gitdir: ")
+                && let Ok(git_dir) = std::fs::canonicalize(cur.join(target))
+            {
+                binds.push(git_dir.clone());
+                let commondir_file = git_dir.join("commondir");
+                if std::fs::symlink_metadata(&commondir_file).is_ok_and(|m| m.file_type().is_file())
+                    && let Some(common_rel) = exact_name(&commondir_file, "")
+                    && let Ok(common_dir) = std::fs::canonicalize(git_dir.join(common_rel))
+                {
+                    binds.push(common_dir);
+                }
+            }
+            found_root = true;
+            break;
+        }
+        if ceilings.iter().any(|c| c == cur) {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    if !found_root && canonical_repo.exists() {
+        binds.push(canonical_repo.clone());
+    }
+    binds.extend(collect_protected_git_config_ro_binds(options));
+    (canonical_repo, binds)
+}
+
+/// Build strictly read-only `bwrap` arguments (zero writable mounts) for discovery commands like
+/// `git rev-parse` (B3).
+#[cfg(target_os = "linux")]
+fn build_bwrap_ro_discovery_args(
+    ro_binds: &[PathBuf],
+    cwd: &Path,
+    git_program: &OsStr,
+    git_args: &[&OsStr],
+) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = Vec::with_capacity(48 + git_args.len());
+    argv.extend([
+        OsString::from("--unshare-net"),
+        OsString::from("--die-with-parent"),
+        OsString::from("--new-session"),
+        OsString::from("--proc"),
+        OsString::from("/proc"),
+        OsString::from("--dev"),
+        OsString::from("/dev"),
+    ]);
+    append_system_runtime_mounts(&mut argv);
+    let push_ro = |argv: &mut Vec<OsString>, path: &Path| {
+        argv.push(OsString::from("--ro-bind"));
+        argv.push(path.as_os_str().to_os_string());
+        argv.push(path.as_os_str().to_os_string());
+    };
+    let git_path = Path::new(git_program);
+    if git_path.is_absolute()
+        && !git_path.starts_with("/usr")
+        && !git_path.starts_with("/bin")
+        && let Some(parent) = git_path.parent()
+        && parent != Path::new("/")
+    {
+        let mount_path = if parent == Path::new("/tmp") || parent == Path::new("/var/tmp") {
+            git_path
+        } else {
+            parent
+        };
+        push_ro(&mut argv, mount_path);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for path in ro_binds {
+        if path.exists() && seen.insert(path.clone()) {
+            push_ro(&mut argv, path);
+        }
+    }
+    argv.push(OsString::from("--chdir"));
+    argv.push(cwd.as_os_str().to_os_string());
+    argv.push(OsString::from("--"));
+    argv.push(git_program.to_os_string());
+    argv.extend(git_args.iter().copied().map(OsStr::to_os_string));
+    argv
 }
 
 /// A [`Runner`] bound to an acquisition's [`AcquireExecContext`].
@@ -1013,59 +1547,130 @@ pub(crate) fn build_bwrap_args(
         push_ro(&mut argv, mount_path);
     }
 
-    // Repository working-tree read-only mount.
+    // Repository working-tree read-only mount + deduplicated verified extra read-only binds
+    // (approved submodule Git directories and protected global/system Git configuration files).
     push_ro(&mut argv, &mounts.top);
+    let mut extra_set = std::collections::BTreeSet::new();
     for extra in &mounts.extra_ro_binds {
         if !extra.starts_with(&mounts.private_dir)
             && !extra.starts_with(&mounts.top)
             && !extra.starts_with(&mounts.common_dir)
             && !extra.starts_with(&mounts.git_dir)
+            && extra_set.insert(extra.clone())
         {
             push_ro(&mut argv, extra);
         }
     }
 
-    // Mount `common_dir` as a kernel-private tmpfs populated with read-only binds of its verified
-    // non-config entries plus our immutable `snap-config` snapshot, then `--remount-ro`. Because
-    // the directory itself is a private tmpfs rather than the host directory, a host `rename(2)`
-    // (`mv config.poisoned .git/config`) cannot unlink or replace the mounted `config` dentry.
-    argv.push(OsString::from("--tmpfs"));
-    argv.push(mounts.common_dir.as_os_str().to_os_string());
-    for entry in &mounts.common_dir_entries {
-        let path = mounts.common_dir.join(entry);
-        push_ro(&mut argv, &path);
-    }
-    if let Some(snap) = &mounts.snap_config {
-        argv.push(OsString::from("--ro-bind"));
-        argv.push(snap.as_os_str().to_os_string());
-        argv.push(mounts.common_dir.join("config").into_os_string());
-    }
-    if mounts.git_dir == mounts.common_dir
-        && let Some(snap_wt) = &mounts.snap_worktree_config
-    {
-        argv.push(OsString::from("--ro-bind"));
-        argv.push(snap_wt.as_os_str().to_os_string());
-        argv.push(mounts.common_dir.join("config.worktree").into_os_string());
-    }
-    argv.push(OsString::from("--remount-ro"));
-    argv.push(mounts.common_dir.as_os_str().to_os_string());
-
-    // For linked worktrees (`git_dir != common_dir`), apply the same private tmpfs + immutable
-    // `snap-config.worktree` + `--remount-ro` isolation to `git_dir`.
-    if mounts.git_dir != mounts.common_dir {
+    // Mount `common_dir` and `git_dir` as kernel-private tmpfs directories populated with
+    // read-only binds of their verified non-config entries plus our immutable config snapshots,
+    // then `--remount-ro`. Order parent before child whenever one is nested inside the other
+    // (`common_dir.starts_with(&git_dir)` or `git_dir.starts_with(&common_dir)`) so the parent's
+    // `--tmpfs` never shadows the child's `snap-config` mount (H-04).
+    let mount_git_tmpfs = |argv: &mut Vec<OsString>,
+                           dir: &Path,
+                           entries: &[OsString],
+                           skip_entry: Option<&OsStr>,
+                           snap_cfg: Option<&Path>,
+                           snap_wt: Option<&Path>| {
         argv.push(OsString::from("--tmpfs"));
-        argv.push(mounts.git_dir.as_os_str().to_os_string());
-        for entry in &mounts.git_dir_entries {
-            let path = mounts.git_dir.join(entry);
-            push_ro(&mut argv, &path);
+        argv.push(dir.as_os_str().to_os_string());
+        for entry in entries {
+            if skip_entry == Some(entry.as_os_str()) {
+                continue;
+            }
+            let path = dir.join(entry);
+            push_ro(argv, &path);
         }
-        if let Some(snap_wt) = &mounts.snap_worktree_config {
+        if let Some(snap) = snap_cfg {
+            argv.push(OsString::from("--ro-bind"));
+            argv.push(snap.as_os_str().to_os_string());
+            argv.push(dir.join("config").into_os_string());
+        }
+        if let Some(snap_wt) = snap_wt {
             argv.push(OsString::from("--ro-bind"));
             argv.push(snap_wt.as_os_str().to_os_string());
-            argv.push(mounts.git_dir.join("config.worktree").into_os_string());
+            argv.push(dir.join("config.worktree").into_os_string());
         }
+    };
+    let remount_ro = |argv: &mut Vec<OsString>, dir: &Path| {
         argv.push(OsString::from("--remount-ro"));
-        argv.push(mounts.git_dir.as_os_str().to_os_string());
+        argv.push(dir.as_os_str().to_os_string());
+    };
+
+    if mounts.git_dir == mounts.common_dir {
+        mount_git_tmpfs(
+            &mut argv,
+            &mounts.common_dir,
+            &mounts.common_dir_entries,
+            None,
+            mounts.snap_config.as_deref(),
+            mounts.snap_worktree_config.as_deref(),
+        );
+        remount_ro(&mut argv, &mounts.common_dir);
+    } else if mounts.common_dir.starts_with(&mounts.git_dir) {
+        let child_head = mounts
+            .common_dir
+            .strip_prefix(&mounts.git_dir)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .map(|c| c.as_os_str());
+        mount_git_tmpfs(
+            &mut argv,
+            &mounts.git_dir,
+            &mounts.git_dir_entries,
+            child_head,
+            None,
+            mounts.snap_worktree_config.as_deref(),
+        );
+        mount_git_tmpfs(
+            &mut argv,
+            &mounts.common_dir,
+            &mounts.common_dir_entries,
+            None,
+            mounts.snap_config.as_deref(),
+            None,
+        );
+        remount_ro(&mut argv, &mounts.common_dir);
+        remount_ro(&mut argv, &mounts.git_dir);
+    } else if mounts.git_dir.starts_with(&mounts.common_dir) {
+        mount_git_tmpfs(
+            &mut argv,
+            &mounts.common_dir,
+            &mounts.common_dir_entries,
+            None,
+            mounts.snap_config.as_deref(),
+            None,
+        );
+        mount_git_tmpfs(
+            &mut argv,
+            &mounts.git_dir,
+            &mounts.git_dir_entries,
+            None,
+            None,
+            mounts.snap_worktree_config.as_deref(),
+        );
+        remount_ro(&mut argv, &mounts.git_dir);
+        remount_ro(&mut argv, &mounts.common_dir);
+    } else {
+        mount_git_tmpfs(
+            &mut argv,
+            &mounts.common_dir,
+            &mounts.common_dir_entries,
+            None,
+            mounts.snap_config.as_deref(),
+            None,
+        );
+        remount_ro(&mut argv, &mounts.common_dir);
+        mount_git_tmpfs(
+            &mut argv,
+            &mounts.git_dir,
+            &mounts.git_dir_entries,
+            None,
+            None,
+            mounts.snap_worktree_config.as_deref(),
+        );
+        remount_ro(&mut argv, &mounts.git_dir);
     }
 
     // Writable private directory ONLY (placed AFTER all --ro-bind mounts).
@@ -1381,18 +1986,29 @@ impl Runner<'_> {
         full_git_args.extend(args.iter().copied());
 
         #[cfg(target_os = "linux")]
-        let mut cmd = if let Some(mounts) = ctx.and_then(|c| c.bwrap.as_ref()) {
-            build_bwrap_command(
+        let mut cmd = match ctx.and_then(|c| c.bwrap.as_ref()) {
+            Some(BwrapExecMode::Full(mounts)) => build_bwrap_command(
                 &self.options.bwrap_program,
                 mounts,
                 &self.cwd,
                 &self.options.git_program,
                 &full_git_args,
-            )
-        } else {
-            let mut direct = Command::new(&self.options.git_program);
-            direct.args(full_git_args);
-            direct
+            ),
+            Some(BwrapExecMode::ReadOnlyDiscovery(ro_binds)) => {
+                let mut bwrap = Command::new(&self.options.bwrap_program);
+                bwrap.args(build_bwrap_ro_discovery_args(
+                    ro_binds,
+                    &self.cwd,
+                    &self.options.git_program,
+                    &full_git_args,
+                ));
+                bwrap
+            }
+            None => {
+                let mut direct = Command::new(&self.options.git_program);
+                direct.args(full_git_args);
+                direct
+            }
         };
 
         #[cfg(not(target_os = "linux"))]
@@ -1585,6 +2201,57 @@ pub fn git_version(cwd: &Path, options: &GitAcquireOptions) -> Result<String, Gi
     Ok(String::from_utf8_lossy(&out).trim().to_owned())
 }
 
+/// Run `git rev-parse --show-toplevel --absolute-git-dir --git-common-dir`, confined inside a
+/// strictly read-only `bwrap` mount namespace whenever `use_bwrap` is active (B3).
+fn run_rev_parse_dirs(
+    repo: &Path,
+    options: &GitAcquireOptions,
+    deadline: std::time::Instant,
+    use_bwrap: bool,
+) -> Result<Vec<u8>, GitAcquireError> {
+    #[cfg(target_os = "linux")]
+    let (cwd, ctx) = if use_bwrap {
+        let (canon_repo, ro_binds) = collect_discovery_ro_binds(repo, options);
+        (
+            canon_repo,
+            Some(AcquireExecContext {
+                private_index: None,
+                disable_split_index: false,
+                bwrap: Some(BwrapExecMode::ReadOnlyDiscovery(ro_binds)),
+            }),
+        )
+    } else {
+        (repo.to_path_buf(), None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (cwd, ctx) = {
+        let _ = use_bwrap;
+        (repo.to_path_buf(), None::<AcquireExecContext>)
+    };
+
+    let runner = Runner {
+        options,
+        cwd,
+        deadline,
+        config_env: Vec::new(),
+    };
+    runner
+        .output_reading_confined(
+            "git rev-parse",
+            &[
+                OsStr::new("rev-parse"),
+                OsStr::new("--show-toplevel"),
+                OsStr::new("--absolute-git-dir"),
+                OsStr::new("--git-common-dir"),
+            ],
+            &[0],
+            64 * 1024,
+            None,
+            ctx.as_ref(),
+        )
+        .map(|done| done.stdout)
+}
+
 /// Resolve [`RepositoryDirs`] for the repository containing `repo`, every path canonical.
 ///
 /// # Errors
@@ -1593,23 +2260,9 @@ pub fn repository_dirs(
     repo: &Path,
     options: &GitAcquireOptions,
 ) -> Result<RepositoryDirs, GitAcquireError> {
-    let runner = Runner {
-        options,
-        cwd: repo.to_path_buf(),
-        deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
-    };
-    let out = runner.run(
-        "git rev-parse",
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--show-toplevel"),
-            OsStr::new("--absolute-git-dir"),
-            OsStr::new("--git-common-dir"),
-        ],
-        &[0],
-        64 * 1024,
-    )?;
+    let deadline = deadline_after(options.time_limit);
+    let use_bwrap = resolve_confinement(options, deadline)?;
+    let out = run_rev_parse_dirs(repo, options, deadline, use_bwrap)?;
     let text = String::from_utf8(out).map_err(|_| GitAcquireError::InvalidSelection {
         detail: "the repository's directories are not UTF-8".to_owned(),
     })?;
@@ -1800,30 +2453,39 @@ impl Look {
 /// # Errors
 /// The outer [`GitAcquireError`]: `git ls-files` failed. The inner [`Indirection::Submodule`]:
 /// why the repository is refused.
-pub fn look_at_submodules(
+/// Like [`look_at_submodules`], additionally returning the verified canonical submodule Git
+/// directories (`git_dir` / `common_dir`) that passed `allowed` and the bounded tree walk so
+/// callers can mount them read-only inside `bwrap` (`GitAcquireOptions::extra_ro_binds`, B2).
+/// Runs `git ls-files --stage -z` using an ephemeral private index (M-04) and `bwrap` confinement
+/// when active (H-04, B3) so neither `<git_dir>/index` nor `sharedindex.*` is mutated.
+///
+/// # Errors
+/// The outer [`GitAcquireError`]: confinement or `git ls-files` failed. The inner
+/// [`Indirection::Submodule`]: why the repository is refused.
+pub fn look_at_submodules_collecting(
     dirs: &RepositoryDirs,
     options: &GitAcquireOptions,
     allowed: &dyn Fn(&Path) -> bool,
-) -> Result<Result<(), Indirection>, GitAcquireError> {
+) -> Result<Result<Vec<PathBuf>, Indirection>, GitAcquireError> {
     let deadline = deadline_after(options.time_limit);
-    let mut pinned = options.clone();
-    pinned.env.extend([
-        (
-            OsString::from("GIT_DIR"),
-            dirs.git_dir.clone().into_os_string(),
-        ),
-        (
-            OsString::from("GIT_WORK_TREE"),
-            dirs.top.clone().into_os_string(),
-        ),
-    ]);
-    let listing = Runner {
-        options: &pinned,
-        cwd: dirs.top.clone(),
-        deadline,
-        config_env: Vec::new(),
+    let use_bwrap = resolve_confinement(options, deadline)?;
+    let pinned = with_pinned_dirs(options, dirs);
+    let mut runtime = PrivateGitRuntime::create_outside(Some(dirs))?;
+    if use_bwrap {
+        runtime.snapshot_configs(dirs)?;
     }
-    .run(
+    runtime.prepare_private_index(dirs)?;
+    let ctx = build_exec_context(dirs, &runtime, &pinned, use_bwrap, &[]);
+    let runner = ConfinedRunner {
+        runner: Runner {
+            options: &pinned,
+            cwd: dirs.top.clone(),
+            deadline,
+            config_env: Vec::new(),
+        },
+        ctx: &ctx,
+    };
+    let listing = runner.run(
         "git ls-files",
         &[
             OsStr::new("ls-files"),
@@ -1834,6 +2496,7 @@ pub fn look_at_submodules(
         64 * 1024 * 1024,
     )?;
     let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
+    let mut extra_binds = Vec::new();
     let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
     // each entry is `MODE ID STAGE\tPATH`
     for entry in listing.split(|byte| *byte == 0) {
@@ -1841,26 +2504,13 @@ pub fn look_at_submodules(
             continue;
         };
         let (head, path) = (&entry[..tab], &entry[tab + 1..]);
-        // (any stage, as package C2b has it: each matching index record is resolved; the stages
-        // of an unmerged gitlink name one `<path>/.git`, and a directory already walked is not
-        // walked again)
         if !head.starts_with(b"160000 ") {
             continue;
         }
-        // In this order, per gitlink (review of part two, Astra A3-M6 and C2P2-CL-M1, ruling 3
-        // row 3): the deadline; `lstat` of `<path>/.git`; the Git directory it names; that
-        // directory under a root before anything in it is opened; its `commondir`; that one
-        // under a root; the walks. The only reads are the two of `exact_name`, each of a regular
-        // file by `lstat` and at most 4,096 bytes (a FIFO at `commondir` held a read with no end).
         if passed() {
             return Ok(Err(Indirection::Submodule));
         }
         let relative = path_from_bytes(path.to_vec());
-        // (C2.8c: the way from the top to the gitlink's entry holds no symbolic link, the entry
-        // itself included, looked at by `lstat` per component and never followed: a link there
-        // had `<path>/.git` looked at and read where it led, outside the roots too, before any
-        // roots check. Review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2. An entry
-        // that does not exist is not checked out; Git reads a link there as a type change)
         match no_link_on_the_way(&dirs.top, &relative) {
             Way::Plain => {}
             Way::Absent => continue,
@@ -1870,7 +2520,6 @@ pub fn look_at_submodules(
         let dotgit = at.join(".git");
         let kind = match std::fs::symlink_metadata(&dotgit) {
             Ok(found) => found.file_type(),
-            // (not checked out: Git reads nothing of it)
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Ok(Err(Indirection::Submodule)),
         };
@@ -1898,11 +2547,6 @@ pub fn look_at_submodules(
             return Ok(Err(Indirection::Submodule));
         }
         for dir in [git_dir, common] {
-            // (a directory at or under one already walked is covered: every walk goes through
-            // its whole tree and passes nothing by name. This stops being true the day a walk
-            // omits any subtree: then such a directory must be walked by itself. Review of C2
-            // part two, Vesper H1: with round 2's passed `hooks`, a submodule's Git directory
-            // under it was taken as covered and its links outside were followed.)
             if looked.iter().any(|done| dir.starts_with(done)) {
                 continue;
             }
@@ -1917,13 +2561,27 @@ pub fn look_at_submodules(
             if look.dir(&dir, 0).is_err() || passed() {
                 return Ok(Err(Indirection::Submodule));
             }
+            if !dir.starts_with(&dirs.top)
+                && !dir.starts_with(&dirs.common_dir)
+                && !dir.starts_with(&dirs.git_dir)
+            {
+                extra_binds.push(dir.clone());
+            }
             looked.push(dir);
         }
     }
     if passed() {
         return Ok(Err(Indirection::Submodule));
     }
-    Ok(Ok(()))
+    Ok(Ok(extra_binds))
+}
+
+pub fn look_at_submodules(
+    dirs: &RepositoryDirs,
+    options: &GitAcquireOptions,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Result<(), Indirection>, GitAcquireError> {
+    Ok(look_at_submodules_collecting(dirs, options, allowed)?.map(|_| ()))
 }
 
 /// What [`no_link_on_the_way`] found on the way to a gitlink's entry.
@@ -2040,23 +2698,7 @@ pub fn acquire(
     untracked_only_with_the_working_tree(selection, options)?;
     let deadline = deadline_after(options.time_limit);
     let use_bwrap = resolve_confinement(options, deadline)?;
-    let probe = Runner {
-        options,
-        cwd: repo.to_path_buf(),
-        deadline,
-        config_env: Vec::new(),
-    };
-    let out = probe.run(
-        "git rev-parse",
-        &[
-            OsStr::new("rev-parse"),
-            OsStr::new("--show-toplevel"),
-            OsStr::new("--absolute-git-dir"),
-            OsStr::new("--git-common-dir"),
-        ],
-        &[0],
-        64 * 1024,
-    )?;
+    let out = run_rev_parse_dirs(repo, options, deadline, use_bwrap)?;
     let (reported_root, dirs) = parse_discovered_dirs(repo, &out)?;
     let pinned = with_pinned_dirs(options, &dirs);
     acquire_at(
@@ -2188,31 +2830,91 @@ fn flatten_private_split_index(
     Ok(())
 }
 
+/// Collect canonical Git directories of checked-out submodules (via confined `git ls-files`) so
+/// direct CLI `acquire()` under `bwrap` never silently drops submodule commit changes (B2).
+#[cfg(target_os = "linux")]
+fn discover_direct_submodule_ro_binds(
+    dirs: &RepositoryDirs,
+    runner: &ConfinedRunner<'_>,
+) -> Vec<PathBuf> {
+    let Ok(listing) = runner.run(
+        "git ls-files",
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+        ],
+        &[0],
+        64 * 1024 * 1024,
+    ) else {
+        return Vec::new();
+    };
+    let mut binds = Vec::new();
+    for entry in listing.split(|byte| *byte == 0) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let (head, path) = (&entry[..tab], &entry[tab + 1..]);
+        if !head.starts_with(b"160000 ") {
+            continue;
+        }
+        let relative = path_from_bytes(path.to_vec());
+        if !matches!(no_link_on_the_way(&dirs.top, &relative), Way::Plain) {
+            continue;
+        }
+        let at = dirs.top.join(&relative);
+        let dotgit = at.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dotgit) else {
+            continue;
+        };
+        let Some(git_dir) = submodule_git_dir(&at, &dotgit, meta.file_type()) else {
+            continue;
+        };
+        binds.push(git_dir.clone());
+        let named = git_dir.join("commondir");
+        if std::fs::symlink_metadata(&named).is_ok_and(|m| m.file_type().is_file())
+            && let Some(rel) = exact_name(&named, "")
+            && let Ok(common) = std::fs::canonicalize(git_dir.join(rel))
+            && common.is_dir()
+        {
+            binds.push(common);
+        }
+    }
+    binds
+}
+
 fn build_exec_context(
     dirs: &RepositoryDirs,
     runtime: &PrivateGitRuntime,
+    options: &GitAcquireOptions,
     use_bwrap: bool,
+    extra_submodules: &[PathBuf],
 ) -> AcquireExecContext {
     #[cfg(not(target_os = "linux"))]
-    let _ = (dirs, use_bwrap);
+    let _ = (dirs, options, use_bwrap, extra_submodules);
     AcquireExecContext {
         private_index: Some(runtime.index_file.clone()),
         disable_split_index: true,
         #[cfg(target_os = "linux")]
-        bwrap: use_bwrap.then(|| ConfinementMounts {
-            top: dirs.top.clone(),
-            git_dir: dirs.git_dir.clone(),
-            common_dir: dirs.common_dir.clone(),
-            common_dir_entries: collect_git_dir_bind_entries(&dirs.common_dir),
-            git_dir_entries: if dirs.git_dir == dirs.common_dir {
-                Vec::new()
-            } else {
-                collect_git_dir_bind_entries(&dirs.git_dir)
-            },
-            private_dir: runtime.dir.clone(),
-            snap_config: runtime.snap_config.clone(),
-            snap_worktree_config: runtime.snap_worktree_config.clone(),
-            extra_ro_binds: Vec::new(),
+        bwrap: use_bwrap.then(|| {
+            let mut extra_ro_binds = collect_protected_git_config_ro_binds(options);
+            extra_ro_binds.extend(options.extra_ro_binds.iter().cloned());
+            extra_ro_binds.extend(extra_submodules.iter().cloned());
+            BwrapExecMode::Full(ConfinementMounts {
+                top: dirs.top.clone(),
+                git_dir: dirs.git_dir.clone(),
+                common_dir: dirs.common_dir.clone(),
+                common_dir_entries: collect_git_dir_bind_entries(&dirs.common_dir),
+                git_dir_entries: if dirs.git_dir == dirs.common_dir {
+                    Vec::new()
+                } else {
+                    collect_git_dir_bind_entries(&dirs.git_dir)
+                },
+                private_dir: runtime.dir.clone(),
+                snap_config: runtime.snap_config.clone(),
+                snap_worktree_config: runtime.snap_worktree_config.clone(),
+                extra_ro_binds,
+            })
         }),
     }
 }
@@ -2226,12 +2928,12 @@ fn acquire_at(
     deadline: std::time::Instant,
     use_bwrap: bool,
 ) -> Result<GitAcquisition, GitAcquireError> {
-    let mut runtime = PrivateGitRuntime::create()?;
+    let mut runtime = PrivateGitRuntime::create_outside(Some(dirs))?;
     runtime.snapshot_configs(dirs)?;
     if matches!(selection, GitSelection::WorkingTree | GitSelection::Staged) {
         runtime.prepare_private_index(dirs)?;
     }
-    let ctx = build_exec_context(dirs, &runtime, use_bwrap);
+    let mut ctx = build_exec_context(dirs, &runtime, options, use_bwrap, &[]);
     let census_runner = ConfinedRunner {
         runner: Runner {
             options,
@@ -2252,6 +2954,22 @@ fn acquire_at(
                 .open(&runtime.index_file)
         {
             let _ = file.set_modified(mtime);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if use_bwrap && *selection == GitSelection::WorkingTree && options.extra_ro_binds.is_empty() {
+        let sub_runner = ConfinedRunner {
+            runner: Runner {
+                options,
+                cwd: dirs.top.clone(),
+                deadline,
+                config_env: config_env.clone(),
+            },
+            ctx: &ctx,
+        };
+        let discovered = discover_direct_submodule_ro_binds(dirs, &sub_runner);
+        if !discovered.is_empty() {
+            ctx = build_exec_context(dirs, &runtime, options, use_bwrap, &discovered);
         }
     }
     let runner = ConfinedRunner {
@@ -3499,8 +4217,12 @@ mod runner_tests {
             b"[core]\n"
         );
 
-        let same_ctx = build_exec_context(&same_dirs, &rt, true);
-        assert!(same_ctx.bwrap.as_ref().unwrap().git_dir_entries.is_empty());
+        let default_opts = GitAcquireOptions::default();
+        let same_ctx = build_exec_context(&same_dirs, &rt, &default_opts, true, &[]);
+        let Some(BwrapExecMode::Full(same_bwrap)) = same_ctx.bwrap.as_ref() else {
+            panic!("expected Full bwrap mounts");
+        };
+        assert!(same_bwrap.git_dir_entries.is_empty());
 
         let wt_git_dir = dir.path().join("wt-git");
         std::fs::create_dir(&wt_git_dir).unwrap();
@@ -3511,10 +4233,89 @@ mod runner_tests {
             common_dir: git_dir,
             has_alternates: false,
         };
-        let linked_ctx = build_exec_context(&linked_dirs, &rt, true);
-        assert_eq!(
-            linked_ctx.bwrap.as_ref().unwrap().git_dir_entries,
-            vec![OsString::from("HEAD")]
+        let linked_ctx = build_exec_context(&linked_dirs, &rt, &default_opts, true, &[]);
+        let Some(BwrapExecMode::Full(linked_bwrap)) = linked_ctx.bwrap.as_ref() else {
+            panic!("expected Full bwrap mounts");
+        };
+        assert_eq!(linked_bwrap.git_dir_entries, vec![OsString::from("HEAD")]);
+
+        // B1 Path 2 regression: nested `common_dir.starts_with(&git_dir)` must mount parent
+        // `git_dir` BEFORE child `common_dir` and skip host `common` entry so `snap-config` is
+        // never shadowed.
+        let nested_mounts = ConfinementMounts {
+            private_dir: PathBuf::from("/tmp/priv"),
+            top: PathBuf::from("/repo"),
+            git_dir: PathBuf::from("/repo/.git"),
+            common_dir: PathBuf::from("/repo/.git/common"),
+            git_dir_entries: vec![OsString::from("HEAD"), OsString::from("common")],
+            common_dir_entries: vec![OsString::from("objects")],
+            snap_config: Some(PathBuf::from("/tmp/priv/snap-config")),
+            snap_worktree_config: Some(PathBuf::from("/tmp/priv/snap-config.worktree")),
+            extra_ro_binds: Vec::new(),
+        };
+        let nested_argv = build_bwrap_args(
+            &nested_mounts,
+            Path::new("/repo"),
+            OsStr::new("/usr/bin/git"),
+            &[OsStr::new("diff")],
         );
+        let pos = |flag: &str, val: &str| {
+            nested_argv
+                .windows(2)
+                .position(|w| w[0] == OsStr::new(flag) && w[1] == OsStr::new(val))
+        };
+        let git_tmpfs = pos("--tmpfs", "/repo/.git").expect("git_dir tmpfs");
+        let common_tmpfs = pos("--tmpfs", "/repo/.git/common").expect("common_dir tmpfs");
+        let snap_cfg = nested_argv
+            .windows(3)
+            .position(|w| {
+                w[0] == OsStr::new("--ro-bind")
+                    && w[1] == OsStr::new("/tmp/priv/snap-config")
+                    && w[2] == OsStr::new("/repo/.git/common/config")
+            })
+            .expect("snap-config over-mount");
+        assert!(git_tmpfs < common_tmpfs && common_tmpfs < snap_cfg);
+        assert!(
+            !nested_argv
+                .windows(3)
+                .any(|w| w[0] == OsStr::new("--ro-bind") && w[1] == OsStr::new("/repo/.git/common")),
+            "host common_dir must never be bind-mounted directly over child tmpfs"
+        );
+
+        // B3 Path 2 regression: strict fail-closed `DDF_CONFINED_GIT` parser.
+        assert_eq!(
+            GitConfinement::parse_env_value(OsStr::new("1")).unwrap(),
+            GitConfinement::Required
+        );
+        assert_eq!(
+            GitConfinement::parse_env_value(OsStr::new("required")).unwrap(),
+            GitConfinement::Required
+        );
+        assert_eq!(
+            GitConfinement::parse_env_value(OsStr::new("true")).unwrap(),
+            GitConfinement::Required
+        );
+        assert_eq!(
+            GitConfinement::parse_env_value(OsStr::new("0")).unwrap(),
+            GitConfinement::Off
+        );
+        assert_eq!(
+            GitConfinement::parse_env_value(OsStr::new("off")).unwrap(),
+            GitConfinement::Off
+        );
+        assert_eq!(
+            GitConfinement::parse_env_value(OsStr::new("false")).unwrap(),
+            GitConfinement::Off
+        );
+        assert_eq!(
+            GitConfinement::parse_env_value(OsStr::new("best_effort")).unwrap(),
+            GitConfinement::BestEffort
+        );
+        for invalid in ["", "1\n", "yes", "REQUIRED", "2"] {
+            assert!(matches!(
+                GitConfinement::parse_env_value(OsStr::new(invalid)),
+                Err(GitAcquireError::ConfinementUnavailable { .. })
+            ));
+        }
     }
 }

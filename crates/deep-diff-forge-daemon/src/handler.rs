@@ -934,6 +934,14 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
             crate::protocol::GIT_FAILED,
             "Git confinement is unavailable (the system's words are not repeated to a client)",
         ),
+        deep_diff_forge_patch::GitAcquireError::FileUnreadable { side, .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("could not read {side} file (the system's words are not repeated to a client)"),
+        ),
+        deep_diff_forge_patch::GitAcquireError::FileRefused { side, .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("refused {side} file (the system's words are not repeated to a client)"),
+        ),
         other => RpcError::new(crate::protocol::GIT_FAILED, other.to_string()),
     }
 }
@@ -1025,7 +1033,7 @@ fn acquire_change(
         .flatten()
         .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
         .ok_or_else(|| refused(" does not resolve to a path under"))?;
-    let mut options = change_options(bool_param(params, "include_untracked")?);
+    let mut options = change_options(bool_param(params, "include_untracked")?, wording)?;
     // Git looks for the repository no higher than the widest root that holds the path (lane C2
     // of 0.11.2, C2.2): a repository above the roots was found, and refused with words that told
     // a client a directory above the root is one.
@@ -1056,6 +1064,10 @@ fn acquire_change(
                 "repo {sent}: the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"
             ))
         }
+        Foreign::ConfinementUnavailable => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            "Git confinement is unavailable (the system's words are not repeated to a client)",
+        ),
         // (Git's words, and a path Git named with the system's error, are not repeated)
         Foreign::Undiscovered => RpcError::new(
             crate::protocol::GIT_FAILED,
@@ -1070,9 +1082,12 @@ fn acquire_change(
     crate::deadline::check()?;
     let selection = git_selection_param(params)?;
     // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
-    // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
+    // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8), and
+    // verified submodule Git directories are mounted read-only inside `bwrap` (B2).
     if selection == GitSelection::WorkingTree {
-        refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
+        let submodule_binds =
+            refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
+        options.extra_ro_binds.extend(submodule_binds);
         crate::deadline::check()?;
     }
     // Every Git command of the acquisition runs with the Git directory and the top level the
@@ -1144,6 +1159,8 @@ enum Foreign {
     Borrows,
     /// Git could not name its directories (Git's words are not repeated: review of C1).
     Undiscovered,
+    /// Required bubblewrap confinement is unavailable (H-04, B3).
+    ConfinementUnavailable,
     /// The look inside its Git directories refused it ([`deep_diff_forge_patch::look_inside`]).
     Inside(deep_diff_forge_patch::Indirection),
 }
@@ -1174,8 +1191,56 @@ fn refuse_foreign_git_dirs(
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
 ) -> Result<deep_diff_forge_patch::RepositoryDirs, Foreign> {
-    let dirs =
-        deep_diff_forge_patch::repository_dirs(repo, options).map_err(|_| Foreign::Undiscovered)?;
+    let dirs = deep_diff_forge_patch::repository_dirs(repo, options).map_err(|err| match err {
+        deep_diff_forge_patch::GitAcquireError::ConfinementUnavailable { .. } => {
+            Foreign::ConfinementUnavailable
+        }
+        _ => {
+            // Under Linux `bwrap` confinement, `git rev-parse` refuses to follow symlinks pointing
+            // outside `repo` (exiting 128). Preserve the exact `Indirection::Link` refusal when
+            // `repo/.git` is itself a symlink or holds a symlink/FIFO/device (without touching
+            // outside targets).
+            let dotgit = repo.join(".git");
+            if let Ok(meta) = std::fs::symlink_metadata(&dotgit) {
+                if meta.file_type().is_symlink() {
+                    return Foreign::Inside(deep_diff_forge_patch::Indirection::Link);
+                }
+                if meta.file_type().is_dir()
+                    && !std::fs::symlink_metadata(dotgit.join("HEAD"))
+                        .is_ok_and(|head| head.file_type().is_symlink())
+                {
+                    let probe = deep_diff_forge_patch::RepositoryDirs {
+                        top: repo.to_path_buf(),
+                        git_dir: dotgit.clone(),
+                        common_dir: dotgit,
+                        has_alternates: false,
+                    };
+                    if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
+                        return Foreign::Inside(ind);
+                    }
+                } else if meta.file_type().is_file()
+                    && meta.len() <= 4096
+                    && let Ok(text) = std::fs::read_to_string(&dotgit)
+                    && let Some(raw) = text.strip_prefix("gitdir: ")
+                    && let Ok(git_dir) = std::fs::canonicalize(repo.join(raw.trim_end()))
+                    && allowed.iter().any(|root| git_dir.starts_with(root))
+                    && !std::fs::symlink_metadata(git_dir.join("HEAD"))
+                        .is_ok_and(|head| head.file_type().is_symlink())
+                {
+                    let probe = deep_diff_forge_patch::RepositoryDirs {
+                        top: repo.to_path_buf(),
+                        git_dir: git_dir.clone(),
+                        common_dir: git_dir,
+                        has_alternates: false,
+                    };
+                    if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
+                        return Foreign::Inside(ind);
+                    }
+                }
+            }
+            Foreign::Undiscovered
+        }
+    })?;
     for (what, dir) in [
         ("top level", &dirs.top),
         ("Git directory", &dirs.git_dir),
@@ -1221,12 +1286,12 @@ fn refuse_foreign_submodules(
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
     (sent, wording): (&str, Wording),
-) -> Result<(), RpcError> {
+) -> Result<Vec<std::path::PathBuf>, RpcError> {
     let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
-    match deep_diff_forge_patch::look_at_submodules(dirs, options, &within)
+    match deep_diff_forge_patch::look_at_submodules_collecting(dirs, options, &within)
         .map_err(|e| acquire_error(e, wording))?
     {
-        Ok(()) => Ok(()),
+        Ok(binds) => Ok(binds),
         Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
     }
 }
@@ -1283,30 +1348,22 @@ fn callers_ceiling() -> Option<std::ffi::OsString> {
     std::env::var_os("GIT_CEILING_DIRECTORIES")
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the Git-confinement door: operator may require fail-closed bwrap confinement via DDF_CONFINED_GIT=1"
-)]
-fn configured_git_confinement() -> deep_diff_forge_patch::GitConfinement {
-    match std::env::var_os("DDF_CONFINED_GIT").as_deref() {
-        Some(v) if v == std::ffi::OsStr::new("1") => {
-            deep_diff_forge_patch::GitConfinement::Required
-        }
-        Some(v) if v == std::ffi::OsStr::new("0") => deep_diff_forge_patch::GitConfinement::Off,
-        _ => deep_diff_forge_patch::GitConfinement::BestEffort,
-    }
-}
-
 /// The acquisition options of `review.change`: the shorter Git time limit, untracked files
-/// only when asked for, and `bwrap` confinement (`BestEffort` by default, `Required` under
-/// `DDF_CONFINED_GIT=1`).
-fn change_options(include_untracked: bool) -> deep_diff_forge_patch::GitAcquireOptions {
-    deep_diff_forge_patch::GitAcquireOptions {
+/// only when asked for, and fail-closed `DDF_CONFINED_GIT` confinement (`BestEffort` when unset,
+/// `Required` under `DDF_CONFINED_GIT=1|required|true`, `Off` under `0|off|false`, error on any
+/// invalid value).
+fn change_options(
+    include_untracked: bool,
+    wording: Wording,
+) -> Result<deep_diff_forge_patch::GitAcquireOptions, RpcError> {
+    let confinement =
+        deep_diff_forge_patch::GitConfinement::from_env().map_err(|e| acquire_error(e, wording))?;
+    Ok(deep_diff_forge_patch::GitAcquireOptions {
         include_untracked,
         time_limit: REVIEW_CHANGE_GIT_LIMIT,
-        confinement: configured_git_confinement(),
+        confinement,
         ..deep_diff_forge_patch::GitAcquireOptions::default()
-    }
+    })
 }
 
 /// A refused view is a mistake in the request (budget, cursor, address or path).
@@ -1807,12 +1864,16 @@ mod tests {
     #[test]
     fn review_change_options_bound_git() {
         assert_eq!(REVIEW_CHANGE_GIT_LIMIT, std::time::Duration::from_secs(30));
-        let on = change_options(true);
+        let on = change_options(true, Wording::Released).unwrap();
         assert_eq!(
             (on.include_untracked, on.time_limit),
             (true, REVIEW_CHANGE_GIT_LIMIT)
         );
-        assert!(!change_options(false).include_untracked);
+        assert!(
+            !change_options(false, Wording::Released)
+                .unwrap()
+                .include_untracked
+        );
     }
 
     /// A request holds its line's bytes of the in-flight budget; a Git acquisition holds at least

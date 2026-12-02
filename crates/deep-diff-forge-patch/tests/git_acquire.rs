@@ -1142,6 +1142,10 @@ fn protected_config_keeps_its_filters_and_runs_nothing_else() {
         .map(|(k, v)| (OsString::from(k), v.to_owned()))
         .collect(),
         include_untracked: true,
+        // This filter-neutralization test proves the user's filter runs by `touch`ing a marker
+        // file inside `.git/ddf-protected`, which kernel bwrap confinement intentionally blocks
+        // with EROFS (tested separately in `git_confinement_and_private_index.rs`).
+        confinement: deep_diff_forge_patch::GitConfinement::Off,
         ..GitAcquireOptions::default()
     };
     let baseline = acquire_git(r, &GitSelection::WorkingTree, &with(&benign, None)).unwrap();

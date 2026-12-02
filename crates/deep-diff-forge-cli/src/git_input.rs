@@ -18,8 +18,8 @@ use crate::{InputGuards, emit, emit_review, flag_value, seal_of, validate_review
 use deep_diff_forge_core::exit;
 use deep_diff_forge_core::{display_safe, json_escape};
 use deep_diff_forge_patch::{
-    GitAcquireError, GitAcquireOptions, GitAcquisition, GitPath, GitSelection, PatchParseError,
-    acquire_git,
+    GitAcquireError, GitAcquireOptions, GitAcquisition, GitConfinement, GitPath, GitSelection,
+    PatchParseError, acquire_git,
 };
 
 /// Flags that choose a structured Git selection.
@@ -139,8 +139,10 @@ pub(crate) fn run(selector: &str, opts: &[String]) {
     } else {
         ".".to_owned()
     };
+    let confinement = GitConfinement::from_env().unwrap_or_else(|e| fail(&e));
     let options = GitAcquireOptions {
         include_untracked,
+        confinement,
         ..GitAcquireOptions::default()
     };
     let acquisition =

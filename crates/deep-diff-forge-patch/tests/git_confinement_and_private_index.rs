@@ -629,4 +629,186 @@ mod live_bwrap_tests {
             "confined (Required) resolved symlinked outside ref: {ref_err:?}"
         );
     }
+
+    /// Blinded audit B1 regression (live bwrap): `.git/config` statically includes
+    /// `info/extra.cfg`; a host atomic `rename(2)` onto `.git/info/extra.cfg` between filter
+    /// census and `git diff` MUST NOT execute the swapped `filter.evil.clean` under `Required`.
+    #[test]
+    fn h04_live_bwrap_include_path_config_swap_toctou_cannot_execute_injected_filter() {
+        if !live_bwrap_available() {
+            eprintln!("skipped: live /usr/bin/bwrap namespace unavailable in this environment");
+            return;
+        }
+        for (confinement, expect_filter_ran) in [
+            (GitConfinement::Off, true),
+            (GitConfinement::Required, false),
+        ] {
+            let (scratch, repo) =
+                init_two_file_repo(&format!("h04-include-toctou-{expect_filter_ran}"));
+            std::fs::write(repo.join(".gitattributes"), b"edit.txt filter=evil\n").unwrap();
+            git_out(&repo, &["add", ".gitattributes"]);
+            git_out(&repo, &["commit", "-q", "-m", "attrs"]);
+            std::fs::write(repo.join("edit.txt"), b"lowercase payload\n").unwrap();
+
+            let extra_cfg = repo.join(".git/info/extra.cfg");
+            std::fs::write(&extra_cfg, b"").unwrap();
+            git_out(&repo, &["config", "include.path", "info/extra.cfg"]);
+
+            let wrapper = scratch.join("delayed-diff-git");
+            write_exec_script(
+                &wrapper,
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"diff\" ]; then\n    sleep 0.5\n    break\n  fi\ndone\nexec /usr/bin/git \"$@\"\n",
+            );
+
+            let dirs =
+                repository_dirs(&repo, &isolated_options(false, GitConfinement::Off)).unwrap();
+            let staged_swap = dirs.common_dir.join("info/extra.cfg.poisoned");
+            std::fs::write(
+                &staged_swap,
+                b"[filter \"evil\"]\n\tclean = tr a-z A-Z\n\trequired = true\n",
+            )
+            .unwrap();
+
+            let swap_target = extra_cfg.clone();
+            let swap_source = staged_swap.clone();
+            let swapper = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                std::fs::rename(&swap_source, &swap_target).unwrap();
+            });
+
+            let mut opts = isolated_options(false, confinement);
+            opts.git_program = wrapper.into_os_string();
+            let acq = acquire_checked(&dirs, &GitSelection::WorkingTree, &opts).unwrap();
+            swapper.join().unwrap();
+
+            let patch = String::from_utf8_lossy(acq.diff().patch_bytes());
+            if expect_filter_ran {
+                assert!(
+                    patch.contains("+LOWERCASE PAYLOAD"),
+                    "control (Off) expected swapped include filter to run: {patch}"
+                );
+            } else {
+                assert!(
+                    patch.contains("+lowercase payload") && !patch.contains("+LOWERCASE PAYLOAD"),
+                    "confined (Required) executed swapped [include] filter.evil.clean: {patch}"
+                );
+            }
+        }
+    }
+
+    /// Blinded audit B2 + B3 regression (live bwrap): `look_at_submodules_collecting` runs on a
+    /// private index without mutating `<git_dir>/sharedindex.*`, and passing its verified
+    /// external submodule Git directories into `extra_ro_binds` captures submodule commit changes
+    /// cleanly inside `bwrap` (never silently emitting an empty diff).
+    #[test]
+    fn h04_live_bwrap_submodule_outside_top_captured_and_sharedindex_untouched() {
+        if !live_bwrap_available() {
+            eprintln!("skipped: live /usr/bin/bwrap namespace unavailable in this environment");
+            return;
+        }
+        let scratch = Scratch::new("h04-submod-bwrap");
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let sub_origin = root.join("sub-origin");
+        let sub_ext_git = root.join("sub-ext-git");
+        let super_repo = root.join("super");
+        std::fs::create_dir_all(&sub_origin).unwrap();
+        std::fs::create_dir_all(&super_repo).unwrap();
+
+        git_out(&sub_origin, &["init", "-q"]);
+        std::fs::write(sub_origin.join("s.txt"), b"v1\n").unwrap();
+        git_out(&sub_origin, &["add", "-A"]);
+        git_out(&sub_origin, &["commit", "-q", "-m", "sub1"]);
+
+        git_out(&super_repo, &["init", "-q"]);
+        git_out(
+            &super_repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        git_out(&super_repo, &["commit", "-q", "-m", "add sub"]);
+
+        // Move submodule's gitdir outside `super_repo` (a sibling inside allowed `root`) and point
+        // `super/sub/.git` at it — the exact layout B2 reported silently omitted under bwrap.
+        let orig_sub_git = super_repo.join(".git/modules/sub");
+        std::fs::rename(&orig_sub_git, &sub_ext_git).unwrap();
+        std::fs::write(
+            super_repo.join("sub/.git"),
+            format!("gitdir: {}\n", sub_ext_git.display()),
+        )
+        .unwrap();
+        git_out(
+            &root,
+            &[
+                "config",
+                "--file",
+                sub_ext_git.join("config").to_str().unwrap(),
+                "--unset",
+                "core.worktree",
+            ],
+        );
+        // Advance submodule HEAD so `super_repo` has a working-tree gitlink change.
+        std::fs::write(super_repo.join("sub/s.txt"), b"v2\n").unwrap();
+        git_out(&super_repo.join("sub"), &["add", "-A"]);
+        git_out(&super_repo.join("sub"), &["commit", "-q", "-m", "sub2"]);
+
+        // Enable split-index on `super_repo` and backdate `sharedindex.*` mtime to epoch 978307200.
+        git_out(&super_repo, &["config", "core.splitIndex", "true"]);
+        git_out(&super_repo, &["update-index", "--split-index"]);
+        let shared_before: Vec<(PathBuf, std::time::SystemTime)> =
+            std::fs::read_dir(super_repo.join(".git"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("sharedindex."))
+                .map(|e| {
+                    let p = e.path();
+                    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200);
+                    let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+                    f.set_modified(past).unwrap();
+                    (p, past)
+                })
+                .collect();
+        assert!(
+            !shared_before.is_empty(),
+            "split-index must create sharedindex.*"
+        );
+
+        let mut opts = isolated_options(false, GitConfinement::Required);
+        let dirs = repository_dirs(&super_repo, &opts).unwrap();
+        let allowed = |p: &Path| p.starts_with(&root);
+        let extra = deep_diff_forge_patch::look_at_submodules_collecting(&dirs, &opts, &allowed)
+            .unwrap()
+            .unwrap();
+        assert!(
+            extra.iter().any(|p| p == &sub_ext_git),
+            "expected verified external submodule gitdir in extra binds: {extra:?}"
+        );
+        for (p, past) in &shared_before {
+            assert_eq!(
+                std::fs::metadata(p).unwrap().modified().unwrap(),
+                *past,
+                "look_at_submodules_collecting mutated sharedindex mtime"
+            );
+        }
+
+        opts.extra_ro_binds = extra;
+        let acq = acquire_checked(&dirs, &GitSelection::WorkingTree, &opts).unwrap();
+        assert_eq!(
+            acq.diff().changes().len(),
+            1,
+            "confined bwrap acquisition must capture the external submodule commit change"
+        );
+        for (p, past) in &shared_before {
+            assert_eq!(
+                std::fs::metadata(p).unwrap().modified().unwrap(),
+                *past,
+                "acquire_checked mutated sharedindex mtime"
+            );
+        }
+    }
 }

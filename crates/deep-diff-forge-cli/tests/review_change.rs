@@ -317,12 +317,9 @@ fn a_repo_that_does_not_resolve_under_a_root_gets_one_answer() {
 fn an_answer_repeats_none_of_gits_words() {
     let (inside, outside) = (repo("words-in"), repo("words-out"));
     let marker = "SECRET_VALUE_FROM_OUTSIDE_94817";
-    let leak = outside.0.join("leak.cfg");
+    let leak = inside.0.join(".git/info/leak.cfg");
     std::fs::write(&leak, format!("[diff]\n\trenameLimit = {marker}\n")).unwrap();
-    git(
-        &inside.0,
-        &["config", "include.path", leak.to_str().unwrap()],
-    );
+    git(&inside.0, &["config", "include.path", "info/leak.cfg"]);
     std::fs::write(inside.0.join("src/lib.rs"), "fn c() {}\n").unwrap();
     let engine = allowing(&[&inside.0]);
     let failed = call(
@@ -1079,13 +1076,14 @@ fn what_the_look_passes_and_which_sentence_comes_first() {
     socket_at(&r.0.join(".git/index"));
     let engine = allowing(&[&r.0]);
     let failed = call(&engine, &json!({"repo": r.0, "selection": "working_tree"})).unwrap_err();
-    // (rule 4, C2.8: old, `git diff` was the first Git command to read the index; new, the
-    // listing of the index's gitlinks before a working-tree read, `git ls-files`)
+    // (M-04 + B3 + N1: `look_at_submodules_collecting` copies `.git/index` into an ephemeral
+    // private runtime before spawning `git ls-files`, refusing a non-regular socket at `.git/index`
+    // immediately with a redacted opaque `GIT_FAILED` error.)
     assert_eq!(
         (failed.code, failed.message.as_str()),
         (
             GIT_FAILED,
-            "`git ls-files` exited with status 128; Git's own words are not repeated to a client: run the command in the repository to see them"
+            "refused repository file (the system's words are not repeated to a client)"
         ),
         "a socket at index"
     );
@@ -1955,6 +1953,7 @@ fn a_path_replaced_after_the_look_is_read_as_stated() {
     let serve = |swap: bool| -> String {
         let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
             .args(["mcp", "--allow-repo", root])
+            .env("DDF_CONFINED_GIT", "0")
             .env(
                 "PATH",
                 format!(
@@ -2063,6 +2062,7 @@ fn served_and_counted(roots: &[&Path], repo: &Path, name: &str) -> (Value, usize
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .args(&args)
+        .env("DDF_CONFINED_GIT", "0")
         .env(
             "PATH",
             format!(

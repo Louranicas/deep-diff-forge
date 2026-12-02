@@ -137,6 +137,8 @@ expect "5c gitlab remote URL" 2 "refused: the URL of remote gitlab" \
 git remote set-url gitlab "$t/gitlab.git"
 expect "5d CARGO_HOME with '=' is refused" 2 "refused: CARGO_HOME contains '='" \
   env CARGO_HOME=/nonexistent/a=b/cargo "$tool" build "$head" "$t/out-g"
+expect "5e CARGO_HOME with Unicode NBSP is refused" 2 "refused: CARGO_HOME contains '='" \
+  env CARGO_HOME="$(printf '/nonexistent/a\302\240b/cargo')" "$tool" build "$head" "$t/out-g"
 absent "$t/out-g"
 
 # 7: a second spelling of the binary's name in the archive (review of 0.8.4, R84B-L-2): check 3

@@ -739,8 +739,14 @@ fn release_builds_remap_and_verify_zero_builder_path_leaks() {
     let build_step = step(build, "build release binary");
     let build_run = values(&build_step, "run").join("\n");
     assert!(
-        build_run.contains("RUSTFLAGS=") && build_run.contains("--remap-path-prefix="),
-        "release.yml's `build release binary` step must pass `--remap-path-prefix` via RUSTFLAGS:\n{build_run}"
+        build_run.contains("CARGO_ENCODED_RUSTFLAGS=")
+            && build_run.contains("--remap-path-prefix=")
+            && build_run.contains("CFLAGS=")
+            && build_run.contains("CXXFLAGS=")
+            && build_run.contains("-ffile-prefix-map=")
+            && build_run.contains("os.path.realpath")
+            && build_run.contains("sorted("),
+        "release.yml's `build release binary` step must pass sorted `--remap-path-prefix=` via CARGO_ENCODED_RUSTFLAGS and `-ffile-prefix-map=` via CFLAGS/CXXFLAGS:\n{build_run}"
     );
     for target_prefix in ["/home", "/rustup", "/cargo", "/ddf-src"] {
         assert!(
@@ -755,6 +761,7 @@ fn release_builds_remap_and_verify_zero_builder_path_leaks() {
         smoke_run.contains("grep -aFq")
             && smoke_run.contains("HOME")
             && smoke_run.contains("CARGO_HOME")
+            && smoke_run.contains("os.path.realpath")
             && smoke_run.contains("builder path leaked into release binary"),
         "release.yml's `smoke the release binary` step must reject leaked builder paths:\n{smoke_run}"
     );
@@ -766,12 +773,14 @@ fn release_builds_remap_and_verify_zero_builder_path_leaks() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        code.contains("RUSTFLAGS=")
+        code.contains("CARGO_ENCODED_RUSTFLAGS=")
             && code.contains("--remap-path-prefix=")
             && code.contains("CFLAGS=")
             && code.contains("CXXFLAGS=")
-            && code.contains("-ffile-prefix-map="),
-        "scripts/release_local.sh must pass `--remap-path-prefix=` via RUSTFLAGS and `-ffile-prefix-map=` via CFLAGS/CXXFLAGS"
+            && code.contains("-ffile-prefix-map=")
+            && code.contains("os.path.realpath")
+            && code.contains("sorted("),
+        "scripts/release_local.sh must pass sorted `--remap-path-prefix=` via CARGO_ENCODED_RUSTFLAGS and `-ffile-prefix-map=` via CFLAGS/CXXFLAGS"
     );
     for target_prefix in ["/home", "/rustup", "/cargo", "/ddf-src"] {
         assert!(

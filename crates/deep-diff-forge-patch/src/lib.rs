@@ -39,7 +39,7 @@ pub use decode::{DecodedPatch, decode};
 pub use git_acquire::{
     GitAcquireOptions, GitAcquisition, GitConfinement, GitSelection, Indirection, LOOK_DEPTH,
     LOOK_ENTRIES, RepositoryDirs, acquire as acquire_git, acquire_checked, diff_files, git_version,
-    look_at_submodules, look_inside, repository_dirs,
+    look_at_submodules, look_at_submodules_collecting, look_inside, repository_dirs,
 };
 pub use git_raw::{
     GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,

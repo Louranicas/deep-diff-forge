@@ -79,65 +79,94 @@ strip_trailing_slash() {
 }
 
 canon_path() {
-  if [ -d "$1" ]; then
-    (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
-  else
-    printf '%s\n' "$1"
-  fi
+  python3 -I -c 'import os, sys; p = sys.argv[1]; print(os.path.realpath(p) if p else "")' "$1"
 }
 
-for var in HOME CARGO_HOME RUSTUP_HOME; do
-  case "${!var:-}" in
-    *=* | *[[:space:]]*) die "refused: $var contains '=' or whitespace (incompatible with --remap-path-prefix)" ;;
-  esac
+abs_path() {
+  python3 -I -c 'import os, sys; p = sys.argv[1]; print(os.path.abspath(p) if p else "")' "$1"
+}
+
+validate_remap_path() {
+  local label="$1" val="$2"
+  [ -n "$val" ] || return 0
+  python3 -I - "$label" "$val" <<'EOF' || die "refused: $label contains '=', control, or whitespace characters (incompatible with path prefix remapping)"
+import sys
+label, val = sys.argv[1], sys.argv[2]
+if any(ch == "=" or ord(ch) < 0x20 or ch == "\x7f" or ch.isspace() for ch in val):
+    sys.exit(1)
+EOF
+}
+
+for var in HOME CARGO_HOME RUSTUP_HOME TMPDIR; do
+  validate_remap_path "$var" "${!var:-}"
 done
 home_dir="$(strip_trailing_slash "${HOME:-}")"
-cargo_home="$(strip_trailing_slash "${CARGO_HOME:-$home_dir/.cargo}")"
-rustup_home="$(strip_trailing_slash "${RUSTUP_HOME:-$home_dir/.rustup}")"
+cargo_home="$(strip_trailing_slash "$(abs_path "${CARGO_HOME:-${home_dir:+$home_dir/.cargo}}")")"
+rustup_home="$(strip_trailing_slash "$(abs_path "${RUSTUP_HOME:-${home_dir:+$home_dir/.rustup}}")")"
+tmp_root="$(strip_trailing_slash "$(abs_path "${TMPDIR:-/var/tmp}")")"
+validate_remap_path "CARGO_HOME" "$cargo_home"
+validate_remap_path "RUSTUP_HOME" "$rustup_home"
+validate_remap_path "TMPDIR" "$tmp_root"
 
 # The build's whole environment: nothing of the caller's reaches cargo but these, so no
 # caller RUSTFLAGS, CARGO_PROFILE_* or CARGO_BUILD_* can change the binary the gate tested.
-# build_at() passes only our deterministic --remap-path-prefix RUSTFLAGS explicitly.
+# build_at() passes only our deterministic \x1f-delimited CARGO_ENCODED_RUSTFLAGS + CFLAGS/CXXFLAGS.
 cargo_env() {
-  local envs=(HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/var/tmp}" CARGO_NET_OFFLINE=true
+  local envs=(HOME="${HOME:-}" PATH="$PATH" TMPDIR="$tmp_root" CARGO_NET_OFFLINE=true
     RUSTUP_TOOLCHAIN="$toolchain")
-  [ -z "${CARGO_HOME:-}" ] || envs+=(CARGO_HOME="$CARGO_HOME")
-  [ -z "${RUSTUP_HOME:-}" ] || envs+=(RUSTUP_HOME="$RUSTUP_HOME")
+  [ -z "$cargo_home" ] || envs+=(CARGO_HOME="$cargo_home")
+  [ -z "$rustup_home" ] || envs+=(RUSTUP_HOME="$rustup_home")
   env -i "${envs[@]}" "$@"
 }
 
-# Deterministic RUSTFLAGS / CFLAGS for path-reproducible, builder-path-free release binaries.
-# rustc and gcc/clang apply the last matching prefix map, so the broadest prefix ($HOME)
-# comes first and narrower prefixes ($rustup_home, $cargo_home, <export_src_dir>) come
-# later so they win even when nested under $HOME.
+# Deterministic CARGO_ENCODED_RUSTFLAGS (\x1f-delimited) and CFLAGS/CXXFLAGS for path-reproducible,
+# builder-path-free release binaries. Pairs are sorted strictly shortest-to-longest by UTF-8 byte
+# length so narrower prefixes ALWAYS come later and win under rustc/gcc/clang last-match-wins rules
+# regardless of directory nesting (e.g., CARGO_HOME inside src_dir or HOME).
 build_prefix_flags() {
-  local flag_name="$1" src_dir="$2" flags=() pair from to phys
-  for pair in "$home_dir:/home" "$rustup_home:/rustup" "$cargo_home:/cargo" "$src_dir:/ddf-src"; do
-    from="${pair%:*}"
-    to="${pair##*:}"
-    from="$(strip_trailing_slash "$from")"
-    [ -n "$from" ] && [ "$from" != "/" ] || continue
-    case "$from" in
-      *=* | *[[:space:]]*) die "refused: remap path '$from' contains '=' or whitespace" ;;
-    esac
-    flags+=("${flag_name}${from}=${to}")
-    phys="$(canon_path "$from")"
-    if [ -n "$phys" ] && [ "$phys" != "/" ] && [ "$phys" != "$from" ]; then
-      case "$phys" in
-        *=* | *[[:space:]]*) die "refused: canonical remap path '$phys' contains '=' or whitespace" ;;
-      esac
-      flags+=("${flag_name}${phys}=${to}")
-    fi
-  done
-  printf '%s\n' "${flags[*]}"
+  local mode="$1" src_dir="$2"
+  python3 -I - "$mode" "$home_dir" "$rustup_home" "$cargo_home" "$src_dir" <<'EOF'
+import os, sys
+
+mode, home_dir, rustup_home, cargo_home, src_dir = sys.argv[1:6]
+raw_pairs = [
+    (home_dir, "/home"),
+    (rustup_home, "/rustup"),
+    (cargo_home, "/cargo"),
+    (src_dir, "/ddf-src"),
+]
+seen = {}
+for raw_from, to in raw_pairs:
+    if not raw_from:
+        continue
+    candidates = [raw_from.rstrip("/") or "/"]
+    phys = (os.path.realpath(raw_from) or "").rstrip("/") or "/"
+    if phys != candidates[0]:
+        candidates.append(phys)
+    for src in candidates:
+        if not src or src == "/":
+            continue
+        if any(ch == "=" or ord(ch) < 0x20 or ch == "\x7f" or ch.isspace() for ch in src):
+            sys.stderr.write(f"release_local: refused: remap path contains forbidden character: {src!r}\n")
+            sys.exit(2)
+        seen[src] = to
+
+ordered = sorted(seen.items(), key=lambda kv: (len(kv[0].encode("utf-8")), kv[0], kv[1]))
+if mode == "rust":
+    sys.stdout.write("\x1f".join(f"--remap-path-prefix={src}={to}" for src, to in ordered))
+elif mode == "c":
+    sys.stdout.write(" ".join(f"-ffile-prefix-map={src}={to}" for src, to in ordered))
+else:
+    sys.exit(2)
+EOF
 }
 
-build_rustflags() {
-  build_prefix_flags "--remap-path-prefix=" "$1"
+build_encoded_rustflags() {
+  build_prefix_flags "rust" "$1"
 }
 
 build_cflags() {
-  build_prefix_flags "-ffile-prefix-map=" "$1"
+  build_prefix_flags "c" "$1"
 }
 
 # Version (read as release.yml's smoke reads it), toolchain pin and commit time of a commit.
@@ -231,20 +260,18 @@ pathlib.Path(out).write_text(json.dumps(manifest, indent=2) + "\n", encoding="ut
 EOF
 }
 
-work="$(mktemp -d "${TMPDIR:-/var/tmp}/ddf-release.XXXXXX")"
+work="$(mktemp -d "$tmp_root/ddf-release.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
-case "$work" in
-  *=* | *[[:space:]]*) die "refused: temporary build root '$work' contains '=' or whitespace" ;;
-esac
+validate_remap_path "temporary build root" "$work"
 
 # A fresh export of <commit> in <dir>/src, built as release.yml builds it; prints the binary's SHA-256.
 build_at() {
-  local src_dir="$2/src" rustflags cflags
+  local src_dir="$2/src" encoded_rustflags cflags
   mkdir "$2" "$src_dir"
   git archive --format=tar "$1" | tar -x -C "$src_dir"
-  rustflags="$(build_rustflags "$src_dir")"
+  encoded_rustflags="$(build_encoded_rustflags "$src_dir")"
   cflags="$(build_cflags "$src_dir")"
-  if ! (cd "$src_dir" && cargo_env RUSTFLAGS="$rustflags" CFLAGS="$cflags" CXXFLAGS="$cflags" cargo build --release --locked -p deep-diff-forge-cli --target "$target") \
+  if ! (cd "$src_dir" && cargo_env CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" CFLAGS="$cflags" CXXFLAGS="$cflags" cargo build --release --locked -p deep-diff-forge-cli --target "$target") \
     >"$2/build.log" 2>&1; then
     tail -n 20 "$2/build.log" >&2
     fail "cargo build of $1 in $src_dir failed"
