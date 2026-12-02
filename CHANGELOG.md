@@ -424,6 +424,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   README and `CLAUDE_CODE_BASH_CLI.md` give the range examples from the merge base; a daemon test's
   comment quotes the corrected sentence.
 
+- **A start whose session state cannot be used says where its stops are judged** (register
+  KI-072): it said "each stop judges the working tree without the session's memory" also in a
+  directory that is no Git repository and in a repository with no commit, where a stop is
+  UNJUDGED; it now says "… where the project is a Git repository with a commit (in a directory
+  that is no Git repository, or in a repository with no commit, a stop is UNJUDGED; …)". Words
+  only: the same inputs, exits and decisions.
+
 ### Tests and the gate (lane H1)
 
 - **The no-leak canary** (`tests/no_leak_canary.rs`,

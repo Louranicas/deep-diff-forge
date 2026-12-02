@@ -988,13 +988,16 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   nothing is recorded over it, each stop judges the working tree without it (the stateless
   stop, below), no advice is given (advice says the reason once), and a start says so: "this
   session's state cannot be used, so no advice will be given and each stop judges the working
-  tree without the session's memory (…)". The same holds for the lists of commits beside the
+  tree without the session's memory where the project is a Git repository with a commit (in a
+  directory that is no Git repository, or in a repository with no commit, a stop is UNJUDGED;
+  …)". The same holds for the lists of commits beside the
   state when one is missing or is not the list the state names, except that advice is still
   given; a start says "this session's lists of commits cannot be used, so each stop judges the
-  working tree without the session's memory (…)". That sentence is not true in one place: the
-  state's trouble is found before the place is looked at, so in a directory that is no Git
-  repository, or in a repository with no commit, such a session is told that each stop judges
-  the working tree and its stop is UNJUDGED (nothing can be judged there).
+  working tree without the session's memory where the project is a Git repository with a commit
+  (…)". The state's trouble is found before the place is looked at, so the start names both
+  cases (from 0.11.2; before, a session in a directory that is no Git repository, or in a
+  repository with no commit, was told that each stop judges the working tree, and its stop was
+  UNJUDGED: nothing can be judged there).
   At most five such things are said in full at one stop, and a session remembers 32 as
   said in full; the others are in the line that counts them, at every stop. Everything else is said: Git
   missing or refusing the repository (another owner), a directory inside `.git`, a base that

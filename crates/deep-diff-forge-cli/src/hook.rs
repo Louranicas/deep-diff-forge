@@ -763,7 +763,9 @@ pub(crate) fn contract(
 /// stop is judged. Before, every such start said nothing (HR-M-1).
 pub(crate) fn contract_trouble(why: &reason::Why) -> String {
     use reason::ReasonClass as C;
-    let judged = "each stop judges the working tree without the session's memory (a failing tree blocks once in each turn; the commits the project's ledger has no verdict for are judged when it has the project's baseline)";
+    // (register KI-072: it said "each stop judges the working tree" also where a stop is
+    // UNJUDGED, in a directory that is no Git repository and in a repository with no commit)
+    let judged = "each stop judges the working tree without the session's memory where the project is a Git repository with a commit (in a directory that is no Git repository, or in a repository with no commit, a stop is UNJUDGED; a failing tree blocks once in each turn; the commits the project's ledger has no verdict for are judged when it has the project's baseline)";
     let (what, end) = match why.class {
         C::StateNoDirectory | C::StateDamaged | C::StateOlder | C::StateNewer => (
             format!("this session's state cannot be used, so no advice will be given and {judged}"),
@@ -4457,6 +4459,20 @@ mod tests {
             );
             assert!(said.contains(": why"), "{said}");
             assert!(!said.contains('\u{1b}'), "{said}");
+        }
+        // (KI-072, lane T1.4 of 0.11.2: old "… each stop judges the working tree without the
+        // session's memory (a failing tree blocks once in each turn; …)", untrue where a stop is
+        // UNJUDGED; new: the same, said where the project is a repository with a commit, and
+        // UNJUDGED elsewhere)
+        for class in [
+            reason::ReasonClass::StateDamaged,
+            reason::ReasonClass::StateListsDamaged,
+        ] {
+            let said = contract_trouble(&reason::Why::new(class, "why"));
+            assert!(
+                said.contains("each stop judges the working tree without the session's memory where the project is a Git repository with a commit (in a directory that is no Git repository, or in a repository with no commit, a stop is UNJUDGED; a failing tree blocks once in each turn;"),
+                "{said}"
+            );
         }
     }
 
