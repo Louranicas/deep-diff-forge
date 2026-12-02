@@ -243,16 +243,7 @@ impl Sandbox {
             .filter(|(status, _)| status.success())
             .map(|(_, out)| String::from_utf8_lossy(&out).into_owned());
         let name = container_name(run_id, "rootless-probe")?;
-        let mut args = vec!["run".to_owned(), "--rm".into(), "--pull=never".into()];
-        args.extend(ISOLATION.map(str::to_owned));
-        args.extend([
-            "--network=none".into(),
-            format!("--user={uid}:{gid}"),
-            format!("--name={name}"),
-        ]);
-        args.extend(image.env.iter().map(|(k, v)| format!("--env={k}={v}")));
-        args.push(image.id.clone());
-        args.extend(PROBE_COMMAND.map(str::to_owned));
+        let args = probe_args(&name, image);
         let probe = match &info {
             // Only a rootless Podman is asked to start the probe, and the probe is proved gone.
             Some(answer) if answer.split_whitespace().next() == Some("true") => {
@@ -284,6 +275,7 @@ impl Sandbox {
             .map_err(|_| unreadable("the controller's own mount table (/proc/self/mountinfo)"))?;
         record["probe_mounts"] =
             judge_mounts(probe.as_deref().unwrap_or_default(), &devices(&own))?;
+        record["init"] = init_record(probe.as_deref().unwrap_or_default(), &own);
         Ok(record)
     }
     /// Remove a container that may outlive its killed client, then prove it is gone: `container exists`
@@ -313,33 +305,12 @@ impl Sandbox {
             )?;
         }
         let mut argv = self.runtime.clone();
-        argv.extend(["run", "--rm", "--pull=never"].map(str::to_owned));
-        argv.extend(ISOLATION.map(str::to_owned));
-        argv.extend(
-            [
-                "--init",
-                "--pids-limit=8192",
-                "--memory=32g",
-                // Equal to --memory, so the container gets no swap on top of its memory bound.
-                "--memory-swap=32g",
-            ]
-            .map(str::to_owned),
-        );
-        argv.push(format!("--hostname={HOSTNAME}"));
-        argv.push(format!("--cpus={}", cpus()));
-        // keep-id maps the operator's uid into the container, but the image's own USER would still
-        // run the job; when the two differ (uid 1001 on a GitHub runner) the job cannot read the
-        // controller's private source copy (measured: "could not find `Cargo.toml` in `/src`").
-        argv.push(format!("--user={}", operator()));
-        argv.push(format!("--name={}", spec.name));
+        argv.extend(container_args(spec.name, spec.network));
         // conmon's own deadline backs up the controller's; the controller still removes by name.
         argv.push(format!(
             "--timeout={}",
             spec.timeout_seconds.saturating_add(60)
         ));
-        if !spec.network {
-            argv.push("--network=none".into());
-        }
         argv.push(format!("--volume={}:{WORK}:Z", spec.work.display()));
         argv.push(format!("--volume={}:{SOURCE}:ro,Z", spec.source.display()));
         if let Some(home) = spec.cargo_home {
@@ -443,6 +414,50 @@ fn judge_controller(uid: u32) -> Result<()> {
         "gate sandbox refused: the controller runs as root (effective uid 0); council gates run only under rootless Podman, as an unprivileged user",
     )
 }
+/// The Podman arguments of every container of the council, the rootless probe and each gate alike
+/// (lane CN closing, row 1): `run` and every flag that can change a container's mount table or its
+/// identity. A gate adds only its deadline (`--timeout`), the controller's own volumes, its
+/// environment, working directory and command; the probe its environment and command. So a mount
+/// the operator's configuration or a flag adds to a gate is in the probe's mount table too (the
+/// init program `--init` mounts included). The one difference: the dependency-vendoring job has
+/// the network (`network`), which adds Podman's own `/etc/resolv.conf`.
+fn container_args(name: &str, network: bool) -> Vec<String> {
+    let mut argv = ["run", "--rm", "--pull=never"].map(str::to_owned).to_vec();
+    argv.extend(ISOLATION.map(str::to_owned));
+    argv.extend(
+        [
+            "--init",
+            // An image's declared `VOLUME`s are not mounted (Podman's default makes an anonymous
+            // volume for each).
+            "--image-volume=ignore",
+            "--pids-limit=8192",
+            "--memory=32g",
+            // Equal to --memory, so the container gets no swap on top of its memory bound.
+            "--memory-swap=32g",
+        ]
+        .map(str::to_owned),
+    );
+    argv.push(format!("--hostname={HOSTNAME}"));
+    argv.push(format!("--cpus={}", cpus()));
+    // keep-id maps the operator's uid into the container, but the image's own USER would still
+    // run the job; when the two differ (uid 1001 on a GitHub runner) the job cannot read the
+    // controller's private source copy (measured: "could not find `Cargo.toml` in `/src`").
+    argv.push(format!("--user={}", operator()));
+    argv.push(format!("--name={name}"));
+    if !network {
+        argv.push("--network=none".into());
+    }
+    argv
+}
+/// The rootless probe's arguments: [`container_args`], the image's environment, the image and
+/// [`PROBE_COMMAND`].
+fn probe_args(name: &str, image: &Image) -> Vec<String> {
+    let mut args = container_args(name, false);
+    args.extend(image.env.iter().map(|(k, v)| format!("--env={k}={v}")));
+    args.push(image.id.clone());
+    args.extend(PROBE_COMMAND.map(str::to_owned));
+    args
+}
 /// The probe container's command: each file it reads under a `==> FILE <==` header, so the maps
 /// cannot be told apart wrongly.
 const PROBE_COMMAND: [&str; 8] = [
@@ -462,6 +477,8 @@ enum Root {
     Is(&'static str),
     /// A file of the container's own `userdata` directory in Podman's storage.
     EndsWith(&'static str),
+    /// Any: the init program, whatever path the runtime's configuration names (recorded).
+    Any,
 }
 /// Any filesystem type: the container's own files bound from Podman's storage, whose type is the
 /// host's.
@@ -472,7 +489,7 @@ const ANY_TYPE: &str = "";
 /// filesystems, the read-only container's tmpfs directories, the container's own files, and the
 /// masks over `/proc` and `/sys`. Judged by point and type, not by a path prefix, so a `devices`
 /// entry under `/dev` (measured: `/dev/fuse` as `devtmpfs`) or a bind under `/proc` is refused.
-const PODMAN_MOUNTS: [(&str, &str, Root); 39] = [
+const PODMAN_MOUNTS: [(&str, &str, Root); 40] = [
     ("/", "overlay", Root::Is("/")),
     ("/proc", "proc", Root::Is("/")),
     ("/dev", "tmpfs", Root::Is("/")),
@@ -524,10 +541,64 @@ const PODMAN_MOUNTS: [(&str, &str, Root); 39] = [
     ("/proc/irq", "proc", Root::Is("/irq")),
     ("/proc/sys", "proc", Root::Is("/sys")),
     ("/proc/sysrq-trigger", "proc", Root::Is("/sysrq-trigger")),
+    // `--init`: the init program the runtime's configuration names (`init_path`; catatonit by
+    // default), from the host's filesystem whatever its type; recorded, not verified.
+    ("/run/podman-init", ANY_TYPE, Root::Any),
 ];
 /// Judge the probe's `/proc/self/mountinfo` (KI-307): every mount point is one Podman itself makes
 /// ([`PODMAN_MOUNTS`]: point, type and source root), each at most once. Returns the judged list
 /// (`<point> <type>`), or a refusal naming the other mount points (escaped).
+/// The init program's mount in the probe (`--init`, at `/run/podman-init`), with its identity as
+/// the controller sees it: the path of that device and source root in the controller's own mount
+/// table, and the file's device, inode, size, mode and owner there (lane CN closing, row 1). The
+/// runtime's configuration names the program (`init_path`), so it is recorded, not verified.
+fn init_record(probe: &str, own: &str) -> serde_json::Value {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(fields) = probe_section(probe, "/proc/self/mountinfo").and_then(|lines| {
+        lines
+            .into_iter()
+            .map(|line| line.split(' ').collect::<Vec<_>>())
+            .find(|fields| fields.get(4) == Some(&"/run/podman-init"))
+    }) else {
+        return serde_json::Value::Null;
+    };
+    let (device, root) = (fields[2], fields[3]);
+    // The controller's own mount of that device whose source root holds the init's.
+    let path = own
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .filter(|mount| mount.get(2) == Some(&device))
+        .filter_map(|mount| {
+            let (base, point) = (*mount.get(3)?, *mount.get(4)?);
+            let rest = if base == "/" {
+                Some(root)
+            } else {
+                root.strip_prefix(base).filter(|rest| rest.starts_with('/'))
+            }?;
+            Some((base.len(), format!("{}{rest}", point.trim_end_matches('/'))))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, path)| path);
+    let identity = path
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|file| {
+            serde_json::json!({
+                "device": file.dev(),
+                "inode": file.ino(),
+                "size": file.len(),
+                "mode": format!("{:o}", file.mode()),
+                "owner": file.uid(),
+            })
+        });
+    serde_json::json!({
+        "point": "/run/podman-init",
+        "device": device,
+        "source_root": root,
+        "controller_path": path,
+        "controller_identity": identity,
+    })
+}
 /// The devices (`major:minor`) of a mount table: a probe mount on one of the controller's is backed
 /// by the host.
 fn devices(mountinfo: &str) -> Vec<String> {
@@ -541,7 +612,7 @@ fn devices(mountinfo: &str) -> Vec<String> {
 /// (lane CN closing, row 2), each with why it is on a host device; measured on Podman 6.2.1
 /// (Fedora 45: storage on btrfs, the run root on the user's tmpfs). Their point, type and
 /// source root are judged by [`PODMAN_MOUNTS`] first.
-const PODMAN_HOST_BACKED: [(&str, &str); 18] = [
+const PODMAN_HOST_BACKED: [(&str, &str); 19] = [
     (
         "/etc/passwd",
         "the container's own file in Podman's storage",
@@ -587,6 +658,10 @@ const PODMAN_HOST_BACKED: [(&str, &str); 18] = [
         "/sys/fs/cgroup",
         "cgroup2 has one superblock for the whole system",
     ),
+    (
+        "/run/podman-init",
+        "the init program the runtime's configuration names, from the host",
+    ),
 ];
 /// The source a known mount must name where Podman's own differs from what a host bind shows
 /// (lane CN closing, row 2): Podman's own `/dev/shm` is `shm`, a host tmpfs `tmpfs`.
@@ -617,6 +692,7 @@ fn judge_mounts(probe: &str, host: &[String]) -> Result<serde_json::Value> {
                 && match known_root {
                     Root::Is(exact) => root == exact,
                     Root::EndsWith(end) => root.ends_with(end),
+                    Root::Any => true,
                 }
         }) && PODMAN_SOURCES
             .iter()
@@ -1341,6 +1417,66 @@ mod tests {
                 .to_string()
                 .contains("the probe container's mountinfo could not be read")
         );
+    }
+
+    /// Lane CN closing, row 1: the probe and a gate are started with the same Podman arguments but
+    /// for the name, the gate's deadline, the controller's own volumes and each one's environment,
+    /// working directory and command; `--init` and `--image-volume=ignore` are in both.
+    #[test]
+    fn the_probe_and_a_gate_share_their_podman_arguments() {
+        let spec = Spec {
+            name: "n",
+            image: image(),
+            rootless: &NULL,
+            work: Path::new("/run/work"),
+            source: Path::new("/run/src"),
+            cargo_home: Some(Path::new("/run/home")),
+            vendor: None,
+            inner: &[],
+            timeout_seconds: 1,
+            network: false,
+            mutation: false,
+            fuzz: true,
+        };
+        let gate = printing(0).argv(&spec).unwrap();
+        let probe = super::probe_args("n", image());
+        let shared = |args: &[String]| {
+            let from = args.iter().position(|a| a == "run").unwrap();
+            let until = args.iter().position(|a| *a == image().id).unwrap();
+            args[from..until]
+                .iter()
+                .filter(|a| {
+                    ![
+                        "--name=",
+                        "--timeout=",
+                        "--volume=",
+                        "--tmpfs=",
+                        "--env=",
+                        "--workdir=",
+                    ]
+                    .iter()
+                    .any(|part| a.starts_with(part))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shared(&gate), shared(&probe));
+        for flag in ["--init", "--image-volume=ignore", "--name=n"] {
+            assert!(probe.iter().any(|a| a == flag), "{flag}: {probe:?}");
+        }
+    }
+
+    /// Lane CN closing, row 1: the init mount is recorded with its identity as the controller
+    /// sees it, found through the controller's own mount of the same device.
+    #[test]
+    fn the_init_mount_is_recorded() {
+        let probe = "==> /proc/self/mountinfo <==\n1794 2479 8:17 /ddf-tmp/init.sh /run/podman-init ro - ext4 /dev/sdb1 rw\n";
+        let own = "40 1 8:17 / /var/mnt/storage rw - ext4 /dev/sdb1 rw\n41 1 8:17 /ddf-tmp /elsewhere rw - ext4 /dev/sdb1 rw\n";
+        let record = super::init_record(probe, own);
+        assert_eq!(record["device"], "8:17");
+        assert_eq!(record["source_root"], "/ddf-tmp/init.sh");
+        assert_eq!(record["controller_path"], "/elsewhere/init.sh");
+        assert!(super::init_record("==> /proc/self/mountinfo <==\n", own).is_null());
     }
 
     /// Lane CN round 2, row 4: each of Podman's documented remote selectors is refused before

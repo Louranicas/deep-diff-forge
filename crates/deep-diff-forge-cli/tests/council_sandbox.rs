@@ -474,6 +474,7 @@ fn real_sandbox_refuses_planted_breaches() {
     }
     breach_probes(&home, uid, &image_id);
     hostile_mount_probes(&home, uid, &image_id);
+    init_path_probe(&home, uid);
     // Also the oracle's positive control: an honest crate reaches the mutation job slot.
     witness_symlink_probe(&home, uid);
     vendor_symlink_probe(&home, uid);
@@ -822,6 +823,58 @@ fn hostile_mount_probes(home: &str, uid: u32, image_id: &str) {
             "{key}: a job slot was spent"
         );
     }
+}
+
+/// Lane CN closing, row 1: an operator `containers.conf` `init_path` (here a harmless script in the
+/// scratch directory) is mounted at `/run/podman-init` in the probe as in every gate, accepted
+/// there once, and recorded with its identity as the controller sees it; the gate runs (its
+/// control). On `SELinux` the script is relabelled `container_file_t` (inside the scratch only).
+fn init_path_probe(home: &str, uid: u32) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (_scratch, root, request) = fixture(home, uid, "init", &[]);
+    let init = root.join("ddf-cn-init.sh");
+    fs::write(
+        &init,
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n[ \"$1\" = \"--\" ] && shift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&init, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new("chcon")
+        .args(["-t", "container_file_t"])
+        .arg(&init)
+        .output();
+    let conf = root.join("init.conf");
+    fs::write(
+        &conf,
+        format!("[containers]\ninit_path = \"{}\"\n", init.display()),
+    )
+    .unwrap();
+    let run = root.join("run");
+    prepare(&request, &run);
+    let format = council_with(
+        &["gate", run.to_str().unwrap(), "format", "--execute"],
+        None,
+        &conf,
+    );
+    // The control: the gate ran (passed or failed on the fixture's formatting), not refused.
+    assert!(
+        matches!(format.status.code(), Some(0 | 7))
+            && run.join("jobs/gate-format/environment.json").exists(),
+        "control: the gate with a planted init program did not run: {}",
+        String::from_utf8_lossy(&format.stderr)
+    );
+    let recorded = json(&run.join("jobs/gate-format/environment.json"))["rootless"]["init"].clone();
+    assert!(
+        recorded["source_root"]
+            .as_str()
+            .is_some_and(|source| source.ends_with("/ddf-cn-init.sh")),
+        "{recorded}"
+    );
+    assert_eq!(
+        recorded["controller_identity"]["inode"],
+        fs::metadata(&init).unwrap().ino(),
+        "{recorded}"
+    );
 }
 
 /// A witness reached through a container-written directory symlink is refused, not followed.
