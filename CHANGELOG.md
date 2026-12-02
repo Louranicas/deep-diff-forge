@@ -385,8 +385,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `./podman` ran with `PATH=.:…` on 0.11.1).
 - **Reviewers start with an allow-listed environment** (KI-022): the controller's whole
   environment reached `codex` and `claude` (106 variables in the measurement). Now only the names in
-  `execution.rs` `PROVIDER_ENV`, the `CODEX_`/`OPENAI_`/`ANTHROPIC_`/`CLAUDE_` variables and the
-  exact names in `DDF_COUNCIL_PROVIDER_ENV`; the job records the names and the CLI's version.
+  `execution.rs` `PROVIDER_ENV`, each provider's own variables, a closed list per provider (`codex`:
+  `CODEX_*`, `OPENAI_*`; `claude`: `ANTHROPIC_*`, `CLAUDE_CONFIG_DIR`), and the exact names in
+  `DDF_COUNCIL_PROVIDER_ENV`, which reach both; the job records the names and the CLI's version. A
+  calling agent's own session variables (`CLAUDE_CODE_*`, `CLAUDE_PID`: its messaging token,
+  socket and id) reach no reviewer.
 - **Model text reaches tuicr notes escaped** (KI-024), by `display_safe`, and a report whose text
   holds a note tag is not exported.
 - **The council's smaller refusals** (KI-086, KI-087, KI-088): the exemption oracle's witness is not
@@ -407,8 +410,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   image whose declared environment holds an entry that is not `NAME=value`, through a remote Podman
   client (no `--env-host`), and when the gate image changed within a run; `prepare` refuses a run
   path with `:` or `,` and a `DDF_COUNCIL_PROVIDER_ENV` name that is not a variable name.
-- A reviewer that needs a variable outside the allow-list (for example `AWS_*` for Bedrock) fails
-  until its name is listed in `DDF_COUNCIL_PROVIDER_ENV`; the review says which names it had.
+- A reviewer that needs a variable outside its allow-list (for example `AWS_*` for Bedrock, a
+  `CLAUDE_*` setting other than `CLAUDE_CONFIG_DIR` for `claude`, or an `ANTHROPIC_*` one for
+  `codex`) fails until its name is listed in `DDF_COUNCIL_PROVIDER_ENV`; `council review` then
+  prints the names the provider ran with and names that variable.
 - `export-tuicr` skips a report whose model text holds `[DDF-COUNCIL ` or `[ddf:`, and notes quote
   claims and summaries with `> `.
 - The antipatterns gate fails a candidate with a crate- or workspace-level lint waiver other than

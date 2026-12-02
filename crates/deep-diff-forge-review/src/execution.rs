@@ -381,7 +381,7 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
     let job = format!("review-{}-{}", reviewer.id, round.label());
     let candidate = storage::job_dir(directory, &job)?.join("candidate.json");
     let argv = provider_argv(directory, reviewer, &candidate)?;
-    let environment = provider_environment()?;
+    let environment = provider_environment(reviewer.provider)?;
     let _lock = admit(directory, &manifest)?;
     let mut receipt = run(
         directory,
@@ -469,16 +469,37 @@ const PROVIDER_ENV: [&str; 26] = [
     "no_proxy",
     "all_proxy",
 ];
-/// The only prefix rules: each provider's own variables.
-const PROVIDER_ENV_PREFIXES: [&str; 4] = ["CODEX_", "OPENAI_", "ANTHROPIC_", "CLAUDE_"];
-/// The operator's closed list of further exact names a provider gets (comma or space separated).
+/// Each provider's own variables, a closed list per provider: `codex` gets its vendor's prefixes,
+/// `claude` its vendor's prefix and one exact name. Neither gets the other's, nor any variable of a
+/// calling agent's own session (`CLAUDE_CODE_*`, `CLAUDE_PID`: a reviewer started from inside an
+/// agent session must not receive that session's messaging token, socket or id). Exact names, not
+/// a rule with exceptions; anything further is the operator's, by [`PROVIDER_ENV_VARIABLE`].
+const CODEX_ENV_PREFIXES: [&str; 2] = ["CODEX_", "OPENAI_"];
+const CLAUDE_ENV_PREFIXES: [&str; 1] = ["ANTHROPIC_"];
+const CLAUDE_ENV_NAMES: [&str; 1] = ["CLAUDE_CONFIG_DIR"];
+/// The operator's closed list of further exact names a provider gets (comma or space separated);
+/// each is passed to both providers.
 pub(crate) const PROVIDER_ENV_VARIABLE: &str = "DDF_COUNCIL_PROVIDER_ENV";
 /// The job record of what a provider was started with.
 const PROVIDER_RECORD: &str = "provider-environment.json";
-fn provider_passes(name: &str, operator: &[String]) -> bool {
-    PROVIDER_ENV.contains(&name)
-        || PROVIDER_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
-        || operator.iter().any(|extra| extra == name)
+fn provider_passes(provider: Provider, name: &str, operator: &[String]) -> bool {
+    let own = match provider {
+        Provider::Codex => CODEX_ENV_PREFIXES.iter().any(|p| name.starts_with(p)),
+        Provider::ClaudeCode => {
+            CLAUDE_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+                || CLAUDE_ENV_NAMES.contains(&name)
+        }
+    };
+    own || PROVIDER_ENV.contains(&name) || operator.iter().any(|extra| extra == name)
+}
+/// The operator's names, read from the controller's environment (at `prepare`, so that a name
+/// that is not a variable name is refused before any run exists, and before every review).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the provider-environment door: reads the operator's list"
+)]
+pub(crate) fn operator_names() -> Result<Vec<String>> {
+    operator_provider_names(std::env::var_os(PROVIDER_ENV_VARIABLE).as_deref())
 }
 /// The operator's names from [`PROVIDER_ENV_VARIABLE`], each an exact variable name; refused with
 /// words otherwise (at `prepare` and before every review).
@@ -504,18 +525,14 @@ pub(crate) fn operator_provider_names(value: Option<&std::ffi::OsStr>) -> Result
         })
         .collect()
 }
-/// The environment a provider is started with: the controller's variables that pass
-/// [`provider_passes`], `PATH` cut to its absolute entries; nothing else (KI-022).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the provider-environment door: reads the operator's list and the controller's environment"
-)]
-pub(crate) fn provider_environment() -> Result<Vec<(OsString, OsString)>> {
-    let operator = operator_provider_names(std::env::var_os(PROVIDER_ENV_VARIABLE).as_deref())?;
+/// The environment `provider` is started with: the controller's variables that pass
+/// [`provider_passes`] for it, `PATH` cut to its absolute entries; nothing else (KI-022).
+pub(crate) fn provider_environment(provider: Provider) -> Result<Vec<(OsString, OsString)>> {
+    let operator = operator_names()?;
     Ok(std::env::vars_os()
         .filter_map(|(key, value)| {
             let name = key.to_str()?;
-            if !provider_passes(name, &operator) {
+            if !provider_passes(provider, name, &operator) {
                 return None;
             }
             if name == "PATH" {

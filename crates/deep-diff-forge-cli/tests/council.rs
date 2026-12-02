@@ -2944,6 +2944,79 @@ fn a_provider_gets_only_the_allow_listed_environment() {
     );
 }
 
+/// KI-022: each provider's own variables are a closed list per provider: `codex` gets `CODEX_*` and
+/// `OPENAI_*`, `claude` gets `ANTHROPIC_*` and `CLAUDE_CONFIG_DIR`. Neither gets the other's, and
+/// no provider gets a variable of a calling agent's own session (`CLAUDE_CODE_*`, `CLAUDE_PID`:
+/// its messaging token, socket or id). A name the operator lists reaches both.
+#[test]
+fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
+    let f = Fixture::new();
+    f.prepare();
+    let planted = [
+        ("CLAUDE_CODE_MESSAGING_TOKEN", "cn022-session-token-canary"),
+        ("CLAUDE_CODE_SESSION_ID", "cn022-session-id-canary"),
+        ("CLAUDE_PID", "1"),
+        ("ANTHROPIC_X", "cn022-anthropic-control"),
+        ("CLAUDE_CONFIG_DIR", "/cn022/claude-config"),
+        ("OPENAI_X", "cn022-openai-control"),
+        ("CODEX_X", "cn022-codex-control"),
+        ("DDF_CN_OPERATOR_NAME", "operator-control"),
+    ];
+    let seen = |id: &str, program: &str| {
+        let review = f
+            .command(
+                &[
+                    "review",
+                    f.run.to_str().unwrap(),
+                    id,
+                    "independent",
+                    "--execute",
+                ],
+                "normal",
+            )
+            .envs(planted)
+            .env(
+                "DDF_COUNCIL_PROVIDER_ENV",
+                "DDF_FAKE_MODE, DDF_CN_OPERATOR_NAME",
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            review.status.code(),
+            Some(0),
+            "{id}: {}",
+            String::from_utf8_lossy(&review.stderr)
+        );
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
+            &fs::read(f.bin.join(format!("env-{program}.json"))).unwrap(),
+        )
+        .unwrap()
+    };
+    let codex = seen("correctness-codex", "codex");
+    for name in codex.keys() {
+        assert!(
+            !name.starts_with("CLAUDE_") && !name.starts_with("ANTHROPIC_"),
+            "{name} reached codex: {codex:?}"
+        );
+    }
+    assert_eq!(codex["OPENAI_X"], "cn022-openai-control");
+    assert_eq!(codex["CODEX_X"], "cn022-codex-control");
+    assert_eq!(codex["DDF_CN_OPERATOR_NAME"], "operator-control");
+    let claude = seen("security-claude", "claude");
+    for name in claude.keys() {
+        assert!(
+            !name.starts_with("OPENAI_")
+                && !name.starts_with("CODEX_")
+                && !name.starts_with("CLAUDE_CODE_")
+                && name != "CLAUDE_PID",
+            "{name} reached claude: {claude:?}"
+        );
+    }
+    assert_eq!(claude["ANTHROPIC_X"], "cn022-anthropic-control");
+    assert_eq!(claude["CLAUDE_CONFIG_DIR"], "/cn022/claude-config");
+    assert_eq!(claude["DDF_CN_OPERATOR_NAME"], "operator-control");
+}
+
 /// KI-022: the operator's list holds exact variable names only; a pattern or another word is
 /// refused at `prepare` with words, before any run exists.
 #[test]
