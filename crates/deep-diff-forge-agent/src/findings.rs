@@ -1150,4 +1150,23 @@ mod tests {
         let verdict = verify(&files(), SEAL, both.iter().map(String::as_str));
         assert_eq!((verdict.accepted.len(), verdict.refused.len()), (2, 0));
     }
+
+    /// Round 2: the identity limit counts characters, not bytes: 200 two-byte or four-byte
+    /// characters are kept whole, 201 are `too_long`.
+    #[test]
+    fn an_identity_is_counted_in_characters() {
+        for c in ['é', '🦀'] {
+            let at: String = std::iter::repeat_n(c, MAX_IDENTITY_CHARS).collect();
+            assert!(at.len() > MAX_IDENTITY_CHARS);
+            assert_eq!(
+                one(&with("agent", json!(at))).map(|a| a.agent),
+                Ok(at.clone())
+            );
+            assert_eq!(
+                one(&with("agent", json!(format!("{at}{c}")))),
+                Err(Refusal::TooLong),
+                "{c}"
+            );
+        }
+    }
 }

@@ -2738,6 +2738,12 @@ mod tests {
         let outline = change(None).unwrap();
         assert_eq!(outline["schema"], "deep-diff-forge.review-outline.v0");
         assert_eq!(change(Some(Value::Null)), Ok(outline.clone()));
+        // `include_untracked: null` is the parameter absent (round 2: listed, now held).
+        let untracked = json!({"repo": root.to_str().unwrap(), "selection": "working_tree", "include_untracked": null});
+        assert_eq!(
+            review_change(&untracked, &roots, Wording::Released).map_err(|e| (e.code, e.message)),
+            Ok(outline.clone())
+        );
         assert_eq!(change(Some(json!("outline"))), Ok(outline));
         for (view, shown) in [(json!(5), "5"), (json!([]), "[]"), (json!(true), "true")] {
             assert_eq!(
@@ -2949,8 +2955,8 @@ mod tests {
             );
         }
         let far = serde_json::from_str::<Value>("9007199254740993.0").unwrap();
-        let nearest = whole_number(&far).unwrap().unwrap();
+        let read = whole_number(&far).unwrap().unwrap();
         // Not the nearest float (…992): the JSON reader's own reading, stated as measured.
-        assert_eq!(nearest, 9_007_199_254_740_994);
+        assert_eq!(read, 9_007_199_254_740_994);
     }
 }

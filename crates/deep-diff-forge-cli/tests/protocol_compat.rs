@@ -541,3 +541,86 @@ fn the_published_0_10_0_view_cursors_are_refused_as_another_engines() {
         );
     }
 }
+
+/// Round 2 (VIEWS-A-M3): the two cursors this tree mints for the transcript's paged requests (ids
+/// 113 and 120) continue their listings: following each from its page to the last gives every
+/// hunk (outline) or line (hunks) of the one-page listing, once and in order.
+#[test]
+fn the_tree_continues_the_two_cursors_it_mints_for_the_transcript() {
+    let records = transcript();
+    let shutdown = records.last().unwrap().request.clone();
+    let ask = |request: &Value| -> Value {
+        let answers = replay(&[
+            Record {
+                request: request.to_string(),
+                response: String::new(),
+            },
+            Record {
+                request: shutdown.clone(),
+                response: String::new(),
+            },
+        ]);
+        serde_json::from_str(&answers[0]).unwrap()
+    };
+    let units = |method: &str, page: &Value| -> Vec<Value> {
+        let result = &page["result"];
+        if method == "review.outline" {
+            result["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|f| {
+                    f["hunks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|h| h["address"].clone())
+                })
+                .collect()
+        } else {
+            result["hunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|h| {
+                    h["lines"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|l| serde_json::json!([h["address"], l]))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+    };
+    let mut continued = 0;
+    for record in &records {
+        let Ok(request) = serde_json::from_str::<Value>(&record.request) else {
+            continue;
+        };
+        let recorded: Value = serde_json::from_str(&record.response).unwrap();
+        if recorded["result"]["next_cursor"].as_str().is_none() {
+            continue;
+        }
+        let method = request["method"].as_str().unwrap().to_owned();
+        let mut whole = request.clone();
+        whole["params"].as_object_mut().unwrap().remove("max_bytes");
+        let expected = units(&method, &ask(&whole));
+        let mut page = ask(&request);
+        let mut seen = units(&method, &page);
+        let mut pages = 1;
+        while let Some(cursor) = page["result"]["next_cursor"].as_str() {
+            let mut next = request.clone();
+            next["params"]["cursor"] = cursor.into();
+            page = ask(&next);
+            assert!(page["result"].is_object(), "{method}: {page}");
+            seen.extend(units(&method, &page));
+            pages += 1;
+            assert!(pages < 100, "{method}: the pages did not end");
+        }
+        assert!(pages > 1, "{method}: one page");
+        assert_eq!(seen, expected, "{method}");
+        continued += 1;
+    }
+    assert_eq!(continued, 2);
+}

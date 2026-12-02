@@ -2711,6 +2711,12 @@ mod tests {
             "unsafe { f() }",
             "std::process::Command::new(\"sh\");",
         ];
+        // Every fifth patch has a path and a line each larger than the smallest page, so a
+        // page's first step is over its budget (round 2: the property held only for pages
+        // within it).
+        let long_path = format!("src/{}.rs", "p".repeat(1200));
+        let long_line = "x".repeat(1500);
+        let big = seed % 5 == 4;
         let mut state = seed;
         let mut next = |n: usize| {
             state = state
@@ -2720,7 +2726,12 @@ mod tests {
         };
         let mut text = String::new();
         for _ in 0..=next(12) {
-            let path = NAMES[next(NAMES.len())];
+            let pick = next(NAMES.len() + 1);
+            let path = if pick == NAMES.len() {
+                if big { long_path.as_str() } else { NAMES[0] }
+            } else {
+                NAMES[pick]
+            };
             let _ = write!(text, "--- a/{path}\n+++ b/{path}\n");
             let mut grown = 0;
             for h in 0..=next(4) {
@@ -2734,7 +2745,13 @@ mod tests {
                 );
                 grown += added;
                 for _ in 0..added {
-                    let _ = writeln!(text, "+{}", LINES[next(LINES.len())]);
+                    let pick = next(LINES.len() + 1);
+                    let line = if pick == LINES.len() {
+                        if big { long_line.as_str() } else { LINES[0] }
+                    } else {
+                        LINES[pick]
+                    };
+                    let _ = writeln!(text, "+{line}");
                 }
                 text.push_str(" end\n");
             }
@@ -2929,5 +2946,66 @@ mod tests {
         let forward = outline_engine("scorer", &listing);
         listing[0].hunks.swap(0, 1);
         assert_ne!(outline_engine("scorer", &listing), forward);
+    }
+
+    /// Round 2 (VIEWS-A-M3): the selection key and the engine part of a cursor this engine mints
+    /// are recomputed here from the returned listing alone (its paths, scores, signals and hunk
+    /// addresses, read from one page of the whole outline and of all hunks), by the encoding the
+    /// cursor's documentation states, and equal the cursor's fields.
+    #[test]
+    fn a_cursor_binds_the_listing_its_pages_return() {
+        use deep_diff_forge_core::Sha256;
+        let put = |hasher: &mut Sha256, bytes: &[u8]| {
+            hasher.update(format!("{}:", bytes.len()).as_bytes());
+            hasher.update(bytes);
+        };
+        let hex16 = |hasher: Sha256| hasher.finish_hex()[..16].to_owned();
+        let start = |tag: &[u8]| {
+            let mut hasher = Sha256::new();
+            put(&mut hasher, tag);
+            hasher
+        };
+        let review = review(&patch());
+        let whole = outline(&review, &page(MAX_MAX_BYTES, None)).unwrap();
+        let mut engine = start(b"deep-diff-forge.view-listing.2");
+        put(
+            &mut engine,
+            deep_diff_forge_graph::scorer_sha256().as_bytes(),
+        );
+        for file in whole["files"].as_array().unwrap() {
+            put(&mut engine, file["path"].as_str().unwrap().as_bytes());
+            put(&mut engine, file["score"].to_string().as_bytes());
+            let signals = file["signals"].as_array().unwrap();
+            put(&mut engine, signals.len().to_string().as_bytes());
+            for signal in signals {
+                put(&mut engine, signal.as_str().unwrap().as_bytes());
+            }
+            let hunks = file["hunks"].as_array().unwrap();
+            put(&mut engine, hunks.len().to_string().as_bytes());
+            for hunk in hunks {
+                put(&mut engine, hunk["address"].as_str().unwrap().as_bytes());
+            }
+        }
+        let mut selection = start(b"deep-diff-forge.view-selection.1");
+        put(&mut selection, b"outline");
+        let expected = format!("{}-{}", hex16(selection), hex16(engine));
+        let first = outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert_eq!(cursor.split('.').nth(1), Some(expected.as_str()), "outline");
+        let all = hunks(&review, &Selection::All, &page(MAX_MAX_BYTES, None)).unwrap();
+        let mut engine = start(b"deep-diff-forge.view-listing.2");
+        put(
+            &mut engine,
+            deep_diff_forge_graph::scorer_sha256().as_bytes(),
+        );
+        for hunk in all["hunks"].as_array().unwrap() {
+            put(&mut engine, hunk["address"].as_str().unwrap().as_bytes());
+        }
+        let mut selection = start(b"deep-diff-forge.view-selection.1");
+        put(&mut selection, b"all");
+        let expected = format!("{}-{}", hex16(selection), hex16(engine));
+        let first = hunks(&review, &Selection::All, &page(MIN_MAX_BYTES, None)).unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert_eq!(cursor.split('.').nth(1), Some(expected.as_str()), "hunks");
     }
 }

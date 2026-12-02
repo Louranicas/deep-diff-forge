@@ -960,19 +960,18 @@ fn view_tool(
             daemon_value_with(Engine::new().paging_by_steps(), method, arguments, allowed)
         },
     )
-    .map_or_else(
-        |error| error,
-        |value| {
-            // `over_budget` if and only if the whole result, both copies, is over `max_bytes`
-            // (register KI-276, round 2): the daemon's mark, made against a smaller inner
-            // budget, is dropped first (it marked 164 of 4,232 results that fit).
-            let mut value = unmarked(&value);
-            if emitted(&structured(value.clone())) > max_bytes {
-                value["over_budget"] = json!(true);
-            }
-            structured(value)
-        },
-    )
+    .map_or_else(|error| error, |value| marked_result(&value, max_bytes))
+}
+
+/// The tool result of a view page, with `over_budget` if and only if the result as written, both
+/// copies, is over `max_bytes` (register KI-276, round 2): the daemon's mark, made against a
+/// smaller inner budget, is dropped first (kept, it marked 164 of 4,232 results that fit).
+fn marked_result(page: &Value, max_bytes: usize) -> Value {
+    let mut value = unmarked(page);
+    if emitted(&structured(value.clone())) > max_bytes {
+        value["over_budget"] = json!(true);
+    }
+    structured(value)
 }
 
 /// A view page without the daemon's `over_budget` member.
@@ -3243,6 +3242,12 @@ mod tests {
             assert_eq!(file["path"].as_str().unwrap().len(), SUMMARY_PATH_BYTES);
             assert_eq!(file["path_truncated"], true);
         }
+        // One more file would not have fitted (round 2: maximality was held for rank only).
+        let mut more = summary.clone();
+        let next = more["files"][0].clone();
+        more["files"].as_array_mut().unwrap().push(next);
+        more["omitted_files"] = json!(1000 - listed.len() - 1);
+        assert!(emitted(&structured(more)) > REVIEW_FULL_CAP);
         let rank = rank_tool_with(
             json!({"patch": patch}).as_object().unwrap().clone(),
             REVIEW_FULL_CAP,
@@ -3464,6 +3469,21 @@ mod tests {
             )
             .unwrap()
         };
+        // `view: null` reaches the view as the outline (round 2: the earlier test's repository
+        // was refused before the view was read).
+        let view = |view: Value| {
+            call_tool(
+                json!({"name": "review_change", "arguments": {"repo": root.to_str().unwrap(), "selection": "staged", "view": view}}),
+                &allowed,
+            )
+            .unwrap()
+        };
+        let outline = view(json!("outline"));
+        assert_eq!(
+            outline["structuredContent"]["schema"],
+            "deep-diff-forge.review-outline.v0"
+        );
+        assert_eq!(view(Value::Null), outline);
         let result = at(MCP_MIN_BYTES, None);
         assert_eq!(result["isError"], false, "{result}");
         let page = &result["structuredContent"];
@@ -3505,9 +3525,19 @@ mod tests {
     /// fits unless it holds one step alone, and one more line would not have fitted.
     #[test]
     fn a_view_result_holds_the_most_lines_that_fit() {
+        for line in ["x".repeat(18), "\u{202e}".repeat(30)] {
+            the_most_lines_fit(&line);
+        }
+    }
+
+    /// Seven lines of `line` as a patch, paged over MCP's `review_hunks` from 2,048 bytes up: the
+    /// result fits unless it holds one step alone, and one more line would not have fitted. A
+    /// line of bidi characters is three bytes a character to the daemon and thirteen in the
+    /// result, so at the request floor a page of two lines is over and is fitted below it.
+    fn the_most_lines_fit(line: &str) {
         let patch = format!(
             "--- /dev/null\n+++ b/test.txt\n@@ -0,0 +1,7 @@\n{}",
-            format!("+{}\n", "x".repeat(18)).repeat(7)
+            format!("+{line}\n").repeat(7)
         );
         for max_bytes in (MCP_MIN_BYTES..2600).step_by(8) {
             let call = |max_bytes: usize| {
@@ -3562,5 +3592,53 @@ mod tests {
         let optional = call(json!({"repo": ".", "selection": "staged", "view": null}));
         let text = optional["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("must be one of"), "{text}");
+    }
+
+    /// Round 2 (VIEWS-CL-1): a page the daemon marked against its smaller inner budget is
+    /// unmarked when the result fits `max_bytes`, and a result over it is marked whatever the
+    /// daemon said.
+    #[test]
+    fn the_result_is_marked_by_its_own_size() {
+        let page = json!({"schema": "deep-diff-forge.review-hunks.v0", "hunks": [], "next_cursor": null, "over_budget": true});
+        let size = emitted(&structured(unmarked(&page)));
+        let fits = marked_result(&page, size);
+        assert!(
+            fits["structuredContent"].get("over_budget").is_none(),
+            "{fits}"
+        );
+        assert_eq!(emitted(&fits), size);
+        let over = marked_result(&unmarked(&page), size - 1);
+        assert_eq!(over["structuredContent"]["over_budget"], true);
+    }
+
+    /// Round 2: the answer-line cap is exact: a line that with its newline is `cap` bytes is
+    /// written, one a byte longer is refused (error 8, the id kept); and an id that alone would
+    /// put the refusal over the cap is dropped.
+    #[test]
+    fn the_line_cap_is_exact() {
+        let cap = 300;
+        let response = |len: usize| {
+            let base = json!({"jsonrpc": "2.0", "id": 1, "result": {"text": ""}})
+                .to_string()
+                .len();
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"text": "a".repeat(len - base)}})
+        };
+        let at = response(cap - 1);
+        let line = safe_text(&at.to_string());
+        assert_eq!(line.len() + 1, cap);
+        assert_eq!(bounded_line(&at, line.clone(), cap), line);
+        let over = response(cap);
+        let line = safe_text(&over.to_string());
+        let refused: Value = serde_json::from_str(&bounded_line(&over, line, cap)).unwrap();
+        assert_eq!(refused["error"]["code"], RESOURCE_EXHAUSTED);
+        assert_eq!(refused["id"], 1);
+        let long_id = json!({"jsonrpc": "2.0", "id": "i".repeat(cap), "result": {}});
+        let line = safe_text(&long_id.to_string());
+        let refused = bounded_line(&long_id, line, cap);
+        let refused: Value = serde_json::from_str(&refused).unwrap();
+        assert_eq!(
+            (refused["error"]["code"].clone(), refused["id"].clone()),
+            (json!(RESOURCE_EXHAUSTED), Value::Null)
+        );
     }
 }
