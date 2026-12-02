@@ -191,9 +191,17 @@ pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), Learn
     }
     // The records the reader would count (the size check first: it reads no line).
     file.seek(SeekFrom::Start(0))?;
-    let records = scan_lines(&mut BufReader::new(&file), |_, _| Ok(()))?;
-    if records >= MAX_RECEIPTS {
+    let scan = scan_lines(&mut BufReader::new(&file), |_, _| Ok(()))?;
+    if scan.records >= MAX_RECEIPTS {
         return Err(over_budget(RecordBudget::Full));
+    }
+    // The newline put after an unterminated final line belongs to that line when it is read: a
+    // line at the per-record budget would pass it (a blank one too: the length is checked before
+    // blanks are skipped).
+    if scan.open_tail >= MAX_RECEIPT_LINE_BYTES {
+        return Err(invalid_data(
+            "receipt store's last line has no final newline and is at the per-record budget: the newline before this receipt would pass it; nothing was appended",
+        ));
     }
     file.write_all(line.as_bytes())?;
     Ok(())
@@ -404,22 +412,27 @@ fn read_capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usi
 /// Read the store's lines as every reader and the writer read them: each line within the
 /// per-record budget, the whole within the size budget, valid UTF-8, a blank line no record,
 /// and at most [`MAX_RECEIPTS`] records ([`RecordBudget::Over`] for one more). `record` gets
-/// each record's line number and trimmed text. Returns the number of records. One function, so
-/// the count [`append_receipt`] checks is the count [`load_receipts`] refuses on (KI-279).
+/// each record's line number and trimmed text. Returns the number of records and the length of
+/// an unterminated final line. One function, so the count [`append_receipt`] checks is the count
+/// [`load_receipts`] refuses on (KI-279). It checks the physical budgets and UTF-8 only: what a
+/// record holds is `record`'s to check (only [`load_receipts`] parses it).
 fn scan_lines(
     reader: &mut impl BufRead,
     mut record: impl FnMut(usize, &str) -> Result<(), LearningError>,
-) -> Result<usize, LearningError> {
+) -> Result<Scan, LearningError> {
     let mut line = Vec::new();
     let mut total_read = 0_u64;
     let mut number = 0_usize;
     let mut records = 0_usize;
+    let mut open_tail = 0_usize;
     loop {
         line.clear();
         let read = read_capped_line(reader, &mut line)?;
         if read == 0 {
             break;
         }
+        // A line without its newline can only be the last one.
+        open_tail = if line.ends_with(b"\n") { 0 } else { line.len() };
         number += 1;
         total_read = total_read.saturating_add(read as u64);
         if total_read > MAX_RECEIPTS_BYTES {
@@ -439,7 +452,16 @@ fn scan_lines(
         record(number, trimmed)?;
         records += 1;
     }
-    Ok(records)
+    Ok(Scan { records, open_tail })
+}
+
+/// What [`scan_lines`] found.
+struct Scan {
+    /// The records (non-blank lines).
+    records: usize,
+    /// The length of the final line when it has no newline (a torn write or a hand edit), else 0.
+    /// The writer puts a newline after it, which makes it one byte longer (KI-279, review 1).
+    open_tail: usize,
 }
 
 /// Load all receipts under `dir`.
@@ -487,7 +509,7 @@ pub fn count_receipts(dir: &Path) -> Result<usize, LearningError> {
     let Some(file) = open_receipts_for_read(&path)? else {
         return Ok(0);
     };
-    scan_lines(&mut BufReader::new(file), |_, _| Ok(()))
+    scan_lines(&mut BufReader::new(file), |_, _| Ok(())).map(|scan| scan.records)
 }
 
 #[cfg(test)]
@@ -877,6 +899,44 @@ mod tests {
         );
         assert_eq!(count_receipts(&dir).unwrap(), MAX_RECEIPTS);
         assert_eq!(load_receipts(&dir).unwrap().len(), MAX_RECEIPTS);
+    }
+
+    /// Review 1 of lane LEARN (both readers, F1 / LEARN-A-M1): the newline the writer puts after
+    /// an unterminated final line makes that line one byte longer when it is read. A final line
+    /// at the per-record budget, a receipt padded with spaces or a line of white space only, is
+    /// readable; the append that would take it over is refused and writes nothing, and the store
+    /// stays readable. One byte below, the append is kept and the store is read whole.
+    #[test]
+    fn an_unterminated_last_line_at_the_per_record_budget_takes_no_append() {
+        let mut padded = receipt(Strategy::Patch, ReviewOutcome::Accepted)
+            .to_json()
+            .unwrap()
+            .into_bytes();
+        let blank = vec![b' '; MAX_RECEIPT_LINE_BYTES];
+        padded.resize(MAX_RECEIPT_LINE_BYTES, b' ');
+        for (last, records) in [(padded, 1), (blank, 0)] {
+            let scratch = Scratch::new("learn-store");
+            let dir = scratch.join("store");
+            let path = receipts_path(&dir);
+            write_private(&path, &last);
+            assert_eq!(load_receipts(&dir).unwrap().len(), records);
+            let refused = append_receipt(&dir, &receipt(Strategy::Syntax, ReviewOutcome::Accepted))
+                .expect_err("an append took the last line past the per-record budget");
+            assert!(
+                refused.to_string().contains("per-record budget"),
+                "{refused}"
+            );
+            assert!(
+                refused.to_string().contains("nothing was appended"),
+                "{refused}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), last, "the store changed");
+            assert_eq!(load_receipts(&dir).unwrap().len(), records);
+
+            write_private(&path, &last[..MAX_RECEIPT_LINE_BYTES - 1]);
+            append_receipt(&dir, &receipt(Strategy::Syntax, ReviewOutcome::Accepted)).unwrap();
+            assert_eq!(load_receipts(&dir).unwrap().len(), records + 1);
+        }
     }
 
     /// A store already over the budget (0.11.1 could write one) is refused by
