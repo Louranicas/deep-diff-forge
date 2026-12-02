@@ -778,9 +778,25 @@ mod live_bwrap_tests {
             "split-index must create sharedindex.*"
         );
 
+        // Also verify unconfined (`GitConfinement::Off`) `look_at_submodules_collecting` does NOT
+        // mutate `<git_dir>/sharedindex.*` mtime (e2e-verifier R2-B2 regression).
+        let off_opts = isolated_options(false, GitConfinement::Off);
+        let off_dirs = repository_dirs(&super_repo, &off_opts).unwrap();
+        let allowed = |p: &Path| p.starts_with(&root);
+        let _ =
+            deep_diff_forge_patch::look_at_submodules_collecting(&off_dirs, &off_opts, &allowed)
+                .unwrap()
+                .unwrap();
+        for (p, past) in &shared_before {
+            assert_eq!(
+                std::fs::metadata(p).unwrap().modified().unwrap(),
+                *past,
+                "unconfined look_at_submodules_collecting mutated sharedindex mtime"
+            );
+        }
+
         let mut opts = isolated_options(false, GitConfinement::Required);
         let dirs = repository_dirs(&super_repo, &opts).unwrap();
-        let allowed = |p: &Path| p.starts_with(&root);
         let extra = deep_diff_forge_patch::look_at_submodules_collecting(&dirs, &opts, &allowed)
             .unwrap()
             .unwrap();

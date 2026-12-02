@@ -334,7 +334,7 @@ do_build() {
   (cd "$src" && manifest write "$bin" "$stage/RELEASE-MANIFEST.json" "$version" "$sha" "$target" "$stage/$dist.tar.gz") ||
     fail "the release manifest was not written"
   python3 -I - "$stage" "$version" "$sha" "$target" "$h1" "$h2" "$(cargo_env rustc -Vv)" \
-    "$(cargo_env cargo -V)" "$toolchain" "$work/b1/src" "$work/b2/src" "${CARGO_HOME:-$HOME/.cargo}" \
+    "$(cargo_env cargo -V)" "$toolchain" "$work/b1/src" "$work/b2/src" "${cargo_home:-}" \
     "$not_built" "${DDF_GATE_LOG:-}" <<'EOF'
 import datetime, hashlib, json, pathlib, re, sys
 stage, version, commit, target, h1, h2, rustc, cargo, pin, root1, root2, cargo_home, not_built, log = sys.argv[1:]
