@@ -73,7 +73,7 @@ def enforcement_errors(row, workspace, clippy):
 LINT_LEVELS = {"allow", "expect", "warn"}
 CLIPPY_KEYS = {"disallowed-methods"}
 DOOR_LINT = ["clippy", ":", ":", "disallowed_methods"]
-# A linear token reader, not a parser: it only has to know where comments, strings and character
+# A token scanner, not a parser: it only has to know where comments, strings and character
 # literals end, so that `#![allow` inside one is not an attribute and one after it is.
 TOKEN = re.compile(r"""
     (?P<space>\s+)

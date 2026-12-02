@@ -847,7 +847,8 @@ mod tests {
     use super::{Image, Sandbox, Spec};
     use std::path::Path;
 
-    /// An image as `image inspect` describes the council's own (its four declared variables).
+    /// An image as `image inspect` describes the council's own (its declared variables, and one the
+    /// controller replaces).
     fn image() -> &'static Image {
         static IMAGE: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
         IMAGE.get_or_init(|| Image {

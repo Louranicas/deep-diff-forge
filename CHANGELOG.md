@@ -421,10 +421,28 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `ANTHROPIC_*` or `CLAUDE_*` setting) fails until its exact name is listed in
   `DDF_COUNCIL_PROVIDER_ENV`; `council review` then prints the names the provider ran with and
   names that variable.
-- `export-tuicr` skips a report whose model text holds `[DDF-COUNCIL ` or `[ddf:`, and notes quote
+- `export-tuicr` skips a report whose model text or reported model name holds `[DDF-COUNCIL ` or
+  `[ddf:` (a model name with `[` or `]` is no identity), and notes quote
   claims and summaries with `> `.
-- The antipatterns gate fails a candidate with a crate- or workspace-level lint waiver other than
-  the integration-test door `#![expect(clippy::disallowed_methods, reason = ..)]`.
+- The antipatterns gate fails a candidate with a crate- or workspace-level lint waiver in the scanned
+  source forms and the parsed manifest rules, other than the integration-test door
+  `#![expect(clippy::disallowed_methods, reason = ..)]`; it also refuses text that spells such an
+  attribute inside a macro's arguments or a documentation attribute (it reads tokens, not the
+  compiled program), and it checks the workspace's members as the manifests state them (an
+  `exclude`d crate is not checked; a root package is).
+- `prepare` refuses a run directory whose whole resolved path is not UTF-8, parent directories
+  included (0.11.1 accepted it).
+- After a review, each provider is also run once with `--version` under the same environment,
+  bounded at 10 s: a wrapper standing in for `codex` or `claude` must answer it.
+- An exemption-oracle container not proved gone is not read and is refused in words of its own
+  (0.11.1 ended with a generic "File exists").
+- Gate receipts (`environment.json`) carry the judged `rootless` object (with `probe_mounts`) and
+  the image's declared environment (`image_environment`): new fields for schema consumers.
+- `council review`, `gate`, `export-tuicr` and `import-tuicr` re-start the controller without the
+  descriptors it was started with when it holds any (one more process while they run).
+- A gate refuses when the rootless probe container shows a mount Podman 6.2.1 does not make: an
+  operator's `volumes`, `mounts` or `devices` entry, or a mount another Podman release makes that
+  the measured set does not know (the refusal names the mount points and where to look).
 ### Security (lane DS: the daemon's memory bounds)
 
 - **A session's retained size is the parsed patch payload it holds, every field of the model

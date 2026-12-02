@@ -101,7 +101,7 @@ evidence supports.
 - The start lock opens with `O_NOFOLLOW` and refuses a lock file that is not a regular file
   owned by the effective user.
 - The MCP server is read-only.
-- Council gates run in a rootless Podman sandbox with no network and no capabilities (rootless is measured before every gate command and refused otherwise).
+- Council gates run in a rootless Podman sandbox with no network (except the one dependency-vendoring job, which needs it) and no capabilities (rootless is judged before every gate command and refused otherwise).
 - Git subprocesses have time limits. The receipt privacy probe runs in CI.
 - Secret scanning is on, with 0 alerts.
 
