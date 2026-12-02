@@ -41,6 +41,14 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
                 }
             };
             let result = run_reviewer(Path::new(&args[1]), &args[2], round)?;
+            if result.outcome != Outcome::Passed
+                && let Some(remedy) = crate::execution::provider_remedy(
+                    &std::fs::canonicalize(&args[1])?,
+                    &result.job,
+                )
+            {
+                eprintln!("council review {}: {remedy}", result.job);
+            }
             stamped("review", &result, result.outcome == Outcome::Passed)
         }
         "gate" if args.len() == 4 && args[3] == "--execute" => {

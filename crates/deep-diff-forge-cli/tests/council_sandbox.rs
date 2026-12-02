@@ -153,6 +153,15 @@ mod tests {
                 Some((key.to_owned(), value.to_owned()))
             })
             .collect::<Vec<_>>();
+        // The container's whole starting environment, for the controller's record to be compared
+        // with (KI-020). Canaries only: the caller's environment holds no secret.
+        {
+            let mut out = std::io::stdout().lock();
+            for (key, value) in &initial {
+                writeln!(out, "\nENVIRON {key}={value}").unwrap();
+            }
+            out.flush().unwrap();
+        }
         let dir = Path::new("/work/tmp/toolchain-probe");
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"nightly\"\n").unwrap();
@@ -272,9 +281,43 @@ fn fixture(
     (scratch, root, request)
 }
 
+/// Marker values in the caller's environment of every council call (KI-020): Podman's default
+/// `--http-proxy=true` would pass the first three into a gate container. None is a secret.
+const CANARIES: [(&str, &str); 4] = [
+    (
+        "HTTPS_PROXY",
+        "http://cn020canary:notasecret@proxy.invalid:3128",
+    ),
+    ("http_proxy", "http://cn020canary-lower@proxy.invalid:1"),
+    ("NO_PROXY", "cn020-noproxy-canary"),
+    ("CN020_UNRELATED", "cn020-unrelated-canary"),
+];
+/// An operator `containers.conf` that adds the whole host environment (`env_host`) and a variable
+/// of its own to every container, set for this suite's calls only through
+/// `CONTAINERS_CONF_OVERRIDE` (never the user's file). Measured on Podman 6.2.1: with it, only
+/// `--env-host=false` and `--unsetenv-all` keep the host's environment out (KI-020).
+const HOSTILE_CONF: &str =
+    "[containers]\nenv_host = true\nenv = [\"CN020_CONF=cn020-conf-canary\"]\nhttp_proxy = true\n";
+fn hostile_conf() -> &'static Path {
+    static CONF: std::sync::OnceLock<(Scratch, PathBuf)> = std::sync::OnceLock::new();
+    &CONF
+        .get_or_init(|| {
+            let scratch = Scratch::new("council-sandbox-conf");
+            let path = fs::canonicalize(scratch.path())
+                .unwrap()
+                .join("containers.conf");
+            fs::write(&path, HOSTILE_CONF).unwrap();
+            (scratch, path)
+        })
+        .1
+}
 fn council(args: &[&str], runtime: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
-    command.arg("council").args(args);
+    command
+        .arg("council")
+        .args(args)
+        .envs(CANARIES)
+        .env("CONTAINERS_CONF_OVERRIDE", hostile_conf());
     if let Some(runtime) = runtime {
         command.env("DDF_COUNCIL_PODMAN", runtime);
     }
@@ -374,6 +417,32 @@ fn real_sandbox_refuses_planted_breaches() {
     );
     let inspected = runtime_output(&["image", "inspect", "--format", "{{.Id}}", &image]);
     let image_id = String::from_utf8_lossy(&inspected.stdout).trim().to_owned();
+    // Positive control for the environment probe: this runtime, run with Podman's defaults from
+    // the same caller environment, does pass the proxy canaries into a container. Otherwise
+    // their absence below would prove nothing (a wrapper that drops the caller's environment,
+    // `flatpak-spawn --host`, does that: scripts/ci_local.sh forwards these names through it).
+    let runtime = runtime();
+    let defaults = Command::new(&runtime[0])
+        .args(&runtime[1..])
+        .args([
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            &image,
+            "env",
+        ])
+        .envs(CANARIES)
+        .env("CONTAINERS_CONF_OVERRIDE", hostile_conf())
+        .output()
+        .unwrap();
+    let defaults = String::from_utf8_lossy(&defaults.stdout);
+    for needle in [CANARIES[0].1, "cn020-conf-canary"] {
+        assert!(
+            defaults.contains(needle),
+            "positive control failed: Podman's defaults under the operator configuration did not pass {needle}, so the environment probe would be vacuous: {defaults}"
+        );
+    }
     breach_probes(&home, uid, &image_id);
     // Also the oracle's positive control: an honest crate reaches the mutation job slot.
     witness_symlink_probe(&home, uid);
@@ -511,6 +580,7 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
     assert_eq!(lines.len(), PROBES.len());
     assert!(!forged.exists(), "gate forged {}", forged.display());
     let environment = json(&job.join("environment.json"));
+    environment_is_the_record(&run, &log, &environment, uid);
     assert_eq!(environment["network"], "none");
     assert_eq!(environment["host_home_mounted"], false);
     assert_eq!(environment["image_id"], image_id);
@@ -534,6 +604,55 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
         String::from_utf8_lossy(&mutation.stderr)
     );
     assert!(json(&run.join("jobs/gate-mutation/qualification.json"))["witness_sha256"].is_string());
+}
+
+/// KI-020 and KI-021 in the tests gate's job: the container started with exactly the recorded
+/// environment, no canary of the caller's environment (nor of the operator configuration) is in
+/// any stored log of the run, and rootless was measured, not assumed.
+fn environment_is_the_record(run: &Path, log: &str, environment: &serde_json::Value, uid: u32) {
+    // KI-020: the container started with exactly the recorded environment, and no canary of the
+    // caller's environment is in any stored log of the run.
+    let mut inside = log
+        .lines()
+        .filter_map(|l| l.split_once("ENVIRON ").map(|(_, entry)| entry.to_owned()))
+        .collect::<Vec<_>>();
+    inside.sort();
+    let mut recorded = environment["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    recorded.sort();
+    assert_eq!(
+        inside, recorded,
+        "container environment differs from the record"
+    );
+    assert!(
+        recorded.iter().any(|v| v == "HOME=/work/home"),
+        "control: {recorded:?}"
+    );
+    for job in fs::read_dir(run.join("jobs")).unwrap() {
+        let job = job.unwrap().path();
+        for name in ["stdout.log", "stderr.log"] {
+            let text = fs::read_to_string(job.join(name)).unwrap_or_default();
+            for (key, value) in CANARIES
+                .into_iter()
+                .chain([("CN020_CONF", "cn020-conf-canary")])
+            {
+                assert!(
+                    !text.contains(value),
+                    "{key} reached {}",
+                    job.join(name).display()
+                );
+            }
+        }
+    }
+    // KI-021: rootless was measured, not assumed.
+    let rootless = &environment["rootless"];
+    assert_eq!(rootless["podman_rootless"], true, "{environment}");
+    assert_eq!(rootless["container_uid"], uid, "{environment}");
+    assert_ne!(rootless["controller_uid"], 0, "{environment}");
 }
 
 /// A witness reached through a container-written directory symlink is refused, not followed.

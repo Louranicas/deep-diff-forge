@@ -1,7 +1,7 @@
-// Review council: Podman sandbox for quality gates; candidate code never runs with the controller's authority.
+// Review council: Rootless Podman sandbox for quality gates; candidate code never runs with the controller's authority.
 // Design/status: docs/REVIEW_COUNCIL.md#gate-sandbox
-//! Gate commands execute inside a Podman container (rootless only as the operator runs Podman: not
-//! checked): no network, read-only root, all capabilities
+//! Gate commands execute inside a rootless Podman container (measured before every gate command
+//! and refused otherwise, [`Sandbox::rootless`]): no network, read-only root, all capabilities
 //! dropped, `no-new-privileges`, a keep-id user namespace and no host home mounts. The candidate source,
 //! the vendored dependencies and the Cargo home are mounted read-only; only the job's own scratch
 //! directory is writable, so a gate cannot read agent credentials, write controller evidence or change
@@ -60,6 +60,21 @@ impl Sandbox {
             !runtime.is_empty() && !image.is_empty(),
             "gate sandbox unavailable: empty runtime or image",
         )?;
+        Self::with_runtime(runtime, image)
+    }
+    /// Resolve the runtime's program to an absolute path once (KI-023): the gate command line
+    /// starts it by that path, so neither it nor a control command looks in a relative `PATH`
+    /// entry or the working directory.
+    fn with_runtime(mut runtime: Vec<String>, image: String) -> Result<Self> {
+        let program = crate::program(&runtime[0])
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .ok_or_else(|| {
+                ReviewFailure(format!(
+                    "gate sandbox unavailable: the runtime {} is neither an absolute path to an executable nor found in an absolute PATH entry (a relative PATH entry is never searched)",
+                    deep_diff_forge_core::display_safe(&runtime[0])
+                ))
+            })?;
+        runtime[0] = program;
         Ok(Self { runtime, image })
     }
     #[expect(
@@ -120,20 +135,93 @@ impl Sandbox {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    /// Resolve the image to its local ID. Jobs launch that ID, never the mutable tag, so a re-pointed
-    /// tag cannot change what runs after admission, and each receipt names the exact environment.
-    pub(crate) fn image_id(&self) -> Result<String> {
-        let output = self.control(&["image", "inspect", "--format", "{{.Id}}", &self.image])?;
-        let id = output
+    /// Resolve the image to its local ID and its declared environment, in one call so both belong
+    /// to the same image. Jobs launch that ID, never the mutable tag, so a re-pointed tag cannot
+    /// change what runs after admission, and each receipt names the exact environment. The image's
+    /// environment is passed explicitly (every inherited source is switched off, see [`Sandbox::argv`]).
+    pub(crate) fn image(&self) -> Result<Image> {
+        let output = self.control(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}} {{json .Config.Env}}",
+            &self.image,
+        ])?;
+        let text = output
             .filter(|(status, _)| status.success())
             .map(|(_, stdout)| String::from_utf8_lossy(&stdout).trim().to_owned())
             .unwrap_or_default();
-        let id = id.strip_prefix("sha256:").unwrap_or(&id);
-        require(
+        let (id, env) = text.split_once(' ').unwrap_or((&text, ""));
+        let id = id.strip_prefix("sha256:").unwrap_or(id);
+        let env = serde_json::from_str::<Option<Vec<String>>>(env);
+        let (true, Ok(env)) = (
             id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            "gate sandbox unavailable: image is not present locally (never pulled implicitly) or did not resolve to an image ID in time",
-        )?;
-        Ok(id.to_owned())
+            env,
+        ) else {
+            return Err(ReviewFailure(
+                "gate sandbox unavailable: image is not present locally (never pulled implicitly) or did not resolve to an image ID and environment in time".into(),
+            ));
+        };
+        let env = env
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| match entry.split_once('=') {
+                Some((key, value)) if variable_name(key) => Ok((key.to_owned(), value.to_owned())),
+                // `--env=NAME` without a value, or a pattern, would copy the host's variable.
+                _ => Err(ReviewFailure(format!(
+                    "gate sandbox refused: the image declares an environment entry that is not NAME=value: {}",
+                    deep_diff_forge_core::display_safe(&entry)
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Image {
+            id: id.to_owned(),
+            env,
+        })
+    }
+    /// Measure, before any job slot, that gates will run under rootless Podman as the operator
+    /// (KI-021): the controller's effective uid is not 0, Podman itself reports rootless, and a
+    /// probe container started with the gates' isolation flags runs as the controller's uid. Any
+    /// other answer, or none in time, refuses; the measurement goes into every job's record.
+    pub(crate) fn rootless(&self, run_id: &str, image: &Image) -> Result<serde_json::Value> {
+        let (uid, gid) = (
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+        );
+        // Refused before Podman is asked anything.
+        judge_controller(uid)?;
+        let info = self
+            .control(&[
+                "info",
+                "--format",
+                "{{.Host.Security.Rootless}} {{json .Host.IDMappings}}",
+            ])?
+            .filter(|(status, _)| status.success())
+            .map(|(_, out)| String::from_utf8_lossy(&out).into_owned());
+        let name = container_name(run_id, "rootless-probe")?;
+        let mut args = vec!["run".to_owned(), "--rm".into(), "--pull=never".into()];
+        args.extend(ISOLATION.map(str::to_owned));
+        args.extend([
+            "--network=none".into(),
+            format!("--user={uid}:{gid}"),
+            format!("--name={name}"),
+        ]);
+        args.extend(image.env.iter().map(|(k, v)| format!("--env={k}={v}")));
+        args.push(image.id.clone());
+        args.extend(["cat", "/proc/self/status", "/proc/self/uid_map"].map(str::to_owned));
+        let probe = match &info {
+            // Only a rootless Podman is asked to start the probe, and the probe is proved gone.
+            Some(answer) if answer.split_whitespace().next() == Some("true") => {
+                let out = self
+                    .control(&args.iter().map(String::as_str).collect::<Vec<_>>())?
+                    .filter(|(status, _)| status.success())
+                    .map(|(_, out)| String::from_utf8_lossy(&out).into_owned());
+                self.remove(&name)?;
+                out
+            }
+            _ => None,
+        };
+        judge_rootless(uid, gid, info.as_deref(), probe.as_deref())
     }
     /// Remove a container that may outlive its killed client, then prove it is gone: `container exists`
     /// must answer 1 (no such container). Any other answer, or no answer in time, is a refusal.
@@ -143,7 +231,7 @@ impl Sandbox {
         let exists = self.control(&["container", "exists", name])?;
         require(
             exists.is_some_and(|(status, _)| status.code() == Some(1)),
-            "gate container was not provably removed",
+            NOT_REMOVED,
         )
     }
     /// Wrap a fixed gate argv. `network` is only true for the controller's dependency vendoring step.
@@ -162,26 +250,19 @@ impl Sandbox {
             )?;
         }
         let mut argv = self.runtime.clone();
+        argv.extend(["run", "--rm", "--pull=never"].map(str::to_owned));
+        argv.extend(ISOLATION.map(str::to_owned));
         argv.extend(
             [
-                "run",
-                "--rm",
-                "--pull=never",
-                "--read-only",
-                "--cap-drop=all",
-                "--security-opt=no-new-privileges",
-                "--userns=keep-id",
                 "--init",
                 "--pids-limit=8192",
                 "--memory=32g",
                 // Equal to --memory, so the container gets no swap on top of its memory bound.
                 "--memory-swap=32g",
-                // Measured: `passthrough` drops both streams when they are redirected to files;
-                // `none` still delivers them over the attach and keeps no second copy in logs.
-                "--log-driver=none",
             ]
             .map(str::to_owned),
         );
+        argv.push(format!("--hostname={HOSTNAME}"));
         argv.push(format!("--cpus={}", cpus()));
         // keep-id maps the operator's uid into the container, but the image's own USER would still
         // run the job; when the two differ (uid 1001 on a GitHub runner) the job cannot read the
@@ -214,7 +295,7 @@ impl Sandbox {
             argv.push(format!("--env={key}={value}"));
         }
         argv.push(format!("--workdir={SOURCE}"));
-        argv.push(spec.image_id.to_owned());
+        argv.push(spec.image.id.clone());
         argv.extend(spec.inner.iter().cloned());
         Ok(argv)
     }
@@ -223,9 +304,15 @@ impl Sandbox {
         read_only.extend(spec.cargo_home.map(|_| CARGO_HOME));
         read_only.extend(spec.vendor.map(|_| VENDOR));
         serde_json::json!({
+            // Measured before the run, see `rootless` below; a setup that is not refuses.
             "sandbox": "podman-rootless",
+            "rootless": spec.rootless,
             "image": self.image,
-            "image_id": spec.image_id,
+            "image_id": spec.image.id,
+            "image_environment": spec.image.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            // The container's environment is exactly `environment`: Podman's proxy, host and
+            // default sources are switched off (`--http-proxy=false --env-host=false --unsetenv-all`).
+            "inherited_environment": "none",
             "container_name": spec.name,
             "network": if spec.network { "default" } else { "none" },
             "root_filesystem": "read-only",
@@ -248,9 +335,127 @@ impl Sandbox {
     }
 }
 
+/// The gate image as resolved once per gate command: its local ID and the environment it declares.
+pub(crate) struct Image {
+    pub(crate) id: String,
+    pub(crate) env: Vec<(String, String)>,
+}
+/// Flags every container of the council carries, gates and the rootless probe alike. The last three
+/// switch off each source of environment Podman adds on its own (measured on Podman 6.2.1): the
+/// host's proxy variables (`--http-proxy`, on by default), the whole host environment
+/// (`env_host` in an operator's `containers.conf`), and Podman's, the image's and
+/// `containers.conf`'s defaults (`--unsetenv-all`); the controller then passes every variable,
+/// the image's own included, with `--env`, so the record lists the container's environment
+/// exactly (KI-020).
+const ISOLATION: [&str; 8] = [
+    "--read-only",
+    "--cap-drop=all",
+    "--security-opt=no-new-privileges",
+    "--userns=keep-id",
+    // Measured: `passthrough` drops both streams when they are redirected to files;
+    // `none` still delivers them over the attach and keeps no second copy in logs.
+    "--log-driver=none",
+    "--http-proxy=false",
+    "--env-host=false",
+    "--unsetenv-all",
+];
+/// The gate container's hostname, also passed as `HOSTNAME`, so no generated value is in its
+/// environment.
+const HOSTNAME: &str = "ddf-council-gate";
+/// The message of a container that was not proved gone; a job with it was not read.
+pub(crate) const NOT_REMOVED: &str = "gate container was not provably removed";
+/// A variable name the controller passes with `--env=NAME=value`: a letter or `_`, then letters,
+/// digits or `_`. Anything else (a pattern, an empty name) is not passed.
+pub(crate) fn variable_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+/// Refuse a controller that runs as root: its gates would run as root (KI-021).
+fn judge_controller(uid: u32) -> Result<()> {
+    require(
+        uid != 0,
+        "gate sandbox refused: the controller runs as root (effective uid 0); council gates run only under rootless Podman, as an unprivileged user",
+    )
+}
+/// The rootless verdict from what was measured: `info` is Podman's answer
+/// (`<rootless> <id mappings JSON>`), `probe` the probe container's `/proc/self/status` followed by
+/// its `/proc/self/uid_map`. Returns the record of the measurement, or a refusal with words.
+pub(crate) fn judge_rootless(
+    uid: u32,
+    gid: u32,
+    info: Option<&str>,
+    probe: Option<&str>,
+) -> Result<serde_json::Value> {
+    judge_controller(uid)?;
+    let info = info.ok_or_else(|| {
+        ReviewFailure(
+            "gate sandbox unavailable: Podman did not say in time whether it runs rootless (`podman info`)".into(),
+        )
+    })?;
+    let (rootless, mappings) = info.trim().split_once(' ').unwrap_or((info.trim(), "null"));
+    match rootless {
+        "true" => {}
+        "false" => {
+            return Err(ReviewFailure(
+                "gate sandbox refused: Podman reports rootless=false (a rootful Podman, or a client of a rootful service); council gates run only under rootless Podman".into(),
+            ));
+        }
+        _ => {
+            return Err(ReviewFailure(
+                "gate sandbox unavailable: Podman's answer to whether it runs rootless was not true or false".into(),
+            ));
+        }
+    }
+    let probe = probe.ok_or_else(|| {
+        ReviewFailure(
+            "gate sandbox unavailable: the rootless probe container did not run in time".into(),
+        )
+    })?;
+    let effective = |field: &str| {
+        probe
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|ids| ids.split_whitespace().nth(1)?.parse::<u32>().ok())
+    };
+    let (Some(inside_user), Some(inside_group)) = (effective("Uid:"), effective("Gid:")) else {
+        return Err(ReviewFailure(
+            "gate sandbox unavailable: the rootless probe container did not report its uid and gid"
+                .into(),
+        ));
+    };
+    require(
+        inside_user == uid && inside_group == gid,
+        format!(
+            "gate sandbox refused: the probe container ran as {inside_user}:{inside_group}, not as the controller's {uid}:{gid}"
+        ),
+    )?;
+    let uid_map = probe
+        .lines()
+        .filter(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            fields.len() == 3 && fields.iter().all(|f| f.parse::<u64>().is_ok())
+        })
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "controller_uid": uid,
+        "controller_gid": gid,
+        "podman_rootless": true,
+        "podman_id_mappings": serde_json::from_str::<serde_json::Value>(mappings).unwrap_or(serde_json::Value::Null),
+        "container_uid": inside_user,
+        "container_gid": inside_group,
+        "container_uid_map": uid_map,
+    }))
+}
+
 pub(crate) struct Spec<'a> {
     pub(crate) name: &'a str,
-    pub(crate) image_id: &'a str,
+    pub(crate) image: &'a Image,
+    /// What [`Sandbox::rootless`] measured for this gate command.
+    pub(crate) rootless: &'a serde_json::Value,
     /// Writable scratch, mounted at `/work`.
     pub(crate) work: &'a Path,
     /// The job's copy of the sealed snapshot, mounted read-only at `/src`.
@@ -282,13 +487,28 @@ fn cpus() -> usize {
 fn cargo_target_dir(spec: &Spec<'_>) -> Option<String> {
     (!spec.mutation).then(|| format!("{WORK}/target"))
 }
-fn env(spec: &Spec<'_>) -> Vec<(&'static str, String)> {
+/// The container's whole environment: the image's declared variables, then the controller's,
+/// which replace an image variable of the same name. Nothing else reaches the container.
+fn env(spec: &Spec<'_>) -> Vec<(String, String)> {
+    let own = controller_env(spec);
+    let mut env = spec
+        .image
+        .env
+        .iter()
+        .filter(|(key, _)| !own.iter().any(|(name, _)| name == key))
+        .cloned()
+        .collect::<Vec<_>>();
+    env.extend(own.into_iter().map(|(k, v)| (k.to_owned(), v)));
+    env
+}
+fn controller_env(spec: &Spec<'_>) -> Vec<(&'static str, String)> {
     let cargo_home = match spec.cargo_home {
         Some(_) => CARGO_HOME.to_owned(),
         // Only the vendoring job (which downloads) and the antipatterns gate (no Cargo) use scratch.
         None => format!("{WORK}/cargo-home"),
     };
     let mut env = vec![
+        ("HOSTNAME", HOSTNAME.to_owned()),
         ("HOME", format!("{WORK}/home")),
         ("CARGO_HOME", cargo_home),
         ("TMPDIR", format!("{WORK}/tmp")),
@@ -325,8 +545,27 @@ pub(crate) fn container_name(run_id: &str, job: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sandbox, Spec};
+    use super::{Image, Sandbox, Spec};
     use std::path::Path;
+
+    /// An image as `image inspect` describes the council's own (its four declared variables).
+    fn image() -> &'static Image {
+        static IMAGE: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
+        IMAGE.get_or_init(|| Image {
+            id: "i".into(),
+            env: [
+                ("container", "oci"),
+                ("RUSTUP_HOME", "/opt/rustup"),
+                ("PATH", "/opt/cargo/bin:/usr/bin"),
+                ("LANG", "C.UTF-8"),
+                // The controller's value replaces an image variable of the same name.
+                ("HOME", "/image-home"),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .to_vec(),
+        })
+    }
+    static NULL: serde_json::Value = serde_json::Value::Null;
 
     /// G-CI-1f: `:` and `,` in a mounted host path are refused before the path reaches
     /// `--volume`.
@@ -334,7 +573,8 @@ mod tests {
     fn a_colon_in_a_mounted_path_is_refused() {
         let spec = |work: &'static str| Spec {
             name: "n",
-            image_id: "i",
+            image: image(),
+            rootless: &NULL,
             work: Path::new(work),
             source: Path::new("/run/src"),
             cargo_home: None,
@@ -370,7 +610,8 @@ mod tests {
         assert!(bad.to_str().is_none(), "the case must not be UTF-8");
         let spec = |slot: usize| Spec {
             name: "n",
-            image_id: "i",
+            image: image(),
+            rootless: &NULL,
             work: if slot == 0 { bad } else { good },
             source: if slot == 1 { bad } else { good },
             cargo_home: Some(if slot == 2 { bad } else { good }),
@@ -423,5 +664,167 @@ mod tests {
         assert_eq!(bytes.len(), 60_000);
         let (_, bytes) = printing(200_000).control(&[]).unwrap().unwrap();
         assert_eq!(bytes.len(), 64 * 1024);
+    }
+
+    /// KI-020: the container's environment is exactly what `environment.json` lists. Every source
+    /// Podman adds on its own is switched off by flag (measured on Podman 6.2.1: the host's proxy
+    /// variables with credentials by default, the whole host environment under `env_host`, image
+    /// and `containers.conf` defaults), and every variable, the image's own included, is passed
+    /// with `--env`; the `--env` values and the record's list are one list.
+    #[test]
+    fn the_container_environment_is_exactly_the_record() {
+        for (mutation, cargo_home) in [(false, None), (true, Some(Path::new("/run/home")))] {
+            let spec = Spec {
+                name: "n",
+                image: image(),
+                rootless: &NULL,
+                work: Path::new("/run/work"),
+                source: Path::new("/run/src"),
+                cargo_home,
+                vendor: None,
+                inner: &[],
+                timeout_seconds: 1,
+                network: false,
+                mutation,
+                fuzz: false,
+            };
+            let sandbox = printing(0);
+            let argv = sandbox.argv(&spec).unwrap();
+            for flag in [
+                "--http-proxy=false",
+                "--env-host=false",
+                "--unsetenv-all",
+                "--hostname=ddf-council-gate",
+            ] {
+                assert!(argv.iter().any(|a| a == flag), "{flag} missing: {argv:?}");
+            }
+            let passed = argv
+                .iter()
+                .filter_map(|a| a.strip_prefix("--env="))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let record = sandbox.record(&spec);
+            let listed = record["environment"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(passed, listed);
+            assert_eq!(record["inherited_environment"], "none");
+            for expected in [
+                "container=oci",
+                "PATH=/opt/cargo/bin:/usr/bin",
+                "HOSTNAME=ddf-council-gate",
+                "HOME=/work/home",
+                "RUSTUP_TOOLCHAIN=1.99.1",
+            ] {
+                assert!(
+                    listed.iter().any(|v| v == expected),
+                    "{expected}: {listed:?}"
+                );
+            }
+            assert!(
+                !listed.iter().any(|v| v == "HOME=/image-home"),
+                "{listed:?}"
+            );
+            let names = listed
+                .iter()
+                .map(|v| v.split_once('=').unwrap().0)
+                .collect::<Vec<_>>();
+            let unique = names.iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(unique.len(), names.len(), "a name passed twice: {names:?}");
+        }
+    }
+
+    /// KI-021: rootless is measured, and each answer that is not "an unprivileged controller, a
+    /// rootless Podman and a probe container running as the controller's uid" refuses with words.
+    #[test]
+    fn rootless_is_measured_or_refused() {
+        use super::judge_rootless;
+        let info = r#"true {"uidmap":[{"container_id":0,"host_id":1000,"size":1}]}"#;
+        let probe = "Name:\tcat\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n         0          1       1000\n      1000          0          1\n";
+        let record = judge_rootless(1000, 1000, Some(info), Some(probe)).unwrap();
+        assert_eq!(record["podman_rootless"], true);
+        assert_eq!(record["container_uid"], 1000);
+        assert_eq!(record["controller_uid"], 1000);
+        assert_eq!(record["container_uid_map"][1], "1000 0 1");
+        assert_eq!(record["podman_id_mappings"]["uidmap"][0]["host_id"], 1000);
+        let refused = |uid, info: Option<&str>, probe: Option<&str>| {
+            judge_rootless(uid, 1000, info, probe)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused(0, Some(info), Some(probe)).contains("the controller runs as root"));
+        assert!(
+            refused(1000, Some("false null"), Some(probe))
+                .contains("Podman reports rootless=false")
+        );
+        assert!(refused(1000, None, Some(probe)).contains("did not say in time"));
+        assert!(refused(1000, Some("maybe"), Some(probe)).contains("not true or false"));
+        assert!(refused(1000, Some(info), None).contains("probe container did not run"));
+        assert!(refused(1000, Some(info), Some("Uid:\n")).contains("did not report its uid"));
+        let as_root = probe.replace("Uid:\t1000\t1000", "Uid:\t0\t0");
+        assert!(
+            refused(1000, Some(info), Some(&as_root))
+                .contains("the probe container ran as 0:1000, not as the controller's 1000:1000")
+        );
+    }
+
+    /// KI-023: the runtime's program is an absolute path, or a bare name found in an absolute
+    /// `PATH` entry; a relative path is never run.
+    #[test]
+    fn a_relative_runtime_program_is_never_run() {
+        for relative in ["./podman", "bin/podman", "podman/"] {
+            let refused = Sandbox::with_runtime(vec![relative.into()], "i".into())
+                .map_or_else(|e| e.to_string(), |_| "resolved".to_owned());
+            assert!(
+                refused.contains(
+                    "neither an absolute path to an executable nor found in an absolute PATH entry"
+                ),
+                "{relative}: {refused}"
+            );
+        }
+        let sandbox =
+            Sandbox::with_runtime(vec!["/bin/sh".into(), "-c".into()], "i".into()).unwrap();
+        assert_eq!(sandbox.runtime, ["/bin/sh", "-c"]);
+    }
+
+    /// An image whose declared environment holds an entry `--env` would read from the host (no
+    /// value, or a pattern) is refused; the council's own image's entries are passed.
+    #[test]
+    fn image_environment_entries_are_name_equals_value() {
+        use super::variable_name;
+        for good in ["PATH", "container", "_X1", "LC_ALL"] {
+            assert!(variable_name(good), "{good}");
+        }
+        for bad in ["", "1X", "HTTP*", "A-B", "A B", "A=B"] {
+            assert!(!variable_name(bad), "{bad}");
+        }
+        let inspect = |out: &str| {
+            Sandbox {
+                runtime: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("printf '%s' '{out}'"),
+                    "x".into(),
+                ],
+                image: "unused".into(),
+            }
+            .image()
+            .map_or_else(
+                |e| e.to_string(),
+                |image| format!("{} {:?}", image.id, image.env),
+            )
+        };
+        let id = "a".repeat(64);
+        assert_eq!(
+            inspect(&format!(r#"sha256:{id} ["PATH=/usr/bin","LANG=C.UTF-8"]"#)),
+            format!(r#"{id} [("PATH", "/usr/bin"), ("LANG", "C.UTF-8")]"#)
+        );
+        assert_eq!(inspect(&format!("sha256:{id} null")), format!("{id} []"));
+        assert!(inspect(&format!(r#"sha256:{id} ["HTTPS_PROXY"]"#)).contains("not NAME=value"));
+        assert!(inspect(&format!(r#"sha256:{id} ["HTTP*=x"]"#)).contains("not NAME=value"));
+        assert!(inspect(&format!("sha256:{id}")).contains("did not resolve"));
     }
 }
