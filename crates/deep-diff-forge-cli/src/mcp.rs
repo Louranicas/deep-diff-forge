@@ -3321,5 +3321,31 @@ mod tests {
                 "{name}: the text copy says it too"
             );
         }
+        // A page the daemon holds within its budget whose result, with the escapes of both
+        // copies (a bidi character is three bytes in the page and thirteen in the result), is
+        // over: only this server can mark it.
+        let hidden = format!(
+            "--- /dev/null\n+++ b/h.rs\n@@ -0,0 +1 @@\n+{}\n",
+            "\u{202e}".repeat(80)
+        );
+        let page = daemon_value(
+            "review.hunks",
+            json!({"patch": hidden, "max_bytes": deep_diff_forge_daemon::views::MIN_MAX_BYTES})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            page.get("over_budget").is_none(),
+            "the daemon's page fits: {page}"
+        );
+        let over = call_tool(
+            json!({"name": "review_hunks", "arguments": {"patch": hidden, "max_bytes": MCP_MIN_BYTES}}),
+            &[],
+        )
+        .unwrap();
+        assert!(emitted(&over) > MCP_MIN_BYTES, "{}", emitted(&over));
+        assert_eq!(over["structuredContent"]["over_budget"], true);
     }
 }
