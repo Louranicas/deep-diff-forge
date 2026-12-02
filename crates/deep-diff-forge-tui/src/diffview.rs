@@ -24,8 +24,8 @@ use deep_diff_forge_core::{
 };
 use deep_diff_forge_graph::change_counts;
 use deep_diff_forge_projection::{
-    LOSSY, NO_NEWLINE, RENDERS_ALIKE, cell_width, clip_cells, expand_tabs, fit_cells, line_notes,
-    renders_alike, wrap_cells,
+    LOSSY, NO_NEWLINE, RENDERS_ALIKE, cell_width, clip_cells, expand_tabs, fit_cells, gutter_width,
+    line_notes, renders_alike, wrap_cells,
 };
 use deep_diff_forge_syntax::{Language, detect_language};
 use ratatui::style::{Color, Modifier, Style};
@@ -183,6 +183,10 @@ fn file_section(
     width: usize,
 ) {
     let lang = detect_language(&file.path);
+    // One number width per file, from its largest line number, for drawing, clipping, wrapping
+    // and the look-alike judgement alike (lane TUI round 2, row 4: a fixed width let line 123457
+    // push the differing cell off screen with no note).
+    let gutter = gutter_width(file);
     rows.push(|| section_header(file, selected, palette));
     rows.push(|| rule(palette, width));
 
@@ -217,6 +221,7 @@ fn file_section(
                 side,
                 width,
                 wrap_lines: app.wrap_lines(),
+                gutter,
             },
         );
     }
@@ -230,6 +235,36 @@ struct RowOptions {
     side: bool,
     width: usize,
     wrap_lines: bool,
+    /// The file's line-number width (`projection::gutter_width`: its largest number's digits,
+    /// at least four).
+    gutter: usize,
+}
+
+impl RowOptions {
+    /// The width of each of an inline row's two number fields: the file's, at least five.
+    fn inline_num(self) -> usize {
+        self.gutter.max(5)
+    }
+
+    /// One side-by-side column.
+    fn col(self) -> Col {
+        Col {
+            cells: self.width.saturating_sub(3) / 2,
+            num: self.gutter,
+        }
+    }
+}
+
+/// One side-by-side column: its cells and the width of its number field.
+#[derive(Clone, Copy)]
+struct Col {
+    cells: usize,
+    num: usize,
+}
+
+/// Whether a line carries a per-line note of its own (lossy, or no final newline).
+fn flagged(line: &PatchLine) -> bool {
+    line.lossy || line.no_newline
 }
 
 fn push_rows(
@@ -307,7 +342,7 @@ fn inline_shown(text: &str, options: RowOptions) -> String {
     if options.wrap_lines {
         expand_tabs(&safe).into_owned()
     } else {
-        clip_cells(&safe, inline_text_width(options.width))
+        clip_cells(&safe, inline_text_width(options))
     }
 }
 
@@ -322,15 +357,16 @@ fn inline_notes(
     palette: &Palette,
     options: RowOptions,
 ) {
-    let limit = (!options.wrap_lines).then(|| inline_text_width(options.width));
+    let limit = (!options.wrap_lines).then(|| inline_text_width(options));
     let alike = pair
         .is_some_and(|old| looks_alike(&old.text, &line.text, limit, |t| inline_shown(t, options)));
     for note in line_notes(line.lossy, line.no_newline).chain(alike.then_some(RENDERS_ALIKE)) {
-        let room = options.width.saturating_sub(INLINE_NOTE_INDENT).max(1);
+        let indent = inline_note_indent(options);
+        let room = options.width.saturating_sub(indent).max(1);
         for piece in wrap(note, room) {
             rows.push(|| {
                 Line::from(vec![
-                    Span::raw(" ".repeat(INLINE_NOTE_INDENT)),
+                    Span::raw(" ".repeat(indent)),
                     Span::styled(piece, note_style(palette)),
                 ])
             });
@@ -358,12 +394,17 @@ fn looks_alike(old: &str, new: &str, limit: Option<usize>, show: impl Fn(&str) -
 }
 
 /// An inline note starts at the marker column: after the bar and the two number fields.
-const INLINE_NOTE_INDENT: usize = 13;
+fn inline_note_indent(options: RowOptions) -> usize {
+    1 + 2 * (options.inline_num() + 1)
+}
 
 fn note_style(palette: &Palette) -> Style {
     Style::default().fg(palette.accent)
 }
 
+/// A run of context lines: a line that carries a note is never folded (lane TUI round 2, row 3:
+/// a flagged line inside a folded run lost its note, which the flat layouts print); the runs of
+/// unflagged lines on either side of it fold on their own.
 fn flush_inline_ctx(
     rows: &mut Rows,
     ctx: &mut Vec<&PatchLine>,
@@ -371,11 +412,21 @@ fn flush_inline_ctx(
     palette: &Palette,
     options: RowOptions,
 ) {
-    if options.fold && ctx.len() > FOLD_CONTEXT {
-        let count = ctx.len();
-        rows.push(|| fold_marker(count, palette));
-    } else {
-        for line in ctx.iter() {
+    for run in ctx.split_inclusive(|line| flagged(line)) {
+        let (plain, flag) = match run.split_last() {
+            Some((last, rest)) if flagged(last) => (rest, Some(*last)),
+            _ => (run, None),
+        };
+        if options.fold && plain.len() > FOLD_CONTEXT {
+            let count = plain.len();
+            rows.push(|| fold_marker(count, palette));
+        } else {
+            for line in plain {
+                inline_rows(rows, line, lang, palette, options);
+                inline_notes(rows, line, None, palette, options);
+            }
+        }
+        if let Some(line) = flag {
             inline_rows(rows, line, lang, palette, options);
             inline_notes(rows, line, None, palette, options);
         }
@@ -392,7 +443,7 @@ fn push_side(
     palette: &Palette,
     options: RowOptions,
 ) {
-    let col = options.width.saturating_sub(3) / 2;
+    let col = options.col();
     let mut ctx: Vec<(Option<&PatchLine>, Option<&PatchLine>)> = Vec::new();
     for pair in pair_hunk(&hunk.lines) {
         if rows.done() {
@@ -409,29 +460,44 @@ fn push_side(
     flush_side_ctx(rows, &mut ctx, lang, palette, col, options);
 }
 
+/// As [`flush_inline_ctx`]: a context pair whose line carries a note is never folded.
 fn flush_side_ctx<'a>(
     rows: &mut Rows,
     ctx: &mut Vec<(Option<&'a PatchLine>, Option<&'a PatchLine>)>,
     lang: Language,
     palette: &Palette,
-    col: usize,
+    col: Col,
     options: RowOptions,
 ) {
-    if options.fold && ctx.len() > FOLD_CONTEXT {
-        let count = ctx.len();
-        rows.push(|| fold_marker(count, palette));
-    } else {
-        for pair in ctx.iter() {
-            push_side_row(rows, *pair, lang, palette, col, options.wrap_lines);
-            side_notes(rows, *pair, palette, col, options.wrap_lines);
+    let pair_flagged = |pair: &(Option<&PatchLine>, Option<&PatchLine>)| {
+        pair.0.is_some_and(flagged) || pair.1.is_some_and(flagged)
+    };
+    for run in ctx.split_inclusive(pair_flagged) {
+        let (plain, flag) = match run.split_last() {
+            Some((last, rest)) if pair_flagged(last) => (rest, Some(*last)),
+            _ => (run, None),
+        };
+        if options.fold && plain.len() > FOLD_CONTEXT {
+            let count = plain.len();
+            rows.push(|| fold_marker(count, palette));
+        } else {
+            for pair in plain {
+                push_side_row(rows, *pair, lang, palette, col, options.wrap_lines);
+                side_notes(rows, *pair, palette, col, options.wrap_lines);
+            }
+        }
+        if let Some(pair) = flag {
+            push_side_row(rows, pair, lang, palette, col, options.wrap_lines);
+            side_notes(rows, pair, palette, col, options.wrap_lines);
         }
     }
     ctx.clear();
 }
 
-/// The text cells of one side-by-side column `col` cells wide.
-fn side_text_width(col: usize) -> usize {
-    col.saturating_sub(8).max(1)
+/// The text cells of one side-by-side column: its cells less the bar, the number field and its
+/// space, and the marker and its space.
+fn side_text_width(col: Col) -> usize {
+    col.cells.saturating_sub(col.num + 4).max(1)
 }
 
 /// The `\` notes after a side-by-side row, as `--layout side-by-side` gives them: each flag on
@@ -442,7 +508,7 @@ fn side_notes(
     rows: &mut Rows,
     pair: (Option<&PatchLine>, Option<&PatchLine>),
     palette: &Palette,
-    col: usize,
+    col: Col,
     wrap_lines: bool,
 ) {
     let (left, right) = pair;
@@ -471,7 +537,8 @@ fn side_notes(
         notes.push((Some(RENDERS_ALIKE), Some(RENDERS_ALIKE)));
     }
     // A note starts at the marker column of its cell: after the bar and the number field.
-    let room = col.saturating_sub(6).max(1);
+    let indent = col.num + 2;
+    let room = col.cells.saturating_sub(indent).max(1);
     for (l, r) in notes {
         let l = l.map_or_else(Vec::new, |n| wrap(n, room));
         let r = r.map_or_else(Vec::new, |n| wrap(n, room));
@@ -479,7 +546,7 @@ fn side_notes(
             let cell = |pieces: &[String]| {
                 let text = pieces.get(k).map_or("", String::as_str);
                 Span::styled(
-                    format!("      {}", fit_cells(text, room)),
+                    format!("{}{}", " ".repeat(indent), fit_cells(text, room)),
                     note_style(palette),
                 )
             };
@@ -499,7 +566,7 @@ fn side_row(
     pair: (Option<&PatchLine>, Option<&PatchLine>),
     lang: Language,
     palette: &Palette,
-    col: usize,
+    col: Col,
 ) -> Line<'static> {
     let mut spans = side_cell(pair.0, false, lang, palette, col);
     spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
@@ -515,7 +582,7 @@ fn push_side_row(
     pair: (Option<&PatchLine>, Option<&PatchLine>),
     lang: Language,
     palette: &Palette,
-    col: usize,
+    col: Col,
     wrap_lines: bool,
 ) {
     if !wrap_lines {
@@ -544,7 +611,7 @@ fn push_side_row(
                 (Some(line), Some(piece)) => {
                     side_cell_text(line, right_side, lang, palette, col, piece, k > 0)
                 }
-                _ => vec![Span::raw(" ".repeat(col))],
+                _ => vec![Span::raw(" ".repeat(col.cells))],
             };
             let mut spans = cell(pair.0, &left, false);
             spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
@@ -560,9 +627,14 @@ fn push_side_row(
 /// the wrapped and side-by-side rows already were: ratatui drops a raw tab, so tab
 /// indentation, and an indentation-only change, vanished from the default view (bug hunt
 /// 2026-11-01).
-fn inline_row(line: &PatchLine, lang: Language, palette: &Palette, width: usize) -> Line<'static> {
+fn inline_row(
+    line: &PatchLine,
+    lang: Language,
+    palette: &Palette,
+    options: RowOptions,
+) -> Line<'static> {
     let safe = display_safe(&line.text);
-    inline_row_chunk(line, lang, palette, width, &expand_tabs(&safe), false)
+    inline_row_chunk(line, lang, palette, options, &expand_tabs(&safe), false)
 }
 
 fn inline_rows(
@@ -572,12 +644,11 @@ fn inline_rows(
     palette: &Palette,
     options: RowOptions,
 ) {
-    let width = options.width;
     if !options.wrap_lines {
-        rows.push(|| inline_row(line, lang, palette, width));
+        rows.push(|| inline_row(line, lang, palette, options));
         return;
     }
-    let text_width = inline_text_width(width);
+    let text_width = inline_text_width(options);
     let safe = display_safe(&line.text);
     let count = chunk_count(&safe, text_width);
     if !rows.wants(count) {
@@ -585,7 +656,7 @@ fn inline_rows(
         return;
     }
     for (index, chunk) in chunks(&safe, text_width).into_iter().enumerate() {
-        rows.push(|| inline_row_chunk(line, lang, palette, width, &chunk, index > 0));
+        rows.push(|| inline_row_chunk(line, lang, palette, options, &chunk, index > 0));
     }
 }
 
@@ -605,10 +676,11 @@ fn inline_row_chunk(
     line: &PatchLine,
     lang: Language,
     palette: &Palette,
-    width: usize,
+    options: RowOptions,
     text: &str,
     continuation: bool,
 ) -> Line<'static> {
+    let num = options.inline_num();
     let (marker, fg, bg) = kind_style(line.kind, palette);
     let base = bg.map_or_else(Style::default, |b| Style::default().bg(b));
     let (old, new) = if continuation {
@@ -622,8 +694,8 @@ fn inline_row_chunk(
     let marker = if continuation { '↳' } else { marker };
     let mut spans = vec![
         bar_span(line.kind, palette),
-        Span::styled(format!("{old:>5} "), Style::default().fg(palette.dim)),
-        Span::styled(format!("{new:>5} "), Style::default().fg(palette.dim)),
+        Span::styled(format!("{old:>num$} "), Style::default().fg(palette.dim)),
+        Span::styled(format!("{new:>num$} "), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
     spans.extend(row_spans(
@@ -634,7 +706,7 @@ fn inline_row_chunk(
         base,
     ));
     if bg.is_some() {
-        let text_width = inline_text_width(width);
+        let text_width = inline_text_width(options);
         let used = cell_width(text);
         if used < text_width {
             spans.push(Span::styled(" ".repeat(text_width - used), base));
@@ -643,9 +715,14 @@ fn inline_row_chunk(
     Line::from(spans)
 }
 
+/// The text cells of an inline row: the pane's width less the bar, the two number fields with
+/// their spaces, and the marker and its space.
 #[must_use]
-fn inline_text_width(width: usize) -> usize {
-    width.saturating_sub(15).max(1)
+fn inline_text_width(options: RowOptions) -> usize {
+    options
+        .width
+        .saturating_sub(1 + 2 * (options.inline_num() + 1) + 2)
+        .max(1)
 }
 
 /// Hard-split already-safe text into fixed-width character chunks.
@@ -661,10 +738,10 @@ fn side_cell(
     right_side: bool,
     lang: Language,
     palette: &Palette,
-    col: usize,
+    col: Col,
 ) -> Vec<Span<'static>> {
     let Some(line) = cell else {
-        return vec![Span::raw(" ".repeat(col))];
+        return vec![Span::raw(" ".repeat(col.cells))];
     };
     let (marker, fg, bg) = kind_style(line.kind, palette);
     let base = bg.map_or_else(Style::default, |b| Style::default().bg(b));
@@ -674,9 +751,10 @@ fn side_cell(
         line.old_line
     };
     let numstr = number.map(|n| n.to_string()).unwrap_or_default();
+    let field = format!("{numstr:>w$} ", w = col.num);
     let text_width = side_text_width(col);
     let shown = truncate_pad(&display_safe(&line.text), text_width);
-    side_cell_spans(line, &numstr, marker, (fg, base), lang, palette, &shown)
+    side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown)
 }
 
 /// One wrapped piece of a side-by-side cell: the first piece carries the line number and the
@@ -686,7 +764,7 @@ fn side_cell_text(
     right_side: bool,
     lang: Language,
     palette: &Palette,
-    col: usize,
+    col: Col,
     piece: &str,
     continuation: bool,
 ) -> Vec<Span<'static>> {
@@ -702,13 +780,14 @@ fn side_cell_text(
     } else {
         (number.map(|n| n.to_string()).unwrap_or_default(), marker)
     };
+    let field = format!("{numstr:>w$} ", w = col.num);
     let shown = truncate_pad(piece, side_text_width(col));
-    side_cell_spans(line, &numstr, marker, (fg, base), lang, palette, &shown)
+    side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown)
 }
 
 fn side_cell_spans(
     line: &PatchLine,
-    numstr: &str,
+    field: &str,
     marker: char,
     (fg, base): (Color, Style),
     lang: Language,
@@ -717,7 +796,7 @@ fn side_cell_spans(
 ) -> Vec<Span<'static>> {
     let mut spans = vec![
         bar_span(line.kind, palette),
-        Span::styled(format!("{numstr:>4} "), Style::default().fg(palette.dim)),
+        Span::styled(field.to_string(), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
     spans.extend(row_spans(
@@ -1677,7 +1756,8 @@ mod tests {
         let verdict = verify(&files, &seal, [line.as_str()]);
         assert_eq!(verdict.accepted.len(), 1, "{:?}", verdict.refused);
         let agent = &annotations(&verdict.accepted, &files)[0];
-        let engine = &crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files))[0];
+        let engine =
+            &crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files))[0];
         let palette = ThemeKind::Dark.palette();
         let is_box = |c: char| ('\u{2500}'..='\u{259f}').contains(&c);
         for width in [60, 80, 100, 140] {
@@ -1688,8 +1768,14 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(!inside.chars().any(is_box), "at {width}: {inside}");
-            assert!(inside.contains("\\u{256d}"), "the forged corner is shown escaped: {inside}");
-            assert!(inside.contains("system note · lib.rs · grounded"), "{inside}");
+            assert!(
+                inside.contains("\\u{256d}"),
+                "the forged corner is shown escaped: {inside}"
+            );
+            assert!(
+                inside.contains("system note · lib.rs · grounded"),
+                "{inside}"
+            );
             let control = note_box(engine, &palette, width);
             let engine_text: String = control[1..control.len() - 2]
                 .iter()
@@ -1698,8 +1784,171 @@ mod tests {
             assert!(!engine_text.contains("\\u{"), "{engine_text}");
         }
         let shown = crate::notes::shown_body(agent);
-        assert!(!shown.chars().any(is_box) && shown.contains("\\u{2570}"), "{shown}");
+        assert!(
+            !shown.chars().any(is_box) && shown.contains("\\u{2570}"),
+            "{shown}"
+        );
         assert_eq!(crate::notes::shown_body(engine), engine.body);
+    }
+
+    /// Lane TUI round 2, row 3 (A-H1, TUI-CL-H2): a context line that carries a note is never
+    /// folded, so the cockpit shows the note `--layout` prints. Members: runs of six, seven and
+    /// ten context lines after a change, the flagged line (lossy, or the last line without its
+    /// final newline) first, in the middle and last, inline and side by side, folding on (the
+    /// default). Before the fix a run of seven or more folded whole and its notes were gone.
+    #[test]
+    fn a_folded_run_never_hides_a_note() {
+        use deep_diff_forge_projection::{render_inline, render_side_by_side};
+        for run in [6_usize, 7, 10] {
+            for at in [0, run / 2, run - 1] {
+                for no_newline in [false, true] {
+                    if no_newline && at != run - 1 {
+                        continue;
+                    }
+                    let mut patch = format!(
+                        "--- a/a.txt\n+++ b/a.txt\n@@ -1,{0} +1,{0} @@\n-old\n+new\n",
+                        run + 1
+                    )
+                    .into_bytes();
+                    for i in 0..run {
+                        if i == at && !no_newline {
+                            patch.extend_from_slice(b" caf\xe9 ");
+                            patch.extend_from_slice(format!("{i}\n").as_bytes());
+                        } else {
+                            patch.extend_from_slice(format!(" ctx{i}\n").as_bytes());
+                        }
+                    }
+                    if no_newline {
+                        patch.extend_from_slice(b"\\ No newline at end of file\n");
+                    }
+                    let decoded = deep_diff_forge_patch::decode(&patch);
+                    let files = deep_diff_forge_patch::parse_decoded(
+                        &decoded,
+                        deep_diff_forge_patch::ParseOptions::default(),
+                    )
+                    .unwrap();
+                    let mut app = ReviewApp::from_review(&files);
+                    assert!(app.fold(), "folding is on by default");
+                    let what = format!("run {run}, flagged {at}, no newline {no_newline}");
+                    let inline = note_texts(&render(&app, 160));
+                    assert_eq!(inline, note_texts(&render_inline(&files)), "{what}, inline");
+                    assert_eq!(inline.len(), 1, "{what}");
+                    app.handle(AppEvent::ToggleLayout);
+                    let side = note_texts(&render(&app, 160));
+                    assert_eq!(
+                        side,
+                        note_texts(&render_side_by_side(&files, 60)),
+                        "{what}, side by side"
+                    );
+                    assert_eq!(side.len(), 2, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The visible cells of a row (every glyph here takes one cell), up to `width`.
+    fn visible(line: &Line<'static>, width: usize) -> Vec<char> {
+        text(line).chars().take(width).collect()
+    }
+
+    /// Lane TUI round 2, row 4 (A-H2, TUI-CL-M2): the number fields are as wide as the file's
+    /// largest line number, and the look-alike judgement uses the cells that width leaves. With
+    /// line numbers of 5, 6 and 7 digits inline, and 4, 5 and 6 side by side, a change one cell
+    /// before the last visible cell, at it and one after: where the differing cell is shown the
+    /// two rows differ on screen and there is no note; where it is not shown, the note is. The
+    /// last visible cell is read from the rendered rows. Before the fix the fields were fixed at
+    /// five (four) digits, so at line 123457 the differing cell was off screen with no note.
+    #[test]
+    fn wide_line_numbers_keep_the_judged_cells_the_shown_cells() {
+        let width = 80;
+        let rendered = |digits: u32, before: usize, side: bool| {
+            let start = 10_usize.pow(digits - 1);
+            let old = format!("{}a{}", "x".repeat(before), "z".repeat(40));
+            let new = format!("{}b{}", "x".repeat(before), "z".repeat(40));
+            let patch =
+                format!("--- a/f.txt\n+++ b/f.txt\n@@ -{start},1 +{start},1 @@\n-{old}\n+{new}\n");
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let (lines, _) = diff_document(&app, &ThemeKind::Dark.palette(), width);
+            // Rows that start a look-alike note (side by side, both cells' notes share a row and
+            // wrap in the narrow column).
+            let notes = lines
+                .iter()
+                .filter(|l| text(l).contains("\\ differs from its pair"))
+                .count();
+            (lines, notes)
+        };
+        for digits in [5_u32, 6, 7] {
+            let num = (digits as usize).max(5);
+            let lead = 1 + 2 * (num + 1) + 2;
+            let shown = width - lead;
+            for before in [shown - 2, shown - 1, shown] {
+                let (lines, notes) = rendered(digits, before, false);
+                let row = |marker: char| {
+                    lines
+                        .iter()
+                        .find(|l| visible(l, width).get(lead - 2) == Some(&marker))
+                        .map(|l| visible(l, width))
+                        .unwrap_or_else(|| panic!("a {marker} row: {lines:?}"))
+                };
+                let (minus, plus) = (row('-'), row('+'));
+                assert_eq!(minus.len(), width, "the row reaches the pane's edge");
+                let differ = minus[lead..] != plus[lead..];
+                assert_eq!(
+                    differ,
+                    before < shown,
+                    "inline, {digits} digits, change at {before}"
+                );
+                assert_eq!(
+                    notes,
+                    usize::from(!differ),
+                    "inline, {digits} digits, change at {before}"
+                );
+                if before == shown - 1 {
+                    assert_eq!(
+                        (minus[width - 1], plus[width - 1]),
+                        ('a', 'b'),
+                        "the last visible cell"
+                    );
+                }
+            }
+        }
+        let col = (width - 3) / 2;
+        for digits in [4_u32, 5, 6] {
+            let num = digits as usize;
+            let lead = 1 + num + 1 + 2;
+            let shown = col - lead;
+            for before in [shown - 2, shown - 1, shown] {
+                let (lines, notes) = rendered(digits, before, true);
+                let row = lines
+                    .iter()
+                    .map(|l| visible(l, width))
+                    .find(|cells| cells.get(lead - 2) == Some(&'-'))
+                    .unwrap_or_else(|| panic!("a change row: {lines:?}"));
+                let left = &row[lead..col];
+                let right = &row[col + 3 + lead..2 * col + 3];
+                let differ = left != right;
+                assert_eq!(
+                    differ,
+                    before < shown,
+                    "side, {digits} digits, change at {before}"
+                );
+                assert_eq!(
+                    notes,
+                    usize::from(!differ),
+                    "side, {digits} digits, change at {before}"
+                );
+                if before == shown - 1 {
+                    assert_eq!(
+                        (row[col - 1], row[2 * col + 2]),
+                        ('a', 'b'),
+                        "the last visible cells"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1746,7 +1995,14 @@ mod tests {
         // The tint behind a changed row covers its expanded text exactly.
         let palette = ThemeKind::Dark.palette();
         let line = &files[0].patch_twin.hunks[0].lines[2];
-        let row = inline_row(line, Language::Unsupported, &palette, 60);
+        let options = RowOptions {
+            fold: true,
+            side: false,
+            width: 60,
+            wrap_lines: false,
+            gutter: 4,
+        };
+        let row = inline_row(line, Language::Unsupported, &palette, options);
         assert_eq!(row_cells(&row), 60, "{row:?}");
     }
 
