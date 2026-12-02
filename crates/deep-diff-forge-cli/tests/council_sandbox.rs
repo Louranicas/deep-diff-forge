@@ -154,7 +154,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         // The container's whole starting environment, for the controller's record to be compared
-        // with (KI-020). Canaries only: the caller's environment holds no secret.
+        // with (KI-020). Values are printed here, into the job's stdout.log: on a regression they
+        // are what reached the container, which with the suite's operator configuration
+        // (`env_host`) is the environment of the Podman process: the suite's own caller passes
+        // only PATH, HOME, XDG_RUNTIME_DIR, the runtime's settings and canaries (`caller_env`),
+        // and the suite's messages name variables, never their values.
         {
             let mut out = std::io::stdout().lock();
             for (key, value) in &initial {
@@ -314,14 +318,37 @@ fn hostile_conf() -> &'static Path {
 fn council(args: &[&str], runtime: Option<&str>) -> Output {
     council_with(args, runtime, hostile_conf())
 }
+/// The environment the suite starts the controller and its positive controls with (lane CN round
+/// 2, row 5): cleared, then `PATH`, `HOME`, `XDG_RUNTIME_DIR`, the runtime's settings and the canaries,
+/// so that no value of the suite's caller (an agent's or CI's environment) can reach a container
+/// or a message.
+fn caller_env(command: &mut Command, conf: &Path) {
+    command.env_clear();
+    for name in [
+        "PATH",
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "DDF_COUNCIL_PODMAN",
+        "DDF_COUNCIL_GATE_IMAGE",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.envs(CANARIES).env("CONTAINERS_CONF_OVERRIDE", conf);
+}
+/// The names of `KEY=value` entries, for a message that must not print values.
+fn names(entries: &[String]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| entry.split_once('=').map_or(entry.as_str(), |(key, _)| key))
+        .collect()
+}
 /// [`council`] under another operator configuration.
 fn council_with(args: &[&str], runtime: Option<&str>, conf: &Path) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
-    command
-        .arg("council")
-        .args(args)
-        .envs(CANARIES)
-        .env("CONTAINERS_CONF_OVERRIDE", conf);
+    command.arg("council").args(args);
+    caller_env(&mut command, conf);
     if let Some(runtime) = runtime {
         command.env("DDF_COUNCIL_PODMAN", runtime);
     }
@@ -426,25 +453,23 @@ fn real_sandbox_refuses_planted_breaches() {
     // their absence below would prove nothing (a wrapper that drops the caller's environment,
     // `flatpak-spawn --host`, does that: scripts/ci_local.sh forwards these names through it).
     let runtime = runtime();
-    let defaults = Command::new(&runtime[0])
-        .args(&runtime[1..])
-        .args([
-            "run",
-            "--rm",
-            "--pull=never",
-            "--network=none",
-            &image,
-            "env",
-        ])
-        .envs(CANARIES)
-        .env("CONTAINERS_CONF_OVERRIDE", hostile_conf())
-        .output()
-        .unwrap();
-    let defaults = String::from_utf8_lossy(&defaults.stdout);
+    let mut defaults = Command::new(&runtime[0]);
+    defaults.args(&runtime[1..]).args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        &image,
+        "env",
+    ]);
+    caller_env(&mut defaults, hostile_conf());
+    let defaults = String::from_utf8_lossy(&defaults.output().unwrap().stdout).into_owned();
+    let seen = defaults.lines().map(str::to_owned).collect::<Vec<_>>();
     for needle in [CANARIES[0].1, "cn020-conf-canary"] {
         assert!(
             defaults.contains(needle),
-            "positive control failed: Podman's defaults under the operator configuration did not pass {needle}, so the environment probe would be vacuous: {defaults}"
+            "positive control failed: Podman's defaults under the operator configuration did not pass a canary, so the environment probe would be vacuous; the container had: {:?}",
+            names(&seen)
         );
     }
     breach_probes(&home, uid, &image_id);
@@ -561,8 +586,15 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
     assert_eq!(
         tests.status.code(),
         Some(0),
-        "tests gate did not qualify, so the probes are unmeasured: {}\n{log}",
-        String::from_utf8_lossy(&tests.stderr)
+        "tests gate did not qualify, so the probes are unmeasured: {}\n{}",
+        String::from_utf8_lossy(&tests.stderr),
+        log.lines()
+            .map(|line| match line.split_once("ENVIRON ") {
+                Some((_, entry)) => format!("ENVIRON {}", names(&[entry.to_owned()])[0]),
+                None => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     let receipts: serde_json::Value = serde_json::from_slice(&tests.stdout).unwrap();
     assert_eq!(receipts[0]["outcome"], "passed");
@@ -629,13 +661,26 @@ fn environment_is_the_record(run: &Path, log: &str, environment: &serde_json::Va
         .map(|v| v.as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     recorded.sort();
-    assert_eq!(
-        inside, recorded,
-        "container environment differs from the record"
+    let unrecorded = inside
+        .iter()
+        .filter(|entry| !recorded.contains(entry))
+        .cloned()
+        .collect::<Vec<_>>();
+    let absent = recorded
+        .iter()
+        .filter(|entry| !inside.contains(entry))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        unrecorded.is_empty() && absent.is_empty(),
+        "container environment differs from the record: in the container, not recorded: {:?}; recorded, not in the container: {:?}",
+        names(&unrecorded),
+        names(&absent)
     );
     assert!(
         recorded.iter().any(|v| v == "HOME=/work/home"),
-        "control: {recorded:?}"
+        "control: {:?}",
+        names(&recorded)
     );
     for job in fs::read_dir(run.join("jobs")).unwrap() {
         let job = job.unwrap().path();
@@ -708,28 +753,26 @@ fn hostile_mount_probes(home: &str, uid: u32, image_id: &str) {
         fs::write(&conf, text).unwrap();
         if key == "volumes" {
             let runtime = runtime();
-            let control = Command::new(&runtime[0])
-                .args(&runtime[1..])
-                .args([
-                    "run",
-                    "--rm",
-                    "--pull=never",
-                    "--read-only",
-                    "--cap-drop=all",
-                    "--security-opt=no-new-privileges",
-                    "--userns=keep-id",
-                    "--http-proxy=false",
-                    "--env-host=false",
-                    "--unsetenv-all",
-                    "--network=none",
-                    "--env=PATH=/usr/bin",
-                    image_id,
-                    "cat",
-                    "/ddf-cn-hostile-vol/canary",
-                ])
-                .env("CONTAINERS_CONF_OVERRIDE", &conf)
-                .output()
-                .unwrap();
+            let mut control = Command::new(&runtime[0]);
+            control.args(&runtime[1..]).args([
+                "run",
+                "--rm",
+                "--pull=never",
+                "--read-only",
+                "--cap-drop=all",
+                "--security-opt=no-new-privileges",
+                "--userns=keep-id",
+                "--http-proxy=false",
+                "--env-host=false",
+                "--unsetenv-all",
+                "--network=none",
+                "--env=PATH=/usr/bin",
+                image_id,
+                "cat",
+                "/ddf-cn-hostile-vol/canary",
+            ]);
+            caller_env(&mut control, &conf);
+            let control = control.output().unwrap();
             assert!(
                 String::from_utf8_lossy(&control.stdout).contains("cn-r2-hostile-mount-canary"),
                 "positive control failed: the volumes entry did not reach a container with the gate's flags, so its refusal would be vacuous: {}",

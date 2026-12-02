@@ -586,6 +586,49 @@ fn the_campaign_uses_nothing_bash_3_2_lacks() {
 
 /// P7: each step's line carries its time, and what it skipped in one form; a failed step shows
 /// the end of its output; the receipt lists every step with its status, seconds and skip.
+/// Lane CN round 2, row 6: where the council's real-Podman suite cannot run (here: the runtime
+/// answers that the gate image is absent), a per-commit gate shows a SKIP line with the reason and
+/// passes; the owner's full gate (`DDF_GATE_FULL=1`) fails that step with the same reason.
+#[test]
+fn the_council_sandbox_step_skips_per_commit_and_fails_in_full_mode() {
+    let s = scratch("council-sandbox-step");
+    for (full, status, failed) in [("", "SKIP", "0"), ("1", "FAIL", "1")] {
+        let out = run(Command::new("bash")
+            .current_dir(&s.0)
+            .env("DDF_GATE_FULL", full)
+            .env("DDF_COUNCIL_PODMAN", "/bin/false")
+            .env("DDF_COUNCIL_GATE_IMAGE", "localhost/ddf-cn-absent:step")
+            .env("DDF_GATE_KEEP", s.0.join("keep"))
+            .args([
+                "-c",
+                r#"gate_steps="$1/steps-$DDF_GATE_FULL.tsv"; scratch="$1"; failed=0
+. "$2/scripts/gate_steps.sh"
+. <(sed -n '/^council_sandbox_ready() {/,/^}/p;/^council_sandbox() {/,/^}/p;/^council_sandbox_step() {/,/^}/p;/^council_sandbox_missing() {/,/^}/p;/^skip_step() {/,/^}/p' "$2/scripts/ci_local.sh")
+council_sandbox_step
+echo "failed: $failed""#,
+                "bash",
+            ])
+            .arg(&s.0)
+            .arg(ROOT));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            stdout.lines().any(|l| l.starts_with(&format!(
+                "{status} council sandbox planted breaches (real Podman) ("
+            ))),
+            "full={full}: {stdout}"
+        );
+        assert!(
+            stdout.contains("gate image localhost/ddf-cn-absent:step is not present"),
+            "full={full}: {stdout}"
+        );
+        assert!(
+            stdout.ends_with(&format!("failed: {failed}\n")),
+            "full={full}: {stdout}"
+        );
+    }
+}
+
 #[test]
 fn the_gate_says_how_long_each_step_took_and_what_it_skipped() {
     let s = scratch("gate-steps");

@@ -17,7 +17,9 @@
 # exercises differs from the last release tag (release_self_test_why, below); a step not run is a
 # line `SKIP <name>`, recorded as SKIP in the receipt and counted apart from PASS and FAIL in the
 # line `steps passed: …`. DDF_GATE_FULL=1, which the owner's release tool sets, runs every step
-# in full (the differential's seeds 1 to 64). The gate's second line says which mode ran.
+# in full (the differential's seeds 1 to 64), and there the council's real-Podman step does not
+# skip: without Podman, the gate image or a credential file it fails, with the same reason a
+# per-commit gate's SKIP line gives. The gate's second line says which mode ran.
 # The test step runs under a temp directory as long and as indirect as macOS's (P3 of 0.11.1), made
 # by scripts/long_tmpdir.sh in the gate's scratch directory: under /tmp the product's bounds met no
 # long path, and tests that fail on macOS passed here. The other steps keep the gate's TMPDIR.
@@ -72,8 +74,8 @@ if [ -n "$sbom_only" ]; then sbom_gate && echo "the SBOM matches HEAD's"; exit; 
 # The council's planted-breach suite against the real gate sandbox (KI-157). It needs Podman and the
 # gate image built from review-policy/sandbox/Containerfile (the tag its build line names, or
 # DDF_COUNCIL_GATE_IMAGE), and the two credential files whose refused reads it measures; where one
-# is missing, council_sandbox_ready sets cs_skip and the step is a SKIP line saying why: the gate then
-# proves nothing about the real sandbox. Inside a toolbox Podman is the host's, reached through
+# is missing, council_sandbox_ready sets cs_skip and the step is a SKIP line saying why (the gate then
+# proves nothing about the real sandbox), or, in full mode, a FAIL with that reason. Inside a toolbox Podman is the host's, reached through
 # flatpak-spawn, which passes no environment of its own accord: the wrapper forwards the proxy
 # variables and CONTAINERS_CONF_OVERRIDE, so the suite's caller environment reaches Podman as a host
 # caller's would (its environment probes have positive controls).
@@ -108,6 +110,22 @@ council_sandbox() {
   printf '%s\n' "$out" | grep -E '^(test |test result)'
   [ $rc -eq 0 ] && printf '%s\n' "$out" | grep -q '^test result: ok. 1 passed; 0 failed' || { printf '%s\n' "$out" | tail -40; return 1; }
   echo "council sandbox on $($cs_rt --version </dev/null), image $($cs_rt image inspect --format '{{.Id}}' "$cs_img" </dev/null | cut -c1-12)"
+}
+# The step: run the suite, or, where it cannot run, a SKIP line with the reason; in full mode
+# (DDF_GATE_FULL=1, the owner's release run) that is a failure with the reason instead.
+council_sandbox_step() {
+  council_sandbox_ready
+  if [ -z "$cs_skip" ]; then
+    step "council sandbox planted breaches (real Podman)" council_sandbox
+  elif [ "${DDF_GATE_FULL:-}" = 1 ]; then
+    step "council sandbox planted breaches (real Podman)" council_sandbox_missing
+  else
+    skip_step "council sandbox planted breaches (real Podman)" "$cs_skip"
+  fi
+}
+council_sandbox_missing() {
+  echo "full mode (DDF_GATE_FULL=1) runs the council's real-Podman suite, and it cannot run: $cs_skip"
+  return 1
 }
 # Whether the release-script self-test (scripts/test_release_local.sh: two release builds and
 # their checks, about 170 s) runs in a gate per commit: it prints why, and exits 3 to skip it, 0
@@ -276,12 +294,7 @@ if [ "${TMPDIR+set}" = set ]; then gate_tmpdir=$TMPDIR; else gate_tmpdir=; fi
 export TMPDIR="$long_tmp"
 step "test" scripts/test_step.sh
 if [ -n "$gate_tmpdir" ]; then export TMPDIR="$gate_tmpdir"; else unset TMPDIR; fi
-council_sandbox_ready
-if [ -n "$cs_skip" ]; then
-  skip_step "council sandbox planted breaches (real Podman)" "$cs_skip"
-else
-  step "council sandbox planted breaches (real Podman)" council_sandbox
-fi
+council_sandbox_step
 step "docs" env RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --workspace --no-deps --locked
 for c in --self-test doctor claude-code-contract chain-contract cluster-contract loom-contract; do
   step "contracts :: $c" cargo run -q --locked -p deep-diff-forge-cli -- "$c"
