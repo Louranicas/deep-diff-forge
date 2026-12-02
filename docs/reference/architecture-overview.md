@@ -39,7 +39,7 @@ flowchart LR
 | `deep-diff-forge-learning` | Local-only redacted strategy receipts (`learn record\|status`), `TrustPolicy`, and library-level learners/promotion gates. |
 | `deep-diff-forge-daemon` | Optional Unix-socket JSON-RPC 2.0 server and shared dispatcher (Engine Protocol 3, 17 methods, 128 MiB FIFO admission, 64 LRU sessions, `cache_entries: 0`, byte-exact paging, Prometheus/JSON metrics). |
 | `deep-diff-forge-tui` | Interactive review cockpit (`ratatui`/`crossterm`), mouse + keyboard, verified `--findings`, tested headlessly (`--probe`). |
-| `deep-diff-forge-review` | Adversarial review council (6 slots, 2 rounds, 8 rootless Podman gates), `tuicr` interop, append-only hash-chained `decisions.jsonl` recovery (council exit 3). |
+| `deep-diff-forge-review` | Adversarial review council (6 slots, 2 rounds, 8 Podman gates), `tuicr` interop, append-only hash-chained `decisions.jsonl` recovery (council exit 3). |
 | `deep-diff-forge-sdk` | Stable Rust facade (`review`, `rank`, `diagnostics`, `exit`) and Unix daemon `Client` (`ProtocolTooOld`, `UnknownMembers`). |
 | `deep-diff-forge-cli` | The `deep-diff-forge` binary: CLI review/gate flags, `rpc`, dual-era 9-tool `mcp`, `envelope`/`schema`/`explain`, `agent` hooks (state v13, HMAC-SHA-256, ledger), `eval` (73 cases), `bench`, `council`, `deploy`. |
 | `deep-diff-forge-testkit` | Dev-only, unpublished workspace test helper (`Scratch` owner-private `0700` temp directories). |

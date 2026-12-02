@@ -413,6 +413,117 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   claims and summaries with `> `.
 - The antipatterns gate fails a candidate with a crate- or workspace-level lint waiver other than
   the integration-test door `#![expect(clippy::disallowed_methods, reason = ..)]`.
+### Words made true of the code (lane T1.4)
+
+- **`review_change`'s refusal of a link in the Git directory says what it refuses** (register
+  KI-119). It said the link, FIFO or device stood "where Git reads its data", which is untrue for
+  a link under `hooks`, refused too. Now: "repo PATH: the repository's Git directory holds a
+  symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read
+  through". The same inputs are refused; only the words changed (lane C2 added the refusal in
+  this release; 0.11.1 did not have it).
+- **`SECURITY.md`'s daemon sentences say what holds** (register KI-113; lane DS of a later
+  release repairs the bounds themselves): eight data connections and two control slots; the
+  30-second `WRITE_TIMEOUT` is the client's socket timeout and the server's bound is
+  `RESPONSE_WRITE_LIMIT`; one client can hold every data slot as long as it keeps sending; the
+  budgets count a line's bytes while its parse is bounded by none (a 20 MiB line raised the
+  daemon's peak memory by 659 MiB); a disconnect does not end a request's work; the retained
+  sessions' cap does not count a binary patch's body; sessions are shared by every client of
+  the account (measured on this release's code).
+- **The council's sandbox is not said to be rootless** (register KI-112; lane CN of a later
+  release measures and records it): whether Podman runs rootless, and whether the gates' IDs are
+  root's, is the operator's setup and not checked, and Podman's default `--http-proxy=true`
+  passes the host's proxy variables into each gate container.
+- **"A repository's own filters never run" is narrowed** (register KI-111): the Git call
+  disables the repository-defined driver names found during its listing; a driver not covered
+  by the listing may run if subsequently selected (threat table, L3a and L6f).
+- **Threat table, row 6 and L6a, say what the hooks do with links inside the Git directory**:
+  with `objects` and `refs` linked to a repository outside the workspace, a start and a stop
+  name its commits by their ids, the project's records keep those ids, the judge is given its
+  content in the patch and the policy at its commit, and staging refreshes the modification
+  times of existing objects there; a checked-out submodule whose `.git` names an outside Git
+  directory puts that directory's `HEAD` into the judge's patch (register KI-252). The patch
+  lies in the stop's scratch directory.
+  At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup
+  failure can leave the patch under the Git common directory. A later hook that allocates scratch
+  examines up to 4,096 entries and attempts to remove eligible stale directories it can lock.
+  (Measured on 0.11.1 and this release; held by
+  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)
+- **The daemon's reference and operations documents say the same** (KI-113): the reference's
+  bounded sessions, connections and I/O, and the operations document's "Worker ends on
+  disconnect", which is untrue: Disconnecting does not cancel dispatch. On a data connection the
+  daemon sets a 30-second execution deadline before processing the request. Dispatch checks it
+  between stages, so a stage already running can finish later. The admission permit is released
+  when dispatch returns. The connection worker still has to finish handling the response.
+  Control-slot requests have no execution deadline. And its memory sizing.
+- **The reference says that the views of a Git change differ by surface** (contracts RC-12,
+  KI-117): the daemon's and `rpc`'s `review.change` takes `review` and `rank` and refuses
+  `diagnostics` (-32602), MCP's `review_change` the reverse. The Python package's install line
+  names `@v0.11.1` in the reference and in `sdk/python/pyproject.toml` (they named `@v0.11.0`
+  and `@v0.8.3`).
+- **`agent-hooks.md` says what `agent check` establishes** (lane C3's carried texts, register
+  KI-114): it judges the working-tree, staged and selected commit units the check
+  reconstructs, with the selected judge and base policy; `stop.whole_answer`
+  and the closing sentences list each tracked difference; exit 0 of `--require-pass` is not a
+  promise of what the next stop decides; without `--session` it never exits 0 and a CI job gates
+  on `agent verify-branch`. It said the check judged "the units a stop judges, with a stop's judge
+  and policy" and quoted the sentences lane C3 replaced.
+- **`agent-hooks.md` states what a filter driver does to a stop's patch** (register KI-063, the
+  statement; PRD5 changes the behaviour in 0.12.0). For the working-tree patch, the hook compares
+  the base tree with the tree produced by scratch staging. A tracked file can appear even when
+  ordinary Git reports it unchanged. Its entry appears as changed if scratch staging produces a
+  different blob or mode. Scratch staging still applies built-in conversions selected by the
+  working tree's `.gitattributes`. An untouched file of a clean/smudge driver (Git LFS, git-crypt)
+  can so be in the judge's patch while plain Git reports only the change that was made (examples
+  in the measured configurations: a rot13 driver and Git LFS 3.8.1; git-crypt not measured); where
+  that patch would pass the hooks' 64 MiB, the stop is UNJUDGED and the judge gets no patch of the
+  change. At normal exit the hook attempts to remove its scratch directory. Interruption or
+  cleanup failure can leave the patch under the Git common directory. A later hook that allocates
+  scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can
+  lock.
+- **Smaller texts made true** (register KI-114 to KI-117, KI-143; contracts RC-04, RC-11):
+  `BASH_API_CONTRACTS.md` names `agent policy-accept` beside `review` as the commands that
+  prompt (since 0.11.1) and gives its range examples from the merge base
+  (`"$(git merge-base main HEAD)..HEAD"`: `main..HEAD` also showed, reversed, what main gained
+  after the branch); `commands.md`, the exit-code table's `require_pass_not_pass` row and the
+  contract matrix's `fw-agent-check-equals-the-stop` row say what lane C3 made `agent check`
+  say; code comments no longer say that `core` runs no processes or that a Git acquisition
+  refuses a non-UTF-8 file name with exit 3 (it is 4), and `check_units`' comment says it
+  judges under the policy at the base alone; `EVIDENCE.md`'s status block, eleven tags (six minor versions) stale,
+  names 0.11.1.
+- **Copies that contradicted the corrected texts** (ruling 1 of the lane's review, row 8):
+  `API_AND_IPC.md` says 128 MiB of accounted session data (a binary body not counted);
+  `ARCHITECTURE.md`, `SCHEMATICS.md`, `PRODUCTION_READINESS.md` and the council sandbox's module
+  comment say Podman gates, rootless only as the operator runs Podman; the command line crate's
+  README and `CLAUDE_CODE_BASH_CLI.md` give the range examples from the merge base; a daemon test's
+  comment quotes the corrected sentence.
+
+- **A start whose session state cannot be used says where its stops are judged** (register
+  KI-072): it said "each stop judges the working tree without the session's memory" also in a
+  directory that is no Git repository and in a repository with no commit, where a stop is
+  UNJUDGED; it now says "… where the project is a Git repository with a commit (in a directory
+  that is no Git repository, or in a repository with no commit, a stop is UNJUDGED; …)". Words
+  only: the same inputs, exits and decisions.
+
+### Tests and the gate (lane H1)
+
+- **The no-leak canary** (`tests/no_leak_canary.rs`,
+  `three_members_put_no_outside_marker_in_a_hunks_answer_or_a_hook_message`): three members, the
+  SD-1 layout (`objects` and `refs` linked to a repository outside the root), a value of a file
+  outside the root that `include.path` reaches and Git refuses, and a checked-out submodule whose
+  `.git` leads outside, each with its control (plain Git prints the marker); `review.change`
+  over `rpc`, MCP and the daemon socket with each selection and view `hunks`, and a session's
+  start and stop with a stand-in judge (the stop must have given it a patch of the change). No
+  answer and no hook message carries an outside marker (the member's own, the outside
+  directory's path, a word in the outside file's name) or Git's `fatal:`. The same members on
+  the published 0.11.1 put one in 23 of the 33 answers and messages. Beside it, the limit test
+  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated` (threat table, L6a,
+  with the submodule's outside HEAD of register KI-252).
+- **The 64 MiB index-listing member's paths fit macOS's limit** (register KI-251): its fixture
+  made paths of about 3,900 bytes, which macOS refused (1,024 bytes a path); every path is now
+  at most 1,000 bytes, the temporary root included (a long one gets a shorter component), with
+  more gitlinks on shorter paths, counted from the bytes the listing holds (the control 7 % under
+  the budget, the member 5 % over). It passes on Linux; macOS is shown by the CI run of the
+  integration branch.
 
 ## [0.11.1] - 2026-11-30
 

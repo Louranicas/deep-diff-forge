@@ -12357,14 +12357,17 @@ pub(crate) struct Checked {
     pub(crate) recorded: Option<Result<(), String>>,
 }
 
-/// The units a stop judges, judged as it judges them, in its order: the uncommitted change of
-/// the working tree at `top` against the commit its `HEAD` names, the staged change when it is
-/// another, then each commit by its own patch (from its first parent): those of `range`
-/// (`A..B`, which must be one line of commits, each the parent of the next) or, with `tips` (a
-/// session's), the session's commits. With `tips` the range must hold only the session's
-/// commits. All in a scratch directory under the hooks' own directory, by the policy at the
-/// commit `base` names, with the judge and rankers `args` names; `no_judge` says why there is no
-/// judge to run, and then nothing is staged and nothing is looked up on `PATH`.
+/// The working-tree, staged and selected commit units the check reconstructs, in a stop's order:
+/// the uncommitted change of the working tree at `top` against the commit its `HEAD` names, the
+/// staged change when it is another, then each commit by its own patch (from its first parent):
+/// those of `range` (`A..B`, which must be one line of commits, each the parent of the next) or,
+/// with `tips` (a session's), the session's commits. With `tips` the range must hold only the
+/// session's commits. All in a scratch directory under the hooks' own directory, by the policy at
+/// the commit `base` names alone (a stop also judges under the project's accepted policy, and can
+/// reuse, defer or decline units: [`accepted_differs`] and `agent_check` name what is tracked of
+/// that), with the judge and rankers `args` names; `no_judge` says why there is no judge to run,
+/// and then no judge or ranker is looked up and no scratch staging begins (Git still resolves the
+/// repository and the revisions).
 #[expect(
     clippy::too_many_lines,
     reason = "the units in the stop's order: the tree, the index, then each commit"

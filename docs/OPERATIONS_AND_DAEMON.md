@@ -222,8 +222,8 @@ another user before sending anything (CLI exit 6: `cannot use the daemon at PATH
   already running finishes first, bounded by its own input/time budget. Stdio
   `rpc` and `mcp` have no socket client deadline and are not cut.
 - **Non-blocking response write deadline** (`serve.rs` `write_line_within`).
-  Each response line has `RESPONSE_WRITE_LIMIT` (30 s) from first byte to
-  completion using non-blocking writes and `poll` bounded by remaining time, so
+  Each response line has `RESPONSE_WRITE_LIMIT` (30 s) from the start of its
+  write to completion using non-blocking writes and `poll` bounded by remaining time, so
   a slow-reading client cannot extend the deadline by reading a trickle.
 - **Bounded session table loops:** at most one LRU eviction per held session
   (cap `MAX_SESSIONS = 64`, `MAX_RETAINED_SESSION_BYTES = 128 MiB`) and at most
@@ -379,7 +379,7 @@ deep-diff-forge cache prune --max-size 20GiB
 | Cache decode failure | Ignore entry, record fallback, continue. | No cache exists. |
 | Handler panic | Catch at worker boundary, isolate impact. | Dispatch panic caught per request, counted in `daemon.metrics` (`engine.panics`) and answered `INTERNAL_ERROR` (-32603); only a panic while the session lock was held empties the table (`engine.session_resets`) and clears poison, otherwise sessions stay intact. |
 | Oversized payload | Reject with structured error. | Request over 80 MiB (`MAX_REQUEST_BYTES`, newline counted): `INVALID_REQUEST` (-32600), connection closes. Response over 80 MiB (errors included, measured after `json_line_safe` + newline): `RESOURCE_EXHAUSTED` (8). Error messages are cut at 4 KiB (`MAX_ERROR_MESSAGE_BYTES = 4,096`) on both daemon and MCP. |
-| Client disconnect / slow reader | Cancel work, release slot. | Worker ends on disconnect and frees its slot and read reservation; slow readers hit the 30 s non-blocking `RESPONSE_WRITE_LIMIT` and are closed. |
+| Client disconnect / slow reader | Cancel work, release slot. | Disconnecting does not cancel dispatch. On a data connection the daemon sets a 30-second execution deadline before processing the request. Dispatch checks it between stages, so a stage already running can finish later. The admission permit is released when dispatch returns. The connection worker still has to finish handling the response. Control-slot requests have no execution deadline. The read reservation is given back when the request is answered, and the worker then finds the connection closed, ends and frees its slot. A response the server cannot write whole within 30 s from the start of its write (`RESPONSE_WRITE_LIMIT`, non-blocking) ends the connection. |
 | Out of budget | Preserve patch truth / fail closed. | Patch input over 64 MiB byte budget or parser line budget is refused (`PATCH_PARSE_FAILED` 4 on daemon, exit 4 on CLI). |
 | Connection saturation (9th+ connection) | Apply backpressure without blocking operators. | Beyond the 8 data slots (`MAX_CONNECTIONS`), 2 control slots (`CONTROL_CONNECTIONS`) accept one request of at most 4 KiB (`CONTROL_REQUEST_BYTES`) within 5 s (`CONTROL_READ_TIMEOUT`). `daemon.health`, `daemon.status`, `daemon.metrics` and `daemon.shutdown` are answered; any other method is refused `RESOURCE_EXHAUSTED` (8) with "connection limit", then the connection closes. If both control slots are also held, an incoming connection gets 250 ms (`FULL_READ_TIMEOUT`) to send `daemon.shutdown` (answered in the accept loop itself); anything else is closed unanswered and the CLI reports `no answer from the daemon at PATH (it may be at its connection limit; retry)` (exit 6). `SIGTERM` / `SIGINT` always stop the daemon cleanly. |
 
@@ -528,7 +528,9 @@ Deployment sizing notes:
   for CLI runs. Under the 128 MiB in-flight cap (`MAX_IN_FLIGHT_BYTES`), up to
   two 64 MiB requests run concurrently (~2.2 GB), plus up to 160 MiB of buffered
   request lines (`MAX_READ_BYTES`) and up to 128 MiB of retained sessions
-  (`MAX_RETAINED_SESSION_BYTES`).
+  (`MAX_RETAINED_SESSION_BYTES`), which does not count a binary patch's body, so sessions of
+  binary patches hold more; the parse of a request line is outside every one of these bounds
+  and can take many times the line's size.
 - **`/tmp` inodes:** heavy parallel council or mutation runs create many small
   files; set `TMPDIR` to a disk-backed directory if `/tmp` tmpfs inode limits
   are tight.
