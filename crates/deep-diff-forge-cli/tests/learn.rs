@@ -343,6 +343,66 @@ fn a_store_over_the_record_budget_names_its_file_and_what_to_do() {
     assert_eq!(total(&out), BUDGET as u64);
 }
 
+/// Review 1 of lane LEARN, row 2 (the Claude reviewer's probe): this test holds the store's lock,
+/// `learn record` waits for it, a copy is renamed over the store (an editor's save) and the lock
+/// is let go. The writer refuses (exit 3) and writes to neither file; 0.11.1 and round 1 said
+/// "recorded" for a record that went into the unlinked file.
+#[test]
+fn learn_record_refuses_a_store_replaced_while_it_waits() {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let scratch = Scratch::new("learn-replaced");
+    let state = scratch.path().to_owned();
+    let (file, before) = store_of(&state, 1);
+    let held = Flock::lock(std::fs::File::open(&file).unwrap(), FlockArg::LockExclusive).unwrap();
+    let mut replaced = std::fs::File::open(&file).unwrap();
+    let copy = file.with_extension("jsonl.saved");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&copy)
+        .unwrap()
+        .write_all(&before)
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["learn", "record", "--stdin"])
+        .env("XDG_STATE_HOME", &state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(RECEIPT.as_bytes())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    std::fs::rename(&copy, &file).unwrap();
+    drop(held);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(3), &b""[..]),
+        "{err}"
+    );
+    assert!(
+        err.contains("was replaced or moved while this write waited"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the store changed");
+    let mut old = Vec::new();
+    replaced.read_to_end(&mut old).unwrap();
+    assert_eq!(
+        old, before,
+        "a record went into the replaced (unlinked) file"
+    );
+}
+
 /// Every character of `text` a terminal would act on is shown as an escape: no control
 /// character but the line feed that ends it, no bidi override, one line.
 fn assert_terminal_safe(text: &str) {

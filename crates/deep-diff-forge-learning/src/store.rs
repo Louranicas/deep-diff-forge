@@ -173,7 +173,10 @@ pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), Learn
     }
     let mut file = open_receipts_for_append(&path)?;
     lock_exclusive(&file)?;
-    // Everything below is under the lock, and read through the handle that writes.
+    // Everything below is under the lock, and read through the handle that writes. The lock is
+    // on the file that was opened: one renamed over the store while this writer waited (an
+    // editor's save) is not it, and a record appended here would be in no store.
+    still_the_store(&path, &file)?;
     let current_len = file.metadata()?.len();
     if current_len > 0 {
         // Writes still go to the end (O_APPEND); the seek only reads the last byte.
@@ -204,6 +207,37 @@ pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), Learn
         ));
     }
     file.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+/// The store's path still names `file`, a regular file that is not a link (review 1 of lane
+/// LEARN, row 2). Checked after the lock is taken; a replacement after this check and before the
+/// append is the advisory lock's limit (a program that does not take the lock is not held by it).
+#[cfg(unix)]
+fn still_the_store(path: &Path, file: &File) -> Result<(), LearningError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let opened = file.metadata()?;
+    let replaced = || {
+        invalid_data(
+            "receipt store was replaced or moved while this write waited; nothing was appended",
+        )
+    };
+    match fs::symlink_metadata(path) {
+        Ok(named)
+            if named.file_type().is_file()
+                && (named.dev(), named.ino()) == (opened.dev(), opened.ino()) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(replaced()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(replaced()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Outside Unix there is no lock to wait for (the supported platforms are Linux and macOS).
+#[cfg(not(unix))]
+fn still_the_store(_path: &Path, _file: &File) -> Result<(), LearningError> {
     Ok(())
 }
 
@@ -1046,6 +1080,57 @@ mod tests {
             "{results:?}"
         );
         assert!(fs::metadata(&path).unwrap().len() <= MAX_RECEIPTS_BYTES);
+        assert_eq!(load_receipts(&dir).unwrap().len(), 1);
+    }
+
+    /// Review 1 of lane LEARN, row 2 (the Claude reviewer's R2, measured): a store replaced by a
+    /// rename while a writer waits for the lock (an editor's save) is not the file the writer
+    /// locked. The writer refuses and writes to neither file; before, it appended to the unlinked
+    /// file and said "recorded" for a record that was in no store.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test holds the lock for a measured time"
+    )]
+    fn a_store_replaced_while_a_writer_waits_takes_no_append() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)).unwrap();
+        let path = receipts_path(&dir);
+        let original = fs::read(&path).unwrap();
+        let holder = File::open(&path).unwrap();
+        rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let copy = dir.join("receipts/strategy.jsonl.saved");
+        write_private(&copy, &original);
+        let mut replaced = File::open(&path).unwrap();
+        let result = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                append_receipt(&dir, &receipt(Strategy::Hybrid, ReviewOutcome::Accepted))
+            });
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            fs::rename(&copy, &path).unwrap();
+            drop(holder);
+            writer.join().unwrap()
+        });
+        let refused = result.expect_err("a record was appended to a replaced store");
+        assert!(
+            refused
+                .to_string()
+                .contains("replaced or moved while this write waited"),
+            "{refused}"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original,
+            "the store that replaced it changed"
+        );
+        let mut old = Vec::new();
+        replaced.read_to_end(&mut old).unwrap();
+        assert_eq!(
+            old, original,
+            "a record went into the replaced (unlinked) file"
+        );
         assert_eq!(load_receipts(&dir).unwrap().len(), 1);
     }
 
