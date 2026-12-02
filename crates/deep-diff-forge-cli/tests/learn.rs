@@ -305,8 +305,8 @@ fn a_store_over_the_record_budget_names_its_file_and_what_to_do() {
     let state = scratch.path().to_owned();
     let (file, before) = store_of(&state, BUDGET + 1);
     let said = format!(
-        "strategy.jsonl\" holds more than {BUDGET} receipts, its record budget, and cannot be \
-         read{{}} (0.11.1 and earlier could write past the budget). {REMEDY}"
+        "strategy.jsonl\" holds more than {BUDGET} receipts, its record budget, and cannot be read \
+         (0.11.1 and earlier could write past the budget){{}}. {REMEDY}"
     );
     let (code, _, err) = learn(&state, &["status"], "");
     assert_eq!(code, 3, "{err}");

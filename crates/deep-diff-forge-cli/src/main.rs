@@ -1037,8 +1037,8 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
              unreadable{nothing}."
         ),
         RecordBudget::Over => format!(
-            "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be \
-             read{nothing} (0.11.1 and earlier could write past the budget)."
+            "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be read \
+             (0.11.1 and earlier could write past the budget){nothing}."
         ),
     };
     format!(
