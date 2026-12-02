@@ -1750,7 +1750,8 @@ fn read_within(
 /// would wait for the Git time limit and fail by its answer. Members: a top directory, a deep
 /// one, a link that resolves inside the roots to a directory holding a link outside (a chain), a
 /// link that does not resolve (outside, inside, a loop), the link committed (range), the link
-/// staged, a rename out of the linked directory (staged), and a range of old commits only.
+/// staged, a rename out of the linked directory (staged, inexact: a listing that detects renames
+/// would wait on the FIFO), and a range of old commits only.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1862,6 +1863,13 @@ fn a_link_on_the_way_to_a_compared_path_refuses_every_selection() {
         git_out(&r, &["commit", "-qm", "c3"]);
         if rename {
             git_out(&r, &["mv", "p/x", "y"]);
+            // (a similar file, not the same one: an inexact rename, which Git's similarity
+            // measure detects by looking attributes up, a FIFO there held a listing that detects
+            // renames, measured; an exact rename is found by its object id alone)
+            let mut moved = std::fs::read_to_string(r.join("y")).unwrap();
+            moved.push_str("l20\n");
+            std::fs::write(r.join("y"), moved).unwrap();
+            git_out(&r, &["add", "y"]);
             std::fs::create_dir_all(r.join("p")).unwrap();
         }
         fifo_at(&top.join("outside"));

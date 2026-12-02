@@ -825,6 +825,24 @@ fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
         markers: [vec![marker.to_owned()], sentinels(&top)].concat(),
         hook_markers: [vec![marker.to_owned()], sentinels(&top)].concat(),
     });
+    // KI-309
+    let root = top.join("roots/nested");
+    two_commits(&root);
+    let outside = top.join("outside/nested");
+    outside_with(&outside, "H1_C210_NESTED_7309");
+    std::fs::create_dir_all(root.join("h1c210nested")).unwrap();
+    std::fs::write(
+        root.join("h1c210nested/.git"),
+        format!("gitdir: {}\n", outside.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(root.join("h1c210nested/f.txt"), "f\n").unwrap();
+    members.push(Member {
+        name: "nested",
+        root,
+        markers: [vec!["h1c210nested/".to_owned()], sentinels(&top)].concat(),
+        hook_markers: sentinels(&top),
+    });
     let clean = top.join("roots/clean");
     two_commits(&clean);
     let mut roots: Vec<PathBuf> = members.iter().map(|m| m.root.clone()).collect();
