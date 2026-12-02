@@ -11910,19 +11910,21 @@ fn trees_where_a_failure_stands(
 /// a tree's share of the time and where a tree's share was under the least a look is given
 /// (200 ms). Six trees where a failure stands; `git status` hangs in the first four looked at
 /// (each is stopped at the end of its share, half of what is left: 3, 1.5, 0.75, 0.375
-/// seconds), so the fifth has under 0.2 and is not looked at; the sixth has what is left,
-/// and is looked at. The counts were caught by no test (`*` or `-` for `+` there), nor was
-/// `==` for `<`, which looked at the fifth with what little was left.
+/// seconds), so the fifth has under 0.2 and is not looked at; the sixth has what is left.
 ///
-/// The sixth's look (0.11.2) is two or three Git calls, each a shell and Git,
-/// in what is left, about 0.375 seconds less what the stop spent between looks: where it
-/// ends in that time the tree is named for its change, and where the runner starts processes
-/// too slowly for that (GitHub's macOS runner on `07b79313`) the tree is counted with those
-/// not reached; on a slower runner still, before its `git status` is asked. The verdict is the
-/// same either way: five trees are asked something by Git in the looks, the four whose `git
-/// status` hangs and the sixth, and the fifth is asked nothing; every tree is either named or
-/// counted. (The looks are the stop's last step and begin with the first `git status` in a
-/// linked tree; the calls made in those trees before it judge the session's commits there.)
+/// Which tree is reached in those six seconds depends on how fast the machine starts
+/// processes: the sixth's look is two or three Git calls in about 0.375 seconds, and GitHub's
+/// macOS runner reached it on some runs and not on others (`07b79313`, `1327e556`: four trees
+/// asked where five were demanded). So the shares, the floor, the last tree's rest and the
+/// counts are tested with chosen times in `hook_run`'s unit tests (`Looks`, `counted`: lane
+/// `QA2d` of 0.11.2, KI-148), which the mutants of the counts and of the floor fail; this test
+/// keeps what holds at any speed: every tree is either named for its change or counted as not
+/// reached, with the failure that stands in it (the count and the names make six); a tree
+/// whose `git status` hung is never named; at least one tree and at most six are asked
+/// something in the looks; and only the last tree, the one with a share of all that is left,
+/// can be named. (The looks are the stop's last step and begin with the first `git status`
+/// in a linked tree; the calls made in those trees before it judge the session's commits
+/// there.)
 #[test]
 fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     let scratch = Scratch::new("hook-late-trees");
@@ -11932,50 +11934,287 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     let trees = trees_where_a_failure_stands(&scratch, &root, &script, 6);
     let calls = scratch.join("status-calls");
     let asked = scratch.join("asked");
+    let hung = scratch.join("hung");
     let slow = git_with(
         &scratch,
         "slow-status",
         &format!(
-            "case \"$(pwd)\" in */t[0-9]*) case \" $* \" in *\" status \"*) pwd >> '{asked}';; *) if [ -f '{calls}' ]; then pwd >> '{asked}'; fi;; esac;; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            "case \"$(pwd)\" in */t[0-9]) case \" $* \" in *\" status \"*) pwd >> '{asked}';; *) if [ -f '{calls}' ]; then pwd >> '{asked}'; fi;; esac;; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then pwd >> '{hung}'; sleep 30; fi;; esac;; esac",
             asked = asked.display(),
-            calls = calls.display()
+            calls = calls.display(),
+            hung = hung.display()
         ),
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
-    // the four that hang and the sixth are asked something, the fifth (under 0.2 s) nothing
-    let asked = std::fs::read_to_string(&asked).unwrap_or_default();
-    let asked: std::collections::BTreeSet<&str> = asked
-        .lines()
-        .filter_map(|line| {
-            line.rsplit('/')
-                .find(|part| part.len() == 2 && part.starts_with('t'))
-        })
-        .collect();
-    assert_eq!(
-        asked.len(),
-        5,
-        "a tree whose share was under 0.2 seconds was looked at, or the last tree did not have what was left: {asked:?} {said}"
-    );
-    // the sixth is named for what it has, or counted where its look did not end in time
-    let named = trees
+    // the fixture trees as Git was asked about them, in the order of their first call
+    let fixture_trees: Vec<String> = trees
         .iter()
-        .filter(|tree| {
-            said.contains(&format!(
-                "{}\" of this project has changes that are not committed",
-                std::fs::canonicalize(tree).unwrap().display()
-            ))
-        })
-        .count();
-    assert!(named <= 1, "{said}");
-    let not_reached = 6 - named;
+        .map(|tree| tree.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    let trees_in = |file: &Path| -> Vec<String> {
+        let mut seen = Vec::new();
+        for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
+            if let Some(name) = line
+                .rsplit('/')
+                .next()
+                .filter(|name| fixture_trees.iter().any(|n| n == name))
+                && !seen.iter().any(|s| s == name)
+            {
+                seen.push(name.to_owned());
+            }
+        }
+        seen
+    };
+    let (asked, hung) = (trees_in(&asked), trees_in(&hung));
+    // A tree is recorded as asked when it enters `git status` within its own share, after its
+    // `rev-parse` and its `git config`; whether any tree does depends on the time the machine
+    // takes (review of `QA2d`, closing 4, R5-M1: with those two calls 1.6 s slower none did,
+    // and the hook rightly counted all six), so here nothing is demanded of how many: what is
+    // named was asked and did not hang, named and counted make six, and what hung was asked.
+    // That a hung look is counted is held where nothing else is slow:
+    // `a_tree_whose_look_hangs_is_counted_as_not_reached`. How many trees a time allows is the
+    // unit tests' matter (`Looks`, `looks_for`, `to_look`). (The stand-in matches the trees' own
+    // directories, `*/t<digit>`, not every path holding such a component: CL-5.)
     assert!(
-        said.contains(&format!(
-            "{not_reached} working trees of this project were not reached in that time"
-        )) && said.contains(&format!(
-            "Failures that have blocked a stop of this session stand in {not_reached} of them"
-        )),
+        asked.len() <= 6 && hung.iter().all(|name| asked.contains(name)) && hung.len() <= 4,
+        "asked {asked:?}, hung {hung:?}: {said}"
+    );
+    // the trees named for their change, by what of their path survives the hook's cut: each
+    // was asked, did not hang, and is the last tree asked (the looks' order); at most one
+    let named: Vec<&str> = shown_paths(
+        &said,
+        "The working tree \"",
+        "\" of this project has changes that are not committed",
+    )
+    .into_iter()
+    .filter_map(|shown| shown.rsplit('/').next())
+    .collect();
+    assert!(
+        named.len() <= 1
+            && named.iter().all(|name| {
+                asked.last().is_some_and(|last| last == name) && !hung.iter().any(|h| h == name)
+            }),
+        "named {named:?}, asked {asked:?}, hung {hung:?}: {said}"
+    );
+    // every other tree is counted as not reached, with the failure that stands in it, by
+    // whole numbers
+    let not_reached = 6 - named.len();
+    assert_eq!(
+        (
+            number_before(
+                &said,
+                " working trees of this project were not reached in that time"
+            ),
+            number_after(
+                &said,
+                "Failures that have blocked a stop of this session stand in ",
+                " of them"
+            )
+        ),
+        (Some(not_reached), Some(not_reached)),
         "{said}"
     );
+}
+
+/// Lane `QA2d`, closing 4 (review QA2d-A-R5-M1): the positive control of a look that hangs,
+/// which test 1 cannot keep at every speed. One linked tree, where a failure stands; its `git
+/// status` hangs and nothing else is slow: the tree is asked, hangs, and is counted as not
+/// reached, with its failure. It holds while the tree's calls before its status (`rev-parse`,
+/// `git config`) end within its share, which is all six seconds of the looks.
+#[test]
+fn a_tree_whose_look_hangs_is_counted_as_not_reached() {
+    let scratch = Scratch::new("hook-late-tree");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    start(&root, "s");
+    trees_where_a_failure_stands(&scratch, &root, &script, 1);
+    let (asked, hung) = (scratch.join("asked"), scratch.join("hung"));
+    let slow = git_with(
+        &scratch,
+        "slow-status",
+        &format!(
+            "case \"$(pwd)\" in */t0) case \" $* \" in *\" status \"*) pwd >> '{asked}'; pwd >> '{hung}'; sleep 30;; esac;; esac",
+            asked = asked.display(),
+            hung = hung.display()
+        ),
+    );
+    let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
+    let lines = |file: &Path| {
+        std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert_eq!((lines(&asked), lines(&hung)), (1, 1), "{said}");
+    assert!(
+        said.contains("1 working tree of this project was not reached in that time")
+            && said
+                .contains("A failure that has blocked a stop of this session stands in 1 of them"),
+        "{said}"
+    );
+}
+
+/// The paths a message shows in its sentences `{before}<path>{after}`, as the hook shows them,
+/// where `before` ends with the path's opening quote and `after` begins with its closing one:
+/// a path over 120 characters loses its middle there (`hook::shown_path`), and its end stays,
+/// so a test recognises a fixture tree by its last component. (Lane `QA2d`, round 2, review
+/// QA2d-A-M1: under a long `TMPDIR` the whole canonical path a test looked for was cut, and a
+/// tree the hook named correctly was not found.) The path is read by the hook's quoting
+/// ([`shown_path_end`]), so a quote in a directory's name does not end it (closing round:
+/// such a `TMPDIR` made the named tree unfound again); each path is given as the hook wrote
+/// it, its quotes escaped.
+fn shown_paths<'a>(said: &'a str, before: &str, after: &str) -> Vec<&'a str> {
+    let closing = after
+        .strip_prefix('"')
+        .expect("`after` begins with the closing quote");
+    let mut found = Vec::new();
+    let mut rest = said;
+    while let Some(at) = rest.find(before) {
+        let tail = &rest[at + before.len()..];
+        let Some(end) = shown_path_end(tail) else {
+            break;
+        };
+        if tail[end + 1..].starts_with(closing) {
+            found.push(&tail[..end]);
+        }
+        rest = &tail[end + 1..];
+    }
+    found
+}
+
+/// Where a path the hook wrote between quotes ends: the index in `text`, which begins just
+/// after the opening quote, of the closing quote. The rule is `hook::shown_path`'s at this
+/// base, in this one place: it writes a `"` of the path as `\"`; the other escapes it writes
+/// (a control character as `\xHH`, a bidi or invisible one as `\u{XXXX}`, by `display_safe`)
+/// hold no quote and do not end in `\`, so `\"` is a quote of the path and the first other `"`
+/// closes it. A change to how `shown_path` escapes changes this reader with it.
+fn shown_path_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if bytes.get(at + 1) == Some(&b'"') => at += 2,
+            b'"' => return Some(at),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// The whole number written just before `after` in `said`: every digit before it, none
+/// left out (review QA2d-A-M3: "16 working trees" held the text of "6 working trees").
+fn number_before(said: &str, after: &str) -> Option<usize> {
+    let at = said.find(after)?;
+    let digits = said[..at]
+        .bytes()
+        .rev()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    said[at - digits..at].parse().ok()
+}
+
+/// The whole number written just after `before` in `said`, which `then` follows.
+fn number_after(said: &str, before: &str, then: &str) -> Option<usize> {
+    let at = said.find(before)? + before.len();
+    let digits = said[at..].bytes().take_while(u8::is_ascii_digit).count();
+    said[at + digits..]
+        .starts_with(then)
+        .then(|| said[at..at + digits].parse().ok())
+        .flatten()
+}
+
+/// Lane `QA2d`, round 2: the readers test 1 and test 2 use. A count is read whole ("6", "16"
+/// and "60" are three numbers), and a path is found by its end whether or not the hook cut its
+/// middle (a short path, and one of 200 characters shown as the hook shows it: its first 60
+/// characters, `…`, its last 60), and whether or not a quote, written `\"`, stands in the part
+/// that is kept.
+#[test]
+fn the_tests_readers_take_whole_counts_and_paths_cut_in_the_middle() {
+    let late = " working trees of this project were not reached in that time";
+    for n in [6, 16, 60] {
+        assert_eq!(number_before(&format!("x: {n}{late}."), late), Some(n));
+        assert_eq!(
+            number_after(&format!("stand in {n} of them."), "stand in ", " of them"),
+            Some(n)
+        );
+    }
+    assert_eq!(number_before("no count here", late), None);
+    assert_eq!(
+        number_after("stand in 6 more", "stand in ", " of them"),
+        None
+    );
+    let (before, after) = (
+        "The working tree \"",
+        "\" of this project has changes that are not committed",
+    );
+    let short = "/s/t5";
+    let long = format!("/{}/t5", "d".repeat(196));
+    assert_eq!(long.chars().count(), 200);
+    let cut = format!("{}…{}", &long[..60], &long[long.len() - 60..]);
+    let said = format!(
+        "The working tree \"/s/t3\" of this project is gone. {before}{short}{after}, and the session's directory is not in it. {before}{cut}{after}."
+    );
+    let found = shown_paths(&said, before, after);
+    assert_eq!(found, [short, cut.as_str()]);
+    assert!(
+        found
+            .iter()
+            .all(|shown| shown.rsplit('/').next() == Some("t5"))
+    );
+    // a quote in a directory's name, in the part the cut keeps: the hook writes it `\"`, and
+    // it does not end the path (closing round of `QA2d`: a `TMPDIR` like that made the named
+    // tree unfound), in the counting message and in the timing message alike
+    let quoted = format!("/var/q\"-{}/t5", "d".repeat(190));
+    let cut = {
+        let chars: Vec<char> = quoted.chars().collect();
+        let kept: String = chars[..60]
+            .iter()
+            .chain(['…'].iter())
+            .chain(&chars[chars.len() - 60..])
+            .collect();
+        kept.replace('"', "\\\"")
+    };
+    assert!(cut.starts_with("/var/q\\\"-"));
+    let said = format!(
+        "{before}/s/t4{after} (said first). {before}{cut}{after}, and the session's directory is not in it. 5{late}."
+    );
+    assert_eq!(shown_paths(&said, before, after), ["/s/t4", cut.as_str()]);
+    // the words of the stop in the review's run that failed (a `TMPDIR` with a quote, cut): one
+    // tree named, five not reached, five standing failures
+    let real = concat!(
+        "deep-diff-forge: The working tree \"/var/mnt/storage/ddf-tmp/qa2d-astra-r2.1IwkXxl5/q\\\"-rust-inte…",
+        "2345678901234567890123456789/ddf-hook-late-trees-266828-0/t5\" of this project has changes that are not committed, ",
+        "and the session's directory is not in it. A stop looks at the project's other working trees for at most 6 seconds, ",
+        "after everything it judges: 5 working trees of this project were not reached in that time, so they were not looked at ",
+        "for changes that are not committed. Failures that have blocked a stop of this session stand in 5 of them: they were not ",
+        "looked at at this stop."
+    );
+    let named: Vec<&str> = shown_paths(real, before, after)
+        .into_iter()
+        .filter_map(|shown| shown.rsplit('/').next())
+        .collect();
+    assert_eq!(named, ["t5"]);
+    assert_eq!(number_before(real, late), Some(5));
+    assert_eq!(
+        number_after(
+            real,
+            "Failures that have blocked a stop of this session stand in ",
+            " of them"
+        ),
+        Some(5)
+    );
+    let linked = "/var/q\\\"-x…/linked";
+    let timing = format!(
+        "deep-diff-forge: UNJUDGED.\nUncommitted changes in \"{linked}\": UNJUDGED\n  not judged: the judge was stopped before it gave a verdict (this run had 20.0 of the 26.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it).\nUncommitted changes in \"/var/q\\\"-x…/repo\": FAIL\n"
+    );
+    assert_eq!(
+        shown_paths(&timing, "Uncommitted changes in \"", "\": "),
+        [linked, "/var/q\\\"-x…/repo"]
+    );
+    assert!(matches!(
+        own_run_had(&timing, "linked"),
+        RunHad::Of { had, left } if (had - 20.0).abs() < 1e-9 && (left - 26.0).abs() < 1e-9
+    ));
 }
 
 /// Mutation run on `07df120`, `judge_units`: the submodules are looked at in half of the
@@ -12498,6 +12737,17 @@ fn working_trees_inside_a_bare_repository_are_judged_from_inside() {
 /// tree's run had 15 of the 35 seconds, and with a judge that takes 17 it was UNJUDGED
 /// while 20 seconds went unused. The project's tree is looked at first (one `git status`):
 /// clean, nothing is held back for it; with a change, one run's time is.
+///
+/// How much of the stop's time is left when that run starts depends on how fast the machine
+/// starts Git: with every Git call 0.2 seconds slower a judge of 17 seconds no longer ended in
+/// the run's time, and the stop was UNJUDGED (lane `QA2b` of 0.11.2, KI-262). So the judge here
+/// hangs on the linked tree's change and is stopped at the end of its run, and the test reads
+/// what the stop says that run had of what was left: what is held back (`kept_after_tree`,
+/// whose arithmetic `hook_run`'s unit tests pin with chosen times) is the difference. Six
+/// seconds, the owed asks' three and three for the project's tree, when that tree has a
+/// change: the same at any speed. Three when it is clean, where the look at it (one `git
+/// status` and the calls around it, in two seconds) ends in its time; where it does not, the
+/// look counts as a change and six are kept: so for the clean tree this test takes either.
 #[test]
 fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     let scratch = Scratch::new("hook-own-time");
@@ -12506,7 +12756,7 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     let slow = wrapping_judge(
         &scratch,
         "slow-judge",
-        "if [ -n \"$patch\" ] && grep -q '^+.*SLOWLINKED' \"$patch\"; then sleep 17; fi",
+        "if [ -n \"$patch\" ] && grep -q '^+.*SLOWLINKED' \"$patch\"; then sleep 100; fi",
         &script,
     );
     let linked = scratch.join("linked");
@@ -12526,23 +12776,232 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
         "const KEY: &str = \"SECRET\"; // SLOWLINKED\n",
     )
     .unwrap();
-    let own = uncommitted_in(&std::fs::canonicalize(&linked).unwrap());
-    // the project's tree is clean: the own tree's run has 25 seconds
+    // Where the look at the project's tree (`known_clean`, in its two seconds) runs, from the
+    // stand-in's record of every Git call (`look_recorder`): where it was made and what it is,
+    // as labels, written when the call is made, before Git runs (review of `QA2d`, its question
+    // 4: the unit tests cannot see a caller that looks at the wrong tree; closing 4, R5-M2: no
+    // byte of a directory's name is in the record, so a tab or a newline in one changes
+    // nothing). A stop made from a linked tree reads that
+    // tree first and then looks at the project's, whatever the project's tree holds (QA2D-CL-2),
+    // so in both stops:
+    // - the look began in the project's tree: the first call made there after the stop's first
+    //   call in the linked tree is the look's first, `git config --list …` (its filters,
+    //   `repository_filters_off`). That holds at any speed at which the stop reaches the look
+    //   before its judging time (35 s) is over, because the order in which a stop starts its
+    //   Git calls is its code's, not the machine's; a look whose `git config` takes the two
+    //   seconds is still seen (closing 3: the `git status` marker of closing 2 was not reached
+    //   then, on a correct product);
+    // - every `git status --porcelain=v1 … --ignore-submodules=dirty`, the look's own call
+    //   (no other call of these stops has those arguments), ran in the project's tree: at any
+    //   speed, as it says nothing when none was made.
+    let calls = scratch.join("calls");
+    let marked = look_recorder(&scratch, &calls, &root, &linked);
+    let looked_in_the_project = || look_began_in_the_project(&calls);
+    // the project's tree is clean: the own tree's run keeps back what the asks need, three
+    // seconds, where the look at the project's tree ended in its two seconds, else six (a look
+    // that cannot be done counts as a change: `known_clean`); or it has the most one run has,
+    // 30. Which of the two a machine gets depends on its speed, so "three when clean" is the
+    // unit tests' (`kept_after_tree`, `known_clean`): here, only that it is one of them. "All
+    // that was left" is under nine seconds, shown to a tenth: 9.0 at most (review
+    // QA2d-A-M2).
     start(&root, "clean");
-    let reason = blocked(&stop_from(&linked, "clean", &slow)).to_owned();
-    assert!(reason.contains("- rule no-secrets"), "{reason}");
-    // the project's tree has a change too: the own tree is first, with 20 seconds
+    let decision = stop_with_path(&marked, &linked, "clean", &slow);
+    let said = stop_words(&decision).to_owned();
+    looked_in_the_project();
+    match own_run_had(&said, "linked") {
+        RunHad::Of { had, left } => assert!(
+            (left - had - 3.0).abs() < 0.11 || (left - had - 6.0).abs() < 0.11,
+            "the own tree's run kept back {:.1} seconds where the project's tree is clean: {said}",
+            left - had
+        ),
+        RunHad::Most => {}
+        RunHad::All { had } => assert!(had <= 9.0, "{said}"),
+    }
+    // the project's tree has a change too: the own tree is first, and three seconds more are
+    // kept back for the project's tree
     start(&root, "both");
     secret(&root, "main.rs");
-    let reason = blocked(&stop_from(&linked, "both", &slow)).to_owned();
-    assert!(
-        reason.contains(&format!("{own}: FAIL\n"))
-            && reason.contains(&format!(
-                "{}: FAIL\n",
-                uncommitted_in(&std::fs::canonicalize(&root).unwrap())
-            )),
-        "{reason}"
+    let decision = stop_with_path(&marked, &linked, "both", &slow);
+    let said = stop_words(&decision).to_owned();
+    looked_in_the_project();
+    match own_run_had(&said, "linked") {
+        RunHad::Of { had, left } => assert!(
+            (left - had - 6.0).abs() < 0.11,
+            "the own tree's run kept back {:.1} seconds where the project's tree has a change: {said}",
+            left - had
+        ),
+        RunHad::Most => panic!(
+            "the own tree's run had the most a run has, with nothing kept back for the project's tree: {said}"
+        ),
+        RunHad::All { had } => assert!(had <= 9.0, "{said}"),
+    }
+}
+
+/// A stand-in Git (`git_with`) that writes one line to `record` for every call, before Git
+/// runs: where it is made, `project` in the project's tree `top`, `linked` in the tree `side`,
+/// else `other` (decided by `test -ef`: no byte of a directory's name is written or read, so a
+/// tab or a newline in one changes nothing), and what it is: `look-config` (`git config --list
+/// --includes --show-scope --null --name-only`, the first call of the look at the project's
+/// tree, `repository_filters_off`), `look-status` (`git status --porcelain=v1 …
+/// --ignore-submodules=dirty`, the look's own), else `other`.
+fn look_recorder(scratch: &Scratch, record: &Path, top: &Path, side: &Path) -> PathBuf {
+    git_with(
+        scratch,
+        "git-marks-looks",
+        &format!(
+            "if [ . -ef {top} ]; then w=project; elif [ . -ef {side} ]; then w=linked; else w=other; fi; case \" $* \" in *\" config --list --includes --show-scope --null --name-only \") o=look-config;; *\" status --porcelain=v1 \"*\" --ignore-submodules=dirty \"*) o=look-status;; *) o=other;; esac; echo \"$w $o\" >> {record}",
+            top = sh_word(top),
+            side = sh_word(side),
+            record = sh_word(record)
+        ),
+    )
+}
+
+/// `path` as one word of `sh`: between single quotes, a quote in it closed, escaped and
+/// opened again.
+fn sh_word(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+}
+
+/// What is wrong with a record of [`look_recorder`] for one stop made from the linked tree:
+/// the first call made in the project's tree after the stop's first call in the linked tree is
+/// not the look's `git config` (the order of a stop's calls is its code's, not the machine's),
+/// or a call with the look's `git status` arguments was made outside the project's tree.
+fn look_record_fault(record: &str) -> Option<String> {
+    let made: Vec<(&str, &str)> = record
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    let began = made
+        .iter()
+        .skip_while(|(place, _)| *place != "linked")
+        .find(|(place, _)| *place == "project")
+        .map(|(_, what)| *what);
+    if began != Some("look-config") {
+        return Some(format!(
+            "the first Git call in the project's tree after the linked tree's was not the look's: {began:?}"
+        ));
+    }
+    made.iter()
+        .find(|(place, what)| *what == "look-status" && *place != "project")
+        .map(|(place, _)| format!("the look at the project's tree ran in another place: {place}"))
+}
+
+/// The checks of test 2 on [`look_recorder`]'s record of one stop, which is then emptied for
+/// the next stop.
+fn look_began_in_the_project(record: &Path) {
+    let text = std::fs::read_to_string(record).unwrap_or_default();
+    std::fs::write(record, "").unwrap();
+    if let Some(fault) = look_record_fault(&text) {
+        panic!("{fault}; the record:\n{text}");
+    }
+}
+
+/// Lane `QA2d`, closing 4 (review QA2d-A-R5-M2): the recorder of test 2 and its reader, in
+/// directories whose names hold a tab, a newline and a quote: the stand-in run from each, with
+/// the look's two kinds of call, records labels only, and the reader finds the look's first
+/// call where it was made; a record with the look in the wrong place is a fault.
+#[test]
+fn the_look_recorder_survives_any_byte_of_a_directory_s_name() {
+    let scratch = Scratch::new("hook-look-recorder");
+    let (top, side, other) = (
+        scratch.join("pro\tject"),
+        scratch.join("lin\nked"),
+        scratch.join("o'ther"),
     );
+    for dir in [&top, &side, &other] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let record = scratch.join("record");
+    let stand_in = look_recorder(&scratch, &record, &top, &side).join("git");
+    let config = [
+        "config",
+        "--list",
+        "--includes",
+        "--show-scope",
+        "--null",
+        "--name-only",
+    ];
+    let status = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignore-submodules=dirty",
+        "--untracked-files=normal",
+    ];
+    for (dir, args) in [
+        (&other, &["--version"][..]),
+        (&side, &["--version"][..]),
+        (&other, &config[..]),
+        (&top, &config[..]),
+        (&top, &status[..]),
+    ] {
+        Command::new(&stand_in)
+            .current_dir(dir)
+            .envs(ISOLATE)
+            .args(args)
+            .output()
+            .unwrap();
+    }
+    let text = std::fs::read_to_string(&record).unwrap();
+    assert_eq!(
+        text,
+        "other other\nlinked other\nother look-config\nproject look-config\nproject look-status\n"
+    );
+    assert_eq!(look_record_fault(&text), None);
+    assert!(look_record_fault("linked other\nproject other\nproject look-config\n").is_some());
+    assert!(look_record_fault("linked other\nproject look-config\nlinked look-status\n").is_some());
+    assert!(look_record_fault("project look-config\n").is_some());
+}
+
+/// What a stop says a run of the judge that it stopped had ([`own_run_had`]).
+enum RunHad {
+    /// `had` of the `left` seconds that were left of the stop's judging.
+    Of { had: f64, left: f64 },
+    /// The most one run of the judge has (30 seconds).
+    Most,
+    /// All that was left, `had` seconds: what is kept back would have left it under three.
+    All { had: f64 },
+}
+
+/// What the stop's words `said` say the run of the judge on the uncommitted change of the tree
+/// whose path ends in `/{last}` had, where the stop stopped it: in the unit's lines (its name,
+/// then its indented lines); panics when they say no such thing. The tree is found by the end
+/// of its path, which the hook's cut of a long path keeps ([`shown_paths`]).
+fn own_run_had(said: &str, last: &str) -> RunHad {
+    let shown = shown_paths(said, "Uncommitted changes in \"", "\": ")
+        .into_iter()
+        .find(|shown| shown.rsplit('/').next() == Some(last))
+        .unwrap_or_else(|| panic!("no line of the tree {last}: {said}"));
+    let unit = format!("Uncommitted changes in \"{shown}\": ");
+    let at = said.find(&unit).unwrap();
+    let mut lines = said[at..].lines();
+    let first = lines.next().unwrap_or_default();
+    let line = std::iter::once(first)
+        .chain(lines.take_while(|line| line.starts_with(' ')))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // (under three seconds left: "the stop had 2.1 seconds left for this run of the judge")
+    if let Some((_, rest)) = line.split_once("(the stop had ") {
+        let had = rest.split_once(' ').unwrap().0.parse().unwrap();
+        return RunHad::All { had };
+    }
+    let (_, rest) = line
+        .split_once("(this run had ")
+        .unwrap_or_else(|| panic!("the run on {unit} was not stopped: {said}"));
+    let (had, rest) = rest.split_once(' ').unwrap();
+    let had: f64 = had.parse().unwrap();
+    if let Some(rest) = rest.strip_prefix("of the ") {
+        let left = rest.split_once(' ').unwrap().0.parse().unwrap();
+        RunHad::Of { had, left }
+    } else if rest.starts_with("seconds, the most one run of the judge has") {
+        RunHad::Most
+    } else if rest.starts_with("seconds, all that was left") {
+        RunHad::All { had }
+    } else {
+        panic!("what the run on {unit} had is not said in a known form: {said}")
+    }
 }
 
 /// Tenth independent review of the hooks, HR10-L-3, as reproduced in its shortest form. A
@@ -17735,16 +18194,26 @@ fn stop_with_its_state_directory_replaced(name: &str, link: bool) {
 /// name. The lock may follow the link, as in 0.11.0; the state is not written through it: the
 /// link's target stays empty, and the hook says the state directory is not a directory of its
 /// own, as 0.11.0 said. First, the positive control: an advice hook alone writes the state.
+///
+/// The advice hook under test is the first of its session (`s`; the control is session `c`),
+/// so it has something to write whatever it manages in its four seconds: the change's
+/// findings, or, where its Git calls do not end in that time, the reason it gives no advice,
+/// which a session is told once. When the control ran in the same session, a machine on which
+/// every Git call was 0.2 seconds slower gave both hooks the same reason: the second had
+/// nothing new to write, wrote nothing, said nothing, and the test failed on its words (lane
+/// `QA2b` of 0.11.2, KI-262; `QA2d`). The words "is not a directory of its own" are the positive
+/// control that the write was attempted and refused, at any speed.
 #[test]
 fn an_advice_hook_writes_no_state_through_a_link_put_at_the_state_directory() {
     use std::os::unix::fs::PermissionsExt as _;
     let scratch = Scratch::new("hook-advice-link");
     let root = repository(&scratch);
+    start(&root, "c");
     start(&root, "s");
-    let state = sessions().join(format!("{}.json", stem("s")));
+    let state = sessions().join(format!("{}.json", stem("c")));
     let before = std::fs::read(&state).unwrap();
     silence_a_lint(&root);
-    let (code, _, stderr) = hook("post-tool", &[], &input("PostToolUse", &root, "s", false));
+    let (code, _, stderr) = hook("post-tool", &[], &input("PostToolUse", &root, "c", false));
     assert_eq!((code, stderr.as_str()), (0, ""));
     assert_ne!(
         std::fs::read(&state).unwrap(),
@@ -17799,9 +18268,15 @@ fn an_advice_hook_writes_no_state_through_a_link_put_at_the_state_directory() {
         Vec::<PathBuf>::new(),
         "the advice hook wrote through a link put at the state directory's name: {said:?}"
     );
+    // the hook under test ended well and said, in the advice hook's own words, that it could
+    // not record the session's state because of the link (review of `QA2d`, row 7)
+    assert_eq!((said.0, said.2.as_str()), (0, ""), "{said:?}");
     assert!(
         said.1
-            .contains("is not a directory of its own (a symbolic link or a file stands there)"),
+            .contains("no advice was given because this hook could not record its session state")
+            && said
+                .1
+                .contains("is not a directory of its own (a symbolic link or a file stands there)"),
         "{said:?}"
     );
 }
