@@ -2716,7 +2716,7 @@ mod tests {
         drop((ours, theirs));
     }
 
-    /// SECURITY.md (daemon): "At most eight connections are served at once (`MAX_CONNECTIONS`)."
+    /// SECURITY.md (daemon): "At most eight data connections are served at once (`MAX_CONNECTIONS`)."
     /// The number itself, then eight slots taken, the ninth refused, one given back by its guard's
     /// drop, and one taken again.
     #[test]

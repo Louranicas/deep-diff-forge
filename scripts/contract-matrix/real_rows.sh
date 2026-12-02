@@ -209,8 +209,9 @@ if hookrun session-start SessionStart left "$fw" && printf 'fn a() {}\n// \342\2
 then pass "$id"; else fail "$id" "$why"; fi
 
 # F4.d, `agent check` says what the stop says: with the Stop hook registered for this judge,
-# `agent check --session` after a stop finds no tracked difference from it, says so (its sentence
-# and `whole_answer`), and gives each unit the stop's outcome.
+# `agent check --session` after a stop finds no tracked difference from it and says so (its
+# sentence and `whole_answer`). Two units are present, and a HOLD among them agrees with HOLD in
+# the stop text.
 id="fw-agent-check-equals-the-stop[$fwn]"
 row "$id" '{}'
 policy "$d/repo/warden.toml" "$(sum "$ddf")"

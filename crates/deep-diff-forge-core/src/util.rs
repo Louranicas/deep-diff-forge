@@ -1,5 +1,5 @@
 //! Small pure helpers shared across crates (no I/O, no behavior beyond value
-//! transforms — consistent with core's vocabulary-only charter).
+//! transforms; the crate itself also runs processes, in [`crate::process`]).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;

@@ -499,10 +499,14 @@ fn an_omitted_nested_repository_is_named_in_the_acquisition() {
 }
 
 /// What `review.change` says of a repository whose Git directory holds a link, a FIFO or a device
-/// where Git reads its data (lane C2 of 0.11.2, C2.1).
+/// (lane C2 of 0.11.2, C2.1). Lane T1.4 of 0.11.2 (register KI-119) changed its words only, for the
+/// same inputs: old "…holds a symbolic link, a FIFO or a device where Git reads its data (as
+/// `git-new-workdir` makes), which this server does not follow" (untrue for a link under `hooks`,
+/// which is refused too), new "…holds a symbolic link (as `git-new-workdir` makes), a FIFO or a
+/// device, which this server does not read through".
 fn link_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: the repository's Git directory holds a symbolic link, a FIFO or a device where Git reads its data (as `git-new-workdir` makes), which this server does not follow",
+        "repo {}: the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read through",
         sent.display()
     )
 }
@@ -1440,11 +1444,53 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
     );
 }
 
-/// A repository under its own root whose index records `count` stage-0 gitlinks on long paths
-/// (16 components of 240 bytes each), each with an empty directory checked out where it lies:
-/// `git ls-files --stage` lists about 3,900 bytes per gitlink. Built with `update-index
-/// --index-info` (Vesper's fixture, review of part two round 2, M1).
-fn many_gitlinks(name: &str, count: usize) -> Dir {
+/// The output budget of C2.8's `git ls-files --stage -z` (64 MiB).
+const LISTING_BUDGET: usize = 64 * 1024 * 1024;
+
+/// The longest whole path, in bytes, a fixture of this file makes: macOS allows 1,024 bytes for
+/// a path and 255 for a component, Linux 4,096 and 255. Lane C2's first fixture made paths of
+/// about 3,900 bytes, which macOS refused ("File name too long"; CI of `bd85e59e`, register
+/// KI-251).
+const PATH_MOST: usize = 1000;
+
+/// What `git ls-files --stage -z` lists for one stage-0 gitlink on a path of `path` bytes:
+/// `160000 <40 hex> 0<TAB><path><NUL>`.
+const fn listed_bytes(path: usize) -> usize {
+    "160000 ".len() + 40 + " 0\t".len() + path + 1
+}
+
+/// The directory, relative to `root`, under which [`many_gitlinks`] puts its gitlinks: as many
+/// components of 240 bytes as keep each gitlink's whole path (`root` included, the gate's long
+/// temporary directory with it) within [`PATH_MOST`]; under a temporary root so long that not one
+/// such component fits, one shorter component (more gitlinks then make the same listing). A root
+/// that leaves fewer than 16 bytes is refused, naming the ceiling for the canonical fixture
+/// repository path (975 bytes), not for TMPDIR, under which the test makes that repository.
+fn long_prefix(root: &Path) -> String {
+    let used = root.as_os_str().len() + "/".len() + "/m000000".len();
+    let left = PATH_MOST
+        .checked_sub(used)
+        .filter(|left| *left >= 16)
+        .unwrap_or_else(|| {
+            panic!(
+                "the fixture repository {} ({} bytes) leaves fewer than 16 of the {PATH_MOST} bytes a path of this fixture may have. The canonical fixture repository path must be at most {} bytes. Choose a shorter TMPDIR to leave room for the generated repository directory.",
+                root.display(),
+                root.as_os_str().len(),
+                PATH_MOST - "/".len() - "/m000000".len() - 16
+            )
+        });
+    if left >= 240 {
+        vec!["x".repeat(240); (left + 1) / 241].join("/")
+    } else {
+        "x".repeat(left)
+    }
+}
+
+/// A repository under its own root whose index records stage-0 gitlinks on long paths, each
+/// with an empty directory checked out where it lies, as many as make `git ls-files --stage -z`
+/// list `permille` thousandths of [`LISTING_BUDGET`] (rounded up to a whole gitlink). Built with
+/// `update-index --index-info` (Vesper's fixture, review of part two round 2, M1). Returns the
+/// repository and the bytes the listing holds.
+fn many_gitlinks(name: &str, permille: usize) -> (Dir, usize) {
     use std::io::Write as _;
     let r = repo(name);
     git(&r.0, &["commit", "-qm", "staged"]);
@@ -1454,10 +1500,13 @@ fn many_gitlinks(name: &str, count: usize) -> Dir {
         .output()
         .unwrap();
     let id = String::from_utf8(out.stdout).unwrap().trim().to_owned();
-    let prefix = vec!["x".repeat(240); 16].join("/");
+    assert_eq!(id.len(), 40, "a SHA-1 repository: {id}");
+    let prefix = long_prefix(&r.0);
+    let record = listed_bytes(prefix.len() + "/m000000".len());
+    let count = (LISTING_BUDGET * permille).div_ceil(1000 * record);
     let mut records = Vec::new();
     for n in 0..count {
-        records.extend_from_slice(format!("160000 {id}\t{prefix}/m{n:05}").as_bytes());
+        records.extend_from_slice(format!("160000 {id}\t{prefix}/m{n:06}").as_bytes());
         records.push(0);
     }
     let mut child = Command::new("git")
@@ -1470,27 +1519,41 @@ fn many_gitlinks(name: &str, count: usize) -> Dir {
     assert!(child.wait().unwrap().success());
     git(&r.0, &["commit", "-qm", "many gitlinks"]);
     let base = r.0.join(&prefix);
+    std::fs::create_dir_all(&base).unwrap();
     for n in 0..count {
-        std::fs::create_dir_all(base.join(format!("m{n:05}"))).unwrap();
+        let made = base.join(format!("m{n:06}"));
+        assert!(made.as_os_str().len() <= PATH_MOST, "{}", made.display());
+        std::fs::create_dir(made).unwrap();
     }
-    r
+    // (stage-0 entries of the repository's own files are listed too, a few hundred bytes)
+    (r, count * record)
 }
 
 /// Review of part two round 2, Vesper M1 (ruling 4 row 1): a working-tree read lists the whole
-/// index with C2.8's `git ls-files --stage`, whose output budget is 64 MiB. 18,000 long-path
-/// gitlinks (a listing just over the budget) are refused with the budget's words; 16,000 of the
-/// same shape (under it) are answered. 0.11.1 and part one answered both.
+/// index with C2.8's `git ls-files --stage`, whose output budget is 64 MiB. Gitlinks on long paths
+/// whose listing is about 5 % over the budget are refused with the budget's words; as many as make
+/// it about 7 % under are answered (with no file: each gitlink's empty directory is checked out).
+/// 0.11.1 and part one answered both. Every path is at most 1,000 bytes (macOS allows 1,024); the
+/// member passes on Linux, and macOS is shown only by a run there (register KI-251: the first
+/// fixture's paths of about 3,900 bytes were refused on macOS).
 #[test]
 fn a_working_tree_index_listing_over_64_mib_is_refused() {
-    let under = many_gitlinks("listing-under", 16_000);
+    let (under, listed) = many_gitlinks("listing-under", 930);
+    assert!(listed < LISTING_BUDGET, "{listed}");
     let engine = allowing(&[&under.0]);
-    call(
+    let answer = call(
         &engine,
         &json!({"repo": under.0, "selection": "working_tree"}),
     )
     .unwrap_or_else(|e| panic!("the under-budget listing was refused: {}", e.message));
+    assert_eq!(
+        answer["files"],
+        json!([]),
+        "the under-budget listing was answered with changes"
+    );
     drop(under);
-    let over = many_gitlinks("listing-over", 18_000);
+    let (over, listed) = many_gitlinks("listing-over", 1050);
+    assert!(listed > LISTING_BUDGET, "{listed}");
     let engine = allowing(&[&over.0]);
     let refused = call(
         &engine,
