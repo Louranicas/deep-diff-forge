@@ -481,18 +481,15 @@ fn nearest_dotgit_ancestor(canon_repo: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Whether `options.env` or the process environment explicitly overrides `GIT_DIR` or
-/// `GIT_WORK_TREE`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "checks caller GIT_DIR/GIT_WORK_TREE override before enforcing core.worktree containment"
-)]
+/// Whether `options.env` explicitly overrides `GIT_DIR` or `GIT_WORK_TREE` for the child Git
+/// process. Ambient process environment variables are intentionally ignored so a hook/rebase
+/// caller's `GIT_DIR` cannot disable `core.worktree` hijack checks when Git itself does not
+/// receive them.
 fn has_explicit_git_dir_or_work_tree(options: &GitAcquireOptions) -> bool {
-    let in_opts = options
+    options
         .env
         .iter()
-        .any(|(k, _)| k == OsStr::new("GIT_DIR") || k == OsStr::new("GIT_WORK_TREE"));
-    in_opts || std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some()
+        .any(|(k, _)| k == OsStr::new("GIT_DIR") || k == OsStr::new("GIT_WORK_TREE"))
 }
 
 /// Whether `target` (lexically or after canonicalizing its deepest existing ancestor) lies inside
@@ -558,18 +555,16 @@ fn classify_include_target(
             Component::CurDir => {}
             Component::ParentDir => {
                 if seen_missing {
-                    let prev_inside = inside_roots(&cur);
-                    let _ = cur.pop();
-                    if prev_inside || inside_roots(&cur) {
-                        return Err(GitAcquireError::FileRefused {
-                            side: "repository",
-                            detail: "Git config [include] traverses `..` across a non-existent path inside mounted roots"
-                                .to_owned(),
-                        });
-                    }
-                } else {
-                    let _ = cur.pop();
+                    // Fail closed unconditionally whenever `..` follows a non-existent path
+                    // component (defeating `/nonexistent/../<top>/linkdir/x` symlink-check bypass;
+                    // POSIX `open(2)` returns `ENOENT` on such paths anyway).
+                    return Err(GitAcquireError::FileRefused {
+                        side: "repository",
+                        detail: "Git config [include] traverses `..` across a non-existent path"
+                            .to_owned(),
+                    });
                 }
+                let _ = cur.pop();
             }
             Component::Normal(seg) => {
                 cur.push(seg);
@@ -3043,7 +3038,7 @@ pub fn acquire(
     let deadline = deadline_after(options.time_limit);
     let use_bwrap = resolve_confinement(options, deadline)?;
     let out = run_rev_parse_dirs(repo, options, deadline, use_bwrap)?;
-    let (reported_root, dirs) = parse_discovered_dirs(repo, &out, options)?;
+    let (reported_root, dirs) = parse_discovered_dirs(repo, &out, options, use_bwrap)?;
     let pinned = with_pinned_dirs(options, &dirs);
     acquire_at(
         reported_root,
@@ -3059,6 +3054,7 @@ fn parse_discovered_dirs(
     repo: &Path,
     out: &[u8],
     options: &GitAcquireOptions,
+    use_bwrap: bool,
 ) -> Result<(PathBuf, RepositoryDirs), GitAcquireError> {
     let trimmed = out.strip_suffix(b"\n").unwrap_or(out);
     let mut lines = trimmed
@@ -3083,7 +3079,9 @@ fn parse_discovered_dirs(
         git_dir,
         common_dir,
     };
-    validate_confinement_dirs(&dirs)?;
+    if use_bwrap {
+        validate_confinement_dirs(&dirs)?;
+    }
     if !has_explicit_git_dir_or_work_tree(options) {
         let canon_repo =
             std::fs::canonicalize(repo).map_err(|e| GitAcquireError::InvalidSelection {
@@ -3233,7 +3231,9 @@ fn acquire_at(
     deadline: std::time::Instant,
     use_bwrap: bool,
 ) -> Result<GitAcquisition, GitAcquireError> {
-    validate_confinement_dirs(dirs)?;
+    if use_bwrap {
+        validate_confinement_dirs(dirs)?;
+    }
     let mut runtime = PrivateGitRuntime::create_outside(Some(dirs))?;
     if use_bwrap {
         runtime.snapshot_configs(dirs, options)?;
@@ -4682,21 +4682,31 @@ mod runner_tests {
         ));
         let forged_out = format!("/\n{}\n{}\n", git_dir.display(), git_dir.display());
         assert!(matches!(
-            parse_discovered_dirs(dir.path(), forged_out.as_bytes(), &default_opts),
+            parse_discovered_dirs(dir.path(), forged_out.as_bytes(), &default_opts, true),
+            Err(GitAcquireError::FileRefused { .. })
+        ));
+        assert!(matches!(
+            parse_discovered_dirs(dir.path(), forged_out.as_bytes(), &default_opts, false),
             Err(GitAcquireError::FileRefused { .. })
         ));
 
-        // R3-3: Dangling intermediate symlink and `sublink/..` lexical collapse inside mounted
-        // roots are both refused fail-closed.
+        // R3-3 + Claude Sonnet closure finding #1: Dangling intermediate symlink, `sublink/..`
+        // lexical collapse, AND `/nonexistent/../<top>/linkdir/secret.cfg` re-entry bypass are all
+        // refused fail-closed.
         let dangling_link = dir.path().join("dangling_link");
         std::os::unix::fs::symlink(
             outside_dir.path().join("does-not-exist-yet"),
             &dangling_link,
         )
         .unwrap();
+        let reenter_escape = format!(
+            "[include]\n\tpath = /nonexistent-ddf-probe/..{}/linkdir/secret.cfg\n",
+            dir.path().display()
+        );
         for cfg in [
             b"[include]\n\tpath = ../dangling_link/secret.cfg\n".as_slice(),
             b"[include]\n\tpath = ../linkdir/../extra.cfg\n".as_slice(),
+            reenter_escape.as_bytes(),
         ] {
             std::fs::write(git_dir.join("config"), cfg).unwrap();
             let mut rt_sym = PrivateGitRuntime::create().unwrap();
