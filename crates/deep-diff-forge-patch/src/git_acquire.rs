@@ -2505,6 +2505,15 @@ pub fn diff_files(
     Ok(done.stdout)
 }
 
+/// An untracked path as an error's words show it (register KI-305): rendered safe for a terminal
+/// and a reader (control characters, bidirectional and invisible characters escaped, as
+/// `deep_diff_forge_core::display_safe` renders them) and bounded to 1,024 bytes: the name is the
+/// repository's, and these words reach the command line's terminal and, as a Git failure's
+/// message, a `review_change` answer.
+fn shown(path: &GitPath) -> String {
+    deep_diff_forge_core::display_safe_bounded(&path.display_lossy(), 1024)
+}
+
 /// Append each untracked, non-ignored file as an addition produced by
 /// `git diff --no-index -- /dev/null <path>`; return the entries that are
 /// directories (nested repositories) and could not be captured.
@@ -2567,7 +2576,7 @@ fn capture_untracked(
                 side: "untracked",
                 detail: format!(
                     "`{}` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
-                    path.display_lossy()
+                    shown(&path)
                 ),
             });
         }
@@ -2586,7 +2595,7 @@ fn capture_untracked(
                 side: "untracked",
                 detail: format!(
                     "`{}` is a FIFO or a symbolic link to one, which `git diff --no-index` would read instead of reviewing it as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
-                    path.display_lossy()
+                    shown(&path)
                 ),
             });
         }
@@ -2611,7 +2620,7 @@ fn capture_untracked(
                 record: diff.changes().len().saturating_sub(1),
                 detail: format!(
                     "`--no-index` output for untracked `{}` is not a single addition of that path",
-                    path.display_lossy()
+                    shown(&path)
                 ),
             });
         }

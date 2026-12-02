@@ -2384,3 +2384,43 @@ fn what_the_look_at_nested_git_directories_lets_through_is_answered_as_before() 
         );
     }
 }
+
+/// Register KI-305: an untracked path in an error's words is rendered safe and bounded (as
+/// `display_safe_bounded` renders it), not raw: the name is the repository's, and the words reach
+/// a terminal and, as a Git failure's message, a `review_change` answer. An untracked link to a
+/// directory whose name holds an escape sequence and a right-to-left override is refused with the
+/// name shown as `\x1b` and `\u{202e}`; a name over 1,024 bytes is cut with the count of bytes not
+/// shown.
+#[test]
+fn an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded() {
+    let fx = fixture("ki305");
+    let outside = fx.root.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let name = "a\u{1b}[31mb\u{202e}c";
+    std::os::unix::fs::symlink(&outside, fx.root.join(name)).unwrap();
+    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
+    let Err(GitAcquireError::FileRefused { detail, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        detail.starts_with("`a\\x1b[31mb\\u{202e}c` is a symbolic link to a directory"),
+        "{detail}"
+    );
+    std::fs::remove_file(fx.root.join(name)).unwrap();
+    // five directories of 219 bytes and a link `q`: 5 * 220 + 1 = 1,101 bytes
+    let dirs = vec!["l".repeat(219); 5].join("/");
+    std::fs::create_dir_all(fx.root.join(&dirs)).unwrap();
+    std::os::unix::fs::symlink(&outside, fx.root.join(&dirs).join("q")).unwrap();
+    let long = format!("{dirs}/q");
+    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
+    let Err(GitAcquireError::FileRefused { detail, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        detail.starts_with(&format!(
+            "`{}... [77 bytes omitted]` is a symbolic link",
+            &long[..1024]
+        )),
+        "{detail}"
+    );
+}
