@@ -1100,8 +1100,8 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
 
 /// The Git directory a submodule's `<at>/.git` of `kind` names, canonical and a directory: the
 /// directory itself; a link, followed; a regular file [`exact_name`] reads, `gitdir: PATH`
-/// (relative to `at`, the directory of the `.git` file, as Git joins it), the joined path shorter
-/// than [`JOINED_MOST`]. `None` for anything else, a link to a `.git` file among them (Git 2.56.1
+/// (relative to `at`, the directory of the `.git` file, as Git joins it; for a file over
+/// [`BASE_FILE_MOST`] bytes the joined path shorter than [`JOINED_MOST`]). `None` for anything else, a link to a `.git` file among them (Git 2.56.1
 /// reads two directories through one: HEAD relative to the link's directory, the configuration
 /// and the object store relative to the file's; measured, lane C2.8b).
 fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Option<PathBuf> {
@@ -1117,11 +1117,13 @@ fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Optio
 }
 
 /// The directory the `.git` file or `commondir` `file` names ([`exact_name`] with `prefix`),
-/// joined to `base` as Git joins it (a name that starts with `/` stands alone), the joined path
-/// shorter than [`JOINED_MOST`], canonical and a directory.
+/// joined to `base` as Git joins it (a name that starts with `/` stands alone), canonical and a
+/// directory; for a file over [`BASE_FILE_MOST`] bytes, the joined path shorter than
+/// [`JOINED_MOST`].
 fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
-    let joined = base.join(exact_name(file, prefix)?);
-    if joined.as_os_str().len() >= JOINED_MOST {
+    let (name, size) = exact_name(file, prefix)?;
+    let joined = base.join(name);
+    if size > BASE_FILE_MOST && joined.as_os_str().len() >= JOINED_MOST {
         return None;
     }
     std::fs::canonicalize(joined)
@@ -1134,10 +1136,16 @@ fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
 /// `commondir` of any length; a longer one is refused here.
 const NAME_FILE_MOST: u64 = 1 << 20;
 
-/// A path [`exact_name`]'s name makes, joined to the directory it is read against, of this many
-/// bytes or more is refused: Git hands the path it joins to the system whole, and Linux refuses one
-/// of 4,096 bytes or more (`PATH_MAX`), where a resolution component by component could still
-/// succeed; Git's path, relative to the work tree's top, is never longer than this one.
+/// The largest `.git` file or `commondir` file read before C2.8b (C2.8 read at most 4,096 bytes).
+/// A file of at most this size is resolved as then, with no bound on the joined path: the base's
+/// answers are kept (review of C2.8b, ruling 1 row 1: a 4,096-byte `commondir` naming a store
+/// under the roots, which Git resolves component by component, was refused by a bound applied to
+/// every file).
+const BASE_FILE_MOST: u64 = 4096;
+
+/// This server's own bound, for a `.git` file or `commondir` longer than [`BASE_FILE_MOST`] bytes
+/// (read only since C2.8b): a name joined to the directory it is read against into a path of this
+/// many bytes or more is refused. It is not Git's: Git can resolve such a `commondir`.
 const JOINED_MOST: usize = 4096;
 
 /// The path a `.git` file (`prefix` `gitdir: `) or a `commondir` file (`prefix` empty) names,
@@ -1152,7 +1160,8 @@ const JOINED_MOST: usize = 4096;
 /// this name would not). The name is the bytes themselves, never a lossy text (off Unix, where a
 /// path is text, a name that is not UTF-8 is refused). (A file replaced between the `lstat` and the
 /// open is read as it is then: `SECURITY.md`, L3b.)
-fn exact_name(file: &Path, prefix: &[u8]) -> Option<OsString> {
+/// Returns the name and the file's size.
+fn exact_name(file: &Path, prefix: &[u8]) -> Option<(OsString, u64)> {
     use std::io::Read as _;
     let looked = std::fs::symlink_metadata(file).ok()?;
     if !looked.file_type().is_file() || looked.len() > NAME_FILE_MOST {
@@ -1181,11 +1190,11 @@ fn exact_name(file: &Path, prefix: &[u8]) -> Option<OsString> {
     #[cfg(unix)]
     let name = {
         use std::os::unix::ffi::OsStringExt as _;
-        Some(OsString::from_vec(name.to_vec()))
+        OsString::from_vec(name.to_vec())
     };
     #[cfg(not(unix))]
-    let name = String::from_utf8(name.to_vec()).ok().map(OsString::from);
-    name
+    let name = OsString::from(String::from_utf8(name.to_vec()).ok()?);
+    Some((name, looked.len()))
 }
 
 /// A socket cannot be opened as a file, so Git reads nothing through one (fsmonitor's, where a

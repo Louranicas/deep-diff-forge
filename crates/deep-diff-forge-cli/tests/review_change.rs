@@ -2407,6 +2407,128 @@ fn submodule_git_file_and_commondir_forms_git_reads_are_answered() {
     }
 }
 
+/// `lead` padded with `/.` (and one final `/` for an odd count) to exactly `len` bytes: a spelling
+/// of the same directory of the length a member needs.
+fn padded(lead: &str, len: usize) -> String {
+    assert!(len >= lead.len(), "{lead} is longer than {len}");
+    let mut name = lead.to_owned();
+    while name.len() + 2 <= len {
+        name.push_str("/.");
+    }
+    if name.len() < len {
+        name.push('/');
+    }
+    assert_eq!(name.len(), len);
+    name
+}
+
+/// A superproject whose checked-out submodule `m` has a commit its gitlink does not record, its
+/// Git directory moved to `<sup>/gd` (`commondir` false) or its objects, refs and configuration
+/// moved to `<sup>/cd` (true). The caller writes `m/.git` or `m/.git/commondir`.
+fn moved_store(name: &str, commondir: bool) -> (Dir, PathBuf) {
+    let sup = two_commits(name);
+    let sub = embedded_at(&sup.0, "m");
+    std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+    git(&sub, &["commit", "-qam", "m2"]);
+    if commondir {
+        let cd = sup.0.join("cd");
+        std::fs::create_dir(&cd).unwrap();
+        for entry in ["objects", "refs", "config", "packed-refs"] {
+            if sub.join(".git").join(entry).exists() {
+                std::fs::rename(sub.join(".git").join(entry), cd.join(entry)).unwrap();
+            }
+        }
+        std::fs::create_dir(sub.join(".git/refs")).unwrap();
+    } else {
+        std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+    }
+    (sup, sub)
+}
+
+/// Review of C2.8b, ruling 1 row 1 (Astra A-M1, C28B-CL-1): the base's answers are kept. A
+/// `.git` file or a `commondir` of at most 4,096 bytes (the size the base `1327e556` read) is
+/// resolved as the base resolved it, with no bound on the joined path: a 4,096-byte `commondir`
+/// with no final newline naming a store under the root by an absolute spelling (Astra's
+/// `common-4096-no-lf`); a relative `commondir` whose joined spelling is 4,096 bytes (Astra's
+/// `common-relative4096`); a `commondir` of `../../cd` and `/.` to a name of 4,088 bytes (the
+/// reviewer's C8); a `.git` file `gitdir: ../gd` and `/.` to a name of 4,087 bytes (B2: Git
+/// resolves nothing there, the base answered). Each is answered as the acquisition answers it
+/// (the three-binary table in the lane's record shows each equal to the base's answer). A file
+/// over 4,096 bytes (read only since C2.8b) keeps this server's own bound: a 4,097-byte `.git`
+/// file whose join is 4,095 bytes is answered, one whose join is 4,096 bytes is refused.
+#[test]
+fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes() {
+    let outside = outside_with("kept-outside", "KEPT_OUTSIDE_4096");
+    let outside_head = head_of(&outside.0);
+    let marker = (outside_head.as_str(), "KEPT_OUTSIDE_4096");
+    // Astra's common-4096-no-lf: 4,096 bytes, an absolute spelling, no final newline
+    let (sup, sub) = moved_store("kept-abs-4096", true);
+    let name = padded(&sup.0.join("cd").to_string_lossy(), 4096);
+    std::fs::write(sub.join(".git/commondir"), &name).unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, commondir 4,096 bytes absolute",
+        "m",
+        marker,
+    );
+    // Astra's common-relative4096: the joined spelling 4,096 bytes
+    let (sup, sub) = moved_store("kept-rel-4096", true);
+    let base = sub.join(".git").as_os_str().len() + 1;
+    let name = padded("../../cd", 4096 - base);
+    std::fs::write(sub.join(".git/commondir"), format!("{name}\n")).unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, commondir joined to 4,096 bytes",
+        "m",
+        marker,
+    );
+    // the reviewer's C8: a name of 4,088 bytes
+    let (sup, sub) = moved_store("kept-c8", true);
+    std::fs::write(
+        sub.join(".git/commondir"),
+        format!("{}\n", padded("../../cd", 4088)),
+    )
+    .unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, commondir name of 4,088 bytes",
+        "m",
+        marker,
+    );
+    // the reviewer's B2: a `.git` file whose name is 4,087 bytes
+    let (sup, sub) = moved_store("kept-b2", false);
+    std::fs::write(
+        sub.join(".git"),
+        format!("gitdir: {}\n", padded("../gd", 4087)),
+    )
+    .unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, .git file name of 4,087 bytes",
+        "src/lib.rs",
+        marker,
+    );
+    // a file over 4,096 bytes: this server's own bound, both sides of it
+    for (joined, answered) in [(4095, true), (4096, false)] {
+        let (sup, sub) = moved_store(&format!("kept-long-{joined}"), false);
+        let at = sub.as_os_str().len() + 1;
+        let mut text = format!("gitdir: {}", padded("../gd", joined - at)).into_bytes();
+        text.resize(4097.max(text.len() + 1), b'\n');
+        assert!(text.len() > 4096);
+        std::fs::write(sub.join(".git"), &text).unwrap();
+        let what = format!("a .git file of {} bytes joined to {joined}", text.len());
+        if answered {
+            answered_as_the_acquisition(&sup.0, &what, "src/lib.rs", marker);
+        } else {
+            let error = ask_within(&sup.0, &sup.0, "working_tree")
+                .unwrap_or_else(|| panic!("{what}: no answer within 60 s"))
+                .err()
+                .unwrap_or_else(|| panic!("{what}: a working-tree read was answered"));
+            assert_eq!(error.message, submodule_refusal(&sup.0), "{what}");
+        }
+    }
+}
+
 /// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a pack hard linked from
 /// outside the root is read (a file under the root is in scope by its name there: threat table
 /// L2c). The marker's commit is in the inside repository only through that pack.
