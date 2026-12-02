@@ -372,7 +372,7 @@ fn document_tools() -> Vec<Value> {
         json!({
             "name": "review_patch",
             "title": "Review a patch",
-            "description": format!("Parse a patch into the deep-diff-forge.review.v0 document: files, hunks and lines, sealed over the patch bytes. Identical to `deep-diff-forge --stdin-patch --json` while the document is at most 256 KiB; a larger review returns a deep-diff-forge.review-summary.v0 summary (per-file counts, same seal) instead, and `paths` returns chosen files in full. require_files / require_hunks refuse an empty or change-less patch, as the CLI's --require-files / --require-hunks do.{RANGES}{UNTRUSTED}"),
+            "description": format!("Parse a patch into the deep-diff-forge.review.v0 document: files, hunks and lines, sealed over the patch bytes. Identical to `deep-diff-forge --stdin-patch --json` while the document is at most 256 KiB; a larger review returns a deep-diff-forge.review-summary.v0 summary (per-file counts, same seal; the tool result at most 256 KiB, the files that fit listed and the rest counted in omitted_files, a path over 4,096 bytes cut with path_truncated: true, selected_truncated: true when a selected name was cut or left out) instead, and `paths` returns chosen files in full. require_files / require_hunks refuse an empty or change-less patch, as the CLI's --require-files / --require-hunks do.{RANGES}{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -391,7 +391,7 @@ fn document_tools() -> Vec<Value> {
         json!({
             "name": "rank_patch",
             "title": "Rank a patch's files by review risk",
-            "description": format!("Order a patch's files by review risk: the sealed deep-diff-forge.rank.v0 document `deep-diff-forge --stdin-patch --rank --json` prints (the daemon's diff.rank). A ranking over 256 KiB comes back as deep-diff-forge.rank-summary.v0 with the same seal: the highest-ranked files that fit, with omitted_files. require_files / require_hunks refuse as the CLI flags do.{UNTRUSTED}"),
+            "description": format!("Order a patch's files by review risk: the sealed deep-diff-forge.rank.v0 document `deep-diff-forge --stdin-patch --rank --json` prints (the daemon's diff.rank). A ranking over 256 KiB comes back as deep-diff-forge.rank-summary.v0 with the same seal: the highest-ranked files that fit the tool result's 256 KiB, with omitted_files (a path over 4,096 bytes cut, path_truncated: true). require_files / require_hunks refuse as the CLI flags do.{UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -438,7 +438,7 @@ fn view_tools() -> Vec<Value> {
     let read_only: Value = serde_json::from_str(READ_ONLY).unwrap_or_default();
     let patch = json!({"type": "string", "description": "A unified or Git patch (the bytes `deep-diff-forge --stdin-patch` reads)."});
     let max_bytes = json!({"type": "integer", "minimum": MCP_MIN_BYTES, "maximum": MCP_MAX_BYTES, "description": format!("The most bytes the whole answer may take, both copies counted (default {MCP_DEFAULT_BYTES}).")});
-    let cursor_param = json!({"type": "string", "description": "next_cursor from the previous answer, with the same patch and selection."});
+    let cursor_param = json!({"type": "string", "description": "next_cursor from the previous answer, with the same patch and selection. A cursor from another engine (another build or release) is refused: ask for the first page again, without a cursor."});
     vec![
         json!({
             "name": "review_outline",
@@ -1085,7 +1085,7 @@ fn rank_tool_with(arguments: Map<String, Value>, cap: usize) -> Value {
         return json!({"content": [{"type": "text", "text": safe_text(&canonical)}], "isError": false, "structuredContent": document});
     }
     let ranked = document["ranked"].as_array().map_or(&[][..], Vec::as_slice);
-    // The highest-ranked files while the whole answer as written, both copies, is within the
+    // The highest-ranked files while the whole tool result as written, both copies, is within the
     // cap. Before (register KI-278), the cap counted one copy, and a summary of a large ranking
     // was written at twice it.
     let entries: Vec<Value> = ranked.iter().cloned().map(cut_path).collect();

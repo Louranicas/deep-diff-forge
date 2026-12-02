@@ -210,8 +210,8 @@ const ECHO_BYTES: usize = 1024;
 pub enum ViewError {
     /// `max_bytes` is outside [`MIN_MAX_BYTES`]..=[`MAX_MAX_BYTES`].
     Budget(usize),
-    /// The cursor is malformed, belongs to another patch or another selection, or points outside
-    /// the selection (a position no page of it could have minted).
+    /// The cursor is malformed, belongs to another patch, selection or engine, or points outside
+    /// the selection.
     Cursor(String),
     /// No hunk of this patch has the address.
     UnknownAddress(String),
@@ -552,7 +552,7 @@ fn short_hex(hasher: deep_diff_forge_core::Sha256) -> String {
 }
 
 /// The key of a selection: its kind and each name, length-prefixed, so two selections share a key
-/// only when they are the same names in the same order. Before (KI-277, "read, not shown"), the
+/// only when they are the same names in the same order (up to the 64 bits kept). Before (KI-277, "read, not shown"), the
 /// names were joined by a newline, and `["a", "b"]` and `["a\nb"]` shared one.
 fn selection_key(kind: &str, names: &[&str]) -> String {
     let mut hasher = deep_diff_forge_core::Sha256::new();
@@ -714,12 +714,15 @@ pub fn mark_over_budget(answer: &mut Value, max_bytes: usize) {
     }
 }
 
-/// The `(item, inner)` position a page starts at. A cursor must be one this patch's pages could
-/// have minted for this selection on this engine: canonical decimal positions, an `item` inside
-/// the selection, and an `inner` position that is `0` or inside that item (`inner_len(item)` is
-/// its length, or `None` past the selection's end). Anything else is refused rather than
-/// answered: skipping past the end would report unseen lines or hunks as complete, and a position
-/// in another engine's listing lists one item twice and another never.
+/// The `(item, inner)` position a page starts at. A cursor must belong to this patch, this
+/// selection and this engine's listing (up to the 64 bits of each field kept), with canonical
+/// decimal positions, an `item` inside the selection, and an `inner` position that is `0` or
+/// inside that item (`inner_len(item)` is its length, or `None` past the selection's end).
+/// Anything else is refused rather than answered: skipping past the end would report unseen
+/// lines or hunks as complete, and a position in another engine's listing lists one item twice
+/// and another never. A position inside the listing is served from there whether or not a page
+/// issued it: a cursor is a position, not a proof of what was read (round 2, Vesper H1: a client
+/// that alters its own cursor changes only what it is itself shown).
 fn resume(
     page: &Page,
     least: usize,
@@ -2430,8 +2433,8 @@ mod tests {
         );
     }
 
-    /// Bug hunt 2026-11-01: a cursor no page could have minted is refused. Before, a position
-    /// past the hunk's end answered that hunk as `complete: true` with no lines,
+    /// Bug hunt 2026-11-01: a cursor whose position is outside the selection is refused. Before,
+    /// a position past the hunk's end answered that hunk as `complete: true` with no lines,
     /// `remaining_hunks: 0` and no `next_cursor`; one past the selection answered an empty page
     /// with nothing remaining; and `+0.05` was read as `0.5`.
     #[test]
@@ -3007,5 +3010,35 @@ mod tests {
         let first = hunks(&review, &Selection::All, &page(MIN_MAX_BYTES, None)).unwrap();
         let cursor = first["next_cursor"].as_str().unwrap();
         assert_eq!(cursor.split('.').nth(1), Some(expected.as_str()), "hunks");
+    }
+
+    /// Round 2 (Vesper H1, stated): a cursor is a position, not a proof of what was read. A
+    /// genuine cursor whose position is altered to another one inside the listing is served from
+    /// there (a later file: the files before it are not listed; the last file: its page says it is
+    /// the last); a position past the listing is refused. The client that alters its own cursor
+    /// changes only what it is itself shown.
+    #[test]
+    fn an_altered_position_inside_the_listing_is_served_from_there() {
+        let review = review(&patch());
+        let first = outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+        let next = first["next_cursor"].as_str().unwrap();
+        let prefix = next.rsplitn(3, '.').nth(2).unwrap();
+        let files = review.files().len();
+        let at = |item: usize| {
+            outline(
+                &review,
+                &page(MAX_MAX_BYTES, Some(format!("{prefix}.{item}.0"))),
+            )
+        };
+        let whole = outline(&review, &page(MAX_MAX_BYTES, None)).unwrap();
+        let later = at(3).unwrap();
+        assert_eq!(later["files"][0]["path"], whole["files"][3]["path"]);
+        assert_eq!(later["files"].as_array().unwrap().len(), files - 3);
+        let last = at(files - 1).unwrap();
+        assert!(last["next_cursor"].is_null());
+        assert_eq!(
+            at(files).unwrap_err().to_string(),
+            "invalid cursor: its position is outside the selection"
+        );
     }
 }

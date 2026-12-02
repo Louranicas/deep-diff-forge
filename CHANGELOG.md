@@ -608,8 +608,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the selection, not to the engine whose risk order it paged: the published 0.10.0's cursor
   `2c92f7261aaa5d22.31867882.5.0`, given to 0.11.1 with the same patch, gave an outline that
   listed `src/f.sh` twice and `src/b.rs` never, and whose last page said it was the last (an
-  upgrade between two pages, or any restart of the MCP server, which keeps no state, was
-  enough). A cursor is still four dot-separated fields; its second is now
+  upgrade between two pages, the MCP server keeping no state, so a restart onto a new build, was
+  enough). A cursor is a position, not a proof of what was read: an altered position inside the
+  listing is served from there; the three fields are 64-bit digest prefixes that detect a cursor
+  used with another patch, selection or engine by accident, not an authenticated token. A cursor is still four dot-separated fields; its second is now
   `<selection key>-<engine part>`, both 16 hex digits: the engine part is the SHA-256 of the
   scorer's identity (`tool.scorer_sha256` of `rank.v0`, which `diff.diagnostics` cursors bind)
   and of the listing itself (for the outline, file by file its path, score, signals and the
@@ -659,18 +661,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   empty or blank `model` or `id`); one longer than 200 characters (`MAX_IDENTITY_CHARS`) is
   `too_long` (0.11.1 cut it to 4,096 characters silently, so of two 5,001-character agents that
   differ in the last, the second was refused as a `duplicate` of the first; now both are
-  `too_long`). An identity of at most 200 characters is kept whole, as before.
+  `too_long`), and one of 201 to 4,096 characters, which 0.11.1 accepted whole, is now
+  `too_long` too. Line feed and tab are kept, as in a body. An identity of at most 200 characters is kept whole, as before.
 - **MCP's summaries are bounded in bytes, as written, and no line the server writes is over its
   line cap** (register KI-278). `review_patch`'s `deep-diff-forge.review-summary.v0` listed up to
   1,000 files with their whole paths and was written twice (40 MB for a review of 1,000 files
   with 20,000-byte paths, twice the 20 MB review it stood for); `rank_patch`'s
   `deep-diff-forge.rank-summary.v0` counted one copy against its 256 KiB cap and was written at
-  twice it; the server wrote an answer line of any size. Now each summary, both copies and every
-  escape counted, is at most 256 KiB: files are listed in order while they fit and the rest are
+  twice it; the server wrote an answer line of any size. Now each summary's tool result, both
+  copies and every escape counted, is at most 256 KiB (the JSON-RPC line around it adds about 150
+  bytes): files are listed in order while they fit and the rest are
   counted in `omitted_files`, a path over 4,096 bytes is cut and its entry says
   `path_truncated: true`, and `selected` takes at most half the answer (`selected_truncated:
   true` when a name was cut or left out); and an answer line longer than the 65 MiB line cap is
-  error 8 (`RESOURCE_EXHAUSTED`) naming its size. **Changed behaviour (reports differently):** a
+  error 8 (`RESOURCE_EXHAUSTED`) naming its size; the limit bounds what is written, not what is
+  built (the line is formed before it is refused). **Changed behaviour (reports differently):** a
   summary of a large review or ranking lists fewer files where their entries, both copies, did
   not fit (counted in `omitted_files`), and cuts paths over 4,096 bytes (0.11.1 listed them
   whole); a full document is returned below the same 256 KiB as before. **Refused where 0.11.1
@@ -691,6 +696,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   fits max_bytes" with no exception. **Changed behaviour (reports differently):** such a page has
   one member more; 0.11.1 returned the same page unmarked (an outline of a 3,008-byte path at
   `--max-bytes 1024` printed 3,624 bytes).
+
 ### Security (lane C2.8b: submodule forms answered where Git reads nothing outside)
 
 - **A working-tree read answers a gitlink whose entry is a regular file, or lies under one**

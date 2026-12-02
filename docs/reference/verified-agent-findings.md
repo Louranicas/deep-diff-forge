@@ -26,8 +26,8 @@ deep-diff-forge review --findings found.jsonl < change.patch              # the 
   not this patch's `input_sha256`), `unknown_path`, `unknown_address`, `line_outside_hunk`,
   `duplicate` (same agent, title and anchor) or `too_long`.
 - **Limits.** At most 10,000 findings and 8 MiB per call; the rest are counted as `over_limit`.
-  `agent`, `model` and `id` are judged as they are kept, after hidden and control characters are
-  removed and the ends trimmed: one that is then empty is `malformed`, and one longer than 200
+  `agent`, `model` and `id` are judged as they are kept, after hidden characters and control
+  characters other than line feed and tab are removed and the ends trimmed: one that is then empty is `malformed`, and one longer than 200
   characters is `too_long` (never cut, so two agents are never one duplicate key); a title is at
   most 200 characters, a body 4,096, and at most 16 evidence strings of 500.
   Over the daemon, `rpc` and MCP, a request whose findings parse into more than 8 times their
