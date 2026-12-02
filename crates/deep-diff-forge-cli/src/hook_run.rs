@@ -11371,7 +11371,7 @@ fn companion(
                 Some(_) if hook.matcher.is_some() => "has a matcher, so it does not run every time",
                 Some(_) => return Ok(file),
             };
-            close.get_or_insert(format!("{}: a {event} hook {why}", file.display()));
+            close.get_or_insert(format!("{}: a {event} hook {why}", shown(&file)));
         }
     }
     Err(close.unwrap_or_else(|| {
@@ -11415,7 +11415,7 @@ fn state_directory_check(place: Option<&Place>) -> GateCheck {
         "state_directory",
         found.is_ok(),
         match found {
-            Ok(dir) => format!("{}", dir.display()),
+            Ok(dir) => shown(&dir),
             Err(why) => why,
         },
     )
@@ -11518,7 +11518,7 @@ fn registered(
             match not_this_chain(&hook.command, judge, policy, args) {
                 None => return Ok((file, hook.timeout)),
                 Some(why) => {
-                    close.get_or_insert(format!("{}: a Stop hook {why}", file.display()));
+                    close.get_or_insert(format!("{}: a Stop hook {why}", shown(&file)));
                 }
             }
         }
@@ -12932,7 +12932,7 @@ fn chain_checks(name: &str, verdict: &Result<ProbeVerdict, String>, bound: bool)
             match verdict {
                 Ok((ranker, code, read, _, _)) => format!(
                     "the judge gave a verdict (exit {code}) with ranker {}: {read}, read by this build, which reads {}",
-                    ranker.display(),
+                    shown(ranker),
                     crate::verdict_v2::READS
                 ),
                 Err(why) => why.clone(),
@@ -13060,7 +13060,7 @@ fn settings_checks(
         match &disabled {
             Some(Some(file)) => format!(
                 "{} sets disableAllHooks: no hook runs, whatever is registered",
-                file.display()
+                shown(file)
             ),
             Some(None) => "no settings file read here switches hooks off".to_owned(),
             None => not_checked("it needs the repository"),
@@ -13096,7 +13096,7 @@ fn settings_checks(
         "hooks_registered",
         registered.is_ok(),
         match &registered {
-            Ok((file, _)) => format!("{}", file.display()),
+            Ok((file, _)) => shown(file),
             Err(why) => why.clone(),
         },
     );
@@ -13109,7 +13109,7 @@ fn settings_checks(
             name,
             found.is_ok(),
             match found {
-                Ok(file) => format!("{}", file.display()),
+                Ok(file) => shown(&file),
                 Err(why) if why.starts_with(NOT_CHECKED) => why,
                 Err(why) => format!("{why}; {without}"),
             },
@@ -13178,7 +13178,7 @@ fn gate_in(
             "repository",
             place.is_ok(),
             match place {
-                Ok(place) => format!("{}", place.top.display()),
+                Ok(place) => shown(&place.top),
                 Err(why) => why.to_owned(),
             },
         ),
@@ -13207,7 +13207,7 @@ fn gate_in(
         "judge",
         program.is_ok(),
         match &program {
-            Ok(path) => format!("{}", path.display()),
+            Ok(path) => shown(path),
             Err(why) => why.clone(),
         },
     ));

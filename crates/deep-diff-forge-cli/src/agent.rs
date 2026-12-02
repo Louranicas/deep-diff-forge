@@ -464,12 +464,15 @@ fn doctor(args: &[String]) {
             json!({"schema": "deep-diff-forge.agent-doctor.v0", "tool": {"name": "deep-diff-forge", "version": env!("CARGO_PKG_VERSION")}, "ok": ok, "checks": list})
         );
     } else {
+        // A second guard: a detail's names are shown quoted and escaped where they are written
+        // (`hook_run::shown`); whatever else a detail holds (Git's or a file's words) reaches the
+        // terminal with no control character, the tab included (V-H1 of lane ESC's review).
         for c in &checks {
             emitln!(
                 "{}  {:<22} {}",
                 if c.ok { "ok  " } else { "FAIL" },
                 c.name,
-                c.detail
+                display_safe(&c.detail).replace('\t', "\\x09")
             );
         }
     }
