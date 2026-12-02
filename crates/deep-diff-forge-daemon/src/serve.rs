@@ -1029,21 +1029,69 @@ pub fn bind_explicit(socket_path: &Path) -> std::io::Result<BoundListener> {
 /// the creation and the chmod had its target chmodded, though the validation after refused the
 /// path. A directory that appears at `dir` first (another process made it) is not ours to change:
 /// it is left to the validation, as an existing parent is.
+///
+/// A umask that takes the owner's read permission away leaves the new directory one that cannot
+/// be opened to be secured (0300 under umask 0477). It is then refused, with the remedy, and the
+/// directories this call made are removed again (lane DS, round 2, DS-A2: the first round left it
+/// at 0300 and exited 6 without saying why; 0.11.1 chmodded it by path and served). They are
+/// removed with `rmdir`, which removes only an empty directory and never follows a link.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::DirBuilderExt as _;
-    // `Mode::RWXU` is the 0700 of `SECURE_DIR_MODE`, in the platform's own mode type.
-    const _: () = assert!(SECURE_DIR_MODE == 0o700);
-    if let Some(above) = dir.parent().filter(|above| !above.as_os_str().is_empty()) {
-        std::fs::create_dir_all(above)?;
+    // The missing directories, outermost first.
+    let mut missing = Vec::new();
+    let mut at = Some(dir);
+    while let Some(path) = at.filter(|path| !path.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(path);
+                at = path.parent();
+            }
+            _ => break,
+        }
     }
-    match std::fs::DirBuilder::new().mode(SECURE_DIR_MODE).create(dir) {
-        Ok(()) => {}
+    missing.reverse();
+    let Some((&leaf, above)) = missing.split_last() else {
+        // It appeared meanwhile: not ours, so left to the validation.
+        return Ok(());
+    };
+    let mut made: Vec<&Path> = Vec::new();
+    for &path in above {
+        match std::fs::DirBuilder::new().create(path) {
+            Ok(()) => made.push(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(undone(&made, err)),
+        }
+    }
+    match std::fs::DirBuilder::new().mode(SECURE_DIR_MODE).create(leaf) {
+        Ok(()) => made.push(leaf),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(err) => return Err(err),
+        Err(err) => return Err(undone(&made, err)),
     }
     #[cfg(test)]
-    test_hooks::after_create(dir);
+    test_hooks::after_create(leaf);
+    match secure_new_dir(leaf) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && err.raw_os_error().is_some() => {
+            let remedy = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the socket's new parent directory {} was created without the owner's read permission (the umask removes it), so it cannot be opened and secured: {err}; it was removed again. Create the socket's parent directory yourself, owner-only (mode 0700), or start the daemon with a umask that leaves the owner read, write and search (such as 0077)",
+                    leaf.display()
+                ),
+            );
+            Err(undone(&made, remedy))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Open the directory `dir` this call made, without following a link, check its owner on the
+/// handle, and set mode `0700` through the handle (what the handle establishes: the opened
+/// directory's owner and mode, not that it is the inode `mkdir` made).
+fn secure_new_dir(dir: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    // `Mode::RWXU` is the 0700 of `SECURE_DIR_MODE`, in the platform's own mode type.
+    const _: () = assert!(SECURE_DIR_MODE == 0o700);
     let opened = rustix::fs::open(
         dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -1052,12 +1100,21 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     if rustix::fs::fstat(&opened)?.st_uid != rustix::process::geteuid().as_raw() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "the new socket directory is not owned by this user",
+            "the opened socket directory is not owned by this user",
         ));
     }
-    // The mode a umask may have narrowed, set on the directory this call made.
+    // The mode a umask may have narrowed.
     rustix::fs::fchmod(&opened, Mode::RWXU)?;
     Ok(())
+}
+
+/// Remove the directories in `made`, innermost first, and return `err`. `rmdir` removes only an
+/// empty directory and never follows a link; one that cannot be removed is left.
+fn undone(made: &[&Path], err: std::io::Error) -> std::io::Error {
+    for path in made.iter().rev() {
+        let _ = std::fs::remove_dir(path);
+    }
+    err
 }
 
 /// In a secured directory: take the start lock, remove a stale socket, bind, and
@@ -5235,6 +5292,95 @@ mod ds_tests {
             & 0o777;
         assert_eq!(mode, 0o700);
         drop(listener);
+    }
+
+    const UMASK_CHILD_ENV: &str = "DDF_TEST_DS_UMASK_CHILD";
+
+    /// The child half of the umask test: set the umask it is given, bind at the socket path it
+    /// is given, and write what happened to the outcome file it is given ("MASK SOCKET OUTCOME").
+    #[test]
+    #[ignore = "run only as the child of a_new_socket_parent_under_each_umask"]
+    #[expect(clippy::disallowed_methods, reason = "test: the child reads its case from the parent")]
+    fn umask_child() {
+        let Some(spec) = std::env::var_os(UMASK_CHILD_ENV) else {
+            return;
+        };
+        let spec = spec.into_string().expect("a UTF-8 case");
+        let mut parts = spec.splitn(3, ' ');
+        let (mask, sock, outcome) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let mask = rustix::fs::RawMode::try_from(u32::from_str_radix(mask, 8).unwrap()).unwrap();
+        rustix::process::umask(rustix::fs::Mode::from_bits_truncate(mask));
+        let said = match bind_explicit(Path::new(sock)) {
+            Ok(listener) => {
+                drop(listener);
+                "bound".to_owned()
+            }
+            Err(err) => format!("refused: {err}"),
+        };
+        std::fs::write(outcome, said).unwrap();
+    }
+
+    /// DS-A2 (lane DS, round 2): a new `--socket` parent under umask 0077 and 0277 is made 0700 and
+    /// bound; under 0477 (no owner read, so the new directory cannot be opened to be secured) the
+    /// bind is refused with the remedy and nothing it made is left, one level or two. The first
+    /// round left it at 0300 and exited 6 without the remedy; 0.11.1 chmodded it by path and served.
+    /// Run in child processes: the umask is the process's.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: spawns itself as a child that sets its own umask, and waits on a deadline"
+    )]
+    fn a_new_socket_parent_under_each_umask() {
+        let scratch = Scratch::new("ds-umask");
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (mask, nested, served) in [
+            ("077", false, true),
+            ("277", false, true),
+            ("477", false, false),
+            ("477", true, false),
+        ] {
+            let top = scratch.join(format!("m{mask}-{nested}"));
+            let parent = if nested { top.join("deeper") } else { top.clone() };
+            let sock = parent.join("d.sock");
+            let outcome = scratch.join(format!("outcome-{mask}-{nested}"));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve::ds_tests::umask_child", "--ignored", "--test-threads=1"])
+                .env(
+                    UMASK_CHILD_ENV,
+                    format!("{mask} {} {}", sock.display(), outcome.display()),
+                )
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the child test");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::park_timeout(Duration::from_millis(10));
+            };
+            assert!(status.is_some_and(|s| s.success()), "umask {mask}: the child failed: {status:?}");
+            let said = std::fs::read_to_string(&outcome).expect("the child's outcome");
+            if served {
+                assert_eq!(said, "bound", "umask {mask}");
+                let mode = std::fs::symlink_metadata(&parent).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "umask {mask}: the new parent's mode");
+            } else {
+                assert!(
+                    said.starts_with("refused: ")
+                        && said.contains("Create the socket's parent directory yourself, owner-only (mode 0700), or start the daemon with a umask that leaves the owner read, write and search"),
+                    "umask {mask}: {said}"
+                );
+                assert!(!top.exists(), "umask {mask}: {} was left behind", top.display());
+            }
+        }
     }
 
     const PANIC_CHILD_ENV: &str = "DDF_TEST_DS7_PANIC_CHILD";
