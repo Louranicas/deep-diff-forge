@@ -368,7 +368,7 @@ pub(crate) fn panel_window(
     let total: usize = out.lines.iter().map(|l| panel_rows(l, width)).sum();
     let offset = scroll.min(total.saturating_sub(1));
     let window = offset..offset.saturating_add(height);
-    let mut visible: Vec<Line<'static>> = Vec::with_capacity(height);
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(height.min(total));
     let mut row = 0;
     for (i, l) in out.lines.iter().enumerate() {
         if row >= window.end {
@@ -414,7 +414,9 @@ fn panel_pieces(line: &str, width: usize) -> Vec<String> {
 fn panel_rows(line: &str, width: usize) -> usize {
     if line.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         let indent = panel_indent(line, width);
-        return (line.len() - indent).div_ceil((width - indent).max(1)).max(1);
+        return (line.len() - indent)
+            .div_ceil((width - indent).max(1))
+            .max(1);
     }
     panel_pieces(line, width).len()
 }
@@ -1120,7 +1122,10 @@ mod tests {
             // Wrapped at the whole width with no indent (0.11.1 and w112TUI-1) ...
             bodies.push(format!(".{}{tail}", segment(prefix % w, w)));
             // ... and at the width less the body's indent.
-            bodies.push(format!(".{}{tail}", segment((prefix - 4) % (w - 4) + 4, w - 4)));
+            bodies.push(format!(
+                ".{}{tail}",
+                segment((prefix - 4) % (w - 4) + 4, w - 4)
+            ));
         }
         let several: String = widths.iter().map(|&w| segment(0, w)).collect();
         bodies.push(format!(".{several}{tail}"));
@@ -1135,7 +1140,12 @@ mod tests {
             .collect();
         let seal = deep_diff_forge_core::sha256_hex(patch.as_bytes());
         let verdict = verify(&files, &seal, lines.iter().map(String::as_str));
-        assert_eq!(verdict.accepted.len(), bodies.len(), "{:?}", verdict.refused);
+        assert_eq!(
+            verdict.accepted.len(),
+            bodies.len(),
+            "{:?}",
+            verdict.refused
+        );
         notes.extend(annotations(&verdict.accepted, &files));
         let count = notes.len();
         let mut app = ReviewApp::from_review_with_annotations(&files, notes);
@@ -1150,17 +1160,32 @@ mod tests {
         app.handle(AppEvent::Select);
         let palette = app.theme().palette();
         let is_heading = |row: &str| {
-            ["system · ", "agent · ", "human · "].iter().any(|s| row.starts_with(s))
-                && [" · grounded · ", " · ungrounded · ", " · partially_grounded · "]
-                    .iter()
-                    .any(|l| row.contains(l))
+            ["system · ", "agent · ", "human · "]
+                .iter()
+                .any(|s| row.starts_with(s))
+                && [
+                    " · grounded · ",
+                    " · ungrounded · ",
+                    " · partially_grounded · ",
+                ]
+                .iter()
+                .any(|l| row.contains(l))
         };
         for cols in [80_usize, 100, 140] {
             let inner = cols - 10;
-            let (whole, total, _) =
-                panel_window(app.panel(), app.panel_marks(), &palette, inner, 0, usize::MAX);
+            let (whole, total, _) = panel_window(
+                app.panel(),
+                app.panel_marks(),
+                &palette,
+                inner,
+                0,
+                usize::MAX,
+            );
             assert_eq!(whole.len(), total);
-            let rows: Vec<String> = whole.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+            let rows: Vec<String> = whole
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
             let headings: Vec<usize> = (0..rows.len()).filter(|&r| is_heading(&rows[r])).collect();
             assert_eq!(headings.len(), count, "at {cols} columns: {rows:#?}");
             for &r in &headings {
@@ -1175,8 +1200,15 @@ mod tests {
             for scroll in (0..total).step_by(5) {
                 let (window, _, offset) =
                     panel_window(app.panel(), app.panel_marks(), &palette, inner, scroll, 12);
-                let shown: Vec<String> = window.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-                assert_eq!(shown[..], rows[offset..(offset + 12).min(total)], "scroll {scroll}");
+                let shown: Vec<String> = window
+                    .iter()
+                    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .collect();
+                assert_eq!(
+                    shown[..],
+                    rows[offset..(offset + 12).min(total)],
+                    "scroll {scroll}"
+                );
             }
         }
     }

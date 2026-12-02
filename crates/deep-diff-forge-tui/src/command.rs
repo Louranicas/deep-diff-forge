@@ -132,14 +132,9 @@ pub struct CommandOutput {
     pub lines: Vec<String>,
 }
 
-/// Run `command` against the loaded review.
-#[must_use]
-pub fn run(command: Command, app: &ReviewApp) -> CommandOutput {
-    run_marked(command, app).0
-}
-
-/// [`run`], with each output line's grounding level when it heads a note (the `notes` panel's
-/// headings, which the panel colours by that level; no other command has marks).
+/// Run `command` against the loaded review, with each output line's grounding level when it heads
+/// a note (the `notes` panel's headings, which the panel colours by that level; no other command
+/// has marks).
 pub(crate) fn run_marked(
     command: Command,
     app: &ReviewApp,
@@ -412,6 +407,11 @@ fn maturity_output() -> CommandOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command's output alone.
+    fn run(command: Command, app: &ReviewApp) -> CommandOutput {
+        run_marked(command, app).0
+    }
     use deep_diff_forge_patch::parse;
 
     const DIFF: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";

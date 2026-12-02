@@ -63,7 +63,8 @@ pub(crate) fn shown_body(note: &AgentAnnotation) -> std::borrow::Cow<'_, str> {
     let mut out = String::with_capacity(note.body.len() + 16);
     for c in note.body.chars() {
         if is_box(c) {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{{{:04x}}}", u32::from(c)));
+            let _ =
+                std::fmt::Write::write_fmt(&mut out, format_args!("\\u{{{:04x}}}", u32::from(c)));
         } else {
             out.push(c);
         }
