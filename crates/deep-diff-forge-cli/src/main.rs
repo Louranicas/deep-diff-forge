@@ -2401,7 +2401,7 @@ fn run_mcp(args: &[String]) {
         }
         let vault_key = vault_key_file.map(|key_path| {
             match mcp_uds::load_vault_key_file(std::path::Path::new(&key_path)) {
-                Ok(key) => key,
+                Ok(key) => std::sync::Arc::new(key),
                 Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
                     eprintln!(
                         "error: invalid vault key {}: {err}",

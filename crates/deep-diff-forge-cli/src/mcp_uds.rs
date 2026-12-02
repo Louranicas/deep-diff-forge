@@ -2,10 +2,13 @@
 //!
 //! Binds owner-private Unix domain sockets via `deep_diff_forge_daemon::{bind_explicit, bind_secure}`,
 //! verifies kernel peer credentials (`SO_PEERCRED` / `getpeereid`) on every accepted stream,
-//! enforces bounded I/O timeouts (`PEER_IO_TIMEOUT`) and fail-closed concurrency saturation
-//! (`MAX_MCP_UDS_PEERS` = `32`, JSON-RPC error code `8`), reaps finished worker `JoinHandle`s on
-//! every accept, and loads owner-private (`0o600`/`0o400`, non-symlink, `O_NOFOLLOW`, bounded
-//! `Read::take(257)`, zeroized, non-zero) 32-byte vault keys.
+//! enforces bounded I/O timeouts (`PEER_IO_TIMEOUT`), fail-closed concurrency saturation
+//! (`MAX_MCP_UDS_PEERS` = `32`, JSON-RPC error code `8`), listener-wide aggregate raw-byte and
+//! in-flight work budgets (`ListenerByteBudget`, `MAX_MCP_UDS_AGGREGATE_BYTES` = `128 MiB`,
+//! `MAX_MCP_UDS_INFLIGHT_WORK` = `8`), reaps finished worker `JoinHandle`s on every accept, shares
+//! a single listener-scoped `SharedVaultLedger` across reconnects, and loads owner-private
+//! (`0o600`/`0o400`, non-symlink, `O_NOFOLLOW`, bounded `Read::take(257)`, zeroized, non-zero)
+//! non-`Copy` `VaultKey` material.
 
 #![forbid(unsafe_code)]
 
@@ -14,25 +17,220 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use deep_diff_forge_core::mcp_security::VaultKey;
 use deep_diff_forge_daemon::{
     BoundListener, bind_explicit, bind_secure, current_euid, default_mcp_socket_path, peer_euid,
     require_peer_user,
 };
 
-/// JSON-RPC saturation error code returned when all `max_active_peers` slots are occupied.
+/// JSON-RPC saturation error code returned when all `max_active_peers` slots, listener aggregate
+/// byte budget, or concurrent in-flight work permits are exhausted.
 pub(crate) const PEER_SATURATED_CODE: i64 = 8;
 
 /// Maximum concurrent active MCP `AF_UNIX` peer connections admitted at once.
 pub(crate) const MAX_MCP_UDS_PEERS: usize = 32;
+
+/// Maximum aggregate raw inbound request bytes buffered simultaneously across all `AF_UNIX` peers
+/// (`128 MiB`, eliminating the `32 * 65 MiB` multi-peer exhaustion window).
+pub(crate) const MAX_MCP_UDS_AGGREGATE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum concurrent in-flight MCP requests executing simultaneously across all `AF_UNIX` peers.
+pub(crate) const MAX_MCP_UDS_INFLIGHT_WORK: usize = 8;
 
 /// Bounded read and write socket timeout applied to every accepted MCP `AF_UNIX` stream.
 pub(crate) const PEER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum size in bytes of a vault key file on disk or stream.
 const MAX_VAULT_KEY_FILE_BYTES: u64 = 256;
+
+/// Listener-wide admission budget capping aggregate raw buffered request bytes and concurrent
+/// in-flight request execution across all accepted `AF_UNIX` peers (`H-03`).
+#[derive(Debug)]
+pub(crate) struct ListenerByteBudget {
+    max_bytes: usize,
+    max_inflight_work: usize,
+    in_flight_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+    in_flight_work: AtomicUsize,
+    rejected_bytes: AtomicU64,
+    rejected_work: AtomicU64,
+}
+
+impl ListenerByteBudget {
+    /// Construct a shared listener-wide byte and in-flight work admission budget.
+    #[must_use]
+    pub(crate) fn new(max_bytes: usize, max_inflight_work: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            max_inflight_work,
+            in_flight_bytes: AtomicUsize::new(0),
+            peak_bytes: AtomicUsize::new(0),
+            in_flight_work: AtomicUsize::new(0),
+            rejected_bytes: AtomicU64::new(0),
+            rejected_work: AtomicU64::new(0),
+        })
+    }
+
+    /// Create a zero-reserved RAII [`BytePermit`] attached to this listener budget.
+    #[must_use]
+    pub(crate) fn new_permit(self: &Arc<Self>) -> BytePermit {
+        BytePermit {
+            budget: Arc::clone(self),
+            reserved: 0,
+        }
+    }
+
+    /// Atomically acquire one concurrent in-flight work slot, incrementing the rejection counter
+    /// and returning `None` when `max_inflight_work` is already saturated.
+    #[must_use]
+    pub(crate) fn try_acquire_work(self: &Arc<Self>) -> Option<WorkPermit> {
+        let mut cur = self.in_flight_work.load(Ordering::Acquire);
+        while cur < self.max_inflight_work {
+            match self.in_flight_work.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(WorkPermit {
+                        budget: Arc::clone(self),
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+        self.rejected_work.fetch_add(1, Ordering::AcqRel);
+        None
+    }
+
+    /// Current aggregate raw bytes reserved across all active [`BytePermit`]s.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "budget telemetry inspected by tests and future diagnostics"
+        )
+    )]
+    #[must_use]
+    pub(crate) fn in_flight_bytes(&self) -> usize {
+        self.in_flight_bytes.load(Ordering::Acquire)
+    }
+
+    /// High-water mark of aggregate raw bytes reserved since listener start.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "budget telemetry inspected by tests and future diagnostics"
+        )
+    )]
+    #[must_use]
+    pub(crate) fn peak_bytes(&self) -> usize {
+        self.peak_bytes.load(Ordering::Acquire)
+    }
+
+    /// Total number of raw-byte reservation attempts refused due to budget exhaustion.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "budget telemetry inspected by tests and future diagnostics"
+        )
+    )]
+    #[must_use]
+    pub(crate) fn rejected_bytes_count(&self) -> u64 {
+        self.rejected_bytes.load(Ordering::Acquire)
+    }
+
+    /// Total number of in-flight work permit acquisitions refused due to saturation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "budget telemetry inspected by tests and future diagnostics"
+        )
+    )]
+    #[must_use]
+    pub(crate) fn rejected_work_count(&self) -> u64 {
+        self.rejected_work.load(Ordering::Acquire)
+    }
+}
+
+/// Panic-safe RAII permit tracking raw inbound request bytes reserved against a
+/// [`ListenerByteBudget`]. Every reserved byte is released automatically on [`Drop`].
+#[derive(Debug)]
+pub(crate) struct BytePermit {
+    budget: Arc<ListenerByteBudget>,
+    reserved: usize,
+}
+
+impl BytePermit {
+    /// Atomically reserve `delta` additional bytes BEFORE allocating/buffering them.
+    /// Updates `peak_bytes` on success; increments `rejected_bytes` and returns `Err(())`
+    /// without mutating `self.reserved` if the listener cap would be exceeded or overflowed.
+    pub(crate) fn try_grow(&mut self, delta: usize) -> Result<(), ()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let mut cur = self.budget.in_flight_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(delta) else {
+                self.budget.rejected_bytes.fetch_add(1, Ordering::AcqRel);
+                return Err(());
+            };
+            if next > self.budget.max_bytes {
+                self.budget.rejected_bytes.fetch_add(1, Ordering::AcqRel);
+                return Err(());
+            }
+            match self.budget.in_flight_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.reserved = self.reserved.saturating_add(delta);
+                    self.budget.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                    return Ok(());
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Atomically release all bytes currently held by this permit back to the listener budget.
+    pub(crate) fn release_all(&mut self) {
+        let bytes = std::mem::replace(&mut self.reserved, 0);
+        if bytes != 0 {
+            self.budget
+                .in_flight_bytes
+                .fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for BytePermit {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// Panic-safe RAII permit holding one concurrent in-flight execution slot in a
+/// [`ListenerByteBudget`].
+#[derive(Debug)]
+pub(crate) struct WorkPermit {
+    budget: Arc<ListenerByteBudget>,
+}
+
+impl Drop for WorkPermit {
+    fn drop(&mut self) {
+        self.budget.in_flight_work.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// RAII slot guard decrementing active peer count even if a worker thread unwinds.
 struct PeerSlotGuard {
@@ -67,8 +265,9 @@ pub(crate) fn reap_finished_handles(handles: &mut Vec<std::thread::JoinHandle<()
 }
 
 /// Read an owner-private (`mode & 0o077 == 0`), non-symlink regular vault key file containing
-/// either 32 raw bytes or 64 trimmed ASCII hex characters (refusing all-zero keys).
-pub(crate) fn load_vault_key_file(path: &Path) -> std::io::Result<[u8; 32]> {
+/// either 32 raw bytes or 64 trimmed ASCII hex characters (refusing all-zero keys) into a
+/// non-`Copy`, zeroizing [`VaultKey`].
+pub(crate) fn load_vault_key_file(path: &Path) -> std::io::Result<VaultKey> {
     let link_meta = std::fs::symlink_metadata(path)?;
     if link_meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -112,12 +311,17 @@ pub(crate) fn load_vault_key_file(path: &Path) -> std::io::Result<[u8; 32]> {
         ));
     }
     let mut bytes = Vec::with_capacity(257);
-    std::io::Read::take(&file, 257).read_to_end(&mut bytes)?;
+    if let Err(err) = std::io::Read::take(&file, 257).read_to_end(&mut bytes) {
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+        return Err(err);
+    }
     parse_and_zeroize_vault_key_buf(&mut bytes)
 }
 
-/// Validate the bounded byte buffer, parse the 32-byte key, and unconditionally zeroize `bytes`.
-fn parse_and_zeroize_vault_key_buf(bytes: &mut [u8]) -> std::io::Result<[u8; 32]> {
+/// Validate the bounded byte buffer, parse the 32-byte [`VaultKey`], and unconditionally zeroize
+/// `bytes`.
+fn parse_and_zeroize_vault_key_buf(bytes: &mut [u8]) -> std::io::Result<VaultKey> {
     let result = if bytes.len() > 256 {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -127,15 +331,16 @@ fn parse_and_zeroize_vault_key_buf(bytes: &mut [u8]) -> std::io::Result<[u8; 32]
         parse_vault_key_bytes(bytes)
     };
     bytes.fill(0);
+    std::hint::black_box(bytes);
     result
 }
 
-/// Parse 32 raw key bytes or 64 trimmed ASCII hex chars into `[u8; 32]`, refusing `[0u8; 32]`.
-pub(crate) fn parse_vault_key_bytes(raw: &[u8]) -> std::io::Result<[u8; 32]> {
-    let out = if raw.len() == 32 {
-        let mut buf = [0u8; 32];
+/// Parse 32 raw key bytes or 64 trimmed ASCII hex chars into a non-`Copy`, zeroizing [`VaultKey`],
+/// refusing all-zero keys and zeroing any temporary stack buffer before returning.
+pub(crate) fn parse_vault_key_bytes(raw: &[u8]) -> std::io::Result<VaultKey> {
+    let mut buf = [0u8; 32];
+    if raw.len() == 32 {
         buf.copy_from_slice(raw);
-        buf
     } else {
         let trimmed = std::str::from_utf8(raw)
             .map_err(|_| {
@@ -151,7 +356,6 @@ pub(crate) fn parse_vault_key_bytes(raw: &[u8]) -> std::io::Result<[u8; 32]> {
                 "vault key hex must be exactly 64 ASCII hex characters",
             ));
         }
-        let mut buf = [0u8; 32];
         for (&[hi_ch, lo_ch], slot) in trimmed
             .as_bytes()
             .as_chunks::<2>()
@@ -159,19 +363,23 @@ pub(crate) fn parse_vault_key_bytes(raw: &[u8]) -> std::io::Result<[u8; 32]> {
             .iter()
             .zip(buf.iter_mut())
         {
-            let hi = hex_nibble(hi_ch)?;
-            let lo = hex_nibble(lo_ch)?;
+            let (Ok(hi), Ok(lo)) = (hex_nibble(hi_ch), hex_nibble(lo_ch)) else {
+                buf.fill(0);
+                std::hint::black_box(&buf);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid hex character in vault key",
+                ));
+            };
             *slot = (hi << 4) + lo;
         }
-        buf
-    };
-    if out == [0u8; 32] {
-        return Err(std::io::Error::new(
+    }
+    VaultKey::from_owned_mut(&mut buf).ok_or_else(|| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "vault key must not be all zeros",
-        ));
-    }
-    Ok(out)
+        )
+    })
 }
 
 fn hex_nibble(b: u8) -> std::io::Result<u8> {
@@ -231,22 +439,31 @@ pub(crate) fn bind_mcp_socket(socket_arg: &str) -> std::io::Result<(PathBuf, Bou
 }
 
 /// Bind `socket_arg` (`0o600`) and serve MCP sessions over `AF_UNIX` with `SO_PEERCRED` peer UID
-/// verification, bounded `PEER_IO_TIMEOUT`, and `MAX_MCP_UDS_PEERS` saturation enforcement.
+/// verification, bounded `PEER_IO_TIMEOUT`, `MAX_MCP_UDS_PEERS` saturation enforcement,
+/// listener-wide aggregate byte & in-flight work budgets (`H-03`), and listener-scoped vault
+/// anti-replay/circuit-breaker ledger (`M-01`).
 pub(crate) fn serve_unix_socket(
     socket_arg: &str,
     allowed_repos: Vec<PathBuf>,
-    vault_key: Option<[u8; 32]>,
+    vault_key: Option<Arc<VaultKey>>,
 ) -> std::io::Result<()> {
     let (_path, bound) = bind_mcp_socket(socket_arg)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let budget = ListenerByteBudget::new(MAX_MCP_UDS_AGGREGATE_BYTES, MAX_MCP_UDS_INFLIGHT_WORK);
+    let vault_ledger = vault_key.map(crate::mcp::SharedVaultLedger::new);
     serve_bound_listener(
         &bound,
         MAX_MCP_UDS_PEERS,
         &stop,
         None,
         Arc::new(move |stream: UnixStream, peer_uid: u32| {
-            let _ =
-                crate::mcp::serve_unix_stream(&stream, peer_uid, allowed_repos.clone(), vault_key);
+            let _ = crate::mcp::serve_unix_stream(
+                &stream,
+                peer_uid,
+                allowed_repos.clone(),
+                vault_ledger.clone(),
+                Some(Arc::clone(&budget)),
+            );
         }),
     )
 }
@@ -319,8 +536,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deep_diff_forge_core::mcp_security::{
+        MCP_CAPABILITY_LOCKED, OPAQUE_MCP_REFUSAL_MSG, VaultCapabilityToken,
+    };
+    use deep_diff_forge_core::sha256;
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Barrier;
 
     fn wait_server_exit(
         rx: &std::sync::mpsc::Receiver<std::io::Result<()>>,
@@ -341,6 +563,8 @@ mod tests {
     #[test]
     fn vault_key_file_rejects_permissive_symlink_oversized_bad_hex_and_all_zero() {
         assert_eq!(MAX_MCP_UDS_PEERS, 32);
+        assert_eq!(MAX_MCP_UDS_AGGREGATE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(MAX_MCP_UDS_INFLIGHT_WORK, 8);
         assert_eq!(PEER_SATURATED_CODE, 8);
         assert_eq!(PEER_IO_TIMEOUT, Duration::from_secs(30));
 
@@ -445,8 +669,10 @@ mod tests {
         std::fs::set_permissions(&raw_path, std::fs::Permissions::from_mode(0o600))
             .expect("chmod 600");
         assert_eq!(
-            load_vault_key_file(&raw_path).expect("raw key must load"),
-            expected_raw
+            load_vault_key_file(&raw_path)
+                .expect("raw key must load")
+                .as_bytes(),
+            &expected_raw
         );
 
         // 2. Owner-private (0600) 64-char mixed-case hex key padded to exact 256-byte boundary
@@ -462,16 +688,19 @@ mod tests {
             *slot = if i % 2 == 0 { 0x5A } else { 0xA5 };
         }
         assert_eq!(
-            load_vault_key_file(&hex_path).expect("256-byte padded hex key must load"),
-            expected_hex
+            load_vault_key_file(&hex_path)
+                .expect("256-byte padded hex key must load")
+                .as_bytes(),
+            &expected_hex
         );
 
-        // 3. Direct buffer zeroization check on success
+        // 3. Direct buffer zeroization and Debug redaction check on success
         let mut buf = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec();
         let parsed = parse_and_zeroize_vault_key_buf(&mut buf).expect("valid hex");
-        assert_eq!(parsed[0], 0x01);
-        assert_eq!(parsed[1], 0x23);
-        assert_eq!(parsed[7], 0xEF);
+        assert_eq!(parsed.as_bytes()[0], 0x01);
+        assert_eq!(parsed.as_bytes()[1], 0x23);
+        assert_eq!(parsed.as_bytes()[7], 0xEF);
+        assert_eq!(format!("{parsed:?}"), "VaultKey([REDACTED])");
         assert!(
             buf.iter().all(|&b| b == 0),
             "buffer must be zeroized after parse"
@@ -691,5 +920,377 @@ mod tests {
         }
         reap_finished_handles(&mut handles);
         assert!(handles.is_empty(), "all handles must be reaped once done");
+    }
+
+    fn bind_test_socket(
+        prefix: &str,
+        name: &str,
+    ) -> (deep_diff_forge_testkit::Scratch, PathBuf, BoundListener) {
+        let scratch = deep_diff_forge_testkit::Scratch::new(prefix);
+        let sock_dir = scratch.path().join("rt");
+        std::fs::create_dir_all(&sock_dir).expect("mkdir rt");
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        let sock_path = sock_dir.join(name);
+        let (_path, bound) =
+            bind_mcp_socket(&sock_path.to_string_lossy()).expect("bind explicit test uds");
+        (scratch, sock_path, bound)
+    }
+
+    fn connect_test_peer(sock_path: &Path) -> (UnixStream, BufReader<UnixStream>) {
+        let stream = UnixStream::connect(sock_path).expect("connect test peer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("peer read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("peer write timeout");
+        let reader = BufReader::new(stream.try_clone().expect("clone peer stream"));
+        (stream, reader)
+    }
+
+    fn send_and_read(
+        writer: &mut UnixStream,
+        reader: &mut BufReader<UnixStream>,
+        request: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut line = request.to_string();
+        line.push('\n');
+        writer.write_all(line.as_bytes()).expect("write request");
+        writer.flush().expect("flush request");
+        let mut reply = String::new();
+        let n = reader.read_line(&mut reply).expect("read reply");
+        assert!(n > 0, "expected JSON-RPC reply line, got EOF");
+        serde_json::from_str(&reply).expect("parse reply json")
+    }
+
+    fn modern_ping(id: i64) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "ping",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": crate::mcp::MODERN,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+            }
+        })
+    }
+
+    fn attested_tools_list(id: i64, nonce: u64, mac_hex: &str) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": crate::mcp::MODERN,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.deep-diff-forge/vaultAttestation": {
+                        "nonce": nonce,
+                        "mac": mac_hex,
+                    }
+                }
+            }
+        })
+    }
+
+    fn assert_vault_locked_error(reply: &serde_json::Value, context: &str) {
+        assert_eq!(
+            reply["error"]["code"].as_i64(),
+            Some(MCP_CAPABILITY_LOCKED),
+            "{context}: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["message"].as_str(),
+            Some(OPAQUE_MCP_REFUSAL_MSG),
+            "{context}: {reply}"
+        );
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test helper polls async socket listener state with bounded deadline"
+    )]
+    fn wait_until(deadline: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
+    #[test]
+    fn listener_byte_budget_caps_concurrent_bytes_tracks_telemetry_and_releases_on_drop() {
+        // 1. Single-threaded boundary, overflow, and idempotent release_all checks.
+        let single = ListenerByteBudget::new(256, 2);
+        {
+            let mut permit = single.new_permit();
+            assert!(permit.try_grow(0).is_ok());
+            assert!(permit.try_grow(usize::MAX).is_err());
+            assert!(permit.try_grow(257).is_err());
+            assert_eq!(single.rejected_bytes_count(), 2);
+            assert!(permit.try_grow(100).is_ok());
+            assert_eq!(single.in_flight_bytes(), 100);
+            assert_eq!(single.peak_bytes(), 100);
+            permit.release_all();
+            permit.release_all();
+            assert_eq!(single.in_flight_bytes(), 0);
+        }
+        assert_eq!(single.in_flight_bytes(), 0);
+
+        // 2. Concurrent byte reservations across 4 threads against a 256-byte cap.
+        // 4 threads x 3 attempts x 64 B = 768 B attempted; exactly 4 grants (256 B) must succeed.
+        let budget = ListenerByteBudget::new(256, 2);
+        let start_barrier = Arc::new(Barrier::new(4));
+        let hold_barrier = Arc::new(Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let b = Arc::clone(&budget);
+                let sb = Arc::clone(&start_barrier);
+                let hb = Arc::clone(&hold_barrier);
+                std::thread::spawn(move || {
+                    let mut permit = b.new_permit();
+                    sb.wait();
+                    let (mut granted, mut denied) = (0usize, 0usize);
+                    for _ in 0..3 {
+                        if permit.try_grow(64).is_ok() {
+                            granted += 1;
+                        } else {
+                            denied += 1;
+                        }
+                    }
+                    hb.wait();
+                    assert!(b.in_flight_bytes() <= 256);
+                    assert!(b.peak_bytes() <= 256);
+                    (granted, denied)
+                })
+            })
+            .collect();
+        let (total_granted, total_denied) = threads.into_iter().fold((0, 0), |(g, d), h| {
+            let (tg, td) = h.join().expect("budget worker thread");
+            (g + tg, d + td)
+        });
+        assert_eq!(total_granted, 4, "exact 256 / 64 grants must succeed");
+        assert_eq!(total_denied, 8, "remaining 8 attempts must be rejected");
+        assert_eq!(budget.peak_bytes(), 256);
+        assert_eq!(budget.rejected_bytes_count(), 8);
+        assert_eq!(budget.in_flight_bytes(), 0);
+
+        // 3. Panic-safe RAII drop releases reserved bytes even on unwind.
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut permit = budget.new_permit();
+            assert!(permit.try_grow(128).is_ok());
+            assert_eq!(budget.in_flight_bytes(), 128);
+            panic!("simulated worker unwind");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(budget.in_flight_bytes(), 0);
+
+        // 4. WorkPermit saturation, rejection counter, and drop release.
+        let w1 = budget.try_acquire_work().expect("work permit 1");
+        let w2 = budget.try_acquire_work().expect("work permit 2");
+        assert!(budget.try_acquire_work().is_none());
+        assert_eq!(budget.rejected_work_count(), 1);
+        drop(w1);
+        let w3 = budget.try_acquire_work().expect("work permit 3 after drop");
+        assert!(budget.try_acquire_work().is_none());
+        assert_eq!(budget.rejected_work_count(), 2);
+        drop(w2);
+        drop(w3);
+        let w4 = budget.try_acquire_work().expect("work permit 4");
+        let w5 = budget.try_acquire_work().expect("work permit 5");
+        assert!(budget.try_acquire_work().is_none());
+        assert_eq!(budget.rejected_work_count(), 3);
+        drop(w4);
+        drop(w5);
+    }
+
+    #[test]
+    fn serve_bound_listener_enforces_shared_byte_budget_with_code_8() {
+        let (_scratch, sock_path, bound) =
+            bind_test_socket("mcp-uds-byte-budget", "mcp-budget.sock");
+        let budget = ListenerByteBudget::new(256, MAX_MCP_UDS_INFLIGHT_WORK);
+        let budget_bg = Arc::clone(&budget);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let _server = std::thread::spawn(move || {
+            let res = serve_bound_listener(
+                &bound,
+                MAX_MCP_UDS_PEERS,
+                &stop_bg,
+                Some(2),
+                Arc::new(move |stream: UnixStream, peer_uid: u32| {
+                    let _ = crate::mcp::serve_unix_stream(
+                        &stream,
+                        peer_uid,
+                        Vec::new(),
+                        None,
+                        Some(Arc::clone(&budget_bg)),
+                    );
+                }),
+            );
+            drop(done_tx.send(res));
+        });
+
+        // Connection 1 sends 200 raw bytes without '\n', holding 200 of the 256-byte budget.
+        let mut client1 = UnixStream::connect(&sock_path).expect("connect client 1");
+        client1
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("client1 write timeout");
+        client1
+            .write_all(&[b' '; 200])
+            .expect("write partial line on client 1");
+        client1.flush().expect("flush client 1");
+        assert!(
+            wait_until(Duration::from_secs(1), || budget.in_flight_bytes() >= 200),
+            "expected client 1 to reserve 200 bytes, got {}",
+            budget.in_flight_bytes()
+        );
+
+        // Connection 2 sends a complete modern ping (> 56 remaining bytes) -> rejected with code 8.
+        let (mut client2, mut reader2) = connect_test_peer(&sock_path);
+        let ping = modern_ping(1);
+        assert!(
+            ping.to_string().len() > 56,
+            "ping request must exceed remaining 56-byte headroom"
+        );
+        let saturated = send_and_read(&mut client2, &mut reader2, &ping);
+        assert_eq!(
+            saturated["error"]["code"].as_i64(),
+            Some(PEER_SATURATED_CODE),
+            "expected JSON-RPC code 8 on listener byte budget exhaustion: {saturated}"
+        );
+        assert!(budget.rejected_bytes_count() >= 1);
+
+        // Connection 1 completes its whitespace-only line and closes, releasing its 200 bytes.
+        client1.write_all(b"\n").expect("finish client 1 line");
+        client1.flush().expect("flush client 1 newline");
+        drop(client1);
+        assert!(
+            wait_until(Duration::from_secs(1), || budget.in_flight_bytes() == 0),
+            "expected budget to return to 0 after client 1 finished, got {}",
+            budget.in_flight_bytes()
+        );
+
+        // Connection 2 retries the exact same ping -> succeeds now that the budget recovered.
+        let ok = send_and_read(&mut client2, &mut reader2, &ping);
+        assert_eq!(ok["id"], 1, "expected recovered ping response: {ok}");
+        assert!(ok["result"].is_object(), "expected ping result: {ok}");
+        drop(reader2);
+        drop(client2);
+
+        wait_server_exit(&done_rx, &stop, &sock_path).expect("server exited cleanly");
+        assert_eq!(budget.in_flight_bytes(), 0);
+        assert!((200..=256).contains(&budget.peak_bytes()));
+    }
+
+    #[test]
+    fn serve_bound_listener_shared_vault_ledger_blocks_replay_and_three_strike_across_connections()
+    {
+        let (_scratch, sock_path, bound) =
+            bind_test_socket("mcp-uds-vault-ledger", "mcp-vault.sock");
+        let mut raw_key = [0x5Au8; 32];
+        let vault_key =
+            Arc::new(VaultKey::from_owned_mut(&mut raw_key).expect("non-zero test vault key"));
+        assert!(
+            raw_key.iter().all(|&b| b == 0),
+            "VaultKey::from_owned_mut must zero stack buffer"
+        );
+        let vault_ledger = crate::mcp::SharedVaultLedger::new(Arc::clone(&vault_key));
+        let ledger_bg = Arc::clone(&vault_ledger);
+        let budget =
+            ListenerByteBudget::new(MAX_MCP_UDS_AGGREGATE_BYTES, MAX_MCP_UDS_INFLIGHT_WORK);
+        let budget_bg = Arc::clone(&budget);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let _server = std::thread::spawn(move || {
+            let res = serve_bound_listener(
+                &bound,
+                MAX_MCP_UDS_PEERS,
+                &stop_bg,
+                Some(2),
+                Arc::new(move |stream: UnixStream, peer_uid: u32| {
+                    let _ = crate::mcp::serve_unix_stream(
+                        &stream,
+                        peer_uid,
+                        Vec::new(),
+                        Some(Arc::clone(&ledger_bg)),
+                        Some(Arc::clone(&budget_bg)),
+                    );
+                }),
+            );
+            drop(done_tx.send(res));
+        });
+
+        let uid = current_euid();
+        let list_digest = sha256(b"tools/list");
+        let mint = |nonce: u64| {
+            VaultCapabilityToken::mint(vault_key.as_bytes(), uid, nonce, "tools/list", &list_digest)
+                .expect("mint token")
+                .mac_hex()
+        };
+        let mac_7 = mint(7);
+        let mac_10 = mint(10);
+        let mac_11 = mint(11);
+        let forged_mac = "00".repeat(32);
+
+        // Connection 1: 1 valid attested call (nonce 7) + 2 invalid probes (strikes 1 & 2).
+        {
+            let (mut conn1, mut reader1) = connect_test_peer(&sock_path);
+            let ok1 = send_and_read(&mut conn1, &mut reader1, &attested_tools_list(1, 7, &mac_7));
+            assert_eq!(ok1["result"]["tools"].as_array().map(Vec::len), Some(11));
+
+            let s1 = send_and_read(
+                &mut conn1,
+                &mut reader1,
+                &attested_tools_list(2, 8, &forged_mac),
+            );
+            assert_vault_locked_error(&s1, "strike 1 on conn 1");
+
+            let s2 = send_and_read(
+                &mut conn1,
+                &mut reader1,
+                &attested_tools_list(3, 9, &forged_mac),
+            );
+            assert_vault_locked_error(&s2, "strike 2 on conn 1");
+        }
+
+        // Connection 2 (separate UnixStream): fresh nonce 10 succeeds (2 strikes), then replaying
+        // nonce 7 from conn 1 fails & triggers strike 3, locking ping and fresh nonce 11.
+        {
+            let (mut conn2, mut reader2) = connect_test_peer(&sock_path);
+            let ok2 = send_and_read(
+                &mut conn2,
+                &mut reader2,
+                &attested_tools_list(4, 10, &mac_10),
+            );
+            assert_eq!(ok2["result"]["tools"].as_array().map(Vec::len), Some(11));
+
+            let replay_s3 =
+                send_and_read(&mut conn2, &mut reader2, &attested_tools_list(5, 7, &mac_7));
+            assert_vault_locked_error(&replay_s3, "replayed nonce 7 from conn 1 on conn 2");
+
+            let locked_ping = send_and_read(&mut conn2, &mut reader2, &modern_ping(6));
+            assert_vault_locked_error(&locked_ping, "3-strike lockout must refuse ping on conn 2");
+
+            let locked_fresh = send_and_read(
+                &mut conn2,
+                &mut reader2,
+                &attested_tools_list(7, 11, &mac_11),
+            );
+            assert_vault_locked_error(&locked_fresh, "locked breaker must refuse fresh token");
+        }
+
+        wait_server_exit(&done_rx, &stop, &sock_path).expect("server exited cleanly");
+        assert_eq!(budget.in_flight_bytes(), 0);
     }
 }

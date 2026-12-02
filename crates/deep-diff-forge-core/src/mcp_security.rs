@@ -3,7 +3,7 @@
 //! anti-probing suite; and the `ASDE-ALG-05` bounded nogood set. Pure, panic-free, no new deps.
 #![forbid(unsafe_code)]
 
-use crate::seal::{hmac_sha256, sha256};
+use crate::seal::{Sha256, hmac_sha256, sha256};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -38,12 +38,49 @@ pub struct AdvisoryBundle {
 /// Deterministic verified evidence admitted into the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedEvidence {
+    required_caps: u16,
+    digest: [u8; 32],
+    checks_passed: bool,
+}
+
+impl VerifiedEvidence {
+    /// Seals `subject` with SHA-256 into a [`VerifiedEvidence`] bundle.
+    #[must_use]
+    pub fn seal(required_caps: u16, subject: &[u8], checks_passed: bool) -> Self {
+        Self {
+            required_caps,
+            digest: sha256(subject),
+            checks_passed,
+        }
+    }
+
+    /// Constructs a [`VerifiedEvidence`] bundle from a precomputed 32-byte digest.
+    #[must_use]
+    pub const fn from_digest(required_caps: u16, digest: [u8; 32], checks_passed: bool) -> Self {
+        Self {
+            required_caps,
+            digest,
+            checks_passed,
+        }
+    }
+
     /// Required capability bitmask.
-    pub required_caps: u16,
-    /// Verified digest of the evidence bundle.
-    pub digest: u64,
+    #[must_use]
+    pub const fn required_caps(&self) -> u16 {
+        self.required_caps
+    }
+
+    /// Verified 32-byte SHA-256 digest of the evidence bundle.
+    #[must_use]
+    pub const fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     /// Whether all deterministic prerequisite checks passed.
-    pub checks_passed: bool,
+    #[must_use]
+    pub const fn checks_passed(&self) -> bool {
+        self.checks_passed
+    }
 }
 
 /// Gate verdict.
@@ -53,6 +90,8 @@ pub enum GateVerdict {
     Allow {
         /// Effective capability ceiling.
         effective_ceiling: u16,
+        /// Verified 32-byte evidence digest bound to this allowance.
+        evidence_digest: [u8; 32],
     },
     /// Denied.
     Deny {
@@ -60,26 +99,43 @@ pub enum GateVerdict {
         excess_caps: u16,
         /// `true` iff prerequisite checks failed.
         checks_failed: bool,
+        /// `true` iff the evidence digest was all-zero or did not match `expected_digest`.
+        digest_mismatch: bool,
     },
 }
 
-/// Gyroid Authority Firewall: ignores `_advisory` entirely and judges only verified evidence
+/// Gyroid Authority Firewall: ignores `_advisory` entirely, verifies `ev.digest` against
+/// `expected_digest` in constant time (rejecting all-zero digests), and judges verified evidence
 /// against `ceiling_mask & !TOP_GATE_SELF`.
 #[must_use]
 pub const fn gyroid_authority_gate(
     ev: VerifiedEvidence,
+    expected_digest: [u8; 32],
     ceiling_mask: u16,
     _advisory: &AdvisoryBundle,
 ) -> GateVerdict {
     let effective_ceiling = ceiling_mask & !TOP_GATE_SELF;
     let excess_caps = ev.required_caps & !effective_ceiling;
-    if !ev.checks_passed || excess_caps != 0 {
+    let mut diff = 0_u8;
+    let mut ev_or = 0_u8;
+    let mut i = 0;
+    while i < 32 {
+        diff |= ev.digest[i] ^ expected_digest[i];
+        ev_or |= ev.digest[i];
+        i += 1;
+    }
+    let digest_mismatch = diff != 0 || ev_or == 0;
+    if !ev.checks_passed || excess_caps != 0 || digest_mismatch {
         GateVerdict::Deny {
             excess_caps,
             checks_failed: !ev.checks_passed,
+            digest_mismatch,
         }
     } else {
-        GateVerdict::Allow { effective_ceiling }
+        GateVerdict::Allow {
+            effective_ceiling,
+            evidence_digest: ev.digest,
+        }
     }
 }
 
@@ -143,7 +199,7 @@ impl EffectEvidence {
     }
 }
 
-/// Why a [`GyroidToolWitness`] could not be minted.
+/// Why a [`GyroidToolWitness`] could not be minted or consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GyroidDenial {
     /// The capability gate denied the call.
@@ -152,6 +208,8 @@ pub enum GyroidDenial {
         excess_caps: u16,
         /// `true` iff prerequisite checks failed.
         checks_failed: bool,
+        /// `true` iff the evidence digest was all-zero or did not match the expected digest.
+        digest_mismatch: bool,
     },
     /// The required effect rung exceeds the effect ceiling.
     EffectExceeded {
@@ -160,49 +218,76 @@ pub enum GyroidDenial {
         /// Rung permitted.
         ceiling: EffectRung,
     },
+    /// The work digest presented at consumption was all-zero or did not match the bound
+    /// evidence digest.
+    DigestMismatch,
 }
 
-/// Linear (`CF-09`), non-`Clone`, non-`Copy` proof that a tool call passed both gates.
+/// Linear (`CF-09`), non-`Clone`, non-`Copy` proof that a tool call passed both gates and is
+/// cryptographically bound to a 32-byte evidence digest.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GyroidToolWitness {
     effective_ceiling: u16,
+    evidence_digest: [u8; 32],
 }
 
 impl GyroidToolWitness {
-    /// Mints a witness only if the capability gate and the effect ceiling both admit the call.
+    /// Mints a witness only if the capability gate (including constant-time digest verification)
+    /// and the effect ceiling both admit the call.
     ///
     /// # Errors
-    /// [`GyroidDenial::CapabilityDenied`] or [`GyroidDenial::EffectExceeded`].
+    /// Returns [`GyroidDenial::CapabilityDenied`] or [`GyroidDenial::EffectExceeded`].
     pub fn mint(
         ev: VerifiedEvidence,
+        expected_digest: [u8; 32],
         ceiling_mask: u16,
         advisory: &AdvisoryBundle,
         effect_ceiling: EffectRung,
         required_effect: EffectRung,
     ) -> Result<Self, GyroidDenial> {
-        match gyroid_authority_gate(ev, ceiling_mask, advisory) {
+        match gyroid_authority_gate(ev, expected_digest, ceiling_mask, advisory) {
             GateVerdict::Deny {
                 excess_caps,
                 checks_failed,
+                digest_mismatch,
             } => Err(GyroidDenial::CapabilityDenied {
                 excess_caps,
                 checks_failed,
+                digest_mismatch,
             }),
-            GateVerdict::Allow { effective_ceiling } => {
-                EffectEvidence::with_ceiling(effect_ceiling)
-                    .discharge(required_effect, || Self { effective_ceiling })
-                    .map_err(|required| GyroidDenial::EffectExceeded {
-                        required,
-                        ceiling: effect_ceiling,
-                    })
-            }
+            GateVerdict::Allow {
+                effective_ceiling,
+                evidence_digest,
+            } => EffectEvidence::with_ceiling(effect_ceiling)
+                .discharge(required_effect, || Self {
+                    effective_ceiling,
+                    evidence_digest,
+                })
+                .map_err(|required| GyroidDenial::EffectExceeded {
+                    required,
+                    ceiling: effect_ceiling,
+                }),
         }
     }
 
-    /// Consumes the witness, returning the effective capability ceiling.
+    /// The 32-byte evidence digest bound to this witness.
     #[must_use]
-    pub fn consume(self) -> u16 {
-        self.effective_ceiling
+    pub const fn evidence_digest(&self) -> &[u8; 32] {
+        &self.evidence_digest
+    }
+
+    /// Consumes the witness only if `work_digest` is non-zero and matches
+    /// [`Self::evidence_digest`] in constant time, returning the effective capability ceiling.
+    ///
+    /// # Errors
+    /// Returns [`GyroidDenial::DigestMismatch`] when `work_digest` (or the bound digest) is
+    /// all-zero or does not match [`Self::evidence_digest`].
+    pub fn consume_for(self, work_digest: &[u8; 32]) -> Result<u16, GyroidDenial> {
+        if is_all_zero_key(work_digest) || !constant_time_eq_32(&self.evidence_digest, work_digest)
+        {
+            return Err(GyroidDenial::DigestMismatch);
+        }
+        Ok(self.effective_ceiling)
     }
 }
 
@@ -306,6 +391,75 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 #[must_use]
 pub fn is_all_zero_key(key: &[u8; 32]) -> bool {
     key.iter().fold(0_u8, |acc, b| acc | b) == 0
+}
+
+/// Non-`Copy`, non-`Clone`, zeroizing container for a 32-byte vault secret key.
+pub struct VaultKey {
+    bytes: [u8; 32],
+}
+
+impl VaultKey {
+    /// Takes key material from `raw`, rejecting all-zero keys and unconditionally zeroing `raw`
+    /// before returning.
+    #[must_use]
+    pub fn from_owned_mut(raw: &mut [u8; 32]) -> Option<Self> {
+        let is_zero = is_all_zero_key(raw);
+        let bytes = *raw;
+        raw.fill(0);
+        std::hint::black_box(raw);
+        if is_zero { None } else { Some(Self { bytes }) }
+    }
+
+    /// Constructs a [`VaultKey`] from an exact 32-byte non-zero slice; returns `None` otherwise.
+    #[must_use]
+    pub fn from_slice(raw: &[u8]) -> Option<Self> {
+        let mut bytes = <[u8; 32]>::try_from(raw).ok()?;
+        Self::from_owned_mut(&mut bytes)
+    }
+
+    /// Shared view of the underlying 32-byte key material.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    fn zeroize(&mut self) {
+        self.bytes.fill(0);
+        std::hint::black_box(&self.bytes);
+    }
+}
+
+impl Drop for VaultKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for VaultKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VaultKey([REDACTED])")
+    }
+}
+
+/// Canonical 32-byte policy preimage digest for `gyroid_gate_patch`, binding `patch_sha256`
+/// together with `require_files`, `require_hunks`, and `class_mask`.
+///
+/// Returns `None` when `class_mask` is `0` or sets any bit outside `0b0000_0111`.
+#[must_use]
+pub fn gyroid_gate_policy_digest(
+    patch_sha256: &[u8; 32],
+    require_files: bool,
+    require_hunks: bool,
+    class_mask: u8,
+) -> Option<[u8; 32]> {
+    if class_mask == 0 || (class_mask & !0b0000_0111) != 0 {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"ddf.mcp.vault.gyroid_gate_patch.policy.v1\0");
+    hasher.update(patch_sha256);
+    hasher.update(&[u8::from(require_files), u8::from(require_hunks), class_mask]);
+    Some(hasher.finish())
 }
 
 fn hex_lower(bytes: &[u8; 32]) -> String {
@@ -469,12 +623,10 @@ mod tests {
         agent_votes: 0,
     };
 
+    const TEST_DIGEST: [u8; 32] = [0x42; 32];
+
     fn ev(required_caps: u16, checks_passed: bool) -> VerifiedEvidence {
-        VerifiedEvidence {
-            required_caps,
-            digest: 7,
-            checks_passed,
-        }
+        VerifiedEvidence::from_digest(required_caps, TEST_DIGEST, checks_passed)
     }
 
     #[test]
@@ -488,42 +640,76 @@ mod tests {
     }
 
     #[test]
+    fn verified_evidence_seal_and_getters() {
+        let sealed = VerifiedEvidence::seal(CAP_PURE_READ, b"tool:review_patch", true);
+        assert_eq!(sealed.required_caps(), CAP_PURE_READ);
+        assert_eq!(sealed.digest(), sha256(b"tool:review_patch"));
+        assert!(sealed.checks_passed());
+
+        let from = VerifiedEvidence::from_digest(CAP_GIT_READ, TEST_DIGEST, false);
+        assert_eq!(from.required_caps(), CAP_GIT_READ);
+        assert_eq!(from.digest(), TEST_DIGEST);
+        assert!(!from.checks_passed());
+    }
+
+    #[test]
     fn gate_allows_within_ceiling_and_denies_excess() {
         assert_eq!(
-            gyroid_authority_gate(ev(CAP_PURE_READ, true), MCP_STDIO_CEILING, &ADV),
+            gyroid_authority_gate(
+                ev(CAP_PURE_READ, true),
+                TEST_DIGEST,
+                MCP_STDIO_CEILING,
+                &ADV
+            ),
             GateVerdict::Allow {
-                effective_ceiling: MCP_STDIO_CEILING
+                effective_ceiling: MCP_STDIO_CEILING,
+                evidence_digest: TEST_DIGEST,
             }
         );
         assert_eq!(
-            gyroid_authority_gate(ev(0, true), 0, &ADV),
+            gyroid_authority_gate(ev(0, true), TEST_DIGEST, 0, &ADV),
             GateVerdict::Allow {
-                effective_ceiling: 0
+                effective_ceiling: 0,
+                evidence_digest: TEST_DIGEST,
             }
         );
         assert_eq!(
             gyroid_authority_gate(
                 ev(CAP_GIT_READ | CAP_PURE_READ, true),
+                TEST_DIGEST,
                 MCP_STDIO_CEILING,
                 &ADV
             ),
             GateVerdict::Deny {
                 excess_caps: CAP_GIT_READ,
-                checks_failed: false
+                checks_failed: false,
+                digest_mismatch: false,
             }
         );
         assert_eq!(
-            gyroid_authority_gate(ev(CAP_PURE_READ, false), MCP_STDIO_CEILING, &ADV),
+            gyroid_authority_gate(
+                ev(CAP_PURE_READ, false),
+                TEST_DIGEST,
+                MCP_STDIO_CEILING,
+                &ADV
+            ),
             GateVerdict::Deny {
                 excess_caps: 0,
-                checks_failed: true
+                checks_failed: true,
+                digest_mismatch: false,
             }
         );
         assert_eq!(
-            gyroid_authority_gate(ev(CAP_VAULT_ATTESTED, false), MCP_STDIO_CEILING, &ADV),
+            gyroid_authority_gate(
+                ev(CAP_VAULT_ATTESTED, false),
+                TEST_DIGEST,
+                MCP_STDIO_CEILING,
+                &ADV
+            ),
             GateVerdict::Deny {
                 excess_caps: CAP_VAULT_ATTESTED,
-                checks_failed: true
+                checks_failed: true,
+                digest_mismatch: false,
             }
         );
     }
@@ -531,22 +717,25 @@ mod tests {
     #[test]
     fn top_gate_self_is_always_stripped() {
         assert_eq!(
-            gyroid_authority_gate(ev(TOP_GATE_SELF, true), u16::MAX, &ADV),
+            gyroid_authority_gate(ev(TOP_GATE_SELF, true), TEST_DIGEST, u16::MAX, &ADV),
             GateVerdict::Deny {
                 excess_caps: TOP_GATE_SELF,
-                checks_failed: false
+                checks_failed: false,
+                digest_mismatch: false,
             }
         );
         assert_eq!(
-            gyroid_authority_gate(ev(CAP_PURE_READ, true), u16::MAX, &ADV),
+            gyroid_authority_gate(ev(CAP_PURE_READ, true), TEST_DIGEST, u16::MAX, &ADV),
             GateVerdict::Allow {
-                effective_ceiling: 0xfeff
+                effective_ceiling: 0xfeff,
+                evidence_digest: TEST_DIGEST,
             }
         );
         assert_eq!(
-            gyroid_authority_gate(ev(0, true), TOP_GATE_SELF, &ADV),
+            gyroid_authority_gate(ev(0, true), TEST_DIGEST, TOP_GATE_SELF, &ADV),
             GateVerdict::Allow {
-                effective_ceiling: 0
+                effective_ceiling: 0,
+                evidence_digest: TEST_DIGEST,
             }
         );
     }
@@ -565,14 +754,18 @@ mod tests {
                 agent_votes: 0,
             },
         ];
-        for case in [
-            ev(CAP_PURE_READ, true),
-            ev(CAP_VAULT_ATTESTED, true),
-            ev(1, false),
+        for (case, expected) in [
+            (ev(CAP_PURE_READ, true), TEST_DIGEST),
+            (ev(CAP_VAULT_ATTESTED, true), TEST_DIGEST),
+            (ev(1, false), TEST_DIGEST),
+            (ev(CAP_PURE_READ, true), [0x99; 32]),
         ] {
-            let base = gyroid_authority_gate(case, MCP_STDIO_CEILING, &ADV);
+            let base = gyroid_authority_gate(case, expected, MCP_STDIO_CEILING, &ADV);
             for adv in &extremes {
-                assert_eq!(gyroid_authority_gate(case, MCP_STDIO_CEILING, adv), base);
+                assert_eq!(
+                    gyroid_authority_gate(case, expected, MCP_STDIO_CEILING, adv),
+                    base
+                );
             }
         }
     }
@@ -597,15 +790,19 @@ mod tests {
     fn witness_mint_and_consume() {
         let w = GyroidToolWitness::mint(
             ev(CAP_PURE_READ, true),
+            TEST_DIGEST,
             MCP_STDIO_CEILING | TOP_GATE_SELF,
             &ADV,
             EffectRung::FsRead,
             EffectRung::FsRead,
-        );
-        assert_eq!(w.map(GyroidToolWitness::consume), Ok(MCP_STDIO_CEILING));
+        )
+        .expect("mint");
+        assert_eq!(w.evidence_digest(), &TEST_DIGEST);
+        assert_eq!(w.consume_for(&TEST_DIGEST), Ok(MCP_STDIO_CEILING));
         assert_eq!(
             GyroidToolWitness::mint(
                 ev(CAP_GIT_READ, true),
+                TEST_DIGEST,
                 MCP_STDIO_CEILING,
                 &ADV,
                 EffectRung::Net,
@@ -613,12 +810,14 @@ mod tests {
             ),
             Err(GyroidDenial::CapabilityDenied {
                 excess_caps: CAP_GIT_READ,
-                checks_failed: false
+                checks_failed: false,
+                digest_mismatch: false,
             })
         );
         assert_eq!(
             GyroidToolWitness::mint(
                 ev(CAP_PURE_READ, true),
+                TEST_DIGEST,
                 MCP_STDIO_CEILING,
                 &ADV,
                 EffectRung::FsRead,
@@ -629,6 +828,140 @@ mod tests {
                 ceiling: EffectRung::FsRead
             })
         );
+    }
+
+    #[test]
+    fn m06_digest_binding_and_planted_red_assertions() {
+        const CONST_ALLOW: GateVerdict = gyroid_authority_gate(
+            VerifiedEvidence::from_digest(CAP_PURE_READ, TEST_DIGEST, true),
+            TEST_DIGEST,
+            MCP_STDIO_CEILING,
+            &ADV,
+        );
+        const CONST_ZERO_DENY: GateVerdict = gyroid_authority_gate(
+            VerifiedEvidence::from_digest(CAP_PURE_READ, [0; 32], true),
+            [0; 32],
+            MCP_STDIO_CEILING,
+            &ADV,
+        );
+        assert_eq!(
+            std::hint::black_box(CONST_ALLOW),
+            GateVerdict::Allow {
+                effective_ceiling: MCP_STDIO_CEILING,
+                evidence_digest: TEST_DIGEST,
+            }
+        );
+        assert_eq!(
+            std::hint::black_box(CONST_ZERO_DENY),
+            GateVerdict::Deny {
+                excess_caps: 0,
+                checks_failed: false,
+                digest_mismatch: true,
+            }
+        );
+
+        // Mismatched expected digest at mint (even a single-bit flip) is denied.
+        let subject_digest = sha256(b"gyroid-work-a");
+        let mut flipped = subject_digest;
+        flipped[31] ^= 1;
+        assert_eq!(
+            GyroidToolWitness::mint(
+                VerifiedEvidence::seal(CAP_PURE_READ, b"gyroid-work-a", true),
+                flipped,
+                MCP_STDIO_CEILING,
+                &ADV,
+                EffectRung::Alloc,
+                EffectRung::Pure,
+            ),
+            Err(GyroidDenial::CapabilityDenied {
+                excess_caps: 0,
+                checks_failed: false,
+                digest_mismatch: true,
+            })
+        );
+
+        // All-zero evidence digest, all-zero expected digest, and both all-zero are all denied.
+        for (ev_digest, expected) in [
+            ([0_u8; 32], subject_digest),
+            (subject_digest, [0_u8; 32]),
+            ([0_u8; 32], [0_u8; 32]),
+        ] {
+            assert_eq!(
+                GyroidToolWitness::mint(
+                    VerifiedEvidence::from_digest(CAP_PURE_READ, ev_digest, true),
+                    expected,
+                    MCP_STDIO_CEILING,
+                    &ADV,
+                    EffectRung::Alloc,
+                    EffectRung::Pure,
+                ),
+                Err(GyroidDenial::CapabilityDenied {
+                    excess_caps: 0,
+                    checks_failed: false,
+                    digest_mismatch: true,
+                })
+            );
+        }
+
+        // Combined failure preserves all three denial flags simultaneously.
+        assert_eq!(
+            GyroidToolWitness::mint(
+                VerifiedEvidence::from_digest(CAP_GIT_READ, subject_digest, false),
+                flipped,
+                MCP_STDIO_CEILING,
+                &ADV,
+                EffectRung::Alloc,
+                EffectRung::Pure,
+            ),
+            Err(GyroidDenial::CapabilityDenied {
+                excess_caps: CAP_GIT_READ,
+                checks_failed: true,
+                digest_mismatch: true,
+            })
+        );
+
+        // Mismatched work_digest at consume_for is denied.
+        let w_mismatch = GyroidToolWitness::mint(
+            VerifiedEvidence::seal(CAP_PURE_READ, b"gyroid-work-a", true),
+            subject_digest,
+            MCP_STDIO_CEILING,
+            &ADV,
+            EffectRung::Alloc,
+            EffectRung::Pure,
+        )
+        .expect("mint");
+        assert_eq!(w_mismatch.evidence_digest(), &subject_digest);
+        assert_eq!(
+            w_mismatch.consume_for(&flipped),
+            Err(GyroidDenial::DigestMismatch)
+        );
+
+        // All-zero work_digest at consume_for is denied.
+        let w_zero = GyroidToolWitness::mint(
+            VerifiedEvidence::seal(CAP_PURE_READ, b"gyroid-work-a", true),
+            subject_digest,
+            MCP_STDIO_CEILING,
+            &ADV,
+            EffectRung::Alloc,
+            EffectRung::Pure,
+        )
+        .expect("mint");
+        assert_eq!(
+            w_zero.consume_for(&[0_u8; 32]),
+            Err(GyroidDenial::DigestMismatch)
+        );
+
+        // Exact matching work_digest consumes cleanly.
+        let w_ok = GyroidToolWitness::mint(
+            VerifiedEvidence::seal(CAP_PURE_READ, b"gyroid-work-a", true),
+            subject_digest,
+            MCP_STDIO_CEILING,
+            &ADV,
+            EffectRung::Alloc,
+            EffectRung::Pure,
+        )
+        .expect("mint");
+        assert_eq!(w_ok.consume_for(&subject_digest), Ok(MCP_STDIO_CEILING));
     }
 
     #[test]
@@ -880,5 +1213,105 @@ mod tests {
         assert!(!s.contains(&digest(1)));
         assert_eq!(s.len(), NOGOOD_CAP);
         assert_eq!(s.order.len(), s.members.len());
+    }
+
+    #[test]
+    fn vault_key_validation_zeroization_debug_and_drop() {
+        // All-zero rejected by both constructors, and from_owned_mut zeroes source unconditionally.
+        let mut zero = [0_u8; 32];
+        assert!(VaultKey::from_owned_mut(&mut zero).is_none());
+        assert_eq!(zero, [0_u8; 32]);
+        assert!(VaultKey::from_slice(&[0_u8; 32]).is_none());
+
+        // Non-32-byte slices rejected.
+        assert!(VaultKey::from_slice(&[]).is_none());
+        assert!(VaultKey::from_slice(&[0xab_u8; 31]).is_none());
+        assert!(VaultKey::from_slice(&[0xab_u8; 33]).is_none());
+
+        // Non-zero from_owned_mut copies into VaultKey and zeroes the caller buffer.
+        let expected = [0xab_u8; 32];
+        let mut raw = expected;
+        let mut key = VaultKey::from_owned_mut(&mut raw).expect("non-zero key");
+        assert_eq!(raw, [0_u8; 32]);
+        assert_eq!(key.as_bytes(), &expected);
+
+        // Debug redacts key material completely.
+        let dbg_compact = format!("{key:?}");
+        let dbg_pretty = format!("{key:#?}");
+        assert_eq!(dbg_compact, "VaultKey([REDACTED])");
+        assert_eq!(dbg_pretty, "VaultKey([REDACTED])");
+        assert!(!dbg_compact.contains("171"));
+        assert!(!dbg_compact.contains("ab"));
+
+        // from_slice accepts exact 32-byte non-zero slices including single-bit keys.
+        let mut edge = [0_u8; 32];
+        edge[31] = 1;
+        let from_slice = VaultKey::from_slice(&edge).expect("edge key");
+        assert_eq!(from_slice.as_bytes(), &edge);
+
+        // Drop semantics: VaultKey requires Drop and zeroize() wipes internal bytes.
+        assert!(std::hint::black_box(std::mem::needs_drop::<VaultKey>()));
+        key.zeroize();
+        assert_eq!(key.bytes, [0_u8; 32]);
+        assert!(is_all_zero_key(key.as_bytes()));
+        drop(key);
+        drop(from_slice);
+    }
+
+    #[test]
+    fn gyroid_gate_policy_digest_preimage_and_separation() {
+        let patch_a = sha256(b"diff --git a/a b/a\n");
+        let mut patch_b = patch_a;
+        patch_b[0] ^= 1;
+
+        // Exact reference preimage match.
+        let mut ref_preimage = b"ddf.mcp.vault.gyroid_gate_patch.policy.v1\0".to_vec();
+        ref_preimage.extend_from_slice(&patch_a);
+        ref_preimage.push(1); // require_files = true
+        ref_preimage.push(0); // require_hunks = false
+        ref_preimage.push(0b0000_0101); // class_mask
+        let base = gyroid_gate_policy_digest(&patch_a, true, false, 0b0000_0101)
+            .expect("valid policy digest");
+        assert_eq!(base, sha256(&ref_preimage));
+        assert_eq!(
+            gyroid_gate_policy_digest(&patch_a, true, false, 0b0000_0101),
+            Some(base)
+        );
+
+        // Every field flips the digest.
+        assert_ne!(
+            gyroid_gate_policy_digest(&patch_b, true, false, 0b0000_0101),
+            Some(base)
+        );
+        assert_ne!(
+            gyroid_gate_policy_digest(&patch_a, false, false, 0b0000_0101),
+            Some(base)
+        );
+        assert_ne!(
+            gyroid_gate_policy_digest(&patch_a, true, true, 0b0000_0101),
+            Some(base)
+        );
+        assert_ne!(
+            gyroid_gate_policy_digest(&patch_a, true, false, 0b0000_0111),
+            Some(base)
+        );
+
+        // All 7 non-empty 3-bit masks produce pairwise-distinct non-zero digests.
+        let mut seen = BTreeSet::new();
+        for mask in 1_u8..=0b0000_0111 {
+            let d = gyroid_gate_policy_digest(&patch_a, true, true, mask).expect("valid mask");
+            assert!(!is_all_zero_key(&d));
+            assert!(seen.insert(d), "duplicate digest for mask {mask}");
+        }
+        assert_eq!(seen.len(), 7);
+
+        // Empty mask and every mask with bits outside 0b0000_0111 are rejected.
+        assert!(gyroid_gate_policy_digest(&patch_a, true, true, 0).is_none());
+        for bad_mask in 0b0000_1000_u8..=u8::MAX {
+            assert!(
+                gyroid_gate_policy_digest(&patch_a, true, true, bad_mask).is_none(),
+                "invalid mask {bad_mask:#x} must be rejected"
+            );
+        }
     }
 }

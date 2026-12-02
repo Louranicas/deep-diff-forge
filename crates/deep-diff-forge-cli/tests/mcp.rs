@@ -534,6 +534,7 @@ fn mcp_vault_and_unix_socket_cli_guards_fail_closed() {
 fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
     use deep_diff_forge_core::mcp_security::{
         MCP_CAPABILITY_LOCKED, MCP_VAULT_CEILING, OPAQUE_MCP_REFUSAL_MSG, VaultCapabilityToken,
+        gyroid_gate_policy_digest,
     };
     use deep_diff_forge_core::sha256;
     use std::io::{BufRead as _, BufReader};
@@ -618,11 +619,14 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
     };
 
-    let mint_meta = |uid: u32, nonce: u64, scope: &str, payload: &[u8]| -> Value {
-        let tok = VaultCapabilityToken::mint(&key, uid, nonce, scope, &sha256(payload)).unwrap();
+    let mint_meta_digest = |uid: u32, nonce: u64, scope: &str, digest: &[u8; 32]| -> Value {
+        let tok = VaultCapabilityToken::mint(&key, uid, nonce, scope, digest).unwrap();
         let mut m = meta();
         m["io.deep-diff-forge/vaultAttestation"] = json!({"nonce": nonce, "mac": tok.mac_hex()});
         m
+    };
+    let mint_meta = |uid: u32, nonce: u64, scope: &str, payload: &[u8]| -> Value {
+        mint_meta_digest(uid, nonce, scope, &sha256(payload))
     };
 
     // 1. Unattested tools/list -> 9 baseline tools (progressive cloaking).
@@ -645,12 +649,14 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
 
     // 3. gyroid_gate_patch erases extreme advisory hints and populates BoundedNogoodSet.
     let unsafe_patch = "--- a/src/u.rs\n+++ b/src/u.rs\n@@ -1 +1 @@\n-fn x() {}\n+fn x() { unsafe { core::ptr::null::<u8>().read() }; }\n";
+    let default_policy =
+        gyroid_gate_policy_digest(&sha256(unsafe_patch.as_bytes()), false, false, 0b11).unwrap();
     let gate1 = send_crlf(&json!({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
         "params": {
-            "_meta": mint_meta(euid, 2, "gyroid_gate_patch", unsafe_patch.as_bytes()),
+            "_meta": mint_meta_digest(euid, 2, "gyroid_gate_patch", &default_policy),
             "name": "gyroid_gate_patch",
             "arguments": {
                 "patch": unsafe_patch,
@@ -670,7 +676,7 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
         "id": 4,
         "method": "tools/call",
         "params": {
-            "_meta": mint_meta(euid, 3, "gyroid_gate_patch", unsafe_patch.as_bytes()),
+            "_meta": mint_meta_digest(euid, 3, "gyroid_gate_patch", &default_policy),
             "name": "gyroid_gate_patch",
             "arguments": {"patch": unsafe_patch}
         }
@@ -743,6 +749,32 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
 
     drop(reader);
     drop(writer);
+
+    // M-01: A fresh reconnect on a second UnixStream MUST remain locked (-32043) and reject
+    // replayed tokens because replay/breaker state is listener-scoped per peer UID.
+    let reconn = UnixStream::connect(&sock).unwrap();
+    reconn
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut reconn_w = reconn.try_clone().unwrap();
+    let mut reconn_r = BufReader::new(reconn);
+    let reconn_req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "ping",
+        "params": {"_meta": meta()}
+    });
+    reconn_w
+        .write_all(format!("{reconn_req}\r\n").as_bytes())
+        .unwrap();
+    reconn_w.flush().unwrap();
+    let mut reconn_line = String::new();
+    reconn_r.read_line(&mut reconn_line).unwrap();
+    let reconn_resp: Value = serde_json::from_str(&reconn_line).unwrap();
+    assert_eq!(reconn_resp["error"]["code"], MCP_CAPABILITY_LOCKED);
+    drop(reconn_r);
+    drop(reconn_w);
+
     if child.kill().is_ok() {
         drop(child.wait());
     }
