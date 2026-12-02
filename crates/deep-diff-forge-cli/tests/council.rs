@@ -2850,8 +2850,8 @@ fn a_relative_path_entry_is_never_searched() {
     assert!(!marker.exists());
 }
 
-/// KI-022: a provider starts with the allow-listed environment only: the built-in names and
-/// prefixes, the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
+/// KI-022: a provider starts with the allow-listed environment only: the built-in exact names,
+/// the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
 /// secret-shaped variable of the controller. The job records the names (no value) and the CLI's
 /// version; a provider that fails is told which names it had and how to add one.
 #[test]
@@ -2954,24 +2954,42 @@ fn a_provider_gets_only_the_allow_listed_environment() {
     );
 }
 
-/// KI-022: each provider's own variables are a closed list per provider: `codex` gets `CODEX_*` and
-/// `OPENAI_*`, `claude` gets `ANTHROPIC_*` and `CLAUDE_CONFIG_DIR`. Neither gets the other's, and
-/// no provider gets a variable of a calling agent's own session (`CLAUDE_CODE_*`, `CLAUDE_PID`:
-/// its messaging token, socket or id). A name the operator lists reaches both.
+/// KI-022 (lane CN round 2, row 2): by default a reviewer gets the base list and its own
+/// provider's exact names (`codex`: `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`,
+/// `CODEX_HOME`; `claude`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+/// `CLAUDE_CONFIG_DIR`): no variable of a calling agent's session, none of the other provider and
+/// no other name with a provider's prefix. A name the operator lists reaches both. Messages name
+/// variables, never their values.
 #[test]
 fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
+    const CODEX: [&str; 4] = [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "OPENAI_BASE_URL",
+        "CODEX_HOME",
+    ];
+    const CLAUDE: [&str; 4] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CONFIG_DIR",
+    ];
+    const NEVER: [&str; 12] = [
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_TOOL_CALL_ID",
+        "CODEX_PERMISSION_PROFILE",
+        "CODEX_SANDBOX",
+        "CLAUDECODE",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_PID",
+        "CODEX_X",
+        "OPENAI_X",
+        "ANTHROPIC_X",
+    ];
     let f = Fixture::new();
     f.prepare();
-    let planted = [
-        ("CLAUDE_CODE_MESSAGING_TOKEN", "cn022-session-token-canary"),
-        ("CLAUDE_CODE_SESSION_ID", "cn022-session-id-canary"),
-        ("CLAUDE_PID", "1"),
-        ("ANTHROPIC_X", "cn022-anthropic-control"),
-        ("CLAUDE_CONFIG_DIR", "/cn022/claude-config"),
-        ("OPENAI_X", "cn022-openai-control"),
-        ("CODEX_X", "cn022-codex-control"),
-        ("DDF_CN_OPERATOR_NAME", "operator-control"),
-    ];
     let seen = |id: &str, program: &str| {
         let review = f
             .command(
@@ -2984,47 +3002,47 @@ fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
                 ],
                 "normal",
             )
-            .envs(planted)
+            .envs(
+                NEVER
+                    .iter()
+                    .chain(&CODEX)
+                    .chain(&CLAUDE)
+                    .map(|name| (name, format!("cn022-{name}"))),
+            )
+            .env("DDF_CN_OPERATOR_NAME", "operator-control")
             .env(
                 "DDF_COUNCIL_PROVIDER_ENV",
                 "DDF_FAKE_MODE, DDF_CN_OPERATOR_NAME",
             )
             .output()
             .unwrap();
-        assert_eq!(
-            review.status.code(),
-            Some(0),
-            "{id}: {}",
-            String::from_utf8_lossy(&review.stderr)
-        );
+        assert_eq!(review.status.code(), Some(0), "{id}");
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
             &fs::read(f.bin.join(format!("env-{program}.json"))).unwrap(),
         )
         .unwrap()
     };
-    let codex = seen("correctness-codex", "codex");
-    for name in codex.keys() {
-        assert!(
-            !name.starts_with("CLAUDE_") && !name.starts_with("ANTHROPIC_"),
-            "{name} reached codex: {codex:?}"
+    for (id, program, own, other) in [
+        ("correctness-codex", "codex", CODEX, CLAUDE),
+        ("security-claude", "claude", CLAUDE, CODEX),
+    ] {
+        let got = seen(id, program);
+        for name in NEVER.iter().chain(&other) {
+            assert!(!got.contains_key(*name), "{name} reached {program}");
+        }
+        for name in own {
+            assert_eq!(
+                got.get(name),
+                Some(&format!("cn022-{name}").into()),
+                "{name} did not reach {program}"
+            );
+        }
+        assert_eq!(
+            got.get("DDF_CN_OPERATOR_NAME"),
+            Some(&"operator-control".into()),
+            "the listed name did not reach {program}"
         );
     }
-    assert_eq!(codex["OPENAI_X"], "cn022-openai-control");
-    assert_eq!(codex["CODEX_X"], "cn022-codex-control");
-    assert_eq!(codex["DDF_CN_OPERATOR_NAME"], "operator-control");
-    let claude = seen("security-claude", "claude");
-    for name in claude.keys() {
-        assert!(
-            !name.starts_with("OPENAI_")
-                && !name.starts_with("CODEX_")
-                && !name.starts_with("CLAUDE_CODE_")
-                && name != "CLAUDE_PID",
-            "{name} reached claude: {claude:?}"
-        );
-    }
-    assert_eq!(claude["ANTHROPIC_X"], "cn022-anthropic-control");
-    assert_eq!(claude["CLAUDE_CONFIG_DIR"], "/cn022/claude-config");
-    assert_eq!(claude["DDF_CN_OPERATOR_NAME"], "operator-control");
 }
 
 /// Lane CN round 2, row 1: a provider starts, in its review and in its `--version` run, with

@@ -469,26 +469,49 @@ const PROVIDER_ENV: [&str; 26] = [
     "no_proxy",
     "all_proxy",
 ];
-/// Each provider's own variables, a closed list per provider: `codex` gets its vendor's prefixes,
-/// `claude` its vendor's prefix and one exact name. Neither gets the other's, nor any variable of a
-/// calling agent's own session (`CLAUDE_CODE_*`, `CLAUDE_PID`: a reviewer started from inside an
-/// agent session must not receive that session's messaging token, socket or id). Exact names, not
-/// a rule with exceptions; anything further is the operator's, by [`PROVIDER_ENV_VARIABLE`].
-const CODEX_ENV_PREFIXES: [&str; 2] = ["CODEX_", "OPENAI_"];
-const CLAUDE_ENV_PREFIXES: [&str; 1] = ["ANTHROPIC_"];
-const CLAUDE_ENV_NAMES: [&str; 1] = ["CLAUDE_CONFIG_DIR"];
+/// Each provider's own variables by default: exact names only, no prefix (lane CN round 2, row 2),
+/// each one a credential or configuration variable the installed CLI itself names. Verified on
+/// codex-cli 0.172.0 and Claude Code 2.1.333:
+/// - `OPENAI_API_KEY`, `CODEX_API_KEY`: codex's API-key authentication (its binary: "`OPENAI_API_KEY`
+///   `CODEX_API_KEY` API key auth is missing an API key", "run `codex login` or set
+///   `CODEX_API_KEY`");
+/// - `OPENAI_BASE_URL`: codex's HTTP client reads it (named in its binary beside its upstream
+///   request handling);
+/// - `CODEX_HOME`: codex's configuration and authentication directory (`codex exec --help`:
+///   "Do not load `$CODEX_HOME/config.toml`; auth still uses `CODEX_HOME`");
+/// - `ANTHROPIC_API_KEY`: `claude --help` ("Anthropic auth is strictly `ANTHROPIC_API_KEY` or
+///   apiKeyHelper");
+/// - `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`: credential and model-endpoint settings the
+///   claude binary names ("from `ANTHROPIC_AUTH_TOKEN`"; "credential or model settings … such as
+///   `ANTHROPIC_BASE_URL`");
+/// - `CLAUDE_CONFIG_DIR`: claude's configuration directory ("the Claude Code config directory
+///   (`$CLAUDE_CONFIG_DIR` or `~/.claude`)").
+///
+/// None names a session, a thread, a tool call, a sandbox state or a messaging channel, so no
+/// variable of a calling agent's session (`CODEX_SESSION_ID`, `CODEX_THREAD_ID`,
+/// `CLAUDE_CODE_*`, `CLAUDECODE`, …) reaches a reviewer by default, and neither provider gets the
+/// other's. Anything further is the operator's, by [`PROVIDER_ENV_VARIABLE`], to both.
+const CODEX_ENV: [&str; 4] = [
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "CODEX_HOME",
+];
+const CLAUDE_ENV: [&str; 4] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CONFIG_DIR",
+];
 /// The operator's closed list of further exact names a provider gets (comma or space separated);
-/// each is passed to both providers.
+/// each is passed to both providers, whatever it is.
 pub(crate) const PROVIDER_ENV_VARIABLE: &str = "DDF_COUNCIL_PROVIDER_ENV";
 /// The job record of what a provider was started with.
 const PROVIDER_RECORD: &str = "provider-environment.json";
 fn provider_passes(provider: Provider, name: &str, operator: &[String]) -> bool {
     let own = match provider {
-        Provider::Codex => CODEX_ENV_PREFIXES.iter().any(|p| name.starts_with(p)),
-        Provider::ClaudeCode => {
-            CLAUDE_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
-                || CLAUDE_ENV_NAMES.contains(&name)
-        }
+        Provider::Codex => CODEX_ENV.contains(&name),
+        Provider::ClaudeCode => CLAUDE_ENV.contains(&name),
     };
     own || PROVIDER_ENV.contains(&name) || operator.iter().any(|extra| extra == name)
 }
