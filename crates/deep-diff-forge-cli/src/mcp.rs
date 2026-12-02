@@ -935,9 +935,8 @@ fn view_tool(
         max_bytes,
         2,
         // Measured as the line writes it: the escape lengthens every hidden character, once in
-        // `structuredContent` and again in the text copy, which holds it escaped already. The
-        // daemon's `over_budget` mark is for its own budget, half of this one: it is not counted.
-        |value| emitted(&structured(unmarked(value))),
+        // `structuredContent` and again in the text copy, which holds it escaped already.
+        |value| emitted(&structured(value.clone())),
         |inner| {
             let mut arguments = arguments.clone();
             arguments.insert("max_bytes".into(), json!(inner));
@@ -946,25 +945,18 @@ fn view_tool(
     )
     .map_or_else(
         |error| error,
-        |value| {
+        |mut value| {
             // Marked when the whole result, both copies, is still over `max_bytes`: a page whose
-            // one item alone does not fit (register KI-276).
-            let mut value = unmarked(&value);
+            // one item alone does not fit (register KI-276). The daemon marks its page against
+            // the inner budget, half of `max_bytes`; a result within `max_bytes` holds two copies
+            // of the page, each at least the page's own size as the daemon measures it, so its
+            // page is never marked.
             if emitted(&structured(value.clone())) > max_bytes {
                 value["over_budget"] = json!(true);
             }
             structured(value)
         },
     )
-}
-
-/// A view page without the daemon's `over_budget` member.
-fn unmarked(value: &Value) -> Value {
-    let mut value = value.clone();
-    if let Some(members) = value.as_object_mut() {
-        members.remove("over_budget");
-    }
-    value
 }
 
 /// `review_patch`: the daemon's `diff.compute`, limited to `paths` if given, and returned in full
