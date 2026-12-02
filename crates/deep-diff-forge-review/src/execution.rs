@@ -1353,8 +1353,9 @@ fn refuse_another_image(directory: &Path, image_id: &str) -> Result<()> {
         }
         let earlier: Execution =
             storage::read_json(&receipt, storage::REPORT_CAP).map_err(|error| {
+                // The receipt's path on a line of its own, which the CLI prints whole (row 4).
                 ReviewFailure(format!(
-                    "gate image check refused: a receipt of this run could not be read ({}: {}); every gate of one run is compared with the image its earlier jobs ran",
+                    "gate image check refused: a receipt of this run could not be read (the line above); every gate of one run is compared with the image its earlier jobs ran\n{}: {}",
                     deep_diff_forge_core::display_safe(&receipt.display().to_string()),
                     error
                 ))

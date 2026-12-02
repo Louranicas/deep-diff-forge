@@ -2744,7 +2744,7 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
         ("stand_in_map", "the probe container's maps put its"),
         ("extra_mount", "/ddf-cn-hostile (ext4)"),
         ("device", "/dev/fuse (devtmpfs)"),
-        ("host_shm", "/dev/shm ("),
+        ("host_shm", "/dev/shm (tmpfs, on host device "),
         (
             "probe_fail",
             "the rootless probe container exited with status 125",
@@ -2812,8 +2812,9 @@ fn a_remote_podman_selector_refuses_the_gate_before_a_slot() {
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(4), "{key}: {stderr}");
+        // Lane CN closing, row 4: the remedy is where the CLI's cut keeps it.
         assert!(
-            stderr.contains("selects a remote Podman service"),
+            stderr.contains("council gates run only through a local Podman"),
             "{key}: {stderr}"
         );
         assert_eq!(
@@ -3266,7 +3267,8 @@ fn an_unreadable_receipt_is_named_by_the_image_check() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(4), "{stderr}");
     assert!(
-        stderr.contains("gate image check refused: a receipt of this run could not be read"),
+        stderr.contains("gate image check refused: a receipt of this run could not be read")
+            && stderr.contains("jobs/gate-tests/execution.json: "),
         "{stderr}"
     );
 }

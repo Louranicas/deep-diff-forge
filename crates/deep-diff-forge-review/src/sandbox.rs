@@ -68,7 +68,7 @@ fn refuse_remote_selectors(runtime: &[String], set: &[&str]) -> Result<()> {
     match selector {
         None => Ok(()),
         Some(selector) => Err(ReviewFailure(format!(
-            "gate sandbox refused: {} selects a remote Podman service; council gates run only through a local Podman (refused: CONTAINER_HOST, CONTAINER_CONNECTION, --remote, -r, --url, --connection, -c, podman-remote)",
+            "gate sandbox refused, council gates run only through a local Podman: {} selects a remote Podman service (refused: CONTAINER_HOST, CONTAINER_CONNECTION, --remote, -r, --url, --connection, -c, podman-remote)",
             deep_diff_forge_core::display_safe(&selector)
         ))),
     }
@@ -710,15 +710,29 @@ fn judge_mounts(probe: &str, host: &[String]) -> Result<serde_json::Value> {
             other.push(format!("{point} ({kind})"));
         }
     }
-    require(
-        other.is_empty(),
-        format!(
-            "gate sandbox refused: mounts neither the controller nor Podman makes: {}; look for volumes, mounts or devices in CONTAINERS_CONF*, ~/.config/containers/containers.conf, /etc/containers/containers.conf, mounts.conf; a mount of Podman's own not in the set measured on Podman 6.2.1 is to be reported",
-            deep_diff_forge_core::display_safe(&other.join(", "))
-        ),
-    )?;
+    if !other.is_empty() {
+        // The refusal's first line is short and fixed, within what the CLI shows of a refusal; the
+        // mount points follow it one per line (lane CN closing, row 4), which the CLI prints whole.
+        let mut lines = other
+            .iter()
+            .take(SHOWN_MOUNTS)
+            .map(|mount| deep_diff_forge_core::display_safe(mount).into_owned())
+            .collect::<Vec<_>>();
+        if other.len() > SHOWN_MOUNTS {
+            lines.push(format!("and {} more", other.len() - SHOWN_MOUNTS));
+        }
+        return Err(ReviewFailure(format!(
+            "{MOUNT_REFUSAL}\n{}",
+            lines.join("\n")
+        )));
+    }
     Ok(serde_json::json!(judged))
 }
+/// The mount refusal's first line (lane CN closing, row 4): what is refused and where to look, short
+/// enough for the CLI to show whole; the set Podman makes is named with its release in the documents.
+pub(crate) const MOUNT_REFUSAL: &str = "gate sandbox refused: mounts neither the controller nor Podman makes (the lines above); look in CONTAINERS_CONF*, containers.conf, mounts.conf, or report one of Podman's own";
+/// How many mount points a refusal names, the rest counted ("and N more").
+const SHOWN_MOUNTS: usize = 10;
 /// The lines of one file in the probe's output, by its `==> FILE <==` header; `None` without one.
 fn probe_section<'a>(probe: &'a str, file: &str) -> Option<Vec<&'a str>> {
     let header = format!("==> {file} <==");
@@ -1368,9 +1382,7 @@ mod tests {
         ] {
             let refused = judge_mounts(&probe(extra), &host).unwrap_err().to_string();
             assert!(
-                refused.contains(shown)
-                    && refused.contains("~/.config/containers/containers.conf")
-                    && refused.contains("is to be reported"),
+                refused.starts_with(super::MOUNT_REFUSAL) && refused.contains(shown),
                 "{shown}: {refused}"
             );
         }
@@ -1417,6 +1429,42 @@ mod tests {
                 .to_string()
                 .contains("the probe container's mountinfo could not be read")
         );
+    }
+
+    /// Lane CN closing, row 4: a short first line the CLI shows whole ("error: " and it within 200
+    /// bytes), then each mount point on a line of its own, at most ten, the rest counted.
+    #[test]
+    fn the_mount_refusal_names_each_point_on_a_line_of_its_own() {
+        use super::{MOUNT_REFUSAL, judge_mounts};
+        use std::fmt::Write as _;
+        let host = ["0:9", "0:31", "0:38", "0:92"].map(str::to_owned);
+        let probe = |extra: &str| format!("==> /proc/self/mountinfo <==\n{MOUNTINFO}{extra}");
+        assert!(MOUNT_REFUSAL.len() + "error: ".len() <= 200);
+        let foreign = |count: usize| {
+            let mut lines = String::new();
+            for i in 0..count {
+                let _ = writeln!(
+                    lines,
+                    "{} 2514 8:17 /h /ddf-cn-{i} ro - ext4 /dev/sdb1 rw",
+                    3000 + i
+                );
+            }
+            lines
+        };
+        let two = judge_mounts(&probe(&foreign(2)), &host)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            two.lines().collect::<Vec<_>>(),
+            [MOUNT_REFUSAL, "/ddf-cn-0 (ext4)", "/ddf-cn-1 (ext4)"]
+        );
+        let twelve = judge_mounts(&probe(&foreign(12)), &host)
+            .unwrap_err()
+            .to_string();
+        let lines = twelve.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 12, "{twelve}");
+        assert_eq!(lines[10], "/ddf-cn-9 (ext4)");
+        assert_eq!(lines[11], "and 2 more");
     }
 
     /// Lane CN closing, row 1: the probe and a gate are started with the same Podman arguments but

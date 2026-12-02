@@ -11,9 +11,23 @@ use deep_diff_forge_core::exit;
 use std::path::Path;
 
 /// Execute council CLI arguments, returning a machine-readable result and appropriate exit code.
+/// A refusal whose message has lines after its first (the mount points of a mount refusal, the path
+/// of an unreadable receipt) prints those lines on stderr, each shown safely, and refuses with its
+/// first line: the CLI shows only both ends of a long refusal (lane CN closing, row 4).
 /// # Errors
 /// Refuses unknown flags, invalid JSON, stale artifacts and execution without --execute.
 pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
+    dispatch_command(args).map_err(|ReviewFailure(message)| match message.split_once('\n') {
+        Some((first, details)) => {
+            for line in details.lines() {
+                eprintln!("  {}", deep_diff_forge_core::display_safe(line));
+            }
+            ReviewFailure(first.to_owned())
+        }
+        None => ReviewFailure(message),
+    })
+}
+fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
