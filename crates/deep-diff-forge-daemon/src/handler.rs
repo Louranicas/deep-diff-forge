@@ -989,7 +989,7 @@ const NOT_REPEATED: &str =
 /// the chosen view. Git runs with the acquisition crate's fixed argv and a 30 s limit; nothing
 /// is written by DDF (Git, for a working-tree selection, can refresh the timestamp cache of the
 /// repository's index, as a plain `git diff` does). A repository outside every allowed root is
-/// refused before Git runs.
+/// refused before Git reads content; Git finds it once, no higher than its root.
 fn review_change(
     params: &Value,
     allowed: &[std::path::PathBuf],
@@ -1041,7 +1041,7 @@ fn acquire_change(
     allowed: &[std::path::PathBuf],
     wording: Wording,
 ) -> Result<(deep_diff_forge_patch::SealedReview, Value), RpcError> {
-    use deep_diff_forge_patch::{GitSelection, acquire_git};
+    use deep_diff_forge_patch::GitSelection;
     let repo = std::path::PathBuf::from(str_param(params, "repo")?);
     if allowed.is_empty() {
         return Err(RpcError::invalid_params(
@@ -1068,8 +1068,16 @@ fn acquire_change(
         .flatten()
         .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
         .ok_or_else(|| refused(" does not resolve to a path under"))?;
-    let options = change_options(bool_param(params, "include_untracked")?);
-    refuse_foreign_git_dirs(&canonical, allowed, &options).map_err(|why| match why {
+    let mut options = change_options(bool_param(params, "include_untracked")?);
+    // Git looks for the repository no higher than the widest root that holds the path (lane C2
+    // of 0.11.2, C2.2): a repository above the roots was found, and refused with words that told
+    // a client a directory above the root is one.
+    options.env.extend(ceiling(&canonical, allowed).ok_or_else(|| {
+        RpcError::invalid_params(format!(
+            "repo {sent}: the directory above this server's root holds a `:`, which Git's ceiling list (GIT_CEILING_DIRECTORIES) cannot name, so Git's search for the repository cannot be stopped at the root; name a root whose parent directory has no `:`"
+        ))
+    })?);
+    let dirs = refuse_foreign_git_dirs(&canonical, allowed, &options).map_err(|why| match why {
         Foreign::Outside(what) => refused(&format!(": the repository's {what} is outside")),
         Foreign::Borrows => RpcError::invalid_params(
             "the repository borrows objects from another (objects/info/alternates), which this server does not read",
@@ -1082,6 +1090,9 @@ fn acquire_change(
             RpcError::invalid_params(format!(
                 "repo {sent}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"
             ))
+        }
+        Foreign::Inside(deep_diff_forge_patch::Indirection::Submodule) => {
+            RpcError::invalid_params(submodule_refusal(&sent))
         }
         Foreign::Inside(deep_diff_forge_patch::Indirection::Unlooked) => {
             RpcError::invalid_params(format!(
@@ -1100,28 +1111,20 @@ fn acquire_change(
     // acquisition is not started, so one request overruns its deadline by one stage at most
     // (C9), not two (production readiness 2026-11-04).
     crate::deadline::check()?;
-    let selection = match str_param(params, "selection")?.as_str() {
-        "staged" => GitSelection::Staged,
-        "working_tree" => GitSelection::WorkingTree,
-        "range" => GitSelection::parse_range(&str_param(params, "range")?)
-            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "selection must be staged, working_tree or range, not {}",
-                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
-            )));
-        }
-    };
-    let acquisition =
-        acquire_git(&canonical, &selection, &options).map_err(|e| acquire_error(e, wording))?;
-    crate::deadline::check()?;
-    // The repository is Git's top level, which can lie above the path asked for: a subdirectory
-    // of a larger repository would otherwise expose the whole outer repository's change.
-    let top =
-        std::fs::canonicalize(acquisition.root()).unwrap_or_else(|_| acquisition.root().into());
-    if !allowed.iter().any(|root| top.starts_with(root)) {
-        return Err(refused(": the repository's top level is outside"));
+    let selection = git_selection_param(params)?;
+    // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
+    // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
+    if selection == GitSelection::WorkingTree {
+        refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
+        crate::deadline::check()?;
     }
+    // Every Git command of the acquisition runs with the Git directory and the top level the
+    // check approved, and finds nothing again from the path asked for (lane C2 of 0.11.2, C2.2):
+    // the top level is the checked one, under a root.
+    let acquisition = deep_diff_forge_patch::acquire_checked(&dirs, &selection, &options)
+        .map_err(|e| acquire_error(e, wording))?;
+    crate::deadline::check()?;
+    let top = dirs.top;
     let captured = acquisition
         .diff()
         .capture()
@@ -1213,7 +1216,7 @@ fn refuse_foreign_git_dirs(
     repo: &std::path::Path,
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
-) -> Result<(), Foreign> {
+) -> Result<deep_diff_forge_patch::RepositoryDirs, Foreign> {
     let dirs =
         deep_diff_forge_patch::repository_dirs(repo, options).map_err(|_| Foreign::Undiscovered)?;
     for (what, dir) in [
@@ -1233,7 +1236,94 @@ fn refuse_foreign_git_dirs(
     if dirs.has_alternates {
         return Err(Foreign::Borrows);
     }
-    Ok(())
+    Ok(dirs)
+}
+
+/// The `selection` of a `review.change` request (and its `range`).
+fn git_selection_param(params: &Value) -> Result<deep_diff_forge_patch::GitSelection, RpcError> {
+    use deep_diff_forge_patch::GitSelection;
+    Ok(match str_param(params, "selection")?.as_str() {
+        "staged" => GitSelection::Staged,
+        "working_tree" => GitSelection::WorkingTree,
+        "range" => GitSelection::parse_range(&str_param(params, "range")?)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "selection must be staged, working_tree or range, not {}",
+                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
+            )));
+        }
+    })
+}
+
+/// Before a working-tree read: refused where a checked-out submodule's Git directory lies outside
+/// the roots, or the look at it does not pass ([`deep_diff_forge_patch::look_at_submodules`],
+/// lane C2 of 0.11.2, C2.8). `said`: the path as sent, and how Git's failures are worded.
+fn refuse_foreign_submodules(
+    dirs: &deep_diff_forge_patch::RepositoryDirs,
+    allowed: &[std::path::PathBuf],
+    options: &deep_diff_forge_patch::GitAcquireOptions,
+    (sent, wording): (&str, Wording),
+) -> Result<(), RpcError> {
+    let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
+    match deep_diff_forge_patch::look_at_submodules(dirs, options, &within)
+        .map_err(|e| acquire_error(e, wording))?
+    {
+        Ok(()) => Ok(()),
+        Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
+    }
+}
+
+/// What `review.change` says of a repository with a submodule whose Git directory it could not
+/// verify (lane C2 of 0.11.2, C2.8; review of part two, ruling 3 row 4): one fixed sentence that
+/// claims only what the look knows, naming only the path as sent.
+fn submodule_refusal(sent: &str) -> String {
+    format!(
+        "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review."
+    )
+}
+
+/// `GIT_CEILING_DIRECTORIES` for a request whose path `repo` lies under `allowed`: the directory
+/// above the widest root that holds it (Git looks in that root, not above it), then the ceiling
+/// the server was started with. `None` where that directory's path holds a `:`, which Git reads
+/// as a separator of the list (measured with Git 2.56.1: such an entry stops nothing); a root of
+/// `/` has nothing above it.
+fn ceiling(
+    repo: &std::path::Path,
+    allowed: &[std::path::PathBuf],
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let widest = allowed
+        .iter()
+        .filter(|root| repo.starts_with(root))
+        .min_by_key(|root| root.components().count())?;
+    let mut list = std::ffi::OsString::new();
+    if let Some(above) = widest.parent() {
+        if above.as_os_str().as_bytes().contains(&b':') {
+            return None;
+        }
+        list.push(above.as_os_str());
+    }
+    if let Some(inherited) = callers_ceiling().filter(|inherited| !inherited.is_empty()) {
+        if !list.is_empty() {
+            list.push(":");
+        }
+        list.push(inherited);
+    }
+    Some(if list.is_empty() {
+        Vec::new()
+    } else {
+        vec![(std::ffi::OsString::from("GIT_CEILING_DIRECTORIES"), list)]
+    })
+}
+
+/// The `GIT_CEILING_DIRECTORIES` the server was started with: a user's ceiling stays one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Git-ceiling door: the server's own ceiling is kept after the root's"
+)]
+fn callers_ceiling() -> Option<std::ffi::OsString> {
+    std::env::var_os("GIT_CEILING_DIRECTORIES")
 }
 
 /// The acquisition options of `review.change`: the shorter Git time limit, and untracked files
