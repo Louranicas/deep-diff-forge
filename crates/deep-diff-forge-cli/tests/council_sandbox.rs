@@ -745,6 +745,30 @@ fn hostile_mount_probes(home: &str, uid: u32, image_id: &str) {
             "[containers]\ndevices = [\"/dev/null:/dev/ddf-cn-null:rwm\"]\n".to_owned(),
             "/dev/ddf-cn-null",
         ),
+        // Lane CN closing, row 2: a host instance where Podman mounts its own matches by point,
+        // type and root, and is refused for its host device (the Claude reviewer's input first).
+        (
+            "host-shm",
+            "[containers]\nvolumes = [\"/dev/shm:/dev/shm:ro\"]\n".to_owned(),
+            "/dev/shm (",
+        ),
+        (
+            "host-tmp",
+            "[containers]\nvolumes = [\"/tmp:/tmp:ro\"]\n".to_owned(),
+            "/tmp (",
+        ),
+        (
+            "host-sys",
+            "[containers]\nvolumes = [\"/sys:/sys:ro\"]\n".to_owned(),
+            "/sys (",
+        ),
+        // A host /run hides /run/podman-init, so the probe itself does not start (measured on
+        // Podman 6.2.1: exit 127): refused before a slot, in those words.
+        (
+            "host-run",
+            "[containers]\nvolumes = [\"/run:/run:ro\"]\n".to_owned(),
+            "the rootless probe container exited with status",
+        ),
     ];
     let run = root.join("run");
     prepare(&request, &run);
@@ -787,7 +811,8 @@ fn hostile_mount_probes(home: &str, uid: u32, image_id: &str) {
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert_eq!(refused.status.code(), Some(4), "{key}: {stderr}");
         assert!(
-            stderr.contains("mounts neither the controller nor Podman makes")
+            (stderr.contains("mounts neither the controller nor Podman makes")
+                || key == "host-run")
                 && stderr.contains(point),
             "{key}: {stderr}"
         );

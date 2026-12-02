@@ -280,7 +280,10 @@ impl Sandbox {
         let mut record = judge_rootless(uid, gid, info.as_deref(), probe.as_deref())?;
         // The probe carries what a gate container carries but the controller's own volumes, so a
         // mount the operator's configuration adds shows in it (KI-307).
-        record["probe_mounts"] = judge_mounts(probe.as_deref().unwrap_or_default())?;
+        let own = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|_| unreadable("the controller's own mount table (/proc/self/mountinfo)"))?;
+        record["probe_mounts"] =
+            judge_mounts(probe.as_deref().unwrap_or_default(), &devices(&own))?;
         Ok(record)
     }
     /// Remove a container that may outlive its killed client, then prove it is gone: `container exists`
@@ -525,7 +528,70 @@ const PODMAN_MOUNTS: [(&str, &str, Root); 39] = [
 /// Judge the probe's `/proc/self/mountinfo` (KI-307): every mount point is one Podman itself makes
 /// ([`PODMAN_MOUNTS`]: point, type and source root), each at most once. Returns the judged list
 /// (`<point> <type>`), or a refusal naming the other mount points (escaped).
-fn judge_mounts(probe: &str) -> Result<serde_json::Value> {
+/// The devices (`major:minor`) of a mount table: a probe mount on one of the controller's is backed
+/// by the host.
+fn devices(mountinfo: &str) -> Vec<String> {
+    mountinfo
+        .lines()
+        .filter_map(|line| line.split(' ').nth(2))
+        .map(str::to_owned)
+        .collect()
+}
+/// The mounts Podman itself backs from the host, the only host-backed mounts a probe may hold
+/// (lane CN closing, row 2), each with why it is on a host device; measured on Podman 6.2.1
+/// (Fedora 45: storage on btrfs, the run root on the user's tmpfs). Their point, type and
+/// source root are judged by [`PODMAN_MOUNTS`] first.
+const PODMAN_HOST_BACKED: [(&str, &str); 18] = [
+    (
+        "/etc/passwd",
+        "the container's own file in Podman's storage",
+    ),
+    ("/etc/group", "the container's own file in Podman's storage"),
+    (
+        "/etc/hostname",
+        "the container's own file in Podman's run root",
+    ),
+    (
+        "/etc/hosts",
+        "the container's own file in Podman's run root",
+    ),
+    (
+        "/run/.containerenv",
+        "the container's own file in Podman's run root",
+    ),
+    (
+        "/run/secrets",
+        "the container's own directory in Podman's run root",
+    ),
+    (
+        "/dev/null",
+        "a device node bound from the host's devtmpfs (rootless cannot make one)",
+    ),
+    ("/dev/zero", "a device node bound from the host's devtmpfs"),
+    ("/dev/full", "a device node bound from the host's devtmpfs"),
+    ("/dev/tty", "a device node bound from the host's devtmpfs"),
+    (
+        "/dev/random",
+        "a device node bound from the host's devtmpfs",
+    ),
+    (
+        "/dev/urandom",
+        "a device node bound from the host's devtmpfs",
+    ),
+    ("/proc/kcore", "masked by the host's /dev/null"),
+    ("/proc/keys", "masked by the host's /dev/null"),
+    ("/proc/latency_stats", "masked by the host's /dev/null"),
+    ("/proc/timer_list", "masked by the host's /dev/null"),
+    ("/proc/interrupts", "masked by the host's /dev/null"),
+    (
+        "/sys/fs/cgroup",
+        "cgroup2 has one superblock for the whole system",
+    ),
+];
+/// The source a known mount must name where Podman's own differs from what a host bind shows
+/// (lane CN closing, row 2): Podman's own `/dev/shm` is `shm`, a host tmpfs `tmpfs`.
+const PODMAN_SOURCES: [(&str, &str); 1] = [("/dev/shm", "shm")];
+fn judge_mounts(probe: &str, host: &[String]) -> Result<serde_json::Value> {
     let lines = probe_section(probe, "/proc/self/mountinfo")
         .filter(|lines| !lines.is_empty())
         .ok_or_else(|| unreadable("the probe container's mountinfo"))?;
@@ -534,14 +600,17 @@ fn judge_mounts(probe: &str) -> Result<serde_json::Value> {
     for line in lines {
         let fields = line.split(' ').collect::<Vec<_>>();
         let separator = fields.iter().position(|field| *field == "-");
-        let (Some(root), Some(point), Some(kind)) = (
+        let (Some(device), Some(root), Some(point), Some(kind), Some(source)) = (
+            fields.get(2),
             fields.get(3),
             fields.get(4),
             separator.and_then(|at| fields.get(at + 1)),
+            separator.and_then(|at| fields.get(at + 2)),
         ) else {
             other.push(line.to_owned());
             continue;
         };
+        // Rule 1: a mount Podman itself makes, by point, type and source root (and source).
         let known = PODMAN_MOUNTS.iter().any(|(known, known_kind, known_root)| {
             known == point
                 && (known_kind.is_empty() || known_kind == kind)
@@ -549,9 +618,17 @@ fn judge_mounts(probe: &str) -> Result<serde_json::Value> {
                     Root::Is(exact) => root == exact,
                     Root::EndsWith(end) => root.ends_with(end),
                 }
-        });
+        }) && PODMAN_SOURCES
+            .iter()
+            .all(|(at, named)| at != point || named == source);
+        // Rule 2: on a device of the controller's own mount table, only what Podman itself
+        // backs from the host.
+        let host_backed = host.iter().any(|own| own == device);
+        let backed_by_podman = PODMAN_HOST_BACKED.iter().any(|(at, _)| at == point);
         let entry = format!("{point} {kind}");
-        if known && !judged.contains(&entry) {
+        if host_backed && !backed_by_podman {
+            other.push(format!("{point} ({kind}, on host device {device})"));
+        } else if known && !judged.contains(&entry) {
             judged.push(entry);
         } else {
             other.push(format!("{point} ({kind})"));
@@ -1175,8 +1252,11 @@ mod tests {
     #[test]
     fn mounts_podman_does_not_make_are_refused() {
         use super::judge_mounts;
+        // The host's devices as the measurement showed them: devtmpfs, cgroup2, the storage's
+        // btrfs, the run root's tmpfs, the host's /dev/shm and a host sysfs.
+        let host = ["0:9", "0:31", "0:38", "0:92", "0:28", "0:22"].map(str::to_owned);
         let probe = |extra: &str| format!("==> /proc/self/mountinfo <==\n{MOUNTINFO}{extra}");
-        let judged = judge_mounts(&probe("")).unwrap();
+        let judged = judge_mounts(&probe(""), &host).unwrap();
         assert_eq!(judged.as_array().unwrap().len(), 39);
         assert!(
             judged
@@ -1210,7 +1290,7 @@ mod tests {
                 "/etc/hostname (tmpfs)",
             ),
         ] {
-            let refused = judge_mounts(&probe(extra)).unwrap_err().to_string();
+            let refused = judge_mounts(&probe(extra), &host).unwrap_err().to_string();
             assert!(
                 refused.contains(shown)
                     && refused.contains("~/.config/containers/containers.conf")
@@ -1218,8 +1298,45 @@ mod tests {
                 "{shown}: {refused}"
             );
         }
+        // Lane CN closing, row 2: a host instance where Podman mounts its own (the reviewer's
+        // `/dev/shm` volume; a host tmpfs at `/tmp` or `/run`; a host sysfs at `/sys`) matches by
+        // point, type and root, and is refused for its host device; `/dev/shm` also by source.
+        for (own, host_instance, shown) in [
+            (
+                "0:163 / /dev/shm ro - tmpfs shm rw",
+                "0:28 / /dev/shm ro - tmpfs tmpfs rw",
+                "/dev/shm (tmpfs, on host device 0:28)",
+            ),
+            (
+                "0:168 / /run ro - tmpfs tmpfs rw",
+                "0:28 / /run ro - tmpfs tmpfs rw",
+                "/run (tmpfs, on host device 0:28)",
+            ),
+            (
+                "0:169 / /tmp ro - tmpfs tmpfs rw",
+                "0:28 / /tmp ro - tmpfs tmpfs rw",
+                "/tmp (tmpfs, on host device 0:28)",
+            ),
+            (
+                "0:172 / /sys ro - sysfs sysfs rw",
+                "0:22 / /sys ro - sysfs sysfs rw",
+                "/sys (sysfs, on host device 0:22)",
+            ),
+            (
+                "0:163 / /dev/shm ro - tmpfs shm rw",
+                "0:163 / /dev/shm ro - tmpfs tmpfs rw",
+                "/dev/shm (tmpfs)",
+            ),
+        ] {
+            let table = format!(
+                "==> /proc/self/mountinfo <==\n{}",
+                MOUNTINFO.replace(own, host_instance)
+            );
+            let refused = judge_mounts(&table, &host).unwrap_err().to_string();
+            assert!(refused.contains(shown), "{shown}: {refused}");
+        }
         assert!(
-            judge_mounts("==> /proc/self/status <==\n")
+            judge_mounts("==> /proc/self/status <==\n", &host)
                 .unwrap_err()
                 .to_string()
                 .contains("the probe container's mountinfo could not be read")
