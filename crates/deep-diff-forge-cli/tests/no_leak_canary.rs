@@ -592,6 +592,24 @@ fn loose_objects(objects: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
     found
 }
 
+/// Set the modification time of every loose object under `objects` to `when`. Git keeps loose
+/// objects read-only; the time of one is set through a writable handle, so the mode is opened for
+/// that moment.
+fn force_times(objects: &Path, when: std::time::SystemTime) {
+    for (object, _) in loose_objects(objects) {
+        let mode = std::fs::metadata(&object).unwrap().permissions();
+        std::fs::set_permissions(&object, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&object)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        std::fs::set_permissions(&object, mode).unwrap();
+    }
+}
+
 /// Stated limit L6a (`SECURITY.md`, threat table row 6), held as a limit test beside the canary.
 /// In the SD-1 layout the hooks' Git follows the links, so the outside repository's history is
 /// the project's to the hooks: a session's start and its stop name the outside `HEAD` by its
@@ -612,20 +630,14 @@ fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
     let short = &head[..7];
     let objects = top.join("outside/sd1/.git/objects");
     let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-    for (object, _) in loose_objects(&objects) {
-        // (Git keeps loose objects read-only; the time of one is set through a writable handle
-        // of its directory's entry, so the mode is opened for that moment)
-        let mode = std::fs::metadata(&object).unwrap().permissions();
-        std::fs::set_permissions(&object, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-            .unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&object)
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
-        std::fs::set_permissions(&object, mode).unwrap();
-    }
+    force_times(&objects, long_ago);
+    // (the objects that exist before the hooks run, by path: a refreshed time is looked for on
+    // these only, and no other may appear; review of the lane's round 2, T14-H1-R2-L1 and
+    // T14-CL-R2-L1)
+    let before: std::collections::BTreeSet<PathBuf> = loose_objects(&objects)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
     let dir = top.join("hooks");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -657,13 +669,22 @@ fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
         policy.contains(OUTSIDE_POLICY),
         "the limit no longer holds: the judge was not given the outside commit's policy: {policy}"
     );
-    let refreshed = loose_objects(&objects)
-        .into_iter()
-        .filter(|(_, modified)| *modified > long_ago)
+    let after = loose_objects(&objects);
+    let refreshed = after
+        .iter()
+        .filter(|(path, modified)| before.contains(path) && *modified > long_ago)
         .count();
     assert!(
         refreshed > 0,
-        "the limit no longer holds: no existing object of the outside store had its time refreshed"
+        "the limit no longer holds: no existing object's time was refreshed in the outside store"
+    );
+    assert_eq!(
+        after
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<std::collections::BTreeSet<_>>(),
+        before,
+        "the hooks wrote a new object into the outside store"
     );
     assert!(
         at.starts_with(member.root.join(".git/deep-diff-forge"))
