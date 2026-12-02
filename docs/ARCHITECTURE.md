@@ -303,7 +303,9 @@ flowchart LR
      control slots (for `daemon.health`, `daemon.status`, `daemon.metrics`, and `daemon.shutdown`),
      bounds buffering with `MAX_READ_BYTES = 160 MiB` and `MAX_IN_FLIGHT_BYTES = 128 MiB` FIFO
      admission (`30 s` wait), retains at most 64 LRU sessions and limits accounted session data
-     to 128 MiB. The accounting excludes binary patch bodies. It keeps no cache
+     to 128 MiB (the parsed patch payload, binary bodies included since 0.11.2), parses a request
+     line only within its parse estimate (8 times its length plus 16 MiB, at most 256 MiB), and
+     serves connections beyond every slot from one overflow thread. It keeps no cache
      (`cache_entries: 0`, decision D-03) and exposes JSON and Prometheus metrics
      (`exposition.rs`).
    - `deep-diff-forge rpc` calls the same in-process `handler::dispatch`. The dual-era stdio MCP

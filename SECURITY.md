@@ -391,9 +391,9 @@ flowchart LR
         Sock["socket: mode 0600"]
     end
     subgraph daemon[deep-diff-forge daemon start]
-        Accept["accept loop: 8 data connection workers and 2 control slots"]
-        Read["read one line: 80 MiB cap, 30 s absolute deadline"]
-        Engine["one shared Engine: requests run in parallel, 128 MiB of request bytes in flight, FIFO"]
+        Accept["accept loop: 8 data connection workers and 2 control slots; beyond them one overflow thread"]
+        Read["read one line: 80 MiB cap, 30 s absolute deadline; data lines screened before full parsing"]
+        Engine["one shared Engine: requests run in parallel, 128 MiB of request weight in flight (line or parsed form), FIFO among data requests"]
         Cap["response over 80 MiB becomes RESOURCE_EXHAUSTED (8)"]
     end
     CLI --> Dir --> Sock --> Accept --> Read --> Engine --> Cap
@@ -409,7 +409,8 @@ flowchart LR
   (since 0.10.0; until 0.11.1 the limit was Linux's 107 on every system), and fails `deploy
   doctor`'s `socket` check.
 - Explicit `--socket PATH` locations require an owner-private parent. A missing
-  parent is created at `0700`; an existing parent is validated and never
+  parent is created at `0700` and secured through a handle opened without following a link (the
+  handle check establishes the opened directory's owner and mode), never chmodded by path; a umask that takes the owner's read permission away leaves a directory that cannot be opened, and the start is refused, exit 6 (since 0.11.2; 0.11.1 chmodded the new parent by path). If the new leaf cannot be opened for owner read, startup reports how to supply a private parent. Cleanup attempts to remove empty directories at the paths created during this start. Failure while creating an ancestor can instead report the operating-system error. An existing parent is validated and never
   chmodded, so a `0755` parent is refused. Symlinks, wrong-owner directories,
   permissive directories and inode swaps fail closed. Shutdown removes only the
   socket inode that server created (`cleanup_owned_socket`).
@@ -449,29 +450,44 @@ flowchart LR
   control slots (`CONTROL_CONNECTIONS`) take one request each, of at most 4 KiB read within
   5 s, and answer only `daemon.health`, `daemon.status`, `daemon.metrics` and
   `daemon.shutdown` (anything else is refused `RESOURCE_EXHAUSTED`). A connection beyond those
-  has 250 ms (`FULL_READ_TIMEOUT`) to send `daemon.shutdown`, which the accept loop answers
-  itself, so `daemon stop` answers within a second with every slot held by idle clients (since
-  0.10.0; before, the stop was closed unanswered until a control slot's client timed out after
-  5 s). Anything else beyond the slots is closed with no response; the CLI reports that as no
-  answer (exit 6), not as no daemon. A connection keeps its data slot for as long as it sends a
-  whole line within each line's deadline, so one client with eight connections can hold every
-  data slot without end (measured: eight connections asking `daemon.health` every 10 s kept a
-  ninth connection's `diff.compute` refused at its connection limit for 40 s). SIGTERM and SIGINT stop the daemon as `daemon stop` does. Workers share one
+  goes to one overflow thread, which reads every such connection without blocking (`FULL_READ_TIMEOUT` is its 250 ms) and answers a `daemon.shutdown` it has read (since 0.11.2; before, the
+  accept loop read each in turn, so a stop behind 12 silent connections took 3.07 s and arrivals
+  could hold it off without end; before 0.10.0 the stop was closed unanswered until a control
+  slot's client timed out after 5 s). Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. At most 16 connections wait in each stage. If an overflow stage fills, it can discard its own oldest connection, including a partly sent stop. The client must retry that stop. Anything else beyond the slots is closed with no response; the CLI reports
+  that as no answer (exit 6), not as no daemon. A client of the daemon's own account can hold
+  every data slot for as long as it keeps sending requests; the control slots still answer
+  daemon.health, daemon.status, daemon.metrics and daemon.shutdown, and beyond them a stop is eligible for a reply. The account is the boundary (L8a). The slot counts are constants of the build
+  (`MAX_CONNECTIONS`, `CONTROL_CONNECTIONS`); no flag or variable sets them (measured: eight
+  connections asking `daemon.health` every 10 s kept a ninth connection's `diff.compute` refused
+  at its connection limit for 40 s; held by
+  `stated_limit_l8a_a_client_that_keeps_sending_holds_every_data_slot`). SIGTERM and SIGINT stop the daemon as `daemon stop` does. Workers share one
   engine and their requests run in parallel. Only the session table is locked, and
-  only for bookkeeping; parsing, ranking and Git run outside it. The request bytes
-  in flight are capped at 128 MiB (`MAX_IN_FLIGHT_BYTES`, `admission.rs`), first
-  come, first served; a `review.change` weighs the 64 MiB patch budget, and a
-  request heavier than the cap runs alone. A request that waits 30 s for its
-  turn is answered `RESOURCE_EXHAUSTED` and gives up its place. The budgets count a line's
-  bytes; the line is parsed into JSON values, and its `params` copied, outside every memory
-  bound, so a line can take many times its size while it is parsed (measured: a 20 MiB line of
-  numbers raised the daemon's peak memory by 659 MiB, 33 times the line; the in-flight count
-  showed the 20 MiB).
+  only for bookkeeping; parsing, ranking and Git run outside it. Data requests are screened before full parsing. Reserved and overflow connections first classify a frame of at most 4,096 bytes, including its newline. A data request line is parsed only when a linear scan (`json_bound.rs`) estimates what its parse allocates (the value storage and
+  the parser's escape buffer, for a parse that succeeds) at most 8 times its length plus 16 MiB
+  and at most 256 MiB; a denser line is refused unparsed with `INVALID_REQUEST` (-32600), with
+  the request's top-level `id` when a linear read finds it, and its connection stays open (since
+  0.11.2; before, every line was parsed whole and its `params` copied, outside every bound: a
+  79 MiB line of `[0,0,…]` reached 2.67 GB, and a 20 MiB line of numbers 659 MiB with the
+  in-flight count at 20 MiB). Computed from those limits, not measured: before admission a
+  request holds its line and at most 256 MiB of parsed form (336 MiB with an 80 MiB line). A patch in JSON (its newlines escaped) counts three times its length in the estimate, so beside a patch of P bytes the other members of a request get at most 256 MiB − 3 × P of parsed form (16 MiB when the patch fills the 80 MiB line). All members and the estimated escape scratch share the whole-line parse budget. The measured 83,533,757-byte findings request had an estimated cost of 270,251,246 bytes and exceeded the 268,435,456-byte limit.
+  The request weights in flight are capped at 128 MiB (`MAX_IN_FLIGHT_BYTES`, `admission.rs`),
+  first come, first served among data requests: a request weighs the larger of its line and its
+  parsed form, a `review.change` at least the 64 MiB patch budget, and a request heavier than the
+  cap runs alone; requests waiting for admission hold their line and parsed form. A request that
+  waits 30 s for its turn is answered `RESOURCE_EXHAUSTED` and gives up its place. The four
+  control requests skip the data admission queue (a line of at most 4 KiB, measured without its
+  newline); they still need a connection: a data slot, one of the two control slots (whose
+  reader takes a frame of at most 4,096 bytes with its newline and classifies it by a parse
+  before the scan), or beyond them the overflow thread, which answers only a stop (since 0.11.2;
+  before, they waited behind the data requests: 4.4 s measured).
 - Request lines being read and answered are capped across connections at 160 MiB
   (`MAX_READ_BYTES`, `admission.rs`, since 2026-11-03). Before, eight connections
-  could each hold an 80 MiB line, and parse it, outside the in-flight budget. A
+  could each hold an 80 MiB line, and parse it, outside the in-flight budget. With the parse
+  limit, the lines being read (160 MiB) and their parsed forms hold at most about 1.55 GiB across
+  connections before admission (computed; 1.30 GiB measured with eight 19 MiB lines). A
   line over the shared budget is answered `RESOURCE_EXHAUSTED` and its connection
-  closed. Disconnecting does not cancel dispatch. On a data connection the daemon sets a
+  closed. Disconnecting does not cancel dispatch (a stated limit, L8a, held by
+  `stated_limit_l8a_a_disconnect_does_not_cancel_work`). On a data connection the daemon sets a
   30-second execution deadline before processing the request. Dispatch checks it between stages,
   so a stage already running can finish later. The admission permit is released when dispatch
   returns. The connection worker still has to finish handling the response. Control-slot
@@ -479,15 +495,20 @@ flowchart LR
   right after sending took 1.5 to 2.1 s of the daemon's CPU after the close, in two runs.)
 - Sessions are LRU-bounded to 64 (`MAX_SESSIONS`) and their aggregate retained
   payload is capped at 128 MiB (`MAX_RETAINED_SESSION_BYTES`, `handler.rs`). The retained size
-  counts a session's text, not the body of a binary patch, so sessions of binary patches hold
-  more than the cap says (measured: three sessions of a 2.5 MB binary patch counted 3,372 bytes;
-  a text patch of the same size counted 5.6 MB). Sessions belong to the account, not to a
-  connection: any client reads or closes a session another opened by its id (`s1`, `s2`, …),
-  and 64 successful opens by one client can evict every session other clients hold and have
-  not used since (eviction is by last use; measured).
+  is the parsed patch payload a session holds, as `retained.rs` estimates it, every field of the
+  model counted (since 0.11.2; before, a binary body and a hunk's heading were left out, and 64
+  sessions of a 66.9 MB binary patch held 6.3 GB). Not counted: a session's id and table entry
+  (at most 64), the allocator's overhead, and a reader still holding a session the table has
+  evicted; an empty patch's session reports 0. For 64 successive opens of this 66,932,430-byte fixture, VmRSS after the last reply was 190,192 KiB on `be05fa5f` and 226,860 KiB on `8838f448`. The maximum post-reply sample across the runs was 473,004 KiB. Process VmHWM reached 668,008 and 574,044 KiB, respectively. These measurements do not bound other runs. Sessions belong to the daemon's account, not to a connection: any client of the account
+  can read or close a session by its id (s1, s2, …), and one client's 64 opens or 128 MiB of
+  sessions evict the least recently used sessions of every client (L8a; held by
+  `stated_limit_l8a_sessions_are_the_accounts_not_a_connections`). These bounds are constants of
+  the build (`MAX_SESSIONS`, `MAX_RETAINED_SESSION_BYTES`); no flag or variable sets them.
 - A dispatch panic is caught per request. A panic while the session table was
   held empties the table and clears its poison on the next use; any other panic
-  leaves every session in place. Later requests are served as before.
+  leaves every session in place. Later requests are served as before. With `--log-format json`
+  a panic is logged as one JSON line (event `panic`), since 0.11.2; before, Rust's text panic
+  message went to the JSON log.
 
 ### Review council gate sandbox
 
