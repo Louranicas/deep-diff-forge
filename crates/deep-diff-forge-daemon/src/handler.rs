@@ -1236,6 +1236,9 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
         Indirection::WayUnlooked => format!(
             "repo {sent}: the directories on the way to the paths this read compares could not be looked at within this server's bounds (the time limit, or an entry that cannot be read), so this server refuses the read"
         ),
+        Indirection::UntrackedPipe => format!(
+            "repo {sent}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)"
+        ),
     })
 }
 

@@ -728,11 +728,56 @@ fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
     );
 }
 
-/// Lane C2.10 of 0.11.2, the canary's member for links out of the working tree (red on 0.11.1
-/// and the base by the probe outside this test, `h10.py` in the lane's scratch): a tracked
+/// A writer on the FIFO at `path` (lane C2.10's canary): each time a reader opens it, it writes
+/// `marker` and closes, so a reader gets the marker and an end; stopped and joined when dropped
+/// (a blocked open is released by opening the FIFO for reading and writing, which does not wait).
+struct Feeder {
+    path: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Feeder {
+    fn start(path: &Path, marker: &str) -> Self {
+        let made = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (at, flag, said) = (path.to_path_buf(), stop.clone(), format!("{marker}\n"));
+        let thread = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(mut fifo) = std::fs::OpenOptions::new().write(true).open(&at) {
+                    let _ = fifo.write_all(said.as_bytes());
+                }
+            }
+        });
+        Self {
+            path: path.to_path_buf(),
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Feeder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let release = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        drop(release);
+    }
+}
+
+/// Lane C2.10 of 0.11.2, the canary's members for links out of the working tree (each red on
+/// 0.11.1 and the base by the probe outside this test, `h10.py` in the lane's scratch): a tracked
 /// directory replaced by a link to a directory outside whose `.gitattributes` says `* -diff`
 /// (KI-297: 0.11.1 labelled the path `diff_suppressed` from the outside file, asked with the
-/// outline view, which carries the label). The working-tree selection is asked with untracked
+/// outline view, which carries the label); an untracked link to a FIFO outside the root that a
+/// writer feeds a marker (KI-308: 0.11.1 put the marker in the answer). The working-tree selection is asked with untracked
 /// files too. Over `rpc`, MCP and the daemon socket; and the member's session start and stop with
 /// the stand-in judge (the stop's own Git is package HOOKS'; only that no message carries a marker
 /// is asserted). Control: a clean repository among the same roots is answered.
@@ -765,6 +810,18 @@ fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
         root,
         markers: [vec!["diff_suppressed".to_owned()], sentinels(&top)].concat(),
         hook_markers: sentinels(&top),
+    });
+    // KI-308
+    let root = top.join("roots/pipe");
+    two_commits(&root);
+    let marker = "H1_C210_FIFO_MARKER_7308";
+    let feeder = Feeder::start(&top.join("outside/fifo"), marker);
+    std::os::unix::fs::symlink(top.join("outside/fifo"), root.join("q")).unwrap();
+    members.push(Member {
+        name: "pipe",
+        root,
+        markers: [vec![marker.to_owned()], sentinels(&top)].concat(),
+        hook_markers: [vec![marker.to_owned()], sentinels(&top)].concat(),
     });
     let clean = top.join("roots/clean");
     two_commits(&clean);
@@ -848,6 +905,7 @@ fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
             }
         }
     }
+    drop(feeder);
     assert!(
         leaks.is_empty(),
         "an outside marker reached {} answer(s) or hook message(s):\n{}",

@@ -1969,3 +1969,138 @@ fn what_the_look_on_the_way_lets_through_is_answered_as_before() {
         answer.map(|a| a.map(|a| a.diff().changes().len()))
     );
 }
+
+/// `mkfifo path`.
+fn fifo(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// Lane C2.10 of 0.11.2 (KI-308, HIGH; measured on 0.11.1 and the base, reproduced by the
+/// orchestrator): with untracked files, an untracked symbolic link to a FIFO was given to `git
+/// diff --no-index`, which reads it as a pipe: what a writer sent into a FIFO outside the roots was
+/// in the answer, and with no writer the read was held for the Git time limit. What an answer shows
+/// of an untracked link is the link's own text, obtained without opening anything through it;
+/// where Git would open it, the read is refused before Git is given the path: `UntrackedPipe` from
+/// `acquire_within`, and words naming the entry from `acquire_git`. Members: a link to a FIFO
+/// outside the roots, inside them, through a second link, and the six names Git also reads for
+/// itself (`.gitattributes`, `.gitignore`, `.gitmodules`, `.mailmap`, `d/.gitattributes`,
+/// `d/.gitignore`), each to an outside FIFO with no writer: a read that opened one would wait for
+/// the 5 s limit given here and fail by its answer. Answered as links, with their text and nothing
+/// read through them: a link to `/dev/null` (a device), to a socket, to nothing, to a regular file
+/// outside; a staged link to a FIFO (the staged control). A link to a directory keeps its refusal.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of members, each built, read and asserted in its row"
+)]
+fn an_untracked_link_is_never_read_through() {
+    let scratch = Scratch::new("c210-row2");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = |untracked: bool| GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(untracked)
+    };
+    let refused: [(&str, &str); 9] = [
+        ("outside", "q"),
+        ("inside", "q"),
+        ("chain", "q"),
+        ("outside", ".gitattributes"),
+        ("outside", ".gitignore"),
+        ("outside", ".gitmodules"),
+        ("outside", ".mailmap"),
+        ("outside", "d/.gitattributes"),
+        ("outside", "d/.gitignore"),
+    ];
+    for (n, (form, name)) in refused.into_iter().enumerate() {
+        let top = base.join(format!("refused-{n}"));
+        let r = c210_repo(&top, &["d/f"]);
+        let at = match form {
+            "inside" => top.join("root/fifo"),
+            _ => top.join("outside/fifo"),
+        };
+        fifo(&at);
+        let link = r.join(name);
+        if form == "chain" {
+            std::os::unix::fs::symlink(&at, top.join("outside/second")).unwrap();
+            std::os::unix::fs::symlink(top.join("outside/second"), &link).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&at, &link).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let dirs = repository_dirs(&r, &quick(true)).unwrap();
+        let root = top.join("root");
+        let within = |dir: &Path| dir.starts_with(&root);
+        let answer = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(true), &within);
+        assert!(
+            matches!(answer, Ok(Err(Indirection::UntrackedPipe))),
+            "{form} {name}: {:?}",
+            answer.map(|a| a.map(|a| a.diff().changes().len()))
+        );
+        let words = acquire_git(&r, &GitSelection::WorkingTree, &quick(true));
+        assert_eq!(
+            words.as_ref().err(),
+            Some(&GitAcquireError::FileRefused {
+                side: "untracked",
+                detail: format!(
+                    "`{name}` is a FIFO or a symbolic link to one, which `git diff --no-index` would read instead of reviewing it as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)"
+                ),
+            }),
+            "{form} {name}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "{form} {name}: Git was given the FIFO"
+        );
+        // without untracked files the link is not read at all
+        let without = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(false), &within);
+        assert!(matches!(without, Ok(Ok(_))), "{form} {name}: {without:?}");
+    }
+    for form in ["device", "socket", "nothing", "file", "staged fifo"] {
+        let top = base.join(format!("answered-{}", form.replace(' ', "-")));
+        let r = c210_repo(&top, &["d/f"]);
+        std::fs::create_dir_all(top.join("outside")).unwrap();
+        let to = match form {
+            "device" => PathBuf::from("/dev/null"),
+            "socket" => {
+                let at = top.join("outside/sock");
+                let _socket = std::os::unix::net::UnixListener::bind(&at).unwrap();
+                at
+            }
+            "nothing" => top.join("outside/absent"),
+            "file" => {
+                let at = top.join("outside/x");
+                std::fs::write(&at, "OUTSIDE_FILE_C210\n").unwrap();
+                at
+            }
+            _ => {
+                let at = top.join("outside/fifo");
+                fifo(&at);
+                at
+            }
+        };
+        std::os::unix::fs::symlink(&to, r.join("q")).unwrap();
+        if form == "staged fifo" {
+            git_out(&r, &["add", "q"]);
+        }
+        let dirs = repository_dirs(&r, &quick(true)).unwrap();
+        let root = top.join("root");
+        let within = |dir: &Path| dir.starts_with(&root);
+        let acq = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(true), &within)
+            .unwrap_or_else(|e| panic!("{form}: {e}"))
+            .unwrap_or_else(|why| panic!("{form}: refused {why:?}"));
+        let link = find(&acq, "q");
+        assert_eq!(
+            link.new_mode,
+            Some(0o120_000),
+            "{form}: not reviewed as a link"
+        );
+        let patch = String::from_utf8_lossy(acq.diff().patch_bytes()).into_owned();
+        assert!(
+            patch.contains(&format!("+{}", to.display())),
+            "{form}: the link's text is not the added line: {patch}"
+        );
+        assert!(!patch.contains("OUTSIDE_FILE_C210"), "{form}: {patch}");
+    }
+}

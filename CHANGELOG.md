@@ -696,6 +696,20 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   tracked files with 100 changed: working tree 75.6 to 109.3 ms, with untracked files 167.7 to
   200.4 ms, staged 23.2 to 39.3 ms, range 16.6 to 20.0 ms (one more Git process, which on a
   working tree reads the whole index as the diff does).
+- **An untracked link is never read through** (lane C2.10, register KI-308, HIGH; in 0.11.1
+  too). With untracked files, an untracked symbolic link whose target is a FIFO was given to `git
+  diff --no-index`, which reads a FIFO, or a link that resolves to one, as a pipe (Git 2.56.1,
+  `diff-no-index.c`): what a writer sent into a FIFO outside the roots was in the answer as an
+  added file (measured on 0.11.1 and the base, reproduced), and with no writer the read was held
+  for the 30-second Git limit. Such an entry (also a FIFO itself, which `git ls-files --others`
+  lists only if it appears after the listing) is now refused before Git is given it:
+  `review_change` answers "repo {sent}: an untracked entry is a FIFO or a symbolic link to one,
+  which Git would read through instead of reviewing the link as a link, so this server refuses the
+  read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a
+  link)" (-32602), and the command line's Git input names the entry. A link to anything else (a
+  regular file, a device, a socket, nothing) is shown as its own text, as in 0.11.1; a staged link
+  is reviewed as a link (`an_untracked_link_is_never_read_through`,
+  `an_untracked_link_to_a_fifo_is_refused_with_its_sentence`; the canary's member).
 - **Changed behaviour, refused where 0.11.1 answered** (lane C2.10, each the security fix itself):
   - a read (working tree, staged or range) that compares a path under a directory that is a
     symbolic link resolving outside the roots, also where no `.gitattributes` stands there and
@@ -705,6 +719,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     committed, or only in the working tree), and a staged link replacing such a directory;
   - a range that compares a gitlink under such a link (a working-tree read was already refused
     with the submodule sentence, which still comes first).
+  - nothing for an untracked link to a FIFO: 0.11.1 held the read for the Git limit or put the
+    writer's bytes in the answer.
   The remedy: replace the link with the directory, or allow a root that holds where it leads.
 
 ## [0.11.1] - 2026-11-30

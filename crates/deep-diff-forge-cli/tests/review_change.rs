@@ -3294,3 +3294,51 @@ fn a_link_on_the_way_to_a_compared_path_is_refused_with_its_sentence() {
         );
     }
 }
+
+/// What `review.change` says of a read with untracked files that meets an untracked FIFO or a
+/// link to one (lane C2.10 of 0.11.2, KI-308).
+fn pipe_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
+        sent.display()
+    )
+}
+
+/// `mkfifo path`.
+fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// Lane C2.10 of 0.11.2 (KI-308, HIGH; measured on 0.11.1 and the base, reproduced by the
+/// orchestrator): an untracked link to a FIFO outside the roots is refused by `review.change`
+/// with untracked files, with its one sentence, code -32602, before Git is given it (the FIFO has
+/// no writer: a read that opened it would wait for the 30 s Git limit and answer with its
+/// time-out); without untracked files the read is answered, the link not being read at all. The
+/// sentence names no path but the one sent.
+#[test]
+fn an_untracked_link_to_a_fifo_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-pipe-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    mkfifo(&away.join("fifo"));
+    let r = two_commits("c210-pipe");
+    std::os::unix::fs::symlink(away.join("fifo"), r.0.join("q")).unwrap();
+    for (read, params) in c210_reads(&r.0) {
+        let answer =
+            asked_within(&r.0, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read != "working_tree with untracked" {
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, pipe_refusal(&r.0).as_str()),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
+}

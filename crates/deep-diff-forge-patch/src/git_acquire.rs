@@ -804,6 +804,10 @@ pub enum Indirection {
     /// `lstat` failed other than with "no such entry" or "not a directory", a listed path was not
     /// one Git writes, or the time limit ran out ([`acquire_within`], KI-297).
     WayUnlooked,
+    /// With untracked files, an untracked entry is a FIFO or a symbolic link that resolves to
+    /// one: `git diff --no-index` reads it as a pipe instead of reviewing the link as a link
+    /// ([`acquire_within`], lane C2.10 of 0.11.2, KI-308).
+    UntrackedPipe,
 }
 
 /// The most entries [`look_inside`] looks at; a repository with more is refused.
@@ -1281,6 +1285,18 @@ fn is_socket(kind: std::fs::FileType) -> bool {
 
 #[cfg(not(unix))]
 fn is_socket(_: std::fs::FileType) -> bool {
+    false
+}
+
+/// A FIFO, which a reader that opens it waits on for a writer.
+#[cfg(unix)]
+fn is_fifo(kind: std::fs::FileType) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    kind.is_fifo()
+}
+
+#[cfg(not(unix))]
+fn is_fifo(_: std::fs::FileType) -> bool {
     false
 }
 
@@ -2085,8 +2101,10 @@ pub fn diff_files(
 /// `git diff --no-index -- /dev/null <path>`; return the entries that are
 /// directories (nested repositories) and could not be captured.
 ///
-/// An untracked symbolic link to a directory is refused before `git diff --no-index` is run on
-/// it, with words that say
+/// An untracked entry that is a FIFO, or a symbolic link to one, is refused before `git diff
+/// --no-index` is run on it (lane C2.10 of 0.11.2, KI-308; with `way`, as
+/// [`Indirection::UntrackedPipe`]). An untracked symbolic link to a directory is refused before
+/// `git diff --no-index` is run on it, with words that say
 /// what to do: `--no-index` follows it and compares `/dev/null` with the file `null` in the
 /// directory it points at, so the link was never reviewed as a link (MCP security assessment of
 /// 2026-12-01, F4; the acquisition failed after Git had read that file). Listing it as omitted
@@ -2127,13 +2145,39 @@ fn capture_untracked(
         }
         let file = os_arg(&path)?;
         let entry = runner.cwd.join(&file);
-        if std::fs::symlink_metadata(&entry).is_ok_and(|found| found.file_type().is_symlink())
-            && std::fs::metadata(&entry).is_ok_and(|target| target.is_dir())
-        {
+        // What the entry is, looked at once: its own type by `lstat` and, for a link, its target's
+        // by `stat`, which opens nothing.
+        let own = std::fs::symlink_metadata(&entry)
+            .ok()
+            .map(|found| found.file_type());
+        let target = own
+            .filter(std::fs::FileType::is_symlink)
+            .and_then(|_| std::fs::metadata(&entry).ok())
+            .map(|found| found.file_type());
+        if target.is_some_and(|kind| kind.is_dir()) {
             return Err(GitAcquireError::FileRefused {
                 side: "untracked",
                 detail: format!(
                     "`{}` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
+                    path.display_lossy()
+                ),
+            });
+        }
+        // (lane C2.10 of 0.11.2, KI-308) `git diff --no-index` reads a path it is given that is a
+        // FIFO, or a link that resolves to one, as a pipe (Git 2.56.1, `diff-no-index.c`
+        // `get_mode`): what a writer sent into a FIFO outside the roots was the added file's
+        // content, and with no writer the read was held for the Git time limit. A link to
+        // anything else is read by `readlink` and shown as a link. Such an entry is refused before
+        // Git is given it. (`git ls-files --others` lists no FIFO; one found here was put there
+        // after the listing.)
+        if own.is_some_and(is_fifo) || target.is_some_and(is_fifo) {
+            if way.is_some() {
+                return Ok(Err(Indirection::UntrackedPipe));
+            }
+            return Err(GitAcquireError::FileRefused {
+                side: "untracked",
+                detail: format!(
+                    "`{}` is a FIFO or a symbolic link to one, which `git diff --no-index` would read instead of reviewing it as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
                     path.display_lossy()
                 ),
             });
