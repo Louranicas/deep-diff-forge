@@ -305,6 +305,52 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that the state directory grows with sessions; and that `agent policy-accept` takes the digest
   from standard input (also an erratum of DDF-2026-012).
 
+### Security (lane CN: the review council's sandbox)
+
+- **The review council's gate containers get only the environment their record lists** (KI-020):
+  Podman passed the caller's proxy variables into every gate container by default (credentials
+  included; a candidate's test printed them into the stored `stdout.log`, measured on Podman 6.2.1
+  with 0.11.1), and an operator's `containers.conf` `env_host` or `env` passed more. Gates now run
+  with `--http-proxy=false --env-host=false --unsetenv-all`, the image's own variables are passed
+  explicitly, and `environment.json`'s `environment` is the container's whole environment, compared
+  with the real container's by `council_sandbox.rs`.
+- **Rootless is measured, not assumed** (KI-021): a gate command refuses, before any job slot, a
+  controller running as root, a Podman reporting `rootless=false`, or a probe container not running
+  as the controller's uid; `environment.json` records the measurement under `rootless`.
+- **Programs are found in absolute `PATH` entries only** (KI-023): `podman`, `codex`, `claude` and a
+  relative `DDF_COUNCIL_PODMAN` were found through a relative entry such as `.` (a planted
+  `./podman` ran with `PATH=.:…` on 0.11.1).
+- **Reviewers start with an allow-listed environment** (KI-022): the controller's whole
+  environment reached `codex` and `claude` (106 variables in the measurement). Now only the names in
+  `execution.rs` `PROVIDER_ENV`, the `CODEX_`/`OPENAI_`/`ANTHROPIC_`/`CLAUDE_` variables and the
+  exact names in `DDF_COUNCIL_PROVIDER_ENV`; the job records the names and the CLI's version.
+- **Model text reaches tuicr notes escaped** (KI-024), by `display_safe`, and a report whose text
+  holds a note tag is not exported.
+- **The council's smaller refusals** (KI-086, KI-087, KI-088): the exemption oracle's witness is not
+  read when its container was not proved gone (the refusal said "File exists" and left the slot
+  without a qualification); a run directory whose path holds `:` or `,` is refused at `prepare`
+  (every gate was refused after the vendoring slot was spent); every gate of one run uses one image
+  ID, compared before each gate's slot and by `status`.
+- **The antipatterns gate fails lint waivers above item level** (KI-025): a crate-wide
+  `#![expect(clippy::all, ..)]`, an `#![allow]` that also allows `allow_attributes`, a workspace
+  lint at `allow` and a clippy.toml threshold each passed the clippy gates on 0.11.1. The rule, and
+  what stays with the reviewers, is in `docs/REVIEW_COUNCIL.md`.
+- **The local gate runs the council's planted-breach suite against real Podman** (KI-157), or says
+  on a `skipped:` line why it did not.
+
+### Changed behaviour (review council)
+
+- `council gate` refuses as root, under a rootful Podman, with a relative runtime path, with a gate
+  image whose declared environment holds an entry that is not `NAME=value`, through a remote Podman
+  client (no `--env-host`), and when the gate image changed within a run; `prepare` refuses a run
+  path with `:` or `,` and a `DDF_COUNCIL_PROVIDER_ENV` name that is not a variable name.
+- A reviewer that needs a variable outside the allow-list (for example `AWS_*` for Bedrock) fails
+  until its name is listed in `DDF_COUNCIL_PROVIDER_ENV`; the review says which names it had.
+- `export-tuicr` skips a report whose model text holds `[DDF-COUNCIL ` or `[ddf:`, and notes quote
+  claims and summaries with `> `.
+- The antipatterns gate fails a candidate with a crate- or workspace-level lint waiver other than
+  the integration-test door `#![expect(clippy::disallowed_methods, reason = ..)]`.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
