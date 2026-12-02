@@ -160,7 +160,10 @@ SIGTERM, SIGHUP and SIGINT give the terminal back as `q` does and exit with 128 
 number. The cockpit shows the `\ No newline at end of file` and `\ non-UTF-8 line, shown lossily`
 notes wherever the layouts print them (a context line that carries one is never folded); the
 look-alike note (`\ differs from its pair only in bytes shown alike`) is judged by the cells each
-surface shows, so `--layout` and the cockpit can differ on it in either direction. A note's title
+surface shows, so `--layout` and the cockpit can differ on it in either direction. The judgement
+compares each line's text as the cockpit lays it out; a character the terminal library paints in
+no cell (a combining mark with no base before it) is not seen by it, so two lines that differ only
+in such characters carry no note, as in 0.11.1. A note's title
 reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 ## Source files

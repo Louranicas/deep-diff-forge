@@ -394,7 +394,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   same in the cells the cockpit shows (a trailing space, a tab against four spaces, a change past
   the pane's or the column's edge, judged with number fields as wide as the file's largest line
   number and by the text cells really painted: none, in a pane too narrow for the numbers, gives
-  the note). A per-line note always has a row readable inside the pane. The look-alike note is judged by each surface against its own cells (`--layout inline`
+  the note). The judgement compares each line's text as the cockpit lays it out; a character the
+  terminal library paints in no cell (a combining mark with no base before it) is not seen by it,
+  so two lines that differ only in such characters carry no note, as in 0.11.1. A per-line note
+  always has a row readable inside the pane. The look-alike note is judged by each surface against its own cells (`--layout inline`
   advances a tab to the terminal's 8-column stop, the cockpit shows four spaces; the columns
   differ in width), so the two can differ on it in either direction. A change of only the final
   newline, or of trailing white space, showed two identical rows.

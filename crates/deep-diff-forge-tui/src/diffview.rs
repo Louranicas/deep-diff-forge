@@ -2548,6 +2548,34 @@ mod tests {
         }
     }
 
+    /// Stated limit (register KI-299; package TUI-W owes it): the look-alike judgement compares
+    /// each line's text as the cockpit lays it out, and a character the terminal library paints
+    /// in no cell (a combining mark with no base before it) is not seen by it. So the removed
+    /// `U+0301 X` and the added `U+0300 X` both paint `X` and carry no note, inline and side by
+    /// side, wrap off and on, as in 0.11.1. It asserts today's behaviour: the sentence in the
+    /// CHANGELOG and `docs/reference/commands.md` and this test change together; when TUI-W
+    /// lands, this is the test to turn around.
+    #[test]
+    fn stated_limit_ki299_a_mark_with_no_base_is_not_seen_by_the_look_alike_note() {
+        let patch = "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n c0\n-\u{301}X\n+\u{300}X\n";
+        let mut app = ReviewApp::from_review(&parse(patch).unwrap());
+        for side in [false, true] {
+            for wrap in [false, true] {
+                if app.wrap_lines() != wrap {
+                    app.handle(AppEvent::ToggleWrap);
+                }
+                if (app.layout() == LayoutMode::SideBySide) != side {
+                    app.handle(AppEvent::ToggleLayout);
+                }
+                let pane = pane_rows(&app, 100, 30);
+                let what = format!("side {side}, wrap {wrap}: {pane:#?}");
+                assert!(pane.iter().any(|r| r.contains("- X")), "{what}");
+                assert!(pane.iter().any(|r| r.contains("+ X")), "{what}");
+                assert!(!pane.iter().any(|r| r.contains("\\ differs")), "{what}");
+            }
+        }
+    }
+
     /// Lane TUI, TUI-04c: where no text cell is painted, wrap adds no rows: the changed line keeps
     /// one row and its note follows at once, inline (ten digits at 40 columns: the reviewer's
     /// `d10-k0`) and side by side (nine digits at 40). Before, the line wrapped into one row per
