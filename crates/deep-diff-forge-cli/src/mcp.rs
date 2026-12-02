@@ -3525,8 +3525,9 @@ mod tests {
     /// fits unless it holds one step alone, and one more line would not have fitted.
     #[test]
     fn a_view_result_holds_the_most_lines_that_fit() {
-        for line in ["x".repeat(18), "\u{202e}".repeat(30)] {
-            the_most_lines_fit(&line);
+        the_most_lines_fit(&"x".repeat(18));
+        for bidi in (8..=40).step_by(4) {
+            the_most_lines_fit(&"\u{202e}".repeat(bidi));
         }
     }
 
