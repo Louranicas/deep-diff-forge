@@ -618,6 +618,20 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
     assert_eq!(lines.len(), PROBES.len());
     assert!(!forged.exists(), "gate forged {}", forged.display());
     let environment = json(&job.join("environment.json"));
+    // What this Podman made, for the record of a CI run (names only): the judged mounts and the
+    // release they were judged on.
+    let judged = environment["rootless"]["probe_mounts"]
+        .as_array()
+        .map(|mounts| mounts.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let release = String::from_utf8_lossy(&runtime_output(&["--version"]).stdout)
+        .trim()
+        .to_owned();
+    eprintln!(
+        "PROBE probe mounts judged on {release}: {} ({})",
+        judged.len(),
+        judged.join(", ")
+    );
     environment_is_the_record(&run, &log, &environment, uid);
     assert_eq!(environment["network"], "none");
     assert_eq!(environment["host_home_mounted"], false);
@@ -839,10 +853,21 @@ fn init_path_probe(home: &str, uid: u32) {
     )
     .unwrap();
     fs::set_permissions(&init, fs::Permissions::from_mode(0o755)).unwrap();
-    let _ = Command::new("chcon")
+    let relabel = Command::new("chcon")
         .args(["-t", "container_file_t"])
         .arg(&init)
         .output();
+    eprintln!(
+        "PROBE init_path chcon: {}",
+        match relabel {
+            Ok(done) if done.status.success() => "relabelled container_file_t".to_owned(),
+            Ok(done) => format!(
+                "not applied (status {:?}): no SELinux here, or not permitted",
+                done.status.code()
+            ),
+            Err(error) => format!("not run: {error}"),
+        }
+    );
     let conf = root.join("init.conf");
     fs::write(
         &conf,

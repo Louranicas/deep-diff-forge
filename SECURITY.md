@@ -537,9 +537,10 @@ scratch directory is writable. The rootless probe and every gate are started
 from one argument builder, so a mount a configuration or a flag adds to a gate
 is in the probe too; before any job slot the probe's `/proc/self/mountinfo` is
 judged by two rules: every mount is one Podman itself makes (by point,
-filesystem type and source root; the set is measured on Podman 6.2.1, and on a
-release whose own mounts differ every gate is refused with each unknown mount
-named), and no mount on a device of the controller's own mount table except
+filesystem type and source root; the set is measured on Podman 6.2.1 on Fedora
+and Podman 5.7.0 on CI's Ubuntu, and on any other release a mount outside it
+refuses every gate with each mount named), and no mount on a device of the
+controller's own mount table except
 the few Podman itself backs from the host. A `volumes`, `mounts` or `devices`
 entry of a configuration, or a host instance where Podman mounts its own
 (`/dev/shm`, `/tmp`, `/sys`), is refused (measured: such an entry reached the

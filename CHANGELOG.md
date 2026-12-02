@@ -454,7 +454,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   or a mount on a device of the controller's own mount table that Podman does not back from the
   host: an operator's `volumes`, `mounts` or `devices` entry, a host `/dev/shm`, `/tmp` or `/sys`
   where Podman mounts its own, or a mount another Podman release makes (the set is measured on
-  Podman 6.2.1 only). The refusal's first line says where to look; each mount point follows on a
+  Podman 6.2.1 on Fedora and Podman 5.7.0 on CI's Ubuntu runner; on any other release the two rules
+  still apply). The refusal's first line says where to look; each mount point follows on a
   line of its own (up to ten, then "and N more"). The init program is recorded, not verified.
 - A model label holding `[` or `]` is no longer an identity: `export-tuicr` writes `unknown` as
   the note's model and author (0.11.1 wrote the label).

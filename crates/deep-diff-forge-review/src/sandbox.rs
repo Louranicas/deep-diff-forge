@@ -487,7 +487,8 @@ enum Root {
 const ANY_TYPE: &str = "";
 /// Every mount Podman itself makes in a container started with the council's flags and no
 /// `--volume` (KI-307), by mount point, filesystem type and source root, as measured on Podman
-/// 6.2.1 (rootless, crun, cgroups v2, overlay storage; Fedora 45): the root and the special
+/// 6.2.1 (rootless, crun, cgroups v2, overlay storage; Fedora 45) and accepted on Podman 5.7.0
+/// (CI's Ubuntu 26.04 runner, council job run 46975974489): the root and the special
 /// filesystems, the read-only container's tmpfs directories, the container's own files, and the
 /// masks over `/proc` and `/sys`. Judged by point and type, not by a path prefix, so a `devices`
 /// entry under `/dev` (measured: `/dev/fuse` as `devtmpfs`) or a bind under `/proc` is refused.
