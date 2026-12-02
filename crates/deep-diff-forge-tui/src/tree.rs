@@ -10,8 +10,7 @@
 use crate::paint::safe_span;
 use crate::state::ReviewApp;
 use crate::theme::Palette;
-use deep_diff_forge_agent::anchor_path;
-use deep_diff_forge_core::{AgentAnnotation, FileStatus};
+use deep_diff_forge_core::FileStatus;
 use deep_diff_forge_graph::change_counts;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -35,26 +34,10 @@ fn base_of(path: &str) -> &str {
     }
 }
 
-/// Group ranked file indices by directory, preserving rank order both across
-/// groups (first-appearance) and within each group.
-fn grouped(app: &ReviewApp) -> Vec<(String, Vec<usize>)> {
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for (i, file) in app.files().iter().enumerate() {
-        let dir = dir_of(&file.path).to_string();
-        if let Some(entry) = groups.iter_mut().find(|(d, _)| *d == dir) {
-            entry.1.push(i);
-        } else {
-            groups.push((dir, vec![i]));
-        }
-    }
-    groups
-}
-
-fn note_count(annotations: &[AgentAnnotation], path: &str) -> usize {
-    annotations
-        .iter()
-        .filter(|a| anchor_path(&a.anchor) == path)
-        .count()
+/// Ranked file indices grouped by directory, preserving rank order both across groups
+/// (first appearance) and within each group: built once with the app.
+fn grouped(app: &ReviewApp) -> &[(String, Vec<usize>)] {
+    app.groups()
 }
 
 fn status_marker(status: FileStatus) -> char {
@@ -88,7 +71,7 @@ fn status_style(status: FileStatus, palette: &Palette, base: Style) -> Style {
 fn file_line(app: &ReviewApp, palette: &Palette, index: usize) -> Line<'static> {
     let rf = &app.files()[index];
     let (add, del) = change_counts(&app.content()[index]);
-    let notes = note_count(app.annotations(), &rf.path);
+    let notes = app.notes_of(&rf.path).count();
     let selected = index == app.selected_index();
     let viewed = app.is_viewed(index);
 
@@ -162,6 +145,7 @@ pub(crate) fn tree_window(
     let mut lines = Vec::new();
     let mut row = 0;
     for (dir, indices) in grouped(app) {
+        let indices = indices.iter().copied();
         if row >= window.end {
             break;
         }
@@ -197,7 +181,7 @@ pub(crate) fn selected_row(app: &ReviewApp) -> usize {
     let mut row = 0;
     for (_, indices) in grouped(app) {
         row += 1; // directory header line
-        for index in indices {
+        for &index in indices {
             if index == selected {
                 return row;
             }
@@ -217,7 +201,7 @@ pub(crate) fn file_index_at_row(app: &ReviewApp, target_row: usize) -> Option<us
             return None;
         }
         row += 1; // directory header line
-        for index in indices {
+        for &index in indices {
             if row == target_row {
                 return Some(index);
             }
@@ -231,6 +215,8 @@ pub(crate) fn file_index_at_row(app: &ReviewApp, target_row: usize) -> Option<us
 mod tests {
     use super::*;
     use crate::theme::ThemeKind;
+    use deep_diff_forge_agent::anchor_path;
+    use deep_diff_forge_core::AgentAnnotation;
     use deep_diff_forge_patch::parse;
 
     const TREE: &str = "\
@@ -421,6 +407,14 @@ mod tests {
         }
     }
 
+    /// The count a row shows read every note; the app's index must give the same count.
+    fn note_count(annotations: &[AgentAnnotation], path: &str) -> usize {
+        annotations
+            .iter()
+            .filter(|a| anchor_path(&a.anchor) == path)
+            .count()
+    }
+
     #[test]
     fn note_count_counts_by_anchor_path() {
         let a = app();
@@ -428,6 +422,7 @@ mod tests {
             let c = note_count(a.annotations(), &f.path);
             // never negative, bounded by total annotations
             assert!(c <= a.annotations().len());
+            assert_eq!(a.notes_of(&f.path).count(), c, "{}", f.path);
         }
     }
 

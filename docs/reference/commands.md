@@ -127,7 +127,7 @@ A gate should **always pass both guards**. When both fail, the files guard repor
 ## The review cockpit
 
 ```bash
-git diff | deep-diff-forge review                    # interactive (needs a terminal)
+git diff | deep-diff-forge review                    # interactive: needs a terminal on standard output (redirected, exit 2)
 git diff | deep-diff-forge review --side             # start side by side
 git diff | deep-diff-forge review --findings found.jsonl   # load verified agent findings as notes
 git diff | deep-diff-forge review --probe            # one headless frame for CI and agents
@@ -146,13 +146,25 @@ git diff | deep-diff-forge review --probe --cols 120 --rows 40 --cmd rank
 | `T` | cycle theme (dark · midnight · mono) |
 | `:` · `?` | command palette · key help |
 | `Ctrl-d` / `Ctrl-u` · `PageDown` / `PageUp` | scroll the diff |
-| `q` · `Esc` | quit · close the overlay |
+| `q` · `Ctrl-C` · `Esc` | quit · quit · close the overlay |
 
 The mouse works too: the wheel scrolls, and clicks select the file on the row clicked, focus
 the diff when inside its pane and open menus; a click on a border or the status bar does
 nothing. The palette (`:` in the app, or `--palette` / `--cmd NAME` headless) runs `rank`,
 `outline`, `cluster`, `summary`, `notes`, `review`, `daemon`, `learning` and `maturity`
-against the loaded review. An unknown name or a non-numeric size is a usage error (exit 2).
+against the loaded review; the wheel moves through it. An unknown name or a non-numeric size is
+a usage error (exit 2); `--cols` or `--rows` without `--probe`, and `--palette` with `--cmd`, have
+no effect and say so in one `note:` line on stderr.
+
+SIGTERM, SIGHUP and SIGINT give the terminal back as `q` does and exit with 128 plus the signal's
+number. The cockpit shows the `\ No newline at end of file` and `\ non-UTF-8 line, shown lossily`
+notes wherever the layouts print them (a context line that carries one is never folded); the
+look-alike note (`\ differs from its pair only in bytes shown alike`) is judged by the cells each
+surface shows, so `--layout` and the cockpit can differ on it in either direction. The judgement
+compares each line's text as the cockpit lays it out; a character the terminal library paints in
+no cell (a combining mark with no base before it) is not seen by it, so two lines that differ only
+in such characters carry no note, as in 0.11.1. A note's title
+reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 ## Source files
 

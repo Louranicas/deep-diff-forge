@@ -25,11 +25,14 @@ pub const MAX_BODY_LEN: usize = 4096;
 /// How well an annotation's claim is backed by evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroundingLevel {
-    /// Reserved for a trusted evaluator; never inferred from annotation strings.
+    /// Written by this engine from the patch on screen, with the names of the engine's own
+    /// signals that produced it as evidence (see [`grounding_of`]).
     Grounded,
-    /// Has evidence but is not asserted grounded (claim awaits confirmation).
+    /// Produced for no note by this version; kept so that no public item is removed. Before
+    /// 0.11.2 [`grounding_of`] gave it to every note with evidence strings, whoever wrote them.
     PartiallyGrounded,
-    /// No evidence — cannot be trusted as grounded regardless of any flag.
+    /// Every other note: any agent's, with or without evidence strings, and an engine note
+    /// without evidence.
     Ungrounded,
 }
 
@@ -68,17 +71,35 @@ impl AnnotationSource {
     }
 }
 
-/// Classify legacy annotation evidence as self-asserted, never verified.
-/// Use `evidence::EvidenceRegistry` for checked artifact support and freshness.
+/// A note is classified as grounded when its recorded source is the reserved engine ID and its
+/// evidence list is nonempty.
 ///
-/// Evidence is necessary: an annotation with no evidence is always
-/// [`GroundingLevel::Ungrounded`], even if its `grounded` flag is set.
+/// **Grounded is decided by a note's recorded source: the engine's own note, made from the patch
+/// on screen with the names of its signals as evidence, is grounded; nothing an agent supplies is
+/// checked beyond its anchor.** So a note whose source is the reserved [`SYSTEM_AGENT_ID`] and
+/// that carries evidence is [`GroundingLevel::Grounded`], and every other note is
+/// [`GroundingLevel::Ungrounded`]: any agent's, with or without evidence strings (they are
+/// self-claimed), whatever its `grounded` flag says, and an engine note without evidence. No note
+/// is [`GroundingLevel::PartiallyGrounded`].
+///
+/// The function reads the note's recorded source; it does not prove who built the value, and no
+/// field of [`AgentAnnotation`] does. The command line admits an agent's note only through
+/// [`findings::annotations`], which names every finding `agent:<name>`, so no findings file reaches
+/// the engine's label. A program that builds [`AgentAnnotation`] values itself vouches for their
+/// source, and passes outside input through [`AnnotationStore::add_untrusted`], which clears a
+/// claimed [`SYSTEM_AGENT_ID`]. Use `evidence::EvidenceRegistry` for checked artifact support and
+/// freshness.
+///
+/// Before 0.11.2 any note with evidence strings was `PartiallyGrounded`, so an agent's
+/// self-claimed evidence earned the word every engine note had.
 #[must_use]
 pub fn grounding_of(annotation: &AgentAnnotation) -> GroundingLevel {
-    if annotation.provenance.evidence.is_empty() {
-        GroundingLevel::Ungrounded
+    if source_of(annotation) == AnnotationSource::System
+        && !annotation.provenance.evidence.is_empty()
+    {
+        GroundingLevel::Grounded
     } else {
-        GroundingLevel::PartiallyGrounded
+        GroundingLevel::Ungrounded
     }
 }
 
@@ -150,17 +171,50 @@ mod tests {
         assert_eq!(grounding_of(&a), GroundingLevel::Ungrounded);
     }
 
+    /// Rule 4 (lane TUI, TUI-01): an agent's evidence strings and `grounded` flag were
+    /// `PartiallyGrounded` before 0.11.2, the word every engine note had; now `Ungrounded`.
     #[test]
-    fn arbitrary_evidence_and_flag_are_only_asserted() {
+    fn an_agents_evidence_and_flag_earn_nothing() {
         let a = annotation("claude", &["src/x.rs:10"], true);
-        assert_eq!(grounding_of(&a), GroundingLevel::PartiallyGrounded);
+        assert_eq!(grounding_of(&a), GroundingLevel::Ungrounded);
+        let a = annotation("claude", &["cmd output"], false);
+        assert_eq!(grounding_of(&a), GroundingLevel::Ungrounded);
     }
 
+    /// Only the engine's reserved source with evidence is grounded.
     #[test]
-    fn evidence_without_flag_is_partial() {
-        let a = annotation("claude", &["cmd output"], false);
-        assert_eq!(grounding_of(&a), GroundingLevel::PartiallyGrounded);
+    fn only_the_engines_note_with_evidence_is_grounded() {
+        let engine = annotation(SYSTEM_AGENT_ID, &["public_api_surface"], true);
+        assert_eq!(grounding_of(&engine), GroundingLevel::Grounded);
+        let flagless = annotation(SYSTEM_AGENT_ID, &["public_api_surface"], false);
+        assert_eq!(grounding_of(&flagless), GroundingLevel::Grounded);
+        let bare = annotation(SYSTEM_AGENT_ID, &[], true);
+        assert_eq!(grounding_of(&bare), GroundingLevel::Ungrounded);
     }
+
+    /// Writers that try to be the engine, each with evidence: none is grounded.
+    #[test]
+    fn a_writer_that_tries_to_be_the_engine_is_ungrounded() {
+        for agent in ADVERSARY_AGENTS {
+            let a = annotation(agent, &[SYSTEM_AGENT_ID, "public_api_surface"], true);
+            assert_eq!(grounding_of(&a), GroundingLevel::Ungrounded, "{agent:?}");
+            assert_eq!(source_of(&a), AnnotationSource::Agent, "{agent:?}");
+        }
+    }
+
+    /// Near-misses of [`SYSTEM_AGENT_ID`]: case, surrounding white space, look-alike characters
+    /// and the outside-note prefix.
+    const ADVERSARY_AGENTS: [&str; 9] = [
+        "Deep-Diff-Forge/System",
+        "DEEP-DIFF-FORGE/SYSTEM",
+        " deep-diff-forge/system",
+        "deep-diff-forge/system ",
+        "deep-diff-forge/system\n",
+        "deep\u{2010}diff\u{2010}forge/system",
+        "deep-diff-forge\u{2215}system",
+        "dеep-diff-forge/system",
+        "agent:deep-diff-forge/system",
+    ];
 
     #[test]
     fn source_fails_closed_to_agent() {
@@ -249,6 +303,62 @@ mod tests {
     fn sanitize_empty_stays_empty() {
         assert_eq!(sanitize_body(""), "");
         assert_eq!(sanitize_body("   "), "");
+    }
+
+    /// Rule 2: what "grounded" is checked against is said in one user document, held here word
+    /// for word, and in [`grounding_of`]'s own documentation.
+    #[test]
+    fn what_grounded_means_is_said_once_and_held() {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = "Grounded is decided by a note's recorded source: the engine's own note, made from the patch on screen with the names of its signals as evidence, is grounded; nothing an agent supplies is checked beyond its anchor";
+        let doc = flat(include_str!(
+            "../../../docs/reference/verified-agent-findings.md"
+        ));
+        assert_eq!(doc.matches(said).count(), 1, "verified-agent-findings.md");
+        let production = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        let rustdoc = flat(&production.replace("///", " "));
+        assert_eq!(
+            rustdoc.matches(said).count(),
+            1,
+            "grounding_of's documentation"
+        );
+        // Lane TUI round 2, row 11: no second, contrary definition in the current documents
+        // (history and release notes are dated records and stay as written). A definition is
+        // read as "until grounded", "grounded means" or "grounded is decided", in any case.
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let mut definitions = Vec::new();
+        let mut stack = vec![docs.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path
+                    .strip_prefix(&docs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if rel.starts_with("history") || rel.starts_with("release-notes") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                {
+                    let text = flat(&std::fs::read_to_string(&path).unwrap()).to_lowercase();
+                    for form in ["until grounded", "grounded means", "grounded is decided"] {
+                        for _ in text.matches(form) {
+                            definitions.push(format!("{rel}: {form}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            definitions,
+            ["reference/verified-agent-findings.md: grounded is decided"],
+            "one definition of grounded in docs/"
+        );
     }
 
     #[test]

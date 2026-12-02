@@ -1284,11 +1284,14 @@ fn moved_submodule(name: &str, outside: &Path) -> (Dir, PathBuf) {
 /// Review of part two, C2P2-CL-H2 (ruling 3 row 2): a submodule's `.git` file and a `commondir`
 /// file are read exactly as Git reads them, or the working-tree read is refused. Git keeps a
 /// final space or tab as part of the path and strips only final `\n` and `\r`; a trimmed read
-/// took `gitdir: ../gd \n`, where `gd ` is a link outside, for the clean `gd`. Each form is
-/// refused (working tree; the outside HEAD in no answer; staged and range answered), beside a
-/// plain-named control (`gd-out`, outside: refused) and a clean control (answered). The long
-/// member is 5,000 bytes whose first 4,096 name the clean directory and whose whole names the
-/// outside one: a prefix read is not enough.
+/// took `gitdir: ../gd \n`, where `gd ` is a link outside, for the clean `gd`. The trailing space
+/// and tab members (their names links outside) and the long member are refused (working tree;
+/// the outside HEAD in no answer; staged and range answered), beside a plain-named control
+/// (`gd-out`, outside: refused) and a clean control (answered). The long member is about 4,100
+/// bytes whose first 4,096 name the clean directory and whose whole names the outside one: a
+/// prefix read is not enough (its path is refused whole: 4,096 bytes or more). Rule 4, lane C2.8b
+/// (KI-044): the carriage-return and two-final-newline members name the clean directory as Git
+/// reads them (every final `\n` and `\r` dropped): old refused, new answered.
 #[test]
 fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
     let outside = outside_with("exact-outside", "EXACT_OUTSIDE_7733");
@@ -1325,7 +1328,7 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
         exact_member(
             &sup.0,
             &format!(".git file, {form}"),
-            *form == "clean",
+            matches!(*form, "clean" | "carriage return" | "two final newlines"),
             &outside_head,
         );
     }
@@ -1355,7 +1358,7 @@ fn a_submodules_git_file_and_commondir_are_read_exactly_or_refused() {
         exact_member(
             &sup.0,
             &format!("commondir, {form}"),
-            *form == "clean",
+            matches!(*form, "clean" | "carriage return" | "two final newlines"),
             &outside_head,
         );
     }
@@ -1570,15 +1573,23 @@ fn a_working_tree_index_listing_over_64_mib_is_refused() {
     );
 }
 
-/// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2): a gitlink whose working-tree
-/// entry is a symbolic link, or lies under one, is refused on the working-tree read before
-/// anything where the link leads is looked at. The reviewer's four targets (a repository outside;
-/// a directory with no `.git`; a directory whose `.git` file names a clean Git directory under
-/// the root; a directory with a FIFO at `.git`), a dangling link, and a link in a component above
-/// the gitlink: each refused (rounds 1 and 2 answered the second and third), no outside HEAD;
-/// staged and range answered. Control: the plain checked-out gitlink, answered.
+/// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2), narrowed by C2.8b (KI-042):
+/// nothing where a gitlink's link leads is looked at by the server. The reviewer's four targets
+/// of a link at the entry itself (a repository outside; a directory with no `.git`; a directory
+/// whose `.git` file names a clean Git directory under the root; a directory with a FIFO at
+/// `.git`) and a dangling link: answered as the acquisition answers them (old: refused, since
+/// C2.8c; new: answered, since C2.8b; 0.11.1 answered): Git reads such a gitlink as a type change,
+/// `lstat`s the entry and reads the link's text, and opens nothing through it (measured with Git
+/// 2.56.1, lane C2.8b `out/c28b-trace-m1.txt` T3 to T6, the FIFO never opened). A link in a
+/// component above the gitlink stays refused (Git opens `<component>/.gitattributes` through it:
+/// T7b). No outside HEAD in any answer; staged and range answered. Control: the plain checked-out
+/// gitlink, answered.
 #[test]
-fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per link target, each read with all three selections"
+)]
+fn a_gitlink_entry_that_is_a_link_is_answered_and_one_under_a_link_refused() {
     let outside = outside_with("linkentry-outside", "LINKENTRY_OUTSIDE_3391");
     let outside_head = head_of(&outside.0);
     let elsewhere = Scratch::new("linkentry-targets");
@@ -1588,6 +1599,7 @@ fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
         "a repository",
         "no `.git`",
         "a `.git` file naming a clean directory",
+        "a `.git` file naming the outside repository",
         "a FIFO at `.git`",
         "a dangling link",
         "a link above the gitlink",
@@ -1632,6 +1644,23 @@ fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
                 std::fs::remove_dir_all(&sub).unwrap();
                 std::os::unix::fs::symlink(&target, &sub).unwrap();
             }
+            "a `.git` file naming the outside repository" => {
+                // (round 2 row 10: a server that read `<entry>/.git` through the link would reach
+                // the outside repository; the control shows plain Git does from the target)
+                std::fs::create_dir(&target).unwrap();
+                std::fs::write(
+                    target.join(".git"),
+                    format!("gitdir: {}\n", outside.0.join(".git").display()),
+                )
+                .unwrap();
+                assert_eq!(
+                    head_of(&target),
+                    outside_head,
+                    "(control) plain Git does not read the outside HEAD from the target"
+                );
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::os::unix::fs::symlink(&target, &sub).unwrap();
+            }
             "a FIFO at `.git`" => {
                 std::fs::create_dir(&target).unwrap();
                 let made = Command::new("mkfifo")
@@ -1654,11 +1683,24 @@ fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
         for selection in ["working_tree", "staged", "range"] {
             let answer = ask_within(&sup.0, &sup.0, selection)
                 .unwrap_or_else(|| panic!("{form}, {selection}: no answer within 60 s"));
-            if selection == "working_tree" && form != "control" {
+            if selection == "working_tree" && form == "a link above the gitlink" {
                 let error = answer
                     .err()
                     .unwrap_or_else(|| panic!("{form}: a working-tree read was answered"));
                 assert_eq!(error.message, submodule_refusal(&sup.0), "{form}");
+            } else if selection == "working_tree" && form != "control" {
+                answer.unwrap_or_else(|e| {
+                    panic!(
+                        "C2.8b, {form}: the working-tree read was refused: {}",
+                        e.message
+                    )
+                });
+                answered_as_the_acquisition(
+                    &sup.0,
+                    form,
+                    "p/m",
+                    (&outside_head, "LINKENTRY_OUTSIDE_3391"),
+                );
             } else {
                 let answer = answer
                     .unwrap_or_else(|e| panic!("{form}, {selection}: refused: {}", e.message));
@@ -1867,6 +1909,946 @@ fn a_submodules_own_git_directory_is_looked_at_before_a_working_tree_read() {
                 !answer.to_string().contains(&outside_head),
                 "{form}: a {selection} read carried the outside HEAD"
             );
+        }
+    }
+}
+
+/// A checked-out embedded submodule at `rel` (a path under `sup`, its directories made), committed
+/// as a gitlink of `sup`. Returns its directory.
+fn embedded_at(sup: &Path, rel: &str) -> PathBuf {
+    let sub = sup.join(rel);
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    git(&sub, &["add", "f.txt"]);
+    git(&sub, &["commit", "-qm", rel]);
+    git(sup, &["-c", "advice.addEmbeddedRepo=false", "add", rel]);
+    git(sup, &["commit", "-qm", rel]);
+    sub
+}
+
+/// Lane C2.8b of 0.11.2, the first step of its brief: every form a working-tree read must still
+/// refuse, written before any of the forms the package answers, green on the base `1327e556` and
+/// in every commit of the package. A form answered later must not switch the look off for these,
+/// nor for another gitlink of the same index (the members with a second gitlink `z`: one benign
+/// form at `m`, a Git directory outside at `z`, `m` first in the index's order).
+///
+/// Members (each with an outside repository whose HEAD and marker must be in no answer):
+/// a `.git` file naming an outside Git directory (no-leak canary's submodule member); a `.git`
+/// link to one; `objects` and `refs` linked outside; a `commondir` naming an outside directory;
+/// a `commondir` that is a link to a file outside; a FIFO at `.git`, in the Git directory, at
+/// `commondir`, at the gitlink's entry and as a component above it; a symbolic link in a
+/// component above the gitlink, also where nothing is checked out where it leads (Git opens
+/// `<component>/.gitattributes` through it, measured with Git 2.56.1: lane C2.8b,
+/// `out/c28b-trace-m1.txt` T7b); a regular file at `m` and a
+/// symbolic link at `m`, each beside a gitfile outside at `z`; a `.git` file whose path holds a
+/// NUL (Git ends the path there), whose joined path is 4,096 bytes or more, or which is larger
+/// than 1 MiB; a final space in a `.git` file's or a `commondir`'s path where that name is a
+/// link outside; a `.git` that is a link to a `.git` file outside the roots, and one inside
+/// them (Git reads two different directories through it, measured: T-form G7); an embedded
+/// submodule whose refs are in reftable. Round 2 (ruling 1 rows 4, 5, 6, 7, 9): a `.git` file whose
+/// first line names a directory inside and whose whole name, a line end in it, leads outside (a
+/// reader that stops at the first line end would answer: the reviewer's Y1); a `.git` file naming
+/// an outside Git directory whose `commondir` lies under the root (B11: only the Git directory's own
+/// roots check refuses it); a `.git` file of 1 MiB and one byte; a `commondir` through a regular file
+/// and `..` (Git resolves it component by component; this server's strict resolution refuses it);
+/// the forms the list "Changed from 0.11.1" names: a `.git` file not beginning `gitdir: ` (a byte
+/// order mark, empty, one byte), naming nothing, naming a path that does not exist or a regular
+/// file; a `commondir` of line ends only; a socket at `.git`; an unreadable directory above the
+/// gitlink. The assertion is the refusal's code and sentence, the whole of the answer.
+///
+/// Not members: a device (making one needs a privilege the tests do not have; the look refuses
+/// any entry that is not a directory, a regular file or a socket); and the concurrent limit: an
+/// entry that is a regular file when the look runs and a directory whose `.git` leads outside
+/// when Git runs is read (`SECURITY.md`, L3b), which no static member can show.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per form that stays refused, built in place"
+)]
+fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
+    let outside = outside_with("still-outside", "STILL_OUTSIDE_6120");
+    let elsewhere = Scratch::new("still-elsewhere");
+    let elsewhere = std::fs::canonicalize(elsewhere.path()).unwrap();
+    let mkfifo = |path: &Path| {
+        let made = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success(), "mkfifo {}", path.display());
+    };
+    let gitfile_out = format!("gitdir: {}\n", outside.0.join(".git").display());
+    for (n, form) in [
+        "a gitfile naming a Git directory outside",
+        "a .git link to a Git directory outside",
+        "objects and refs linked outside",
+        "a commondir naming a directory outside",
+        "a commondir that is a link to a file outside",
+        "a FIFO at .git",
+        "a FIFO in the Git directory",
+        "a FIFO at commondir",
+        "a FIFO at the gitlink's entry",
+        "a FIFO above the gitlink",
+        "a link above the gitlink",
+        "a link above the gitlink, nothing checked out where it leads",
+        "a regular file at m beside a gitfile outside at z",
+        "a link at m beside a gitfile outside at z",
+        "a gitfile path holding a NUL",
+        "a gitfile path of 4,096 bytes or more",
+        "a gitfile larger than 1 MiB",
+        "a gitfile name with a final space that is a link outside",
+        "a commondir name with a final space that is a link outside",
+        "a .git link to a gitfile outside",
+        "a .git link to a gitfile inside",
+        "an embedded reftable submodule",
+        "a gitfile whose first line names inside and whose whole name leads outside",
+        "a gitfile naming an outside Git directory whose commondir lies under the root",
+        "a gitfile of 1 MiB and one byte",
+        "a commondir through a regular file and ..",
+        "a .git file beginning with a byte order mark",
+        "an empty .git file",
+        "a .git file of one byte",
+        "a .git file naming nothing (gitdir: and a newline)",
+        "a .git file naming nothing (gitdir: and line ends)",
+        "a commondir of line ends only",
+        "a .git file naming a path that does not exist",
+        "a .git file naming a regular file",
+        "a socket at .git",
+        "an unreadable directory above the gitlink",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sup = two_commits(&format!("still-{n}"));
+        let deep = matches!(
+            form,
+            "a FIFO above the gitlink"
+                | "a link above the gitlink"
+                | "a link above the gitlink, nothing checked out where it leads"
+                | "an unreadable directory above the gitlink"
+        );
+        let sub = if form == "an embedded reftable submodule" {
+            let sub = sup.0.join("m");
+            std::fs::create_dir(&sub).unwrap();
+            git(&sub, &["init", "-q", "--ref-format=reftable"]);
+            std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+            git(&sub, &["add", "f.txt"]);
+            git(&sub, &["commit", "-qm", "m"]);
+            git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+            git(&sup.0, &["commit", "-qm", "m"]);
+            sub
+        } else {
+            embedded_at(&sup.0, if deep { "p/m" } else { "m" })
+        };
+        let target = elsewhere.join(format!("t{n}"));
+        match form {
+            "a gitfile naming a Git directory outside" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                std::fs::write(sub.join(".git"), &gitfile_out).unwrap();
+            }
+            "a .git link to a Git directory outside" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git")).unwrap();
+            }
+            "objects and refs linked outside" => {
+                for entry in ["objects", "refs"] {
+                    std::fs::remove_dir_all(sub.join(".git").join(entry)).unwrap();
+                    std::os::unix::fs::symlink(
+                        outside.0.join(".git").join(entry),
+                        sub.join(".git").join(entry),
+                    )
+                    .unwrap();
+                }
+                std::fs::copy(outside.0.join(".git/HEAD"), sub.join(".git/HEAD")).unwrap();
+            }
+            "a commondir naming a directory outside" => {
+                std::fs::write(
+                    sub.join(".git/commondir"),
+                    format!("{}\n", outside.0.join(".git").display()),
+                )
+                .unwrap();
+            }
+            "a commondir that is a link to a file outside" => {
+                std::fs::write(&target, format!("{}\n", outside.0.join(".git").display())).unwrap();
+                std::os::unix::fs::symlink(&target, sub.join(".git/commondir")).unwrap();
+            }
+            "a FIFO at .git" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                mkfifo(&sub.join(".git"));
+            }
+            "a FIFO in the Git directory" => mkfifo(&sub.join(".git/FETCH_HEAD")),
+            "a FIFO at commondir" => mkfifo(&sub.join(".git/commondir")),
+            "a FIFO at the gitlink's entry" => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                mkfifo(&sub);
+            }
+            "a FIFO above the gitlink" => {
+                std::fs::remove_dir_all(sup.0.join("p")).unwrap();
+                mkfifo(&sup.0.join("p"));
+            }
+            "a link above the gitlink" => {
+                // (`p` leads to a directory whose `m` is a repository with the outside HEAD, and
+                // whose `.gitattributes` Git would open through the link)
+                std::fs::rename(sup.0.join("p"), &target).unwrap();
+                std::fs::remove_dir_all(target.join("m/.git")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), target.join("m/.git")).unwrap();
+                std::fs::write(target.join(".gitattributes"), "* diff\n").unwrap();
+                std::os::unix::fs::symlink(&target, sup.0.join("p")).unwrap();
+            }
+            "a link above the gitlink, nothing checked out where it leads" => {
+                // (no `.git` where it leads, so no look finds a Git directory outside: what
+                // refuses is the link on the way, which Git follows to `.gitattributes`)
+                std::fs::rename(sup.0.join("p"), &target).unwrap();
+                std::fs::remove_dir_all(target.join("m")).unwrap();
+                std::fs::create_dir(target.join("m")).unwrap();
+                std::fs::write(target.join(".gitattributes"), "* diff\n").unwrap();
+                std::os::unix::fs::symlink(&target, sup.0.join("p")).unwrap();
+            }
+            "a regular file at m beside a gitfile outside at z"
+            | "a link at m beside a gitfile outside at z" => {
+                let z = embedded_at(&sup.0, "z");
+                std::fs::remove_dir_all(z.join(".git")).unwrap();
+                std::fs::write(z.join(".git"), &gitfile_out).unwrap();
+                std::fs::remove_dir_all(&sub).unwrap();
+                if form.starts_with("a regular file") {
+                    std::fs::write(&sub, &gitfile_out).unwrap();
+                } else {
+                    std::os::unix::fs::symlink(&outside.0, &sub).unwrap();
+                }
+            }
+            "a gitfile path holding a NUL" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(sub.join(".git"), b"gitdir: ../gd\0/../gd-out\n").unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("gd-out")).unwrap();
+            }
+            "a gitfile path of 4,096 bytes or more" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                let mut text = "gitdir: ../gd".to_owned();
+                while text.len() < 4200 {
+                    text.push_str("/.");
+                }
+                text.push('\n');
+                std::fs::write(sub.join(".git"), text).unwrap();
+            }
+            "a gitfile larger than 1 MiB" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                let mut text = b"gitdir: ../gd".to_vec();
+                text.resize(text.len() + (1 << 20), b'\n');
+                std::fs::write(sub.join(".git"), text).unwrap();
+            }
+            "a gitfile name with a final space that is a link outside" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("gd ")).unwrap();
+                std::fs::write(sub.join(".git"), "gitdir: ../gd \n").unwrap();
+            }
+            "a commondir name with a final space that is a link outside" => {
+                std::os::unix::fs::symlink(outside.0.join(".git"), sub.join(".git/cd ")).unwrap();
+                std::fs::write(sub.join(".git/commondir"), "cd \n").unwrap();
+            }
+            "a .git link to a gitfile outside" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(&target, format!("gitdir: {}\n", sup.0.join("gd").display()))
+                    .unwrap();
+                std::os::unix::fs::symlink(&target, sub.join(".git")).unwrap();
+            }
+            "a .git link to a gitfile inside" => {
+                // (Git reads `gd` through it for HEAD and `x/gd` for the configuration and the
+                // object store: two readings; `x/gd` holds the outside repository's)
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::create_dir_all(sup.0.join("x/y")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("x/gd")).unwrap();
+                std::fs::write(sup.0.join("x/y/gf"), "gitdir: ../gd\n").unwrap();
+                std::os::unix::fs::symlink(sup.0.join("x/y/gf"), sub.join(".git")).unwrap();
+            }
+            "a gitfile whose first line names inside and whose whole name leads outside" => {
+                // (the reviewer's Y1: Git reads `m/../gd\n/../o`, the link `o` outside; a reader
+                // that stops at the first line end takes `../gd`, inside, and would answer)
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::create_dir(sup.0.join("gd\n")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("o")).unwrap();
+                std::fs::write(sub.join(".git"), "gitdir: ../gd\n/../o\n").unwrap();
+            }
+            "a gitfile naming an outside Git directory whose commondir lies under the root" => {
+                // (the reviewer's B11: only the Git directory's own roots check refuses it, before
+                // `commondir` beneath the outside directory is touched)
+                let cd = sup.0.join("cd");
+                std::fs::create_dir(&cd).unwrap();
+                for entry in ["objects", "refs", "config"] {
+                    std::fs::rename(sub.join(".git").join(entry), cd.join(entry)).unwrap();
+                }
+                std::fs::rename(sub.join(".git"), &target).unwrap();
+                std::fs::create_dir(target.join("refs")).unwrap();
+                std::fs::write(target.join("commondir"), format!("{}\n", cd.display())).unwrap();
+                std::fs::write(sub.join(".git"), format!("gitdir: {}\n", target.display()))
+                    .unwrap();
+            }
+            "a gitfile of 1 MiB and one byte" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                let mut text = b"gitdir: ../gd".to_vec();
+                text.resize((1 << 20) + 1, b'\n');
+                std::fs::write(sub.join(".git"), text).unwrap();
+            }
+            "a commondir through a regular file and .." => {
+                // (Astra's A-M4 case: Git resolves `cd/ordinary/..` component by component to
+                // `cd`; the system's strict resolution fails on a regular file: refused here)
+                let cd = sup.0.join("cd");
+                std::fs::create_dir(&cd).unwrap();
+                for entry in ["objects", "refs", "config"] {
+                    std::fs::rename(sub.join(".git").join(entry), cd.join(entry)).unwrap();
+                }
+                std::fs::create_dir(sub.join(".git/refs")).unwrap();
+                std::fs::write(cd.join("ordinary"), "x\n").unwrap();
+                std::fs::write(sub.join(".git/commondir"), "../../cd/ordinary/..\r\n").unwrap();
+            }
+            "a .git file beginning with a byte order mark"
+            | "an empty .git file"
+            | "a .git file of one byte"
+            | "a .git file naming nothing (gitdir: and a newline)"
+            | "a .git file naming nothing (gitdir: and line ends)"
+            | "a .git file naming a path that does not exist"
+            | "a .git file naming a regular file" => {
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(sup.0.join("gf"), "x\n").unwrap();
+                let text: &[u8] = match form {
+                    "a .git file beginning with a byte order mark" => {
+                        b"\xef\xbb\xbfgitdir: ../gd\n"
+                    }
+                    "an empty .git file" => b"",
+                    "a .git file of one byte" => b"g",
+                    "a .git file naming nothing (gitdir: and a newline)" => b"gitdir: \n",
+                    "a .git file naming nothing (gitdir: and line ends)" => b"gitdir: \n\r\n",
+                    "a .git file naming a path that does not exist" => b"gitdir:  ../gd\n",
+                    _ => b"gitdir: ../gf\n",
+                };
+                std::fs::write(sub.join(".git"), text).unwrap();
+            }
+            "a commondir of line ends only" => {
+                std::fs::write(sub.join(".git/commondir"), "\n").unwrap();
+            }
+            "a socket at .git" => {
+                std::fs::remove_dir_all(sub.join(".git")).unwrap();
+                drop(std::os::unix::net::UnixListener::bind(sub.join(".git")).unwrap());
+            }
+            "an unreadable directory above the gitlink" => {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(sup.0.join("p"), std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let answer = ask_within(&sup.0, &sup.0, "working_tree")
+            .unwrap_or_else(|| panic!("still refused, {form}: no answer within 60 s"));
+        if form == "an unreadable directory above the gitlink" {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(sup.0.join("p"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let error = answer
+            .err()
+            .unwrap_or_else(|| panic!("still refused, {form}: a working-tree read was answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, submodule_refusal(&sup.0).as_str()),
+            "still refused, {form}"
+        );
+    }
+}
+
+/// The C2.8b differential: the working-tree answer for `sup` is the acquisition's own, the one
+/// the command line gives for the same repository (`--git-working-tree --outline`, which runs no
+/// submodule look: the reading 0.11.1's server answered with; the three-binary measurement against
+/// the published 0.11.1 is in the lane's record), its files name `changed`, and neither the outline
+/// nor the hunks carry `outside_head` or `marker`.
+fn answered_as_the_acquisition(sup: &Path, what: &str, changed: &str, outside: (&str, &str)) {
+    let engine = allowing(&[sup]);
+    let mut answer = call(&engine, &json!({"repo": sup, "selection": "working_tree"}))
+        .unwrap_or_else(|e| {
+            panic!(
+                "C2.8b, {what}: the working-tree read was refused: {}",
+                e.message
+            )
+        });
+    answer
+        .as_object_mut()
+        .unwrap()
+        .remove("acquisition")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["--git-working-tree", "--outline", "--repo"])
+        .arg(sup)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "C2.8b, {what}: (control) the command line failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        answer, cli,
+        "C2.8b, {what}: the working-tree answer is not the acquisition's own"
+    );
+    assert!(
+        answer["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == changed),
+        "C2.8b, {what}: the answer does not name {changed}: {answer}"
+    );
+    let hunks = call(
+        &engine,
+        &json!({"repo": sup, "selection": "working_tree", "view": "hunks"}),
+    )
+    .unwrap_or_else(|e| panic!("C2.8b, {what}: the hunks view was refused: {}", e.message));
+    for text in [answer.to_string(), hunks.to_string()] {
+        assert!(
+            !text.contains(outside.0) && !text.contains(outside.1),
+            "C2.8b, {what}: the outside repository is in the answer"
+        );
+    }
+}
+
+/// Lane C2.8b of 0.11.2, KI-041: a gitlink whose working-tree entry is a regular file, or lies
+/// under one (the ordinary change from a submodule to a file, not yet staged), is answered as the
+/// acquisition answers it: Git reads it as a type change (or, under a file, a deletion): it can
+/// open the file at the entry and put its content in the diff, and it does not descend into it as
+/// a submodule. Measured with Git 2.56.1 on every Git command a working-tree read runs
+/// (lane C2.8b, `out/c28b-trace-m1.txt` T1 and T2: `lstat` and the file's own content, nothing
+/// beneath it; no open outside); Git's source: `ce_match_stat_basic` reads a gitlink's HEAD only
+/// for a directory. 0.11.1 answered both; part two of lane C2 refused them. The file's bytes name
+/// an outside Git directory as a `.git` file would: nothing reads them so.
+#[test]
+fn a_gitlink_entry_that_is_a_regular_file_or_lies_under_one_is_answered() {
+    let outside = outside_with("file-entry-outside", "FILE_ENTRY_OUTSIDE_2207");
+    let outside_head = head_of(&outside.0);
+    let gitfile_out = format!("gitdir: {}\n", outside.0.join(".git").display());
+    for (n, (form, gitlink, replaced)) in [
+        ("a regular file at the entry", "m", "m"),
+        ("a regular file above the entry", "p/m", "p"),
+        ("a regular file beside a checked-out submodule", "m", "m"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sup = two_commits(&format!("file-entry-{n}"));
+        embedded_at(&sup.0, gitlink);
+        if form.ends_with("checked-out submodule") {
+            embedded_at(&sup.0, "z");
+        }
+        std::fs::remove_dir_all(sup.0.join(replaced)).unwrap();
+        std::fs::write(sup.0.join(replaced), &gitfile_out).unwrap();
+        // (positive control, round 2 row 10: read as a `.git` file, these bytes lead Git to the
+        // outside repository, whose HEAD is the one no answer may carry)
+        let resolved = Command::new("git")
+            .args(["rev-parse", "--resolve-git-dir"])
+            .arg(sup.0.join(replaced))
+            .output()
+            .unwrap();
+        let resolved = String::from_utf8(resolved.stdout).unwrap();
+        let reached = Command::new("git")
+            .arg("--git-dir")
+            .arg(resolved.trim())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(reached.stdout).unwrap().trim(),
+            outside_head,
+            "(control) {form}: the file's bytes do not lead Git outside"
+        );
+        answered_as_the_acquisition(
+            &sup.0,
+            form,
+            gitlink,
+            (&outside_head, "FILE_ENTRY_OUTSIDE_2207"),
+        );
+    }
+}
+
+/// A KI-044 member: a superproject whose checked-out submodule `m` has a commit its gitlink does
+/// not record; its Git directory (`commondir` false) or its objects, refs and configuration (true)
+/// moved to `<sup>/<real>`; `m/.git` (a file) or `m/.git/commondir` holding `bytes`; and a link
+/// `<sup>/<decoy>` to `outside`'s Git directory where another reading of `bytes` would land.
+/// Returns the superproject and the submodule's HEAD.
+fn named_by(
+    n: usize,
+    commondir: bool,
+    bytes: &[u8],
+    (real, decoy): (&[u8], Option<&[u8]>),
+    outside: &Path,
+) -> (Dir, String) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let sup = two_commits(&format!("named-{commondir}-{n}"));
+    let sub = embedded_at(&sup.0, "m");
+    std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+    git(&sub, &["commit", "-qam", "m2"]);
+    let head = head_of(&sub);
+    let real = sup.0.join(std::ffi::OsStr::from_bytes(real));
+    if commondir {
+        std::fs::create_dir(&real).unwrap();
+        for entry in ["objects", "refs", "config", "packed-refs"] {
+            if sub.join(".git").join(entry).exists() {
+                std::fs::rename(sub.join(".git").join(entry), real.join(entry)).unwrap();
+            }
+        }
+        std::fs::create_dir(sub.join(".git/refs")).unwrap();
+        std::fs::write(sub.join(".git/commondir"), bytes).unwrap();
+    } else {
+        std::fs::rename(sub.join(".git"), &real).unwrap();
+        std::fs::write(sub.join(".git"), bytes).unwrap();
+    }
+    if let Some(decoy) = decoy {
+        std::os::unix::fs::symlink(
+            outside.join(".git"),
+            sup.0.join(std::ffi::OsStr::from_bytes(decoy)),
+        )
+        .unwrap();
+    }
+    (sup, head)
+}
+
+/// Lane C2.8b of 0.11.2, KI-044: a submodule's `.git` file and `commondir` have their prefix and
+/// final line ends read as Git 2.56.1 reads them, the name's bytes unchanged (`read_gitfile_raw`, `get_common_dir_noenv`: every final `\n` and `\r`
+/// dropped, nothing else; a final space or tab, a control byte, a byte that is not UTF-8 kept;
+/// a `.git` file up to 1 MiB), and each such form is answered as the acquisition answers it,
+/// carrying the submodule's own HEAD. Measured: Git reads the directory these bytes name and not
+/// the one another reading would (lane C2.8b, `out/c28b-trace-m1.txt` G1 to G6, G9, G10, C1 to
+/// C6). Each member has a decoy: a link to an outside Git directory at the name a trimmed, a
+/// one-newline or a lossy reading lands on, so a reader that differs from Git's reads outside and
+/// is refused (or answers with the outside HEAD). 0.11.1 answered each; C2.8 refused each.
+/// One KI-044 member: its name, whether the bytes are a `commondir`, the bytes, the name Git
+/// reads them as, and the decoy's name.
+type NamedForm<'a> = (&'a str, bool, Vec<u8>, &'a [u8], Option<&'a [u8]>);
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per byte form, at `.git` and at `commondir`"
+)]
+fn submodule_git_file_and_commondir_forms_git_reads_are_answered() {
+    let outside = outside_with("named-outside", "NAMED_OUTSIDE_5150");
+    let outside_head = head_of(&outside.0);
+    let mut many_newlines = b"gitdir: ../gd".to_vec();
+    many_newlines.resize(5000, b'\n');
+    let mut forms: Vec<NamedForm> = vec![
+        (
+            "a final space",
+            false,
+            b"gitdir: ../gd \n".to_vec(),
+            b"gd ",
+            Some(b"gd"),
+        ),
+        (
+            "a final tab",
+            false,
+            b"gitdir: ../gd\t\n".to_vec(),
+            b"gd\t",
+            Some(b"gd"),
+        ),
+        (
+            "a final \\r\\n",
+            false,
+            b"gitdir: ../gd\r\n".to_vec(),
+            b"gd",
+            Some(b"gd\r"),
+        ),
+        (
+            "two final newlines",
+            false,
+            b"gitdir: ../gd\n\n".to_vec(),
+            b"gd",
+            Some(b"gd\n"),
+        ),
+        (
+            "final \\n\\r\\n\\r",
+            false,
+            b"gitdir: ../gd\n\r\n\r".to_vec(),
+            b"gd",
+            Some(b"gd\n"),
+        ),
+        (
+            "a control byte",
+            false,
+            b"gitdir: ../g\x01d\n".to_vec(),
+            b"g\x01d",
+            Some(b"gd"),
+        ),
+        ("a file of 5,000 bytes", false, many_newlines, b"gd", None),
+        (
+            "commondir, a final space",
+            true,
+            b"../../cd \n".to_vec(),
+            b"cd ",
+            Some(b"cd"),
+        ),
+        (
+            "commondir, a final tab",
+            true,
+            b"../../cd\t\n".to_vec(),
+            b"cd\t",
+            Some(b"cd"),
+        ),
+        (
+            "commondir, a final \\r\\n",
+            true,
+            b"../../cd\r\n".to_vec(),
+            b"cd",
+            Some(b"cd\r"),
+        ),
+        (
+            "commondir, two final newlines",
+            true,
+            b"../../cd\n\n".to_vec(),
+            b"cd",
+            Some(b"cd\n"),
+        ),
+    ];
+    let mut one_mib = b"gitdir: ../gd".to_vec();
+    one_mib.resize(1 << 20, b'\n');
+    forms.extend([
+        // (round 2, ruling 1 row 3: a name ending in Unicode white space the base refused)
+        (
+            "a final no-break space",
+            false,
+            "gitdir: ../gd\u{a0}\n".into(),
+            "gd\u{a0}".as_bytes(),
+            Some(b"gd".as_slice()),
+        ),
+        (
+            "a final em space",
+            false,
+            "gitdir: ../gd\u{2003}\n".into(),
+            "gd\u{2003}".as_bytes(),
+            Some(b"gd".as_slice()),
+        ),
+        (
+            "a final ideographic space",
+            false,
+            "gitdir: ../gd\u{3000}\n".into(),
+            "gd\u{3000}".as_bytes(),
+            Some(b"gd".as_slice()),
+        ),
+        (
+            "commondir, a final no-break space",
+            true,
+            "../../cd\u{a0}\n".into(),
+            "cd\u{a0}".as_bytes(),
+            Some(b"cd".as_slice()),
+        ),
+        (
+            "commondir, a final em space",
+            true,
+            "../../cd\u{2003}\n".into(),
+            "cd\u{2003}".as_bytes(),
+            Some(b"cd".as_slice()),
+        ),
+        (
+            "commondir, a final ideographic space",
+            true,
+            "../../cd\u{3000}\n".into(),
+            "cd\u{3000}".as_bytes(),
+            Some(b"cd".as_slice()),
+        ),
+        // (row 6: an inner `\r`; a reader that stops at the first line end takes `g`, outside)
+        (
+            "an inner \\r",
+            false,
+            b"gitdir: ../g\rd\n".to_vec(),
+            b"g\rd".as_slice(),
+            Some(b"g".as_slice()),
+        ),
+        (
+            "commondir, an inner \\r",
+            true,
+            b"../../c\rd\n".to_vec(),
+            b"c\rd".as_slice(),
+            Some(b"c".as_slice()),
+        ),
+        // (row 9: exactly 1 MiB, Git's bound, answered; 1 MiB and one byte is refused)
+        (
+            "a file of exactly 1 MiB",
+            false,
+            one_mib,
+            b"gd".as_slice(),
+            None,
+        ),
+    ]);
+    // (a name that is not UTF-8: Linux keeps its bytes; macOS file systems refuse such a name)
+    if cfg!(target_os = "linux") {
+        forms.push((
+            "a byte that is not UTF-8",
+            false,
+            b"gitdir: ../gd\xff\n".to_vec(),
+            b"gd\xff",
+            Some("gd\u{fffd}".as_bytes()),
+        ));
+        forms.push((
+            "commondir, a byte that is not UTF-8",
+            true,
+            b"../../cd\xff\n".to_vec(),
+            b"cd\xff",
+            Some("cd\u{fffd}".as_bytes()),
+        ));
+    }
+    for (n, (form, commondir, bytes, real, decoy)) in forms.into_iter().enumerate() {
+        let (sup, head) = named_by(n, commondir, &bytes, (real, decoy), &outside.0);
+        let answer = ask_within(&sup.0, &sup.0, "working_tree")
+            .unwrap_or_else(|| panic!("C2.8b, {form}: no answer within 60 s"))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "C2.8b, {form}: the working-tree read was refused: {}",
+                    e.message
+                )
+            });
+        assert!(
+            answer.to_string().contains(&head) || {
+                let hunks = call(
+                    &allowing(&[&sup.0]),
+                    &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+                )
+                .unwrap();
+                hunks.to_string().contains(&head)
+            },
+            "C2.8b, {form}: the submodule's own HEAD is not in the answer"
+        );
+        answered_as_the_acquisition(&sup.0, form, "m", (&outside_head, "NAMED_OUTSIDE_5150"));
+    }
+    // (round 2, ruling 1 row 4, Astra A-M4: a 4,102-byte `.git` file naming a Git directory under
+    // the root by a 4,093-byte absolute spelling. Git does not resolve it (it checks the spelling
+    // with `/HEAD` appended, past the system's bound); this server does. Answered as the
+    // acquisition answers it, without the submodule's HEAD: an answer carries a changed
+    // submodule's id only where Git resolves the submodule and reports it)
+    let (sup, sub) = moved_store("named-abs-4093", false);
+    let head = head_of(&sup.0.join("gd"));
+    let name = padded(&sup.0.join("gd").to_string_lossy(), 4093);
+    std::fs::write(sub.join(".git"), format!("gitdir: {name}\n")).unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "a 4,093-byte absolute spelling",
+        "src/lib.rs",
+        (&outside_head, "NAMED_OUTSIDE_5150"),
+    );
+    let hunks = call(
+        &allowing(&[&sup.0]),
+        &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+    )
+    .unwrap();
+    assert!(
+        !hunks.to_string().contains(&head),
+        "C2.8b, a 4,093-byte absolute spelling: the submodule's HEAD is in the answer, which Git does not resolve"
+    );
+}
+
+/// `lead` padded with `/.` (and one final `/` for an odd count) to exactly `len` bytes: a spelling
+/// of the same directory of the length a member needs.
+fn padded(lead: &str, len: usize) -> String {
+    assert!(len >= lead.len(), "{lead} is longer than {len}");
+    let mut name = lead.to_owned();
+    while name.len() + 2 <= len {
+        name.push_str("/.");
+    }
+    if name.len() < len {
+        name.push('/');
+    }
+    assert_eq!(name.len(), len);
+    name
+}
+
+/// A superproject whose checked-out submodule `m` has a commit its gitlink does not record, its
+/// Git directory moved to `<sup>/gd` (`commondir` false) or its objects, refs and configuration
+/// moved to `<sup>/cd` (true). The caller writes `m/.git` or `m/.git/commondir`.
+fn moved_store(name: &str, commondir: bool) -> (Dir, PathBuf) {
+    let sup = two_commits(name);
+    let sub = embedded_at(&sup.0, "m");
+    std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+    git(&sub, &["commit", "-qam", "m2"]);
+    if commondir {
+        let cd = sup.0.join("cd");
+        std::fs::create_dir(&cd).unwrap();
+        for entry in ["objects", "refs", "config", "packed-refs"] {
+            if sub.join(".git").join(entry).exists() {
+                std::fs::rename(sub.join(".git").join(entry), cd.join(entry)).unwrap();
+            }
+        }
+        std::fs::create_dir(sub.join(".git/refs")).unwrap();
+    } else {
+        std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+    }
+    (sup, sub)
+}
+
+/// Review of C2.8b, ruling 1 row 1 (Astra A-M1, C28B-CL-1): the base's answers are kept. A
+/// `.git` file or a `commondir` the base `1327e556` read (at most 4,096 bytes; an unchanged regular
+/// file whose whole read has the length `lstat` gave) is resolved as the base resolved it, with
+/// no bound on the joined path: a 4,096-byte `commondir`
+/// with no final newline naming a store under the root by an absolute spelling (Astra's
+/// `common-4096-no-lf`); a relative `commondir` whose joined spelling is 4,096 bytes (Astra's
+/// `common-relative4096`); a `commondir` of `../../cd` and `/.` to a name of 4,088 bytes (the
+/// reviewer's C8); a `.git` file `gitdir: ../gd` and `/.` to a name of 4,087 bytes (B2: Git
+/// resolves nothing there, the base answered). Each is answered as the acquisition answers it
+/// (the three-binary table in the lane's record shows each equal to the base's answer). A file
+/// over 4,096 bytes (read only since C2.8b) keeps this server's own bound: a 4,097-byte `.git`
+/// file whose join is 4,095 bytes is answered, one whose join is 4,096 bytes is refused.
+#[test]
+fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes() {
+    let outside = outside_with("kept-outside", "KEPT_OUTSIDE_4096");
+    let outside_head = head_of(&outside.0);
+    let marker = (outside_head.as_str(), "KEPT_OUTSIDE_4096");
+    // Astra's common-4096-no-lf: 4,096 bytes, an absolute spelling, no final newline
+    let (sup, sub) = moved_store("kept-abs-4096", true);
+    let name = padded(&sup.0.join("cd").to_string_lossy(), 4096);
+    std::fs::write(sub.join(".git/commondir"), &name).unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, commondir 4,096 bytes absolute",
+        "m",
+        marker,
+    );
+    // Astra's common-relative4096: the joined spelling 4,096 bytes
+    let (sup, sub) = moved_store("kept-rel-4096", true);
+    let base = sub.join(".git").as_os_str().len() + 1;
+    let name = padded("../../cd", 4096 - base);
+    std::fs::write(sub.join(".git/commondir"), format!("{name}\n")).unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, commondir joined to 4,096 bytes",
+        "m",
+        marker,
+    );
+    // the reviewer's C8: a name of 4,088 bytes
+    let (sup, sub) = moved_store("kept-c8", true);
+    std::fs::write(
+        sub.join(".git/commondir"),
+        format!("{}\n", padded("../../cd", 4088)),
+    )
+    .unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, commondir name of 4,088 bytes",
+        "m",
+        marker,
+    );
+    // the reviewer's B2: a `.git` file whose name is 4,087 bytes
+    let (sup, sub) = moved_store("kept-b2", false);
+    std::fs::write(
+        sub.join(".git"),
+        format!("gitdir: {}\n", padded("../gd", 4087)),
+    )
+    .unwrap();
+    answered_as_the_acquisition(
+        &sup.0,
+        "the base's answers are kept, .git file name of 4,087 bytes",
+        "src/lib.rs",
+        marker,
+    );
+    // a file over 4,096 bytes: this server's own bound, both sides of it
+    for (joined, answered) in [(4095, true), (4096, false)] {
+        let (sup, sub) = moved_store(&format!("kept-long-{joined}"), false);
+        let at = sub.as_os_str().len() + 1;
+        let mut text = format!("gitdir: {}", padded("../gd", joined - at)).into_bytes();
+        text.resize(4097.max(text.len() + 1), b'\n');
+        assert!(text.len() > 4096);
+        std::fs::write(sub.join(".git"), &text).unwrap();
+        let what = format!("a .git file of {} bytes joined to {joined}", text.len());
+        if answered {
+            answered_as_the_acquisition(&sup.0, &what, "src/lib.rs", marker);
+        } else {
+            let error = ask_within(&sup.0, &sup.0, "working_tree")
+                .unwrap_or_else(|| panic!("{what}: no answer within 60 s"))
+                .err()
+                .unwrap_or_else(|| panic!("{what}: a working-tree read was answered"));
+            assert_eq!(error.message, submodule_refusal(&sup.0), "{what}");
+        }
+    }
+}
+
+/// Review of C2.8b, the closing ruling row 1 (Vesper M1, Astra A-M1, C28B-CL-1): the join bound is
+/// skipped only for an unchanged regular file whose whole read has the length `lstat` gave and
+/// which the earlier reader's parser accepted with the same name, decided on the file's original
+/// bytes; a form only this package reads keeps it in a short file too. Each member is a
+/// `.git` file of at most 4,096 bytes naming the submodule's Git directory, moved to `<sup>/<dir>`
+/// under the root: joined to 4,096 bytes it is refused (round 2 exempted it by its size, and
+/// answered the terminator forms where the base and round 1 refused: Vesper's two inputs among
+/// them); joined to 4,095 bytes it is answered as the acquisition answers it (a form this package
+/// reads). The forms: a final `\r`, `\r\n`, `\n\n`, `\n\r`; an ASCII space and a tab at the end;
+/// U+00A0, U+2003, U+3000, U+1680, U+2028 at the end; U+0085, DEL, U+0090, a tab and a `\r`
+/// inside; a byte that is not UTF-8 (Linux).
+#[test]
+fn a_form_only_this_package_reads_keeps_the_join_bound_in_a_short_file() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let outside = outside_with("short-form-outside", "SHORT_FORM_OUTSIDE_4158");
+    let outside_head = head_of(&outside.0);
+    let mut forms: Vec<(&str, Vec<u8>, &[u8])> = vec![
+        ("a final \\r", b"gd".to_vec(), b"\r"),
+        ("a final \\r\\n", b"gd".to_vec(), b"\r\n"),
+        ("two final \\n", b"gd".to_vec(), b"\n\n"),
+        ("a final \\n\\r", b"gd".to_vec(), b"\n\r"),
+        ("an ASCII space at the end", b"gd ".to_vec(), b"\n"),
+        ("a tab at the end", b"gd\t".to_vec(), b"\n"),
+        ("U+00A0 at the end", "gd\u{a0}".into(), b"\n"),
+        ("U+2003 at the end", "gd\u{2003}".into(), b"\n"),
+        ("U+3000 at the end", "gd\u{3000}".into(), b"\n"),
+        ("U+1680 at the end", "gd\u{1680}".into(), b"\n"),
+        ("U+2028 at the end", "gd\u{2028}".into(), b"\n"),
+        ("U+0085 inside", "g\u{85}d".into(), b"\n"),
+        ("DEL inside", b"g\x7fd".to_vec(), b"\n"),
+        ("U+0090 inside", "g\u{90}d".into(), b"\n"),
+        ("a tab inside", b"g\td".to_vec(), b"\n"),
+        ("a \\r inside", b"g\rd".to_vec(), b"\n"),
+    ];
+    // (a name that is not UTF-8: Linux keeps its bytes; macOS file systems refuse such a name)
+    if cfg!(target_os = "linux") {
+        forms.push(("a byte that is not UTF-8", b"gd\xff".to_vec(), b"\n"));
+    }
+    for (n, (form, dir, tail)) in forms.into_iter().enumerate() {
+        for joined in [4096, 4095] {
+            let sup = two_commits(&format!("short-form-{n}-{joined}"));
+            let sub = embedded_at(&sup.0, "m");
+            std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+            git(&sub, &["commit", "-qam", "m2"]);
+            std::fs::rename(
+                sub.join(".git"),
+                sup.0.join(std::ffi::OsStr::from_bytes(&dir)),
+            )
+            .unwrap();
+            // `../`, one more `/` for an odd count, `./` as needed, then the directory's name
+            let want = joined - sub.as_os_str().len() - 1;
+            let mut name = b"../".to_vec();
+            if (want - name.len() - dir.len()) % 2 == 1 {
+                name.push(b'/');
+            }
+            while name.len() + dir.len() < want {
+                name.extend_from_slice(b"./");
+            }
+            name.extend_from_slice(&dir);
+            assert_eq!(name.len(), want, "{form}");
+            let text = [b"gitdir: ".as_slice(), &name, tail].concat();
+            assert!(
+                text.len() <= 4096,
+                "{form}: the file is {} bytes",
+                text.len()
+            );
+            std::fs::write(sub.join(".git"), &text).unwrap();
+            let what = format!(
+                "C2.8b closing, {form}, a file of {} bytes joined to {joined}",
+                text.len()
+            );
+            if joined == 4096 {
+                let error = ask_within(&sup.0, &sup.0, "working_tree")
+                    .unwrap_or_else(|| panic!("{what}: no answer within 60 s"))
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: a working-tree read was answered"));
+                assert_eq!(
+                    (error.code, error.message.as_str()),
+                    (INVALID_PARAMS, submodule_refusal(&sup.0).as_str()),
+                    "{what}"
+                );
+            } else {
+                answered_as_the_acquisition(
+                    &sup.0,
+                    &what,
+                    "src/lib.rs",
+                    (&outside_head, "SHORT_FORM_OUTSIDE_4158"),
+                );
+            }
         }
     }
 }
