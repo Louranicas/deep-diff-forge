@@ -1043,10 +1043,12 @@ pub fn bind_explicit(socket_path: &Path) -> std::io::Result<BoundListener> {
 /// it is left to the validation, as an existing parent is.
 ///
 /// A umask that takes the owner's read permission away leaves the new directory one that cannot
-/// be opened to be secured (0300 under umask 0477). It is then refused, with the remedy, and the
-/// directories this call made are removed again (lane DS, round 2, DS-A2: the first round left it
-/// at 0300 and exited 6 without saying why; 0.11.1 chmodded it by path and served). They are
-/// removed with `rmdir`, which removes only an empty directory and never follows a link.
+/// be opened to be secured (0300 under umask 0477). It is then refused, with the remedy, and
+/// cleanup attempts to remove empty directories at the paths this call created (lane DS, round 2,
+/// DS-A2: the first round left it at 0300 and exited 6 without saying why; 0.11.1 chmodded it by
+/// path and served), with `rmdir`, which removes only an empty directory and never follows a link;
+/// a removal that fails is not reported. Failure while creating an ancestor reports the operating
+/// system's error instead.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     // The missing directories, outermost first.
@@ -1093,7 +1095,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
             let remedy = std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
-                    "the socket's new parent directory {} was created without the owner's read permission (the umask removes it), so it cannot be opened and secured: {err}; it was removed again. Create the socket's parent directory yourself, owner-only (mode 0700), or start the daemon with a umask that leaves the owner read, write and search (such as 0077)",
+                    "the socket's new parent directory {} was created without the owner's read permission (the umask removes it), so it cannot be opened and secured: {err}; cleanup will attempt to remove it. Create the socket's parent directory yourself, owner-only (mode 0700), or start the daemon with a umask that leaves the owner read, write and search (such as 0077)",
                     leaf.display()
                 ),
             );

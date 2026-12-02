@@ -19,9 +19,9 @@
 //!
 //! **Its evidence** is read, not counted: nothing here counts allocations (the workspace forbids
 //! unsafe code). The array, string and scratch sizes were read from `serde_json` 1.0.154's value
-//! visitor and slice reader and the node sizes from the standard library's `BTreeMap`; a test
-//! compares the estimate with the capacities a parsed value holds (with the map nodes at the same
-//! formula), and the release binary's peak memory was measured on every shape. It assumes
+//! visitor and slice reader and the node sizes from the standard library's `BTreeMap`.
+//! Release-binary RSS was measured on the benchmark fixtures. The structural tests compare value
+//! capacities and the map-node estimate. It assumes
 //! `serde_json` without `preserve_order` (a map would be an `IndexMap`, which this under-counts),
 //! `arbitrary_precision` (a number would hold a string) or `float_roundtrip`; a test fails if the
 //! first two are switched on, and the third is said here.

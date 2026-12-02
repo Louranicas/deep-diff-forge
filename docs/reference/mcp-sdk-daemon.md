@@ -134,13 +134,11 @@ server on an owner-private Unix domain socket.
   session other clients hold and have not used since ([`SECURITY.md`, local
   daemon](../../SECURITY.md#local-daemon)).
 - **Bounded connections and work.** At most eight data connections are admitted (two control
-  slots beyond them answer only the `daemon.*` control methods, and beyond those a stop is
-  answered), and their requests run in parallel. A client of the daemon's own account can hold
+  slots beyond them answer only the `daemon.*` control methods), and their requests run in parallel. Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. A client of the daemon's own account can hold
   every data slot for as long as it keeps sending requests; the control slots still answer
-  daemon.health, daemon.status, daemon.metrics and daemon.shutdown, and beyond them a stop is
-  answered. A request line is parsed only when its parse estimate is at most 8 times its length
+  daemon.health, daemon.status, daemon.metrics and daemon.shutdown, and beyond them a stop is eligible for a reply. Data requests are screened before full parsing. Reserved and overflow connections first classify a frame of at most 4,096 bytes, including its newline. A data request line is parsed only when its parse estimate is at most 8 times its length
   plus 16 MiB and at most 256 MiB; a denser line is refused `INVALID_REQUEST` (-32600) with its
-  id when one can be read, and MCP gives a dense notification no answer. The request weights in
+  id when one can be read, and on MCP only a line the scan proves to be a notification (valid JSON, an object whose top-level member names are all written literally, none of them `id`) gets no answer. The request weights in
   flight are capped at 128 MiB, first come, first served among data requests, a request weighing
   the larger of its line and its parsed form; a request heavier than the cap runs alone;
   requests waiting for admission hold their line and parsed form (at most about 1.55 GiB across

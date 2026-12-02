@@ -385,7 +385,7 @@ deep-diff-forge cache prune --max-size 20GiB
 | Oversized payload | Reject with structured error. | Request over 80 MiB (`MAX_REQUEST_BYTES`, newline counted): `INVALID_REQUEST` (-32600), connection closes. Response over 80 MiB (errors included, measured after `json_line_safe` + newline): `RESOURCE_EXHAUSTED` (8). Error messages are cut at 4 KiB (`MAX_ERROR_MESSAGE_BYTES = 4,096`) on both daemon and MCP. |
 | Client disconnect / slow reader | Cancel work, release slot. | Disconnecting does not cancel dispatch. On a data connection the daemon sets a 30-second execution deadline before processing the request. Dispatch checks it between stages, so a stage already running can finish later. The admission permit is released when dispatch returns. The connection worker still has to finish handling the response. Control-slot requests have no execution deadline. The read reservation is given back when the request is answered, and the worker then finds the connection closed, ends and frees its slot. A response the server cannot write whole within 30 s from the start of its write (`RESPONSE_WRITE_LIMIT`, non-blocking) ends the connection. |
 | Out of budget | Preserve patch truth / fail closed. | Patch input over 64 MiB byte budget or parser line budget is refused (`PATCH_PARSE_FAILED` 4 on daemon, exit 4 on CLI). |
-| Connection saturation (9th+ connection) | Apply backpressure without blocking operators. | Beyond the 8 data slots (`MAX_CONNECTIONS`), 2 control slots (`CONTROL_CONNECTIONS`) accept one request of at most 4 KiB (`CONTROL_REQUEST_BYTES`) within 5 s (`CONTROL_READ_TIMEOUT`). `daemon.health`, `daemon.status`, `daemon.metrics` and `daemon.shutdown` are answered; any other method is refused `RESOURCE_EXHAUSTED` (8) with "connection limit", then the connection closes. If both control slots are also held, an incoming connection gets 250 ms (`FULL_READ_TIMEOUT`) to send `daemon.shutdown` (answered by the overflow thread, which reads every such connection without blocking; at most 16 wait there and 16 in its queue, and a further arrival closes the longest waiting unanswered); anything else is closed unanswered and the CLI reports `no answer from the daemon at PATH (it may be at its connection limit; retry)` (exit 6). `SIGTERM` / `SIGINT` always stop the daemon cleanly. |
+| Connection saturation (9th+ connection) | Apply backpressure without blocking operators. | Beyond the 8 data slots (`MAX_CONNECTIONS`), 2 control slots (`CONTROL_CONNECTIONS`) accept one request of at most 4 KiB (`CONTROL_REQUEST_BYTES`) within 5 s (`CONTROL_READ_TIMEOUT`). `daemon.health`, `daemon.status`, `daemon.metrics` and `daemon.shutdown` are answered; any other method is refused `RESOURCE_EXHAUSTED` (8) with "connection limit", then the connection closes. If both control slots are also held, an incoming connection goes to the overflow thread. Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. (The deadline is `FULL_READ_TIMEOUT`; at most 16 connections wait in each stage.) A further arrival closes the longest-waiting overflow connection, which can be a stop still half sent; the client retries. Anything else is closed unanswered and the CLI reports `no answer from the daemon at PATH (it may be at its connection limit; retry)` (exit 6). `SIGTERM` / `SIGINT` always stop the daemon cleanly. |
 
 ## Observability
 
@@ -405,10 +405,7 @@ Implemented:
     (bucket upper bounds; `null` means ≥ 2²² µs / ~4.19 s). Unknown methods, unparsable lines, and pre-parse refusals
     (non-UTF-8, > 80 MiB, too dense to parse, or sent during shutdown) count under `(unknown)`.
   - **`admission`:** `admitted`, `waited`, `wait_us`, `busy` (refused after
-    the 30 s admission wait), `peak_in_flight_bytes` and `peak_running`. The four control
-    requests take no permit: they count in `admitted`, and `running` and `peak_running` take a
-    sample (the requests running plus this one), so two overlapping control requests need not
-    raise `peak_running` to two; `peak_in_flight_bytes` passes the 128 MiB cap when a request
+    the 30 s admission wait), `peak_in_flight_bytes` and `peak_running`. The four control requests take no permit. On a control dispatch, the server increments admitted and samples the number of active data permits plus this control for peak_running. Two overlapping control requests need not raise `peak_running` to two; `peak_in_flight_bytes` passes the 128 MiB cap when a request
     heavier than it runs alone.
   - **`connections`:** `accepted`, `refused_at_limit`, `refused_peer` (another
     user), and `errors` (read deadline, reset, or client disconnect before
@@ -536,9 +533,7 @@ Deployment sizing notes:
   for CLI runs. Under the 128 MiB in-flight cap (`MAX_IN_FLIGHT_BYTES`), up to
   two 64 MiB requests run concurrently (~2.2 GB), plus up to 160 MiB of buffered
   request lines (`MAX_READ_BYTES`) and up to 128 MiB of retained sessions
-  (`MAX_RETAINED_SESSION_BYTES`, the parsed patch payload; the allocator's overhead and the
-  open in progress come on top: 574 to 668 MB peak measured with 64 opens of a 66.9 MB binary
-  patch). Before admission each request line being read may also hold its parsed form, at most
+  (`MAX_RETAINED_SESSION_BYTES`, the parsed patch payload; the allocator's overhead and the open in progress come on top. For 64 successive opens of this 66,932,430-byte fixture, VmRSS after the last reply was 190,192 KiB on `be05fa5f` and 226,860 KiB on `8838f448`. The maximum post-reply sample across the runs was 473,004 KiB. Process VmHWM reached 668,008 and 574,044 KiB, respectively. These measurements do not bound other runs.) Before admission each request line being read may also hold its parsed form, at most
   8 times its length plus 16 MiB and at most 256 MiB (about 1.55 GiB across connections,
   computed).
 - **`/tmp` inodes:** heavy parallel council or mutation runs create many small
