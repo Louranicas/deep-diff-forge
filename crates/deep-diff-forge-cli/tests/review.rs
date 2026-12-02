@@ -387,3 +387,24 @@ fn palette_with_cmd_is_noted_and_changes_nothing() {
         );
     }
 }
+
+/// Lane TUI round 2, row 8 (A-M3): with its standard output not a terminal, the live `review`
+/// refuses with the usage exit before it opens any file: an unreadable `--findings` file is not
+/// reached (0.11.1 and the first round of this lane exited 3 on it). `--probe` still reads it.
+#[test]
+fn the_redirected_refusal_comes_before_any_file_is_opened() {
+    let scratch = deep_diff_forge_testkit::Scratch::new("review-redirect-first");
+    let absent = scratch.join("absent.jsonl");
+    let absent = absent.to_str().unwrap();
+    let (code, stdout, stderr) = run(&["review", "--findings", absent], PATCH);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("standard output is not a terminal"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("absent.jsonl"), "{stderr}");
+    let (code, _, stderr) = run(&["review", "--probe", "--findings", absent], PATCH);
+    assert_ne!(code, 0, "--probe reads the findings file: {stderr}");
+    assert!(stderr.contains("absent.jsonl"), "{stderr}");
+}

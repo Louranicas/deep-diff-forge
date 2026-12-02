@@ -1022,23 +1022,24 @@ fn review_cmd(opts: &[String]) {
         },
         REVIEW_USAGE,
     );
-    let findings = flag_value(opts, "--findings").map(|path| read_findings_or_exit(&path));
-    // An unknown command name or a size that is not a number is refused before stdin is read.
-    // Before, the name fell through to `rank` and the size to its default, both with exit 0.
-    let command = flag_value(opts, "--cmd").map(|name| palette_index_or_exit(&name));
-    let cols = probe_size_or_exit(opts, "--cols", 100).max(40);
-    let rows = probe_size_or_exit(opts, "--rows", 30).max(8);
     let probe = opts.iter().any(|a| a == "--probe");
     // The live cockpit draws on standard output. Redirected, it put the terminal in raw mode,
     // wrote its escape sequences into the file and waited for `q` (lane TUI, TUI-02); now it is
     // refused as a usage error, as `agent policy-accept` refuses a standard input that is not a
-    // terminal, before stdin is read or any terminal is touched.
+    // terminal, before any file is opened, stdin is read or any terminal is touched (lane TUI
+    // round 2, row 8: an unreadable `--findings` file was reported first, with exit 3).
     if !probe && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         eprintln!(
             "error: review: standard output is not a terminal; the live cockpit needs one (for one frame as text, use review --probe)"
         );
         std::process::exit(exit::USAGE);
     }
+    let findings = flag_value(opts, "--findings").map(|path| read_findings_or_exit(&path));
+    // An unknown command name or a size that is not a number is refused before stdin is read.
+    // Before, the name fell through to `rank` and the size to its default, both with exit 0.
+    let command = flag_value(opts, "--cmd").map(|name| palette_index_or_exit(&name));
+    let cols = probe_size_or_exit(opts, "--cols", 100).max(40);
+    let rows = probe_size_or_exit(opts, "--rows", 30).max(8);
     // A flag that changes nothing in this run is said, not refused: the run is what it was
     // (lane TUI, TUI-10; before, each was taken in silence).
     for size in ["--cols", "--rows"] {

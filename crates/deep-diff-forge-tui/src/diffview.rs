@@ -929,8 +929,10 @@ fn base_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// A full-width bordered note box with a grounding-coloured title that names the
-/// note's source and anchor (e.g. `system note · lib.rs · grounded`). The body
+/// A full-width bordered note box with a grounding-coloured title that names the note's source,
+/// its grounding word and its anchor (e.g. `system note · grounded · lib.rs`): the word comes
+/// straight after the source, where a file name cannot reach (lane TUI round 2, row 12: a patch
+/// path `src/lib.rs · grounded` put the word before the real label). The body
 /// is always rendered through [`display_safe`]. Every row is measured in terminal
 /// cells, and the title shortens its anchor so the grounding label and the closing
 /// corner always fit.
@@ -943,18 +945,19 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
     // Tabs expanded as every other span's are (lane TUI, TUI-06: ratatui dropped a raw tab, so
     // `src/\tlib.rs` was titled `lib.rs` and the box's corner fell a cell short).
     let anchor = expand_tabs(&display_safe(base_of(anchor_path(&note.anchor)))).into_owned();
-    let (prefix, label) = note_title(
+    let (prefix, label, suffix) = note_title(
         source_of(note).label(),
         &anchor,
         grounding_of(note).label(),
         w,
     );
     // Fixed cells besides the dashes: the space before them and the closing `╮`.
-    let used = cell_width(&prefix) + cell_width(&label) + 2;
+    let used = cell_width(&prefix) + cell_width(&label) + cell_width(&suffix) + 2;
     let dashes = w.saturating_sub(used);
     let mut lines = vec![Line::from(vec![
         Span::styled(prefix, note_style),
         Span::styled(label, Style::default().fg(g_color)),
+        Span::styled(suffix, note_style),
         Span::styled(format!(" {}╮", "─".repeat(dashes)), note_style),
     ])];
     for body in wrap(&display_safe(&crate::notes::shown_body(note)), inner) {
@@ -973,28 +976,31 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
     lines
 }
 
-/// The note title's prefix and grounding label, fitted to a box `w` cells wide with room
-/// for the space and corner after them. The anchor gives way first (clipped, with `…`),
-/// then the source; the label is clipped only in a box too narrow for it. Counting chars
+/// The note title's prefix, grounding label and anchor suffix, fitted to a box `w` cells wide
+/// with room for the space and corner after them. The anchor gives way first (clipped, with `…`,
+/// then left out), then the source; the label is clipped only in a box too narrow for it. Counting chars
 /// and never shortening the anchor let a long or wide file name push the label and the
 /// corner off the pane (bug hunt 2026-11-01).
-fn note_title(source: &str, anchor: &str, label: &str, w: usize) -> (String, String) {
+fn note_title(source: &str, anchor: &str, label: &str, w: usize) -> (String, String, String) {
     let tail = 2;
-    let room = w.saturating_sub(cell_width(label) + tail);
     let head = format!("╭─ {source} note · ");
-    let full = format!("{head}{anchor} · ");
-    if cell_width(&full) <= room {
-        return (full, label.to_string());
-    }
-    // The head, the separator after the anchor and the ellipsis.
-    let fixed = cell_width(&head) + 3 + 1;
-    if room > fixed {
-        let clipped = clip_cells(anchor, room - fixed);
-        return (format!("{head}{clipped}… · "), label.to_string());
+    if cell_width(&head) + cell_width(label) + tail <= w {
+        // The anchor after the label, whole or clipped with `…`, or left out when not even one
+        // of its cells fits.
+        let room = w - cell_width(&head) - cell_width(label) - tail;
+        let full = format!(" · {anchor}");
+        let suffix = if cell_width(&full) <= room {
+            full
+        } else if room > 4 {
+            format!(" · {}…", clip_cells(anchor, room - 4))
+        } else {
+            String::new()
+        };
+        return (head, label.to_string(), suffix);
     }
     let corner = "╭─ ";
     let label = clip_cells(label, w.saturating_sub(cell_width(corner) + tail));
-    (corner.to_string(), label)
+    (corner.to_string(), label, String::new())
 }
 
 fn kind_style(kind: PatchLineKind, palette: &Palette) -> (char, Color, Option<Color>) {
@@ -1377,38 +1383,55 @@ mod tests {
         }
         // A name that fits is shown whole, one that does not is clipped with an ellipsis.
         let fits = text(&note_box(&note_on("a/lib.rs", "b", true), &palette, 64)[0]);
-        assert!(fits.starts_with("╭─ system note · lib.rs · "), "{fits}");
+        assert!(
+            fits.starts_with("╭─ system note · grounded · lib.rs ─"),
+            "{fits}"
+        );
         // Lane TUI, TUI-01: the engine's note says `grounded` (it said `partially_grounded`
         // before 0.11.2), so the name is longer to stay clipped at 64 cells.
         let wide = note_on("中文中文中文中文中文中文中文中文中文.rs", "b", true);
         let clipped = text(&note_box(&wide, &palette, 64)[0]);
-        assert!(clipped.starts_with("╭─ system note · 中文"), "{clipped}");
-        assert!(clipped.contains("… · grounded ─"), "{clipped}");
-        // Too narrow for the source and anchor: the corner and the label remain.
+        assert!(
+            clipped.starts_with("╭─ system note · grounded · 中文"),
+            "{clipped}"
+        );
+        assert!(clipped.contains("… ─"), "{clipped}");
+        // Too narrow for the anchor: it is left out, the source and the label stay; narrower,
+        // the corner and the label remain.
         let narrow = text(&note_box(&wide, &palette, 30)[0]);
-        assert_eq!(narrow, "╭─ grounded ─────────────────╮");
+        assert_eq!(narrow, "╭─ system note · grounded ───╮");
         let tiny = text(&note_box(&wide, &palette, 16)[0]);
         assert_eq!(tiny, "╭─ grounded ───╮");
         // A label longer than the box is clipped (the agent crate's longest label).
-        let (corner, label) = note_title("system", "lib.rs", "partially_grounded", 16);
-        assert_eq!((corner.as_str(), label.as_str()), ("╭─ ", "partially_g"));
+        let (corner, label, anchor) = note_title("system", "lib.rs", "partially_grounded", 16);
+        assert_eq!(
+            (corner.as_str(), label.as_str(), anchor.as_str()),
+            ("╭─ ", "partially_g", "")
+        );
     }
 
     #[test]
     fn note_title_clips_the_anchor_to_the_last_cell_that_fits() {
-        // 45 cells: label 18 + 2 leaves 25; the head is 17, " · " 3 and "…" 1, so 4 anchor cells.
-        let (prefix, label) = note_title("system", "abcdefgh.rs", "partially_grounded", 45);
-        assert_eq!(prefix, "╭─ system note · abcd… · ");
+        // 45 cells: the head 17, the label 18 and 2 leave 8; " · " 3 and "…" 1, so 4 anchor cells.
+        let (prefix, label, anchor) = note_title("system", "abcdefgh.rs", "partially_grounded", 45);
+        assert_eq!(prefix, "╭─ system note · ");
         assert_eq!(label, "partially_grounded");
-        // "abc.rs" needs 26 cells of prefix: whole at 36 (room 26), clipped at 35 (room 25).
-        let (prefix, _) = note_title("system", "abc.rs", "grounded", 36);
-        assert_eq!(prefix, "╭─ system note · abc.rs · ");
-        let (prefix, _) = note_title("system", "abc.rs", "grounded", 35);
-        assert_eq!(prefix, "╭─ system note · abc.… · ");
-        // One anchor cell is the least worth showing; with none the source goes too.
-        let (prefix, _) = note_title("system", "abcdef", "grounded", 32);
-        assert_eq!(prefix, "╭─ system note · a… · ");
-        let (prefix, _) = note_title("system", "abcdef", "grounded", 31);
+        assert_eq!(anchor, " · abcd…");
+        // " · abc.rs" is 9 cells: whole at 36 (room 9), clipped at 35 (room 8).
+        let (_, _, anchor) = note_title("system", "abc.rs", "grounded", 36);
+        assert_eq!(anchor, " · abc.rs");
+        let (_, _, anchor) = note_title("system", "abc.rs", "grounded", 35);
+        assert_eq!(anchor, " · abc.…");
+        // One anchor cell is the least worth showing; with none the anchor is left out, and when
+        // the source does not fit either, the corner and the label remain.
+        let (_, _, anchor) = note_title("system", "abcdef", "grounded", 32);
+        assert_eq!(anchor, " · a…");
+        let (prefix, _, anchor) = note_title("system", "abcdef", "grounded", 31);
+        assert_eq!(
+            (prefix.as_str(), anchor.as_str()),
+            ("╭─ system note · ", "")
+        );
+        let (prefix, _, _) = note_title("system", "abcdef", "grounded", 26);
         assert_eq!(prefix, "╭─ ");
     }
 
@@ -1432,7 +1455,10 @@ mod tests {
             )
         };
         let (title, word, colour) = label(&notes[0]);
-        assert!(title.starts_with("╭─ system note · lib.rs · "), "{title}");
+        assert!(
+            title.starts_with("╭─ system note · grounded · lib.rs"),
+            "{title}"
+        );
         assert_eq!(
             (word.as_str(), colour),
             ("grounded", Some(palette.grounded))
@@ -1643,7 +1669,7 @@ mod tests {
         let lines = note_box(&note_on("src/\tlib.rs", "b", true), &palette, 80);
         let title = text(&lines[0]);
         assert!(
-            title.starts_with("╭─ system note ·     lib.rs · grounded ─"),
+            title.starts_with("╭─ system note · grounded ·     lib.rs ─"),
             "{title:?}"
         );
         assert!(!title.contains('\t'), "{title:?}");
@@ -1951,6 +1977,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lane TUI round 2, row 12 (TUI-CL-L2): a file name cannot stand before the real label. A
+    /// patch path `src/lib.rs · grounded` is shown after the label, which follows the source:
+    /// `agent note · ungrounded · lib.rs · grounded`. Before, the title read `agent note · lib.rs ·
+    /// grounded · ungrounded`.
+    #[test]
+    fn a_path_cannot_stand_before_the_label() {
+        let palette = ThemeKind::Dark.palette();
+        let mut note = note_on("src/lib.rs · grounded", "b", false);
+        note.provenance.agent = "agent:bot".to_string();
+        let title = text(&note_box(&note, &palette, 80)[0]);
+        assert!(
+            title.starts_with("╭─ agent note · ungrounded · lib.rs · grounded ─"),
+            "{title}"
+        );
+    }
+
+    /// Lane TUI round 2, row 5: the look-alike note is judged by each surface against the cells it
+    /// shows, so `--layout` and the cockpit can differ on it, in either direction; the newline and
+    /// lossy notes agree everywhere (the tests above). Reviewers' members, each surface's own
+    /// verdict asserted with its reason.
+    #[test]
+    fn the_look_alike_note_is_judged_by_each_surfaces_own_cells() {
+        use deep_diff_forge_projection::{render_inline, render_side_by_side};
+        let count = |out: &str| out.matches(RENDERS_ALIKE).count();
+        let surfaces = |patch: &str| {
+            let files = parse(patch).unwrap();
+            let mut app = ReviewApp::from_review(&files);
+            let cockpit_inline = count(&render(&app, 100));
+            app.handle(AppEvent::ToggleLayout);
+            let cockpit_side = count(&render(&app, 100));
+            (
+                count(&render_inline(&files)),
+                cockpit_inline,
+                count(&render_side_by_side(&files, 60)),
+                cockpit_side,
+            )
+        };
+        // `tab2`: a tab against two spaces. `--layout inline` prints the tab raw from column 14,
+        // where it advances two cells, so the rows look alike: noted. The cockpit shows a tab as
+        // four spaces, unlike two: no note. Side by side both show four spaces: no note.
+        assert_eq!(
+            surfaces("--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-\tz\n+  z\n"),
+            (1, 0, 0, 0)
+        );
+        // `tab4`: a tab against four spaces. The flat inline layout shows two cells for the tab:
+        // no note. The cockpit shows four spaces for it, alike: noted, inline and side by side,
+        // as `--layout side-by-side` does.
+        assert_eq!(
+            surfaces("--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-\tz\n+    z\n"),
+            (0, 1, 2, 2)
+        );
+        // `small-48`: a change at cell 48 of an 80-cell line. `--layout side-by-side` at its
+        // 60-cell column shows it: no note. The cockpit's column at 100 columns shows 40 cells,
+        // so the change is past its edge: noted on both sides. Inline nothing is cut: no note.
+        let x = "x".repeat(80);
+        let y = format!("{}Y{}", "x".repeat(48), "x".repeat(31));
+        let small48 = format!("--- a/f.txt\n+++ b/f.txt\n@@ -12,2 +12,2 @@\n c\n-{x}\n+{y}\n");
+        assert_eq!(surfaces(&small48), (0, 0, 0, 2));
     }
 
     #[test]
