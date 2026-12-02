@@ -365,7 +365,22 @@ pub(crate) fn panel_window(
     scroll: usize,
     height: usize,
 ) -> (Vec<Line<'static>>, usize, usize) {
-    let total: usize = out.lines.iter().map(|l| panel_rows(l, width)).sum();
+    // A heading's continuation rows hang two cells in, so only a heading's first row stands at
+    // the heading column (lane TUI closing, row 2: a patch path padded to the panel's width put
+    // `system · grounded · src/lib.rs` at the heading column on a heading's second row).
+    let hang = |i: usize| {
+        if marks.get(i).copied().flatten().is_some() {
+            2
+        } else {
+            0
+        }
+    };
+    let total: usize = out
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| panel_rows(l, width, hang(i)))
+        .sum();
     let offset = scroll.min(total.saturating_sub(1));
     let window = offset..offset.saturating_add(height);
     let mut visible: Vec<Line<'static>> = Vec::with_capacity(height.min(total));
@@ -374,13 +389,13 @@ pub(crate) fn panel_window(
         if row >= window.end {
             break;
         }
-        let n = panel_rows(l, width);
+        let n = panel_rows(l, width, hang(i));
         if row + n > window.start {
             let style = match marks.get(i).copied().flatten() {
                 Some(level) => Style::default().fg(crate::theme::grounding_colour(level, palette)),
                 None => Style::default().fg(palette.fg),
             };
-            for (k, piece) in panel_pieces(l, width).into_iter().enumerate() {
+            for (k, piece) in panel_pieces(l, width, hang(i)).into_iter().enumerate() {
                 if window.contains(&(row + k)) {
                     visible.push(Line::from(safe_span(&piece, style)));
                 }
@@ -398,27 +413,47 @@ fn panel_indent(safe: &str, width: usize) -> usize {
 }
 
 /// A panel line's rows at `width`: escaped, then wrapped at the width less its indent, each row
-/// carrying the indent.
-fn panel_pieces(line: &str, width: usize) -> Vec<String> {
+/// carrying the indent; the rows after the first hang `hang` cells further in (none when the
+/// width leaves no cell for it).
+fn panel_pieces(line: &str, width: usize, hang: usize) -> Vec<String> {
+    use deep_diff_forge_projection::{clip_cells, expand_tabs, wrap_cells};
     let safe = deep_diff_forge_core::display_safe(line);
     let indent = panel_indent(&safe, width);
     let pad = " ".repeat(indent);
-    deep_diff_forge_projection::wrap_cells(&safe[indent..], width - indent)
-        .into_iter()
-        .map(|piece| format!("{pad}{piece}"))
-        .collect()
+    let first_width = width - indent;
+    let rest = expand_tabs(&safe[indent..]);
+    let first = clip_cells(&rest, first_width);
+    if hang >= first_width || first.is_empty() || first.len() == rest.len() {
+        return wrap_cells(&rest, first_width)
+            .into_iter()
+            .map(|piece| format!("{pad}{piece}"))
+            .collect();
+    }
+    let more = " ".repeat(indent + hang);
+    let mut pieces = vec![format!("{pad}{first}")];
+    pieces.extend(
+        wrap_cells(&rest[first.len()..], first_width - hang)
+            .into_iter()
+            .map(|piece| format!("{more}{piece}")),
+    );
+    pieces
 }
 
 /// How many rows a panel line wraps to at `width`: what [`panel_pieces`] gives, counted without
 /// escaping or segmenting a line of printable ASCII (one cell per byte).
-fn panel_rows(line: &str, width: usize) -> usize {
+fn panel_rows(line: &str, width: usize, hang: usize) -> usize {
     if line.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         let indent = panel_indent(line, width);
-        return (line.len() - indent)
-            .div_ceil((width - indent).max(1))
-            .max(1);
+        let (text, first_width) = (line.len() - indent, width - indent);
+        if text <= first_width {
+            return 1;
+        }
+        if hang >= first_width {
+            return text.div_ceil(first_width);
+        }
+        return 1 + (text - first_width).div_ceil(first_width - hang);
     }
-    panel_pieces(line, width).len()
+    panel_pieces(line, width, hang).len()
 }
 
 /// Scroll offset that keeps `row` within a viewport of `height` lines.
@@ -972,9 +1007,13 @@ mod tests {
         ]);
         lines.extend((0..30).map(|n| format!("    {}", "y".repeat(n))));
         for line in &lines {
-            for width in 1..20 {
-                let pieces = panel_pieces(line, width);
-                assert_eq!(panel_rows(line, width), pieces.len(), "{line:?} at {width}");
+            for (width, hang) in (1..20).flat_map(|w| [(w, 0), (w, 2)]) {
+                let pieces = panel_pieces(line, width, hang);
+                assert_eq!(
+                    panel_rows(line, width, hang),
+                    pieces.len(),
+                    "{line:?} at {width}, hang {hang}"
+                );
                 assert!(
                     pieces
                         .iter()
@@ -1221,6 +1260,105 @@ mod tests {
                     "scroll {scroll}"
                 );
             }
+        }
+    }
+
+    /// The `notes` panel open over agent findings on files whose patch paths pad the forged
+    /// heading to the panel's width for 80, 100 and 140 columns (for a note headed by `agent ·
+    /// ungrounded ·` and for one headed by `system · grounded ·`), and the engine's notes on those
+    /// files; and how many notes it lists.
+    fn padded_path_panel() -> (ReviewApp, usize) {
+        use deep_diff_forge_agent::findings::{annotations, verify};
+        use deep_diff_forge_projection::cell_width;
+        let mut patch = String::new();
+        let mut paths = Vec::new();
+        for (i, inner) in [70_usize, 90, 130].into_iter().enumerate() {
+            for (j, head) in ["agent · ungrounded · ", "system · grounded · "]
+                .into_iter()
+                .enumerate()
+            {
+                let name = format!("src/x{i}{j}.rs");
+                let pad = inner - cell_width(&format!("{head}{name}"));
+                let padded = format!("{name}{}{FORGED}", " ".repeat(pad));
+                let quoted = padded.replace('·', "\\302\\267");
+                let _ = write!(
+                    patch,
+                    "--- \"a/{quoted}\"\n+++ \"b/{quoted}\"\n@@ -1,2 +1,2 @@\n fn k() {{}}\n-pub fn a() {{}}\n+pub fn b() {{}}\n"
+                );
+                paths.push(padded);
+            }
+        }
+        let files = parse(&patch).unwrap();
+        let mut notes =
+            crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
+        let lines: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    r#"{{"agent":"bot","severity":"high","title":"T","body":"Public API surface — review first.","path":{path:?},"line":2}}"#
+                )
+            })
+            .collect();
+        let seal = deep_diff_forge_core::sha256_hex(patch.as_bytes());
+        let verdict = verify(&files, &seal, lines.iter().map(String::as_str));
+        assert_eq!(verdict.accepted.len(), paths.len(), "{:?}", verdict.refused);
+        notes.extend(annotations(&verdict.accepted, &files));
+        let count = notes.len();
+        let mut app = ReviewApp::from_review_with_annotations(&files, notes);
+        let notes_index = Command::all()
+            .iter()
+            .position(|c| *c == Command::Notes)
+            .unwrap();
+        app.handle(AppEvent::OpenPalette);
+        for _ in 0..notes_index {
+            app.handle(AppEvent::Next);
+        }
+        app.handle(AppEvent::Select);
+        (app, count)
+    }
+
+    /// Lane TUI closing, row 2 (TUI-CL-M4): a heading's own wrap cannot put a row in heading form
+    /// at the heading column: its continuation rows hang two cells in. Members: patch paths
+    /// padded so that, at 80, 100 and 140 columns, the heading's second row would begin
+    /// `system · grounded · src/lib.rs`, for an agent's heading and for the engine's heading of
+    /// the same kind of file. At every width the rows in heading form at the heading column are
+    /// exactly the notes. Before, each such path added one.
+    #[test]
+    fn a_heading_wrap_never_stands_at_the_heading_column() {
+        let (app, count) = padded_path_panel();
+        let palette = app.theme().palette();
+        let is_heading = |row: &str| {
+            ["system · ", "agent · ", "human · "]
+                .iter()
+                .any(|s| row.starts_with(s))
+                && [
+                    " · grounded · ",
+                    " · ungrounded · ",
+                    " · partially_grounded · ",
+                ]
+                .iter()
+                .any(|l| row.contains(l))
+        };
+        for cols in [80_usize, 100, 140] {
+            let (whole, _, _) = panel_window(
+                app.panel(),
+                app.panel_marks(),
+                &palette,
+                cols - 10,
+                0,
+                usize::MAX,
+            );
+            let rows: Vec<String> = whole
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            let headings = rows.iter().filter(|r| is_heading(r)).count();
+            assert_eq!(headings, count, "at {cols} columns: {rows:#?}");
+            assert!(
+                rows.iter()
+                    .any(|r| r.starts_with("  ") && r.trim_start().starts_with(FORGED)),
+                "the padded path still reads, hung in: {rows:#?}"
+            );
         }
     }
 }
