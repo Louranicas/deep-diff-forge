@@ -241,9 +241,11 @@ def inspect(workspace, members, catalogue, clippy=None):
 
 def workspace_members(root, workspace):
     """The workspace's members as its manifests state them (KI-025; lane CN round 2, row 7, and the
-    closing, row 11): the `members` globs less `exclude`, plus the root package where the root
-    manifest has `[package]`. The root entry (`.`, `./`, any spelling that normalises to the root)
-    means the root package and is recognised before any globbing. Members and exclusions are
+    closing, row 11; ruling 3, row 3): the `members` globs less `exclude`, plus the root package
+    where the root manifest has `[package]`. The root entry `.` or `./` means the root package and
+    is recognised before any globbing; any other expression is expanded first (one that matches
+    nothing is an error, whatever its spelling simplifies to), and a match that is the root itself
+    is recognised by its resolved identity. Members and exclusions are
     compared by their resolved identity inside the snapshot (the real path under its root), so two
     spellings of one member are one member and an aliased exclusion excludes. Cargo is not called:
     the checker reads the snapshot. Returns ([(name, manifest)], errors); a pattern that matches
@@ -268,10 +270,15 @@ def workspace_members(root, workspace):
     excluded = [real for real in (inside(path, "exclusion") for path in table.get("exclude", [])) if real]
     if "package" in workspace:
         add(root, workspace)
+    def root_entry(pattern):
+        if "package" not in workspace:
+            errors.append(f"workspace member {pattern} is the root, whose manifest has no [package]")
+
     for pattern in table.get("members", []):
-        if os.path.normpath(pattern) == ".":
-            if "package" not in workspace:
-                errors.append(f"workspace member {pattern} is the root, whose manifest has no [package]")
+        # Only the spellings that need no look at the file system are the root before expansion
+        # (ruling 3, row 3): `absent/..` is no match, not the root.
+        if pattern in (".", "./"):
+            root_entry(pattern)
             continue
         try:
             paths = sorted(root.glob(pattern))
@@ -283,6 +290,9 @@ def workspace_members(root, workspace):
             continue
         for path in paths:
             real = inside(path.relative_to(root), "member")
+            if real == root:
+                root_entry(pattern)
+                continue
             if real is None or any(real == gone or gone in real.parents for gone in excluded):
                 continue
             manifest = real / "Cargo.toml"
@@ -408,6 +418,20 @@ class MembershipControls(unittest.TestCase):
         self.assertEqual(self.members_of(without)[1], [".: missing inherited workspace lint boundary"])
         root, workspace = self.tree('[workspace]\nmembers = ["."]\n', {})
         self.assertEqual(workspace_members(root, workspace), ([], ["workspace member . is the root, whose manifest has no [package]"]))
+
+    def test_a_prefix_ending_in_dotdot_is_the_root_only_when_it_matches(self):
+        # Ruling 3, row 3 (Astra CN-A-R3-M1): a member that matches nothing is no match, even when
+        # its spelling simplifies to the root; a matched one is the root, recognised by identity.
+        for missing in ['"absent*/.."', '"absent/.."']:
+            manifest = self.root_manifest(self.LINTS).replace('members = ["crates/m*"]', f'members = [{missing}, "crates/m*"]')
+            names, errors = self.members_of(manifest)
+            self.assertEqual(names, [".", "crates/member"], missing)
+            self.assertEqual(errors, [f"workspace member {missing.strip(chr(34))} matches nothing on disk"], missing)
+        for existing in ['"crat*/.."', '"crates/.."']:
+            manifest = self.root_manifest(self.LINTS).replace('members = ["crates/m*"]', f'members = [{existing}, "crates/m*"]')
+            self.assertEqual(self.members_of(manifest), ([".", "crates/member"], []), existing)
+        root, workspace = self.tree('[workspace]\nmembers = ["crat*/.."]\n', {"crates/member": '[package]\nname = "member"\n'})
+        self.assertEqual(workspace_members(root, workspace), ([], ["workspace member crat*/.. is the root, whose manifest has no [package]"]))
 
     def test_two_spellings_of_one_member_are_one_member(self):
         manifest = self.root_manifest(self.LINTS).replace('members = ["crates/m*"]', 'members = ["crates/member", "crates/../crates/member"]')
