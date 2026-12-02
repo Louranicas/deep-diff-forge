@@ -41,9 +41,10 @@
 # refuses a gitlab remote whose URL contains github.com (build reads no remote).
 #
 # Targets not built: aarch64-unknown-linux-gnu (no cross toolchain on the build machine), macOS
-# (no runner). The binary does not depend on the export or target path (measured 2026-11-16),
-# but it holds the registry source path under CARGO_HOME: a rebuild that is to give the same
-# hash needs the same toolchain and the same CARGO_HOME path (both are in the receipt).
+# (no runner). Both build and verify set deterministic RUSTFLAGS (--remap-path-prefix for HOME,
+# RUSTUP_HOME, CARGO_HOME and the export source directory) and refuse any binary that retains
+# those builder paths, so a rebuild with the same toolchain gives the same hash independent of
+# export path and CARGO_HOME.
 # Exit status: 0 pass; 1 a check failed; 2 usage, or a refused argument or environment.
 set -euo pipefail
 
@@ -69,14 +70,74 @@ case "${1:-} $#" in
 esac
 git rev-parse --show-toplevel >/dev/null 2>&1 || die "run this inside a clone of the repository"
 
+strip_trailing_slash() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+
+canon_path() {
+  if [ -d "$1" ]; then
+    (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+for var in HOME CARGO_HOME RUSTUP_HOME; do
+  case "${!var:-}" in
+    *=* | *[[:space:]]*) die "refused: $var contains '=' or whitespace (incompatible with --remap-path-prefix)" ;;
+  esac
+done
+home_dir="$(strip_trailing_slash "${HOME:-}")"
+cargo_home="$(strip_trailing_slash "${CARGO_HOME:-$home_dir/.cargo}")"
+rustup_home="$(strip_trailing_slash "${RUSTUP_HOME:-$home_dir/.rustup}")"
+
 # The build's whole environment: nothing of the caller's reaches cargo but these, so no
-# RUSTFLAGS, CARGO_PROFILE_* or CARGO_BUILD_* can change the binary the gate tested.
+# caller RUSTFLAGS, CARGO_PROFILE_* or CARGO_BUILD_* can change the binary the gate tested.
+# build_at() passes only our deterministic --remap-path-prefix RUSTFLAGS explicitly.
 cargo_env() {
   local envs=(HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/var/tmp}" CARGO_NET_OFFLINE=true
     RUSTUP_TOOLCHAIN="$toolchain")
   [ -z "${CARGO_HOME:-}" ] || envs+=(CARGO_HOME="$CARGO_HOME")
   [ -z "${RUSTUP_HOME:-}" ] || envs+=(RUSTUP_HOME="$RUSTUP_HOME")
   env -i "${envs[@]}" "$@"
+}
+
+# Deterministic RUSTFLAGS / CFLAGS for path-reproducible, builder-path-free release binaries.
+# rustc and gcc/clang apply the last matching prefix map, so the broadest prefix ($HOME)
+# comes first and narrower prefixes ($rustup_home, $cargo_home, <export_src_dir>) come
+# later so they win even when nested under $HOME.
+build_prefix_flags() {
+  local flag_name="$1" src_dir="$2" flags=() pair from to phys
+  for pair in "$home_dir:/home" "$rustup_home:/rustup" "$cargo_home:/cargo" "$src_dir:/ddf-src"; do
+    from="${pair%:*}"
+    to="${pair##*:}"
+    from="$(strip_trailing_slash "$from")"
+    [ -n "$from" ] && [ "$from" != "/" ] || continue
+    case "$from" in
+      *=* | *[[:space:]]*) die "refused: remap path '$from' contains '=' or whitespace" ;;
+    esac
+    flags+=("${flag_name}${from}=${to}")
+    phys="$(canon_path "$from")"
+    if [ -n "$phys" ] && [ "$phys" != "/" ] && [ "$phys" != "$from" ]; then
+      case "$phys" in
+        *=* | *[[:space:]]*) die "refused: canonical remap path '$phys' contains '=' or whitespace" ;;
+      esac
+      flags+=("${flag_name}${phys}=${to}")
+    fi
+  done
+  printf '%s\n' "${flags[*]}"
+}
+
+build_rustflags() {
+  build_prefix_flags "--remap-path-prefix=" "$1"
+}
+
+build_cflags() {
+  build_prefix_flags "-ffile-prefix-map=" "$1"
 }
 
 # Version (read as release.yml's smoke reads it), toolchain pin and commit time of a commit.
@@ -172,21 +233,27 @@ EOF
 
 work="$(mktemp -d "${TMPDIR:-/var/tmp}/ddf-release.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
+case "$work" in
+  *=* | *[[:space:]]*) die "refused: temporary build root '$work' contains '=' or whitespace" ;;
+esac
 
 # A fresh export of <commit> in <dir>/src, built as release.yml builds it; prints the binary's SHA-256.
 build_at() {
-  mkdir "$2" "$2/src"
-  git archive --format=tar "$1" | tar -x -C "$2/src"
-  if ! (cd "$2/src" && cargo_env cargo build --release --locked -p deep-diff-forge-cli --target "$target") \
+  local src_dir="$2/src" rustflags cflags
+  mkdir "$2" "$src_dir"
+  git archive --format=tar "$1" | tar -x -C "$src_dir"
+  rustflags="$(build_rustflags "$src_dir")"
+  cflags="$(build_cflags "$src_dir")"
+  if ! (cd "$src_dir" && cargo_env RUSTFLAGS="$rustflags" CFLAGS="$cflags" CXXFLAGS="$cflags" cargo build --release --locked -p deep-diff-forge-cli --target "$target") \
     >"$2/build.log" 2>&1; then
     tail -n 20 "$2/build.log" >&2
-    fail "cargo build of $1 in $2/src failed"
+    fail "cargo build of $1 in $src_dir failed"
   fi
-  sha256sum "$2/src/target/$target/release/deep-diff-forge" | cut -d' ' -f1
+  sha256sum "$src_dir/target/$target/release/deep-diff-forge" | cut -d' ' -f1
 }
 
 do_build() {
-  local ref="$1" out="$2" sha h1 h2 src bin dist stage
+  local ref="$1" out="$2" sha h1 h2 src bin dist stage leak_path leak_phys
   [ ! -e "$out" ] || die "$out exists; name a new directory"
   sha="$(git rev-parse --verify --quiet "$ref^{commit}")" || die "$ref is not a commit"
   prepare "$sha"
@@ -207,6 +274,24 @@ do_build() {
     "$bin" --stdin-patch --json --require-files <fixtures/patch/basic.patch >"$work/smoke.json"
     grep -q '"schema": "deep-diff-forge.review.v0"' "$work/smoke.json" || fail "$bin did not produce a review document"
     scripts/check_glibc_floor.sh "$bin"
+    # Verify no builder-specific paths leaked into the release binary.
+    for leak_path in "$home_dir" "$cargo_home" "$rustup_home" "$work"; do
+      case "$leak_path" in
+        "" | "/" | "/home" | "/cargo" | "/rustup" | "/ddf-src") continue ;;
+      esac
+      if LC_ALL=C grep -aFq -- "$leak_path" "$bin"; then
+        fail "builder path leaked into release binary ($leak_path)"
+      fi
+      leak_phys="$(canon_path "$leak_path")"
+      case "$leak_phys" in
+        "" | "/" | "/home" | "/cargo" | "/rustup" | "/ddf-src" | "$leak_path") ;;
+        *)
+          if LC_ALL=C grep -aFq -- "$leak_phys" "$bin"; then
+            fail "builder path leaked into release binary ($leak_phys)"
+          fi
+          ;;
+      esac
+    done
   )
   # The SBOM and the archive as release.yml made them. Its SBOM step took the time of the last
   # commit to Cargo.lock in a depth-1 checkout, which is the commit time: given here directly,
@@ -255,6 +340,7 @@ receipt = {
         f"--version reports deep-diff-forge {version}",
         "--stdin-patch --json on fixtures/patch/basic.patch writes a deep-diff-forge.review.v0 document",
         "scripts/check_glibc_floor.sh on the binary",
+        "zero builder-path bytes (HOME, CARGO_HOME, RUSTUP_HOME, build root) in the binary",
         "the archive's .sha256 checks",
     ],
     "gate": gate,

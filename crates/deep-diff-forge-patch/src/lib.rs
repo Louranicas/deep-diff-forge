@@ -37,8 +37,8 @@ mod json;
 
 pub use decode::{DecodedPatch, decode};
 pub use git_acquire::{
-    GitAcquireOptions, GitAcquisition, GitSelection, Indirection, LOOK_DEPTH, LOOK_ENTRIES,
-    RepositoryDirs, acquire as acquire_git, acquire_checked, diff_files, git_version,
+    GitAcquireOptions, GitAcquisition, GitConfinement, GitSelection, Indirection, LOOK_DEPTH,
+    LOOK_ENTRIES, RepositoryDirs, acquire as acquire_git, acquire_checked, diff_files, git_version,
     look_at_submodules, look_inside, repository_dirs,
 };
 pub use git_raw::{

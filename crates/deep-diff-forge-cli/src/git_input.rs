@@ -49,7 +49,8 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         | GitAcquireError::CommandFailed { .. }
         | GitAcquireError::TimedOut { .. }
         | GitAcquireError::NonUtf8Path { .. }
-        | GitAcquireError::FileUnreadable { .. } => exit::IO,
+        | GitAcquireError::FileUnreadable { .. }
+        | GitAcquireError::ConfinementUnavailable { .. } => exit::IO,
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: retrying
         // never helps, so it is not `io` (S3.27.f).
         GitAcquireError::Parse(PatchParseError::LossyHeader { .. }) => exit::INVALID_INPUT,

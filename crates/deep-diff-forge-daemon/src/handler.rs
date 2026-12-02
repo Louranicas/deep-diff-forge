@@ -930,6 +930,10 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
             crate::protocol::GIT_FAILED,
             format!("could not run `{command}` (the system's words are not repeated to a client)"),
         ),
+        deep_diff_forge_patch::GitAcquireError::ConfinementUnavailable { .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            "Git confinement is unavailable (the system's words are not repeated to a client)",
+        ),
         other => RpcError::new(crate::protocol::GIT_FAILED, other.to_string()),
     }
 }
@@ -1279,12 +1283,28 @@ fn callers_ceiling() -> Option<std::ffi::OsString> {
     std::env::var_os("GIT_CEILING_DIRECTORIES")
 }
 
-/// The acquisition options of `review.change`: the shorter Git time limit, and untracked files
-/// only when asked for.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Git-confinement door: operator may require fail-closed bwrap confinement via DDF_CONFINED_GIT=1"
+)]
+fn configured_git_confinement() -> deep_diff_forge_patch::GitConfinement {
+    match std::env::var_os("DDF_CONFINED_GIT").as_deref() {
+        Some(v) if v == std::ffi::OsStr::new("1") => {
+            deep_diff_forge_patch::GitConfinement::Required
+        }
+        Some(v) if v == std::ffi::OsStr::new("0") => deep_diff_forge_patch::GitConfinement::Off,
+        _ => deep_diff_forge_patch::GitConfinement::BestEffort,
+    }
+}
+
+/// The acquisition options of `review.change`: the shorter Git time limit, untracked files
+/// only when asked for, and `bwrap` confinement (`BestEffort` by default, `Required` under
+/// `DDF_CONFINED_GIT=1`).
 fn change_options(include_untracked: bool) -> deep_diff_forge_patch::GitAcquireOptions {
     deep_diff_forge_patch::GitAcquireOptions {
         include_untracked,
         time_limit: REVIEW_CHANGE_GIT_LIMIT,
+        confinement: configured_git_confinement(),
         ..deep_diff_forge_patch::GitAcquireOptions::default()
     }
 }
@@ -1650,11 +1670,12 @@ mod tests {
             let allowed = [root.clone()];
             let error =
                 review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
-            // Git itself will not open a `HEAD` that is a link to a file: refused either way.
+            // C2 refuses every symbolic link under `.git` with `INVALID_PARAMS` (and Git itself
+            // refuses a linked `HEAD`).
             let expected: &[i64] = if entry == "HEAD" {
-                &[INPUT_CONTRACT_REFUSED, crate::protocol::GIT_FAILED]
+                &[crate::protocol::INVALID_PARAMS, crate::protocol::GIT_FAILED]
             } else {
-                &[INPUT_CONTRACT_REFUSED]
+                &[crate::protocol::INVALID_PARAMS]
             };
             assert!(
                 expected.contains(&error.code),
@@ -1704,7 +1725,8 @@ mod tests {
             let error =
                 review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
             assert_eq!(
-                error.code, INPUT_CONTRACT_REFUSED,
+                error.code,
+                crate::protocol::INVALID_PARAMS,
                 "{label}: {}",
                 error.message
             );
@@ -1727,11 +1749,17 @@ mod tests {
         std::os::unix::fs::symlink(root.join("no-such-target"), &pack).unwrap();
         let allowed = [root.clone()];
         let error = review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
-        assert_eq!(error.code, INPUT_CONTRACT_REFUSED, "{}", error.message);
-        assert!(error.message.contains("objects/pack"), "{}", error.message);
+        assert_eq!(
+            error.code,
+            crate::protocol::INVALID_PARAMS,
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("symbolic link"), "{}", error.message);
     }
 
-    /// A symlink that stays inside the allowed root is not refused.
+    /// Under C2 (`look_inside`), even a symlink under `.git` whose target stays inside the
+    /// allowed root is refused fail-closed (no symbolic links anywhere in `.git`).
     #[test]
     fn a_git_entry_linked_inside_the_root_is_read() {
         let (_scratch, root) = change_repo("change-link-inside");
@@ -1739,8 +1767,13 @@ mod tests {
         std::fs::rename(root.join(".git/refs"), &moved).unwrap();
         std::os::unix::fs::symlink(&moved, root.join(".git/refs")).unwrap();
         let allowed = [root.clone()];
-        let answer = review_change(&change_params(&root), &allowed, Wording::Released).unwrap();
-        assert_eq!(answer["files"][0]["path"], "a.rs");
+        let error = review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::protocol::INVALID_PARAMS,
+            "{}",
+            error.message
+        );
     }
 
     /// A repository path that resolves outside the roots is refused, naming the path the caller
@@ -1753,7 +1786,11 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let allowed = [inside.clone()];
         let error = review_change(&change_params(&link), &allowed, Wording::Released).unwrap_err();
-        assert!(error.message.contains("outside"), "{}", error.message);
+        assert!(
+            error.message.contains("under the roots"),
+            "{}",
+            error.message
+        );
         assert!(
             error.message.contains("escape-link-name"),
             "{}",

@@ -1943,6 +1943,225 @@ fn newer_written(path: &Path, number: u32) -> String {
     )
 }
 
+/// The most inactive session state files kept in the hooks' state directory after a save
+/// (Vesper audit L-01).
+pub(crate) const MAX_RETAINED_SESSIONS: usize = 256;
+
+/// The most total bytes of inactive session state files kept in the hooks' state directory after
+/// a save (512 MiB; Vesper audit L-01).
+pub(crate) const MAX_RETAINED_SESSION_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Summary of one bounded lifetime retention pass over the hooks' state directory
+/// ([`prune_inactive_sessions`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PruneReport {
+    removed_files: usize,
+    removed_bytes: u64,
+    retained_files: usize,
+    retained_bytes: u64,
+}
+
+/// Whether `stem` matches a session state file stem as [`state_file`] writes one:
+/// `session-` followed by 32 lowercase hex digits.
+fn is_session_stem(stem: &str) -> bool {
+    stem.strip_prefix("session-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Result of checking a candidate session's paired `.lock` file before pruning its state files.
+enum SessionLockGuard {
+    /// No `.lock` file exists for this session.
+    NoLockFile,
+    /// Exclusive non-blocking `flock` acquired on the candidate's current `.lock` file.
+    Acquired(nix::fcntl::Flock<std::fs::File>),
+    /// Lock is held by an active hook, or cannot be verified safely: skip this candidate.
+    Skip,
+}
+
+/// Try to acquire a non-blocking exclusive `flock` on `<stem>.lock` in `at` without creating
+/// files or following symlinks. Returns [`SessionLockGuard::Skip`] on contention (`EWOULDBLOCK`),
+/// symlinks (`ELOOP`), non-regular files, inode replacement, or unexpected I/O errors.
+fn try_lock_session_for_prune(at: &At, stem: &str) -> SessionLockGuard {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let lock_name = PathBuf::from(format!("{stem}.lock"));
+    let opened = match at.file(&lock_name, At::READ) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SessionLockGuard::NoLockFile;
+        }
+        Err(_) => return SessionLockGuard::Skip,
+    };
+    let Ok(meta) = opened.metadata() else {
+        return SessionLockGuard::Skip;
+    };
+    if !meta.is_file() {
+        return SessionLockGuard::Skip;
+    }
+    let Ok(guard) = Flock::lock(opened, FlockArg::LockExclusiveNonblock) else {
+        return SessionLockGuard::Skip;
+    };
+    let same_file = match (guard.metadata(), at.identity_of(&lock_name)) {
+        (Ok(held), Ok(there)) => (i128::from(held.dev()), i128::from(held.ino())) == there,
+        _ => false,
+    };
+    if !same_file {
+        return SessionLockGuard::Skip;
+    }
+    SessionLockGuard::Acquired(guard)
+}
+
+/// One candidate session state file (and its regular `.tips`/`.judged` companion files)
+/// discovered in the hooks' state directory.
+struct SessionCandidate {
+    stem: String,
+    json_name: String,
+    modified: std::time::SystemTime,
+    json_bytes: u64,
+    companions: Vec<(String, u64)>,
+}
+
+/// Scan `dir` using `symlink_metadata` (never following symlinks) for regular
+/// `session-<32hex>.json` files other than `keep_stem`, returning the candidates and their
+/// combined on-disk byte total (including regular `.tips` and `.judged` companions).
+fn collect_inactive_sessions(dir: &Path, keep_stem: &str) -> Option<(Vec<SessionCandidate>, u64)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates = Vec::new();
+    let mut retained_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_session_stem(stem) || stem == keep_stem {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(dir.join(&os_name)) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let json_bytes = meta.len();
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let mut companions = Vec::new();
+        let mut session_bytes = json_bytes;
+        for ext in ["tips", "judged"] {
+            let comp_name = format!("{stem}.{ext}");
+            if let Ok(comp_meta) = std::fs::symlink_metadata(dir.join(&comp_name))
+                && comp_meta.file_type().is_file()
+            {
+                let comp_len = comp_meta.len();
+                session_bytes = session_bytes.saturating_add(comp_len);
+                companions.push((comp_name, comp_len));
+            }
+        }
+        retained_bytes = retained_bytes.saturating_add(session_bytes);
+        candidates.push(SessionCandidate {
+            stem: stem.to_owned(),
+            json_name: name.to_owned(),
+            modified,
+            json_bytes,
+            companions,
+        });
+    }
+
+    Some((candidates, retained_bytes))
+}
+
+/// Best-effort bounded lifetime retention for ended session state files in `dir` (Vesper audit
+/// L-01).
+///
+/// Must be called ONLY while holding the state directory's write-turn lock (`At::write_turn`).
+/// Inspects every entry with `symlink_metadata` (never follows symlinks; never deletes symlinks,
+/// subdirectories, `key`, `.gitignore`, `README*`, `.lock`, `.partial`, or `.tmp*` files).
+/// Never removes `keep_stem`, and skips any session whose paired `.lock` file is exclusively
+/// locked by an active hook. Unlinks oldest inactive session state files first by
+/// `(modified_time, filename)` until `retained_files <= max_sessions` and
+/// `retained_bytes <= max_bytes`. I/O errors are ignored so pruning never weakens a hook save
+/// or verdict.
+fn prune_inactive_sessions(
+    dir: &Path,
+    keep_stem: &str,
+    max_sessions: usize,
+    max_bytes: u64,
+) -> PruneReport {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return PruneReport::default();
+    };
+    if !dir_meta.file_type().is_dir() {
+        return PruneReport::default();
+    }
+    let Ok(at) = At::open(dir, false) else {
+        return PruneReport::default();
+    };
+    let keep_stem = keep_stem.strip_suffix(".json").unwrap_or(keep_stem);
+    let Some((mut candidates, retained_bytes)) = collect_inactive_sessions(dir, keep_stem) else {
+        return PruneReport::default();
+    };
+
+    let mut report = PruneReport {
+        removed_files: 0,
+        removed_bytes: 0,
+        retained_files: candidates.len(),
+        retained_bytes,
+    };
+
+    if report.retained_files <= max_sessions && report.retained_bytes <= max_bytes {
+        return report;
+    }
+
+    candidates.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.json_name.cmp(&b.json_name))
+    });
+
+    for candidate in candidates {
+        if report.retained_files <= max_sessions && report.retained_bytes <= max_bytes {
+            break;
+        }
+        if !at.still_named() {
+            break;
+        }
+        let guard = match try_lock_session_for_prune(&at, &candidate.stem) {
+            SessionLockGuard::NoLockFile => None,
+            SessionLockGuard::Acquired(guard) => Some(guard),
+            SessionLockGuard::Skip => continue,
+        };
+        let json_path = Path::new(&candidate.json_name);
+        let still_regular = std::fs::symlink_metadata(dir.join(json_path))
+            .is_ok_and(|meta| meta.file_type().is_file());
+        if still_regular && at.remove(json_path).is_ok() {
+            report.removed_files = report.removed_files.saturating_add(1);
+            report.retained_files = report.retained_files.saturating_sub(1);
+            report.removed_bytes = report.removed_bytes.saturating_add(candidate.json_bytes);
+            report.retained_bytes = report.retained_bytes.saturating_sub(candidate.json_bytes);
+            for (comp_name, comp_bytes) in &candidate.companions {
+                let comp_path = Path::new(comp_name);
+                let comp_regular = std::fs::symlink_metadata(dir.join(comp_path))
+                    .is_ok_and(|meta| meta.file_type().is_file());
+                if comp_regular && at.remove(comp_path).is_ok() {
+                    report.removed_bytes = report.removed_bytes.saturating_add(*comp_bytes);
+                    report.retained_bytes = report.retained_bytes.saturating_sub(*comp_bytes);
+                }
+            }
+        }
+        drop(guard);
+    }
+
+    report
+}
+
 /// A session's tips file, beside its state file: one commit id a line.
 fn tips_file(state_file: &Path) -> PathBuf {
     state_file.with_extension("tips")
@@ -2183,8 +2402,8 @@ impl Session {
                 shown(&self.dir)
             )
         };
-        // (held to the end of the writes)
-        let _turn = at.write_turn(wait).map_err(saved)?;
+        // (held to the end of the writes and bounded retention pass)
+        let turn = at.write_turn(wait).map_err(saved)?;
         if !at.still_named() {
             return Err(saved(format!("{}; nothing was written", moved())));
         }
@@ -2253,6 +2472,19 @@ impl Session {
                 moved()
             ));
         }
+        // Best-effort bounded lifetime retention of ended inactive session state files (L-01),
+        // run ONLY while the state-directory write-turn flock is actually held.
+        if turn.is_some()
+            && let Some(keep_stem) = state.file_stem().and_then(OsStr::to_str)
+        {
+            let _ = prune_inactive_sessions(
+                &self.dir,
+                keep_stem,
+                MAX_RETAINED_SESSIONS,
+                MAX_RETAINED_SESSION_BYTES,
+            );
+        }
+        drop(turn);
         self.kept = Some(self.state.clone());
         self.upgrade = false;
         self.tips = None;
@@ -20042,5 +20274,405 @@ mod tests {
                 ("1".to_owned(), "chain.judge_exit"),
             ]
         );
+    }
+
+    /// Helper for L-01 retention unit tests: create a valid `session-<32hex>.json` file with exact
+    /// byte length and deterministic modification timestamp.
+    fn write_test_session_file(dir: &Path, stem: &str, size: usize, epoch_secs: u64) -> PathBuf {
+        let path = dir.join(format!("{stem}.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &vec![b'x'; size]).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(epoch_secs))
+            .unwrap();
+        path
+    }
+
+    /// Vesper audit L-01: count cap prunes the oldest inactive sessions first (with deterministic
+    /// filename tie-breaking) and removes their regular companion `.tips`/`.judged` files while
+    /// keeping the newest sessions and `keep_stem`.
+    #[test]
+    fn prune_inactive_sessions_enforces_count_cap_oldest_first() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-count-cap");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 0_u32);
+        write_test_session_file(&dir, &keep_stem, 128, 1_700_000_000);
+
+        let stems: Vec<String> = (1_u32..=6).map(|i| format!("session-{i:032x}")).collect();
+        for (idx, stem) in stems.iter().enumerate() {
+            // Give stems[0] and stems[1] the exact same timestamp to verify filename tie-break.
+            let secs = if idx < 2 {
+                1_700_000_100
+            } else {
+                1_700_000_100 + u64::try_from(idx).unwrap() * 10
+            };
+            write_test_session_file(&dir, stem, 200, secs);
+        }
+        // Attach companion `.tips` and `.judged` files to the oldest inactive session (`stems[0]`).
+        std::fs::write(dir.join(format!("{}.tips", stems[0])), vec![b't'; 50]).unwrap();
+        std::fs::write(dir.join(format!("{}.judged", stems[0])), vec![b'j'; 25]).unwrap();
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 3, u64::MAX);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 3,
+                removed_bytes: 3 * 200 + 50 + 25,
+                retained_files: 3,
+                retained_bytes: 3 * 200,
+            }
+        );
+
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+        for pruned in &stems[..3] {
+            assert!(
+                !dir.join(format!("{pruned}.json")).exists(),
+                "expected oldest inactive session {pruned} to be pruned"
+            );
+        }
+        assert!(!dir.join(format!("{}.tips", stems[0])).exists());
+        assert!(!dir.join(format!("{}.judged", stems[0])).exists());
+        for kept in &stems[3..] {
+            assert!(
+                dir.join(format!("{kept}.json")).is_file(),
+                "expected newer inactive session {kept} to be retained"
+            );
+        }
+    }
+
+    /// Vesper audit L-01: byte cap triggers oldest-first pruning even when session count is already
+    /// within `max_sessions`.
+    #[test]
+    fn prune_inactive_sessions_enforces_byte_cap_oldest_first() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-byte-cap");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 99_u32);
+        write_test_session_file(&dir, &keep_stem, 1_024, 1_700_000_000);
+
+        let stems: Vec<String> = (1_u32..=4).map(|i| format!("session-{i:032x}")).collect();
+        for (idx, stem) in stems.iter().enumerate() {
+            write_test_session_file(
+                &dir,
+                stem,
+                1_024,
+                1_700_000_100 + u64::try_from(idx).unwrap() * 10,
+            );
+        }
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 10, 2_048);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 2,
+                removed_bytes: 2_048,
+                retained_files: 2,
+                retained_bytes: 2_048,
+            }
+        );
+        assert!(!dir.join(format!("{}.json", stems[0])).exists());
+        assert!(!dir.join(format!("{}.json", stems[1])).exists());
+        assert!(dir.join(format!("{}.json", stems[2])).is_file());
+        assert!(dir.join(format!("{}.json", stems[3])).is_file());
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+    }
+
+    /// Vesper audit L-01: a session whose `.lock` file is held via `flock` is active and MUST
+    /// NEVER be pruned even when it is the oldest session in the directory.
+    #[test]
+    fn prune_inactive_sessions_skips_actively_locked_sessions() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-locked");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 50_u32);
+        write_test_session_file(&dir, &keep_stem, 100, 1_700_000_500);
+
+        let stems: Vec<String> = (1_u32..=4).map(|i| format!("session-{i:032x}")).collect();
+        for (idx, stem) in stems.iter().enumerate() {
+            write_test_session_file(
+                &dir,
+                stem,
+                100,
+                1_700_000_100 + u64::try_from(idx).unwrap() * 10,
+            );
+        }
+
+        // Hold an exclusive flock on the oldest session (`stems[0]`).
+        let lock_path = dir.join(format!("{}.lock", stems[0]));
+        let lock_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let active_guard =
+            nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+                .unwrap_or_else(|(_, errno)| panic!("could not lock test session: {errno}"));
+
+        // Cap at 2: must skip locked `stems[0]`, prune `stems[1]` and `stems[2]`, keep `stems[0]` + `stems[3]`.
+        let report = prune_inactive_sessions(&dir, &keep_stem, 2, u64::MAX);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 2,
+                removed_bytes: 200,
+                retained_files: 2,
+                retained_bytes: 200,
+            }
+        );
+        assert!(dir.join(format!("{}.json", stems[0])).is_file());
+        assert!(lock_path.is_file());
+        assert!(!dir.join(format!("{}.json", stems[1])).exists());
+        assert!(!dir.join(format!("{}.json", stems[2])).exists());
+        assert!(dir.join(format!("{}.json", stems[3])).is_file());
+
+        // Even with max_sessions = 0 and max_bytes = 0, locked `stems[0]` is STILL never pruned.
+        let zero_report = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            zero_report,
+            PruneReport {
+                removed_files: 1,
+                removed_bytes: 100,
+                retained_files: 1,
+                retained_bytes: 100,
+            }
+        );
+        assert!(dir.join(format!("{}.json", stems[0])).is_file());
+        assert!(!dir.join(format!("{}.json", stems[3])).exists());
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+
+        // Once unlocked, `stems[0]` becomes eligible for pruning; its `.lock` file is untouched.
+        drop(active_guard);
+        let after_unlock = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            after_unlock,
+            PruneReport {
+                removed_files: 1,
+                removed_bytes: 100,
+                retained_files: 0,
+                retained_bytes: 0,
+            }
+        );
+        assert!(!dir.join(format!("{}.json", stems[0])).exists());
+        assert!(lock_path.is_file());
+    }
+
+    /// Vesper audit L-01: the currently saving session (`keep_stem`) is NEVER pruned even when
+    /// `max_sessions = 0` or `max_bytes = 0`.
+    #[test]
+    fn prune_inactive_sessions_never_removes_current_session() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-keep-stem");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 1_u32);
+        let keep_json = write_test_session_file(&dir, &keep_stem, 4_096, 1_700_000_000);
+        let keep_tips = dir.join(format!("{keep_stem}.tips"));
+        let keep_judged = dir.join(format!("{keep_stem}.judged"));
+        std::fs::write(&keep_tips, "tips-keep\n").unwrap();
+        std::fs::write(&keep_judged, "judged-keep\n").unwrap();
+
+        for i in 2_u32..=4 {
+            write_test_session_file(
+                &dir,
+                &format!("session-{i:032x}"),
+                256,
+                1_700_000_100 + u64::from(i) * 10,
+            );
+        }
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 3,
+                removed_bytes: 3 * 256,
+                retained_files: 0,
+                retained_bytes: 0,
+            }
+        );
+        assert!(keep_json.is_file());
+        assert_eq!(std::fs::read_to_string(&keep_tips).unwrap(), "tips-keep\n");
+        assert_eq!(
+            std::fs::read_to_string(&keep_judged).unwrap(),
+            "judged-keep\n"
+        );
+    }
+
+    /// Vesper audit L-01: non-state files (symlinks, subdirectories, `key`, `.gitignore`,
+    /// `README*`, `.lock`, `.partial`, `.tmp*`, non-hex names) are NEVER removed or followed, and
+    /// a symlinked state directory path is refused without touching its target.
+    #[test]
+    fn prune_inactive_sessions_never_removes_or_follows_non_state_files() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-l01-non-state");
+        let dir = scratch.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+
+        let keep_stem = format!("session-{:032x}", 0_u32);
+        write_test_session_file(&dir, &keep_stem, 64, 1_700_000_000);
+
+        // Two genuine inactive sessions that SHOULD be pruned.
+        let real_a = format!("session-{:032x}", 0xaa_u32);
+        let real_b = format!("session-{:032x}", 0xbb_u32);
+        write_test_session_file(&dir, &real_a, 128, 1_700_000_010);
+        write_test_session_file(&dir, &real_b, 128, 1_700_000_020);
+
+        // Symlinked companion `.tips` on a pruned session MUST NOT be deleted or followed.
+        let outside_tips = scratch.join("outside-tips.txt");
+        std::fs::write(&outside_tips, "do-not-touch-tips").unwrap();
+        let symlinked_tips = dir.join(format!("{real_a}.tips"));
+        std::os::unix::fs::symlink(&outside_tips, &symlinked_tips).unwrap();
+
+        // Non-state regular files, directories, and symlinks masquerading as session files.
+        let key_path = dir.join(KEY_FILE);
+        let ignore_path = dir.join(IGNORE_FILE);
+        let readme_path = dir.join("README.md");
+        let tmp_path = dir.join(".tmp-scratch");
+        let lock_path = dir.join(format!("{real_a}.lock"));
+        let partial_path = dir.join(format!("{real_b}.0123456789abcdef.partial"));
+        let non_hex_path = dir.join("session-not-a-valid-hex-digest.json");
+        let subdir_path = dir.join("subdir");
+        let session_named_dir = dir.join(format!("session-{:032x}.json", 0xcc_u32));
+        let outside_target = scratch.join("outside-target.json");
+        let session_named_link = dir.join(format!("session-{:032x}.json", 0xdd_u32));
+
+        std::fs::write(&key_path, [5_u8; 32]).unwrap();
+        std::fs::write(&ignore_path, IGNORE_TEXT).unwrap();
+        std::fs::write(&readme_path, "hooks state dir\n").unwrap();
+        std::fs::write(&tmp_path, "temp\n").unwrap();
+        std::fs::write(&lock_path, b"").unwrap();
+        std::fs::write(&partial_path, "partial").unwrap();
+        std::fs::write(&non_hex_path, "{}").unwrap();
+        std::fs::create_dir(&subdir_path).unwrap();
+        std::fs::create_dir(&session_named_dir).unwrap();
+        std::fs::write(&outside_target, "external-secret").unwrap();
+        std::os::unix::fs::symlink(&outside_target, &session_named_link).unwrap();
+
+        let report = prune_inactive_sessions(&dir, &keep_stem, 0, 0);
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_files: 2,
+                removed_bytes: 256,
+                retained_files: 0,
+                retained_bytes: 0,
+            }
+        );
+
+        assert!(!dir.join(format!("{real_a}.json")).exists());
+        assert!(!dir.join(format!("{real_b}.json")).exists());
+        assert!(dir.join(format!("{keep_stem}.json")).is_file());
+        for preserved in [
+            &key_path,
+            &ignore_path,
+            &readme_path,
+            &tmp_path,
+            &lock_path,
+            &partial_path,
+            &non_hex_path,
+        ] {
+            assert!(
+                preserved.is_file(),
+                "non-state file {} must never be removed",
+                preserved.display()
+            );
+        }
+        assert!(subdir_path.is_dir());
+        assert!(session_named_dir.is_dir());
+        assert!(
+            std::fs::symlink_metadata(&session_named_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_target).unwrap(),
+            "external-secret"
+        );
+        assert!(
+            std::fs::symlink_metadata(&symlinked_tips)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_tips).unwrap(),
+            "do-not-touch-tips"
+        );
+
+        // Calling prune on a symlinked directory path must be a no-op.
+        let dir_link = scratch.join("hooks-link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        let kept_again = format!("session-{:032x}", 0xee_u32);
+        write_test_session_file(&dir, &kept_again, 64, 1_700_000_050);
+        let noop = prune_inactive_sessions(&dir_link, &keep_stem, 0, 0);
+        assert_eq!(noop, PruneReport::default());
+        assert!(dir.join(format!("{kept_again}.json")).is_file());
+    }
+
+    #[test]
+    fn prune_constants_stem_validation_and_lock_guard_fail_closed() {
+        use nix::fcntl::{Flock, FlockArg};
+
+        assert_eq!(MAX_RETAINED_SESSIONS, 256);
+        assert_eq!(MAX_RETAINED_SESSION_BYTES, 536_870_912);
+
+        assert!(is_session_stem(&format!("session-{:032x}", 0x1a2b_u32)));
+        assert!(!is_session_stem("session-abc"));
+        assert!(!is_session_stem("session-0000000000000000000000000000000g"));
+        assert!(!is_session_stem("other-00000000000000000000000000000001"));
+
+        let tmp = deep_diff_forge_testkit::Scratch::new("prune-lock-guard");
+        let dir = tmp.join("hooks");
+        std::fs::create_dir(&dir).unwrap();
+        let at = At::open(&dir, false).unwrap();
+
+        let missing_stem = format!("session-{:032x}", 1_u32);
+        assert!(matches!(
+            try_lock_session_for_prune(&at, &missing_stem),
+            SessionLockGuard::NoLockFile
+        ));
+
+        let symlink_stem = format!("session-{:032x}", 2_u32);
+        let outside = tmp.join("outside.lock");
+        std::fs::write(&outside, b"").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(format!("{symlink_stem}.lock"))).unwrap();
+        assert!(matches!(
+            try_lock_session_for_prune(&at, &symlink_stem),
+            SessionLockGuard::Skip
+        ));
+
+        let dir_lock_stem = format!("session-{:032x}", 3_u32);
+        std::fs::create_dir(dir.join(format!("{dir_lock_stem}.lock"))).unwrap();
+        assert!(matches!(
+            try_lock_session_for_prune(&at, &dir_lock_stem),
+            SessionLockGuard::Skip
+        ));
+
+        let regular_stem = format!("session-{:032x}", 4_u32);
+        let lock_path = dir.join(format!("{regular_stem}.lock"));
+        std::fs::write(&lock_path, b"").unwrap();
+        let holder = Flock::lock(
+            std::fs::File::open(&lock_path).unwrap(),
+            FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap();
+        assert!(matches!(
+            try_lock_session_for_prune(&at, &regular_stem),
+            SessionLockGuard::Skip
+        ));
+        drop(holder);
+        assert!(matches!(
+            try_lock_session_for_prune(&at, &regular_stem),
+            SessionLockGuard::Acquired(_)
+        ));
     }
 }

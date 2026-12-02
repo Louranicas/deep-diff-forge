@@ -144,6 +144,20 @@ impl GitSelection {
     }
 }
 
+/// Kernel confinement policy for Git acquisition subprocesses (H-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitConfinement {
+    /// Run Git directly without bubblewrap confinement.
+    Off,
+    /// Use bubblewrap confinement when `bwrap_program` is available and functional;
+    /// otherwise fall back to direct Git with pinned repository environment and private index.
+    BestEffort,
+    /// Require bubblewrap confinement; fail closed with
+    /// [`GitAcquireError::ConfinementUnavailable`] if `bwrap_program` is missing, invalid, or
+    /// unavailable on this host.
+    Required,
+}
+
 /// Acquisition options.
 #[derive(Debug, Clone)]
 pub struct GitAcquireOptions {
@@ -160,6 +174,10 @@ pub struct GitAcquireOptions {
     /// still running at the deadline is killed and the acquisition fails with
     /// [`GitAcquireError::TimedOut`]: a stalled filesystem or a hung hook cannot hang the caller.
     pub time_limit: std::time::Duration,
+    /// Kernel confinement mode for Git subprocesses (H-04).
+    pub confinement: GitConfinement,
+    /// Path to the `bwrap` (bubblewrap) executable used when confinement is active.
+    pub bwrap_program: OsString,
 }
 
 /// The default [`GitAcquireOptions::time_limit`].
@@ -173,6 +191,8 @@ impl Default for GitAcquireOptions {
             git_program: OsString::from("git"),
             env: Vec::new(),
             time_limit: DEFAULT_GIT_TIME_LIMIT,
+            confinement: GitConfinement::BestEffort,
+            bwrap_program: OsString::from("/usr/bin/bwrap"),
         }
     }
 }
@@ -258,6 +278,825 @@ const DIFF_ARGS: &[&str] = &[
 
 /// Upper bound on retained Git standard-error text.
 const STDERR_CAP: u64 = 8 * 1024;
+
+/// Upper bound on bytes copied into the ephemeral private index runtime (`index` + `sharedindex.*`).
+const MAX_PRIVATE_INDEX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Upper bound on bytes copied into an immutable repository configuration snapshot (`snap-config`
+/// and `snap-config.worktree`).
+const MAX_CONFIG_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Upper bound on bytes copied from `<git_dir>/HEAD` into a split-index shadow directory.
+const MAX_HEAD_SNAPSHOT_BYTES: usize = 64 * 1024;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+// O_NOFOLLOW (0o100_000) | O_NONBLOCK (0o4000)
+const O_NOFOLLOW_NONBLOCK: i32 = 0o104_000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+// O_NOFOLLOW (0o400_000) | O_NONBLOCK (0o4000)
+const O_NOFOLLOW_NONBLOCK: i32 = 0o404_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+// O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
+const O_NOFOLLOW_NONBLOCK: i32 = 0x0104;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW_NONBLOCK: i32 = 0;
+
+static PRIVATE_RUNTIME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Owner-private (`0o700`) RAII temporary directory holding ephemeral private index copies and
+/// immutable configuration snapshots for one Git acquisition (M-04, H-04).
+struct PrivateGitRuntime {
+    dir: PathBuf,
+    index_file: PathBuf,
+    source_index_mtime: Option<std::time::SystemTime>,
+    has_split_index: bool,
+    shadow_git_dir: Option<PathBuf>,
+    snap_config: Option<PathBuf>,
+    snap_worktree_config: Option<PathBuf>,
+}
+
+impl PrivateGitRuntime {
+    /// Create a fresh owner-private (`0o700` on Unix) temporary directory that is removed on drop.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the private-git-runtime door: RAII owner-private 0700 directory for ephemeral index and config snapshots"
+    )]
+    fn create() -> Result<Self, GitAcquireError> {
+        let base = std::env::var_os("TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = PRIVATE_RUNTIME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = base.join(format!("ddf-git-priv-{pid}-{seq}"));
+            let created = create_private_dir(&candidate);
+            match created {
+                Ok(()) => {
+                    let dir = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                    let index_file = dir.join("index");
+                    return Ok(Self {
+                        dir,
+                        index_file,
+                        source_index_mtime: None,
+                        has_split_index: false,
+                        shadow_git_dir: None,
+                        snap_config: None,
+                        snap_worktree_config: None,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(GitAcquireError::FileUnreadable {
+                        side: "private runtime",
+                        detail: format!("cannot create {}: {e}", candidate.display()),
+                    });
+                }
+            }
+        }
+        Err(GitAcquireError::FileUnreadable {
+            side: "private runtime",
+            detail: "exhausted unique private runtime directory names".to_owned(),
+        })
+    }
+
+    /// Snapshot `<common_dir>/config` and `<git_dir>/config.worktree` (if present) via `O_NOFOLLOW`
+    /// bounded reads so filter census and subsequent Git commands see one immutable snapshot.
+    fn snapshot_configs(&mut self, dirs: &RepositoryDirs) -> Result<(), GitAcquireError> {
+        let common_cfg = dirs.common_dir.join("config");
+        if let Some(bytes) = read_regular_nofollow_bounded(&common_cfg, MAX_CONFIG_SNAPSHOT_BYTES)?
+        {
+            let dest = self.dir.join("snap-config");
+            write_private_file(&dest, &bytes)?;
+            self.snap_config = Some(dest);
+        }
+        let worktree_cfg = dirs.git_dir.join("config.worktree");
+        if let Some(bytes) =
+            read_regular_nofollow_bounded(&worktree_cfg, MAX_CONFIG_SNAPSHOT_BYTES)?
+        {
+            let dest = self.dir.join("snap-config.worktree");
+            write_private_file(&dest, &bytes)?;
+            self.snap_worktree_config = Some(dest);
+        }
+        Ok(())
+    }
+
+    /// Copy `<git_dir>/index` (and any `sharedindex.<40-or-64-hex>` base files for split-index
+    /// repositories) into the private directory via `O_NOFOLLOW` bounded reads.
+    fn prepare_private_index(&mut self, dirs: &RepositoryDirs) -> Result<(), GitAcquireError> {
+        let mut remaining = MAX_PRIVATE_INDEX_BYTES;
+        let source_index = dirs.git_dir.join("index");
+        let Some(index_snap) = read_regular_nofollow_bounded_with_mtime(&source_index, remaining)?
+        else {
+            return Ok(());
+        };
+        remaining = remaining.saturating_sub(index_snap.bytes.len());
+        write_private_file_with_mtime(&self.index_file, &index_snap.bytes, index_snap.mtime)?;
+        self.source_index_mtime = index_snap.mtime;
+
+        let entries =
+            std::fs::read_dir(&dirs.git_dir).map_err(|e| GitAcquireError::FileUnreadable {
+                side: "repository",
+                detail: format!("{}: {e}", dirs.git_dir.display()),
+            })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| GitAcquireError::FileUnreadable {
+                side: "repository",
+                detail: format!("{}: {e}", dirs.git_dir.display()),
+            })?;
+            let file_name = entry.file_name();
+            if !is_shared_index_name(&file_name) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_file() {
+                continue;
+            }
+            if let Some(shared_bytes) = read_regular_nofollow_bounded(&entry.path(), remaining)? {
+                remaining = remaining.saturating_sub(shared_bytes.len());
+                write_private_file(&self.dir.join(&file_name), &shared_bytes)?;
+                let shadow_dir = if let Some(existing) = self.shadow_git_dir.as_ref() {
+                    existing.clone()
+                } else {
+                    let created = self.dir.join("shadow-gitdir");
+                    create_private_dir(&created).map_err(|e| GitAcquireError::FileUnreadable {
+                        side: "private runtime",
+                        detail: format!("cannot create {}: {e}", created.display()),
+                    })?;
+                    self.shadow_git_dir = Some(created.clone());
+                    created
+                };
+                write_private_file(&shadow_dir.join(&file_name), &shared_bytes)?;
+                self.has_split_index = true;
+            }
+        }
+        if let Some(shadow_dir) = &self.shadow_git_dir {
+            let head_bytes =
+                read_regular_nofollow_bounded(&dirs.git_dir.join("HEAD"), MAX_HEAD_SNAPSHOT_BYTES)?
+                    .unwrap_or_else(|| b"ref: refs/heads/main\n".to_vec());
+            write_private_file(&shadow_dir.join("HEAD"), &head_bytes)?;
+            let mut commondir_bytes = path_to_bytes(&dirs.common_dir);
+            commondir_bytes.push(b'\n');
+            write_private_file(&shadow_dir.join("commondir"), &commondir_bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PrivateGitRuntime {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
+#[cfg(unix)]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
+}
+
+/// Whether `name` is a Git split-index base filename (`sharedindex.<40-or-64-lowercase-hex>`).
+fn is_shared_index_name(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let Some(hex) = text.strip_prefix("sharedindex.") else {
+        return false;
+    };
+    matches!(hex.len(), 40 | 64)
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+struct FileSnapshot {
+    bytes: Vec<u8>,
+    mtime: Option<std::time::SystemTime>,
+}
+
+/// Read a regular, non-symlink file via `O_NOFOLLOW` (on Unix) up to `max_bytes`.
+/// Returns `Ok(None)` when the path does not exist.
+fn read_regular_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, GitAcquireError> {
+    Ok(read_regular_nofollow_bounded_with_mtime(path, max_bytes)?.map(|snap| snap.bytes))
+}
+
+/// Like [`read_regular_nofollow_bounded`], also returning the opened file descriptor's modification
+/// timestamp so private index copies preserve Git's racy-git `index.mtime` semantics.
+fn read_regular_nofollow_bounded_with_mtime(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<FileSnapshot>, GitAcquireError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(GitAcquireError::FileUnreadable {
+                side: "repository",
+                detail: format!("{}: {e}", path.display()),
+            });
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(GitAcquireError::FileRefused {
+            side: "repository",
+            detail: format!("{} is not a regular file", path.display()),
+        });
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(GitAcquireError::BudgetExceeded {
+            limit_bytes: max_bytes,
+        });
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if O_NOFOLLOW_NONBLOCK != 0 {
+            open.custom_flags(O_NOFOLLOW_NONBLOCK);
+        }
+    }
+    let file = match open.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(GitAcquireError::FileRefused {
+                side: "repository",
+                detail: format!(
+                    "cannot open {} without following symlinks: {e}",
+                    path.display()
+                ),
+            });
+        }
+    };
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| GitAcquireError::FileUnreadable {
+            side: "repository",
+            detail: format!("{}: {e}", path.display()),
+        })?;
+    if !fd_meta.is_file() {
+        return Err(GitAcquireError::FileRefused {
+            side: "repository",
+            detail: format!("{} is not a regular file", path.display()),
+        });
+    }
+    let mtime = fd_meta.modified().ok();
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| GitAcquireError::FileUnreadable {
+            side: "repository",
+            detail: format!("{}: {e}", path.display()),
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(GitAcquireError::BudgetExceeded {
+            limit_bytes: max_bytes,
+        });
+    }
+    Ok(Some(FileSnapshot { bytes, mtime }))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), GitAcquireError> {
+    write_private_file_with_mtime(path, bytes, None)
+}
+
+fn write_private_file_with_mtime(
+    path: &Path,
+    bytes: &[u8],
+    mtime: Option<std::time::SystemTime>,
+) -> Result<(), GitAcquireError> {
+    use std::io::Write as _;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600);
+    }
+    let mut file = open
+        .open(path)
+        .map_err(|e| GitAcquireError::FileUnreadable {
+            side: "private runtime",
+            detail: format!("cannot create {}: {e}", path.display()),
+        })?;
+    file.write_all(bytes)
+        .map_err(|e| GitAcquireError::FileUnreadable {
+            side: "private runtime",
+            detail: format!("cannot write {}: {e}", path.display()),
+        })?;
+    if let Some(t) = mtime {
+        let _ = file.set_modified(t);
+    }
+    Ok(())
+}
+
+/// Read-only repository mounts, immutable tmpfs-backed config snapshots, and writable private
+/// runtime directory for Linux bubblewrap (`bwrap`) confinement (H-04).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+pub(crate) struct ConfinementMounts {
+    pub(crate) top: PathBuf,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) common_dir: PathBuf,
+    pub(crate) common_dir_entries: Vec<OsString>,
+    pub(crate) git_dir_entries: Vec<OsString>,
+    pub(crate) private_dir: PathBuf,
+    pub(crate) snap_config: Option<PathBuf>,
+    pub(crate) snap_worktree_config: Option<PathBuf>,
+    pub(crate) extra_ro_binds: Vec<PathBuf>,
+}
+
+/// Enumerate deterministic non-symlink top-level entries of a Git directory for read-only binding
+/// inside a kernel-private `--tmpfs` mount (excluding `config`, `config.worktree`, and
+/// `index.lock`, so host `rename(2)` onto `.git/config` cannot invalidate the immutable snapshot).
+#[cfg(target_os = "linux")]
+fn collect_git_dir_bind_entries(dir: &Path) -> Vec<OsString> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for entry in read.flatten() {
+        let name = entry.file_name();
+        if name == OsStr::new("config")
+            || name == OsStr::new("config.worktree")
+            || name == OsStr::new("index.lock")
+        {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file() || kind.is_dir() {
+            names.insert(name);
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Execution context for one acquisition's Git commands (private index + optional confinement).
+struct AcquireExecContext {
+    private_index: Option<PathBuf>,
+    disable_split_index: bool,
+    #[cfg(target_os = "linux")]
+    bwrap: Option<ConfinementMounts>,
+}
+
+/// A [`Runner`] bound to an acquisition's [`AcquireExecContext`].
+struct ConfinedRunner<'a> {
+    runner: Runner<'a>,
+    ctx: &'a AcquireExecContext,
+}
+
+impl ConfinedRunner<'_> {
+    fn options(&self) -> &GitAcquireOptions {
+        self.runner.options
+    }
+
+    fn cwd(&self) -> &Path {
+        &self.runner.cwd
+    }
+
+    fn run(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+        budget: usize,
+    ) -> Result<Vec<u8>, GitAcquireError> {
+        self.runner
+            .output_reading_confined(command, args, ok_codes, budget, None, Some(self.ctx))
+            .map(|done| done.stdout)
+    }
+
+    fn commit_id(&self, rev: &str) -> Result<Option<String>, GitAcquireError> {
+        let spec = OsString::from(format!("{rev}^{{commit}}"));
+        let out = self.run(
+            "git rev-parse",
+            &[
+                OsStr::new("rev-parse"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new("--end-of-options"),
+                &spec,
+            ],
+            &[0, 1],
+            4096,
+        )?;
+        let id = String::from_utf8_lossy(&out).trim().to_owned();
+        Ok((!id.is_empty()).then_some(id))
+    }
+
+    fn empty_tree(&self) -> Result<String, GitAcquireError> {
+        let out = self.run(
+            "git hash-object",
+            &[
+                OsStr::new("hash-object"),
+                OsStr::new("-t"),
+                OsStr::new("tree"),
+                OsStr::new("--stdin"),
+            ],
+            &[0],
+            4096,
+        )?;
+        Ok(String::from_utf8_lossy(&out).trim().to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+static DEFAULT_BWRAP_PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn validate_bwrap_program(program: &OsStr) -> Result<PathBuf, GitAcquireError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = PathBuf::from(program);
+    if !path.is_absolute() {
+        return Err(GitAcquireError::ConfinementUnavailable {
+            detail: format!(
+                "`bwrap_program` must be an absolute path: {}",
+                path.display()
+            ),
+        });
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| GitAcquireError::ConfinementUnavailable {
+        detail: format!("cannot inspect `bwrap_program` {}: {e}", path.display()),
+    })?;
+    if !meta.is_file() {
+        return Err(GitAcquireError::ConfinementUnavailable {
+            detail: format!("`bwrap_program` {} is not a regular file", path.display()),
+        });
+    }
+    if meta.permissions().mode() & 0o111 == 0 {
+        return Err(GitAcquireError::ConfinementUnavailable {
+            detail: format!("`bwrap_program` {} is not executable", path.display()),
+        });
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn is_usr_symlink_target(target: &Path) -> bool {
+    target
+        .strip_prefix("/")
+        .unwrap_or(target)
+        .starts_with("usr")
+}
+
+#[cfg(target_os = "linux")]
+fn append_system_runtime_mounts(argv: &mut Vec<OsString>) {
+    argv.extend([
+        OsString::from("--ro-bind"),
+        OsString::from("/usr"),
+        OsString::from("/usr"),
+    ]);
+    for sys_path in [
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/etc/alternatives",
+        "/etc/ld.so.cache",
+    ] {
+        let Ok(meta) = std::fs::symlink_metadata(sys_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(sys_path) {
+                if is_usr_symlink_target(&target) {
+                    argv.push(OsString::from("--symlink"));
+                    argv.push(target.into_os_string());
+                    argv.push(OsString::from(sys_path));
+                } else {
+                    argv.push(OsString::from("--ro-bind"));
+                    argv.push(OsString::from(sys_path));
+                    argv.push(OsString::from(sys_path));
+                }
+            }
+        } else {
+            argv.push(OsString::from("--ro-bind"));
+            argv.push(OsString::from(sys_path));
+            argv.push(OsString::from(sys_path));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the bwrap-probe door: verifies bubblewrap namespace creation under the acquisition deadline"
+)]
+fn run_bwrap_probe(bwrap_path: &Path, deadline: std::time::Instant) -> Result<(), String> {
+    let mut argv = vec![
+        OsString::from("--unshare-net"),
+        OsString::from("--die-with-parent"),
+        OsString::from("--new-session"),
+        OsString::from("--proc"),
+        OsString::from("/proc"),
+        OsString::from("--dev"),
+        OsString::from("/dev"),
+    ];
+    append_system_runtime_mounts(&mut argv);
+    let probe_bin = if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else if Path::new("/bin/true").is_file() {
+        "/bin/true"
+    } else {
+        "true"
+    };
+    argv.push(OsString::from("--"));
+    argv.push(OsString::from(probe_bin));
+
+    let mut child = Command::new(bwrap_path)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", bwrap_path.display()))?;
+    let stderr = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.by_ref().take(4096).read_to_end(&mut kept);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        kept
+    });
+    let mut pause = std::time::Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("failed to wait on bwrap probe: {e}"))?
+            && stderr_reader.is_finished()
+        {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stderr_reader);
+            return Err("bwrap probe timed out".to_owned());
+        }
+        std::thread::sleep(pause);
+        pause = next_pause(pause);
+    };
+    let err_bytes = stderr_reader.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+        if msg.is_empty() {
+            Err(format!("bwrap probe exited with {status}"))
+        } else {
+            Err(format!("bwrap probe failed: {msg}"))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap(bwrap_path: &Path, deadline: std::time::Instant) -> Result<(), String> {
+    if bwrap_path == Path::new("/usr/bin/bwrap")
+        && let Some(cached) = DEFAULT_BWRAP_PROBE.get()
+    {
+        return cached.clone();
+    }
+    let outcome = run_bwrap_probe(bwrap_path, deadline);
+    if bwrap_path == Path::new("/usr/bin/bwrap")
+        && !outcome.as_ref().is_err_and(|msg| msg.contains("timed out"))
+    {
+        let _ = DEFAULT_BWRAP_PROBE.set(outcome.clone());
+    }
+    outcome
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_confinement(
+    options: &GitAcquireOptions,
+    deadline: std::time::Instant,
+) -> Result<bool, GitAcquireError> {
+    match options.confinement {
+        GitConfinement::Off => Ok(false),
+        GitConfinement::Required => {
+            let bwrap_path = validate_bwrap_program(&options.bwrap_program)?;
+            probe_bwrap(&bwrap_path, deadline)
+                .map_err(|detail| GitAcquireError::ConfinementUnavailable { detail })?;
+            Ok(true)
+        }
+        GitConfinement::BestEffort => {
+            if deadline_after(std::time::Duration::ZERO) >= deadline {
+                return Ok(false);
+            }
+            let Ok(bwrap_path) = validate_bwrap_program(&options.bwrap_program) else {
+                return Ok(false);
+            };
+            Ok(probe_bwrap(&bwrap_path, deadline).is_ok())
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_confinement(
+    options: &GitAcquireOptions,
+    _deadline: std::time::Instant,
+) -> Result<bool, GitAcquireError> {
+    if options.confinement == GitConfinement::Required {
+        return Err(GitAcquireError::ConfinementUnavailable {
+            detail: "bubblewrap confinement is only supported on Linux".to_owned(),
+        });
+    }
+    Ok(false)
+}
+
+/// Build the exact `bwrap` argument vector confining Git to read-only repository mounts, immutable
+/// configuration snapshot over-mounts, and the single writable private runtime directory (H-04).
+#[cfg(target_os = "linux")]
+pub(crate) fn build_bwrap_args(
+    mounts: &ConfinementMounts,
+    cwd: &Path,
+    git_program: &OsStr,
+    git_args: &[&OsStr],
+) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = Vec::with_capacity(64 + git_args.len());
+    argv.extend([
+        OsString::from("--unshare-net"),
+        OsString::from("--die-with-parent"),
+        OsString::from("--new-session"),
+        OsString::from("--proc"),
+        OsString::from("/proc"),
+        OsString::from("--dev"),
+        OsString::from("/dev"),
+    ]);
+    append_system_runtime_mounts(&mut argv);
+
+    let push_ro = |argv: &mut Vec<OsString>, path: &Path| {
+        argv.push(OsString::from("--ro-bind"));
+        argv.push(path.as_os_str().to_os_string());
+        argv.push(path.as_os_str().to_os_string());
+    };
+
+    // If git_program is an absolute path outside /usr and /bin, expose its parent read-only
+    // (or the executable itself when placed directly in /tmp or /var/tmp).
+    let git_path = Path::new(git_program);
+    if git_path.is_absolute()
+        && !git_path.starts_with("/usr")
+        && !git_path.starts_with("/bin")
+        && let Some(parent) = git_path.parent()
+        && parent != Path::new("/")
+        && !parent.starts_with(&mounts.private_dir)
+    {
+        let mount_path = if parent == Path::new("/tmp") || parent == Path::new("/var/tmp") {
+            git_path
+        } else {
+            parent
+        };
+        push_ro(&mut argv, mount_path);
+    }
+
+    // Repository working-tree read-only mount.
+    push_ro(&mut argv, &mounts.top);
+    for extra in &mounts.extra_ro_binds {
+        if !extra.starts_with(&mounts.private_dir)
+            && !extra.starts_with(&mounts.top)
+            && !extra.starts_with(&mounts.common_dir)
+            && !extra.starts_with(&mounts.git_dir)
+        {
+            push_ro(&mut argv, extra);
+        }
+    }
+
+    // Mount `common_dir` as a kernel-private tmpfs populated with read-only binds of its verified
+    // non-config entries plus our immutable `snap-config` snapshot, then `--remount-ro`. Because
+    // the directory itself is a private tmpfs rather than the host directory, a host `rename(2)`
+    // (`mv config.poisoned .git/config`) cannot unlink or replace the mounted `config` dentry.
+    argv.push(OsString::from("--tmpfs"));
+    argv.push(mounts.common_dir.as_os_str().to_os_string());
+    for entry in &mounts.common_dir_entries {
+        let path = mounts.common_dir.join(entry);
+        push_ro(&mut argv, &path);
+    }
+    if let Some(snap) = &mounts.snap_config {
+        argv.push(OsString::from("--ro-bind"));
+        argv.push(snap.as_os_str().to_os_string());
+        argv.push(mounts.common_dir.join("config").into_os_string());
+    }
+    if mounts.git_dir == mounts.common_dir
+        && let Some(snap_wt) = &mounts.snap_worktree_config
+    {
+        argv.push(OsString::from("--ro-bind"));
+        argv.push(snap_wt.as_os_str().to_os_string());
+        argv.push(mounts.common_dir.join("config.worktree").into_os_string());
+    }
+    argv.push(OsString::from("--remount-ro"));
+    argv.push(mounts.common_dir.as_os_str().to_os_string());
+
+    // For linked worktrees (`git_dir != common_dir`), apply the same private tmpfs + immutable
+    // `snap-config.worktree` + `--remount-ro` isolation to `git_dir`.
+    if mounts.git_dir != mounts.common_dir {
+        argv.push(OsString::from("--tmpfs"));
+        argv.push(mounts.git_dir.as_os_str().to_os_string());
+        for entry in &mounts.git_dir_entries {
+            let path = mounts.git_dir.join(entry);
+            push_ro(&mut argv, &path);
+        }
+        if let Some(snap_wt) = &mounts.snap_worktree_config {
+            argv.push(OsString::from("--ro-bind"));
+            argv.push(snap_wt.as_os_str().to_os_string());
+            argv.push(mounts.git_dir.join("config.worktree").into_os_string());
+        }
+        argv.push(OsString::from("--remount-ro"));
+        argv.push(mounts.git_dir.as_os_str().to_os_string());
+    }
+
+    // Writable private directory ONLY (placed AFTER all --ro-bind mounts).
+    argv.push(OsString::from("--bind"));
+    argv.push(mounts.private_dir.as_os_str().to_os_string());
+    argv.push(mounts.private_dir.as_os_str().to_os_string());
+
+    argv.push(OsString::from("--chdir"));
+    argv.push(cwd.as_os_str().to_os_string());
+    argv.push(OsString::from("--"));
+    argv.push(git_program.to_os_string());
+    argv.extend(git_args.iter().copied().map(OsStr::to_os_string));
+    argv
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the git-acquisition door: spawns bubblewrap to confine git"
+)]
+fn build_bwrap_command(
+    bwrap_program: &OsStr,
+    mounts: &ConfinementMounts,
+    cwd: &Path,
+    git_program: &OsStr,
+    git_args: &[&OsStr],
+) -> Command {
+    let mut cmd = Command::new(bwrap_program);
+    cmd.args(build_bwrap_args(mounts, cwd, git_program, git_args));
+    cmd
+}
 
 pub(crate) struct Runner<'a> {
     pub(crate) options: &'a GitAcquireOptions,
@@ -354,6 +1193,15 @@ fn caller_config_count(options: &GitAcquireOptions) -> Result<usize, GitAcquireE
 /// pointer, say) is what the repository stores.
 const PROTECTED_SCOPES: &[&[u8]] = &[b"system", b"global", b"command"];
 
+const FILTER_CENSUS_ARGS: &[&str] = &[
+    "config",
+    "--list",
+    "--includes",
+    "--show-scope",
+    "--null",
+    "--name-only",
+];
+
 /// [`neutral_filters`] for every filter defined in any scope that is not protected: the
 /// repository's `local` configuration, its `worktree` configuration (`config.worktree`, read
 /// once `extensions.worktreeConfig` is set), whatever either includes, and any scope a later Git
@@ -367,25 +1215,26 @@ pub(crate) fn repository_filters_off(
     deadline: std::time::Instant,
 ) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
     let first = caller_config_count(options)?;
+    let args: Vec<&OsStr> = FILTER_CENSUS_ARGS.iter().map(OsStr::new).collect();
     let listing = Runner {
         options,
         cwd: root.to_path_buf(),
         deadline,
         config_env: Vec::new(),
     }
-    .run(
-        "git config",
-        &[
-            OsStr::new("config"),
-            OsStr::new("--list"),
-            OsStr::new("--includes"),
-            OsStr::new("--show-scope"),
-            OsStr::new("--null"),
-            OsStr::new("--name-only"),
-        ],
-        &[0],
-        1024 * 1024,
-    )?;
+    .run("git config", &args, &[0], 1024 * 1024)?;
+    neutral_filters(&unprotected_filter_names(&listing), first)
+}
+
+/// [`repository_filters_off`] executed through `runner` so the filter census reads the exact same
+/// confined immutable configuration snapshot (`snap-config` / `snap-config.worktree`) as the
+/// acquisition's subsequent Git commands (H-04).
+fn repository_filters_off_confined(
+    runner: &ConfinedRunner<'_>,
+) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
+    let first = caller_config_count(runner.options())?;
+    let args: Vec<&OsStr> = FILTER_CENSUS_ARGS.iter().map(OsStr::new).collect();
+    let listing = runner.run("git config", &args, &[0], 1024 * 1024)?;
     neutral_filters(&unprotected_filter_names(&listing), first)
 }
 
@@ -480,6 +1329,17 @@ impl Runner<'_> {
 
     /// [`Self::run`], keeping the exit code and the first [`STDERR_CAP`] bytes of stderr for a
     /// caller that must judge them too.
+    fn output_reading(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+        budget: usize,
+        input: Option<&Path>,
+    ) -> Result<GitOutput, GitAcquireError> {
+        self.output_reading_confined(command, args, ok_codes, budget, input, None)
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
@@ -488,13 +1348,14 @@ impl Runner<'_> {
         clippy::too_many_lines,
         reason = "one poll loop bounds the child, its byte budget and its readers by one deadline"
     )]
-    fn output_reading(
+    fn output_reading_confined(
         &self,
         command: &'static str,
         args: &[&OsStr],
         ok_codes: &[i32],
         budget: usize,
         input: Option<&Path>,
+        ctx: Option<&AcquireExecContext>,
     ) -> Result<GitOutput, GitAcquireError> {
         // Git's standard input: nothing, or a file the caller wrote (a list of revisions).
         let stdin = match input {
@@ -508,11 +1369,40 @@ impl Runner<'_> {
             }
             None => Stdio::null(),
         };
-        let mut cmd = Command::new(&self.options.git_program);
+        let mut full_git_args: Vec<&OsStr> = Vec::with_capacity(
+            deep_diff_forge_core::git::ARGS.len() + GLOBAL_ARGS.len() + args.len() + 2,
+        );
+        full_git_args.extend(deep_diff_forge_core::git::ARGS.iter().map(OsStr::new));
+        full_git_args.extend(GLOBAL_ARGS.iter().map(OsStr::new));
+        if ctx.is_some_and(|c| c.disable_split_index) {
+            full_git_args.push(OsStr::new("-c"));
+            full_git_args.push(OsStr::new("core.splitIndex=false"));
+        }
+        full_git_args.extend(args.iter().copied());
+
+        #[cfg(target_os = "linux")]
+        let mut cmd = if let Some(mounts) = ctx.and_then(|c| c.bwrap.as_ref()) {
+            build_bwrap_command(
+                &self.options.bwrap_program,
+                mounts,
+                &self.cwd,
+                &self.options.git_program,
+                &full_git_args,
+            )
+        } else {
+            let mut direct = Command::new(&self.options.git_program);
+            direct.args(full_git_args);
+            direct
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = {
+            let mut direct = Command::new(&self.options.git_program);
+            direct.args(full_git_args);
+            direct
+        };
+
         cmd.current_dir(&self.cwd)
-            .args(deep_diff_forge_core::git::ARGS)
-            .args(GLOBAL_ARGS)
-            .args(args)
             .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -522,6 +1412,9 @@ impl Runner<'_> {
         cmd.envs(deep_diff_forge_core::git::ENV_SET.iter().copied());
         cmd.envs(self.options.env.iter().map(|(k, v)| (k, v)));
         cmd.envs(self.config_env.iter().map(|(k, v)| (k, v)));
+        if let Some(index_file) = ctx.and_then(|c| c.private_index.as_deref()) {
+            cmd.env("GIT_INDEX_FILE", index_file);
+        }
         let spawn_err = |e: std::io::Error| GitAcquireError::Spawn {
             command,
             detail: e.to_string(),
@@ -629,21 +1522,6 @@ impl Runner<'_> {
         )?;
         let id = String::from_utf8_lossy(&out).trim().to_owned();
         Ok((!id.is_empty()).then_some(id))
-    }
-
-    fn empty_tree(&self) -> Result<String, GitAcquireError> {
-        let out = self.run(
-            "git hash-object",
-            &[
-                OsStr::new("hash-object"),
-                OsStr::new("-t"),
-                OsStr::new("tree"),
-                OsStr::new("--stdin"),
-            ],
-            &[0],
-            4096,
-        )?;
-        Ok(String::from_utf8_lossy(&out).trim().to_owned())
     }
 }
 
@@ -1144,13 +2022,13 @@ fn is_socket(_: std::fs::FileType) -> bool {
 
 /// Acquire `selection` from the repository containing `repo`.
 ///
-/// DDF writes nothing: no `git add -N`, no hooks, no external diff drivers. Git itself, for a
-/// working-tree selection, can refresh the timestamp cache of the repository's index when a
-/// tracked file's time changed and its content did not, as a plain `git diff` does (no content,
-/// nothing staged, no ref; it takes `index.lock` for that moment). `--no-optional-locks` does
-/// not stop it, and the setting that does is not used ([`deep_diff_forge_core::git::ARGS`]).
-/// With a split index, staged reads and untracked listings can also update the shared index
-/// file's modification time, and a refresh then also writes `sharedindex.*` files.
+/// DDF writes nothing to the repository: working-tree and staged reads copy `<git_dir>/index` (and
+/// any split-index base) into an owner-private (`0o700`) ephemeral directory (`GIT_INDEX_FILE`,
+/// M-04) so neither `.git/index`, `index.lock`, nor `sharedindex.*` is ever created or mutated.
+/// On Linux, when bubblewrap confinement is active (`GitConfinement::BestEffort` or `Required`,
+/// H-04), Git runs inside a network-isolated mount namespace with the repository read-only, an
+/// immutable configuration snapshot over-mounted at `<common_dir>/config` (and
+/// `<git_dir>/config.worktree` when present), and only the ephemeral private directory writable.
 ///
 /// # Errors
 /// Any [`GitAcquireError`]; nothing partial is returned.
@@ -1161,40 +2039,67 @@ pub fn acquire(
 ) -> Result<GitAcquisition, GitAcquireError> {
     untracked_only_with_the_working_tree(selection, options)?;
     let deadline = deadline_after(options.time_limit);
+    let use_bwrap = resolve_confinement(options, deadline)?;
     let probe = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline,
         config_env: Vec::new(),
     };
-    let mut top = probe.run(
+    let out = probe.run(
         "git rev-parse",
-        &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--show-toplevel"),
+            OsStr::new("--absolute-git-dir"),
+            OsStr::new("--git-common-dir"),
+        ],
         &[0],
         64 * 1024,
     )?;
-    if top.last() == Some(&b'\n') {
-        top.pop();
-    }
-    acquire_at(path_from_bytes(top), selection, options, deadline)
+    let (reported_root, dirs) = parse_discovered_dirs(repo, &out)?;
+    let pinned = with_pinned_dirs(options, &dirs);
+    acquire_at(
+        reported_root,
+        &dirs,
+        selection,
+        &pinned,
+        deadline,
+        use_bwrap,
+    )
 }
 
-/// [`acquire`] for a repository whose directories a caller has found and checked
-/// ([`repository_dirs`], [`look_inside`]): every Git command of the acquisition runs from
-/// `dirs.top` with `GIT_DIR` set to `dirs.git_dir`, the working tree's own Git directory (for a
-/// linked tree its directory under the common one, which keeps its `HEAD` and index), and
-/// `GIT_WORK_TREE` to `dirs.top`, so none of them finds the repository again from a path the
-/// client named (lane C2 of 0.11.2, C2.2). They are paths all the same: what stands at them when
-/// Git opens them is what is read, so a path replaced after the check is read (stated).
-///
-/// # Errors
-/// Any [`GitAcquireError`]; nothing partial is returned.
-pub fn acquire_checked(
-    dirs: &RepositoryDirs,
-    selection: &GitSelection,
-    options: &GitAcquireOptions,
-) -> Result<GitAcquisition, GitAcquireError> {
-    untracked_only_with_the_working_tree(selection, options)?;
+fn parse_discovered_dirs(
+    repo: &Path,
+    out: &[u8],
+) -> Result<(PathBuf, RepositoryDirs), GitAcquireError> {
+    let trimmed = out.strip_suffix(b"\n").unwrap_or(out);
+    let mut lines = trimmed
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    let (Some(top_bytes), Some(git_dir_bytes), Some(common_bytes), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return Err(GitAcquireError::InvalidSelection {
+            detail: "git rev-parse did not name the repository's directories".to_owned(),
+        });
+    };
+    let reported_root = path_from_bytes(top_bytes.to_vec());
+    let raw_git_dir = path_from_bytes(git_dir_bytes.to_vec());
+    let raw_common = repo.join(path_from_bytes(common_bytes.to_vec()));
+    let top = std::fs::canonicalize(&reported_root).unwrap_or_else(|_| reported_root.clone());
+    let git_dir = std::fs::canonicalize(&raw_git_dir).unwrap_or(raw_git_dir);
+    let common_dir = std::fs::canonicalize(&raw_common).unwrap_or(raw_common);
+    let dirs = RepositoryDirs {
+        has_alternates: common_dir.join("objects/info/alternates").exists(),
+        top,
+        git_dir,
+        common_dir,
+    };
+    Ok((reported_root, dirs))
+}
+
+fn with_pinned_dirs(options: &GitAcquireOptions, dirs: &RepositoryDirs) -> GitAcquireOptions {
     let mut pinned = options.clone();
     pinned.env.extend([
         (
@@ -1206,11 +2111,34 @@ pub fn acquire_checked(
             dirs.top.clone().into_os_string(),
         ),
     ]);
+    pinned
+}
+
+/// [`acquire`] for a repository whose directories a caller has found and checked
+/// ([`repository_dirs`], [`look_inside`]): every Git command of the acquisition runs from
+/// `dirs.top` with `GIT_DIR` set to `dirs.git_dir`, the working tree's own Git directory (for a
+/// linked tree its directory under the common one, which keeps its `HEAD` and index),
+/// `GIT_WORK_TREE` set to `dirs.top`, an ephemeral private `GIT_INDEX_FILE` (M-04), and Linux
+/// bubblewrap confinement with immutable configuration snapshots when active (H-04).
+///
+/// # Errors
+/// Any [`GitAcquireError`]; nothing partial is returned.
+pub fn acquire_checked(
+    dirs: &RepositoryDirs,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+) -> Result<GitAcquisition, GitAcquireError> {
+    untracked_only_with_the_working_tree(selection, options)?;
+    let deadline = deadline_after(options.time_limit);
+    let use_bwrap = resolve_confinement(options, deadline)?;
+    let pinned = with_pinned_dirs(options, dirs);
     acquire_at(
         dirs.top.clone(),
+        dirs,
         selection,
         &pinned,
-        deadline_after(options.time_limit),
+        deadline,
+        use_bwrap,
     )
 }
 
@@ -1227,18 +2155,113 @@ fn untracked_only_with_the_working_tree(
     Ok(())
 }
 
-/// [`acquire`] from the top level `root`, by `deadline`.
+/// Materialize a split-index copy into a standalone flat private index using the private shadow
+/// `GIT_DIR`, so Git never freshens or writes `<git_dir>/sharedindex.*` during acquisition (M-04).
+fn flatten_private_split_index(
+    options: &GitAcquireOptions,
+    dirs: &RepositoryDirs,
+    deadline: std::time::Instant,
+    config_env: &[(OsString, OsString)],
+    ctx: &AcquireExecContext,
+    shadow_dir: &Path,
+) -> Result<(), GitAcquireError> {
+    let mut flatten_env = config_env.to_vec();
+    flatten_env.push((
+        OsString::from("GIT_DIR"),
+        shadow_dir.as_os_str().to_os_string(),
+    ));
+    let flatten_runner = ConfinedRunner {
+        runner: Runner {
+            options,
+            cwd: dirs.top.clone(),
+            deadline,
+            config_env: flatten_env,
+        },
+        ctx,
+    };
+    let _ = flatten_runner.run(
+        "git update-index",
+        &[OsStr::new("update-index"), OsStr::new("--no-split-index")],
+        &[0],
+        64 * 1024,
+    )?;
+    Ok(())
+}
+
+fn build_exec_context(
+    dirs: &RepositoryDirs,
+    runtime: &PrivateGitRuntime,
+    use_bwrap: bool,
+) -> AcquireExecContext {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (dirs, use_bwrap);
+    AcquireExecContext {
+        private_index: Some(runtime.index_file.clone()),
+        disable_split_index: true,
+        #[cfg(target_os = "linux")]
+        bwrap: use_bwrap.then(|| ConfinementMounts {
+            top: dirs.top.clone(),
+            git_dir: dirs.git_dir.clone(),
+            common_dir: dirs.common_dir.clone(),
+            common_dir_entries: collect_git_dir_bind_entries(&dirs.common_dir),
+            git_dir_entries: if dirs.git_dir == dirs.common_dir {
+                Vec::new()
+            } else {
+                collect_git_dir_bind_entries(&dirs.git_dir)
+            },
+            private_dir: runtime.dir.clone(),
+            snap_config: runtime.snap_config.clone(),
+            snap_worktree_config: runtime.snap_worktree_config.clone(),
+            extra_ro_binds: Vec::new(),
+        }),
+    }
+}
+
+/// [`acquire`] from the resolved repository directories `dirs`, by `deadline`.
 fn acquire_at(
-    root: PathBuf,
+    reported_root: PathBuf,
+    dirs: &RepositoryDirs,
     selection: &GitSelection,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    use_bwrap: bool,
 ) -> Result<GitAcquisition, GitAcquireError> {
-    let runner = Runner {
-        options,
-        cwd: root.clone(),
-        deadline,
-        config_env: repository_filters_off(options, &root, deadline)?,
+    let mut runtime = PrivateGitRuntime::create()?;
+    runtime.snapshot_configs(dirs)?;
+    if matches!(selection, GitSelection::WorkingTree | GitSelection::Staged) {
+        runtime.prepare_private_index(dirs)?;
+    }
+    let ctx = build_exec_context(dirs, &runtime, use_bwrap);
+    let census_runner = ConfinedRunner {
+        runner: Runner {
+            options,
+            cwd: dirs.top.clone(),
+            deadline,
+            config_env: Vec::new(),
+        },
+        ctx: &ctx,
+    };
+    let config_env = repository_filters_off_confined(&census_runner)?;
+    if runtime.has_split_index
+        && let Some(shadow_dir) = &runtime.shadow_git_dir
+    {
+        flatten_private_split_index(options, dirs, deadline, &config_env, &ctx, shadow_dir)?;
+        if let Some(mtime) = runtime.source_index_mtime
+            && let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&runtime.index_file)
+        {
+            let _ = file.set_modified(mtime);
+        }
+    }
+    let runner = ConfinedRunner {
+        runner: Runner {
+            options,
+            cwd: dirs.top.clone(),
+            deadline,
+            config_env,
+        },
+        ctx: &ctx,
     };
     let head = || -> Result<String, GitAcquireError> {
         match runner.commit_id("HEAD")? {
@@ -1288,7 +2311,7 @@ fn acquire_at(
     };
     let diff = read_binary_again(&runner, &diff, &selection_args);
     Ok(GitAcquisition {
-        root,
+        root: reported_root,
         selection: selection.clone(),
         base,
         target,
@@ -1327,7 +2350,7 @@ fn acquire_at(
 /// failed or cut, and a valid UTF-8 reading not used for any reason (the parser refused it alone,
 /// it is not one change, it still says binary, or the whole patch with the readings did not parse).
 fn read_binary_again(
-    runner: &Runner<'_>,
+    runner: &ConfinedRunner<'_>,
     first: &StructuredDiff,
     selection: &[OsString],
 ) -> StructuredDiff {
@@ -1429,13 +2452,13 @@ fn mark(diff: &mut StructuredDiff, at: usize, cause: DiffSuppression) {
 /// cannot be asked or fails. A reading cut off by the time limit or the budget is an error
 /// (S3.27.d): the caller must not take it for an answer.
 fn second_reading(
-    runner: &Runner<'_>,
+    runner: &ConfinedRunner<'_>,
     diff: &StructuredDiff,
     change: &GitChange,
     selection: &[OsString],
 ) -> Result<Option<Vec<u8>>, GitAcquireError> {
     let others = diff.patch_bytes().len() - change.patch_range.len();
-    let budget = runner.options.byte_budget.saturating_sub(others);
+    let budget = runner.options().byte_budget.saturating_sub(others);
     let mut paths = Vec::new();
     let old = change
         .old_path
@@ -1611,7 +2634,7 @@ fn wide_encoding(patch: &[u8]) -> [bool; 2] {
 /// content raises it only beside a text reading. A question cut off by the time limit is an
 /// error, not an answer (S3.27.d).
 fn suppression(
-    runner: &Runner<'_>,
+    runner: &ConfinedRunner<'_>,
     change: &GitChange,
 ) -> Result<DiffSuppression, GitAcquireError> {
     let Some(path) = change.review_path().and_then(|path| os_arg(path).ok()) else {
@@ -1770,7 +2793,7 @@ pub fn diff_files(
 /// link after the look gives Git's addition of a path in the directory, which is not a single
 /// addition of the entry, and the acquisition fails as before.
 fn capture_untracked(
-    runner: &Runner<'_>,
+    runner: &ConfinedRunner<'_>,
     diff: &mut StructuredDiff,
 ) -> Result<Vec<GitPath>, GitAcquireError> {
     let mut omitted_untracked = Vec::new();
@@ -1783,7 +2806,7 @@ fn capture_untracked(
             OsStr::new("-z"),
         ],
         &[0],
-        runner.options.byte_budget,
+        runner.options().byte_budget,
     )?;
     for raw in listing.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let path = GitPath::from_bytes(raw.to_vec());
@@ -1792,7 +2815,7 @@ fn capture_untracked(
             continue;
         }
         let file = os_arg(&path)?;
-        let entry = runner.cwd.join(&file);
+        let entry = runner.cwd().join(&file);
         if std::fs::symlink_metadata(&entry).is_ok_and(|found| found.file_type().is_symlink())
             && std::fs::metadata(&entry).is_ok_and(|target| target.is_dir())
         {
@@ -1805,7 +2828,7 @@ fn capture_untracked(
             });
         }
         let remaining = runner
-            .options
+            .options()
             .byte_budget
             .saturating_sub(diff.patch_bytes().len());
         let mut args: Vec<&OsStr> = DIFF_ARGS.iter().map(OsStr::new).collect();
@@ -1884,6 +2907,148 @@ mod tests {
         assert_eq!(GitSelection::Staged.label(), "staged");
         let range = GitSelection::parse_range("main..HEAD").unwrap();
         assert_eq!(range.label(), "range");
+    }
+
+    #[test]
+    fn default_options_use_best_effort_confinement() {
+        let opts = GitAcquireOptions::default();
+        assert_eq!(opts.confinement, GitConfinement::BestEffort);
+        assert_eq!(opts.bwrap_program, OsStr::new("/usr/bin/bwrap"));
+    }
+
+    #[test]
+    fn shared_index_name_accepts_only_sha1_and_sha256_lowercase_hex() {
+        let sha1 = format!("sharedindex.{}", "a".repeat(40));
+        let sha256 = format!("sharedindex.{}", "0123456789abcdef".repeat(4));
+        assert!(is_shared_index_name(OsStr::new(&sha1)));
+        assert!(is_shared_index_name(OsStr::new(&sha256)));
+        assert!(!is_shared_index_name(OsStr::new("sharedindex.")));
+        assert!(!is_shared_index_name(OsStr::new(&format!(
+            "sharedindex.{}",
+            "A".repeat(40)
+        ))));
+        assert!(!is_shared_index_name(OsStr::new(&format!(
+            "sharedindex.{}",
+            "a".repeat(39)
+        ))));
+        assert!(!is_shared_index_name(OsStr::new("index")));
+    }
+
+    #[test]
+    fn private_git_runtime_creates_owner_private_dir_and_drops_it() {
+        let rt = PrivateGitRuntime::create().unwrap();
+        let path = rt.dir.clone();
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "private runtime dir must be 0700");
+        }
+        drop(rt);
+        assert!(
+            !path.exists(),
+            "private runtime dir must be removed on drop"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_bwrap_args_emits_isolation_snapshot_overmounts_and_single_rw_private_dir() {
+        let mounts = ConfinementMounts {
+            top: PathBuf::from("/workspace/repo"),
+            common_dir: PathBuf::from("/workspace/common.git"),
+            git_dir: PathBuf::from("/workspace/wt.git"),
+            common_dir_entries: vec![OsString::from("HEAD"), OsString::from("objects")],
+            git_dir_entries: vec![OsString::from("HEAD"), OsString::from("commondir")],
+            private_dir: PathBuf::from("/tmp/ddf-git-priv-1-0"),
+            snap_config: Some(PathBuf::from("/tmp/ddf-git-priv-1-0/snap-config")),
+            snap_worktree_config: Some(PathBuf::from("/tmp/ddf-git-priv-1-0/snap-config.worktree")),
+            extra_ro_binds: vec![PathBuf::from("/workspace/submod.git")],
+        };
+        let args = build_bwrap_args(
+            &mounts,
+            &mounts.top,
+            OsStr::new("/opt/custom/bin/git"),
+            &[OsStr::new("diff"), OsStr::new("HEAD")],
+        );
+        let as_str: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let has_flag = |flag: &str| as_str.iter().any(|s| s == flag);
+        let pair_pos = |a: &str, b: &str| as_str.windows(2).position(|w| w[0] == a && w[1] == b);
+        let triple_pos = |a: &str, b: &str, c: &str| {
+            as_str
+                .windows(3)
+                .position(|w| w[0] == a && w[1] == b && w[2] == c)
+        };
+        assert!(has_flag("--unshare-net") && has_flag("--die-with-parent"));
+        assert!(has_flag("--new-session"));
+        assert!(pair_pos("--proc", "/proc").is_some());
+        assert!(pair_pos("--dev", "/dev").is_some());
+        assert!(triple_pos("--ro-bind", "/usr", "/usr").is_some());
+        assert!(triple_pos("--ro-bind", "/opt/custom/bin", "/opt/custom/bin").is_some());
+
+        let top_pos = triple_pos("--ro-bind", "/workspace/repo", "/workspace/repo").unwrap();
+        let extra_pos = triple_pos(
+            "--ro-bind",
+            "/workspace/submod.git",
+            "/workspace/submod.git",
+        )
+        .unwrap();
+        let common_tmpfs = pair_pos("--tmpfs", "/workspace/common.git").unwrap();
+        let common_obj = triple_pos(
+            "--ro-bind",
+            "/workspace/common.git/objects",
+            "/workspace/common.git/objects",
+        )
+        .unwrap();
+        let snap_cfg_pos = triple_pos(
+            "--ro-bind",
+            "/tmp/ddf-git-priv-1-0/snap-config",
+            "/workspace/common.git/config",
+        )
+        .unwrap();
+        let common_ro = pair_pos("--remount-ro", "/workspace/common.git").unwrap();
+        let git_tmpfs = pair_pos("--tmpfs", "/workspace/wt.git").unwrap();
+        let snap_wt_pos = triple_pos(
+            "--ro-bind",
+            "/tmp/ddf-git-priv-1-0/snap-config.worktree",
+            "/workspace/wt.git/config.worktree",
+        )
+        .unwrap();
+        let git_ro = pair_pos("--remount-ro", "/workspace/wt.git").unwrap();
+        assert!(top_pos < extra_pos && extra_pos < common_tmpfs);
+        assert!(common_tmpfs < common_obj && common_obj < snap_cfg_pos && snap_cfg_pos < common_ro);
+        assert!(common_ro < git_tmpfs && git_tmpfs < snap_wt_pos && snap_wt_pos < git_ro);
+
+        let bind_positions: Vec<usize> = as_str
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s == "--bind").then_some(i))
+            .collect();
+        assert_eq!(bind_positions.len(), 1, "only private_dir may be writable");
+        let priv_pos = bind_positions[0];
+        assert_eq!(as_str[priv_pos + 1], "/tmp/ddf-git-priv-1-0");
+        assert_eq!(as_str[priv_pos + 2], "/tmp/ddf-git-priv-1-0");
+        assert!(priv_pos > snap_cfg_pos && priv_pos > snap_wt_pos);
+        assert_eq!(
+            &as_str[as_str.len() - 6..],
+            [
+                "--chdir",
+                "/workspace/repo",
+                "--",
+                "/opt/custom/bin/git",
+                "diff",
+                "HEAD"
+            ]
+        );
     }
 }
 
@@ -2145,5 +3310,211 @@ mod runner_tests {
         assert_eq!(next_pause(ms(8)), ms(16));
         assert_eq!(next_pause(ms(16)), ms(20));
         assert_eq!(next_pause(ms(20)), ms(20));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confinement_helpers_enforce_bind_filter_program_validation_and_arg_bounds() {
+        let dir = Scratch::new("confinement-helpers");
+        let git_dir = dir.path().join("dot-git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir(git_dir.join("objects")).unwrap();
+        std::fs::write(git_dir.join("config"), "[core]\n").unwrap();
+        std::fs::write(git_dir.join("config.worktree"), "[core]\n").unwrap();
+        std::fs::write(git_dir.join("index.lock"), "").unwrap();
+        std::os::unix::fs::symlink(git_dir.join("HEAD"), git_dir.join("evil_link")).unwrap();
+
+        let entries = collect_git_dir_bind_entries(&git_dir);
+        assert_eq!(
+            entries,
+            vec![OsString::from("HEAD"), OsString::from("objects")]
+        );
+
+        assert!(matches!(
+            validate_bwrap_program(OsStr::new("")),
+            Err(GitAcquireError::ConfinementUnavailable { .. })
+        ));
+        assert!(matches!(
+            validate_bwrap_program(OsStr::new("bwrap")),
+            Err(GitAcquireError::ConfinementUnavailable { .. })
+        ));
+        assert!(matches!(
+            validate_bwrap_program(dir.path().as_os_str()),
+            Err(GitAcquireError::ConfinementUnavailable { .. })
+        ));
+        let non_exec = dir.path().join("non-exec-bwrap");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            validate_bwrap_program(non_exec.as_os_str()),
+            Err(GitAcquireError::ConfinementUnavailable { .. })
+        ));
+
+        let fake_bwrap = dir.path().join("fake-bwrap");
+        std::fs::write(&fake_bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            validate_bwrap_program(fake_bwrap.as_os_str()).unwrap(),
+            fake_bwrap
+        );
+
+        let opts = GitAcquireOptions {
+            confinement: GitConfinement::BestEffort,
+            bwrap_program: fake_bwrap.into_os_string(),
+            ..GitAcquireOptions::default()
+        };
+        let future = deadline_after(std::time::Duration::from_secs(5));
+        assert!(resolve_confinement(&opts, future).unwrap());
+        let expired = deadline_after(std::time::Duration::ZERO);
+        assert!(!resolve_confinement(&opts, expired).unwrap());
+
+        // Same-dir worktree config + /tmp git binary + extra_ro_binds deduplication.
+        let same_mounts = ConfinementMounts {
+            private_dir: PathBuf::from("/tmp/priv"),
+            top: PathBuf::from("/repo"),
+            common_dir: PathBuf::from("/repo/.git"),
+            git_dir: PathBuf::from("/repo/.git"),
+            common_dir_entries: vec![OsString::from("HEAD")],
+            git_dir_entries: Vec::new(),
+            snap_config: Some(PathBuf::from("/tmp/priv/snap-config")),
+            snap_worktree_config: Some(PathBuf::from("/tmp/priv/snap-config.worktree")),
+            extra_ro_binds: vec![
+                PathBuf::from("/tmp/priv/sub"),
+                PathBuf::from("/repo/sub"),
+                PathBuf::from("/repo/.git/objects"),
+                PathBuf::from("/opt/shared-objects"),
+            ],
+        };
+        let argv = build_bwrap_args(
+            &same_mounts,
+            Path::new("/repo"),
+            OsStr::new("/tmp/my-git-stub"),
+            &[OsStr::new("status")],
+        );
+        let has_ro_pair = |src: &str, dst: &str| {
+            argv.windows(3).any(|w| {
+                w[0] == OsStr::new("--ro-bind")
+                    && w[1] == OsStr::new(src)
+                    && w[2] == OsStr::new(dst)
+            })
+        };
+        assert!(has_ro_pair("/tmp/my-git-stub", "/tmp/my-git-stub"));
+        assert!(!has_ro_pair("/tmp", "/tmp"));
+        assert!(has_ro_pair(
+            "/tmp/priv/snap-config.worktree",
+            "/repo/.git/config.worktree"
+        ));
+        assert!(has_ro_pair("/opt/shared-objects", "/opt/shared-objects"));
+        assert!(!has_ro_pair("/tmp/priv/sub", "/tmp/priv/sub"));
+        assert!(!has_ro_pair("/repo/sub", "/repo/sub"));
+        assert!(!has_ro_pair("/repo/.git/objects", "/repo/.git/objects"));
+
+        // Linked worktree distinct git_dir deduplication in extra_ro_binds.
+        let linked_mounts = ConfinementMounts {
+            private_dir: PathBuf::from("/tmp/priv"),
+            top: PathBuf::from("/wt"),
+            common_dir: PathBuf::from("/main/.git"),
+            git_dir: PathBuf::from("/main/.git/worktrees/wt"),
+            common_dir_entries: vec![OsString::from("HEAD")],
+            git_dir_entries: vec![OsString::from("HEAD")],
+            snap_config: None,
+            snap_worktree_config: None,
+            extra_ro_binds: vec![
+                PathBuf::from("/main/.git/worktrees/wt/logs"),
+                PathBuf::from("/opt/alt-objects"),
+            ],
+        };
+        let linked_argv = build_bwrap_args(
+            &linked_mounts,
+            Path::new("/wt"),
+            OsStr::new("/usr/bin/git"),
+            &[OsStr::new("status")],
+        );
+        let has_linked_ro = |src: &str| {
+            linked_argv
+                .windows(3)
+                .any(|w| w[0] == OsStr::new("--ro-bind") && w[1] == OsStr::new(src))
+        };
+        assert!(has_linked_ro("/opt/alt-objects"));
+        assert!(!has_linked_ro("/main/.git/worktrees/wt/logs"));
+
+        // Constants, symlink target classification, bounded reads, snapshot_configs,
+        // failing bwrap probe, and build_exec_context linked vs non-linked entry lists.
+        assert_eq!(MAX_PRIVATE_INDEX_BYTES, 134_217_728);
+        assert_eq!(MAX_CONFIG_SNAPSHOT_BYTES, 4_194_304);
+        assert_eq!(MAX_HEAD_SNAPSHOT_BYTES, 65_536);
+
+        assert!(is_usr_symlink_target(Path::new("usr")));
+        assert!(is_usr_symlink_target(Path::new("usr/bin")));
+        assert!(is_usr_symlink_target(Path::new("/usr")));
+        assert!(is_usr_symlink_target(Path::new("/usr/lib64")));
+        assert!(!is_usr_symlink_target(Path::new("usr2/bin")));
+        assert!(!is_usr_symlink_target(Path::new("/etc/alternatives")));
+
+        let bounded_file = dir.path().join("exact-four.bin");
+        std::fs::write(&bounded_file, b"abcd").unwrap();
+        assert_eq!(
+            read_regular_nofollow_bounded_with_mtime(&bounded_file, 4)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"abcd"
+        );
+        assert!(matches!(
+            read_regular_nofollow_bounded_with_mtime(&bounded_file, 3),
+            Err(GitAcquireError::BudgetExceeded { limit_bytes: 3 })
+        ));
+        assert!(
+            read_regular_nofollow_bounded_with_mtime(&dir.path().join("missing-file"), 16)
+                .unwrap()
+                .is_none()
+        );
+        // Traversing through a regular file triggers ENOTDIR (not NotFound) -> FileUnreadable.
+        assert!(matches!(
+            read_regular_nofollow_bounded_with_mtime(&bounded_file.join("child"), 16),
+            Err(GitAcquireError::FileUnreadable { .. })
+        ));
+
+        let failing_bwrap = dir.path().join("fail-bwrap");
+        std::fs::write(&failing_bwrap, "#!/bin/sh\necho denied >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run_bwrap_probe(&failing_bwrap, future).is_err());
+        assert!(probe_bwrap(&failing_bwrap, future).is_err());
+
+        let mut rt = PrivateGitRuntime::create().unwrap();
+        let same_dirs = RepositoryDirs {
+            top: dir.path().to_path_buf(),
+            git_dir: git_dir.clone(),
+            common_dir: git_dir.clone(),
+            has_alternates: false,
+        };
+        rt.snapshot_configs(&same_dirs).unwrap();
+        assert_eq!(
+            std::fs::read(rt.snap_config.as_ref().unwrap()).unwrap(),
+            b"[core]\n"
+        );
+        assert_eq!(
+            std::fs::read(rt.snap_worktree_config.as_ref().unwrap()).unwrap(),
+            b"[core]\n"
+        );
+
+        let same_ctx = build_exec_context(&same_dirs, &rt, true);
+        assert!(same_ctx.bwrap.as_ref().unwrap().git_dir_entries.is_empty());
+
+        let wt_git_dir = dir.path().join("wt-git");
+        std::fs::create_dir(&wt_git_dir).unwrap();
+        std::fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let linked_dirs = RepositoryDirs {
+            top: dir.path().to_path_buf(),
+            git_dir: wt_git_dir,
+            common_dir: git_dir,
+            has_alternates: false,
+        };
+        let linked_ctx = build_exec_context(&linked_dirs, &rt, true);
+        assert_eq!(
+            linked_ctx.bwrap.as_ref().unwrap().git_dir_entries,
+            vec![OsString::from("HEAD")]
+        );
     }
 }

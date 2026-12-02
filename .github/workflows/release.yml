@@ -128,15 +128,58 @@ jobs:
           toolchain: 1.99.1
           targets: ${{ matrix.target }}
       - name: build release binary
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked -p deep-diff-forge-cli --target "${TARGET}"
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          unset CARGO_ENCODED_RUSTFLAGS
+          strip_slash() {
+            local p="$1"
+            while [ "${p}" != "/" ] && [ "${p%/}" != "${p}" ]; do p="${p%/}"; done
+            printf '%s\n' "${p}"
+          }
+          canon_path() {
+            if [ -d "$1" ]; then (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; else printf '%s\n' "$1"; fi
+          }
+          home_dir="$(strip_slash "${HOME:-}")"
+          cargo_home="$(strip_slash "${CARGO_HOME:-${home_dir}/.cargo}")"
+          rustup_home="$(strip_slash "${RUSTUP_HOME:-${home_dir}/.rustup}")"
+          workspace_dir="$(strip_slash "${WORKSPACE}")"
+          rustflags=""
+          cflags=""
+          add_remap() {
+            local from="$1" to="$2" phys
+            [ -n "${from}" ] && [ "${from}" != "/" ] || return 0
+            case "${from}" in
+              *=* | *[[:space:]]*) echo "::error::remap path contains '=' or whitespace: ${from}"; exit 1 ;;
+            esac
+            rustflags="${rustflags:+${rustflags} }--remap-path-prefix=${from}=${to}"
+            cflags="${cflags:+${cflags} }-ffile-prefix-map=${from}=${to}"
+            phys="$(canon_path "${from}")"
+            if [ -n "${phys}" ] && [ "${phys}" != "/" ] && [ "${phys}" != "${from}" ]; then
+              case "${phys}" in
+                *=* | *[[:space:]]*) echo "::error::canonical remap path contains '=' or whitespace: ${phys}"; exit 1 ;;
+              esac
+              rustflags="${rustflags} --remap-path-prefix=${phys}=${to}"
+              cflags="${cflags} -ffile-prefix-map=${phys}=${to}"
+            fi
+          }
+          # rustc and C compilers apply the last matching prefix map: broadest ($HOME) first,
+          # narrower prefixes ($RUSTUP_HOME, $CARGO_HOME, workspace) last so they win.
+          add_remap "${home_dir}" /home
+          add_remap "${rustup_home}" /rustup
+          add_remap "${cargo_home}" /cargo
+          add_remap "${workspace_dir}" /ddf-src
+          RUSTFLAGS="${rustflags}" CFLAGS="${cflags}" CXXFLAGS="${cflags}" cargo build --release --locked -p deep-diff-forge-cli --target "${TARGET}"
       # The shipped binary must run and review a patch before anything is published from it.
       - name: smoke the release binary
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           RUN_UNDER: ${{ matrix.run_under }}
+          WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
           bin="target/${TARGET}/release/deep-diff-forge"
@@ -161,6 +204,34 @@ jobs:
           case "${TARGET}" in
             *-linux-gnu) scripts/check_glibc_floor.sh "${bin}" ;;
           esac
+          # Verify no builder-specific paths leaked into the release binary.
+          home_dir="${HOME%/}"
+          cargo_home="${CARGO_HOME:-${home_dir}/.cargo}"
+          cargo_home="${cargo_home%/}"
+          rustup_home="${RUSTUP_HOME:-${home_dir}/.rustup}"
+          rustup_home="${rustup_home%/}"
+          workspace_dir="${WORKSPACE%/}"
+          for leak_path in "${home_dir}" "${cargo_home}" "${rustup_home}" "${workspace_dir}"; do
+            case "${leak_path}" in
+              "" | "/" | "/home" | "/cargo" | "/rustup" | "/ddf-src") continue ;;
+            esac
+            if LC_ALL=C grep -aFq -- "${leak_path}" "${bin}"; then
+              echo "::error::builder path leaked into release binary: ${leak_path}"
+              exit 1
+            fi
+            if [ -d "${leak_path}" ]; then
+              leak_phys="$(cd "${leak_path}" 2>/dev/null && pwd -P || true)"
+              case "${leak_phys}" in
+                "" | "/" | "/home" | "/cargo" | "/rustup" | "/ddf-src" | "${leak_path}") ;;
+                *)
+                  if LC_ALL=C grep -aFq -- "${leak_phys}" "${bin}"; then
+                    echo "::error::builder path leaked into release binary: ${leak_phys}"
+                    exit 1
+                  fi
+                  ;;
+              esac
+            fi
+          done
       - name: generate SPDX SBOM (single canonical release artifact)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: python3 scripts/security/generate_spdx_sbom.py

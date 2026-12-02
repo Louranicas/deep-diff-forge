@@ -79,7 +79,7 @@ expect "1a build $head" 0 "both builds:" env DDF_GATE_LOG="$t/gate.log" "$tool" 
 expect "1c the receipt names the gate and the checks on the artefact" 0 "gate pass" python3 -I -c '
 import json, sys
 r = json.load(open(sys.argv[1])); g = r["gate"]
-assert (g["result"], g["commit"], g["steps"], len(r["checks_on_artefact"])) == ("pass", sys.argv[2], 1, 5), r
+assert (g["result"], g["commit"], g["steps"], len(r["checks_on_artefact"])) == ("pass", sys.argv[2], 1, 6), r
 print("gate", g["result"])' "$t/out/release-receipt.json" "$head"
 ssh-keygen -q -Y sign -f "$t/keys/good" -n "$ns" "$t/out/SHA256SUMS"
 ssh-keygen -q -Y sign -f "$t/keys/good" -n "$ns_manifest" "$t/out/RELEASE-MANIFEST.json"
@@ -135,6 +135,8 @@ git remote set-url gitlab /nonexistent/GITHUB.com/x.git
 expect "5c gitlab remote URL" 2 "refused: the URL of remote gitlab" \
   "$tool" verify "v$version" "$t/out" "$t/allowed_signers"
 git remote set-url gitlab "$t/gitlab.git"
+expect "5d CARGO_HOME with '=' is refused" 2 "refused: CARGO_HOME contains '='" \
+  env CARGO_HOME=/nonexistent/a=b/cargo "$tool" build "$head" "$t/out-g"
 absent "$t/out-g"
 
 # 7: a second spelling of the binary's name in the archive (review of 0.8.4, R84B-L-2): check 3

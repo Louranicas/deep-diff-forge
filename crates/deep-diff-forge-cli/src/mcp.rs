@@ -591,31 +591,6 @@ impl Server {
 
 type Reject = Box<dyn Fn(&Value) -> Value>;
 
-struct CappedBuf {
-    bytes: Vec<u8>,
-    cap: usize,
-}
-
-impl Write for CappedBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let rem = self.cap.saturating_sub(self.bytes.len());
-        if rem == 0 {
-            return Err(std::io::Error::other("capped"));
-        }
-        let take = buf.len().min(rem);
-        self.bytes.extend_from_slice(&buf[..take]);
-        if take < buf.len() {
-            Err(std::io::Error::other("capped"))
-        } else {
-            Ok(take)
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The era of one request: modern when its `_meta` names a protocol version, legacy when the
 /// handshake happened and it names none.
 fn era_of(params: &Value, legacy: Option<&str>) -> Result<Era, Reject> {

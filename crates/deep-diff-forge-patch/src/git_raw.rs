@@ -267,6 +267,11 @@ pub enum GitAcquireError {
         /// What was refused and why.
         detail: String,
     },
+    /// Required kernel confinement (`bwrap`) is missing, invalid, or unavailable on this host.
+    ConfinementUnavailable {
+        /// Human-readable reason.
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for GitAcquireError {
@@ -322,6 +327,9 @@ impl std::fmt::Display for GitAcquireError {
                 write!(f, "cannot read the {side} file: {detail}")
             }
             Self::FileRefused { side, detail } => write!(f, "{side} file refused: {detail}"),
+            Self::ConfinementUnavailable { detail } => {
+                write!(f, "Git confinement is unavailable: {detail}")
+            }
         }
     }
 }
@@ -975,6 +983,12 @@ mod tests {
                     files: 2,
                 },
                 "Git emitted 3 patch block(s) but the parser produced 2 file(s)",
+            ),
+            (
+                GitAcquireError::ConfinementUnavailable {
+                    detail: "bwrap missing".into(),
+                },
+                "Git confinement is unavailable: bwrap missing",
             ),
         ];
         for (error, message) in cases {

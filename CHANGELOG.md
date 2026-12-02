@@ -6,6 +6,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-02
+
+Full release notes: [`docs/release-notes/0.11.2.md`](docs/release-notes/0.11.2.md).
+
 ### Fixed
 
 - **A daemon's early answer is read when the client's write breaks as "not connected"**:

@@ -17704,3 +17704,134 @@ fn another_sessions_files_in_the_tree_are_not_judged_after_a_kept_state() {
         shown(&log)
     );
 }
+
+/// Vesper audit L-01: bounded lifetime retention of ended session state files.
+///
+/// Below `MAX_RETAINED_SESSIONS` (256), no session state files are pruned so existing session-file
+/// counts remain unchanged. Once ended inactive sessions exceed the cap, a real `session-start`
+/// save prunes the oldest unlocked inactive sessions while preserving the current session,
+/// actively `flock`-locked sessions (even when oldest), and non-state entries (key, `.gitignore`,
+/// `README*`, subdirectories, and symlinks).
+#[test]
+fn bounded_lifetime_retention_prunes_oldest_inactive_sessions() {
+    let scratch = Scratch::new("hook-l01-retention");
+    let root = repository(&scratch);
+
+    // Below-cap control: normal session saves retain every session state file.
+    for id in ["l01-keep-a", "l01-keep-b", "l01-keep-c"] {
+        start(&root, id);
+    }
+    let dir = sessions();
+    for id in ["l01-keep-a", "l01-keep-b", "l01-keep-c"] {
+        assert!(
+            dir.join(format!("{}.json", stem(id))).is_file(),
+            "below-cap session {id} should be retained"
+        );
+    }
+
+    // Seed 260 older inactive sessions (year-2001 mtimes so the 3 real sessions above are newer).
+    // Combined with the 3 real sessions above, 263 inactive sessions exceed the 256 cap by 7.
+    let synthetic_stems: Vec<String> = (0_u32..260).map(|i| format!("session-{i:032x}")).collect();
+    for (idx, syn_stem) in synthetic_stems.iter().enumerate() {
+        let path = dir.join(format!("{syn_stem}.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{}").unwrap();
+        let offset = u64::try_from(idx).unwrap() * 2;
+        file.set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000 + offset),
+        )
+        .unwrap();
+    }
+
+    // Hold an exclusive flock on the oldest synthetic session (`synthetic_stems[0]`) to simulate
+    // an active concurrent hook.
+    let locked_lock_path = dir.join(format!("{}.lock", synthetic_stems[0]));
+    let locked_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&locked_lock_path)
+        .unwrap();
+    let active_guard =
+        nix::fcntl::Flock::lock(locked_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .unwrap_or_else(|(_, errno)| panic!("could not acquire test session lock: {errno}"));
+
+    // Place non-state entries and a masquerading symlink in the state directory.
+    let readme = dir.join("README.md");
+    std::fs::write(&readme, "hook retention test\n").unwrap();
+    let subdir = dir.join("keep-dir");
+    std::fs::create_dir(&subdir).unwrap();
+    let outside = scratch.join("outside-target.json");
+    std::fs::write(&outside, "external-content").unwrap();
+    let masquerade_link = dir.join("session-ffffffffffffffffffffffffffffffff.json");
+    std::os::unix::fs::symlink(&outside, &masquerade_link).unwrap();
+
+    // Trigger a real hook save, which runs bounded retention inside `At::write_turn`.
+    start(&root, "l01-current");
+
+    // Current session and all 3 recent real sessions remain intact.
+    for id in ["l01-current", "l01-keep-a", "l01-keep-b", "l01-keep-c"] {
+        assert!(
+            dir.join(format!("{}.json", stem(id))).is_file(),
+            "session {id} must be retained"
+        );
+    }
+
+    // Oldest locked session MUST survive; the 7 oldest unlocked sessions (1..=7) MUST be pruned.
+    assert!(
+        dir.join(format!("{}.json", synthetic_stems[0])).is_file(),
+        "actively locked oldest session must never be pruned"
+    );
+    assert!(locked_lock_path.is_file());
+    for pruned in &synthetic_stems[1..=7] {
+        assert!(
+            !dir.join(format!("{pruned}.json")).exists(),
+            "oldest unlocked inactive session {pruned} should have been pruned"
+        );
+    }
+    for retained in &synthetic_stems[8..] {
+        assert!(
+            dir.join(format!("{retained}.json")).is_file(),
+            "newer inactive session {retained} should be retained"
+        );
+    }
+
+    // Count regular `session-*.json` files: 256 retained inactive + 1 current = 257.
+    let regular_session_jsons = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let is_session_json = name
+                .to_str()
+                .is_some_and(|s| s.starts_with("session-") && s.ends_with(".json"));
+            let is_regular = std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|meta| meta.file_type().is_file());
+            is_session_json && is_regular
+        })
+        .count();
+    assert_eq!(regular_session_jsons, 257);
+
+    // Non-state entries and symlink target remain completely untouched.
+    assert!(dir.join("key").is_file());
+    assert!(dir.join(".gitignore").is_file());
+    assert!(readme.is_file());
+    assert!(subdir.is_dir());
+    assert!(
+        std::fs::symlink_metadata(&masquerade_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "external-content"
+    );
+
+    drop(active_guard);
+}
