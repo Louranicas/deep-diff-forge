@@ -4802,9 +4802,10 @@ mod tests {
     }
 
     /// The characters and fragments the generated paths are made of: backslashes and quotes
-    /// (alone and in runs), the cut mark, control, bidi and invisible characters, text that
-    /// reads like their escapes, and ordinary and wide characters.
-    const PIECES: [&str; 22] = [
+    /// (alone and in runs), the cut mark, control (the tab too), bidi and invisible characters
+    /// (U+E0041 is escaped with five hex digits), text that reads like their escapes, and
+    /// ordinary and wide characters.
+    const PIECES: [&str; 24] = [
         "\\",
         "\"",
         "\\\\",
@@ -4818,6 +4819,8 @@ mod tests {
         "\u{9b}",
         "\u{202e}",
         "\u{200b}",
+        "\t",
+        "\u{e0041}",
         "\\x0d",
         "\\u{2026}",
         "\\x",
@@ -4829,14 +4832,62 @@ mod tests {
         " ",
     ];
 
+    /// The escapes of `path`, one per character, written here apart from [`quoted_escape`]:
+    /// `\`, `"`, `…` and the tab by the rule, every other character as [`display_safe`] writes
+    /// it alone.
+    fn tokens(path: &str) -> Vec<String> {
+        path.chars()
+            .map(|c| match c {
+                '\\' => "\\\\".to_owned(),
+                '"' => "\\\"".to_owned(),
+                '…' => "\\u{2026}".to_owned(),
+                '\t' => "\\x09".to_owned(),
+                _ => display_safe(&c.to_string()).into_owned(),
+            })
+            .collect()
+    }
+
+    /// The cut the rule asks for: the most whole escapes of the start that fit in `head`
+    /// characters, the cut mark, and the most whole escapes of the end that fit in `tail`.
+    fn expected_cut(tokens: &[String], head: usize, tail: usize) -> String {
+        let (mut first, mut used) = (0, 0);
+        while first < tokens.len() && used + tokens[first].chars().count() <= head {
+            used += tokens[first].chars().count();
+            first += 1;
+        }
+        let (mut last, mut used) = (tokens.len(), 0);
+        while last > first && used + tokens[last - 1].chars().count() <= tail {
+            used += tokens[last - 1].chars().count();
+            last -= 1;
+        }
+        format!("{}…{}", tokens[..first].concat(), tokens[last..].concat())
+    }
+
     /// The shown form of `path` is read back as `path`, or, when cut, as its first characters,
-    /// a cut and its last characters; it is never longer than the bound and no quote in it
-    /// closes early.
+    /// a cut and its last characters; it is never longer than the bound, no quote in it closes
+    /// early, it holds no character [`display_safe`] would escape and no tab, and it is exactly
+    /// the form the rule asks for ([`tokens`], [`expected_cut`]).
     fn assert_shown_reads_back(path: &str) {
         let shown = shown_form(path);
         assert!(
             no_quote_closes_early(&shown),
             "the shown form of {path:?} closes its own quotes: {shown}"
+        );
+        assert!(
+            display_safe(&shown) == shown.as_str() && !shown.contains('\t'),
+            "the shown form of {path:?} holds a raw control, bidi or invisible character: {shown:?}"
+        );
+        let parts = tokens(path);
+        let whole: String = parts.concat();
+        let expected = if whole.chars().count() > PATH_SHOWN {
+            expected_cut(&parts, PATH_SHOWN - PATH_SHOWN / 2, PATH_SHOWN / 2)
+        } else {
+            whole
+        };
+        assert_eq!(
+            shown,
+            format!("\"{expected}\""),
+            "the shown form of {path:?} is not the one the rule asks for (the most whole escapes that fit at each end)"
         );
         let read = read_shown(&shown).unwrap_or_else(|why| {
             panic!("the shown form of {path:?} is not read back: {why}: {shown}")
@@ -4928,6 +4979,11 @@ mod tests {
             }
             for len in (1..escaped.len().min(140)).chain([escaped.len() - 1]) {
                 let cut = middle_cut(&escaped, len);
+                assert_eq!(
+                    cut,
+                    expected_cut(&tokens(path), len.saturating_sub(1 + len / 2), len / 2),
+                    "a cut to {len} of {path:?} is not the most whole escapes that fit at each end"
+                );
                 let shown = format!("\"{cut}\"");
                 assert!(
                     no_quote_closes_early(&shown),
@@ -4945,6 +5001,12 @@ mod tests {
                 );
             }
         }
+        // a name of 121 letters keeps 60 at each end (review 1, ESC-A-L1: a cut that kept
+        // nothing passed the property)
+        assert_eq!(
+            shown_form(&"a".repeat(121)),
+            format!("\"{}…{}\"", "a".repeat(60), "a".repeat(60))
+        );
         // a carriage return and the text `\x0d` are shown apart, and so are a cut and a `…`
         assert_eq!(shown_form("cr\rname"), "\"cr\\x0dname\"");
         assert_eq!(shown_form("cr\\x0dname"), "\"cr\\\\x0dname\"");
