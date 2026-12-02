@@ -1,7 +1,7 @@
-// Review council: Podman sandbox for quality gates; candidate code never runs with the controller's authority.
+// Review council: Rootless Podman sandbox for quality gates; candidate code never runs with the controller's authority.
 // Design/status: docs/REVIEW_COUNCIL.md#gate-sandbox
-//! Gate commands execute inside a Podman container (rootless only as the operator runs Podman: not
-//! checked): no network, read-only root, all capabilities
+//! Gate commands execute inside a rootless Podman container (measured before every gate command
+//! and refused otherwise, [`Sandbox::rootless`]): no network, read-only root, all capabilities
 //! dropped, `no-new-privileges`, a keep-id user namespace and no host home mounts. The candidate source,
 //! the vendored dependencies and the Cargo home are mounted read-only; only the job's own scratch
 //! directory is writable, so a gate cannot read agent credentials, write controller evidence or change

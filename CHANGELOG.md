@@ -429,10 +429,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   daemon's peak memory by 659 MiB); a disconnect does not end a request's work; the retained
   sessions' cap does not count a binary patch's body; sessions are shared by every client of
   the account (measured on this release's code).
-- **The council's sandbox is not said to be rootless** (register KI-112; lane CN of a later
-  release measures and records it): whether Podman runs rootless, and whether the gates' IDs are
-  root's, is the operator's setup and not checked, and Podman's default `--http-proxy=true`
-  passes the host's proxy variables into each gate container.
+- **The council's sandbox is not said to be rootless unchecked** (register KI-112): the
+  documents stated it as a fact while it was the operator's setup; lane CN of this release
+  measures it and refuses otherwise, and keeps the host's proxy variables out of the gate
+  containers (below, "Security (lane CN …)").
 - **"A repository's own filters never run" is narrowed** (register KI-111): the Git call
   disables the repository-defined driver names found during its listing; a driver not covered
   by the listing may run if subsequently selected (threat table, L3a and L6f).
