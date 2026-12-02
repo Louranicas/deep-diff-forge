@@ -1084,7 +1084,7 @@ fn acquire_change(
         ),
         // (one fixed sentence each, naming no path but the one sent: lane C2 of 0.11.2, C2.1)
         Foreign::Inside(deep_diff_forge_patch::Indirection::Link) => RpcError::invalid_params(format!(
-            "repo {sent}: the repository's Git directory holds a symbolic link, a FIFO or a device where Git reads its data (as `git-new-workdir` makes), which this server does not follow"
+            "repo {sent}: the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read through"
         )),
         Foreign::Inside(deep_diff_forge_patch::Indirection::RefStorage) => {
             RpcError::invalid_params(format!(

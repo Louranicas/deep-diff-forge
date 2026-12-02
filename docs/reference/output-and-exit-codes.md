@@ -179,7 +179,7 @@ reason line may be newer.
 | `fail_on_label` | `--fail-on` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 | `refused: N files carry a label of LIST (--fail-on)` |
 | `fail_on_truncated` | `--fail-on evidence_truncated` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 | `refused: the evidence of N files was cut at 32 rows (--fail-on evidence_truncated)` |
 | `require_pass_no_unit` | `--require-pass no_unit` | `agent check` | `document` | `review_evidence` | 0.11.0 | `refused: there is no unit to judge (--require-pass no_unit)` |
-| `require_pass_not_pass` | `--require-pass not_pass` | `agent check` | `document` | `review_evidence` | 0.11.0 | `refused: N of M units did not pass (--require-pass not_pass)` |
+| `require_pass_not_pass` | `--require-pass not_pass` | `agent check` | `document` | `review_evidence` | 0.11.0 | `refused: N of M units did not pass (--require-pass not_pass)`; from 0.11.2 also `refused: N of N units passed here, but the check could not establish that a stop of this session judges the same, for K reason(s), listed in stop.differences (--require-pass not_pass)` |
 | `branch_unverified` | `verify-branch` | `agent verify-branch` | `document` | `review_evidence` | 0.11.0 | `refused: N of M commits are not verified by the ledger (verify-branch)` |
 Input refusals (stdout `empty`) end the command before anything is written. Verdict refusals
 (stdout `document`) print the judged document first, then the reason. `--require-hunks` refuses a

@@ -18,7 +18,7 @@ release's section of [EVIDENCE.md](../../EVIDENCE.md).
 | --- | --- |
 | `deploy gate-feature` | fmt, check, clippy `-D warnings`, pedantic, all tests, docs, contract probes, fuzz-harness compile, hostile-daemon soak, learning-privacy probes, Python SDK against the built binary |
 | `diff mutation` × 4 shards | `cargo-mutants` on the lines the PR changes; one surviving mutant fails it |
-| `review controller mutation and fuzz evidence` | scoped mutation of the council's admission and receipt-qualification code, judged by the review crate's own tests; a fuzz smoke for every target; 12 planted-breach probes against the rootless Podman sandbox |
+| `review controller mutation and fuzz evidence` | scoped mutation of the council's admission and receipt-qualification code, judged by the review crate's own tests; a fuzz smoke for every target; 12 planted-breach probes against the Podman gate sandbox |
 | `supply chain audit` | `cargo-deny` (bans, licences, sources, advisories), strict `cargo-audit`, and the committed SPDX SBOM regenerated and compared |
 | `declared Rust 1.88 compatibility` | the MSRV still builds |
 | `macOS tests` | the whole suite on macOS |
@@ -120,7 +120,7 @@ Across the tree:
   | `fw-empty-patch-this-ranker`, `-ranker-0.9.0`, `-ranker-0.10.0` | each forge-warden, the published binaries | an empty patch: `005a1959` passes `--allow-empty` to its ranker and holds (`empty_ranking`) with this build and 0.10.0, and gets "the ranker exited 2" from 0.9.0; `db4c580e` and `0.2.1-build` get "the ranker exited 4" from this build and 0.10.0, and hold with 0.9.0 |
   | `fw-an-older-ranker-is-admitted-0.9.0`, `-0.10.0` | each forge-warden, the published binaries | a policy that admits only a published ranker: the stop finds it in `--ranker-dir`, gives it to the judge as `--ranker`, and the commit passes |
   | `fw-the-frontier-judges-a-commit-left-behind` | each forge-warden | a commit left by a session that never stopped blocks the next session's stop with the real judge's FAIL, marked as not this session's |
-  | `fw-agent-check-equals-the-stop` | each forge-warden | `agent check --session` after a stop says it equals the stop in its units and inputs, and each unit has the stop's outcome |
+  | `fw-agent-check-equals-the-stop` | each forge-warden | `agent check --session` after a stop begins its statement with the sentence of no tracked difference, has `whole_answer` true and two units, and has a unit HOLD exactly when the stop's text says HOLD (not a per-unit match of outcomes) |
   | `fw-given[<name>]` | `--require-real` | every forge-warden `binaries.tsv` records was given |
 
   Rows that would only repeat a test of `tests/agent_hook.rs` on its stand-in are left to the
