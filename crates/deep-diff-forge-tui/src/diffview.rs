@@ -338,11 +338,34 @@ fn partners(lines: &[PatchLine]) -> Vec<Option<usize>> {
 /// The cells an inline row prints of a line's text: terminal-safe, tabs as four spaces, and
 /// unwrapped cut at the pane's edge (ratatui clips the row there).
 fn inline_shown(text: &str, options: RowOptions) -> String {
+    let painted = inline_text_cells(options);
     let safe = display_safe(text);
-    if options.wrap_lines {
+    if painted == 0 {
+        String::new()
+    } else if options.wrap_lines {
         expand_tabs(&safe).into_owned()
     } else {
-        clip_cells(&safe, inline_text_width(options))
+        clip_cells(&safe, painted)
+    }
+}
+
+/// The limit of the look-alike judgement: the text cells really painted, none included, and no
+/// limit only when wrap shows the whole line in cells that exist (lane TUI closing, row 1: with a
+/// gutter that took the whole pane the judgement assumed one cell that was then clipped).
+fn judged_limit(painted: usize, wrap_lines: bool) -> Option<usize> {
+    (painted == 0 || !wrap_lines).then_some(painted)
+}
+
+/// The indent a note's row keeps: the gutter's, unless the cells after it cannot hold the
+/// note's longest word (a pane too narrow for the line numbers); then none, so the note is
+/// readable inside the pane, on its own side (lane TUI closing, row 1: at 40 columns a nine-digit
+/// gutter pushed a side-by-side warning past the pane's edge).
+fn note_indent(indent: usize, cells: usize, note: &str) -> usize {
+    let longest = note.split_whitespace().map(cell_width).max().unwrap_or(0);
+    if cells.saturating_sub(indent) >= longest {
+        indent
+    } else {
+        0
     }
 }
 
@@ -357,11 +380,11 @@ fn inline_notes(
     palette: &Palette,
     options: RowOptions,
 ) {
-    let limit = (!options.wrap_lines).then(|| inline_text_width(options));
+    let limit = judged_limit(inline_text_cells(options), options.wrap_lines);
     let alike = pair
         .is_some_and(|old| looks_alike(&old.text, &line.text, limit, |t| inline_shown(t, options)));
     for note in line_notes(line.lossy, line.no_newline).chain(alike.then_some(RENDERS_ALIKE)) {
-        let indent = inline_note_indent(options);
+        let indent = note_indent(inline_note_indent(options), options.width, note);
         let room = options.width.saturating_sub(indent).max(1);
         for piece in wrap(note, room) {
             rows.push(|| {
@@ -494,10 +517,40 @@ fn flush_side_ctx<'a>(
     ctx.clear();
 }
 
-/// The text cells of one side-by-side column: its cells less the bar, the number field and its
-/// space, and the marker and its space.
+/// The text cells one side-by-side column paints: its cells less the bar, the number field and
+/// its space, and the marker and its space; none when the number field takes the column.
+fn side_text_cells(col: Col) -> usize {
+    col.cells.saturating_sub(col.num + 4)
+}
+
+/// [`side_text_cells`], at least one: the width a cell's text is cut and wrapped to (a wrap
+/// needs a positive width to advance; a cell wider than its column is clipped to it).
 fn side_text_width(col: Col) -> usize {
-    col.cells.saturating_sub(col.num + 4).max(1)
+    side_text_cells(col).max(1)
+}
+
+/// Spans cut to `cells` terminal cells (whole graphemes) and padded to exactly that: a
+/// side-by-side cell keeps its column when its number field is wider than the column (lane TUI
+/// closing, row 1: the cell pushed the divider and the other side out of the pane).
+fn clip_spans(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    let mut used = 0;
+    for span in spans {
+        let width = cell_width(&span.content);
+        if used + width <= cells {
+            used += width;
+            out.push(span);
+            continue;
+        }
+        let cut = clip_cells(&span.content, cells - used);
+        used += cell_width(&cut);
+        out.push(Span::styled(cut, span.style));
+        break;
+    }
+    if used < cells {
+        out.push(Span::raw(" ".repeat(cells - used)));
+    }
+    out
 }
 
 /// The `\` notes after a side-by-side row, as `--layout side-by-side` gives them: each flag on
@@ -522,24 +575,33 @@ fn side_notes(
             notes.push((l.then_some(note), r.then_some(note)));
         }
     }
-    // What the column prints: cut at its edge, or with wrap on, all of it.
+    // What the column prints: nothing when no text cell is painted, all of it with wrap on, else
+    // cut at its edge.
+    let painted = side_text_cells(col);
     let shown = |t: &str| {
-        if wrap_lines {
+        if painted == 0 {
+            String::new()
+        } else if wrap_lines {
             expand_tabs(&display_safe(t)).into_owned()
         } else {
-            fit_cells(&display_safe(t), side_text_width(col))
+            fit_cells(&display_safe(t), painted)
         }
     };
-    let limit = (!wrap_lines).then(|| side_text_width(col));
+    let limit = judged_limit(painted, wrap_lines);
     if let (Some(l), Some(r)) = pair
         && looks_alike(&l.text, &r.text, limit, shown)
     {
         notes.push((Some(RENDERS_ALIKE), Some(RENDERS_ALIKE)));
     }
-    // A note starts at the marker column of its cell: after the bar and the number field.
-    let indent = col.num + 2;
-    let room = col.cells.saturating_sub(indent).max(1);
     for (l, r) in notes {
+        // A note starts at the marker column of its cell, after the bar and the number field,
+        // unless the column is too narrow for that (then at the cell's first column).
+        let longest = l
+            .into_iter()
+            .chain(r)
+            .fold(String::new(), |all, n| all + " " + n);
+        let indent = note_indent(col.num + 2, col.cells, &longest);
+        let room = col.cells.saturating_sub(indent).max(1);
         let l = l.map_or_else(Vec::new, |n| wrap(n, room));
         let r = r.map_or_else(Vec::new, |n| wrap(n, room));
         for k in 0..l.len().max(r.len()) {
@@ -715,14 +777,20 @@ fn inline_row_chunk(
     Line::from(spans)
 }
 
-/// The text cells of an inline row: the pane's width less the bar, the two number fields with
-/// their spaces, and the marker and its space.
+/// The text cells an inline row paints: the pane's width less the bar, the two number fields
+/// with their spaces, and the marker and its space; none when the numbers take the pane.
 #[must_use]
-fn inline_text_width(options: RowOptions) -> usize {
+fn inline_text_cells(options: RowOptions) -> usize {
     options
         .width
         .saturating_sub(1 + 2 * (options.inline_num() + 1) + 2)
-        .max(1)
+}
+
+/// [`inline_text_cells`], at least one: the width a row's text is wrapped and padded to (a wrap
+/// needs a positive width to advance; ratatui clips the row at the pane's edge).
+#[must_use]
+fn inline_text_width(options: RowOptions) -> usize {
+    inline_text_cells(options).max(1)
 }
 
 /// Hard-split already-safe text into fixed-width character chunks.
@@ -754,7 +822,10 @@ fn side_cell(
     let field = format!("{numstr:>w$} ", w = col.num);
     let text_width = side_text_width(col);
     let shown = truncate_pad(&display_safe(&line.text), text_width);
-    side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown)
+    clip_spans(
+        side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown),
+        col.cells,
+    )
 }
 
 /// One wrapped piece of a side-by-side cell: the first piece carries the line number and the
@@ -782,7 +853,10 @@ fn side_cell_text(
     };
     let field = format!("{numstr:>w$} ", w = col.num);
     let shown = truncate_pad(piece, side_text_width(col));
-    side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown)
+    clip_spans(
+        side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown),
+        col.cells,
+    )
 }
 
 fn side_cell_spans(
@@ -2038,6 +2112,133 @@ mod tests {
         let y = format!("{}Y{}", "x".repeat(48), "x".repeat(31));
         let small48 = format!("--- a/f.txt\n+++ b/f.txt\n@@ -12,2 +12,2 @@\n c\n-{x}\n+{y}\n");
         assert_eq!(surfaces(&small48), (0, 0, 0, 2));
+    }
+
+    /// The rows of the diff pane's inside as a frame paints them at `cols` by `rows` (every glyph
+    /// here takes one cell): the pane starts at the second `╭` of the frame's second row.
+    fn pane_rows(app: &ReviewApp, cols: u16, rows: u16) -> Vec<String> {
+        let frame = crate::ui::render_to_lines(app, cols, rows);
+        let top: Vec<char> = frame[1].chars().collect();
+        let left = top
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == '╭')
+            .nth(1)
+            .map(|(i, _)| i)
+            .unwrap();
+        let width = top.len() - left - 2;
+        frame[2..frame.len() - 2]
+            .iter()
+            .map(|row| row.chars().skip(left + 1).take(width).collect())
+            .collect()
+    }
+
+    /// The text of one side of the side-by-side rows of `pane`, joined and with runs of blanks
+    /// made one: where a note wrapped over rows it reads whole again.
+    fn side_text(pane: &[String], right: bool) -> String {
+        let width = pane[0].chars().count();
+        let col = (width - 3) / 2;
+        let cells: Vec<String> = pane
+            .iter()
+            .map(|row| {
+                let cells: Vec<char> = row.chars().collect();
+                if right {
+                    cells[(col + 3).min(cells.len())..].iter().collect()
+                } else {
+                    cells[..col.min(cells.len())].iter().collect()
+                }
+            })
+            .collect();
+        cells
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Lane TUI closing, row 1 (A-H2, TUI-CL-M2): at the narrowest panes, with line numbers so
+    /// wide that the gutter leaves no text cell, the look-alike judgement uses the cells really
+    /// painted (none), and a per-line note gets a row readable inside the pane. Members, read
+    /// from the painted frame: Astra's `narrow-9` (a nine-digit hunk whose added line has no final
+    /// newline) and its lossy twin, side by side at 40, 41 and 42 columns, the warning whole on
+    /// the right; Astra's `inline-min` and the reviewer's `d10-k0` inline at 40 and 41, the
+    /// differing letters shown or the note; the reviewer's sweep at the first text cell for 7 to
+    /// 10 digits at the widths it found hidden (15 cases). Before, the second build showed none of
+    /// these at 40 columns, though the first showed the warning and the inline letters.
+    #[test]
+    fn the_narrowest_panes_show_every_note_and_difference() {
+        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let decode = |patch: &[u8]| {
+            let decoded = deep_diff_forge_patch::decode(patch);
+            let files = deep_diff_forge_patch::parse_decoded(
+                &decoded,
+                deep_diff_forge_patch::ParseOptions::default(),
+            )
+            .unwrap();
+            ReviewApp::from_review(&files)
+        };
+        let head = "--- a/x.txt\n+++ b/x.txt\n@@ -100000000,2 +100000000,2 @@\n context\n-old\n";
+        let narrow9 = format!("{head}+new\n\\ No newline at end of file\n");
+        let mut lossy = head.as_bytes().to_vec();
+        lossy.extend_from_slice(b"+caf\xe9\n");
+        for (patch, note) in [(narrow9.as_bytes(), NO_NEWLINE), (&lossy[..], LOSSY)] {
+            let mut app = decode(patch);
+            app.handle(AppEvent::ToggleLayout);
+            for cols in [40, 41, 42] {
+                let pane = pane_rows(&app, cols, 80);
+                assert!(
+                    side_text(&pane, true).contains(note),
+                    "{note} at {cols}: {pane:#?}"
+                );
+            }
+        }
+        let shows = |pane: &[String], marks: [&str; 2]| {
+            let all = normal(&pane.join(" "));
+            marks.iter().all(|m| pane.iter().any(|row| row.contains(m)))
+                || all.contains(RENDERS_ALIKE)
+        };
+        let inline_min = "--- a/x.txt\n+++ b/x.txt\n@@ -1000000000,3 +1000000000,3 @@\n before\n-u\n+v\n after\n";
+        let base = "x".repeat(90);
+        let sweep = |digits: usize| {
+            let n = if digits < 10 {
+                format!("1{}", "2".repeat(digits - 1))
+            } else {
+                "1234567890".to_string()
+            };
+            format!(
+                "--- a/f.txt\n+++ b/f.txt\n@@ -{n},2 +{n},2 @@\n c\n-{base}\n+Y{}\n",
+                &base[1..]
+            )
+        };
+        for (patch, marks) in [
+            (inline_min.to_string(), ["- u", "+ v"]),
+            (sweep(10), ["- x", "+ Y"]),
+        ] {
+            let app = decode(patch.as_bytes());
+            for cols in [40, 41] {
+                let pane = pane_rows(&app, cols, 60);
+                assert!(shows(&pane, marks), "inline at {cols}: {pane:#?}");
+            }
+        }
+        let hidden = [
+            (7, &[40_u16, 41][..]),
+            (8, &[40, 41, 43][..]),
+            (9, &[40, 41, 43, 46][..]),
+            (10, &[40, 41, 43, 46, 50][..]),
+        ];
+        for (digits, widths) in hidden {
+            let mut app = decode(sweep(digits).as_bytes());
+            app.handle(AppEvent::ToggleLayout);
+            for &cols in widths {
+                let pane = pane_rows(&app, cols, 60);
+                let (left, right) = (side_text(&pane, false), side_text(&pane, true));
+                assert!(
+                    right.contains('Y')
+                        || (left.contains(RENDERS_ALIKE) && right.contains(RENDERS_ALIKE)),
+                    "side, {digits} digits at {cols}: {pane:#?}"
+                );
+            }
+        }
     }
 
     #[test]
