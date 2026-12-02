@@ -14,7 +14,8 @@
 
 use deep_diff_forge_patch::{
     GitAcquireError, GitAcquireOptions, GitAcquisition, GitChange, GitChangeKind, GitChangeOrigin,
-    GitPath, GitSelection, StructuredDiff, acquire_git, diff_files, git_version,
+    GitPath, GitSelection, Indirection, StructuredDiff, acquire_checked, acquire_git,
+    acquire_within, diff_files, git_version, repository_dirs,
 };
 use deep_diff_forge_testkit::Scratch;
 use std::ffi::OsString;
@@ -1660,5 +1661,311 @@ fn a_git_helper_that_outlives_git_cannot_stretch_the_acquisition() {
     assert!(
         matches!(result, Err(GitAcquireError::TimedOut { .. })),
         "{result:?}"
+    );
+}
+
+/// The four selections the C2.10 members are read with: the working tree without and with
+/// untracked files, the index, and the last commit.
+fn c210_reads() -> [(&'static str, GitSelection, bool); 4] {
+    [
+        ("working_tree", GitSelection::WorkingTree, false),
+        ("working_tree+untracked", GitSelection::WorkingTree, true),
+        ("staged", GitSelection::Staged, false),
+        (
+            "range",
+            GitSelection::parse_range("HEAD~1..HEAD").unwrap(),
+            false,
+        ),
+    ]
+}
+
+/// A repository `<top>/root/r` for lane C2.10 (the measurer's `base_repo`): `own.txt` and each
+/// of `tracked` committed, then each changed and committed, then each changed and staged, and
+/// `own.txt` changed in the working tree. Returns the top's canonical form.
+fn c210_repo(top: &Path, tracked: &[&str]) -> PathBuf {
+    let r = top.join("root/r");
+    std::fs::create_dir_all(&r).unwrap();
+    git_out(&r, &["init", "-q"]);
+    let body = |extra: &str| {
+        let mut text = String::from("header_fn_one\n");
+        for n in 0..20 {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "l{n}{}", if n == 15 { extra } else { "" });
+        }
+        text
+    };
+    std::fs::write(r.join("own.txt"), "own\n").unwrap();
+    for path in tracked {
+        std::fs::create_dir_all(r.join(path).parent().unwrap()).unwrap();
+        std::fs::write(r.join(path), body("")).unwrap();
+    }
+    git_out(&r, &["add", "-A"]);
+    git_out(&r, &["commit", "-qm", "c1"]);
+    std::fs::write(r.join("own.txt"), "own\ntwo\n").unwrap();
+    for path in tracked {
+        std::fs::write(r.join(path), body(" two")).unwrap();
+    }
+    git_out(&r, &["add", "-A"]);
+    git_out(&r, &["commit", "-qm", "c2"]);
+    for path in tracked {
+        std::fs::write(r.join(path), body(" two three")).unwrap();
+    }
+    git_out(&r, &["add", "-A"]);
+    std::fs::write(r.join("own.txt"), "own\ntwo\nmore\n").unwrap();
+    std::fs::canonicalize(r).unwrap()
+}
+
+/// `dir` (a directory of the repository) replaced by a symbolic link to `target`.
+fn relink(dir: &Path, target: &Path) {
+    std::fs::remove_dir_all(dir).unwrap();
+    std::os::unix::fs::symlink(target, dir).unwrap();
+}
+
+/// A member's layout: given its top directory, it builds the repository and returns its path.
+type Layout<'a> = Box<dyn Fn(&Path) -> PathBuf + 'a>;
+
+/// What `acquire_within` gives for `selection` of the repository `r`, the allowed root being
+/// `root`, with a 5 s limit (a read that opens a FIFO with no writer ends there).
+fn read_within(
+    r: &Path,
+    root: &Path,
+    selection: &GitSelection,
+    untracked: bool,
+) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
+    let opts = GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(untracked)
+    };
+    let dirs = repository_dirs(r, &opts)?;
+    let within = |dir: &Path| dir.starts_with(root);
+    acquire_within(&dirs, selection, &opts, &within)
+}
+
+/// Lane C2.10 of 0.11.2 (KI-297, measured on 0.11.1 and the base, `audit/meas-c210-20261203.md`):
+/// Git opens `<directory>/.gitattributes` through a symbolic link in any directory component of
+/// a path it compares, in every selection; an outside `* -diff` labelled the paths and a FIFO
+/// held the read. `acquire_within` lists the selection's paths without rename detection first
+/// and refuses each of these layouts with `LinkOnTheWay`, before Git opens anything behind the
+/// link: a FIFO at the outside `.gitattributes` would hold a read that opened it, and this test
+/// would wait for the Git time limit and fail by its answer. Members: a top directory, a deep
+/// one, a link that resolves inside the roots to a directory holding a link outside (a chain), a
+/// link that does not resolve (outside, inside, a loop), the link committed (range), the link
+/// staged, a rename out of the linked directory (staged), and a range of old commits only.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of members, each built, read and asserted in its row"
+)]
+fn a_link_on_the_way_to_a_compared_path_refuses_every_selection() {
+    let scratch = Scratch::new("c210-row1-refused");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let fifo_at = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        let made = Command::new("mkfifo")
+            .arg(dir.join(".gitattributes"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    };
+    let members: Vec<(&str, Layout<'_>)> = vec![
+        (
+            "top",
+            Box::new(|top: &Path| {
+                let r = c210_repo(top, &["p/x"]);
+                fifo_at(&top.join("outside"));
+                relink(&r.join("p"), &top.join("outside"));
+                r
+            }),
+        ),
+        (
+            "deep",
+            Box::new(|top: &Path| {
+                let r = c210_repo(top, &["a/b/c/x", "a/keep"]);
+                fifo_at(&top.join("outside/c"));
+                relink(&r.join("a/b"), &top.join("outside"));
+                r
+            }),
+        ),
+        (
+            "chain",
+            Box::new(|top: &Path| {
+                let r = c210_repo(top, &["p/q/x"]);
+                fifo_at(&top.join("outside"));
+                let tgt = top.join("root/tgt");
+                std::fs::create_dir_all(&tgt).unwrap();
+                std::os::unix::fs::symlink(top.join("outside"), tgt.join("q")).unwrap();
+                relink(&r.join("p"), &tgt);
+                r
+            }),
+        ),
+        (
+            "dangling outside",
+            Box::new(|top: &Path| {
+                let r = c210_repo(top, &["p/x"]);
+                relink(&r.join("p"), &top.join("outside-absent"));
+                r
+            }),
+        ),
+        (
+            "dangling inside",
+            Box::new(|top: &Path| {
+                let r = c210_repo(top, &["p/x"]);
+                relink(&r.join("p"), Path::new("missing"));
+                r
+            }),
+        ),
+        (
+            "loop",
+            Box::new(|top: &Path| {
+                let r = c210_repo(top, &["p/x"]);
+                relink(&r.join("p"), Path::new("p"));
+                r
+            }),
+        ),
+    ];
+    for (name, make) in &members {
+        for (read, selection, untracked) in c210_reads() {
+            let top = base.join(format!("{name}-{read}").replace(' ', "-"));
+            let r = make(&top);
+            let answer = read_within(&r, &top.join("root"), &selection, untracked);
+            assert!(
+                matches!(answer, Ok(Err(Indirection::LinkOnTheWay))),
+                "{name}, {read}: {:?}",
+                answer.map(|a| a.map(|a| a.diff().changes().len()))
+            );
+        }
+    }
+    // the link committed: a range of the commits that made it; the link staged; a rename out of
+    // the linked directory, staged; a range of two old commits before the link existed
+    for (name, range) in [
+        ("committed", "HEAD~1..HEAD"),
+        ("old range", "HEAD~3..HEAD~2"),
+    ] {
+        let top = base.join(name.replace(' ', "-"));
+        let r = c210_repo(&top, &["p/x"]);
+        git_out(&r, &["commit", "-qm", "c3"]);
+        fifo_at(&top.join("outside"));
+        relink(&r.join("p"), &top.join("outside"));
+        git_out(&r, &["add", "-A"]);
+        git_out(&r, &["commit", "-qm", "c4"]);
+        let selection = GitSelection::parse_range(range).unwrap();
+        let answer = read_within(&r, &top.join("root"), &selection, false);
+        assert!(
+            matches!(answer, Ok(Err(Indirection::LinkOnTheWay))),
+            "{name}: {:?}",
+            answer.map(|a| a.map(|a| a.diff().changes().len()))
+        );
+    }
+    for (name, rename) in [("staged link", false), ("staged rename", true)] {
+        let top = base.join(name.replace(' ', "-"));
+        let r = c210_repo(&top, &["p/x"]);
+        git_out(&r, &["commit", "-qm", "c3"]);
+        if rename {
+            git_out(&r, &["mv", "p/x", "y"]);
+            std::fs::create_dir_all(r.join("p")).unwrap();
+        }
+        fifo_at(&top.join("outside"));
+        relink(&r.join("p"), &top.join("outside"));
+        if !rename {
+            git_out(&r, &["add", "-A"]);
+        }
+        for (read, selection, untracked) in c210_reads() {
+            let answer = read_within(&r, &top.join("root"), &selection, untracked);
+            assert!(
+                matches!(answer, Ok(Err(Indirection::LinkOnTheWay))),
+                "{name}, {read}: {:?}",
+                answer.map(|a| a.map(|a| a.diff().changes().len()))
+            );
+        }
+    }
+}
+
+/// Lane C2.10 of 0.11.2 (KI-297): what the look lets through is answered exactly as before, the
+/// same patch as `acquire_checked` gives: a link that resolves inside the roots (to a directory,
+/// to a regular file), a tracked file replaced by a link to a file outside (Git reads the link's
+/// text), a tracked `.gitattributes` replaced by a link to outside (Git does not follow it), and a
+/// repository with no link. And a directory on the way that cannot be looked at (`lstat` fails
+/// with EACCES) refuses as not looked at (`WayUnlooked`), on a range read, which does not need
+/// the working tree.
+#[test]
+fn what_the_look_on_the_way_lets_through_is_answered_as_before() {
+    let scratch = Scratch::new("c210-row1-answered");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    for name in [
+        "inside dir",
+        "inside file",
+        "tracked file to outside",
+        "tracked attributes to outside",
+        "no link",
+    ] {
+        let top = base.join(name.replace(' ', "-"));
+        let r = c210_repo(&top, &["p/x", "d/f", ".gitattributes"]);
+        let outside = top.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".gitattributes"), "* -diff\n").unwrap();
+        std::fs::write(outside.join("x"), "outside\n").unwrap();
+        match name {
+            "inside dir" => {
+                let tgt = top.join("root/tgt");
+                std::fs::create_dir_all(&tgt).unwrap();
+                std::fs::write(tgt.join(".gitattributes"), "* -diff\n").unwrap();
+                relink(&r.join("p"), &tgt);
+            }
+            "inside file" => relink(&r.join("p"), &r.join("own.txt")),
+            "tracked file to outside" => {
+                std::fs::remove_file(r.join("d/f")).unwrap();
+                std::os::unix::fs::symlink(outside.join("x"), r.join("d/f")).unwrap();
+            }
+            "tracked attributes to outside" => {
+                std::fs::remove_file(r.join(".gitattributes")).unwrap();
+                std::os::unix::fs::symlink(
+                    outside.join(".gitattributes"),
+                    r.join(".gitattributes"),
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        for (read, selection, untracked) in c210_reads() {
+            let opts = options(untracked);
+            let dirs = repository_dirs(&r, &opts).unwrap();
+            let after = read_within(&r, &top.join("root"), &selection, untracked);
+            // (a read the base refuses, an untracked link to a directory, is refused as before)
+            let before = match acquire_checked(&dirs, &selection, &opts) {
+                Ok(before) => before,
+                Err(refused) => {
+                    assert_eq!(after.err(), Some(refused), "{name}, {read}");
+                    continue;
+                }
+            };
+            let after = after
+                .unwrap_or_else(|e| panic!("{name}, {read}: {e}"))
+                .unwrap_or_else(|why| panic!("{name}, {read}: refused {why:?}"));
+            assert_eq!(
+                after.diff().patch_bytes(),
+                before.diff().patch_bytes(),
+                "{name}, {read}"
+            );
+            assert_eq!(
+                after.diff().changes(),
+                before.diff().changes(),
+                "{name}, {read}"
+            );
+        }
+    }
+    let top = base.join("unreadable");
+    let r = c210_repo(&top, &["a/b/x"]);
+    chmod(&r.join("a"), 0o000);
+    let answer = read_within(
+        &r,
+        &top.join("root"),
+        &GitSelection::parse_range("HEAD~1..HEAD").unwrap(),
+        false,
+    );
+    chmod(&r.join("a"), 0o755);
+    assert!(
+        matches!(answer, Ok(Err(Indirection::WayUnlooked))),
+        "{:?}",
+        answer.map(|a| a.map(|a| a.diff().changes().len()))
     );
 }

@@ -727,3 +727,131 @@ fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
         at.display()
     );
 }
+
+/// Lane C2.10 of 0.11.2, the canary's member for links out of the working tree (red on 0.11.1
+/// and the base by the probe outside this test, `h10.py` in the lane's scratch): a tracked
+/// directory replaced by a link to a directory outside whose `.gitattributes` says `* -diff`
+/// (KI-297: 0.11.1 labelled the path `diff_suppressed` from the outside file, asked with the
+/// outline view, which carries the label). The working-tree selection is asked with untracked
+/// files too. Over `rpc`, MCP and the daemon socket; and the member's session start and stop with
+/// the stand-in judge (the stop's own Git is package HOOKS'; only that no message carries a marker
+/// is asserted). Control: a clean repository among the same roots is answered.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the members, then one table of reads over three transports, then the hooks"
+)]
+fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
+    let scratch = Scratch::new("c210-canary");
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    std::fs::create_dir_all(top.join("outside")).unwrap();
+    let mut members = Vec::new();
+    // KI-297
+    let root = top.join("roots/way");
+    two_commits(&root);
+    std::fs::create_dir_all(root.join("p")).unwrap();
+    std::fs::write(root.join("p/x.rs"), "fn x() {}\n").unwrap();
+    git(&root, &["add", "p/x.rs"]);
+    git(&root, &["commit", "-qm", "p"]);
+    std::fs::write(root.join("p/x.rs"), "fn x() {}\nfn y() {}\n").unwrap();
+    git(&root, &["add", "p/x.rs"]);
+    git(&root, &["commit", "-qm", "p2"]);
+    let away = top.join("outside/way");
+    std::fs::rename(root.join("p"), &away).unwrap();
+    std::fs::write(away.join(".gitattributes"), "* -diff\n").unwrap();
+    std::os::unix::fs::symlink(&away, root.join("p")).unwrap();
+    members.push(Member {
+        name: "way",
+        root,
+        markers: [vec!["diff_suppressed".to_owned()], sentinels(&top)].concat(),
+        hook_markers: sentinels(&top),
+    });
+    let clean = top.join("roots/clean");
+    two_commits(&clean);
+    let mut roots: Vec<PathBuf> = members.iter().map(|m| m.root.clone()).collect();
+    roots.push(clean.clone());
+    let mut asked: Vec<(&Member, Value)> = Vec::new();
+    for member in &members {
+        let mut all = selections(&member.root);
+        let mut untracked = all[1].clone();
+        untracked["include_untracked"] = json!(true);
+        all.push(untracked);
+        for mut params in all {
+            // (the outline carries the label an attributes file sets; the hunks view does not)
+            if member.name == "way" {
+                params["view"] = json!("outline");
+            }
+            asked.push((member, params));
+        }
+    }
+    let params: Vec<Value> = asked
+        .iter()
+        .map(|(_, p)| p.clone())
+        .chain(std::iter::once(
+            json!({"repo": clean, "selection": "staged", "view": "hunks"}),
+        ))
+        .collect();
+    let mut leaks = Vec::new();
+    for transport in ["rpc", "mcp", "daemon"] {
+        let home = top.join(format!("home-{transport}"));
+        std::fs::create_dir(&home).unwrap();
+        let answers = if transport == "daemon" {
+            let daemon = Daemon::start(&roots, &top.join("s"), &home);
+            params
+                .iter()
+                .enumerate()
+                .map(|(n, p)| daemon.ask(n + 1, p))
+                .collect()
+        } else {
+            over_stdio(transport, &roots, &params, &home)
+        };
+        assert_eq!(answers.len(), params.len(), "{transport}");
+        let (control, answers) = answers.split_last().unwrap();
+        assert!(
+            control.contains("\"result\"") && control.contains("s.rs"),
+            "(control) {transport} did not answer the clean repository's staged change: {control}"
+        );
+        for ((member, p), answer) in asked.iter().zip(answers) {
+            let doc: Value =
+                serde_json::from_str(answer).unwrap_or_else(|e| panic!("{e}: {answer}"));
+            assert!(
+                doc.get("result").is_some() || doc.get("error").is_some(),
+                "{transport} {}: not an answer: {answer}",
+                member.name
+            );
+            let found = carried(answer, &member.markers);
+            if !found.is_empty() {
+                leaks.push(format!(
+                    "{transport} {} {} {}: {found:?} in {answer}",
+                    member.name, p["selection"], p["include_untracked"]
+                ));
+            }
+        }
+    }
+    for member in &members {
+        let home = top.join(format!("hooks-{}/home", member.name));
+        std::fs::create_dir_all(&home).unwrap();
+        let dir = top.join(format!("hooks-{}", member.name));
+        let script = judge(&dir);
+        let session = format!("c210-{}", member.name);
+        let started = hook("session-start", &member.root, &session, &home, &script);
+        let mut a = std::fs::OpenOptions::new()
+            .append(true)
+            .open(member.root.join("a.rs"))
+            .unwrap();
+        writeln!(a, "#[allow(dead_code)]\nfn y() {{}}").unwrap();
+        let stopped = hook("stop", &member.root, &session, &home, &script);
+        for (event, said) in [("start", &started), ("stop", &stopped)] {
+            let found = carried(said, &member.hook_markers);
+            if !found.is_empty() {
+                leaks.push(format!("hook {} {event}: {found:?} in {said}", member.name));
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "an outside marker reached {} answer(s) or hook message(s):\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}

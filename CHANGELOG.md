@@ -664,6 +664,49 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through
   the table files `reftable/tables.list` names, which this server does not read.
 
+### Security (lane C2.10: Git is not led outside the roots through a link in the working tree)
+
+- **A read whose compared paths pass through a symbolic link that leads outside the roots is
+  refused** (lane C2.10, register KI-297; in 0.11.1 too). Measured on 0.11.1 and on the base with
+  Git 2.56.1: Git opens `<directory>/.gitattributes` through a symbolic link in any directory
+  component of a path it compares, in every selection (working tree, staged, range), also where
+  the link is the working tree's and the path is history's (`attr.c` opens only the last component
+  with `O_NOFOLLOW`). An outside `* -diff` labelled the paths `diff_suppressed` and changed the
+  outline's order, an outside `diff=<driver>` applied a protected driver's function-name pattern
+  to hunk sections, and a FIFO there held every selection for the 30-second Git limit. Now, before
+  any Git command that compares content, `review_change` lists the selection's paths with no patch
+  and no rename or copy detection (that listing opens no `.gitattributes` behind a link, measured;
+  one that detects renames does) and looks at every directory on the way to each by `lstat`: a
+  symbolic link that resolves outside the roots, or does not resolve, refuses the read with "repo
+  {sent}: a directory on the way to a path this read compares is a symbolic link that resolves
+  outside the roots this server may read (--allow-repo), or does not resolve, and Git would read
+  that directory's .gitattributes through it, so this server refuses the read" (-32602 over rpc
+  and the socket, an error result over MCP); a directory on the way that cannot be looked at, or
+  the time limit, refuses with "…could not be looked at within this server's bounds…". Git opens
+  nothing behind the link first. With untracked files, each untracked path is looked at the same
+  way before Git reads it. Answered as before, the same patch: a link that resolves inside the
+  roots, a tracked file replaced by a link to a file outside (Git reads the link's text), a
+  tracked `.gitattributes` replaced by a link (Git does not follow it)
+  (`a_link_on_the_way_to_a_compared_path_refuses_every_selection`,
+  `what_the_look_on_the_way_lets_through_is_answered_as_before`,
+  `a_link_on_the_way_to_a_compared_path_is_refused_with_its_sentence`; the no-leak canary's
+  member `links_out_of_the_working_tree_put_no_outside_marker_in_an_answer`). A directory
+  replaced by a link, or a link retargeted, between the look and Git's open is read as it is then
+  (`SECURITY.md`, L3b). Cost, the median of seven reads over rpc of a repository of 100,000
+  tracked files with 100 changed: working tree 75.6 to 109.3 ms, with untracked files 167.7 to
+  200.4 ms, staged 23.2 to 39.3 ms, range 16.6 to 20.0 ms (one more Git process, which on a
+  working tree reads the whole index as the diff does).
+- **Changed behaviour, refused where 0.11.1 answered** (lane C2.10, each the security fix itself):
+  - a read (working tree, staged or range) that compares a path under a directory that is a
+    symbolic link resolving outside the roots, also where no `.gitattributes` stands there and
+    0.11.1 read nothing outside: the rule refuses by layout;
+  - the same where the link does not resolve (dangling, inside or outside, or a loop);
+  - a range of history whose directory is now, in the working tree, a link to outside (the link
+    committed, or only in the working tree), and a staged link replacing such a directory;
+  - a range that compares a gitlink under such a link (a working-tree read was already refused
+    with the submodule sentence, which still comes first).
+  The remedy: replace the link with the directory, or allow a root that holds where it leads.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

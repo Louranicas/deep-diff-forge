@@ -255,6 +255,27 @@ const DIFF_ARGS: &[&str] = &[
     "--ignore-submodules=dirty",
 ];
 
+/// The listing [`acquire_within`] takes before the diff (lane C2.10 of 0.11.2, KI-297): the
+/// diff's own options with no patch and no rename or copy detection, whatever configuration
+/// says (`--no-renames` turns off `diff.renames=copies` too; measured with Git 2.56.1). Measured
+/// with Git 2.56.1, it opens no `.gitattributes` behind a link in any selection, while the diff
+/// with its patch, and a raw listing that detects renames, do (rename similarity looks attributes
+/// up). Every path the diff names is one of its paths: a rename or a copy pairs two paths it
+/// lists as a deletion or a change and an addition.
+const LISTING_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+    "--raw",
+    "-z",
+    "--no-renames",
+    "--no-abbrev",
+    "--no-textconv",
+    "--no-relative",
+    "--submodule=short",
+    "--ignore-submodules=dirty",
+];
+
 /// Upper bound on retained Git standard-error text.
 const STDERR_CAP: u64 = 8 * 1024;
 
@@ -774,6 +795,15 @@ pub enum Indirection {
     /// keeps its refs in a reftable, or could not be looked through within the bounds
     /// ([`look_at_submodules`], lane C2 of 0.11.2, C2.8).
     Submodule,
+    /// A directory on the way from the working tree's top to a path the read compares is a
+    /// symbolic link that resolves outside what the caller allows, or does not resolve: Git opens
+    /// `<directory>/.gitattributes` through it, in every selection ([`acquire_within`], lane C2.10
+    /// of 0.11.2, KI-297).
+    LinkOnTheWay,
+    /// The directories on the way to the paths the read compares could not be looked at: an
+    /// `lstat` failed other than with "no such entry" or "not a directory", a listed path was not
+    /// one Git writes, or the time limit ran out ([`acquire_within`], KI-297).
+    WayUnlooked,
 }
 
 /// The most entries [`look_inside`] looks at; a repository with more is refused.
@@ -1288,7 +1318,16 @@ pub fn acquire(
     if top.last() == Some(&b'\n') {
         top.pop();
     }
-    acquire_at(path_from_bytes(top), selection, options, deadline)
+    acquire_at(path_from_bytes(top), selection, options, deadline, None)?.map_err(unlooked)
+}
+
+/// What [`acquire`] and [`acquire_checked`] return for an [`Indirection`]: only
+/// [`acquire_within`] looks, so this is never reached; it is an error all the same, never an
+/// answer.
+fn unlooked(why: Indirection) -> GitAcquireError {
+    GitAcquireError::InvalidSelection {
+        detail: format!("the acquisition was refused ({why:?})"),
+    }
 }
 
 /// [`acquire`] for a repository whose directories a caller has found and checked
@@ -1306,6 +1345,52 @@ pub fn acquire_checked(
     selection: &GitSelection,
     options: &GitAcquireOptions,
 ) -> Result<GitAcquisition, GitAcquireError> {
+    checked_at(dirs, selection, options, None)?.map_err(unlooked)
+}
+
+/// [`acquire_checked`] with a look at the working tree first (lane C2.10 of 0.11.2, KI-297): what
+/// a server that may read only the directories `allowed` accepts calls. Before any Git command
+/// that compares content, one listing of the selection without a patch and without rename or copy
+/// detection (the diff's own options, under the same deadline) names every path the read will compare,
+/// both sides of each record; every proper directory prefix of each, from the working tree's top
+/// and in order, is looked at by `lstat` (the kernel resolves the components before it). A
+/// prefix that is a symbolic link is resolved: one that resolves outside `allowed`, or does not
+/// resolve, refuses the read ([`Indirection::LinkOnTheWay`]). A prefix that does not exist, is
+/// not a directory, or lies under one that is not, ends that path's look: Git's open of
+/// `<prefix>/.gitattributes` finds nothing there. Any other `lstat` failure, a listing that is not
+/// what Git writes, or the deadline refuses the read as not looked at
+/// ([`Indirection::WayUnlooked`]); a Git failure of the listing is a Git failure. Measured with Git
+/// 2.56.1: Git opens `<directory>/.gitattributes` through a symbolic link in any directory
+/// component of a path it compares, in every selection, also where the link is the working
+/// tree's and the path is history's; a file there changed the answer and a FIFO held the read
+/// for the Git time limit.
+///
+/// With untracked files, each listed path's prefixes are looked at the same way before Git reads
+/// it (`git ls-files --others` does not descend a link, so this finds one only if the tree
+/// changed in between).
+///
+/// What this closes is the static layout: a prefix replaced, or a link retargeted, between the
+/// look and Git's open is read as it is then (`SECURITY.md`, L3b).
+///
+/// # Errors
+/// The outer [`GitAcquireError`] as [`acquire_checked`]; the inner [`Indirection`]: why the read
+/// is refused.
+pub fn acquire_within(
+    dirs: &RepositoryDirs,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
+    checked_at(dirs, selection, options, Some(allowed))
+}
+
+/// [`acquire_checked`] and [`acquire_within`]: `GIT_DIR` and `GIT_WORK_TREE` pinned.
+fn checked_at(
+    dirs: &RepositoryDirs,
+    selection: &GitSelection,
+    options: &GitAcquireOptions,
+    allowed: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
     untracked_only_with_the_working_tree(selection, options)?;
     let mut pinned = options.clone();
     pinned.env.extend([
@@ -1323,6 +1408,7 @@ pub fn acquire_checked(
         selection,
         &pinned,
         deadline_after(options.time_limit),
+        allowed,
     )
 }
 
@@ -1339,13 +1425,15 @@ fn untracked_only_with_the_working_tree(
     Ok(())
 }
 
-/// [`acquire`] from the top level `root`, by `deadline`.
+/// [`acquire`] from the top level `root`, by `deadline`; with `allowed`, the look of
+/// [`acquire_within`] first.
 fn acquire_at(
     root: PathBuf,
     selection: &GitSelection,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
-) -> Result<GitAcquisition, GitAcquireError> {
+    allowed: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
     let runner = Runner {
         options,
         cwd: root.clone(),
@@ -1389,24 +1477,149 @@ fn acquire_at(
             }
         };
     selection_args.push(OsString::from("--"));
+    let mut way = allowed.map(|allowed| OnTheWay::new(&root, allowed, deadline));
+    if let Some(way) = way.as_mut() {
+        let mut args: Vec<&OsStr> = LISTING_ARGS.iter().map(OsStr::new).collect();
+        args.extend(selection_args.iter().map(OsString::as_os_str));
+        // (named as the diff is: a failure of it is answered as the diff's was)
+        let listing = runner.run("git diff", &args, &[0], options.byte_budget)?;
+        if let Err(why) = way.listing(&listing) {
+            return Ok(Err(why));
+        }
+    }
     let mut args: Vec<&OsStr> = DIFF_ARGS.iter().map(OsStr::new).collect();
     args.extend(selection_args.iter().map(OsString::as_os_str));
     let tracked = runner.run("git diff", &args, &[0], options.byte_budget)?;
     let mut diff = StructuredDiff::parse(&tracked)?;
     let omitted_untracked = if options.include_untracked {
-        capture_untracked(&runner, &mut diff)?
+        match capture_untracked(&runner, &mut diff, way.as_mut())? {
+            Ok(omitted) => omitted,
+            Err(why) => return Ok(Err(why)),
+        }
     } else {
         Vec::new()
     };
     let diff = read_binary_again(&runner, &diff, &selection_args);
-    Ok(GitAcquisition {
+    Ok(Ok(GitAcquisition {
         root,
         selection: selection.clone(),
         base,
         target,
         diff,
         omitted_untracked,
-    })
+    }))
+}
+
+/// The look of [`acquire_within`] at the directories on the way to the paths a read compares.
+struct OnTheWay<'a> {
+    top: &'a Path,
+    allowed: &'a dyn Fn(&Path) -> bool,
+    deadline: std::time::Instant,
+    /// Each prefix looked at: `true` where the look goes on beneath it (a directory, or a link
+    /// that resolves under `allowed`), `false` where a path's look ends at it.
+    seen: std::collections::HashMap<Vec<u8>, bool>,
+    looked: usize,
+}
+
+impl<'a> OnTheWay<'a> {
+    fn new(
+        top: &'a Path,
+        allowed: &'a dyn Fn(&Path) -> bool,
+        deadline: std::time::Instant,
+    ) -> Self {
+        Self {
+            top,
+            allowed,
+            deadline,
+            seen: std::collections::HashMap::new(),
+            looked: 0,
+        }
+    }
+
+    /// Every path of a `--raw -z` listing ([`LISTING_ARGS`]), both of a record that has two.
+    fn listing(&mut self, listing: &[u8]) -> Result<(), Indirection> {
+        if deadline_after(std::time::Duration::ZERO) >= self.deadline {
+            return Err(Indirection::WayUnlooked);
+        }
+        let mut fields: Vec<&[u8]> = listing.split(|&byte| byte == 0).collect();
+        // (Git ends the last field with a NUL; an empty listing is one empty field)
+        if fields.last().is_some_and(|last| last.is_empty()) {
+            fields.pop();
+        }
+        let mut fields = fields.into_iter();
+        while let Some(header) = fields.next() {
+            // `:MODE MODE ID ID STATUS`; a rename or a copy names two paths
+            let status = header
+                .strip_prefix(b":")
+                .and_then(|rest| rest.rsplit(|&byte| byte == b' ').next())
+                .and_then(|status| status.first())
+                .ok_or(Indirection::WayUnlooked)?;
+            let paths = if matches!(status, b'R' | b'C') { 2 } else { 1 };
+            for _ in 0..paths {
+                let path = fields
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .ok_or(Indirection::WayUnlooked)?;
+                self.path(path)?;
+            }
+        }
+        if deadline_after(std::time::Duration::ZERO) >= self.deadline {
+            return Err(Indirection::WayUnlooked);
+        }
+        Ok(())
+    }
+
+    /// Every proper directory prefix of `path` (a path relative to the top, as Git names it),
+    /// shortest first, until one ends the look.
+    fn path(&mut self, path: &[u8]) -> Result<(), Indirection> {
+        for (end, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            let prefix = &path[..end];
+            let goes_on = if let Some(&goes_on) = self.seen.get(prefix) {
+                goes_on
+            } else {
+                let goes_on = self.prefix(prefix)?;
+                self.seen.insert(prefix.to_vec(), goes_on);
+                goes_on
+            };
+            if !goes_on {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Look at one prefix by `lstat`: whether the look goes on beneath it.
+    fn prefix(&mut self, prefix: &[u8]) -> Result<bool, Indirection> {
+        self.looked += 1;
+        // (the clock is read once every 1,024 looks; `deadline_after` is its one door)
+        if self.looked.is_multiple_of(1024)
+            && deadline_after(std::time::Duration::ZERO) >= self.deadline
+        {
+            return Err(Indirection::WayUnlooked);
+        }
+        // (Git names no empty, `.` or `..` component; one such is not looked through)
+        let last = prefix.rsplit(|&byte| byte == b'/').next().unwrap_or(prefix);
+        if matches!(last, b"" | b"." | b"..") {
+            return Err(Indirection::WayUnlooked);
+        }
+        let at = self.top.join(path_from_bytes(prefix.to_vec()));
+        match std::fs::symlink_metadata(&at) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(_) => Err(Indirection::WayUnlooked),
+            Ok(found) if found.file_type().is_symlink() => match std::fs::canonicalize(&at) {
+                Ok(resolved) if (self.allowed)(&resolved) => Ok(true),
+                _ => Err(Indirection::LinkOnTheWay),
+            },
+            Ok(found) => Ok(found.is_dir()),
+        }
+    }
 }
 
 /// The second reading (S3.20): every change Git gave as binary is asked for once more with
@@ -1881,10 +2094,14 @@ pub fn diff_files(
 /// What an entry is, is looked at once (its target's type is queried); one that becomes such a
 /// link after the look gives Git's addition of a path in the directory, which is not a single
 /// addition of the entry, and the acquisition fails as before.
+///
+/// With `way` ([`acquire_within`]), each listed path's directory prefixes are looked at before
+/// Git reads it, and a refusal is the inner [`Indirection`].
 fn capture_untracked(
     runner: &Runner<'_>,
     diff: &mut StructuredDiff,
-) -> Result<Vec<GitPath>, GitAcquireError> {
+    mut way: Option<&mut OnTheWay<'_>>,
+) -> Result<Result<Vec<GitPath>, Indirection>, GitAcquireError> {
     let mut omitted_untracked = Vec::new();
     let listing = runner.run(
         "git ls-files",
@@ -1902,6 +2119,11 @@ fn capture_untracked(
         if raw.ends_with(b"/") {
             omitted_untracked.push(path);
             continue;
+        }
+        if let Some(way) = way.as_deref_mut()
+            && let Err(why) = way.path(raw)
+        {
+            return Ok(Err(why));
         }
         let file = os_arg(&path)?;
         let entry = runner.cwd.join(&file);
@@ -1942,7 +2164,7 @@ fn capture_untracked(
             });
         }
     }
-    Ok(omitted_untracked)
+    Ok(Ok(omitted_untracked))
 }
 
 #[cfg(test)]
@@ -2093,6 +2315,49 @@ mod runner_tests {
 
     fn ample() -> std::time::Instant {
         deadline_after(std::time::Duration::from_secs(60))
+    }
+
+    /// Lane C2.10 (KI-297): the look on the way refuses as not looked at past its deadline, and
+    /// for a listing that is not what Git writes: a record without its path, a field that is no
+    /// record, an empty, `.` or `..` component; both names of a record that has two are looked at.
+    #[test]
+    fn the_look_on_the_way_refuses_past_its_deadline_and_a_listing_git_does_not_write() {
+        let dir = Scratch::new("way-bounds");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(top.join("a")).unwrap();
+        std::os::unix::fs::symlink("/", top.join("out")).unwrap();
+        let all = |_: &Path| true;
+        let none = |_: &Path| false;
+        let past = deadline_after(std::time::Duration::ZERO);
+        let mut way = OnTheWay::new(&top, &all, past);
+        assert_eq!(
+            way.listing(b""),
+            Err(Indirection::WayUnlooked),
+            "past the deadline"
+        );
+        let mut way = OnTheWay::new(&top, &none, ample());
+        assert_eq!(way.listing(b""), Ok(()), "(control) an empty listing");
+        for listing in [
+            &b":100644 100644 x y M\0"[..],
+            b"p\0q\0",
+            b":100644 100644 x y M\0a//b\0",
+            b":100644 100644 x y M\0a/./b\0",
+            b":100644 100644 x y M\0../b\0",
+        ] {
+            let mut way = OnTheWay::new(&top, &none, ample());
+            assert_eq!(
+                way.listing(listing),
+                Err(Indirection::WayUnlooked),
+                "{}",
+                String::from_utf8_lossy(listing)
+            );
+        }
+        let mut way = OnTheWay::new(&top, &none, ample());
+        assert_eq!(
+            way.listing(b":100644 100644 x y R100\0a/x\0out/y\0"),
+            Err(Indirection::LinkOnTheWay),
+            "the second name of a rename was not looked at"
+        );
     }
 
     /// Lane C2 of 0.11.2, C2.1: the look is bounded by entries, depth and time, and a Git

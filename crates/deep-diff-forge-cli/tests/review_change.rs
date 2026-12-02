@@ -1582,8 +1582,10 @@ fn a_working_tree_index_listing_over_64_mib_is_refused() {
 /// `lstat`s the entry and reads the link's text, and opens nothing through it (measured with Git
 /// 2.56.1, lane C2.8b `out/c28b-trace-m1.txt` T3 to T6, the FIFO never opened). A link in a
 /// component above the gitlink stays refused (Git opens `<component>/.gitattributes` through it:
-/// T7b). No outside HEAD in any answer; staged and range answered. Control: the plain checked-out
-/// gitlink, answered.
+/// T7b). No outside HEAD in any answer; staged and range answered, except a range that compares the
+/// gitlink under a link to outside (lane C2.10, KI-297: old answered, as 0.11.1 did, Git having
+/// opened `<p>/.gitattributes` outside; new refused with the link-on-the-way sentence). Control:
+/// the plain checked-out gitlink, answered.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1701,6 +1703,11 @@ fn a_gitlink_entry_that_is_a_link_is_answered_and_one_under_a_link_refused() {
                     "p/m",
                     (&outside_head, "LINKENTRY_OUTSIDE_3391"),
                 );
+            } else if selection == "range" && form == "a link above the gitlink" {
+                let error = answer
+                    .err()
+                    .unwrap_or_else(|| panic!("{form}: a range read was answered"));
+                assert_eq!(error.message, way_refusal(&sup.0), "{form}");
             } else {
                 let answer = answer
                     .unwrap_or_else(|e| panic!("{form}, {selection}: refused: {}", e.message));
@@ -3205,4 +3212,85 @@ fn a_repository_is_found_once_and_no_higher_than_its_root() {
         answer["isError"], false,
         "a root whose own name holds a `:`: {answer}"
     );
+}
+
+/// What `review.change` says of a read whose compared paths pass through a symbolic link that
+/// leads outside the roots (lane C2.10 of 0.11.2, KI-297): one fixed sentence naming only the path
+/// as sent.
+fn way_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: a directory on the way to a path this read compares is a symbolic link that resolves outside the roots this server may read (--allow-repo), or does not resolve, and Git would read that directory's .gitattributes through it, so this server refuses the read",
+        sent.display()
+    )
+}
+
+/// `review.change` of `params` in an engine allowing `root`, on a thread of its own: `None` when
+/// it gives no answer within 60 s (a read held by a FIFO waits for the 30 s Git limit).
+fn asked_within(
+    root: &Path,
+    params: Value,
+) -> Option<Result<Value, deep_diff_forge_daemon::RpcError>> {
+    let root = root.to_path_buf();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let engine = allowing(&[&root]);
+        let _ = send.send(call(&engine, &params));
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .ok()
+}
+
+/// The four reads lane C2.10's members are asked with: the working tree with and without
+/// untracked files, the index, the last commit.
+fn c210_reads(repo: &Path) -> [(&'static str, Value); 4] {
+    [
+        (
+            "working_tree with untracked",
+            json!({"repo": repo, "selection": "working_tree", "include_untracked": true}),
+        ),
+        (
+            "working_tree",
+            json!({"repo": repo, "selection": "working_tree"}),
+        ),
+        ("staged", json!({"repo": repo, "selection": "staged"})),
+        (
+            "range",
+            json!({"repo": repo, "selection": "range", "range": "HEAD~1..HEAD"}),
+        ),
+    ]
+}
+
+/// Lane C2.10 of 0.11.2 (KI-297; measured on 0.11.1 and the base): a tracked directory replaced by
+/// a symbolic link to a directory outside the roots, whose `.gitattributes` 0.11.1 read, is refused
+/// by `review.change` with its one sentence, code -32602, in each read that compares a path under
+/// it (the working tree with and without untracked files, the index); the last commit compares
+/// none, and is answered. The sentence names no path but the one sent.
+#[test]
+fn a_link_on_the_way_to_a_compared_path_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-way-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    std::fs::write(away.join(".gitattributes"), "* -diff\n").unwrap();
+    let r = two_commits("c210-way");
+    std::fs::remove_dir_all(r.0.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&away, r.0.join("sub")).unwrap();
+    for (read, params) in c210_reads(&r.0) {
+        let answer =
+            asked_within(&r.0, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read == "range" {
+            // (the last commit changed `src/lib.rs` only)
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, way_refusal(&r.0).as_str()),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
 }
