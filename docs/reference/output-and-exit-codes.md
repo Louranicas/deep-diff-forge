@@ -6,6 +6,13 @@ Every machine document names its schema. `--json` prints one document and `--jso
 event per line. Results go to **stdout**, diagnostics to **stderr**, and on error stdout is
 empty.
 
+In the text forms that list files for a person (the summary of a change, `--rank` without
+`--json`), each control character other than the horizontal tab, and each bidi and invisible
+character, of a name is shown as an escape (`\x0d`, `\u{202e}`) and `\` is shown as it is, so a
+name holding a carriage return and a name holding the four characters `\x0d` look alike there;
+`--json` and `--jsonl` carry each accepted path exactly, and a quoted path (a hook's message, a
+`--fail-on` line, the `--diagnostics` text) escapes `\` too, so there the two are shown apart.
+
 | Command | Schema |
 | --- | --- |
 | `--stdin-patch --json`, `--git-* --json` | `deep-diff-forge.review.v0` |
@@ -185,8 +192,9 @@ Input refusals (stdout `empty`) end the command before anything is written. Verd
 (stdout `document`) print the judged document first, then the reason. `--require-hunks` refuses a
 patch with 0 hunks or 0 added and removed lines (header-only, rename-only, context-only).
 `--fail-on` follows each of its reason lines with one line per file it names (at most 32, then
-`  and N more files`): two spaces, the path quoted with every control, bidi and invisible
-character escaped and a long path cut in the middle, `: `, what the reason found in that file
+`  and N more files`): two spaces, the path quoted as a hook message quotes it (`\`, `"`, every
+control character, the tab included, and every bidi and invisible character escaped;
+`SECURITY.md`, "The change is attacker-controlled") and a long path cut in the middle, `: `, what the reason found in that file
 (the selected labels it carries, or `evidence_truncated`). No such line can match the reason
 grammar, because it starts with two spaces. `LIST` is the `--fail-on` value as given; every
 token in it is a class or a label, checked before the input is read.

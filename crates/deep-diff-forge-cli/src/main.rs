@@ -1060,10 +1060,11 @@ fn review_cmd(opts: &[String]) {
     let input = read_capped_bytes_or_exit(std::io::stdin().lock(), "stdin");
     let files = parse_decoded_or_exit(&deep_diff_forge_patch::decode(&input));
     if let Some(path) = deep_diff_forge_tui::duplicate_path(&files) {
+        // (the path as every path is quoted: a `"` in it cannot close the quotes, KI-302)
         eprintln!(
-            "error: the patch names \"{}\" twice; the cockpit matches content and notes by path and \
+            "error: the patch names {} twice; the cockpit matches content and notes by path and \
              would show one section for both. Review each patch on its own.",
-            deep_diff_forge_core::display_safe(path)
+            hook::shown_path(path)
         );
         std::process::exit(exit::INVALID_INPUT);
     }
