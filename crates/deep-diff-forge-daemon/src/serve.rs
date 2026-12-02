@@ -1325,6 +1325,228 @@ fn fatal_accept_error(err: std::io::Error) -> Option<std::io::Error> {
     .then_some(err)
 }
 
+/// The most connections beyond every slot that wait at once for their one request, as the
+/// overflow thread holds them; as many more may wait to be handed to it. A further one closes the
+/// longest waiting unanswered.
+const OVERFLOW_PENDING: usize = 16;
+
+/// The connections that come when every data and control slot is held (lane DS, round 2,
+/// DS-V-H1). One thread serves all of them at once with non-blocking reads: each has
+/// [`FULL_READ_TIMEOUT`] from its arrival to send `daemon.shutdown`, which is answered; anything
+/// else, silence past the deadline, or a line over [`CONTROL_REQUEST_BYTES`] is closed
+/// unanswered. At most [`OVERFLOW_PENDING`] wait in the thread and as many in the hand-over
+/// queue; a new arrival beyond them closes the longest waiting. So no read for another client's
+/// silence runs in the accept loop, and a stop is read as soon as it is sent, however many silent
+/// connections came before it. Before, the accept loop read each one itself: a stop behind 12
+/// silent connections was answered after 3.07 s (0.11.1 and the lane's first round alike).
+struct Overflow {
+    shared: Arc<OverflowShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct OverflowShared {
+    queue: std::sync::Mutex<OverflowQueue>,
+    wake: Wake,
+}
+
+#[derive(Default)]
+struct OverflowQueue {
+    arrived: std::collections::VecDeque<UnixStream>,
+    closed: bool,
+}
+
+/// One connection beyond every slot: what it sent so far, and when it must have sent its line.
+struct Pending {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Overflow {
+    /// The overflow thread for `engine`; `stop` wakes the accept loop after a stop is answered.
+    fn start(engine: &Arc<Engine>, stop: Wake) -> std::io::Result<Self> {
+        let (wake, woken) = Wake::pair()?;
+        // Drained after each poll without blocking.
+        woken.set_nonblocking(true)?;
+        let shared = Arc::new(OverflowShared {
+            queue: std::sync::Mutex::new(OverflowQueue::default()),
+            wake,
+        });
+        let engine = Arc::clone(engine);
+        let served = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("ddf-daemon-overflow".to_string())
+            .spawn(move || serve_overflow(&served, &woken, &engine, &stop))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Hand a connection beyond every slot to the overflow thread; when the hand-over queue is
+    /// full, the longest waiting there is closed unanswered.
+    fn hand(&self, stream: UnixStream) {
+        {
+            let mut queue = self.shared.lock();
+            if queue.arrived.len() >= OVERFLOW_PENDING {
+                queue.arrived.pop_front();
+            }
+            queue.arrived.push_back(stream);
+        }
+        self.shared.wake.wake();
+    }
+
+    /// Close every connection still waiting and end the thread.
+    fn finish(mut self) {
+        self.shared.lock().closed = true;
+        self.shared.wake.wake();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl OverflowShared {
+    /// The queue holds streams and a flag, consistent after a panic elsewhere.
+    fn lock(&self) -> std::sync::MutexGuard<'_, OverflowQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// What reading a [`Pending`] connection came to.
+enum ReadOutcome {
+    /// More may come before its deadline.
+    Waiting,
+    /// Its line (or what it sent before closing its side), to answer if it is a stop.
+    Line,
+    /// Closed without a line, or over the line limit: closed unanswered.
+    Gone,
+}
+
+impl Pending {
+    fn read(&mut self) -> ReadOutcome {
+        use std::io::Read as _;
+        let mut chunk = [0u8; 1024];
+        loop {
+            match (&self.stream).read(&mut chunk) {
+                Ok(0) => return if self.buf.is_empty() { ReadOutcome::Gone } else { ReadOutcome::Line },
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
+                        self.buf.truncate(end + 1);
+                        return if self.buf.len() <= CONTROL_REQUEST_BYTES {
+                            ReadOutcome::Line
+                        } else {
+                            ReadOutcome::Gone
+                        };
+                    }
+                    if self.buf.len() > CONTROL_REQUEST_BYTES {
+                        return ReadOutcome::Gone;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return ReadOutcome::Waiting,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return ReadOutcome::Gone,
+            }
+        }
+    }
+
+    /// Answer the line if it is `daemon.shutdown`; anything else is closed unanswered.
+    fn answer(mut self, engine: &Engine) {
+        let stop = std::str::from_utf8(&self.buf)
+            .ok()
+            .map(str::trim)
+            .filter(|line| {
+                parse_request(line).is_ok_and(|request| request.method == "daemon.shutdown")
+            });
+        if let Some(line) = stop {
+            let answering = engine.answering().start();
+            let response = process_line(line, engine);
+            let _ = write_line_within(&mut self.stream, &json_line_safe(&response), FULL_READ_TIMEOUT);
+            drop(answering);
+        }
+    }
+}
+
+/// The overflow thread: wait for a hand-over or for any waiting connection's bytes, at most until
+/// the nearest deadline, then read every connection that is ready without blocking.
+fn serve_overflow(shared: &OverflowShared, woken: &UnixStream, engine: &Engine, stop: &Wake) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut pending: std::collections::VecDeque<Pending> = std::collections::VecDeque::new();
+    loop {
+        let arrived = {
+            let mut queue = shared.lock();
+            if queue.closed {
+                return;
+            }
+            std::mem::take(&mut queue.arrived)
+        };
+        let now = crate::metrics::now();
+        for stream in arrived {
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            if pending.len() >= OVERFLOW_PENDING {
+                pending.pop_front();
+            }
+            pending.push_back(Pending {
+                stream,
+                buf: Vec::new(),
+                deadline: now + FULL_READ_TIMEOUT,
+            });
+        }
+        pending.retain(|waiting| waiting.deadline > now);
+        let timeout = pending
+            .iter()
+            .map(|waiting| waiting.deadline.saturating_duration_since(now))
+            .min()
+            .and_then(|left| Timespec::try_from(left).ok());
+        let ready: Vec<bool> = {
+            let mut fds: Vec<PollFd<'_>> = std::iter::once(PollFd::new(woken, PollFlags::IN))
+                .chain(pending.iter().map(|waiting| PollFd::new(&waiting.stream, PollFlags::IN)))
+                .collect();
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                // Nothing this thread can repair: the waiting connections are closed unanswered,
+                // and the next hand-over is tried again.
+                Err(_) => {
+                    pending.clear();
+                    continue;
+                }
+            }
+            fds.iter().skip(1).map(|fd| !fd.revents().is_empty()).collect()
+        };
+        drain_wake(woken);
+        let mut kept = std::collections::VecDeque::with_capacity(pending.len());
+        for (mut waiting, ready) in pending.drain(..).zip(ready) {
+            if !ready {
+                kept.push_back(waiting);
+                continue;
+            }
+            match waiting.read() {
+                ReadOutcome::Waiting => kept.push_back(waiting),
+                ReadOutcome::Gone => {}
+                ReadOutcome::Line => {
+                    waiting.answer(engine);
+                    if !engine.is_running() {
+                        stop.wake();
+                    }
+                }
+            }
+        }
+        pending = kept;
+    }
+}
+
+/// Read and discard the wake-up bytes, so the next poll waits again.
+fn drain_wake(woken: &UnixStream) {
+    use std::io::Read as _;
+    let mut sink = [0u8; 64];
+    while matches!((&*woken).read(&mut sink), Ok(n) if n > 0) {}
+}
+
 /// Serve one accepted client on its own thread, or refuse it: another user, or no slot left.
 /// A per-connection error never ends the daemon; the thread logs it.
 fn admit(
@@ -1333,6 +1555,7 @@ fn admit(
     me: u32,
     (active_connections, control_connections): (&Arc<AtomicUsize>, &Arc<AtomicUsize>),
     wake: &Wake,
+    overflow: &Overflow,
 ) {
     // macOS hands the listener's non-blocking mode to the accepted socket; the
     // connection code expects a blocking one, as on Linux.
@@ -1359,10 +1582,12 @@ fn admit(
         (Arc::clone(control_connections), true)
     } else {
         engine.metrics().refused_at_limit();
-        // Backpressure without another stack or worker thread: the accept loop itself answers
-        // a `daemon.shutdown` sent at once and closes anything else. Before, the connection was
-        // closed at once, and idle clients on every slot kept `daemon stop` out (S3.8.a).
-        let _ = serve_one_request(stream, engine, FULL_READ_TIMEOUT, &["daemon.shutdown"]);
+        // Backpressure: the overflow thread answers a `daemon.shutdown` sent at once and closes
+        // anything else, and the accept loop goes straight back to accepting. Before 0.10.0 the
+        // connection was closed at once, and idle clients on every slot kept `daemon stop` out
+        // (S3.8.a); until lane DS the accept loop read it itself for up to 250 ms, so a stop behind
+        // N silent connections waited N x 250 ms (DS-V-H1: 3.07 s behind 12).
+        overflow.hand(stream);
         return;
     };
     engine.metrics().accepted();
@@ -1425,6 +1650,8 @@ fn serve_bound(
     let (signal_handle, signal_watch) =
         watch_signals(&engine, wake.clone(), &socket_path, socket_identity)
             .inspect_err(|_| cleanup_owned_socket(&socket_path, socket_identity))?;
+    let overflow = Overflow::start(&engine, wake.clone())
+        .inspect_err(|_| cleanup_owned_socket(&socket_path, socket_identity))?;
     // A persistent accept error ends the loop like a shutdown, so the socket is still removed and
     // the answers in progress still drain; the error is returned afterwards. Before, it returned
     // at once, leaving the socket and cutting the answers off (expert circle C8).
@@ -1450,6 +1677,7 @@ fn serve_bound(
                 me,
                 (&active_connections, &control_connections),
                 &wake,
+                &overflow,
             ),
             Err(err) => {
                 if let Some(err) = fatal_accept_error(err) {
@@ -1461,6 +1689,8 @@ fn serve_bound(
         }
     }
     cleanup_owned_socket(location.path(), socket_identity);
+    // The connections beyond every slot that still wait are closed unanswered.
+    overflow.finish();
     // Closing the listener refuses the connections still queued in its backlog at once; before,
     // they waited out the drain. The start lock stays held until the drain is done.
     let start_lock = bound.close_listener();
@@ -2446,12 +2676,14 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        let overflow = Overflow::start(&engine, wake.clone()).expect("the overflow thread");
         admit(
             server,
             &engine,
             me.wrapping_add(1),
             (&active, &control),
             &wake,
+            &overflow,
         );
         let held = (
             active.load(Ordering::Acquire),
@@ -2480,7 +2712,7 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        admit(server, &engine, me, (&active, &control), &wake);
+        admit(server, &engine, me, (&active, &control), &wake, &overflow);
         assert_eq!(
             active.load(Ordering::Acquire),
             1,
@@ -2494,7 +2726,7 @@ mod tests {
         assert!(
             answer.contains("\"status\":\"ok\""),
             "the daemon's own user was not served: sent {sent:?}, read {read:?}, answer {answer:?}"
-        );
+        );        overflow.finish();
     }
 
     /// SECURITY.md (daemon): "The daemon is Unix-only and listens on a filesystem Unix-domain
@@ -4821,6 +5053,57 @@ mod ds_tests {
         assert_eq!(stop["result"]["stopping"], true, "{stop}");
         drop(held);
         assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// DS-V-H1 (lane DS, round 2): with every data and control slot held, N silent connections
+    /// beyond them, then a `daemon.shutdown`, also while further silent connections keep coming:
+    /// the stop is answered within 1 s for N = 12 and N = 64 alike (each overflow connection is
+    /// read by the overflow thread without blocking, none by the accept loop). Before, the accept
+    /// loop read each for its 250 ms: 3.07 s behind 12 (0.11.1 and the first round alike).
+    #[test]
+    fn a_stop_behind_silent_connections_beyond_every_slot_is_answered_within_a_second() {
+        for queued in [12, 64] {
+            let (_scratch, sock, server) = server(&format!("v-h1-{queued}"), Engine::new());
+            let connect = || UnixStream::connect(&sock).expect("a connection");
+            let held: Vec<UnixStream> = (0..MAX_CONNECTIONS + CONTROL_CONNECTIONS)
+                .map(|_| connect())
+                .collect();
+            let silent: Vec<UnixStream> = (0..queued).map(|_| connect()).collect();
+            let arriving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let arrivals = {
+                let (sock, arriving) = (sock.clone(), std::sync::Arc::clone(&arriving));
+                thread::spawn(move || {
+                    let mut more = Vec::new();
+                    while arriving.load(Ordering::Acquire) && more.len() < 400 {
+                        match UnixStream::connect(&sock) {
+                            Ok(stream) => more.push(stream),
+                            Err(_) => break,
+                        }
+                        thread::park_timeout(Duration::from_millis(5));
+                    }
+                    more.len()
+                })
+            };
+            thread::park_timeout(Duration::from_millis(50));
+            let started = crate::metrics::now();
+            let stop = asked(
+                &sock,
+                r#"{"id":9,"method":"daemon.shutdown"}"#,
+                BOUND,
+                "daemon.shutdown behind silent connections",
+            );
+            let took = started.elapsed();
+            arriving.store(false, Ordering::Release);
+            let arrived = joined(arrivals).expect("the arrivals ended");
+            assert_eq!(stop["result"]["stopping"], true, "{queued}: {stop}");
+            assert!(
+                took < Duration::from_secs(1),
+                "behind {queued} silent connections (and {arrived} arriving) the stop took {took:?}"
+            );
+            assert!(arrived > 0, "no connection arrived while the stop was pending");
+            drop((held, silent));
+            assert!(joined(server).is_ok(), "the daemon did not stop");
+        }
     }
 
     /// Stated limit L8a (lane DS, DS-6; KI-094): the account is the boundary, so a client of it
