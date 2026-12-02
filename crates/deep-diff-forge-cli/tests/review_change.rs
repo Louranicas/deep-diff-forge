@@ -2758,6 +2758,98 @@ fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes()
     }
 }
 
+/// Review of C2.8b, the closing ruling row 1 (Vesper M1, Astra A-M1, C28B-CL-1): the join bound is
+/// skipped only for a file the earlier reader accepted with the same name, decided on the file's
+/// original bytes; a form only this package reads keeps it in a short file too. Each member is a
+/// `.git` file of at most 4,096 bytes naming the submodule's Git directory, moved to `<sup>/<dir>`
+/// under the root: joined to 4,096 bytes it is refused (round 2 exempted it by its size, and
+/// answered the terminator forms where the base and round 1 refused: Vesper's two inputs among
+/// them); joined to 4,095 bytes it is answered as the acquisition answers it (a form this package
+/// reads). The forms: a final `\r`, `\r\n`, `\n\n`, `\n\r`; an ASCII space and a tab at the end;
+/// U+00A0, U+2003, U+3000, U+1680, U+2028 at the end; U+0085, DEL, U+0090, a tab and a `\r`
+/// inside; a byte that is not UTF-8 (Linux).
+#[test]
+fn a_form_only_this_package_reads_keeps_the_join_bound_in_a_short_file() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let outside = outside_with("short-form-outside", "SHORT_FORM_OUTSIDE_4158");
+    let outside_head = head_of(&outside.0);
+    let mut forms: Vec<(&str, Vec<u8>, &[u8])> = vec![
+        ("a final \\r", b"gd".to_vec(), b"\r"),
+        ("a final \\r\\n", b"gd".to_vec(), b"\r\n"),
+        ("two final \\n", b"gd".to_vec(), b"\n\n"),
+        ("a final \\n\\r", b"gd".to_vec(), b"\n\r"),
+        ("an ASCII space at the end", b"gd ".to_vec(), b"\n"),
+        ("a tab at the end", b"gd\t".to_vec(), b"\n"),
+        ("U+00A0 at the end", "gd\u{a0}".into(), b"\n"),
+        ("U+2003 at the end", "gd\u{2003}".into(), b"\n"),
+        ("U+3000 at the end", "gd\u{3000}".into(), b"\n"),
+        ("U+1680 at the end", "gd\u{1680}".into(), b"\n"),
+        ("U+2028 at the end", "gd\u{2028}".into(), b"\n"),
+        ("U+0085 inside", "g\u{85}d".into(), b"\n"),
+        ("DEL inside", b"g\x7fd".to_vec(), b"\n"),
+        ("U+0090 inside", "g\u{90}d".into(), b"\n"),
+        ("a tab inside", b"g\td".to_vec(), b"\n"),
+        ("a \\r inside", b"g\rd".to_vec(), b"\n"),
+    ];
+    // (a name that is not UTF-8: Linux keeps its bytes; macOS file systems refuse such a name)
+    if cfg!(target_os = "linux") {
+        forms.push(("a byte that is not UTF-8", b"gd\xff".to_vec(), b"\n"));
+    }
+    for (n, (form, dir, tail)) in forms.into_iter().enumerate() {
+        for joined in [4096, 4095] {
+            let sup = two_commits(&format!("short-form-{n}-{joined}"));
+            let sub = embedded_at(&sup.0, "m");
+            std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+            git(&sub, &["commit", "-qam", "m2"]);
+            std::fs::rename(
+                sub.join(".git"),
+                sup.0.join(std::ffi::OsStr::from_bytes(&dir)),
+            )
+            .unwrap();
+            // `../`, one more `/` for an odd count, `./` as needed, then the directory's name
+            let want = joined - sub.as_os_str().len() - 1;
+            let mut name = b"../".to_vec();
+            if (want - name.len() - dir.len()) % 2 == 1 {
+                name.push(b'/');
+            }
+            while name.len() + dir.len() < want {
+                name.extend_from_slice(b"./");
+            }
+            name.extend_from_slice(&dir);
+            assert_eq!(name.len(), want, "{form}");
+            let text = [b"gitdir: ".as_slice(), &name, tail].concat();
+            assert!(
+                text.len() <= 4096,
+                "{form}: the file is {} bytes",
+                text.len()
+            );
+            std::fs::write(sub.join(".git"), &text).unwrap();
+            let what = format!(
+                "C2.8b closing, {form}, a file of {} bytes joined to {joined}",
+                text.len()
+            );
+            if joined == 4096 {
+                let error = ask_within(&sup.0, &sup.0, "working_tree")
+                    .unwrap_or_else(|| panic!("{what}: no answer within 60 s"))
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: a working-tree read was answered"));
+                assert_eq!(
+                    (error.code, error.message.as_str()),
+                    (INVALID_PARAMS, submodule_refusal(&sup.0).as_str()),
+                    "{what}"
+                );
+            } else {
+                answered_as_the_acquisition(
+                    &sup.0,
+                    &what,
+                    "src/lib.rs",
+                    (&outside_head, "SHORT_FORM_OUTSIDE_4158"),
+                );
+            }
+        }
+    }
+}
+
 /// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a pack hard linked from
 /// outside the root is read (a file under the root is in scope by its name there: threat table
 /// L2c). The marker's commit is in the inside repository only through that pack.
