@@ -14,6 +14,7 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
@@ -68,6 +69,7 @@ fn run(
     argv: &[String],
     (cwd, input): (&Path, &[u8]),
     gate: Option<&GateLaunch<'_>>,
+    provider_env: &[(OsString, OsString)],
 ) -> Result<Execution> {
     let repository = Path::new(&manifest.request.repository);
     let jobdir = storage::job_dir(directory, job)?;
@@ -102,7 +104,7 @@ fn run(
         .open(&stderr)?;
     let (launched, name) = launch_argv(manifest, &jobdir, job, argv, gate)?;
     let start = Instant::now();
-    let supervised = match job_command(&launched[0], gate.is_some(), &stderr)? {
+    let supervised = match job_command(&launched[0], gate.is_some(), provider_env, &stderr)? {
         Some(mut command) => {
             command
                 .args(&launched[1..])
@@ -165,8 +167,10 @@ fn run(
     Ok(receipt)
 }
 /// The command a job starts. A gate's runtime was resolved to an absolute path by the sandbox; a
-/// provider's program is looked up here, in absolute PATH entries only (KI-023). `None`, said in
-/// the job's stderr, when the provider's program is not found.
+/// provider's program is looked up here, in absolute PATH entries only (KI-023), and it gets the
+/// allow-listed environment only (KI-022); a gate's runtime keeps the controller's environment,
+/// and the container gets none of it (see `sandbox`). `None`, said in the job's stderr, when the
+/// provider's program is not found.
 #[expect(
     clippy::disallowed_methods,
     reason = "the council execution door: names the program a job starts"
@@ -174,13 +178,16 @@ fn run(
 fn job_command(
     program: &str,
     gate: bool,
+    provider_env: &[(OsString, OsString)],
     stderr: &Path,
 ) -> Result<Option<Command>> {
     if gate {
         return Ok(Some(Command::new(program)));
     }
     if let Some(path) = crate::program(program) {
-        return Ok(Some(Command::new(path)));
+        let mut command = Command::new(path);
+        command.env_clear().envs(provider_env.iter().cloned());
+        return Ok(Some(command));
     }
     let mut log = OpenOptions::new().append(true).open(stderr)?;
     writeln!(
@@ -374,6 +381,7 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
     let job = format!("review-{}-{}", reviewer.id, round.label());
     let candidate = storage::job_dir(directory, &job)?.join("candidate.json");
     let argv = provider_argv(directory, reviewer, &candidate)?;
+    let environment = provider_environment()?;
     let _lock = admit(directory, &manifest)?;
     let mut receipt = run(
         directory,
@@ -382,6 +390,13 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
         &argv,
         (&directory.join("workspace"), text.as_bytes()),
         None,
+        &environment,
+    )?;
+    record_provider(
+        &storage::job_dir(directory, &job)?,
+        &argv[0],
+        &directory.join("workspace"),
+        &environment,
     )?;
     if receipt.outcome != Outcome::Passed {
         return Ok(receipt);
@@ -421,6 +436,170 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
         },
     )?;
     Ok(receipt)
+}
+/// Variables a provider is started with, by exact name (KI-022): what a command-line program needs
+/// to find its home, configuration, locale and temporary directory, and the proxy variables, which
+/// are passed only because a provider reaches its model over the network. `PATH` keeps only its
+/// absolute entries.
+const PROVIDER_ENV: [&str; 26] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_COLLATE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_MONETARY",
+    "TZ",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+];
+/// The only prefix rules: each provider's own variables.
+const PROVIDER_ENV_PREFIXES: [&str; 4] = ["CODEX_", "OPENAI_", "ANTHROPIC_", "CLAUDE_"];
+/// The operator's closed list of further exact names a provider gets (comma or space separated).
+pub(crate) const PROVIDER_ENV_VARIABLE: &str = "DDF_COUNCIL_PROVIDER_ENV";
+/// The job record of what a provider was started with.
+const PROVIDER_RECORD: &str = "provider-environment.json";
+fn provider_passes(name: &str, operator: &[String]) -> bool {
+    PROVIDER_ENV.contains(&name)
+        || PROVIDER_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+        || operator.iter().any(|extra| extra == name)
+}
+/// The operator's names from [`PROVIDER_ENV_VARIABLE`], each an exact variable name; refused with
+/// words otherwise (at `prepare` and before every review).
+pub(crate) fn operator_provider_names(value: Option<&std::ffi::OsStr>) -> Result<Vec<String>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let value = value
+        .to_str()
+        .ok_or_else(|| ReviewFailure(format!("{PROVIDER_ENV_VARIABLE} is not UTF-8")))?;
+    value
+        .split([',', ' ', '\t', '\n'])
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if sandbox::variable_name(name) {
+                Ok(name.to_owned())
+            } else {
+                Err(ReviewFailure(format!(
+                    "{PROVIDER_ENV_VARIABLE} holds {}, which is not a variable name (a letter or _, then letters, digits or _; exact names only, no patterns)",
+                    deep_diff_forge_core::display_safe(name)
+                )))
+            }
+        })
+        .collect()
+}
+/// The environment a provider is started with: the controller's variables that pass
+/// [`provider_passes`], `PATH` cut to its absolute entries; nothing else (KI-022).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the provider-environment door: reads the operator's list and the controller's environment"
+)]
+pub(crate) fn provider_environment() -> Result<Vec<(OsString, OsString)>> {
+    let operator = operator_provider_names(std::env::var_os(PROVIDER_ENV_VARIABLE).as_deref())?;
+    Ok(std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let name = key.to_str()?;
+            if !provider_passes(name, &operator) {
+                return None;
+            }
+            if name == "PATH" {
+                let absolute = std::env::split_paths(&value).filter(|dir| dir.is_absolute());
+                return Some((key, std::env::join_paths(absolute).ok()?));
+            }
+            Some((key, value))
+        })
+        .collect())
+}
+/// Record, beside the job, the names a provider was started with (never a value) and what its
+/// `--version` printed under the same environment, within ten seconds and 4 KiB.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the provider door: runs the provider's `--version` under a deadline"
+)]
+fn record_provider(
+    jobdir: &Path,
+    name: &str,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+) -> Result<()> {
+    use deep_diff_forge_core::process::{Limits, run_bounded};
+    let mut names = environment
+        .iter()
+        .map(|(key, _)| key.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    let (version, status) = match crate::program(name) {
+        None => (None, "not found in an absolute PATH entry".to_owned()),
+        Some(program) => {
+            let mut command = Command::new(program);
+            command
+                .arg("--version")
+                .current_dir(cwd)
+                .env_clear()
+                .envs(environment.iter().cloned());
+            let limits = Limits {
+                time: Duration::from_secs(10),
+                stdout_bytes: 4096,
+                stderr_bytes: 4096,
+            };
+            match run_bounded(&mut command, b"", limits) {
+                Ok(done) => (
+                    Some(deep_diff_forge_core::display_safe_bounded(
+                        String::from_utf8_lossy(&done.stdout).trim(),
+                        256,
+                    )),
+                    done.status
+                        .code()
+                        .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit {c}")),
+                ),
+                Err(stopped) => (None, stopped.to_string()),
+            }
+        }
+    };
+    storage::write_json(
+        &jobdir.join(PROVIDER_RECORD),
+        &serde_json::json!({
+            "environment_names": names,
+            "operator_names_variable": PROVIDER_ENV_VARIABLE,
+            "cli_version": version,
+            "cli_version_status": status,
+        }),
+    )
+}
+/// For a provider that did not pass: the names it was started with and how to add one, read from
+/// the job's record (a provider that authenticates through `AWS_*` or `GOOGLE_*` needs them named).
+pub(crate) fn provider_remedy(directory: &Path, job: &str) -> Option<String> {
+    let record: serde_json::Value = storage::read_json(
+        &storage::job_dir(directory, job).ok()?.join(PROVIDER_RECORD),
+        storage::REPORT_CAP,
+    )
+    .ok()?;
+    let names = record["environment_names"]
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "the provider ran with only these environment variables: {}; a provider that needs another (its authentication through AWS_* or GOOGLE_*, for example) gets it when its exact name is listed in {PROVIDER_ENV_VARIABLE}",
+        deep_diff_forge_core::display_safe(&names)
+    ))
 }
 fn provider_report(
     directory: &Path,
@@ -860,6 +1039,7 @@ fn vendored_dependencies(
             &argv,
             (&jobdir, b""),
             Some(&launch),
+            &[],
         )?;
         let mut outcome = receipt.outcome;
         if outcome == Outcome::Passed {
@@ -1007,6 +1187,7 @@ fn refuse_hidden_exemptions(
             &argv,
             (&jobdir, b""),
             Some(launch),
+            &[],
         )?;
         let (removed, verdict) = oracle_verdict(&jobdir);
         // A pass needs no hidden functions, or a reproducible comparison whose positive control saw
@@ -1210,6 +1391,7 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
             argv,
             (&jobdir, b""),
             Some(&launch),
+            &[],
         )?;
         let witness_sha256 = qualify_gate(directory, &job, gate, &mut receipt)?;
         storage::write_json(

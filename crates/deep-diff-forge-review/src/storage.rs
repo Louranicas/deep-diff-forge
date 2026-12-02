@@ -663,6 +663,7 @@ fn mountable_run_path(directory: &Path) -> Result<()> {
 /// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs.
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
     validate_request(&request)?;
+    crate::execution::provider_environment()?; // the operator's names (KI-022), before any run
     let repository = fs::canonicalize(&request.repository)?;
     require(repository.is_dir(), "repository must be a directory")?;
     request.repository = repository.display().to_string();

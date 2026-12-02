@@ -99,6 +99,9 @@ impl Fixture {
             .arg("council")
             .args(args)
             .env("DDF_FAKE_MODE", mode)
+            // Providers get an allow-listed environment only; the fake's mode is named by the
+            // operator's list, as any further variable a provider needs is (KI-022).
+            .env("DDF_COUNCIL_PROVIDER_ENV", "DDF_FAKE_MODE")
             .env("CARGO_TARGET_DIR", self.root.join("normal-target"))
             .env("DDF_COUNCIL_PODMAN", self.bin.join("podman"))
             .env("DDF_COUNCIL_GATE_IMAGE", "fake-gate")
@@ -243,6 +246,9 @@ impl Fixture {
 }
 const FAKE: &str = r"#!/usr/bin/python3
 import sys,json,os,time
+here=os.path.dirname(os.path.abspath(sys.argv[0]))
+if sys.argv[1:]==['--version']:print('fake-provider 9.9.9');sys.exit(0)
+with open(os.path.join(here,'env-'+os.path.basename(sys.argv[0])+'.json'),'w') as seen:json.dump(dict(os.environ),seen)
 prompt=sys.stdin.read()
 parts=prompt.splitlines()[0].split()
 reviewer=parts[3];run=parts[6].rstrip('.');phase=parts[8].rstrip('.')
@@ -2827,6 +2833,139 @@ fn a_relative_path_entry_is_never_searched() {
         String::from_utf8_lossy(&relative.stderr)
     );
     assert!(!marker.exists());
+}
+
+/// KI-022: a provider starts with the allow-listed environment only: the built-in names and
+/// prefixes, the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
+/// secret-shaped variable of the controller. The job records the names (no value) and the CLI's
+/// version; a provider that fails is told which names it had and how to add one.
+#[test]
+fn a_provider_gets_only_the_allow_listed_environment() {
+    let f = Fixture::new();
+    f.prepare();
+    let canaries = [
+        ("UNRELATED_HOST_VAR", "cn022-unrelated-canary"),
+        ("GITHUB_TOKEN", "ghp_cn022canaryNOTASECRET0000000000000"),
+        ("AWS_SECRET_ACCESS_KEY", "cn022-aws-canary-not-a-secret"),
+    ];
+    let review = f
+        .command(
+            &[
+                "review",
+                f.run.to_str().unwrap(),
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            "normal",
+        )
+        .envs(canaries)
+        .env(
+            "DDF_COUNCIL_PROVIDER_ENV",
+            "DDF_FAKE_MODE, DDF_CN_OPERATOR_NAME",
+        )
+        .env("DDF_CN_OPERATOR_NAME", "operator-control")
+        .env("HTTPS_PROXY", "http://proxy.invalid:1")
+        .env("OPENAI_API_KEY", "cn022-provider-prefix-control")
+        .env(
+            "PATH",
+            format!(
+                "relative-dir:{}:{}",
+                f.bin.display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    let seen: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read(f.bin.join("env-codex.json")).unwrap()).unwrap();
+    for (name, _) in canaries {
+        assert!(
+            !seen.contains_key(name),
+            "{name} reached the provider: {seen:?}"
+        );
+    }
+    for name in [
+        "DDF_COUNCIL_GATE_IMAGE",
+        "DDF_COUNCIL_PROVIDER_ENV",
+        "CARGO_TARGET_DIR",
+    ] {
+        assert!(!seen.contains_key(name), "{name} reached the provider");
+    }
+    assert_eq!(seen["DDF_CN_OPERATOR_NAME"], "operator-control");
+    assert_eq!(seen["OPENAI_API_KEY"], "cn022-provider-prefix-control");
+    assert_eq!(seen["HTTPS_PROXY"], "http://proxy.invalid:1");
+    assert!(seen.contains_key("HOME"));
+    let path = seen["PATH"].as_str().unwrap();
+    assert!(path.split(':').all(|d| d.starts_with('/')), "{path}");
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            f.run
+                .join("jobs/review-correctness-codex-independent/provider-environment.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Python may coerce a C locale by setting LC_CTYPE itself (PEP 538): not a passed name.
+    let recorded = record["environment_names"].as_array().unwrap();
+    let mut names = seen
+        .keys()
+        .filter(|k| *k != "LC_CTYPE" || recorded.iter().any(|r| r == "LC_CTYPE"))
+        .cloned()
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(record["environment_names"], serde_json::json!(names));
+    assert!(
+        !record.to_string().contains("operator-control"),
+        "a value was recorded"
+    );
+    assert_eq!(record["cli_version"], "fake-provider 9.9.9");
+    assert_eq!(record["cli_version_status"], "exit 0");
+    // A failing provider is told the names it had and the way to add one.
+    let failed = f.review("security-claude", "independent", "malformed");
+    assert_eq!(failed.status.code(), Some(7));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("the provider ran with only these environment variables:")
+            && stderr.contains("HOME")
+            && stderr.contains("DDF_COUNCIL_PROVIDER_ENV"),
+        "{stderr}"
+    );
+}
+
+/// KI-022: the operator's list holds exact variable names only; a pattern or another word is
+/// refused at `prepare` with words, before any run exists.
+#[test]
+fn a_provider_environment_name_that_is_not_a_variable_name_is_refused_at_prepare() {
+    for bad in ["AWS_*", "GOOGLE_APPLICATION-CREDENTIALS", "1X"] {
+        let f = Fixture::new();
+        let result = f
+            .command(
+                &[
+                    "prepare",
+                    f.request.to_str().unwrap(),
+                    f.run.to_str().unwrap(),
+                ],
+                "normal",
+            )
+            .env("DDF_COUNCIL_PROVIDER_ENV", format!("DDF_FAKE_MODE {bad}"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{bad}: {stderr}");
+        assert!(
+            stderr.contains("DDF_COUNCIL_PROVIDER_ENV holds")
+                && stderr.contains("not a variable name"),
+            "{stderr}"
+        );
+        assert!(!f.run.exists(), "{bad}");
+    }
 }
 
 /// KI-087: a run directory whose path holds `:` or `,` is refused at `prepare`, before anything
