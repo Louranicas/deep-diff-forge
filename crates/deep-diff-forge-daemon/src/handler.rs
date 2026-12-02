@@ -648,12 +648,18 @@ pub fn dispatch(request: &Request, engine: &Engine) -> Result<Value, RpcError> {
             // Versions are additive, so any version up to ours is served, and the answer lists the
             // methods that version has. A newer one, or a non-integer, is refused rather than
             // silently answered in another dialect.
+            // `null` names no protocol: refused as before, never read as "the newest" (the one
+            // optional param whose `null` is not its absence).
             let speaks = match request.params.get("protocol") {
                 None => PROTOCOL_VERSION,
-                Some(Value::Number(n))
-                    if n.as_u64().is_some_and(|n| n <= u64::from(PROTOCOL_VERSION)) =>
+                Some(value)
+                    if whole_number(value)
+                        .is_some_and(|n| n.is_ok_and(|n| n <= u64::from(PROTOCOL_VERSION))) =>
                 {
-                    u32::try_from(n.as_u64().unwrap_or_default()).unwrap_or(PROTOCOL_VERSION)
+                    whole_number(value)
+                        .and_then(Result::ok)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(PROTOCOL_VERSION)
                 }
                 Some(other) => {
                     return Err(RpcError::new(
@@ -697,13 +703,13 @@ pub fn dispatch(request: &Request, engine: &Engine) -> Result<Value, RpcError> {
         "diff.compute" => review_document(&sealed(request, wording)?),
         "diff.rank" => Ok(rank_document(&sealed(request, wording)?)),
         "diff.diagnostics" => {
-            let page = page_param(&request.params)?;
+            let page = page_param(&request.params, crate::pages::MIN_PAGE_BYTES)?;
             crate::pages::page(&sealed(request, wording)?, &page)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))
         }
         "review.change" => review_change(&request.params, &engine.allowed_repos, wording),
         "review.outline" => {
-            let page = page_param(&request.params)?;
+            let page = page_param(&request.params, crate::views::MIN_MAX_BYTES)?;
             crate::views::outline(&sealed(request, wording)?, &page).map_err(|e| view_error(&e))
         }
         "review.hunks" => review_hunks(request, wording),
@@ -809,7 +815,7 @@ fn sealed(
 /// `review.hunks`: the chosen hunks of the sealed patch, one page.
 fn review_hunks(request: &Request, wording: Wording) -> Result<Value, RpcError> {
     let selection = selection_param(&request.params)?;
-    let page = page_param(&request.params)?;
+    let page = page_param(&request.params, crate::views::MIN_MAX_BYTES)?;
     crate::views::hunks(&sealed(request, wording)?, &selection, &page).map_err(|e| view_error(&e))
 }
 
@@ -866,7 +872,7 @@ fn findings_verify(request: &Request, wording: Wording) -> Result<Value, RpcErro
 }
 
 fn bool_param(params: &Value, key: &str) -> Result<bool, RpcError> {
-    match params.get(key) {
+    match optional_param(params, key) {
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(RpcError::invalid_params(format!(
@@ -949,15 +955,22 @@ fn review_change(
     wording: Wording,
 ) -> Result<Value, RpcError> {
     let (review, acquisition) = acquire_change(params, allowed, wording)?;
-    let mut answer = match params
-        .get("view")
-        .and_then(Value::as_str)
-        .unwrap_or("outline")
-    {
-        "outline" => {
-            crate::views::outline(&review, &page_param(params)?).map_err(|e| view_error(&e))?
+    // Absent (or `null`) is the outline; a value that is not a string is refused, never read as
+    // the outline (register KI-283).
+    let view = match optional_param(params, "view") {
+        None => "outline",
+        Some(Value::String(view)) => view.as_str(),
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "view must be outline, hunks, review or rank, not {}",
+                deep_diff_forge_core::display_safe_bounded(&other.to_string(), ECHO_BYTES)
+            )));
         }
-        "hunks" => crate::views::hunks(&review, &selection_param(params)?, &page_param(params)?)
+    };
+    let page = || page_param(params, crate::views::MIN_MAX_BYTES);
+    let mut answer = match view {
+        "outline" => crate::views::outline(&review, &page()?).map_err(|e| view_error(&e))?,
+        "hunks" => crate::views::hunks(&review, &selection_param(params)?, &page()?)
             .map_err(|e| view_error(&e))?,
         "review" => review_document(&review)?,
         "rank" => rank_document(&review),
@@ -1294,19 +1307,66 @@ fn view_error(error: &crate::views::ViewError) -> RpcError {
     RpcError::invalid_params(error.to_string())
 }
 
-/// `max_bytes` and `cursor` for a view; absent means the default budget and the first page.
-fn page_param(params: &Value) -> Result<crate::views::Page, RpcError> {
-    let max_bytes = match params.get("max_bytes") {
-        None => crate::views::DEFAULT_MAX_BYTES,
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| {
-                RpcError::invalid_params("param 'max_bytes' must be a non-negative integer")
-            })?,
+/// An optional param: `None` when it is absent or `null`, alike for every optional param of every
+/// method and of MCP's tools (register KI-282: `cursor: null` was absent, `max_bytes: null` and
+/// `view: null` were not).
+#[must_use]
+pub fn optional_param<'a>(params: &'a Value, key: &str) -> Option<&'a Value> {
+    params.get(key).filter(|value| !value.is_null())
+}
+
+/// A JSON number that is a whole number, as a schema's `integer` reads it: `4096` and `4096.0`
+/// alike (register KI-282: `4096.0` was refused as "must be an integer"). `Some(Ok(n))` when it
+/// fits a `u64`; `Some(Err(text))`, its decimal text, when it does not (below zero, or 2^64 and
+/// above, which a JSON reader holds as a float); `None` for anything else (a fraction, a string).
+#[must_use]
+pub fn whole_number(value: &Value) -> Option<Result<u64, String>> {
+    let Value::Number(number) = value else {
+        return None;
     };
-    let cursor = match params.get("cursor") {
-        None | Some(Value::Null) => None,
+    if let Some(n) = number.as_u64() {
+        return Some(Ok(n));
+    }
+    if let Some(n) = number.as_i64() {
+        return Some(Err(n.to_string()));
+    }
+    let float = number
+        .as_f64()
+        .filter(|f| f.is_finite() && f.fract() == 0.0)?;
+    if float == 0.0 {
+        return Some(Ok(0));
+    }
+    let text = format!("{float:.0}");
+    Some(text.parse::<u64>().map_err(|_| text))
+}
+
+/// `max_bytes` and `cursor` for a view or a diagnostics page; absent (or `null`) means the default
+/// budget and the first page. A whole number outside the method's range, from `least` to
+/// [`crate::views::MAX_MAX_BYTES`], is refused in the words the pager uses for one, whatever its
+/// size (`max_bytes 18446744073709551616 is outside 1024..=16777216`; it was "must be a
+/// non-negative integer" above 2^64 - 1 and below 0); a value that is not a whole number keeps
+/// the released words.
+fn page_param(params: &Value, least: usize) -> Result<crate::views::Page, RpcError> {
+    let outside = |text: &str| {
+        RpcError::invalid_params(format!(
+            "max_bytes {text} is outside {least}..={}",
+            crate::views::MAX_MAX_BYTES
+        ))
+    };
+    let max_bytes = match optional_param(params, "max_bytes") {
+        None => crate::views::DEFAULT_MAX_BYTES,
+        Some(value) => match whole_number(value) {
+            Some(Ok(n)) => usize::try_from(n).map_err(|_| outside(&n.to_string()))?,
+            Some(Err(text)) => return Err(outside(&text)),
+            None => {
+                return Err(RpcError::invalid_params(
+                    "param 'max_bytes' must be a non-negative integer",
+                ));
+            }
+        },
+    };
+    let cursor = match optional_param(params, "cursor") {
+        None => None,
         Some(Value::String(cursor)) => Some(cursor.clone()),
         Some(_) => return Err(RpcError::invalid_params("param 'cursor' must be a string")),
     };
@@ -1316,7 +1376,7 @@ fn page_param(params: &Value) -> Result<crate::views::Page, RpcError> {
 /// `addresses` or `paths` (not both) for `review.hunks`; neither means every hunk.
 fn selection_param(params: &Value) -> Result<crate::views::Selection, RpcError> {
     let list = |key: &str| -> Result<Option<Vec<String>>, RpcError> {
-        match params.get(key) {
+        match optional_param(params, key) {
             None => Ok(None),
             Some(Value::Array(items)) => items
                 .iter()
@@ -2477,5 +2537,165 @@ mod tests {
                 .code,
             crate::protocol::INVALID_PARAMS
         );
+    }
+
+    /// One request's answer: its result, or its error's code and message.
+    fn answer(engine: &Engine, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        call(&request.to_string(), engine).map_err(|e| (e.code, e.message))
+    }
+
+    /// Register KI-282: a param is read as its schema declares it, on every method alike. A whole
+    /// number is an integer whatever its JSON form (`4096`, `4096.0`, `4.096e3`); `null` is an
+    /// absent optional param (`max_bytes`, `cursor`, `addresses`, `paths`, `require_files`,
+    /// `require_hunks`; not `protocol`, whose `null` names no protocol and stays refused); a
+    /// whole number outside a budget's range is refused as
+    /// outside it, below zero and from 2^64 up included; a fraction or a string keeps the
+    /// released words. Before, `4096.0` and `max_bytes: null` were refused while `cursor: null`
+    /// was absent, and 2^64 was "must be a non-negative integer".
+    #[test]
+    fn params_are_read_as_their_schema_says() {
+        use crate::protocol::INVALID_PARAMS;
+        let e = Engine::new();
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let with = |member: &str, value: Value| {
+            let mut params = json!({"patch": patch});
+            params[member] = value;
+            params
+        };
+        for method in ["review.outline", "review.hunks", "diff.diagnostics"] {
+            let plain = answer(&e, method, &with("max_bytes", json!(8192))).unwrap();
+            for same in [json!(8192.0), json!(8.192e3)] {
+                assert_eq!(
+                    answer(&e, method, &with("max_bytes", same.clone())),
+                    Ok(plain.clone()),
+                    "{method} {same}"
+                );
+            }
+            let absent = answer(&e, method, &json!({"patch": patch})).unwrap();
+            for member in ["max_bytes", "cursor", "require_files", "require_hunks"] {
+                assert_eq!(
+                    answer(&e, method, &with(member, Value::Null)),
+                    Ok(absent.clone()),
+                    "{method} {member}: null"
+                );
+            }
+            let least = if method == "diff.diagnostics" {
+                4096
+            } else {
+                1024
+            };
+            let outside = |text: &str| {
+                Err((
+                    INVALID_PARAMS,
+                    format!("max_bytes {text} is outside {least}..=16777216"),
+                ))
+            };
+            for (value, text) in [
+                (json!(least - 1), (least - 1).to_string()),
+                (json!(-1), "-1".to_owned()),
+                (json!(-1.0), "-1".to_owned()),
+                (json!(16_777_217.0), "16777217".to_owned()),
+                (
+                    json!(1.844_674_407_370_955_2e19),
+                    "18446744073709551616".to_owned(),
+                ),
+                (json!(u64::MAX), u64::MAX.to_string()),
+            ] {
+                assert_eq!(
+                    answer(&e, method, &with("max_bytes", value.clone())),
+                    outside(&text),
+                    "{method} {value}"
+                );
+            }
+            for value in [json!(4096.5), json!("4096"), json!(true), json!([4096])] {
+                assert_eq!(
+                    answer(&e, method, &with("max_bytes", value.clone())),
+                    Err((
+                        INVALID_PARAMS,
+                        "param 'max_bytes' must be a non-negative integer".to_owned()
+                    )),
+                    "{method} {value}"
+                );
+            }
+        }
+        let all = answer(&e, "review.hunks", &json!({"patch": patch})).unwrap();
+        for member in ["addresses", "paths"] {
+            assert_eq!(
+                answer(&e, "review.hunks", &with(member, Value::Null)),
+                Ok(all.clone()),
+                "{member}: null"
+            );
+        }
+        let protocol = |value: Value| {
+            answer(&e, "engine.initialize", &json!({"protocol": value}))
+                .map(|r| r["protocol"].clone())
+        };
+        assert_eq!(protocol(json!(2.0)), Ok(json!(2)));
+        assert_eq!(
+            protocol(Value::Null),
+            Err((
+                PROTOCOL_UNSUPPORTED,
+                format!(
+                    "protocol null is not supported; this daemon speaks 0 to {PROTOCOL_VERSION}"
+                )
+            ))
+        );
+        assert_eq!(
+            protocol(json!(2.5)),
+            Err((
+                PROTOCOL_UNSUPPORTED,
+                format!(
+                    "protocol 2.5 is not supported; this daemon speaks 0 to {PROTOCOL_VERSION}"
+                )
+            ))
+        );
+    }
+
+    /// Register KI-283: `review.change`'s `view` is a string; absent or `null` is the outline,
+    /// and anything else is refused, never read as the outline (`5` and `[]` were).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn a_view_that_is_not_a_string_is_refused() {
+        use crate::protocol::INVALID_PARAMS;
+        let scratch = deep_diff_forge_testkit::Scratch::new("change-view");
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        std::fs::write(root.join("a.rs"), "fn b() {}\n").unwrap();
+        let roots = [root.clone()];
+        let change = |view: Option<Value>| {
+            let mut params = json!({"repo": root.to_str().unwrap(), "selection": "working_tree"});
+            if let Some(view) = view {
+                params["view"] = view;
+            }
+            review_change(&params, &roots, Wording::Released).map_err(|e| (e.code, e.message))
+        };
+        let outline = change(None).unwrap();
+        assert_eq!(outline["schema"], "deep-diff-forge.review-outline.v0");
+        assert_eq!(change(Some(Value::Null)), Ok(outline.clone()));
+        assert_eq!(change(Some(json!("outline"))), Ok(outline));
+        for (view, shown) in [(json!(5), "5"), (json!([]), "[]"), (json!(true), "true")] {
+            assert_eq!(
+                change(Some(view)),
+                Err((
+                    INVALID_PARAMS,
+                    format!("view must be outline, hunks, review or rank, not {shown}")
+                ))
+            );
+        }
     }
 }

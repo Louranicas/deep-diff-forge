@@ -618,6 +618,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   dot-separated fields`, word for word as before. The `protocol_compat` replay of the published
   0.10.0 transcript names the two cursors it records as changed (each checked to keep its patch
   part and its positions) and holds that the tree refuses both as another engine's.
+- **Parameters are read as their schema says** (registers KI-282 and KI-283), on the daemon,
+  `rpc` and MCP alike, through one reading of an optional parameter and one of a whole number.
+  **Changed behaviour, accepted where 0.11.1 refused:** a whole number written with a fraction
+  part of zero is an `integer` (`max_bytes: 4096.0`, MCP `code: 7.0`, `protocol: 2.0`; 0.11.1:
+  "param 'max_bytes' must be a non-negative integer", "max_bytes must be an integer from 2048 to
+  33554432", "code must be an integer"); `null` for an optional parameter is the parameter absent
+  for every one alike (`max_bytes`, `require_files`, `require_hunks`, `addresses`, `paths`,
+  `include_untracked`, `view`, and MCP's `detail`, `paths`, `family`, `view`; 0.11.1 refused all
+  but `cursor`, whose `null` was already absent). `engine.initialize`'s `protocol: null` stays
+  refused: it names no protocol, and is not read as the newest. **Reported differently:** a `max_bytes` that is a
+  whole number below zero or from 2^64 up is refused as outside the range, `max_bytes -1 is
+  outside 1024..=16777216`, as every other out-of-range one is (0.11.1: "must be a non-negative
+  integer"); MCP's `explain_exit_code` names a `code` from 2^63 up as not documented rather than
+  "code must be an integer". **Refused where 0.11.1 answered:** `review.change` with a `view`
+  that is present and not a string (`5`, `[]`, `true`) is error -32602, `view must be outline,
+  hunks, review or rank, not 5`; 0.11.1 answered the outline. No request of the published 0.10.0
+  transcript changes its answer.
 
 ## [0.11.1] - 2026-11-30
 

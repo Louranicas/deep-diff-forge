@@ -16,7 +16,7 @@ use deep_diff_forge_daemon::pages::{self, MIN_PAGE_BYTES, PageError, escape_hidd
 use deep_diff_forge_daemon::views::{MAX_MAX_BYTES, Page};
 use deep_diff_forge_daemon::{
     Engine, INPUT_CONTRACT_REFUSED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-    PATCH_PARSE_FAILED, Request, RpcError, bounded_message, dispatch,
+    PATCH_PARSE_FAILED, Request, RpcError, bounded_message, dispatch, whole_number,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -610,8 +610,10 @@ fn call_tool(mut params: Value, allowed: &[std::path::PathBuf]) -> Result<Value,
     }
     // An argument the schema limits to an enum takes only those values: `review_change` with
     // `view: "review"` returned 6.4 MB past its budget (bug hunt 2026-10-28, H2-03).
+    // `null` is an absent argument, as for every optional argument (register KI-282).
     for (key, value) in &arguments {
         if let Some(allowed) = spec["inputSchema"]["properties"][key.as_str()]["enum"].as_array()
+            && !value.is_null()
             && !allowed.contains(value)
         {
             return Ok(tool_error(&format!(
@@ -747,9 +749,9 @@ fn page_arguments(
     arguments: &Map<String, Value>,
     what: &str,
 ) -> Result<(usize, Option<String>), Value> {
-    let max_bytes = match arguments.get("max_bytes") {
+    let max_bytes = match arguments.get("max_bytes").filter(|value| !value.is_null()) {
         None => MCP_DEFAULT_BYTES,
-        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+        Some(value) => match integer_bytes(value) {
             Some(n) if (MCP_DIAGNOSTICS_MIN_BYTES..=MCP_MAX_BYTES).contains(&n) => n,
             _ => {
                 return Err(tool_error(&format!(
@@ -758,8 +760,8 @@ fn page_arguments(
             }
         },
     };
-    let cursor = match arguments.get("cursor") {
-        None | Some(Value::Null) => None,
+    let cursor = match arguments.get("cursor").filter(|value| !value.is_null()) {
+        None => None,
         Some(Value::String(cursor)) => Some(cursor.clone()),
         Some(_) => return Err(tool_error("cursor must be a string")),
     };
@@ -774,7 +776,7 @@ fn diagnose_tool(arguments: &Map<String, Value>) -> Result<Value, Value> {
     let Some(Value::String(patch)) = arguments.get("patch") else {
         return Err(tool_error("patch must be a string"));
     };
-    let flag = |key: &str| match arguments.get(key) {
+    let flag = |key: &str| match arguments.get(key).filter(|value| !value.is_null()) {
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(tool_error(&format!("{key} must be a boolean"))),
@@ -889,6 +891,14 @@ fn fit_page(
     }
 }
 
+/// A `max_bytes` argument as a number of bytes: a whole number (`4096` or `4096.0`, as the
+/// schema's `integer` reads it) that fits a `usize`; `None` for anything else.
+fn integer_bytes(value: &Value) -> Option<usize> {
+    whole_number(value)
+        .and_then(Result::ok)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
 /// The default budget of one view answer, both copies counted: about 8k tokens.
 pub const MCP_DEFAULT_BYTES: usize = 32 * 1024;
 const MCP_MIN_BYTES: usize = 2 * deep_diff_forge_daemon::views::MIN_MAX_BYTES;
@@ -902,9 +912,9 @@ fn view_tool(
     arguments: &Map<String, Value>,
     allowed: &[std::path::PathBuf],
 ) -> Value {
-    let max_bytes = match arguments.get("max_bytes") {
+    let max_bytes = match arguments.get("max_bytes").filter(|value| !value.is_null()) {
         None => MCP_DEFAULT_BYTES,
-        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+        Some(value) => match integer_bytes(value) {
             Some(n) if (MCP_MIN_BYTES..=MCP_MAX_BYTES).contains(&n) => n,
             _ => {
                 return tool_error(&format!(
@@ -938,13 +948,13 @@ fn review_tool(arguments: Map<String, Value>) -> Value {
 
 /// [`review_tool`] with an explicit cap, so the boundary can be tested.
 fn review_tool_with(mut arguments: Map<String, Value>, cap: usize) -> Value {
-    let summary_only = match arguments.remove("detail") {
+    let summary_only = match arguments.remove("detail").filter(|value| !value.is_null()) {
         None => false,
         Some(Value::String(detail)) if detail == "auto" => false,
         Some(Value::String(detail)) if detail == "summary" => true,
         Some(_) => return tool_error("detail must be \"auto\" or \"summary\""),
     };
-    let paths = match arguments.remove("paths") {
+    let paths = match arguments.remove("paths").filter(|value| !value.is_null()) {
         None => None,
         Some(Value::Array(items)) => {
             let Some(paths) = items
@@ -1163,10 +1173,13 @@ fn explain(arguments: &Map<String, Value>) -> Value {
         .get("family")
         .and_then(Value::as_str)
         .unwrap_or("engine");
-    let Some(code) = arguments.get("code").and_then(Value::as_i64) else {
+    // A whole number, as the schema's `integer` reads it: `7.0` is 7 (register KI-282).
+    let Some(code) = arguments.get("code").and_then(whole_number) else {
         return tool_error("code must be an integer");
     };
-    let entry = i32::try_from(code)
+    let code = code.map_or_else(|text| text, |n| n.to_string());
+    let entry = code
+        .parse::<i32>()
         .ok()
         .and_then(|code| lookup(family, code));
     entry.map_or_else(
@@ -2986,5 +2999,73 @@ mod tests {
             response["result"]["content"][0]["text"],
             "no file in the patch is named no\\u202e\\u200b\\u0007\\ufeffsuch"
         );
+    }
+
+    /// Register KI-282: an argument is read as its schema declares it. A whole number is an
+    /// `integer` whatever its JSON form (`max_bytes: 4096.0`, `code: 7.0` were refused as "must
+    /// be an integer"), and `null` is an absent optional argument for every tool alike
+    /// (`cursor: null` was absent; `max_bytes: null`, `detail: null`, `view: null` were refused).
+    #[test]
+    fn arguments_are_read_as_their_schema_says() {
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let tool = |name: &str, arguments: Value| {
+            call_tool(json!({"name": name, "arguments": arguments}), &[]).unwrap()
+        };
+        let with = |member: &str, value: Value| {
+            let mut arguments = json!({"patch": patch});
+            arguments[member] = value;
+            arguments
+        };
+        for (name, budget) in [
+            ("review_outline", 4096),
+            ("review_hunks", 4096),
+            ("diagnose_patch", 32_768),
+        ] {
+            let plain = tool(name, with("max_bytes", json!(budget)));
+            assert_eq!(plain["isError"], false, "{name}: {plain}");
+            assert_eq!(
+                tool(name, with("max_bytes", json!(f64::from(budget)))),
+                plain,
+                "{name}"
+            );
+            let absent = tool(name, json!({"patch": patch}));
+            assert_eq!(absent["isError"], false, "{name}: {absent}");
+            for member in ["max_bytes", "cursor", "require_files", "require_hunks"] {
+                assert_eq!(
+                    tool(name, with(member, Value::Null)),
+                    absent,
+                    "{name} {member}: null"
+                );
+            }
+            let refused = tool(name, with("max_bytes", json!("4096")));
+            assert_eq!(refused["isError"], true, "{name}: {refused}");
+        }
+        let review = tool("review_patch", json!({"patch": patch}));
+        for member in ["detail", "paths", "require_files"] {
+            assert_eq!(
+                tool("review_patch", with(member, Value::Null)),
+                review,
+                "review_patch {member}: null"
+            );
+        }
+        let seven = tool("explain_exit_code", json!({"code": 7}));
+        assert_eq!(seven["isError"], false, "{seven}");
+        assert_eq!(tool("explain_exit_code", json!({"code": 7.0})), seven);
+        assert_eq!(
+            tool("explain_exit_code", json!({"code": 7, "family": null})),
+            seven
+        );
+        assert_eq!(
+            tool("explain_exit_code", json!({"code": 7.5}))["content"][0]["text"],
+            "code must be an integer"
+        );
+        // `view: null` is the default view, not a value outside the enum: what refuses this call
+        // is the repository, which no root allows.
+        let change = tool(
+            "review_change",
+            json!({"repo": ".", "selection": "staged", "view": null}),
+        );
+        let text = change["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("must be one of"), "{text}");
     }
 }

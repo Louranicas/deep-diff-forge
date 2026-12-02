@@ -74,3 +74,112 @@ fn rpc_takes_no_arguments() {
         .unwrap();
     assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0));
 }
+
+/// Every line of `requests` through one `rpc` process (with `args` after `rpc`), the answers in
+/// order.
+fn answers(args: &[&str], requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .arg("rpc")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for request in requests {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Registers KI-282 and KI-283 over real stdio: `max_bytes: 4096.0` is 4096, `null` is an
+/// absent optional param, a whole number outside the range is refused as outside it whatever
+/// its size, and `review.change` refuses a `view` that is not a string.
+#[test]
+fn params_are_read_as_their_schema_says() {
+    let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+    let request = |method: &str, params: serde_json::Value| serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let with = |member: &str, value: serde_json::Value| {
+        let mut params = serde_json::json!({"patch": patch});
+        params[member] = value;
+        params
+    };
+    for method in ["review.outline", "review.hunks", "diff.diagnostics"] {
+        let got = answers(
+            &[],
+            &[
+                request(method, with("max_bytes", serde_json::json!(8192))),
+                request(method, with("max_bytes", serde_json::json!(8192.0))),
+                request(method, serde_json::json!({"patch": patch})),
+                request(method, with("max_bytes", serde_json::Value::Null)),
+                request(method, with("cursor", serde_json::Value::Null)),
+                request(
+                    method,
+                    with("max_bytes", serde_json::json!(1.844_674_407_370_955_2e19)),
+                ),
+            ],
+        );
+        assert!(got[0]["result"].is_object(), "{method}: {}", got[0]);
+        assert_eq!(got[1], got[0], "{method}: 8192.0");
+        assert!(got[2]["result"].is_object(), "{method}: {}", got[2]);
+        assert_eq!((&got[3], &got[4]), (&got[2], &got[2]), "{method}: null");
+        let least = if method == "diff.diagnostics" {
+            4096
+        } else {
+            1024
+        };
+        assert_eq!(
+            got[5]["error"]["message"],
+            format!("max_bytes 18446744073709551616 is outside {least}..=16777216"),
+            "{method}"
+        );
+    }
+    let scratch = deep_diff_forge_testkit::Scratch::new("rpc-view");
+    let root = std::fs::canonicalize(scratch.path()).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+    std::fs::write(root.join("a.rs"), "fn b() {}\n").unwrap();
+    let change = |view: serde_json::Value| {
+        request(
+            "review.change",
+            serde_json::json!({"repo": root.to_str().unwrap(), "selection": "working_tree", "view": view}),
+        )
+    };
+    let got = answers(
+        &["--allow-repo", root.to_str().unwrap()],
+        &[
+            change(serde_json::json!("outline")),
+            change(serde_json::Value::Null),
+            change(serde_json::json!(5)),
+        ],
+    );
+    assert_eq!(
+        got[0]["result"]["schema"], "deep-diff-forge.review-outline.v0",
+        "{}",
+        got[0]
+    );
+    assert_eq!(got[1], got[0]);
+    assert_eq!(
+        got[2]["error"],
+        serde_json::json!({"code": -32602, "message": "view must be outline, hunks, review or rank, not 5"})
+    );
+}

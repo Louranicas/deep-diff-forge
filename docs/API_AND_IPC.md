@@ -220,6 +220,13 @@ in `crates/deep-diff-forge-daemon/src/protocol.rs`; release 0.10.0 shipped
 protocol 2). `engine.methods` is the authoritative list. `METHODS` in
 `handler.rs` is the only route into the dispatcher, and a test keeps the two in
 step. Unknown parameters on any method are refused with `-32602` (`INVALID_PARAMS`).
+A parameter is read as its type says: `null` for an optional parameter is the parameter
+absent, on every method and every MCP tool alike (but `engine.initialize`'s `protocol`, where
+`null` names no protocol and is refused); an `integer` is any JSON number with no
+fraction (`4096` and `4096.0` alike); a `max_bytes` that is a whole number outside its range
+is refused as `max_bytes N is outside LOW..=HIGH`, whatever its size; and `review.change`
+refuses a `view` that is present and not a string (since 0.11.2; before, `4096.0` and
+`max_bytes: null` were refused and a `view` of `5` was read as the outline).
 
 Protocol versions are additive: a client may pass `{"protocol": N}` to
 `engine.initialize` for any integer `N` from 0 to 3, and the answer lists that
