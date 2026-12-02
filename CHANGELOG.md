@@ -385,7 +385,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   space or with look-alike letters; both said `partially_grounded` in the warning colour before.
   The `notes` panel colours each heading the same way, indents every row of a note's body and
   hangs every continuation row of a heading two cells in, so neither an agent's text nor a patch
-  path can stand where a heading stands; every row of an agent's note is marked with its source;
+  path can stand where a heading stands; every body row of an agent's note box is marked with its source;
   box-drawing and block characters (U+2500 to U+259F) in it are shown escaped; and the label
   follows the source in a note's title, before the file name.
 - **The cockpit shows `\` notes**: `\ No newline at end of file` and `\ non-UTF-8 line, shown

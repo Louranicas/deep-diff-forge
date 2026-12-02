@@ -161,7 +161,7 @@ number. The cockpit shows the `\ No newline at end of file` and `\ non-UTF-8 lin
 notes wherever the layouts print them (a context line that carries one is never folded); the
 look-alike note (`\ differs from its pair only in bytes shown alike`) is judged by the cells each
 surface shows, so `--layout` and the cockpit can differ on it in either direction. A note's title
-reads source · grounding word · file, and every row of an agent's note begins with `agent │ `.
+reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 ## Source files
 
