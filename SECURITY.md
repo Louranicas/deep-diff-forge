@@ -197,7 +197,7 @@ by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
 | 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
 | 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
 | 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
-| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace (L6a) | the hooks' messages to the agent; a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6d, L6f, L6g |
+| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b); a checked-out submodule's Git directory wherever its `.git` names it (L6a); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace, and through an `objects` link, the modification times of existing objects there (L6a) | the hooks' messages to the agent, with the ids of commits read through links inside the Git directory (L6a); a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6d, L6f, L6g |
 | 7 | An agent or shell running as the user, unconfined, and the hooks | static and concurrent | everything the user can | everything the user can | the settings, Git's records, the hooks' state, key, ledger, scratch and judge | the hooks' messages | the judge on the pull request; the hooks are advice, not a boundary | stated limit L7a |
 | 8 | Another process of the same user | concurrent | everything the user can, between any check and its use | everything the user can | everything the user can | none of DDF's | the OS account is the boundary: owner-only modes, socket credentials and private directories do not keep it out | stated limit L8a |
 | 9 | The user's protected Git configuration (global, system, command) and the filters it installs | static | (trusted) | its filters, on the files a repository's attributes choose, unless the repository's configuration names the same driver ("Repository reads are opt-in", below) | what its filters write | their output, which is what the repository stores (a Git LFS pointer) | the user, as Git's own model has it | trusted (decided 2026-10-31) |
@@ -244,7 +244,21 @@ Stated limits by row:
 - **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git,
   for reads and for the index's refresh, which rewrites the file an `index` link points at
   (measured: a stop and `agent check`, 0.11.1 and this build;
-  `an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated`).
+  `an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated`). With `objects` and
+  `refs` linked to a repository outside the workspace, that repository's history is the
+  project's to the hooks: a session's start and its stops name its commits by their ids, the
+  project's records under the Git common directory (`ledger.jsonl`, `policy.jsonl`) keep those
+  ids, the judge is given that repository's content in the patch and the policy at that
+  repository's commit, and staging refreshes the modification times of existing objects in the
+  object store the `objects` link names. A checked-out submodule whose `.git` names a Git
+  directory outside the workspace puts that directory's `HEAD` into the patch given to the judge,
+  not into a hook's message: the hooks do not run the look `review_change` runs. The patch lies in
+  the stop's scratch directory under the Git common directory while the stop runs. At normal exit
+  the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the
+  patch under the Git common directory. A later hook that allocates scratch examines up to 4,096
+  entries and attempts to remove eligible stale directories it can lock. ("One deadline for each
+  hook" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and
+  this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)
 - **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on
   what stands there.
 - **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory,
@@ -377,7 +391,7 @@ flowchart LR
         Sock["socket: mode 0600"]
     end
     subgraph daemon[deep-diff-forge daemon start]
-        Accept["accept loop: at most 8 connection workers"]
+        Accept["accept loop: 8 data connection workers and 2 control slots"]
         Read["read one line: 80 MiB cap, 30 s absolute deadline"]
         Engine["one shared Engine: requests run in parallel, 128 MiB of request bytes in flight, FIFO"]
         Cap["response over 80 MiB becomes RESOURCE_EXHAUSTED (8)"]
@@ -425,8 +439,13 @@ flowchart LR
   uses the same `process_line` and caps over stdio.
 - Each line read has a 30-second absolute deadline (`READ_TIMEOUT`), applied as
   the remaining time before every read, so slow byte-drip traffic cannot renew
-  it. Writes have a 30-second timeout (`WRITE_TIMEOUT`).
-- At most eight connections are served at once (`MAX_CONNECTIONS`). Beyond them, two
+  it. On the client's side (the CLI's `daemon` commands and the Rust SDK, both through
+  `request` in `serve.rs`): Writes have a 30-second timeout (`WRITE_TIMEOUT`). That is the
+  client socket's write timeout, not the server's bound. The server attempts to write the whole
+  serialized line and its newline within 30 s from the start of its write
+  (`RESPONSE_WRITE_LIMIT`, written without blocking); a failed or timed-out write ends the
+  connection.
+- At most eight data connections are served at once (`MAX_CONNECTIONS`). Beyond them, two
   control slots (`CONTROL_CONNECTIONS`) take one request each, of at most 4 KiB read within
   5 s, and answer only `daemon.health`, `daemon.status`, `daemon.metrics` and
   `daemon.shutdown` (anything else is refused `RESOURCE_EXHAUSTED`). A connection beyond those
@@ -434,29 +453,45 @@ flowchart LR
   itself, so `daemon stop` answers within a second with every slot held by idle clients (since
   0.10.0; before, the stop was closed unanswered until a control slot's client timed out after
   5 s). Anything else beyond the slots is closed with no response; the CLI reports that as no
-  answer (exit 6), not as no daemon. SIGTERM and SIGINT stop the daemon as `daemon stop` does. Workers share one
+  answer (exit 6), not as no daemon. A connection keeps its data slot for as long as it sends a
+  whole line within each line's deadline, so one client with eight connections can hold every
+  data slot without end (measured: eight connections asking `daemon.health` every 10 s kept a
+  ninth connection's `diff.compute` refused at its connection limit for 40 s). SIGTERM and SIGINT stop the daemon as `daemon stop` does. Workers share one
   engine and their requests run in parallel. Only the session table is locked, and
   only for bookkeeping; parsing, ranking and Git run outside it. The request bytes
   in flight are capped at 128 MiB (`MAX_IN_FLIGHT_BYTES`, `admission.rs`), first
   come, first served; a `review.change` weighs the 64 MiB patch budget, and a
   request heavier than the cap runs alone. A request that waits 30 s for its
-  turn is answered `RESOURCE_EXHAUSTED` and gives up its place.
+  turn is answered `RESOURCE_EXHAUSTED` and gives up its place. The budgets count a line's
+  bytes; the line is parsed into JSON values, and its `params` copied, outside every memory
+  bound, so a line can take many times its size while it is parsed (measured: a 20 MiB line of
+  numbers raised the daemon's peak memory by 659 MiB, 33 times the line; the in-flight count
+  showed the 20 MiB).
 - Request lines being read and answered are capped across connections at 160 MiB
   (`MAX_READ_BYTES`, `admission.rs`, since 2026-11-03). Before, eight connections
   could each hold an 80 MiB line, and parse it, outside the in-flight budget. A
   line over the shared budget is answered `RESOURCE_EXHAUSTED` and its connection
-  closed. Work on a socket request stops at its client's 30 s read deadline
-  (`deadline.rs`), checked between stages, so a client that has given up does not
-  hold a worker and admission weight.
+  closed. Disconnecting does not cancel dispatch. On a data connection the daemon sets a
+  30-second execution deadline before processing the request. Dispatch checks it between stages,
+  so a stage already running can finish later. The admission permit is released when dispatch
+  returns. The connection worker still has to finish handling the response. Control-slot
+  requests have no execution deadline. (Measured: a 16 MB `diff.compute` whose client closed
+  right after sending took 1.5 to 2.1 s of the daemon's CPU after the close, in two runs.)
 - Sessions are LRU-bounded to 64 (`MAX_SESSIONS`) and their aggregate retained
-  payload is capped at 128 MiB (`MAX_RETAINED_SESSION_BYTES`, `handler.rs`).
+  payload is capped at 128 MiB (`MAX_RETAINED_SESSION_BYTES`, `handler.rs`). The retained size
+  counts a session's text, not the body of a binary patch, so sessions of binary patches hold
+  more than the cap says (measured: three sessions of a 2.5 MB binary patch counted 3,372 bytes;
+  a text patch of the same size counted 5.6 MB). Sessions belong to the account, not to a
+  connection: any client reads or closes a session another opened by its id (`s1`, `s2`, …),
+  and 64 successful opens by one client can evict every session other clients hold and have
+  not used since (eviction is by last use; measured).
 - A dispatch panic is caught per request. A panic while the session table was
   held empties the table and clears its poison on the next use; any other panic
   leaves every session in place. Later requests are served as before.
 
 ### Review council gate sandbox
 
-Council quality gates run candidate code only inside a rootless Podman
+Council quality gates run candidate code only inside a Podman
 container (`crates/deep-diff-forge-review/src/sandbox.rs`; design and threat
 model: [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)). The
 container is started with `--rm --pull=never --read-only --cap-drop=all
@@ -471,7 +506,13 @@ proves it gone before reading anything it wrote.
 The container runs as the controller's own `uid:gid`, taken from
 `geteuid()`/`getegid()` (`operator()` in `sandbox.rs`). Before 2026-10-28 it was
 read from `/proc/self` and fell back to `0:0`, so on a host without `/proc`
-every gate ran as root inside the container. Gates refuse to run unless
+every gate ran as root inside the container. Whether those IDs are root's, and whether Podman
+runs rootless, is the operator's setup and is not checked: started as root, the gates run as
+root, and `environment.json` records `"sandbox": "podman-rootless"` as a constant. The variables
+the controller passes (`--env`) are the ones `environment.json` lists; Podman's own default
+`--http-proxy=true`, which the council does not turn off, also passes the host's proxy variables
+into every gate container (measured on Podman 6.2.1; `--http-proxy=false` stops it; details in
+[`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)). Gates refuse to run unless
 `DDF_COUNCIL_GATE_IMAGE` names a local image.
 
 The import lock (`decisions.lock`) is new in 0.10.0: an import by 0.9.0 or earlier takes
@@ -914,8 +955,9 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   the repository's index when a tracked file's time changed and its content did not, as a
   plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
   moment, so a Git command of the user's at the same instant can fail on the lock; threat table,
-  row 6). A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
-  once `/proc` says its process is gone: only a directory directly under `deep-diff-forge/`,
+  row 6). For scratch names created before 0.11.0: a scratch directory that a killed hook left
+  (`tmp-<pid>`) is removed by a later hook that allocates scratch once `/proc` says its process
+  is gone: only a directory directly under `deep-diff-forge/`,
   never what a link of that name points at. Two hooks in different process-id namespaces
   that share one repository can take each other's process for gone; the hook that loses its
   directory then reports UNJUDGED, not a pass.
@@ -1310,7 +1352,7 @@ replica of its `secrets`, `msrv`, `gate` and `supply-chain` jobs (checked by
 `crates/deep-diff-forge-cli/tests/ci_replica.rs`, which also checks it runs on the
 toolchains ci.yml pins; it needs gitleaks, Rust 1.99.1 with rustfmt and clippy, Rust 1.88.0,
 cargo-deny and cargo-audit installed). It does not replay the review
-controller evidence job (rootless Podman) or the diff-mutation job; run
+controller evidence job (the council's Podman gates) or the diff-mutation job; run
 `scripts/diff_mutation.sh origin/main` for the latter. The principal local
 checks are:
 
@@ -1385,9 +1427,10 @@ says when it closed:
   and the views, and the `hazardous_text` risk signal. The patch text itself is never rewritten.
   The flags are objective: no list of "instruction-like" words, so an unflagged line is not
   thereby safe.
-- **A repository's own filters never run.** Git acquisition turns off every content filter
-  (`clean`, `smudge`, `process`) that the repository's own configuration defines, so reviewing a
-  repository someone handed you cannot run their code through `.gitattributes`. "Own" is every
+- **A repository's own filters are switched off as listed.** The Git call disables
+  repository-defined driver names (`clean`, `smudge`, `process`) found during its listing. A
+  driver not covered by the listing may run if subsequently selected (threat table, L3a; at the
+  hooks, L6f). "Own" is every
   scope Git does not call protected: `local` (`.git/config`), `worktree` (`config.worktree`,
   read once `extensions.worktreeConfig` is set) and whatever they include. Before 2026-10-31 only
   `.git/config` was listed, so a filter in `config.worktree` still ran and its output was reviewed
@@ -1545,8 +1588,9 @@ says when it closed:
 
 - Resource caps limit individual operations and retained state; they are not a
   CPU or process sandbox. The hooks' files of ended sessions are not removed: the state
-  directory grows with sessions. A permitted local client can temporarily occupy all
-  eight daemon workers, and hostile syntax input still consumes bounded compute.
+  directory grows with sessions. A permitted local client can hold all eight data slots of
+  the daemon for as long as it keeps sending requests, and hostile syntax input still consumes
+  bounded compute.
 - Owner-only permissions do not protect against another compromised process
   running as the same OS user, including one that replaces an existing socket
   path; nor do they protect against a compromised kernel or administrator.
@@ -1615,7 +1659,7 @@ The current posture follows these review cycles:
   fuzz compilation, RustSec/cargo-deny, privacy probing, and hostile daemon soak
   passed at completion.
 - **Review council r4–r18 (2026-10-25 to 2026-10-26)** — council evidence
-  gates run on a sealed snapshot in a rootless Podman sandbox (image by ID,
+  gates run on a sealed snapshot in a Podman sandbox (image by ID,
   no network except dependency vendoring, read-only root and source, no
   capabilities, `no-new-privileges`, the operator's own uid); a 12-probe
   planted-breach suite runs in CI on GitHub-hosted runners; the diff-scoped

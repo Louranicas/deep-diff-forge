@@ -256,10 +256,13 @@ pub enum PatchParseError {
 
 impl PatchParseError {
     /// The engine exit code for this refusal ([`deep_diff_forge_core::exit`]), decided here once
-    /// for every surface that reports one. A header that is not UTF-8 is an encoding failure
-    /// (`io`, 3), as the exit-code registry names non-UTF-8 input and as a Git acquisition
-    /// refuses a non-UTF-8 path; every other refusal is `invalid_input` (4). The match names
-    /// every variant, so a new refusal does not compile until its code is chosen.
+    /// for every surface that reports a parse error; the codes and what each surface answers are
+    /// stated in `docs/reference/output-and-exit-codes.md`. A header that is not UTF-8 is `io`
+    /// (3) here, the registry's class for non-UTF-8 input; a Git selection's header that Git wrote
+    /// with such a file name is refused with `invalid_input` (4) instead, by the CLI's
+    /// `git_input::exit_code`, because the name is the change's own. Every other refusal is
+    /// `invalid_input` (4). The match names every variant, so a new refusal does not compile
+    /// until its code is chosen.
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         use deep_diff_forge_core::exit;

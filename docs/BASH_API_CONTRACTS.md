@@ -26,7 +26,11 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   lines. On an error or input refusal, `stdout` stays empty; verdict refusals
   print their JSON/text document first and then exit `7`.
 - No command prompts, except `review` (the interactive TUI cockpit, which exits
-  `6` without a terminal; use `review --probe` headless).
+  `6` without a terminal; use `review --probe` headless) and, from 0.11.1,
+  `agent policy-accept`, which asks for the new digest to be typed at a terminal.
+  If a new acceptance is needed and the command reaches the confirmation prompt,
+  without a terminal it refuses with exit `2` unless `--yes-from-pipe` lets it
+  read the digest from stdin.
 - Exit codes and exit-7 reason classes come from one registry in the binary:
   `deep-diff-forge schema exit-codes`.
 - `--json` prints one JSON document; `--jsonl` prints one JSON event per line.
@@ -169,7 +173,7 @@ The `--require-files` and `--require-hunks` guards apply equally to `--git-*`,
   32 indented (`"  "`) escaped file lines (plus `  and N more files`).
 
 ```bash
-deep-diff-forge --git-range main..HEAD --diagnostics --json --fail-on security,integrity
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity
 deep-diff-forge --git-staged --rank --json --require-files --require-hunks --fail-on security,check_suppressed
 ```
 
@@ -362,9 +366,10 @@ command correctness.
 # Machine-readable review of the working tree, untracked files included
 deep-diff-forge --git-working-tree --include-untracked --json
 
-# Risk-ranked review and diagnostics gate on a commit range
-deep-diff-forge --git-range main..HEAD --rank --json --require-files --require-hunks
-deep-diff-forge --git-range main..HEAD --diagnostics --json --fail-on security,integrity
+# Risk-ranked review and diagnostics gate on a commit range, from the merge base
+# (main..HEAD would also show, reversed, what main gained after the branch)
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --rank --json --require-files --require-hunks
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity
 
 # Budgeted outline and targeted hunk inspection
 deep-diff-forge --git-staged --outline --max-bytes 16384
