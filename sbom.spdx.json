@@ -1,13 +1,13 @@
 {
   "SPDXID": "SPDXRef-DOCUMENT",
   "creationInfo": {
-    "created": "2026-12-01T22:45:36Z",
+    "created": "2026-12-02T20:00:01Z",
     "creators": [
       "Tool: deep-diff-forge scripts/security/generate_spdx_sbom.py"
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/015ce2348089e300dd2aa0f8956900c2",
+  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/be91891d27a9d94fd5d19f03ab0e7a3d",
   "name": "deep-diff-forge-cargo-lock-sbom",
   "packages": [
     {
@@ -1382,11 +1382,11 @@
       "versionInfo": "1.2.1"
     },
     {
-      "SPDXID": "SPDXRef-Package-nix-0b222db49a8b7665",
+      "SPDXID": "SPDXRef-Package-nix-160cb53764af1ae0",
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+          "checksumValue": "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
         }
       ],
       "copyrightText": "NOASSERTION",
@@ -1394,7 +1394,7 @@
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
-          "referenceLocator": "pkg:cargo/nix@0.31.3",
+          "referenceLocator": "pkg:cargo/nix@0.32.0",
           "referenceType": "purl"
         }
       ],
@@ -1403,7 +1403,7 @@
       "licenseDeclared": "MIT",
       "name": "nix",
       "primaryPackagePurpose": "LIBRARY",
-      "versionInfo": "0.31.3"
+      "versionInfo": "0.32.0"
     },
     {
       "SPDXID": "SPDXRef-Package-num-conv-200346a644f35b8e",
@@ -3245,7 +3245,7 @@
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
+      "relatedSpdxElement": "SPDXRef-Package-nix-160cb53764af1ae0",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
     },
@@ -3270,7 +3270,7 @@
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
+      "relatedSpdxElement": "SPDXRef-Package-nix-160cb53764af1ae0",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c"
     },
@@ -3300,7 +3300,7 @@
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
+      "relatedSpdxElement": "SPDXRef-Package-nix-160cb53764af1ae0",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
     },
@@ -3420,7 +3420,7 @@
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
+      "relatedSpdxElement": "SPDXRef-Package-nix-160cb53764af1ae0",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816"
     },
@@ -3732,27 +3732,27 @@
     {
       "relatedSpdxElement": "SPDXRef-Package-bitflags-d4d563d60049bd9b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-nix-0b222db49a8b7665"
+      "spdxElementId": "SPDXRef-Package-nix-160cb53764af1ae0"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-cfg-if-06849f4c59d3089b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-nix-0b222db49a8b7665"
+      "spdxElementId": "SPDXRef-Package-nix-160cb53764af1ae0"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-cfg-aliases-a99f2711de887be5",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-nix-0b222db49a8b7665"
+      "spdxElementId": "SPDXRef-Package-nix-160cb53764af1ae0"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-libc-06536456656c676c",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-nix-0b222db49a8b7665"
+      "spdxElementId": "SPDXRef-Package-nix-160cb53764af1ae0"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-memoffset-95c40c0d37f17d53",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-nix-0b222db49a8b7665"
+      "spdxElementId": "SPDXRef-Package-nix-160cb53764af1ae0"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-autocfg-a8f325257dbe2e15",
