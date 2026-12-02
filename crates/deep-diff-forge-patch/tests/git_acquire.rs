@@ -2104,3 +2104,283 @@ fn an_untracked_link_is_never_read_through() {
         assert!(!patch.contains("OUTSIDE_FILE_C210"), "{form}: {patch}");
     }
 }
+
+/// `acquire_within` on `r` with untracked files, the allowed root `root`, a 5 s limit; with how
+/// long it took.
+fn within_untracked(
+    r: &Path,
+    root: &Path,
+    opts: &GitAcquireOptions,
+) -> (
+    Result<Result<GitAcquisition, Indirection>, GitAcquireError>,
+    std::time::Duration,
+) {
+    let started = std::time::Instant::now();
+    let dirs = repository_dirs(r, opts).unwrap();
+    let within = |dir: &Path| dir.starts_with(root);
+    let answer = acquire_within(&dirs, &GitSelection::WorkingTree, opts, &within);
+    (answer, started.elapsed())
+}
+
+/// A repository `<top>/outside/orepo` (outside the roots), its `HEAD` a FIFO when `fifo_head`.
+fn outside_repository(top: &Path, fifo_head: bool) -> PathBuf {
+    let o = top.join("outside/orepo");
+    std::fs::create_dir_all(&o).unwrap();
+    git_out(&o, &["init", "-q"]);
+    if fifo_head {
+        std::fs::remove_file(o.join(".git/HEAD")).unwrap();
+        fifo(&o.join(".git/HEAD"));
+    }
+    o.join(".git")
+}
+
+/// Lane C2.10 of 0.11.2 (KI-309, measured on 0.11.1 and the base): with untracked files, `git
+/// ls-files --others` looks at the `.git` of every untracked directory it does not ignore as a
+/// nested repository, through a `.git` file or a link to outside the roots too: it read the
+/// outside `HEAD` (a FIFO there held the read), and the answer told whether the outside directory
+/// was a repository. `acquire_within` looks first and refuses (`Nested`) each of: a `.git` file
+/// naming an outside repository, an outside directory that is no repository, an outside
+/// repository whose `HEAD` is a FIFO (no writer: a read that opened it would wait for the 5 s
+/// limit given here); a `.git` that is a link to an outside `.git`, or to nothing; such a `.git`
+/// two untracked directories down, in an untracked directory under a tracked one, and under a
+/// top-level name beginning with `:` (a name `git check-ignore` would read as pathspec magic, here
+/// beside an ignore rule that ignores the name without it); a nested Git directory whose `objects`
+/// is a link outside, whose `commondir` names an outside repository, or whose `HEAD` is a FIFO.
+/// Without untracked files none of them is looked at, and each is answered.
+#[test]
+fn an_untracked_nested_git_directory_that_leads_outside_is_refused() {
+    let scratch = Scratch::new("c210-row3-refused");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = |untracked: bool| GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(untracked)
+    };
+    for (n, form) in [
+        "gitfile to an outside repository",
+        "gitfile to an outside directory",
+        "gitfile to an outside FIFO HEAD",
+        "link to an outside .git",
+        "link to nothing",
+        "two directories down",
+        "under a tracked directory",
+        "a name beginning with a colon",
+        "objects a link outside",
+        "commondir outside",
+        "HEAD a FIFO",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let top = base.join(format!("m{n}"));
+        let r = c210_repo(&top, &["d/f"]);
+        let nested = match form {
+            "two directories down" => r.join("u/v/n"),
+            "under a tracked directory" => r.join("d/n"),
+            "a name beginning with a colon" => {
+                std::fs::write(r.join(".gitignore"), "n\n").unwrap();
+                r.join(":n")
+            }
+            _ => r.join("n"),
+        };
+        std::fs::create_dir_all(&nested).unwrap();
+        let gitfile = |to: &Path| {
+            std::fs::write(nested.join(".git"), format!("gitdir: {}\n", to.display())).unwrap();
+        };
+        match form {
+            "gitfile to an outside directory" => {
+                let o = top.join("outside/plain");
+                std::fs::create_dir_all(&o).unwrap();
+                std::fs::write(o.join("HEAD"), "garbage\n").unwrap();
+                gitfile(&o);
+            }
+            "gitfile to an outside FIFO HEAD" => gitfile(&outside_repository(&top, true)),
+            "link to an outside .git" => {
+                std::os::unix::fs::symlink(outside_repository(&top, false), nested.join(".git"))
+                    .unwrap();
+            }
+            "link to nothing" => {
+                std::os::unix::fs::symlink(top.join("outside/absent"), nested.join(".git"))
+                    .unwrap();
+            }
+            "objects a link outside" => {
+                git_out(&nested, &["init", "-q"]);
+                let o = outside_repository(&top, false);
+                std::fs::remove_dir_all(nested.join(".git/objects")).unwrap();
+                std::os::unix::fs::symlink(o.join("objects"), nested.join(".git/objects")).unwrap();
+            }
+            "commondir outside" => {
+                git_out(&nested, &["init", "-q"]);
+                let o = outside_repository(&top, false);
+                std::fs::write(nested.join(".git/commondir"), format!("{}\n", o.display()))
+                    .unwrap();
+            }
+            "HEAD a FIFO" => {
+                git_out(&nested, &["init", "-q"]);
+                std::fs::remove_file(nested.join(".git/HEAD")).unwrap();
+                fifo(&nested.join(".git/HEAD"));
+            }
+            _ => gitfile(&outside_repository(&top, false)),
+        }
+        std::fs::write(nested.join("f"), "nested\n").unwrap();
+        let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
+        assert!(
+            matches!(answer, Ok(Err(Indirection::Nested))),
+            "{form}: {:?}",
+            answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+        );
+        assert!(took < std::time::Duration::from_secs(4), "{form}: {took:?}");
+        let (without, _) = {
+            let started = std::time::Instant::now();
+            let dirs = repository_dirs(&r, &quick(false)).unwrap();
+            let root = top.join("root");
+            let within = |dir: &Path| dir.starts_with(&root);
+            (
+                acquire_within(&dirs, &GitSelection::WorkingTree, &quick(false), &within),
+                started.elapsed(),
+            )
+        };
+        assert!(matches!(without, Ok(Ok(_))), "{form}: {without:?}");
+    }
+}
+
+/// Lane C2.10 of 0.11.2 (KI-309): what the look at untracked nested Git directories lets through is
+/// answered as before (the same answer as `acquire_checked`): a `.git` file naming a repository
+/// inside the roots, a plain nested repository, a nested Git directory whose `HEAD` is a link to an
+/// outside FIFO (Git reads a link there with `readlink` only), and a nested `.git` leading outside
+/// in an IGNORED directory, which Git's listing never looks into (its `HEAD` a FIFO: a read that
+/// opened it would wait for the 5 s limit). The look visits the directories Git's listing visits:
+/// asked of one `git check-ignore`, an ignored tree costs one question. And its bounds: a `git
+/// check-ignore` that never answers holds the look until the time limit, one that ends refuses at
+/// once, each as not looked at (`NestedUnlooked`).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of members, each built, read and asserted in its row"
+)]
+fn what_the_look_at_nested_git_directories_lets_through_is_answered_as_before() {
+    let scratch = Scratch::new("c210-row3-answered");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = |untracked: bool| GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(untracked)
+    };
+    for (n, form) in [
+        "gitfile inside",
+        "plain nested repository",
+        "HEAD a link to an outside FIFO",
+        "ignored directory leading outside",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let top = base.join(format!("a{n}"));
+        let r = c210_repo(&top, &["d/f"]);
+        let nested = if form == "ignored directory leading outside" {
+            std::fs::write(r.join(".gitignore"), "ign/\n").unwrap();
+            r.join("ign/n")
+        } else {
+            r.join("n")
+        };
+        std::fs::create_dir_all(&nested).unwrap();
+        match form {
+            "gitfile inside" => {
+                let inside = top.join("root/irepo");
+                std::fs::create_dir_all(&inside).unwrap();
+                git_out(&inside, &["init", "-q"]);
+                std::fs::write(
+                    nested.join(".git"),
+                    format!("gitdir: {}\n", inside.join(".git").display()),
+                )
+                .unwrap();
+            }
+            "plain nested repository" => {
+                git_out(&nested, &["init", "-q"]);
+            }
+            "HEAD a link to an outside FIFO" => {
+                git_out(&nested, &["init", "-q"]);
+                let at = top.join("outside/hfifo");
+                fifo(&at);
+                std::fs::remove_file(nested.join(".git/HEAD")).unwrap();
+                std::os::unix::fs::symlink(&at, nested.join(".git/HEAD")).unwrap();
+            }
+            _ => {
+                let o = outside_repository(&top, true);
+                std::fs::write(nested.join(".git"), format!("gitdir: {}\n", o.display())).unwrap();
+            }
+        }
+        std::fs::write(nested.join("f"), "nested\n").unwrap();
+        let opts = quick(true);
+        let dirs = repository_dirs(&r, &opts).unwrap();
+        let before = acquire_checked(&dirs, &GitSelection::WorkingTree, &opts)
+            .unwrap_or_else(|e| panic!("{form}: (control) {e}"));
+        let (after, took) = within_untracked(&r, &top.join("root"), &opts);
+        let after = after
+            .unwrap_or_else(|e| panic!("{form}: {e}"))
+            .unwrap_or_else(|why| panic!("{form}: refused {why:?}"));
+        assert!(took < std::time::Duration::from_secs(4), "{form}: {took:?}");
+        assert_eq!(
+            after.omitted_untracked(),
+            before.omitted_untracked(),
+            "{form}"
+        );
+        assert_eq!(
+            after.diff().patch_bytes(),
+            before.diff().patch_bytes(),
+            "{form}"
+        );
+    }
+    // a `git check-ignore` that never answers, and one that ends at once
+    for (form, script) in [("never answers", "sleep 30"), ("ends at once", "exit 1")] {
+        let top = base.join(format!("stub-{}", form.replace(' ', "-")));
+        let r = c210_repo(&top, &["d/f"]);
+        std::fs::create_dir_all(r.join("u")).unwrap();
+        std::fs::write(r.join("u/f"), "u\n").unwrap();
+        let stub = top.join("git-stub");
+        let real = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let made = Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\ncase \" $* \" in *\" check-ignore \"*) %s;; esac\\nexec %s \"$@\"\\n' \"$2\" \"$3\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&stub)
+            .arg(script)
+            .arg(real.trim())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let opts = GitAcquireOptions {
+            git_program: stub.into_os_string(),
+            time_limit: std::time::Duration::from_secs(2),
+            ..options(true)
+        };
+        let mut answer = None;
+        for _ in 0..100 {
+            let (got, took) = within_untracked(&r, &top.join("root"), &opts);
+            if let Err(GitAcquireError::Spawn { detail, .. }) = &got
+                && detail.contains("os error 26")
+            {
+                continue;
+            }
+            answer = Some((got, took));
+            break;
+        }
+        let (answer, took) = answer.unwrap();
+        assert!(
+            matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
+            "{form}: {:?}",
+            answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+        );
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{form}: {took:?}"
+        );
+    }
+}

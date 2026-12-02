@@ -3342,3 +3342,51 @@ fn an_untracked_link_to_a_fifo_is_refused_with_its_sentence() {
         );
     }
 }
+
+/// What `review.change` says of a read with untracked files whose untracked directory holds a
+/// `.git` that leads outside the roots (lane C2.10 of 0.11.2, KI-309).
+fn nested_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo), does not resolve, or names a Git directory whose HEAD is not a regular file, and Git's listing of untracked files would read it, so this server refuses the read with untracked files",
+        sent.display()
+    )
+}
+
+/// Lane C2.10 of 0.11.2 (KI-309; measured on 0.11.1 and the base): an untracked directory whose
+/// `.git` file names a repository outside the roots, whose `HEAD` is a FIFO with no writer (a read
+/// that opened it would wait for the 30 s Git limit), is refused by `review.change` with untracked
+/// files, with its one sentence, code -32602; without untracked files it is answered. The sentence
+/// names no path but the one sent.
+#[test]
+fn an_untracked_nested_git_directory_leading_outside_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-nested-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    git(&away, &["init", "-q"]);
+    std::fs::remove_file(away.join(".git/HEAD")).unwrap();
+    mkfifo(&away.join(".git/HEAD"));
+    let r = two_commits("c210-nested");
+    std::fs::create_dir_all(r.0.join("n")).unwrap();
+    std::fs::write(
+        r.0.join("n/.git"),
+        format!("gitdir: {}\n", away.join(".git").display()),
+    )
+    .unwrap();
+    for (read, params) in c210_reads(&r.0) {
+        let answer =
+            asked_within(&r.0, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read != "working_tree with untracked" {
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, nested_refusal(&r.0).as_str()),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
+}

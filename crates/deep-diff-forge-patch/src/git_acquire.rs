@@ -498,15 +498,34 @@ impl Runner<'_> {
             .map(|done| done.code)
     }
 
+    /// Git with `args`, as every call of an acquisition runs it: from `cwd`, the hardening prefix
+    /// of [`deep_diff_forge_core::git::ARGS`] and [`GLOBAL_ARGS`], the redirecting variables
+    /// removed, then the options' and the call's own environment. Its standard streams are the
+    /// caller's to set.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
+    )]
+    fn command(&self, args: &[&OsStr]) -> Command {
+        let mut cmd = Command::new(&self.options.git_program);
+        cmd.current_dir(&self.cwd)
+            .args(deep_diff_forge_core::git::ARGS)
+            .args(GLOBAL_ARGS)
+            .args(args);
+        for name in deep_diff_forge_core::git::ENV_REMOVED {
+            cmd.env_remove(name);
+        }
+        cmd.envs(deep_diff_forge_core::git::ENV_SET.iter().copied());
+        cmd.envs(self.options.env.iter().map(|(k, v)| (k, v)));
+        cmd.envs(self.config_env.iter().map(|(k, v)| (k, v)));
+        cmd
+    }
+
     /// [`Self::run`], keeping the exit code and the first [`STDERR_CAP`] bytes of stderr for a
     /// caller that must judge them too.
     #[expect(
         clippy::disallowed_methods,
         reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
-    )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one poll loop bounds the child, its byte budget and its readers by one deadline"
     )]
     fn output_reading(
         &self,
@@ -528,20 +547,10 @@ impl Runner<'_> {
             }
             None => Stdio::null(),
         };
-        let mut cmd = Command::new(&self.options.git_program);
-        cmd.current_dir(&self.cwd)
-            .args(deep_diff_forge_core::git::ARGS)
-            .args(GLOBAL_ARGS)
-            .args(args)
-            .stdin(stdin)
+        let mut cmd = self.command(args);
+        cmd.stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for name in deep_diff_forge_core::git::ENV_REMOVED {
-            cmd.env_remove(name);
-        }
-        cmd.envs(deep_diff_forge_core::git::ENV_SET.iter().copied());
-        cmd.envs(self.options.env.iter().map(|(k, v)| (k, v)));
-        cmd.envs(self.config_env.iter().map(|(k, v)| (k, v)));
         let spawn_err = |e: std::io::Error| GitAcquireError::Spawn {
             command,
             detail: e.to_string(),
@@ -808,6 +817,14 @@ pub enum Indirection {
     /// one: `git diff --no-index` reads it as a pipe instead of reviewing the link as a link
     /// ([`acquire_within`], lane C2.10 of 0.11.2, KI-308).
     UntrackedPipe,
+    /// With untracked files, an untracked directory Git's listing looks into holds a `.git` that
+    /// leads outside what the caller allows or does not resolve, or a Git directory whose `HEAD`
+    /// Git would open is not a regular file ([`acquire_within`], lane C2.10 of 0.11.2, KI-309).
+    Nested,
+    /// With untracked files, the directories Git's listing looks into could not be looked at:
+    /// more than [`NESTED_DIRS`], the time limit, an entry that could not be read, or a `git
+    /// check-ignore` that failed ([`acquire_within`], KI-309).
+    NestedUnlooked,
 }
 
 /// The most entries [`look_inside`] looks at; a repository with more is refused.
@@ -1300,6 +1317,384 @@ fn is_fifo(_: std::fs::FileType) -> bool {
     false
 }
 
+/// The most directories the look of [`acquire_within`] at untracked nested Git directories
+/// visits: a working tree whose non-ignored directories are more is refused as not looked at
+/// (C2.10 row 3).
+pub const NESTED_DIRS: usize = 250_000;
+
+/// What [`nested_git_dir`] found at a directory's `.git`.
+enum Nested {
+    /// Nothing that leads outside the roots; Git may descend into the directory.
+    Plain,
+    /// A Git directory Git reads as one (a valid `HEAD`, `objects` and `refs`): Git lists the
+    /// directory as a nested repository and does not descend into it.
+    Repository,
+}
+
+/// The look of [`acquire_within`] at the untracked directories Git's untracked listing probes
+/// (lane C2.10 of 0.11.2, KI-309), before that listing. Measured with Git 2.56.1: `git ls-files
+/// --others` looks, in every untracked directory it does not ignore, at `<dir>/.git` as a nested
+/// repository (`dir.c` `treat_directory`, `setup.c` `is_nonbare_repository_dir`: it reads a `.git`
+/// file and the Git directory it names, that directory's `HEAD` (a link only by `readlink`),
+/// `commondir`, `objects` and `refs`), through links too, and no option of the listing turns that
+/// off: a `.git` that named an outside directory had Git read the outside `HEAD`, the answer told
+/// whether that directory was a repository, and a FIFO there held the read.
+///
+/// The walk visits the directories that listing visits, never through a link and never into a
+/// `.git`: from the top, breadth first, a directory the index tracks (a directory of a tracked
+/// path) is descended into without a look, a gitlink is not entered, and any other directory is
+/// asked of one `git check-ignore --no-index --stdin -z -v --non-matching` (each path written as
+/// `./<path>`, so a name beginning with `:` is not read as pathspec magic; the answer is read
+/// before the next path is written): an ignored one is neither looked at nor entered, as Git's
+/// listing neither probes nor enters it; any other is looked at ([`nested_git_dir`]) and entered,
+/// unless its `.git` names a repository Git reads as one. Measured on Git 2.56.1: the directories
+/// whose `.git` this looks at are those Git's listing probed (a gitfile marker in every directory,
+/// a kernel watch; with a 300,000-file ignored tree, which costs one question). A tracked
+/// directory that is ignored is entered here and not by Git (a superset).
+/// Within `most` directories ([`NESTED_DIRS`] for a read) and the read's deadline; past either, or when
+/// `check-ignore` fails, the read is refused as not looked at.
+fn look_at_nested(
+    runner: &Runner<'_>,
+    top: &Path,
+    git_dir: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+    most: usize,
+) -> Result<Result<(), Indirection>, GitAcquireError> {
+    let listing = runner.run(
+        "git ls-files",
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+        ],
+        &[0],
+        64 * 1024 * 1024,
+    )?;
+    let mut gitlinks = std::collections::HashSet::new();
+    let mut tracked = std::collections::HashSet::new();
+    for entry in listing.split(|&byte| byte == 0) {
+        let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+            continue;
+        };
+        let path = &entry[tab + 1..];
+        if entry.starts_with(b"160000 ") {
+            gitlinks.insert(path.to_vec());
+        }
+        for (end, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            tracked.insert(path[..end].to_vec());
+        }
+    }
+    let Ok(mut ignore) = CheckIgnore::start(runner) else {
+        return Ok(Err(Indirection::NestedUnlooked));
+    };
+    let mut queue = std::collections::VecDeque::from([Vec::new()]);
+    let mut visited = 0_usize;
+    while let Some(dir) = queue.pop_front() {
+        visited += 1;
+        if visited > most || deadline_after(std::time::Duration::ZERO) >= runner.deadline {
+            return Ok(Err(Indirection::NestedUnlooked));
+        }
+        let at = top.join(path_from_bytes(dir.clone()));
+        // (a directory Git cannot open, it does not list either)
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            continue;
+        };
+        let mut children = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Ok(Err(Indirection::NestedUnlooked));
+            };
+            let name = entry.file_name();
+            if name == ".git" || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let mut child = dir.clone();
+            if !child.is_empty() {
+                child.push(b'/');
+            }
+            child.extend_from_slice(name.as_encoded_bytes());
+            children.push(child);
+        }
+        children.sort();
+        for child in children {
+            if gitlinks.contains(&child) {
+                continue;
+            }
+            if tracked.contains(&child) {
+                queue.push_back(child);
+                continue;
+            }
+            match ignore.ignored(&child, runner.deadline) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(why) => return Ok(Err(why)),
+            }
+            match nested_git_dir(&top.join(path_from_bytes(child.clone())), git_dir, allowed) {
+                Ok(Nested::Plain) => queue.push_back(child),
+                Ok(Nested::Repository) => {}
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// One `git check-ignore --no-index --stdin -z -v --non-matching` for the whole walk of
+/// [`look_at_nested`]: a path written, its answer read before the next (Git flushes each answer:
+/// `GIT_FLUSH=1`). Killed and reaped when dropped.
+struct CheckIgnore {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    fields: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+/// The most bytes of one field of a `check-ignore` answer (an ignore file's source, line number,
+/// pattern, or the path asked): more refuses as not looked at.
+const IGNORE_FIELD_MOST: usize = 64 * 1024;
+
+impl CheckIgnore {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the git-acquisition door: the walk's one check-ignore, hardened by core::git, is reaped when it cannot be used"
+    )]
+    fn start(runner: &Runner<'_>) -> Result<Self, GitAcquireError> {
+        let mut child = runner
+            .command(&[
+                OsStr::new("check-ignore"),
+                OsStr::new("--no-index"),
+                OsStr::new("--stdin"),
+                OsStr::new("-z"),
+                OsStr::new("-v"),
+                OsStr::new("--non-matching"),
+            ])
+            .env("GIT_FLUSH", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| GitAcquireError::Spawn {
+                command: "git check-ignore",
+                detail: e.to_string(),
+            })?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitAcquireError::Spawn {
+                command: "git check-ignore",
+                detail: "no pipes".to_owned(),
+            });
+        };
+        let (send, fields) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stdout = std::io::BufReader::new(stdout);
+            loop {
+                let mut field = Vec::new();
+                match std::io::BufRead::read_until(
+                    &mut (&mut stdout).take(IGNORE_FIELD_MOST as u64 + 1),
+                    0,
+                    &mut field,
+                ) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) if field.last() != Some(&0) => return,
+                    Ok(_) => {
+                        field.pop();
+                        if send.send(field).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            fields,
+        })
+    }
+
+    /// Whether Git's ignore rules ignore the directory `path` (relative to the top): a pattern
+    /// matched that is not a negation. Any failure, a wrong echo or the deadline: not looked at.
+    fn ignored(&mut self, path: &[u8], deadline: std::time::Instant) -> Result<bool, Indirection> {
+        use std::io::Write as _;
+        let mut asked = b"./".to_vec();
+        asked.extend_from_slice(path);
+        asked.push(0);
+        self.stdin
+            .write_all(&asked)
+            .and_then(|()| self.stdin.flush())
+            .map_err(|_| Indirection::NestedUnlooked)?;
+        asked.pop();
+        let mut answer = Vec::with_capacity(4);
+        while answer.len() < 4 {
+            let left =
+                deadline.saturating_duration_since(deadline_after(std::time::Duration::ZERO));
+            answer.push(
+                self.fields
+                    .recv_timeout(left)
+                    .map_err(|_| Indirection::NestedUnlooked)?,
+            );
+        }
+        if answer[3] != asked {
+            return Err(Indirection::NestedUnlooked);
+        }
+        Ok(!answer[2].is_empty() && !answer[2].starts_with(b"!"))
+    }
+}
+
+impl Drop for CheckIgnore {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the git-acquisition door: a check-ignore this walk started is killed, then reaped"
+    )]
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Look at `<dir>/.git` as Git's untracked listing reads it ([`look_at_nested`]), never through a
+/// link before the roots are checked: refused ([`Indirection::Nested`]) where it, the Git
+/// directory it names (a `.git` file read by [`named_dir`] as Git reads it, joined to `dir`), that
+/// directory's `commondir` (read by [`named_dir`]), or the `objects` and `refs` of the common
+/// directory lead outside `allowed` or do not resolve, or where Git would open a `HEAD` that is
+/// not a regular file or a link (a FIFO held the read). A `HEAD` Git does not take for one ends
+/// the look: Git reads nothing further. [`Nested::Repository`] where Git reads it as a nested
+/// repository (its `HEAD` a link into `refs/`, or a file holding `ref: refs/` or a full object id;
+/// `objects` and `refs` directories every user may enter; not the top's own Git directory `git_dir`).
+fn nested_git_dir(
+    dir: &Path,
+    git_dir: &Path,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Result<Nested, Indirection> {
+    let dotgit = dir.join(".git");
+    match std::fs::symlink_metadata(&dotgit) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Nested::Plain);
+        }
+        Err(_) => return Err(Indirection::NestedUnlooked),
+        Ok(_) => {}
+    }
+    let resolved = std::fs::canonicalize(&dotgit).map_err(|_| Indirection::Nested)?;
+    if !allowed(&resolved) {
+        return Err(Indirection::Nested);
+    }
+    let kind = std::fs::symlink_metadata(&resolved)
+        .map_err(|_| Indirection::NestedUnlooked)?
+        .file_type();
+    let named = if kind.is_dir() {
+        resolved.clone()
+    } else if kind.is_file() {
+        let named = named_dir(dir, &resolved, b"gitdir: ").ok_or(Indirection::Nested)?;
+        if !allowed(&named) {
+            return Err(Indirection::Nested);
+        }
+        named
+    } else {
+        // (Git's `stat` finds no regular file and opens nothing; under it, nothing is a directory)
+        return Ok(Nested::Plain);
+    };
+    // `validate_headref`: a link is read by `readlink` only; anything else is opened
+    let head = named.join("HEAD");
+    let head_is_a_ref = match std::fs::symlink_metadata(&head) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            false
+        }
+        Err(_) => return Err(Indirection::NestedUnlooked),
+        Ok(found) if found.file_type().is_symlink() => std::fs::read_link(&head)
+            .is_ok_and(|to| to.as_os_str().as_encoded_bytes().starts_with(b"refs/")),
+        Ok(found) if found.file_type().is_file() => head_names_a_ref(&head),
+        Ok(_) => return Err(Indirection::Nested),
+    };
+    if !head_is_a_ref {
+        return Ok(Nested::Plain);
+    }
+    let named_common = named.join("commondir");
+    let common = match std::fs::symlink_metadata(&named_common) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => named.clone(),
+        Ok(found) if found.file_type().is_file() => {
+            let common = named_dir(&named, &named_common, b"").ok_or(Indirection::Nested)?;
+            if !allowed(&common) {
+                return Err(Indirection::Nested);
+            }
+            common
+        }
+        _ => return Err(Indirection::Nested),
+    };
+    let mut entered = 0;
+    for part in ["objects", "refs"] {
+        let at = common.join(part);
+        let found = match std::fs::symlink_metadata(&at) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Nested::Plain);
+            }
+            Err(_) => return Err(Indirection::NestedUnlooked),
+            Ok(found) if found.file_type().is_symlink() => {
+                let to = std::fs::canonicalize(&at).map_err(|_| Indirection::Nested)?;
+                if !allowed(&to) {
+                    return Err(Indirection::Nested);
+                }
+                std::fs::metadata(&to).map_err(|_| Indirection::NestedUnlooked)?
+            }
+            Ok(found) => found,
+        };
+        if found.is_dir() && everyone_enters(&found) {
+            entered += 1;
+        }
+    }
+    Ok(if entered == 2 && resolved != git_dir {
+        Nested::Repository
+    } else {
+        Nested::Plain
+    })
+}
+
+/// Whether a regular file `HEAD` holds what Git 2.56.1's `validate_headref` takes for a ref: in
+/// its first 255 bytes, `ref:` then white space then `refs/`, or a full object id (40 hex digits
+/// begin either form Git reads).
+fn head_names_a_ref(head: &Path) -> bool {
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(head).and_then(|file| file.take(255).read_to_end(&mut bytes));
+    if read.is_err() {
+        return false;
+    }
+    if let Some(rest) = bytes.strip_prefix(b"ref:") {
+        let at = rest
+            .iter()
+            .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+            .unwrap_or(rest.len());
+        return rest[at..].starts_with(b"refs/");
+    }
+    bytes.len() >= 40 && bytes[..40].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// A directory every user may enter (Git's `access(X_OK)`, for a server that is not the owner);
+/// off Unix, never, so the walk goes on into the directory.
+#[cfg(unix)]
+fn everyone_enters(found: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    found.permissions().mode() & 0o111 == 0o111
+}
+
+#[cfg(not(unix))]
+fn everyone_enters(_: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Acquire `selection` from the repository containing `repo`.
 ///
 /// DDF writes nothing: no `git add -N`, no hooks, no external diff drivers. Git itself, for a
@@ -1424,7 +1819,7 @@ fn checked_at(
         selection,
         &pinned,
         deadline_after(options.time_limit),
-        allowed,
+        allowed.map(|allowed| (allowed, dirs.git_dir.as_path())),
     )
 }
 
@@ -1441,6 +1836,11 @@ fn untracked_only_with_the_working_tree(
     Ok(())
 }
 
+/// What a server may read ([`acquire_within`]): the test of a resolved path against its roots, and
+/// the repository's own Git directory (an untracked `.git` that is it is not a nested repository
+/// to Git).
+type Within<'a> = (&'a dyn Fn(&Path) -> bool, &'a Path);
+
 /// [`acquire`] from the top level `root`, by `deadline`; with `allowed`, the look of
 /// [`acquire_within`] first.
 fn acquire_at(
@@ -1448,7 +1848,7 @@ fn acquire_at(
     selection: &GitSelection,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
-    allowed: Option<&dyn Fn(&Path) -> bool>,
+    allowed: Option<Within<'_>>,
 ) -> Result<Result<GitAcquisition, Indirection>, GitAcquireError> {
     let runner = Runner {
         options,
@@ -1493,7 +1893,7 @@ fn acquire_at(
             }
         };
     selection_args.push(OsString::from("--"));
-    let mut way = allowed.map(|allowed| OnTheWay::new(&root, allowed, deadline));
+    let mut way = allowed.map(|(allowed, _)| OnTheWay::new(&root, allowed, deadline));
     if let Some(way) = way.as_mut() {
         let mut args: Vec<&OsStr> = LISTING_ARGS.iter().map(OsStr::new).collect();
         args.extend(selection_args.iter().map(OsString::as_os_str));
@@ -1502,6 +1902,14 @@ fn acquire_at(
         if let Err(why) = way.listing(&listing) {
             return Ok(Err(why));
         }
+    }
+    // (KI-309: before `git ls-files --others` probes the untracked directories for nested
+    // repositories)
+    if let Some((allowed, git_dir)) = allowed
+        && options.include_untracked
+        && let Err(why) = look_at_nested(&runner, &root, git_dir, allowed, NESTED_DIRS)?
+    {
+        return Ok(Err(why));
     }
     let mut args: Vec<&OsStr> = DIFF_ARGS.iter().map(OsStr::new).collect();
     args.extend(selection_args.iter().map(OsString::as_os_str));
@@ -2401,6 +2809,64 @@ mod runner_tests {
             way.listing(b":100644 100644 x y R100\0a/x\0out/y\0"),
             Err(Indirection::LinkOnTheWay),
             "the second name of a rename was not looked at"
+        );
+    }
+
+    /// Lane C2.10 (KI-309): the look at untracked nested Git directories refuses as not looked at
+    /// past its count of directories; at the count it passes (the control).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: `git init` makes the repository the look walks"
+    )]
+    fn the_nested_look_refuses_past_its_count_of_directories() {
+        let dir = Scratch::new("nested-bound");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&top)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(made.success());
+        for sub in ["u/v", "w"] {
+            std::fs::create_dir_all(top.join(sub)).unwrap();
+            std::fs::write(top.join(sub).join("f"), "f\n").unwrap();
+        }
+        let options = GitAcquireOptions {
+            env: vec![
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    OsString::from("/dev/null"),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            ],
+            ..GitAcquireOptions::default()
+        };
+        let runner = Runner {
+            options: &options,
+            cwd: top.clone(),
+            deadline: ample(),
+            config_env: Vec::new(),
+        };
+        let all = |_: &Path| true;
+        let git_dir = top.join(".git");
+        // the top, `u`, `u/v` and `w`: four directories
+        assert_eq!(
+            look_at_nested(&runner, &top, &git_dir, &all, 4).unwrap(),
+            Ok(()),
+            "(control) at the count"
+        );
+        assert_eq!(
+            look_at_nested(&runner, &top, &git_dir, &all, 3).unwrap(),
+            Err(Indirection::NestedUnlooked),
+            "past the count"
         );
     }
 

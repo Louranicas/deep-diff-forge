@@ -777,7 +777,9 @@ impl Drop for Feeder {
 /// directory replaced by a link to a directory outside whose `.gitattributes` says `* -diff`
 /// (KI-297: 0.11.1 labelled the path `diff_suppressed` from the outside file, asked with the
 /// outline view, which carries the label); an untracked link to a FIFO outside the root that a
-/// writer feeds a marker (KI-308: 0.11.1 put the marker in the answer). The working-tree selection is asked with untracked
+/// writer feeds a marker (KI-308: 0.11.1 put the marker in the answer); an untracked directory
+/// whose `.git` file names a repository outside the root (KI-309: 0.11.1 read its `HEAD`, and the
+/// answer listed the directory as a nested repository, `h1c210nested/`). The working-tree selection is asked with untracked
 /// files too. Over `rpc`, MCP and the daemon socket; and the member's session start and stop with
 /// the stand-in judge (the stop's own Git is package HOOKS'; only that no message carries a marker
 /// is asserted). Control: a clean repository among the same roots is answered.
