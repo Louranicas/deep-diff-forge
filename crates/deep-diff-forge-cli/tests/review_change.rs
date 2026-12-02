@@ -1920,8 +1920,9 @@ fn embedded_at(sup: &Path, rel: &str) -> PathBuf {
 /// link to one; `objects` and `refs` linked outside; a `commondir` naming an outside directory;
 /// a `commondir` that is a link to a file outside; a FIFO at `.git`, in the Git directory, at
 /// `commondir`, at the gitlink's entry and as a component above it; a symbolic link in a
-/// component above the gitlink (Git opens `<component>/.gitattributes` through it, measured
-/// with Git 2.56.1: lane C2.8b, `out/c28b-trace-m1.txt` T7b); a regular file at `m` and a
+/// component above the gitlink, also where nothing is checked out where it leads (Git opens
+/// `<component>/.gitattributes` through it, measured with Git 2.56.1: lane C2.8b,
+/// `out/c28b-trace-m1.txt` T7b); a regular file at `m` and a
 /// symbolic link at `m`, each beside a gitfile outside at `z`; a `.git` file whose path holds a
 /// NUL (Git ends the path there), whose joined path is 4,096 bytes or more, or which is larger
 /// than 1 MiB; a final space in a `.git` file's or a `commondir`'s path where that name is a
@@ -1960,6 +1961,7 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
         "a FIFO at the gitlink's entry",
         "a FIFO above the gitlink",
         "a link above the gitlink",
+        "a link above the gitlink, nothing checked out where it leads",
         "a regular file at m beside a gitfile outside at z",
         "a link at m beside a gitfile outside at z",
         "a gitfile path holding a NUL",
@@ -1977,7 +1979,9 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
         let sup = two_commits(&format!("still-{n}"));
         let deep = matches!(
             form,
-            "a FIFO above the gitlink" | "a link above the gitlink"
+            "a FIFO above the gitlink"
+                | "a link above the gitlink"
+                | "a link above the gitlink, nothing checked out where it leads"
         );
         let sub = if form == "an embedded reftable submodule" {
             let sub = sup.0.join("m");
@@ -2044,6 +2048,15 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
                 std::fs::rename(sup.0.join("p"), &target).unwrap();
                 std::fs::remove_dir_all(target.join("m/.git")).unwrap();
                 std::os::unix::fs::symlink(outside.0.join(".git"), target.join("m/.git")).unwrap();
+                std::fs::write(target.join(".gitattributes"), "* diff\n").unwrap();
+                std::os::unix::fs::symlink(&target, sup.0.join("p")).unwrap();
+            }
+            "a link above the gitlink, nothing checked out where it leads" => {
+                // (no `.git` where it leads, so no look finds a Git directory outside: what
+                // refuses is the link on the way, which Git follows to `.gitattributes`)
+                std::fs::rename(sup.0.join("p"), &target).unwrap();
+                std::fs::remove_dir_all(target.join("m")).unwrap();
+                std::fs::create_dir(target.join("m")).unwrap();
                 std::fs::write(target.join(".gitattributes"), "* diff\n").unwrap();
                 std::os::unix::fs::symlink(&target, sup.0.join("p")).unwrap();
             }
