@@ -2114,7 +2114,9 @@ fn texts_found(
                     released: as_released
                         && hit.from_code
                         && hit.signal.in_release_0_8_3()
-                        && had(hit.signal),
+                        && had(hit.signal)
+                        // a secret only by the release's own reading (KI-321, ruling 1 row 1)
+                        && (hit.signal != S::SecretLike || released_secret(&lines[hit.at].text)),
                     ..hit
                 });
             }
@@ -2246,7 +2248,10 @@ fn legacy_hits(hunk: &PatchHunk, rules: &[&Rule], views: &Views) -> Vec<Hit> {
             match rule.matches {
                 Match::Tokens(tokens) => tokens_hit(rule, text, tokens),
                 Match::AnyCode => !text.trim().is_empty(),
-                Match::Secret => looks_like_secret(text),
+                // 0.8.3's own reading of a secret: an item it finds is marked as the
+                // release's (KI-321, ruling 1 row 1); the forms of 0.11.2 are found by the
+                // current reading only.
+                Match::Secret => released_secret(text),
                 // The release had no other kind of rule for Rust.
                 Match::Imports(_)
                 | Match::EmptyHandler
@@ -3812,7 +3817,7 @@ fn scan_hunk(
         };
         // What the reading every release up to 0.8.3 had finds, and what only a further
         // reading finds, as bits by signal.
-        let (mut released, mut further) = (0u16, 0u16);
+        let (mut first, mut further) = (0u16, 0u16);
         if let Some(language) = language {
             let state = if side == Side::New {
                 &mut new_state
@@ -3827,23 +3832,26 @@ fn scan_hunk(
                 work,
                 |is_first, text| {
                     if is_first {
-                        released = asking.first(Some(text));
+                        first = asking.first(Some(text));
                     } else {
-                        further |= asking.later(text, released | further);
+                        further |= asking.later(text, first | further);
                     }
                 },
             );
             if carried_in && side == Side::New {
                 let view = work.carried_view(language, &line.text, &mut carried);
-                further |= asking.later(&view.text, released | further);
+                further |= asking.later(&view.text, first | further);
             }
         } else {
-            released = asking.first(None);
+            first = asking.first(None);
         }
+        // What of it is the release's own: an item is marked as 0.8.3's only by 0.8.3's own
+        // reading (KI-321, ruling 1 row 1).
+        let released = asking.theirs(first);
         let Some(number) = number else { continue };
         for (at, signal) in EvidenceSignal::ALL.into_iter().enumerate() {
             let by_released = released & (1 << at) != 0;
-            if by_released || further & (1 << at) != 0 {
+            if (first | further) & (1 << at) != 0 {
                 found.push((side, signal, number, by_released));
             }
         }
@@ -3904,6 +3912,22 @@ impl Asking<'_> {
             bits |= u16::from(hit) << at;
         }
         bits
+    }
+
+    /// The bits of `first` (what [`Self::first`] found) that are the release's own: a secret
+    /// only where the release's own reading of the line finds one ([`released_secret`]; every
+    /// secret rule reads the line as it is). A form added in 0.11.2 is found, never the
+    /// release's.
+    fn theirs(&self, first: u16) -> u16 {
+        let secret = EvidenceSignal::ALL
+            .iter()
+            .position(|signal| *signal == S::SecretLike)
+            .map_or(0, |at| 1u16 << at);
+        if first & secret != 0 && !released_secret(self.raw) {
+            first & !secret
+        } else {
+            first
+        }
     }
 
     /// The signals not in `found` that a further view of the line has, as bits.
@@ -4037,10 +4061,21 @@ fn token_in(text: &str, token: &str) -> bool {
     }
 }
 
-/// A private key header, or a cloud, forge or chat token by its fixed prefix and length.
+/// A private key header, or a cloud, forge or chat token by its fixed prefix and length: the
+/// reading 0.11.1 shipped ([`released_secret`]) or one of the forms 0.11.2 adds beside it.
 /// The token itself is never copied into evidence: only its line number is.
 #[must_use]
 fn looks_like_secret(text: &str) -> bool {
+    released_secret(text) || added_secret_form(text)
+}
+
+/// The secret reading as release 0.11.1 shipped it (a private key header, or one of
+/// [`SECRET_PREFIXES`]), unchanged. The readers that mark an item as one release 0.8.3 found
+/// ask this, never [`looks_like_secret`]: a form added in 0.11.2 is found by the current
+/// reading alone and never takes a place the bounded list keeps for what 0.8.3 listed
+/// (KI-321, ruling 1 row 1).
+#[must_use]
+fn released_secret(text: &str) -> bool {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
         return true;
     }
@@ -4059,9 +4094,13 @@ fn looks_like_secret(text: &str) -> bool {
             boundary && run >= min
         })
     };
-    // The forms of 0.11.2 (KI-321), read beside the eighteen above, which they do not change:
-    // the same boundary before the prefix; a fixed-length form's run must also end there, so at
-    // most `min + 1` bytes of it are read.
+    SECRET_PREFIXES.iter().any(tail)
+}
+
+/// One of the forms 0.11.2 adds ([`SECRET_FORMS_0_11_2`], KI-321), read beside the eighteen of
+/// [`released_secret`], which they do not change: the same boundary before the prefix; a
+/// fixed-length form's run must also end there, so at most `min + 1` bytes of it are read.
+fn added_secret_form(text: &str) -> bool {
     let form = |&(prefix, min, ok, length): &SecretForm| {
         text.match_indices(prefix).any(|(i, _)| {
             let before = i.checked_sub(1).map(|j| text.as_bytes()[j]);
@@ -4078,7 +4117,7 @@ fn looks_like_secret(text: &str) -> bool {
                 }
         })
     };
-    SECRET_PREFIXES.iter().any(tail) || SECRET_FORMS_0_11_2.iter().any(form)
+    SECRET_FORMS_0_11_2.iter().any(form)
 }
 
 /// A secret prefix, the least number of bytes after it, and which bytes those may be.
@@ -8557,6 +8596,74 @@ mod tests {
         assert!(!looks_like_secret(&format!("x{}", asia.repeat(10_000))));
         assert!(!looks_like_secret(&proj.repeat(10_000)));
         assert!(looks_like_secret(&pypi.repeat(10_000)));
+    }
+
+    /// KI-321, ruling 1 row 1 (Astra AGY1-A-M1, measured on 0.8.3, the base and the round's
+    /// binary): an item is attributed to release 0.8.3 only by 0.8.3's own reading, so the six
+    /// forms of 0.11.2 never take the places of the bounded list that items release 0.8.3 listed
+    /// keep (`docs/reference/risk-ranking.md`: the list holds first the items 0.8.3 listed).
+    /// Per reader path: a Python file (the first reading of a hunk alone, and the reading of
+    /// release 0.8.4 that marks what 0.8.3 found) and a Rust file (the reading of 0.8.3 for
+    /// Rust, and the same mark): 32 lines each holding one new form, then a line the release
+    /// found (`eval(`, `unsafe`) and a line holding an `AKIA` form. Both old locations are
+    /// listed; and with five new lines, where there is room, every new location is listed too.
+    #[test]
+    fn the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed() {
+        let forms: [(&str, &str, usize, &str); 6] = [
+            ("AS", "IA", 16, "Q"),
+            ("AI", "za", 35, "q"),
+            ("np", "m_", 36, "q"),
+            ("sk-ant-", "api03-", 95, "q"),
+            ("sk-", "proj-", 48, "q"),
+            ("pypi-", "AgEI", 81, "q"),
+        ];
+        let old = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
+        for (head, rest, run, letter) in forms {
+            let token = format!("{head}{rest}{}", letter.repeat(run));
+            for (path, comment, found, signal) in [
+                ("src/a.py", "#", "y = eval(x)", S::DynamicEval),
+                ("src/a.rs", "//", "unsafe { f() }", S::UnsafeAdded),
+            ] {
+                for new_lines in [32, 5] {
+                    let mut lines: Vec<String> = (0..new_lines)
+                        .map(|n| format!("{comment} key{n} = \"{token}\""))
+                        .collect();
+                    lines.push(found.to_owned());
+                    lines.push(format!("{comment} old = \"{old}\""));
+                    let text: Vec<&str> = lines.iter().map(String::as_str).collect();
+                    let file = added(path, &text);
+                    let listed = &crate::rank(std::slice::from_ref(&file))[0].evidence;
+                    // `added` puts one context line first: the lines above are 2, 3, ...
+                    let (at_found, at_old) = (new_lines + 2, new_lines + 3);
+                    let at = |line: usize, signal: S| {
+                        listed
+                            .iter()
+                            .any(|e| e.line == u32::try_from(line).unwrap() && e.signal == signal)
+                    };
+                    let row = format!("{head}{rest} in {path}, {new_lines} new lines");
+                    assert!(
+                        at(at_found, signal) && at(at_old, S::SecretLike),
+                        "{row}: a location release 0.8.3 listed was pushed out of the bounded list by a form of 0.11.2: {:?}",
+                        listed
+                            .iter()
+                            .map(|e| (e.line, e.signal))
+                            .collect::<Vec<_>>()
+                    );
+                    let new_listed = (2..2 + new_lines)
+                        .filter(|line| at(*line, S::SecretLike))
+                        .count();
+                    let room = if new_lines == 5 {
+                        5
+                    } else {
+                        MAX_EVIDENCE_PER_FILE - 2
+                    };
+                    assert_eq!(
+                        new_listed, room,
+                        "{row}: the new forms' locations are not listed where there is room"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
