@@ -737,14 +737,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   repository's `.gitattributes` or `.git/info/attributes`, or in your own attributes file
   (`core.attributesFile`, by default `~/.config/git/attributes`).
 - **Six more token forms are `secret_like`** (register KI-321; the forms from `799b8618` and
-  `8c9aeb72` of pull request 137, their least runs taken from the issuers): an AWS STS
-  `ASIA…` (16 upper-case letters or digits), an npm `npm_…` (36 letters or digits), a Google
-  `AIza…` (35), an OpenAI `sk-proj-…` (48), a PyPI `pypi-AgEI…` (81) and an Anthropic
-  `sk-ant-api03-…` (95) token (letters, digits, `_` and `-`). Every earlier release missed them
-  (measured on 0.11.1: an added `token = "…"` line of each form was not labelled, the `AKIA`
-  control was). The forms are added to the set and none of its eighteen is changed, so every line
-  0.11.1 calls a secret is still one (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
-  `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`).
+  `8c9aeb72` of pull request 137, their runs taken from the issuers): an AWS STS `ASIA…`
+  (exactly 16 upper-case letters or digits), an npm `npm_…` (exactly 36 letters or digits) and a
+  Google `AIza…` (exactly 35 letters, digits, `_` and `-`) token, and an OpenAI `sk-proj-…` (48 or
+  more), a PyPI `pypi-AgEI…` (81 or more) and an Anthropic `sk-ant-api03-…` (95 or more) token.
+  Every earlier release missed them (measured on 0.11.1: an added `token = "…"` line of each form
+  was not labelled, the `AKIA` control was). The forms are read beside the set's eighteen, none of
+  which is changed, so every line 0.11.1 calls a secret is still one
+  (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
+  `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`). A token glued to further
+  characters of its alphabet is not flagged by the three exact forms.
 
 ## [0.11.1] - 2026-11-30
 
