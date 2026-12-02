@@ -438,10 +438,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the published 0.11.1 put one in 23 of the 33 answers and messages. Beside it, the limit test
   `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated` (threat table, L6a,
   with the submodule's outside HEAD of register KI-252).
-- **The 64 MiB index-listing member runs on macOS** (register KI-251): its fixture made paths of
-  about 3,900 bytes, which macOS refuses (1,024 bytes a path); every path is now at most 1,000
-  bytes, the temporary root included, with more gitlinks on shorter paths, counted from the
-  bytes the listing holds (the control 7 % under the budget, the member 5 % over).
+- **The 64 MiB index-listing member's paths fit macOS's limit** (register KI-251): its fixture
+  made paths of about 3,900 bytes, which macOS refused (1,024 bytes a path); every path is now
+  at most 1,000 bytes, the temporary root included (a long one gets a shorter component), with
+  more gitlinks on shorter paths, counted from the bytes the listing holds (the control 7 % under
+  the budget, the member 5 % over). It passes on Linux; macOS is shown by the CI run of the
+  integration branch.
 
 ## [0.11.1] - 2026-11-30
 

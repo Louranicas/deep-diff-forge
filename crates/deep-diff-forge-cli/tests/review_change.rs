@@ -1461,16 +1461,27 @@ const fn listed_bytes(path: usize) -> usize {
 
 /// The directory, relative to `root`, under which [`many_gitlinks`] puts its gitlinks: as many
 /// components of 240 bytes as keep each gitlink's whole path (`root` included, the gate's long
-/// temporary directory with it) within [`PATH_MOST`].
+/// temporary directory with it) within [`PATH_MOST`]; under a temporary root so long that not one
+/// such component fits, one shorter component (more gitlinks then make the same listing). A root
+/// that leaves fewer than 16 bytes is refused with the ceiling named.
 fn long_prefix(root: &Path) -> String {
-    let left = PATH_MOST - root.as_os_str().len() - "/".len() - "/m000000".len();
-    let components = (left + 1) / 241;
-    assert!(
-        components >= 1,
-        "the temporary root {} leaves no room for a component of 240 bytes",
-        root.display()
-    );
-    vec!["x".repeat(240); components].join("/")
+    let used = root.as_os_str().len() + "/".len() + "/m000000".len();
+    let left = PATH_MOST
+        .checked_sub(used)
+        .filter(|left| *left >= 16)
+        .unwrap_or_else(|| {
+            panic!(
+                "the temporary root {} ({} bytes) leaves fewer than 16 of the {PATH_MOST} bytes a path of this fixture may have: name a TMPDIR of at most {} bytes",
+                root.display(),
+                root.as_os_str().len(),
+                PATH_MOST - "/".len() - "/m000000".len() - 16
+            )
+        });
+    if left >= 240 {
+        vec!["x".repeat(240); (left + 1) / 241].join("/")
+    } else {
+        "x".repeat(left)
+    }
 }
 
 /// A repository under its own root whose index records stage-0 gitlinks on long paths, each
@@ -1521,8 +1532,9 @@ fn many_gitlinks(name: &str, permille: usize) -> (Dir, usize) {
 /// index with C2.8's `git ls-files --stage`, whose output budget is 64 MiB. Gitlinks on long paths
 /// whose listing is about 5 % over the budget are refused with the budget's words; as many as make
 /// it about 7 % under are answered (with no file: each gitlink's empty directory is checked out).
-/// 0.11.1 and part one answered both. Every path is under 1,000 bytes, so the member holds on
-/// macOS too (register KI-251: the first fixture's paths of about 3,900 bytes were refused there).
+/// 0.11.1 and part one answered both. Every path is at most 1,000 bytes (macOS allows 1,024); the
+/// member passes on Linux, and macOS is shown only by a run there (register KI-251: the first
+/// fixture's paths of about 3,900 bytes were refused on macOS).
 #[test]
 fn a_working_tree_index_listing_over_64_mib_is_refused() {
     let (under, listed) = many_gitlinks("listing-under", 930);
