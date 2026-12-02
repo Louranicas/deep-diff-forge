@@ -240,35 +240,57 @@ def inspect(workspace, members, catalogue, clippy=None):
 
 
 def workspace_members(root, workspace):
-    """The workspace's members as its manifests state them (KI-025; lane CN round 2, row 7): the
-    `members` globs less `exclude` (a path at or under an excluded one), plus the root package
-    where the root manifest has `[package]`. Cargo is not called: the checker reads the snapshot.
-    Returns ([(name, manifest)], errors); a pattern that matches nothing on disk, or a member
-    without a manifest or outside the root, is an error."""
+    """The workspace's members as its manifests state them (KI-025; lane CN round 2, row 7, and the
+    closing, row 11): the `members` globs less `exclude`, plus the root package where the root
+    manifest has `[package]`. The root entry (`.`, `./`, any spelling that normalises to the root)
+    means the root package and is recognised before any globbing. Members and exclusions are
+    compared by their resolved identity inside the snapshot (the real path under its root), so two
+    spellings of one member are one member and an aliased exclusion excludes. Cargo is not called:
+    the checker reads the snapshot. Returns ([(name, manifest)], errors); a pattern that matches
+    nothing on disk or cannot be read, a member without a manifest, the root listed without a
+    `[package]`, and a member or exclusion that resolves outside the root are errors."""
     root = pathlib.Path(root).resolve()
     table = workspace.get("workspace", {})
-    excluded = [pathlib.PurePosixPath(path) for path in table.get("exclude", [])]
-    members, errors = [], []
+    errors, members, seen = [], [], set()
+
+    def inside(spelled, what):
+        real = (root / spelled).resolve()
+        if not real.is_relative_to(root):
+            errors.append(f"workspace {what} {spelled} resolves outside the repository")
+            return None
+        return real
+
+    def add(real, manifest):
+        if real not in seen:
+            seen.add(real)
+            members.append((real.relative_to(root).as_posix() or ".", manifest))
+
+    excluded = [real for real in (inside(path, "exclusion") for path in table.get("exclude", [])) if real]
     if "package" in workspace:
-        members.append((".", workspace))
+        add(root, workspace)
     for pattern in table.get("members", []):
-        paths = sorted(root.glob(pattern))
+        if os.path.normpath(pattern) == ".":
+            if "package" not in workspace:
+                errors.append(f"workspace member {pattern} is the root, whose manifest has no [package]")
+            continue
+        try:
+            paths = sorted(root.glob(pattern))
+        except ValueError:
+            errors.append(f"workspace member pattern {pattern} cannot be read")
+            continue
         if not paths:
             errors.append(f"workspace member {pattern} matches nothing on disk")
             continue
         for path in paths:
-            relative = pathlib.PurePosixPath(path.relative_to(root).as_posix())
-            if any(relative == gone or gone in relative.parents for gone in excluded):
+            real = inside(path.relative_to(root), "member")
+            if real is None or any(real == gone or gone in real.parents for gone in excluded):
                 continue
-            manifest = (path / "Cargo.toml").resolve()
-            if not manifest.is_relative_to(root):
-                errors.append(f"workspace member {relative} escapes the repository")
-            elif not manifest.is_file():
-                errors.append(f"workspace member {relative} has no Cargo.toml")
-            elif str(relative) not in [name for name, _ in members]:
-                members.append((str(relative), tomllib.loads(manifest.read_text())))
+            manifest = real / "Cargo.toml"
+            if not manifest.is_file():
+                errors.append(f"workspace member {real.relative_to(root).as_posix()} has no Cargo.toml")
+            else:
+                add(real, tomllib.loads(manifest.read_text()))
     return members, errors
-
 
 def main():
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
@@ -345,7 +367,9 @@ class MembershipControls(unittest.TestCase):
     LINTS = '[lints]\nworkspace = true\n'
 
     def tree(self, root_manifest, members):
-        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # The root one level inside the temporary directory, so that "outside" stays in it.
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "root"
+        root.mkdir()
         (root / "Cargo.toml").write_text(root_manifest)
         for name, text in members.items():
             (root / name).mkdir(parents=True)
@@ -375,6 +399,41 @@ class MembershipControls(unittest.TestCase):
         names, errors = self.members_of(self.root_manifest())
         self.assertIn(".", names)
         self.assertEqual(errors, [".: missing inherited workspace lint boundary"])
+
+    def test_the_root_listed_as_a_member_is_the_root_package(self):
+        for spelled in ['"."', '"./"', '"crates/.."']:
+            manifest = self.root_manifest(self.LINTS).replace('members = ["crates/m*"]', f'members = [{spelled}, "crates/m*"]')
+            self.assertEqual(self.members_of(manifest), ([".", "crates/member"], []), spelled)
+        without = self.root_manifest().replace('members = ["crates/m*"]', 'members = [".", "crates/m*"]')
+        self.assertEqual(self.members_of(without)[1], [".: missing inherited workspace lint boundary"])
+        root, workspace = self.tree('[workspace]\nmembers = ["."]\n', {})
+        self.assertEqual(workspace_members(root, workspace), ([], ["workspace member . is the root, whose manifest has no [package]"]))
+
+    def test_two_spellings_of_one_member_are_one_member(self):
+        manifest = self.root_manifest(self.LINTS).replace('members = ["crates/m*"]', 'members = ["crates/member", "crates/../crates/member"]')
+        self.assertEqual(self.members_of(manifest), ([".", "crates/member"], []))
+
+    def test_an_aliased_exclusion_excludes(self):
+        manifest = self.root_manifest(self.LINTS).replace('exclude = ["crates/misc"]', 'exclude = ["crates/../crates/misc"]')
+        self.assertEqual(self.members_of(manifest), ([".", "crates/member"], []))
+
+    def test_a_member_or_exclusion_resolving_outside_is_refused(self):
+        root, workspace = self.tree('[workspace]\nmembers = ["../outside"]\nexclude = ["../elsewhere"]\n', {})
+        (root.parent / "outside").mkdir()
+        (root.parent / "outside" / "Cargo.toml").write_text('[package]\nname = "outside"\n')
+        members, errors = workspace_members(root, workspace)
+        self.assertEqual(members, [])
+        self.assertEqual(sorted(errors), ["workspace exclusion ../elsewhere resolves outside the repository",
+                                          "workspace member ../outside resolves outside the repository"])
+
+    def test_no_input_ends_the_checker_without_its_report(self):
+        root, _ = self.tree('[workspace]\nmembers = []\n', {})
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = [\n')
+        done = subprocess.run([sys.executable, "-I", str(pathlib.Path(__file__).resolve())], cwd=root,
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        report = json.loads(done.stdout)
+        self.assertEqual((report["state"], report["errors"]), ("failed", ["the checker failed: TOMLDecodeError"]))
 
     def test_a_member_missing_on_disk_is_refused(self):
         root, workspace = self.tree('[workspace]\nmembers = ["crates/gone"]\n', {})
@@ -494,4 +553,12 @@ if __name__ == "__main__":
     elif sys.argv[1:]:
         raise SystemExit("usage: review_policy_check.py [--selftest]")
     else:
-        raise SystemExit(main())
+        # No input ends the checker without its report (lane CN closing, row 11): an unexpected
+        # exception is a failure named by its class, never its message (it could carry file content).
+        try:
+            CODE = main()
+        except Exception as error:  # noqa: BLE001
+            print(json.dumps({"schema": "deep-diff-forge.antipattern-contracts.v1", "state": "failed",
+                              "errors": [f"the checker failed: {type(error).__name__}"]}, sort_keys=True))
+            CODE = 1
+        raise SystemExit(CODE)
