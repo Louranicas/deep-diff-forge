@@ -7925,6 +7925,15 @@ fn to_look(usable: impl IntoIterator<Item = bool>) -> usize {
         .min(OTHER_TREES)
 }
 
+/// The looks a stop makes at the other working trees `others` ([`listed_others`]): one turn
+/// for each that is usable, [`OTHER_TREES`] at most ([`to_look`]). The one place the count is
+/// taken from the trees, so the caller has nothing to choose (review of lane `QA2d`, closing 3:
+/// a count over another collection, the whole listing, could be written at the call site and
+/// no test saw it).
+fn looks_for(others: &[(&Worktree, String, bool, Vec<String>)]) -> Looks {
+    Looks::new(to_look(others.iter().map(|(tree, _, _, _)| tree.usable)))
+}
+
 /// The turns of the looks at the other working trees ([`other_trees`]), with no clock: what
 /// is left of the looking time is given at each turn. `to_look` trees are still to be looked
 /// at, this one included; `late` counts the trees not looked at for lack of time
@@ -8137,7 +8146,7 @@ fn other_trees(
         }
     };
     let others = listed_others(&trees, judged, (&place.common, linked, unlisted), blocked);
-    let mut looks = Looks::new(to_look(others.iter().map(|(tree, _, _, _)| tree.usable)));
+    let mut looks = looks_for(&others);
     // (how many trees, in how many of them a failure stands)
     let (mut looked_at, mut beyond) = (0_usize, (0_usize, 0_usize));
     for (tree, id, stands, olds) in others {
@@ -17802,6 +17811,38 @@ mod tests {
         assert_eq!(to_look([true; 20]), OTHER_TREES);
         assert_eq!(OTHER_TREES, 16);
         assert_eq!(to_look(std::iter::repeat_n(true, 16).chain([false; 4])), 16);
+    }
+
+    /// Review of lane `QA2d`, closing 3: the looks are built from the listed other trees
+    /// themselves ([`looks_for`]): six usable trees are six turns, the first with half the
+    /// time; a tree that is no working tree any more is no turn; twenty are sixteen.
+    #[test]
+    fn the_looks_are_built_from_the_listed_trees_themselves() {
+        fn others(trees: &[Worktree]) -> Vec<(&Worktree, String, bool, Vec<String>)> {
+            trees
+                .iter()
+                .map(|tree| (tree, String::new(), true, Vec::new()))
+                .collect()
+        }
+        let trees: Vec<Worktree> = (0..20)
+            .map(|n| Worktree {
+                path: std::path::PathBuf::from(format!("/p/t{n}")),
+                head: None,
+                usable: true,
+                bare: false,
+            })
+            .collect();
+        let mut six = looks_for(&others(&trees[..6]));
+        assert_eq!(six.to_look, 6);
+        assert_eq!(
+            six.turn(Duration::from_secs(6), true),
+            Some(Duration::from_secs(3))
+        );
+        let mut seven = trees[..7].to_vec();
+        seven[2].usable = false;
+        assert_eq!(looks_for(&others(&seven)).to_look, 6);
+        assert_eq!(looks_for(&others(&trees)).to_look, OTHER_TREES);
+        assert_eq!(looks_for(&others(&[])).to_look, 0);
     }
 
     /// Lane `QA2d` of 0.11.2 (KI-148): a share of exactly [`LOOK_SHARE`] is looked at, and one
