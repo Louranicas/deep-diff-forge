@@ -1400,9 +1400,24 @@ fn look_at_nested(
             return Ok(Err(Indirection::NestedUnlooked));
         }
         let at = top.join(path_from_bytes(dir.clone()));
-        // (a directory Git cannot open, it does not list either)
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            continue;
+        // Only a result Git, opening the same directory by its relative name as the same user,
+        // must also get passes (review of C2.10, F2: a `read_dir` error passed the directory, and
+        // a tracked directory past the system's bound by its absolute name, which Git opens by its
+        // shorter relative name, hid a nested `.git` leading outside): the directory gone
+        // (NotFound), or its own permission denies the reading (PermissionDenied: Git's `opendir`
+        // of it fails as well, and its listing looks at nothing under it). Any other error: not
+        // looked at.
+        let entries = match std::fs::read_dir(&at) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Ok(Err(Indirection::NestedUnlooked)),
         };
         let mut children = Vec::new();
         for entry in entries {
@@ -1410,7 +1425,11 @@ fn look_at_nested(
                 return Ok(Err(Indirection::NestedUnlooked));
             };
             let name = entry.file_name();
-            if name == ".git" || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            // (an entry whose type cannot be read is not looked at: round 1 skipped it)
+            let Ok(kind) = entry.file_type() else {
+                return Ok(Err(Indirection::NestedUnlooked));
+            };
+            if name == ".git" || !kind.is_dir() {
                 continue;
             }
             let mut child = dir.clone();

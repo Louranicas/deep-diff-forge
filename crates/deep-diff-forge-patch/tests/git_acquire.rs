@@ -2545,3 +2545,73 @@ fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
     let without = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(false), &within);
     assert!(matches!(without, Ok(Ok(_))), "{without:?}");
 }
+
+/// Review of C2.10, F2 (medium; reproduced on the base and on round 1's build, red first by the
+/// lane's probe): with untracked files, a tracked directory whose absolute name is past the
+/// system's bound (Git opens it by its shorter relative name) holding an untracked directory whose
+/// `.git` names a repository outside the roots, its `HEAD` a FIFO with no writer. Round 1's walk
+/// could not open the tracked directory, passed it, and Git's listing probed the nested `.git`
+/// and opened the FIFO. Now a `read_dir` error other than `NotFound` and `PermissionDenied` refuses
+/// as not looked at (`NestedUnlooked`). The `PermissionDenied` pass: the same layout under a tracked
+/// directory of mode 000, which Git, as the same user, cannot open either: answered, the outside
+/// FIFO not opened (a read that opened it would wait for the 5 s limit).
+#[test]
+fn a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either() {
+    let scratch = Scratch::new("c210-r2-f2");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(true)
+    };
+    // the long tracked directory
+    let top = base.join("long");
+    let r = c210_repo(&top, &["d/f"]);
+    let t = long_dir(&r, 4100, 't');
+    let made = Command::new("sh")
+        .args(["-c", "printf 'f\\n' > \"$1/f\"", "sh", &t])
+        .current_dir(&r)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    git_out(&r, &["add", "-A"]);
+    git_out(&r, &["commit", "-qm", "long"]);
+    let outside = outside_repository(&top, true);
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "mkdir \"$1/u\" && printf 'gitdir: %s\\n' \"$2\" > \"$1/u/.git\"",
+            "sh",
+            &t,
+        ])
+        .arg(&outside)
+        .current_dir(&r)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
+    assert!(
+        matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
+        "long: {:?}",
+        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+    );
+    assert!(took < std::time::Duration::from_secs(4), "long: {took:?}");
+    // the PermissionDenied pass
+    let top = base.join("denied");
+    let r = c210_repo(&top, &["t/f"]);
+    let outside = outside_repository(&top, true);
+    std::fs::create_dir_all(r.join("t/u")).unwrap();
+    std::fs::write(
+        r.join("t/u/.git"),
+        format!("gitdir: {}\n", outside.display()),
+    )
+    .unwrap();
+    chmod(&r.join("t"), 0o000);
+    let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
+    chmod(&r.join("t"), 0o755);
+    assert!(
+        matches!(answer, Ok(Ok(_))),
+        "denied: {:?}",
+        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+    );
+    assert!(took < std::time::Duration::from_secs(4), "denied: {took:?}");
+}
