@@ -427,6 +427,56 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   whose line held a terminal escape is shown unstyled, as the painter's rule says (it was
   syntax-coloured after escaping). The README's cockpit picture is captioned with the command that
   opens it (`review --side`).
+
+### Security (lane DS: the daemon's memory bounds)
+
+- **A session's retained size is the parsed patch payload it holds, every field of the model
+  counted** (`retained.rs`). The estimate left out a binary patch's body, a hunk's heading and the
+  stray text, so 64 sessions of a 66.9 MB binary patch reported 67,520 retained bytes while the
+  daemon held 6.3 GB under the 128 MiB cap. Each such session is now counted at 91,100,229 bytes, so
+  one is held at a time (each open evicts the one before). For 64 successive opens of this 66,932,430-byte fixture, VmRSS after the last reply was 190,192 KiB on `be05fa5f` and 226,860 KiB on `8838f448`. The maximum post-reply sample across the runs was 473,004 KiB. Process VmHWM reached 668,008 and 574,044 KiB, respectively. These measurements do not bound other runs. (The new session is parsed while the one it evicts is still held.) Not counted: a session's id and table entry (at most 64), the allocator's overhead, a
+  reader still holding an evicted session; an empty patch's session reports 0. `retained_bytes` and
+  `peak_retained_bytes` report the larger figures.
+- **A data request line is parsed only when a linear scan's estimate of its parse is within the line's limit** (`json_bound.rs`). Data requests are screened before full parsing. Reserved and overflow connections first classify a frame of at most 4,096 bytes, including its newline. The limit: 8 times its length plus 16 MiB, and at most 256 MiB. A denser line is
+  refused unparsed with `INVALID_REQUEST` (-32600, "request's JSON would take up to N bytes to
+  parse, … send fewer values"), on the socket, in `rpc` and in the MCP server; the refusal carries
+  the request's top-level `id` when a linear read finds it (a number, or a string of at most 256
+  bytes with no escape), else null, and on MCP only a line the scan proves to be a notification (valid JSON, an object whose top-level member names are all written literally, none of them `id`) gets no answer. MCP can return a −32600 error with null ID for a genuine density-refused notification when any top-level member name contains a JSON escape. Earlier versions that stayed silent on that spelling include 0.11.1. On the MCP dense refusal path, identifying a possible notification takes additional linear passes over the frame. The syntax pass builds no JSON value tree and uses temporary heap storage proportional to nesting depth. The check is a skipped-value syntax pass: it accepts some number and escape forms the ordinary reader rejects, and it decides only silence, never acceptance. Before, every
+  line was parsed whole first: a 79 MiB line of `[0,0,…]` took the daemon to 2.67 GB and two at
+  once to 5.34 GB (the MCP server 1.1 GB for a 64 MiB line). `params` and the id are moved out of a
+  parsed request, not copied (the copy was half of that), and a request weighs the larger of its
+  method's weight and its parsed form in the 128 MiB in-flight budget. Refused now where 0.11.1
+  answered: such dense lines, including `findings.verify` with 17,500 or more minimal six-member findings (17,400 answered, measured), and a request whose other members do not fit beside its patch: A patch in JSON (its newlines escaped) counts three times its length in the estimate, so beside a patch of P bytes the other members of a request get at most 256 MiB − 3 × P of parsed form (16 MiB when the patch fills the 80 MiB line). All members and the estimated escape scratch share the whole-line parse budget. The measured 83,533,757-byte findings request had an estimated cost of 270,251,246 bytes and exceeded the 268,435,456-byte limit.
+- **The control requests skip the data admission queue.** `daemon.health`, `daemon.status`,
+  `daemon.metrics` and `daemon.shutdown`, in a line of at most 4 KiB, do not wait behind data
+  requests for the in-flight budget; before, `daemon.health` waited 4.4 s behind two large requests
+  and either could be refused busy after 30 s. They still need a connection: a data slot, one of
+  the two control slots, or beyond them the overflow thread, which answers only `daemon.shutdown`.
+- **Connections beyond every slot no longer hold the accept loop.** One overflow thread reads them
+  without blocking. Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. If an overflow stage fills, it can discard its own oldest connection, including a partly sent stop. The client must retry that stop. Before (0.11.1 too), the accept loop read each for 250 ms: a stop
+  behind 12 silent connections took 3.07 s, and arrivals could hold it off without end.
+- **A new `--socket` parent is secured through a handle.** It is created at mode `0700` and set
+  through a descriptor opened without following a link; before, it was chmodded by path, so a link
+  put in its place in between had its target chmodded (the bind was refused after). Under a umask
+  that takes the owner's read permission away (0477), such a directory cannot be opened to be
+  secured: the start is refused, exit 6 (0.11.1 chmodded it by path and served). If the new leaf cannot be opened for owner read, startup reports how to supply a private parent. Cleanup attempts to remove empty directories at the paths created during this start. Failure while creating an ancestor can instead report the operating-system error.
+- **With `--log-format json` a panic is one JSON log line** (event `panic`); before, Rust's text
+  panic message went to the JSON log.
+- Stated, not changed (limit L8a, each held by a test of today's behaviour): a client of the
+  daemon's own account can hold every data slot while it keeps sending; sessions are the account's,
+  not a connection's; a disconnect does not cancel a request's work.
+- The daemon's sentences in `SECURITY.md`, `docs/reference/mcp-sdk-daemon.md`,
+  `docs/OPERATIONS_AND_DAEMON.md`, `docs/API_AND_IPC.md`, `docs/ARCHITECTURE.md`,
+  `docs/PERFORMANCE_AND_NOVELTY.md` and `docs/reference/verified-agent-findings.md` say the above;
+  "a waiting request is never overtaken" became "among data requests", and findings past 10,000
+  are counted as `over_limit` only within the parse limit (about 17,000 findings of a few short
+  members).
+- Test repair (KI-250): `a_closed_peer_ends_the_response_at_once_not_at_its_limit` shuts the
+  client's end down both ways before dropping it. A child process that another test spawns holds a
+  copy of every descriptor between its fork and its exec, so the dropped end could still be open:
+  with a thread spawning `/bin/true` beside the test's body, 360 to 419 of 200,000 writes were
+  reported written (none with the shutdown, of 600,000).
+
 ### Words made true of the code (lane T1.4)
 
 - **`review_change`'s refusal of a link in the Git directory says what it refuses** (register

@@ -26,6 +26,9 @@ deep-diff-forge review --findings found.jsonl < change.patch              # the 
   not this patch's `input_sha256`), `unknown_path`, `unknown_address`, `line_outside_hunk`,
   `duplicate` (same agent, title and anchor) or `too_long`.
 - **Limits.** At most 10,000 findings and 8 MiB per call; the rest are counted as `over_limit`.
+  Over the daemon, `rpc` and MCP, a request whose findings parse into more than 8 times their
+  bytes plus 16 MiB (about 17,000 findings of a few short members) is refused with -32600 before
+  it is read; within that, findings past 10,000 are counted as `over_limit`.
 - **Claims are not checked.** DDF checks *where* a finding points, never *what* it says.
   `claim_verified` is always `false`, every accepted finding says `source: "agent"`, and
   findings never enter `review.v0`. In the cockpit they are agent notes, never grounded, and an
