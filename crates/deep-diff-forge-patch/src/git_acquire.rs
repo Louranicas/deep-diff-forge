@@ -1584,7 +1584,14 @@ impl Drop for CheckIgnore {
 /// not a regular file or a link (a FIFO held the read). A `HEAD` Git does not take for one ends
 /// the look: Git reads nothing further. [`Nested::Repository`] where Git reads it as a nested
 /// repository (its `HEAD` a link into `refs/`, or a file holding `ref: refs/` or a full object id;
-/// `objects` and `refs` directories every user may enter; not the top's own Git directory `git_dir`).
+/// `objects` and `refs` directories this process may search, [`searchable`]; not the top's own Git
+/// directory `git_dir`).
+///
+/// The rule of doubt (review of C2.10, F3): whenever this cannot establish that Git takes the
+/// directory for a repository, the answer is [`Nested::Plain`] and the walk enters it. Entering is
+/// the safe direction: a directory entered is looked at (its own nested `.git` entries too), while
+/// a directory skipped is trusted to be skipped by Git as well; round 1 skipped a directory whose
+/// `HEAD` it read otherwise than Git, and missed a `.git` leading outside below it.
 fn nested_git_dir(
     dir: &Path,
     git_dir: &Path,
@@ -1676,7 +1683,7 @@ fn nested_git_dir(
             }
             Ok(found) => found,
         };
-        if found.is_dir() && everyone_enters(&found) {
+        if found.is_dir() && searchable(&common.join(part)) {
             entered += 1;
         }
     }
@@ -1687,9 +1694,17 @@ fn nested_git_dir(
     })
 }
 
-/// Whether a regular file `HEAD` holds what Git 2.56.1's `validate_headref` takes for a ref: in
-/// its first 255 bytes, `ref:` then white space then `refs/`, or a full object id (40 hex digits
-/// begin either form Git reads).
+/// Whether a regular file `HEAD` holds what Git 2.56.1's `validate_headref` (`setup.c` 350) takes
+/// for a ref, read line by line against it (review of C2.10, F3): Git reads at most 255 bytes
+/// into a C string, so a NUL ends what it compares (a NUL among the bytes compared here fails
+/// both); `ref:`, then any run of Git's white space (space, tab, LF, CR: `sane_ctype`; round 1
+/// also took `\v` and `\f`), then `refs/`; or `get_oid_hex_any`: the first 64, else 40, bytes
+/// hex digits of either case, whatever follows (40 hex digits begin both forms). A `ref:` with no
+/// white space counts; trailing bytes count; a file of more than 255 bytes is read as its first
+/// 255. A read that fails is "not a ref", so the walk enters the directory (the rule of doubt);
+/// Git's `open` of the same file fails or not as this one does. (`HEAD` as a link is read by
+/// `readlink` by both, and a `HEAD` that is neither a file nor a link is refused before this:
+/// [`nested_git_dir`].)
 fn head_names_a_ref(head: &Path) -> bool {
     let mut bytes = Vec::new();
     let read = std::fs::File::open(head).and_then(|file| file.take(255).read_to_end(&mut bytes));
@@ -1697,26 +1712,29 @@ fn head_names_a_ref(head: &Path) -> bool {
         return false;
     }
     if let Some(rest) = bytes.strip_prefix(b"ref:") {
+        // (Git's `isspace` is its own `sane_ctype` table: space, tab, line feed and carriage
+        // return only; round 1 also took `\v` and `\f`, judged such a directory a repository
+        // that Git enters, and missed a nested `.git` below it: review of C2.10, F3)
         let at = rest
             .iter()
-            .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+            .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
             .unwrap_or(rest.len());
         return rest[at..].starts_with(b"refs/");
     }
     bytes.len() >= 40 && bytes[..40].iter().all(u8::is_ascii_hexdigit)
 }
 
-/// A directory every user may enter (Git's `access(X_OK)`, for a server that is not the owner);
-/// off Unix, never, so the walk goes on into the directory.
-#[cfg(unix)]
-fn everyone_enters(found: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    found.permissions().mode() & 0o111 == 0o111
-}
-
-#[cfg(not(unix))]
-fn everyone_enters(_: &std::fs::Metadata) -> bool {
-    false
+/// Whether this process may search the directory `dir`, as Git's `access(dir, X_OK)` asks of the
+/// same user: the kernel is asked by an `lstat` of a name in it, which a missing search
+/// permission refuses (EACCES) whatever grants it (mode bits, an ACL, the owner). Found or not
+/// found: searchable; anything else: not known, so "no", and the walk enters the directory
+/// (review of C2.10, R2 and ruling row 11: round 1 read the mode's `0o111` bits, which an ACL can
+/// contradict).
+fn searchable(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir.join(".ddf-search-probe")) {
+        Ok(_) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Acquire `selection` from the repository containing `repo`.

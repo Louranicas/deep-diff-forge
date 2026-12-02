@@ -2615,3 +2615,92 @@ fn a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either(
     );
     assert!(took < std::time::Duration::from_secs(4), "denied: {took:?}");
 }
+
+/// Review of C2.10, F3 (medium; reproduced on the base and on round 1's build, red first by the
+/// lane's probe): round 1 took `\v` and `\f` as white space after `ref:` in a nested `HEAD`,
+/// judged the directory a repository that Git enters, and missed a `.git` below it leading
+/// outside. Each form of a nested `HEAD` that Git's `validate_headref` reads one way or the other
+/// is a member, and the verdict is Git's own, asked of Git: `git ls-files --others` either lists
+/// `D/` (Git took `D` for a repository and did not enter it: the read must be answered, `D/`
+/// omitted) or does not (Git entered `D`, probing `D/E/.git`, which names a directory outside: the
+/// read must be refused). Forms: `ref:\v`, `ref:\f`, `ref: ` (control), `ref:` with no white space,
+/// a run of tab, LF and space, 40 hex digits in lower and in upper case, 39, 40 followed by other
+/// bytes, a NUL after `ref:`, a 300-byte `ref:` line, and `HEAD` as a link into `refs/` and as a
+/// link elsewhere.
+#[test]
+fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
+    let scratch = Scratch::new("c210-r2-f3");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let hex = "0123456789abcdef0123456789abcdef01234567";
+    let forms: Vec<(&str, Vec<u8>)> = vec![
+        ("ref:\\v", b"ref:\x0brefs/heads/main\n".to_vec()),
+        ("ref:\\f", b"ref:\x0crefs/heads/main\n".to_vec()),
+        ("ref: (control)", b"ref: refs/heads/main\n".to_vec()),
+        (
+            "ref: with no white space",
+            b"ref:refs/heads/main\n".to_vec(),
+        ),
+        (
+            "ref: tab, LF, space",
+            b"ref:\t\n refs/heads/main\n".to_vec(),
+        ),
+        ("40 hex", format!("{hex}\n").into_bytes()),
+        ("40 HEX", format!("{}\n", hex.to_uppercase()).into_bytes()),
+        ("39 hex", format!("{}\n", &hex[..39]).into_bytes()),
+        ("40 hex and more", format!("{hex}garbage").into_bytes()),
+        ("ref: NUL", b"ref:\0refs/heads/main\n".to_vec()),
+        (
+            "a 300-byte ref line",
+            format!("ref: refs/heads/{}\n", "x".repeat(284)).into_bytes(),
+        ),
+        ("a link into refs/", Vec::new()),
+        ("a link elsewhere", Vec::new()),
+    ];
+    for (n, (form, head)) in forms.into_iter().enumerate() {
+        let top = base.join(format!("m{n}"));
+        let r = c210_repo(&top, &["f"]);
+        let outside = top.join("outside/plain");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("HEAD"), "garbage\n").unwrap();
+        let d = r.join("D");
+        std::fs::create_dir_all(d.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(d.join(".git/refs")).unwrap();
+        match form {
+            "a link into refs/" => {
+                std::os::unix::fs::symlink("refs/heads/main", d.join(".git/HEAD")).unwrap();
+            }
+            "a link elsewhere" => {
+                std::os::unix::fs::symlink("elsewhere", d.join(".git/HEAD")).unwrap();
+            }
+            _ => std::fs::write(d.join(".git/HEAD"), &head).unwrap(),
+        }
+        std::fs::create_dir_all(d.join("E")).unwrap();
+        std::fs::write(d.join("E/.git"), format!("gitdir: {}\n", outside.display())).unwrap();
+        // Git's own verdict
+        let listed = git_out(&r, &["ls-files", "--others", "--exclude-standard", "-z"]);
+        let git_took_a_repository = listed.split(|&b| b == 0).any(|entry| entry == b"D/");
+        let opts = GitAcquireOptions {
+            time_limit: std::time::Duration::from_secs(5),
+            ..options(true)
+        };
+        let (answer, _) = within_untracked(&r, &top.join("root"), &opts);
+        if git_took_a_repository {
+            let acq = answer
+                .unwrap_or_else(|e| panic!("{form}: {e}"))
+                .unwrap_or_else(|why| {
+                    panic!("{form}: refused {why:?} where Git took D for a repository")
+                });
+            assert_eq!(
+                acq.omitted_untracked(),
+                [GitPath::from_bytes(b"D/".to_vec())],
+                "{form}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Ok(Err(Indirection::Nested))),
+                "{form}: Git entered D and probed D/E/.git, the read was not refused: {:?}",
+                answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+            );
+        }
+    }
+}
