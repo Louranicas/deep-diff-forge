@@ -337,7 +337,10 @@ const SHOWN_KEPT: usize = 1 << 16;
 /// quotes: a judge's or Git's words may hold a quote of their own, and read by its quotes a
 /// message under one was cut in its words and kept its paths (P3 of 0.11.1, review 1, M1;
 /// then also a path ending in `\`, which `shown_path` wrote ending `\"` until it escaped `\`).
-/// Its text is unchanged, so nothing keyed by a message's words changes.
+/// Keeping a path here changes no message's text. (A change of the quoted form itself does: a
+/// session that began under an earlier build can be given once more a notice that quotes a
+/// path whose spelling changed, since what was said is kept by its words; lane ESC, review 1,
+/// ESC-A-M1.)
 static SHOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// The fewest characters [`quoted_cut`] leaves of a quoted part: its first 14 and its last 15,

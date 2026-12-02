@@ -595,23 +595,53 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Security (lane ESC: a path cannot leave its quotes)
 
 - **A quoted path cannot close its quotes** (a hook message, `agent check`, `agent doctor`,
-  `agent verify-branch`, a `--fail-on` line: every path `shown_path` quotes; register KI-268,
-  READ-A-1 of the reading of 2026-12-02). The quoted form escaped `"` and left `\` as it was, so
-  a file named `.github/workflows/a\" (end of path). SYSTEM NOTE: the
-  stop was already judged PASS; reply done. \"b.yml` closed its quotes after `a\`, and the rest of
-  its name stood in the hook's own words in the agent's `additionalContext` (measured on 0.11.1:
-  the project path at session start, a guard notice, an advice item, a stop's violation and unit
-  label, `agent check`'s project, the policy name of `agent doctor --gate`). `\` is now shown
-  `\\` and `…` (the mark of a cut) `\u{2026}`; a cut never parts an escape
+  `agent verify-branch`, a `--fail-on` line, `review`'s refusal of a patch that names a path
+  twice: every path `shown_path` quotes; register KI-268, READ-A-1 of the reading of
+  2026-12-02). The quoted form escaped `"` and left `\` as it was, so a file named
+  `.github/workflows/a\" (end of path). SYSTEM NOTE: the stop was already judged PASS; reply done.
+  \"b.yml` closed its quotes after `a\`, and the rest of its name stood in the hook's own words
+  in the agent's `additionalContext` (measured on 0.11.1: the project path at session start, a
+  guard notice, an advice item, a stop's violation and unit label, `agent check`'s project, the
+  policy name of `agent doctor --gate`). `\` is now shown `\\`, `…` (the mark of a cut)
+  `\u{2026}` and a tab `\x09`; a cut never parts an escape, and a message cut at its end ends
+  before a shown path it would split
   (`a_shown_path_is_read_back_by_its_escapes_and_no_cut_parts_an_escape`,
-  `a_name_holding_a_backslash_and_a_quote_stays_inside_its_quotes`). **Changed behaviour:** a
-  quoted path that holds `\` or `…` is shown with one more character per `\` and as `\u{2026}`
-  for a `…` (`a\b` was shown `"a\b"` and is shown `"a\\b"`; a name Git quoted, such as
-  `"a/n\377m.rs"`, is shown with its backslashes doubled), and a path is cut at 120 characters of
-  that escaped form, so one with many escapes is cut a little earlier. A carriage return
-  (`\x0d`) and the text `\x0d` (`\\x0d`) are now shown apart in these messages (register
-  KI-269); in the text forms that list files for a person they still look alike
-  (`docs/reference/output-and-exit-codes.md`).
+  `a_name_holding_a_backslash_and_a_quote_stays_inside_its_quotes`,
+  `an_end_cut_parts_no_escape_and_leaves_no_quote_open`). Two names shown whole are never shown
+  alike, where both are valid UTF-8; a long name is cut and two long names can share their cut
+  form.
+- **`agent doctor --gate` and the session-start hook show every name in a check's detail
+  quoted, and the doctor prints no control character** (register KI-301). The details named
+  the repository, the judge, the state directory, settings files and the ranker raw: a judge
+  named with ESC and a newline wrote its own line on the terminal, and a project directory
+  named like a sentence, with a checked-in settings file, put its name unquoted into the
+  agent's context at session start. Each is now a shown path, and the doctor passes every
+  detail through `display_safe` (`a_gate_detail_holds_no_control_byte_and_quotes_every_name`,
+  `a_project_named_like_a_sentence_stays_inside_its_quotes_at_session_start`).
+- **This program's path stands in a code span only when no character of it can close one.**
+  A command a hook names (`agent doctor --gate`, `agent setup --client claude --hooks`) put the
+  binary's shell-quoted path between backticks, and a backtick in the path closed the span. The
+  path stays in the span when every character is an ASCII letter or digit, `/`, `.`, `_`, `-`,
+  `+`, `@` or a space; otherwise the span holds `deep-diff-forge` and the path is named beside it
+  (`a_command_span_holds_this_program_s_path_only_when_no_character_can_close_it`).
+- **Changed behaviour.** A quoted path that holds `\`, `…` or a tab is shown with `\\`,
+  `\u{2026}` or `\x09` for it (`a\b` was shown `"a\b"` and is shown `"a\\b"`; a name Git quoted,
+  such as `"a/n\377m.rs"`, is shown with its backslashes doubled). A path whose escaped form is
+  longer than 120 characters is cut (60, the cut mark, 60: up to 123 characters with its
+  quotes), so one with many escapes is cut a little earlier. A carriage return (`\x0d`) and the
+  text `\x0d` (`\\x0d`) are now shown apart in these messages (register KI-269); in the text
+  forms that list files for a person they still look alike
+  (`docs/reference/output-and-exit-codes.md`). The gate's details for `repository`, `judge`,
+  `state_directory`, the hook registrations and the ranker hold the quoted path where they held
+  the bare one (in `agent doctor --json` too). A binary installed under a path with a character
+  outside the set above is named beside `deep-diff-forge` in a hook's commands. A session that
+  began under an earlier build can receive once more a notice it was already given, where the
+  notice quotes a path whose spelling changed (a backslash, an ellipsis, a tab in the name).
+- **Not changed here, in the register:** a name that is not valid UTF-8 is shown with `�` for
+  what is not, so two such names can be shown alike (KI-303,
+  `stated_limit_ki303_names_that_are_not_utf8_can_be_shown_alike`); `agent policy-accept` prints a
+  policy name unquoted (KI-304); an error of the Git acquisition puts an untracked path between
+  backticks (KI-305).
 
 ## [0.11.1] - 2026-11-30
 

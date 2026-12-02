@@ -14628,6 +14628,47 @@ fn a_name_holding_a_backslash_and_a_quote_stays_inside_its_quotes() {
     );
 }
 
+/// A stated limit, register KI-303 (lane ESC, review 1, ESC-CL-2): a name that is not valid
+/// UTF-8 is converted lossily before it is quoted, so nested repositories named `n<FF>`,
+/// `n<FE>` and `n�` are all shown `"n�"` in a stop's words. `SECURITY.md` says so ("where
+/// both are valid UTF-8"); when the rendering of such names changes, this test and that
+/// sentence change together.
+#[test]
+fn stated_limit_ki303_names_that_are_not_utf8_can_be_shown_alike() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let scratch = Scratch::new("hook-ki303");
+    let root = repository(&scratch);
+    start(&root, "s1");
+    for raw in [&b"n\xff"[..], b"n\xfe", "n\u{fffd}".as_bytes()] {
+        let nested = root.join(OsStr::from_bytes(raw));
+        std::fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "--quiet"]);
+        std::fs::write(nested.join("f"), "x\n").unwrap();
+    }
+    silence_a_lint(&root);
+    let (script, _, _) = failing_judge(&scratch);
+    let decision = stop_from(&root, "s1", &script);
+    let words = stop_words(&decision);
+    let mut shown = Vec::new();
+    let mut rest = words;
+    while let Some(at) = rest.find('"') {
+        if let Some((name, after)) = read_form(&rest[at..]) {
+            shown.push(name);
+            rest = after;
+        } else {
+            rest = &rest[at + 1..];
+        }
+    }
+    let nested: Vec<&String> = shown
+        .iter()
+        .filter(|name| name.starts_with('n') && name.chars().count() == 2)
+        .collect();
+    assert!(
+        nested.len() >= 2 && nested.iter().all(|name| name.as_str() == "n\u{fffd}"),
+        "the nested repositories are not all shown \"n\u{fffd}\" (the limit KI-303 states): {words}"
+    );
+}
+
 /// F6.b: a guard file is one by its whole path components: a file whose name only ends or
 /// begins like one, or that stands where the table does not name it, gets no notice.
 #[test]
