@@ -1991,6 +1991,27 @@ mod runner_tests {
 
     /// Directories laid out as a Git directory for [`look_within`]: `.git` under a top level,
     /// with `objects/ab` and `refs/heads/main`.
+    /// Review of C2.8b, ruling 1 row 8: a name holding a NUL is refused by `exact_name` itself
+    /// (the system's path conversion refuses it too: this is held here, not only there); the
+    /// same name without the NUL is read, and its final line ends dropped.
+    #[test]
+    fn a_name_holding_a_nul_is_refused_by_the_reader() {
+        let dir = Scratch::new("exact-name-nul");
+        let file = dir.join("gitfile");
+        std::fs::write(&file, b"gitdir: ../gd\0/../o\n").unwrap();
+        assert_eq!(
+            exact_name(&file, b"gitdir: "),
+            None,
+            "a name holding a NUL was read"
+        );
+        std::fs::write(&file, b"gitdir: ../gd/../o\r\n").unwrap();
+        assert_eq!(
+            exact_name(&file, b"gitdir: ").map(|(name, _)| name),
+            Some(OsString::from("../gd/../o")),
+            "(control) the same name without the NUL"
+        );
+    }
+
     fn layout(name: &str) -> (Scratch, RepositoryDirs) {
         let dir = Scratch::new(&format!("look-{name}"));
         let top = dir.path().to_path_buf();
