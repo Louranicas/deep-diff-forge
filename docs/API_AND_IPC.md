@@ -527,7 +527,7 @@ carry their own versioned schema names:
 | `deep-diff-forge.diagnostics.v0` | `--diagnostics --json`, `diff.diagnostics`, MCP `diagnose_patch` / `review_change(diagnostics)`, SDKs | Every ranking label located (`<label>@line` or `<label>@file`) with `cases`, `repairs`, `not_accepted`, `texts`; JSON Schema via `schema diagnostics` |
 | `deep-diff-forge.finding.v0` / `deep-diff-forge.findings.v0` | `findings verify`, `findings.verify`, MCP `verify_findings` | Agent finding input & verified verdict (`claim_verified: false`) |
 | `deep-diff-forge.review-outline.v0` / `deep-diff-forge.review-hunks.v0` | `--outline`, `--hunks`, `review.outline`, `review.hunks`, `review.change`, MCP | Budgeted, cursor-paged review views |
-| `deep-diff-forge.review-summary.v0` / `deep-diff-forge.rank-summary.v0` | MCP `review_patch` / `rank_patch` over 256 KiB | Bounded MCP summaries with the same seal |
+| `deep-diff-forge.review-summary.v0` / `deep-diff-forge.rank-summary.v0` | MCP `review_patch` / `rank_patch` over 256 KiB | Bounded MCP summaries with the same seal: the whole answer, both copies, at most 256 KiB; what does not fit is counted in `omitted_files`, a path over 4,096 bytes is cut (`path_truncated: true`) |
 | `deep-diff-forge.daemon-metrics.v0` | `daemon metrics`, `daemon.metrics` | Runtime counters & 24-bucket latency histograms (`--format prometheus` renders text 0.0.4) |
 | `deep-diff-forge.hook-state.v13` | `agent hook {session-start,post-tool,stop}` | Per-session hook state (`STATE_OWN = 13`, `STATE_FLOOR = 10`, HMAC-SHA-256 keyed history, guard-file tracking) |
 | `deep-diff-forge.agent-{setup,doctor,check,verify-branch}.v0` | `agent {setup,doctor,check,verify-branch} --json` | Agent integration & branch verification documents |

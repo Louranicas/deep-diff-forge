@@ -16,7 +16,8 @@ use deep_diff_forge_daemon::pages::{self, MIN_PAGE_BYTES, PageError, escape_hidd
 use deep_diff_forge_daemon::views::{MAX_MAX_BYTES, Page};
 use deep_diff_forge_daemon::{
     Engine, INPUT_CONTRACT_REFUSED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-    PATCH_PARSE_FAILED, Request, RpcError, bounded_message, dispatch, whole_number,
+    PATCH_PARSE_FAILED, RESOURCE_EXHAUSTED, Request, RpcError, bounded_message, dispatch,
+    whole_number,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -303,6 +304,11 @@ pub const REVIEW_FULL_CAP: usize = 256 * 1024;
 
 /// The most files a review summary lists; the rest are counted in `omitted_files`.
 pub const SUMMARY_FILE_LIMIT: usize = 1000;
+
+/// The most bytes of a path a summary lists (a review summary's file or `selected` name, a rank
+/// summary's file): a longer path is cut at a character boundary and its entry says
+/// `path_truncated: true`. Linux holds no longer path (`PATH_MAX`); a patch can name one.
+pub const SUMMARY_PATH_BYTES: usize = 4096;
 
 const READ_ONLY: &str = r#"{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}"#;
 
@@ -1004,12 +1010,12 @@ fn review_tool_with(mut arguments: Map<String, Value>, cap: usize) -> Value {
     }
     let full_bytes = review.to_string().len();
     if summary_only {
-        structured(summarize(&review, full_bytes, "summary requested"))
+        structured(summarize(&review, full_bytes, "summary requested", cap))
     } else if full_bytes > cap {
         let reason = format!(
             "the full review is {full_bytes} bytes, over the {cap}-byte cap; pass paths to see chosen files in full, or rank_patch for risk order"
         );
-        structured(summarize(&review, full_bytes, &reason))
+        structured(summarize(&review, full_bytes, &reason, cap))
     } else {
         structured(review)
     }
@@ -1042,30 +1048,61 @@ fn rank_tool_with(arguments: Map<String, Value>, cap: usize) -> Value {
         return json!({"content": [{"type": "text", "text": safe_text(&canonical)}], "isError": false, "structuredContent": document});
     }
     let ranked = document["ranked"].as_array().map_or(&[][..], Vec::as_slice);
-    // Room for the summary's own fields, so the whole answer stays within the cap.
-    let mut budget = cap.saturating_sub(RANK_SUMMARY_OVERHEAD);
-    let kept: Vec<Value> = ranked
-        .iter()
-        .take_while(|entry| {
-            let bytes = entry.to_string().len() + 1;
-            let fits = bytes <= budget;
-            if fits {
-                budget -= bytes;
-            }
-            fits
+    // The highest-ranked files while the whole answer as written, both copies, is within the
+    // cap. Before (register KI-278), the cap counted one copy, and a summary of a large ranking
+    // was written at twice it.
+    let entries: Vec<Value> = ranked.iter().cloned().map(cut_path).collect();
+    let with = |kept: usize| {
+        json!({
+            "schema": "deep-diff-forge.rank-summary.v0",
+            "input_sha256": document["input_sha256"],
+            "tool": document["tool"],
+            "reason": format!("the full ranking is {full_bytes} bytes, over the {cap}-byte cap; these are the highest-ranked files that fit"),
+            "full_bytes": full_bytes,
+            "total_files": ranked.len(),
+            "omitted_files": ranked.len() - kept,
+            "files": entries[..kept],
         })
-        .cloned()
-        .collect();
-    structured(json!({
-        "schema": "deep-diff-forge.rank-summary.v0",
-        "input_sha256": document["input_sha256"],
-        "tool": document["tool"],
-        "reason": format!("the full ranking is {full_bytes} bytes, over the {cap}-byte cap; these are the highest-ranked files that fit"),
-        "full_bytes": full_bytes,
-        "total_files": ranked.len(),
-        "omitted_files": ranked.len() - kept.len(),
-        "files": kept,
-    }))
+    };
+    structured(with(most_that_fit(entries.len(), cap, &with)))
+}
+
+/// `entry` with its `path` cut to [`SUMMARY_PATH_BYTES`] at a character boundary, and
+/// `path_truncated: true` when it was cut.
+fn cut_path(mut entry: Value) -> Value {
+    if let Some(path) = entry["path"].as_str()
+        && path.len() > SUMMARY_PATH_BYTES
+    {
+        let end = (0..=SUMMARY_PATH_BYTES)
+            .rev()
+            .find(|&i| path.is_char_boundary(i))
+            .unwrap_or(0);
+        let cut = path[..end].to_owned();
+        entry["path"] = json!(cut);
+        entry["path_truncated"] = json!(true);
+    }
+    entry
+}
+
+/// The largest `k` from 0 to `count` whose summary `with(k)` (its first `k` items listed), as a
+/// tool result written on the line ([`structured`], [`emitted`]: both copies, every escape), is
+/// within `cap`; 0 when none is. The result grows with `k` (an item adds more than the count of
+/// the items left out can lose), so halving finds it.
+fn most_that_fit(count: usize, cap: usize, with: &dyn Fn(usize) -> Value) -> usize {
+    let fits = |k: usize| emitted(&structured(with(k))) <= cap;
+    if fits(count) {
+        return count;
+    }
+    let (mut low, mut high) = (0, count);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low
 }
 
 /// A review.v0 file's added and removed lines.
@@ -1082,12 +1119,14 @@ fn line_counts(file: &Value) -> (u64, u64) {
     (additions, deletions)
 }
 
-/// The bytes a rank summary needs besides its file entries (schema, reason and counts).
-const RANK_SUMMARY_OVERHEAD: usize = 512;
-
 /// A bounded `deep-diff-forge.review-summary.v0`: the review's seal and totals, and per-file counts
-/// for at most [`SUMMARY_FILE_LIMIT`] files in patch order.
-fn summarize(review: &Value, full_bytes: usize, reason: &str) -> Value {
+/// for at most [`SUMMARY_FILE_LIMIT`] files in patch order, as many as keep the whole tool result
+/// as written (both copies) within `cap`; the rest are counted in `omitted_files`. Each path is
+/// cut to [`SUMMARY_PATH_BYTES`] (`path_truncated: true`); the `selected` names, cut the same way,
+/// take at most half the cap (`selected_truncated: true` when one was cut or left out). Before
+/// (register KI-278), the summary listed 1,000 whole paths whatever their size: 40 MB for a
+/// 20 MB review.
+fn summarize(review: &Value, full_bytes: usize, reason: &str, cap: usize) -> Value {
     let files = review["files"].as_array().map_or(&[][..], Vec::as_slice);
     let listed: Vec<Value> = files
         .iter()
@@ -1104,7 +1143,7 @@ fn summarize(review: &Value, full_bytes: usize, reason: &str) -> Value {
             if let Some(lossy) = file.get("lossy_lines") {
                 entry["lossy_lines"] = lossy.clone();
             }
-            entry
+            cut_path(entry)
         })
         .collect();
     let mut summary = json!({
@@ -1115,13 +1154,39 @@ fn summarize(review: &Value, full_bytes: usize, reason: &str) -> Value {
         "reason": reason,
         "full_bytes": full_bytes,
         "summary": review["summary"],
-        "files": listed,
-        "omitted_files": files.len().saturating_sub(SUMMARY_FILE_LIMIT),
+        "files": [],
+        "omitted_files": files.len(),
     });
-    if let Some(selected) = review.get("selected") {
-        summary["selected"] = selected.clone();
+    if let Some(selected) = review.get("selected").and_then(Value::as_array) {
+        let names: Vec<Value> = selected
+            .iter()
+            .map(|name| cut_path(json!({"path": name})))
+            .collect();
+        if names.iter().any(|n| n.get("path_truncated").is_some()) {
+            summary["selected_truncated"] = json!(true);
+        }
+        let listing =
+            |kept: usize| -> Value { names[..kept].iter().map(|n| n["path"].clone()).collect() };
+        let kept = {
+            let with = |kept: usize| {
+                let mut with = summary.clone();
+                with["selected"] = listing(kept);
+                with
+            };
+            most_that_fit(names.len(), cap / 2, &with)
+        };
+        summary["selected"] = listing(kept);
+        if kept < names.len() {
+            summary["selected_truncated"] = json!(true);
+        }
     }
-    summary
+    let with = |kept: usize| {
+        let mut with = summary.clone();
+        with["files"] = json!(listed[..kept]);
+        with["omitted_files"] = json!(files.len() - kept);
+        with
+    };
+    with(most_that_fit(listed.len(), cap, &with))
 }
 
 /// One registry entry as JSON, the same in `explain --json`, `schema exit-codes` and MCP. It lives
@@ -1305,12 +1370,32 @@ fn serve_server(
         if let Some(response) = response {
             // Every line escapes every hidden character of its strings, as the daemon's
             // `diff.diagnostics` line does; the value is the same.
-            let line = safe_text(&response.to_string());
+            let line = bounded_line(&response, safe_text(&response.to_string()), cap);
             writeln!(output, "{line}")?;
             output.flush()?;
         }
     }
     Ok(())
+}
+
+/// `line` when it and its newline are within `cap`, the cap the server holds a request line to;
+/// else the error `RESOURCE_EXHAUSTED` for the response's id that names the answer's size, as the
+/// daemon's socket does, without the id if the id alone would put it over. Before (register
+/// KI-278), the server wrote an answer line of any size.
+fn bounded_line(response: &Value, line: String, cap: usize) -> String {
+    if line.len() < cap {
+        return line;
+    }
+    let message = format!(
+        "the answer is {} bytes with its newline, over this server's {cap}-byte line cap; ask for less (fewer paths, detail \"summary\", a smaller max_bytes, fewer findings)",
+        line.len() + 1
+    );
+    let id = response.get("id").cloned().unwrap_or(Value::Null);
+    let answer = safe_text(&error(&id, RESOURCE_EXHAUSTED, &message, None).to_string());
+    if answer.len() < cap {
+        return answer;
+    }
+    safe_text(&error(&Value::Null, RESOURCE_EXHAUSTED, &message, None).to_string())
 }
 
 #[cfg(test)]
@@ -1567,8 +1652,9 @@ mod tests {
         );
     }
 
-    /// The summary keeps exactly the longest rank-order prefix whose entries (each with its comma)
-    /// fit the cap less the summary's own overhead: no fewer files than fit, and no more.
+    /// The summary keeps exactly the longest rank-order prefix whose whole answer, as written
+    /// with both copies, fits the cap: no fewer files than fit, and no more (register KI-278:
+    /// before, the cap counted one copy, less a fixed overhead).
     #[test]
     fn the_rank_summary_is_filled_exactly() {
         use std::fmt::Write as _;
@@ -1583,22 +1669,38 @@ mod tests {
         };
         let plan = rank_tool_with(arguments(), usize::MAX)["structuredContent"].clone();
         let entries = plan["ranked"].as_array().unwrap();
-        let fit: usize = entries[..100]
-            .iter()
-            .map(|entry| entry.to_string().len() + 1)
-            .sum();
-        for (slack, kept) in [
-            (0, 100),
-            (entries[100].to_string().len(), 100),
-            (entries[100].to_string().len() + 1, 101),
-        ] {
-            let over = rank_tool_with(arguments(), RANK_SUMMARY_OVERHEAD + fit + slack);
+        let mut filled = 0;
+        // Up to the canonical size, where the full ranking is returned instead.
+        let canonical = rank_tool_with(arguments(), usize::MAX)["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .len();
+        for cap in (2_000..canonical).step_by(997) {
+            let over = rank_tool_with(arguments(), cap);
             assert_eq!(
-                over["structuredContent"]["files"].as_array().map(Vec::len),
-                Some(kept),
-                "slack {slack}"
+                over["structuredContent"]["schema"],
+                "deep-diff-forge.rank-summary.v0"
             );
+            assert!(emitted(&over) <= cap, "{} > {cap}", emitted(&over));
+            let summary = over["structuredContent"].clone();
+            let kept = summary["files"].as_array().unwrap().len();
+            assert_eq!(
+                summary["files"].as_array().unwrap()[..],
+                entries[..kept],
+                "the prefix, at {cap}"
+            );
+            if kept < entries.len() {
+                let mut more = summary;
+                more["files"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(entries[kept].clone());
+                more["omitted_files"] = json!(entries.len() - kept - 1);
+                assert!(emitted(&structured(more)) > cap, "one more fitted at {cap}");
+            }
+            filled += usize::from(kept > 0);
         }
+        assert!(filled > 5, "the caps tried list files: {filled}");
     }
 
     /// A refused patch stays a tool error, not a summary.
@@ -3067,5 +3169,107 @@ mod tests {
         );
         let text = change["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("must be one of"), "{text}");
+    }
+
+    /// Register KI-278: a summary is bounded in bytes, as written. A patch of 1,000 files with
+    /// 20,000-byte paths (about 40 MB): `review_patch`'s `review-summary.v0` and `rank_patch`'s
+    /// `rank-summary.v0` each take at most the 256 KiB cap with both copies and every escape
+    /// counted, list what fits with each path cut to 4,096 bytes and marked, and count the rest;
+    /// `selected` (the paths asked for) takes at most half the cap and says when it is cut.
+    /// Before, the review summary was a 40 MB line and the rank summary twice its cap.
+    #[test]
+    fn summaries_are_bounded_in_bytes_as_written() {
+        use std::fmt::Write as _;
+        let mut patch = String::new();
+        for i in 0..1000 {
+            let name = format!("src/{i:04}{}.rs", "p".repeat(20_000 - 11));
+            let _ = write!(patch, "--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-a\n+b\n");
+        }
+        let review = review_tool(json!({"patch": patch}).as_object().unwrap().clone());
+        let summary = &review["structuredContent"];
+        assert_eq!(summary["schema"], "deep-diff-forge.review-summary.v0");
+        assert!(emitted(&review) <= REVIEW_FULL_CAP, "{}", emitted(&review));
+        let listed = summary["files"].as_array().unwrap();
+        assert_ne!(listed.len(), 0);
+        assert_eq!(
+            listed.len() + usize::try_from(summary["omitted_files"].as_u64().unwrap()).unwrap(),
+            1000
+        );
+        for file in listed {
+            assert_eq!(file["path"].as_str().unwrap().len(), SUMMARY_PATH_BYTES);
+            assert_eq!(file["path_truncated"], true);
+        }
+        let rank = rank_tool_with(
+            json!({"patch": patch}).as_object().unwrap().clone(),
+            REVIEW_FULL_CAP,
+        );
+        let ranked = &rank["structuredContent"];
+        assert_eq!(ranked["schema"], "deep-diff-forge.rank-summary.v0");
+        assert!(emitted(&rank) <= REVIEW_FULL_CAP, "{}", emitted(&rank));
+        let kept = ranked["files"].as_array().unwrap();
+        assert_ne!(kept.len(), 0);
+        assert_eq!(
+            kept.len() + usize::try_from(ranked["omitted_files"].as_u64().unwrap()).unwrap(),
+            1000
+        );
+        assert!(kept.iter().all(|f| f["path_truncated"] == true));
+        // One more file would not have fitted: the summary is as full as the cap allows.
+        let mut more = ranked.clone();
+        let full = rank_tool_with(
+            json!({"patch": patch}).as_object().unwrap().clone(),
+            usize::MAX,
+        );
+        let next = cut_path(full["structuredContent"]["ranked"][kept.len()].clone());
+        more["files"].as_array_mut().unwrap().push(next);
+        more["omitted_files"] = json!(1000 - kept.len() - 1);
+        assert!(emitted(&structured(more)) > REVIEW_FULL_CAP);
+        // The paths asked for: every one of the 1,000, cut and at most half the cap.
+        let names: Vec<String> = (0..1000)
+            .map(|i| format!("src/{i:04}{}.rs", "p".repeat(20_000 - 11)))
+            .collect();
+        let chosen = review_tool(
+            json!({"patch": patch, "paths": names, "detail": "summary"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let chosen_summary = &chosen["structuredContent"];
+        assert!(emitted(&chosen) <= REVIEW_FULL_CAP, "{}", emitted(&chosen));
+        assert_eq!(chosen_summary["selected_truncated"], true);
+        let selected = chosen_summary["selected"].as_array().unwrap();
+        assert!(!selected.is_empty() && selected.len() < 1000);
+        assert!(
+            selected
+                .iter()
+                .all(|n| n.as_str().unwrap().len() == SUMMARY_PATH_BYTES)
+        );
+    }
+
+    /// Register KI-278: no line the server writes is over its line cap; a larger answer is the
+    /// error `RESOURCE_EXHAUSTED` naming its size, with the request's id.
+    #[test]
+    fn an_answer_over_the_line_cap_is_refused_by_size() {
+        let cap = 4096;
+        let patch = format!("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+{}\n", "b".repeat(3000));
+        let request = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "review_patch", "arguments": {"patch": patch}, "_meta": {PROTOCOL_VERSION_KEY: MODERN, CLIENT_CAPABILITIES_KEY: {}}}});
+        let mut output = Vec::new();
+        serve_with(
+            &mut std::io::Cursor::new(format!("{request}\n")),
+            &mut output,
+            cap,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let line = text.lines().next().unwrap();
+        assert!(line.len() < cap, "{} bytes", line.len());
+        let answer: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["error"]["code"], RESOURCE_EXHAUSTED);
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("the answer is ")
+                && message.contains("over this server's 4096-byte line cap"),
+            "{message}"
+        );
     }
 }

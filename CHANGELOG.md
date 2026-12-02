@@ -644,6 +644,22 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `too_long` (0.11.1 cut it to 4,096 characters silently, so of two 5,001-character agents that
   differ in the last, the second was refused as a `duplicate` of the first; now both are
   `too_long`). An identity of at most 200 characters is kept whole, as before.
+- **MCP's summaries are bounded in bytes, as written, and no line the server writes is over its
+  line cap** (register KI-278). `review_patch`'s `deep-diff-forge.review-summary.v0` listed up to
+  1,000 files with their whole paths and was written twice (40 MB for a review of 1,000 files
+  with 20,000-byte paths, twice the 20 MB review it stood for); `rank_patch`'s
+  `deep-diff-forge.rank-summary.v0` counted one copy against its 256 KiB cap and was written at
+  twice it; the server wrote an answer line of any size. Now each summary, both copies and every
+  escape counted, is at most 256 KiB: files are listed in order while they fit and the rest are
+  counted in `omitted_files`, a path over 4,096 bytes is cut and its entry says
+  `path_truncated: true`, and `selected` takes at most half the answer (`selected_truncated:
+  true` when a name was cut or left out); and an answer line longer than the 65 MiB line cap is
+  error 8 (`RESOURCE_EXHAUSTED`) naming its size. **Changed behaviour (reports differently):** a
+  summary of a large review or ranking lists fewer files where their entries, both copies, did
+  not fit (counted in `omitted_files`), and cuts paths over 4,096 bytes (0.11.1 listed them
+  whole); a full document is returned below the same 256 KiB as before. **Refused where 0.11.1
+  answered:** an answer line over 65 MiB is error 8 (no such answer was measured on 0.11.1; the
+  bound is the one every request line already has).
 
 ## [0.11.1] - 2026-11-30
 
