@@ -1333,11 +1333,10 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
             == manifest.source_tree,
         "gate snapshot does not match the sealed source tree",
     )?;
-    let mutation_diff = if gate == Gate::Mutation {
-        sealed_mutation_diff(directory, &manifest)?
-    } else {
-        None
-    };
+    let mutation_diff = (gate == Gate::Mutation)
+        .then(|| sealed_mutation_diff(directory, &manifest))
+        .transpose()?
+        .flatten();
     let vendor = if gate == Gate::Antipatterns {
         None
     } else {
