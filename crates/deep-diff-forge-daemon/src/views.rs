@@ -458,74 +458,120 @@ fn selection_key(kind: &str, names: &[&str]) -> String {
     short_hex(hasher)
 }
 
-/// A hasher of a listing, started with the scorer's identity
-/// ([`deep_diff_forge_graph::scorer_sha256`], the digest `diff.diagnostics` cursors bind).
-fn engine_hasher() -> deep_diff_forge_core::Sha256 {
+/// A hasher of a listing, started with a scorer's identity (in production
+/// [`deep_diff_forge_graph::scorer_sha256`], the digest `diff.diagnostics` cursors bind).
+fn engine_hasher(scorer: &str) -> deep_diff_forge_core::Sha256 {
     let mut hasher = deep_diff_forge_core::Sha256::new();
-    put(&mut hasher, b"deep-diff-forge.view-listing.1");
-    put(
-        &mut hasher,
-        deep_diff_forge_graph::scorer_sha256().as_bytes(),
-    );
+    put(&mut hasher, b"deep-diff-forge.view-listing.2");
+    put(&mut hasher, scorer.as_bytes());
     hasher
 }
 
-/// The engine part of an outline cursor: the scorer's identity and the listing itself, file by
-/// file in the order the engine gives them (the file's place in the parse, its path, its score,
-/// its signals, its hunk count). The order is the engine's risk order ([`risk_order`]: score,
-/// then path, then the parse's order), which depends on the scorer (the graph crate's sources,
-/// bound by its digest) and on what the scorer reads (the parse of the patch and the core crate's
-/// helpers, which no digest covers): binding the listing binds all of them, whatever changed.
-/// Nothing else moves it: the scan reads no file, no environment and no clock.
-fn outline_engine(files: &[ReviewFile], order: &[(usize, u32, Vec<&'static str>)]) -> String {
-    let mut hasher = engine_hasher();
-    for (index, score, signals) in order {
-        put(&mut hasher, index.to_string().as_bytes());
-        put(&mut hasher, files[*index].path.as_bytes());
-        put(&mut hasher, score.to_string().as_bytes());
-        put(&mut hasher, signals.len().to_string().as_bytes());
-        for signal in signals {
+/// One file of an outline listing as its engine part reads it: what its entry shows of the order
+/// (path, score, signals) and, in order, the address of every hunk a position can point at.
+struct Listed<'a> {
+    path: &'a str,
+    score: u32,
+    signals: &'a [&'static str],
+    hunks: Vec<String>,
+}
+
+/// The listing of an outline in the engine's order ([`risk_order`]), as [`outline_engine`] reads
+/// it.
+fn outline_listing<'a>(
+    files: &'a [ReviewFile],
+    order: &'a [(usize, u32, Vec<&'static str>)],
+) -> Vec<Listed<'a>> {
+    order
+        .iter()
+        .map(|(index, score, signals)| {
+            let file = &files[*index];
+            Listed {
+                path: &file.path,
+                score: *score,
+                signals,
+                hunks: file
+                    .patch_twin
+                    .hunks
+                    .iter()
+                    .map(|hunk| hunk.address(&file.path))
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// The engine part of an outline cursor: the scorer's identity, then file by file in listing
+/// order its path, score, signals and the addresses of its hunks in order. An outline position is
+/// a file's place in this listing and a hunk's place in that file; a hunk's address is the one the
+/// documents print, the SHA-256 of its path, its ranges and every line of it, so two listings
+/// that give a position another hunk, or show another path, score or signal at it, have different
+/// engine parts (up to the 64 bits kept). The order depends on the scorer (the graph crate's
+/// sources) and on what it reads (the parse and the core crate's helpers, which no digest covers):
+/// binding the listing itself binds whatever of them changed it. Nothing else moves it: the scan
+/// reads no file, no environment and no clock.
+fn outline_engine(scorer: &str, files: &[Listed]) -> String {
+    let mut hasher = engine_hasher(scorer);
+    for file in files {
+        put(&mut hasher, file.path.as_bytes());
+        put(&mut hasher, file.score.to_string().as_bytes());
+        put(&mut hasher, file.signals.len().to_string().as_bytes());
+        for signal in file.signals {
             put(&mut hasher, signal.as_bytes());
         }
-        put(
-            &mut hasher,
-            files[*index].patch_twin.hunks.len().to_string().as_bytes(),
-        );
+        put(&mut hasher, file.hunks.len().to_string().as_bytes());
+        for address in &file.hunks {
+            put(&mut hasher, address.as_bytes());
+        }
     }
     short_hex(hasher)
 }
 
-/// The engine part of a hunks cursor: the scorer's identity and the units in order, each hunk by
-/// its index in its file and its line count, each run of one file by the file's place in the
-/// parse and its path. The order of every hunk ([`Selection::All`]) is the engine's risk order;
-/// a selection by name is in the patch's order, which the parse decides.
-fn units_engine(files: &[ReviewFile], units: &[(usize, usize)]) -> String {
-    let mut hasher = engine_hasher();
-    let mut last = None;
-    for &(f, h) in units {
-        if last != Some(f) {
-            put(&mut hasher, b"file");
-            put(&mut hasher, f.to_string().as_bytes());
-            put(&mut hasher, files[f].path.as_bytes());
-            last = Some(f);
-        }
-        put(&mut hasher, h.to_string().as_bytes());
-        put(
-            &mut hasher,
-            files[f].patch_twin.hunks[h]
-                .lines
-                .len()
-                .to_string()
-                .as_bytes(),
-        );
+/// The engine part of a hunks cursor: the scorer's identity, then the address of every unit in
+/// order. A hunks position is a unit's place in the selection and a line's place in that hunk;
+/// the address covers the hunk's path, ranges and lines, so a listing that gives a position
+/// another hunk or another line has another engine part (up to the 64 bits kept). The order of
+/// every hunk ([`Selection::All`]) is the engine's risk order; a selection by name is in the
+/// patch's order, which the parse decides.
+fn units_engine<'a>(scorer: &str, addresses: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = engine_hasher(scorer);
+    for address in addresses {
+        put(&mut hasher, address.as_bytes());
     }
     short_hex(hasher)
+}
+
+/// The binding of an outline: its selection key and its engine part.
+fn outline_binding(files: &[ReviewFile], order: &[(usize, u32, Vec<&'static str>)]) -> Binding {
+    Binding {
+        selection: selection_key("outline", &[]),
+        engine: outline_engine(
+            deep_diff_forge_graph::scorer_sha256(),
+            &outline_listing(files, order),
+        ),
+    }
+}
+
+/// The binding of a listing of hunks: its selection key and its engine part.
+fn units_binding(files: &[ReviewFile], units: &[(usize, usize)], key: String) -> Binding {
+    let addresses: Vec<String> = units
+        .iter()
+        .map(|&(f, h)| files[f].patch_twin.hunks[h].address(&files[f].path))
+        .collect();
+    Binding {
+        selection: key,
+        engine: units_engine(
+            deep_diff_forge_graph::scorer_sha256(),
+            addresses.iter().map(String::as_str),
+        ),
+    }
 }
 
 /// A cursor: `<16 hex of the seal>.<selection key>-<engine part>.<item>.<inner>`, the item and
 /// the position inside it where the next page starts. It continues a listing only on an engine
-/// that lists the same items in the same order ([`Binding`]); the four dot-separated fields are
-/// those of the form before, whose second field was 8 hex digits of the selection alone.
+/// whose listing gives every position the same unit ([`Binding`]); the four dot-separated
+/// fields are those of the form before, whose second field was 8 hex digits of the selection
+/// alone.
 fn cursor(seal: &InputSeal, binding: &Binding, item: usize, inner: usize) -> String {
     format!(
         "{}.{}-{}.{item}.{inner}",
@@ -542,10 +588,7 @@ fn cursor(seal: &InputSeal, binding: &Binding, item: usize, inner: usize) -> Str
 pub fn outline_cursor(review: &SealedReview, item: usize, inner: usize) -> String {
     let files = review.files();
     let order = risk_order(&Scans::of(files));
-    let binding = Binding {
-        selection: selection_key("outline", &[]),
-        engine: outline_engine(files, &order),
-    };
+    let binding = outline_binding(files, &order);
     cursor(review.seal(), &binding, item, inner)
 }
 
@@ -629,10 +672,7 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
     let (files, seal) = (review.files(), review.seal());
     let scans = Scans::of(files);
     let order = risk_order(&scans);
-    let binding = Binding {
-        selection: selection_key("outline", &[]),
-        engine: outline_engine(files, &order),
-    };
+    let binding = outline_binding(files, &order);
     let (start_file, start_hunk) = resume(page, seal, &binding, |item| {
         order
             .get(item)
@@ -736,10 +776,7 @@ fn hunks_with(
 ) -> Result<Value, ViewError> {
     let (files, seal) = (review.files(), review.seal());
     let (units, key) = select(scans, selection)?;
-    let binding = Binding {
-        engine: units_engine(files, &units),
-        selection: key,
-    };
+    let binding = units_binding(files, &units, key);
     // Only the listing of every hunk scans every file (for the order): then the labels are
     // those scans'. A selection scans what it shows.
     let whole = matches!(selection, Selection::All);
@@ -2352,14 +2389,18 @@ mod tests {
     /// its listing of every hunk: the patch, then the selection key and the engine part.
     fn bound_prefix(review: &SealedReview, outline: bool) -> String {
         let files = review.files();
-        let (selection, engine) = if outline {
-            let order = risk_order(&Scans::of(files));
-            (selection_key("outline", &[]), outline_engine(files, &order))
+        let binding = if outline {
+            outline_binding(files, &risk_order(&Scans::of(files)))
         } else {
             let (units, key) = select(&Scans::of(files), &Selection::All).unwrap();
-            (key, units_engine(files, &units))
+            units_binding(files, &units, key)
         };
-        format!("{}.{selection}-{engine}", &review.seal().input_sha256[..16])
+        format!(
+            "{}.{}-{}",
+            &review.seal().input_sha256[..16],
+            binding.selection,
+            binding.engine
+        )
     }
 
     /// The refusal a view gives `cursor`, or what it served instead.
@@ -2398,10 +2439,7 @@ mod tests {
         let mut order = risk_order(&Scans::of(files));
         assert_ne!(files[order[0].0].path, files[order[1].0].path);
         order.swap(0, 1);
-        let other = Binding {
-            selection: selection_key("outline", &[]),
-            engine: outline_engine(files, &order),
-        };
+        let other = outline_binding(files, &order);
         let (item, inner) = (fields[2].parse().unwrap(), fields[3].parse().unwrap());
         let theirs = cursor(review.seal(), &other, item, inner);
         assert_ne!(theirs, next);
@@ -2647,5 +2685,89 @@ mod tests {
             refusal(hunks(&review, &other, &page(MIN_MAX_BYTES, Some(next)))),
             "invalid cursor: it belongs to another selection"
         );
+    }
+
+    /// Register KI-277, round 2 (VIEWS-A-H1): every component an engine part hashes moves it.
+    /// Each variant of a two-file listing changes one component: the scorer's identity, a path
+    /// (of a file with no hunks, where no address holds it), a score, a signal, a hunk's address,
+    /// the order of two hunks, the number of hunks, the order of two files; and for a listing of
+    /// hunks the scorer, an address, the order of two units and their number. Before, the engine
+    /// parts held each hunk's ordinal and line count, not which hunk it was: Astra's fixture
+    /// (two four-line hunks of one file) gave one digest in either order.
+    #[test]
+    fn every_component_of_an_engine_part_moves_it() {
+        type Change = Box<dyn Fn(&mut Vec<Listed>)>;
+        const SIGNALS: [&str; 2] = ["unwrap", "panic"];
+        const OTHER: [&str; 2] = ["unwrap", "todo"];
+        let base = || {
+            vec![
+                Listed {
+                    path: "src/a.rs",
+                    score: 7,
+                    signals: &SIGNALS[..],
+                    hunks: vec!["a0".into(), "a1".into()],
+                },
+                Listed {
+                    path: "assets/b.png",
+                    score: 3,
+                    signals: &SIGNALS[..1],
+                    hunks: vec![],
+                },
+            ]
+        };
+        let digest = |files: &[Listed]| outline_engine("scorer", files);
+        let reference = digest(&base());
+        assert_eq!(reference, digest(&base()), "deterministic");
+        let variants: [(&str, Change); 8] = [
+            ("path", Box::new(|f| f[1].path = "assets/c.png")),
+            ("score", Box::new(|f| f[0].score = 8)),
+            ("signal", Box::new(|f| f[0].signals = &OTHER[..])),
+            ("address", Box::new(|f| f[0].hunks[1] = "a2".into())),
+            ("hunk order", Box::new(|f| f[0].hunks.swap(0, 1))),
+            ("hunk count", Box::new(|f| drop(f[0].hunks.pop()))),
+            ("file order", Box::new(|f| f.swap(0, 1))),
+            ("nothing else", Box::new(|_| {})),
+        ];
+        for (component, change) in &variants {
+            let mut files = base();
+            change(&mut files);
+            if *component == "nothing else" {
+                assert_eq!(digest(&files), reference);
+            } else {
+                assert_ne!(digest(&files), reference, "outline: {component}");
+            }
+        }
+        assert_ne!(
+            outline_engine("another scorer", &base()),
+            reference,
+            "outline: scorer"
+        );
+        let units = |addresses: &[&str]| units_engine("scorer", addresses.iter().copied());
+        let reference = units(&["a0", "a1", "b0"]);
+        assert_ne!(units(&["a0", "a2", "b0"]), reference, "hunks: address");
+        assert_ne!(units(&["a1", "a0", "b0"]), reference, "hunks: order");
+        assert_ne!(units(&["a0", "a1"]), reference, "hunks: count");
+        assert_ne!(
+            units_engine("another scorer", ["a0", "a1", "b0"]),
+            reference,
+            "hunks: scorer"
+        );
+        // Astra's fixture: one file, two four-line hunks; the listing of the hunks in the other
+        // order has another engine part, on both views.
+        let review = review(
+            "--- a/f.rs\n+++ b/f.rs\n@@ -1,4 +1,4 @@\n a\n-b\n+B\n c\n d\n@@ -10,4 +10,4 @@\n w\n x\n-y\n+Y\n z\n",
+        );
+        let files = review.files();
+        assert_eq!(files[0].patch_twin.hunks.len(), 2);
+        let key = || selection_key("all", &[]);
+        assert_ne!(
+            units_binding(files, &[(0, 0), (0, 1)], key()).engine,
+            units_binding(files, &[(0, 1), (0, 0)], key()).engine
+        );
+        let order = risk_order(&Scans::of(files));
+        let mut listing = outline_listing(files, &order);
+        let forward = outline_engine("scorer", &listing);
+        listing[0].hunks.swap(0, 1);
+        assert_ne!(outline_engine("scorer", &listing), forward);
     }
 }

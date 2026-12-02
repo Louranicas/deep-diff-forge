@@ -603,8 +603,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Views: a cursor belongs to the engine that listed it (lane VIEWS)
 
 - **A cursor of `review.outline`, `review.hunks` and `review.change` (and `--outline`, `--hunks`,
-  `review_outline`, `review_hunks`, `review_change`) continues a listing only on an engine that
-  lists the same items in the same order** (register KI-277). A cursor was bound to the patch and
+  `review_outline`, `review_hunks`, `review_change`) continues a listing only on an engine whose
+  listing gives every position the same unit** (register KI-277). A cursor was bound to the patch and
   the selection, not to the engine whose risk order it paged: the published 0.10.0's cursor
   `2c92f7261aaa5d22.31867882.5.0`, given to 0.11.1 with the same patch, gave an outline that
   listed `src/f.sh` twice and `src/b.rs` never, and whose last page said it was the last (an
@@ -612,9 +612,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   enough). A cursor is still four dot-separated fields; its second is now
   `<selection key>-<engine part>`, both 16 hex digits: the engine part is the SHA-256 of the
   scorer's identity (`tool.scorer_sha256` of `rank.v0`, which `diff.diagnostics` cursors bind)
-  and of the listing itself (each file's place in the parse, path, score, signals and hunk count
-  for the outline; each hunk's file, place and line count for hunks), so anything the order
-  depends on (the scorer's sources, the parse, the core crate's helpers) moves it. The selection
+  and of the listing itself (for the outline, file by file its path, score, signals and the
+  addresses of its hunks in order; for hunks, the address of every unit in order: the SHA-256 the
+  documents print for a hunk, of its path, ranges and lines), so a listing that would give a
+  position another file, hunk or line, whatever moved it (the scorer's sources, the parse, the
+  core crate's helpers), has another engine part. The selection
   key reads each name whole (length-prefixed); before, names were joined by a newline, so
   `paths: ["a", "b"]` and `["a\nb"]` shared a key. **Changed behaviour:** a cursor minted by
   0.11.1 or earlier is refused with error -32602 (exit 2 on the command line), `invalid cursor:
