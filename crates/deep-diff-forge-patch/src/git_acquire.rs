@@ -1140,9 +1140,14 @@ fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
 /// the walk resolves, an answer no longer rests on how a system's `realpath(3)` treats `..` after
 /// a link: the two must agree.
 fn canonical_dir(path: &Path) -> Option<PathBuf> {
-    let real = std::fs::canonicalize(path)
-        .ok()
-        .filter(|dir| dir.is_dir())?;
+    agreed_dir(path, |path: &Path| std::fs::canonicalize(path))
+}
+
+/// [`canonical_dir`] with the system's reading `system` given: the unit tests give one that
+/// disagrees with the walk, which no Linux file system makes `realpath(3)` do (lane C2.8m: the
+/// agreement rule had no Linux test that could fail).
+fn agreed_dir(path: &Path, system: impl Fn(&Path) -> std::io::Result<PathBuf>) -> Option<PathBuf> {
+    let real = system(path).ok().filter(|dir| dir.is_dir())?;
     (resolved_as_git_reads(path).as_deref() == Some(real.as_path())).then_some(real)
 }
 
@@ -2226,6 +2231,49 @@ mod runner_tests {
             resolved_as_git_reads(Path::new("in/cd")),
             None,
             "a relative path"
+        );
+    }
+
+    /// Lane C2.8m of 0.11.2: a directory is named only where the system's reading agrees with the
+    /// walk. Linux's `realpath(3)` never disagrees with it, so a reading that does is given here:
+    /// one that takes `lnk/..` by its text (the reading that would have read outside), one that
+    /// takes `<file>/..` by its text (macOS's, measured on the CI's macOS job, run 46972541262),
+    /// and one that names another existing directory; each is refused, and the system's own
+    /// reading of the same paths is answered or refused as the walk is.
+    #[test]
+    fn a_directory_is_named_only_where_the_systems_reading_agrees_with_the_walk() {
+        let dir = Scratch::new("walk-agree");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(d.join("in/cd")).unwrap();
+        std::fs::create_dir_all(d.join("t/x")).unwrap();
+        std::fs::write(d.join("in/cd/ordinary"), "x\n").unwrap();
+        std::os::unix::fs::symlink(d.join("t/x"), d.join("in/lnk")).unwrap();
+        for (form, given) in [
+            ("in/lnk/..", "in"),
+            ("in/cd/ordinary/..", "in/cd"),
+            ("in/cd", "t/x"),
+        ] {
+            let path = d.join(form);
+            assert_eq!(
+                agreed_dir(&path, |_| Ok(d.join(given))),
+                None,
+                "{form}: a reading of {given}, which the walk does not give, was taken"
+            );
+        }
+        assert_eq!(
+            canonical_dir(&d.join("in/lnk/..")),
+            Some(d.join("t")),
+            "(control) the system's reading of a link and `..`"
+        );
+        assert_eq!(
+            canonical_dir(&d.join("in/cd")),
+            Some(d.join("in/cd")),
+            "(control) the system's reading of a directory"
+        );
+        assert_eq!(
+            agreed_dir(&d.join("in/cd"), |_| Ok(d.join("in/cd"))),
+            Some(d.join("in/cd")),
+            "(control) an agreeing reading"
         );
     }
 
