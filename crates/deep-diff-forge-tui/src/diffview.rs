@@ -545,6 +545,18 @@ fn inline_draws_alike(
     palette: &Palette,
     options: RowOptions,
 ) -> bool {
+    inline_draws_alike_in(old, new, lang, palette, options, batch_rows(options.width))
+}
+
+/// [`inline_draws_alike`], drawn and compared `batch` rows at a time.
+fn inline_draws_alike_in(
+    old: &PatchLine,
+    new: &PatchLine,
+    lang: Language,
+    palette: &Palette,
+    options: RowOptions,
+    batch: usize,
+) -> bool {
     let cells = inline_text_cells(options);
     if old.text == new.text
         || surely_differs(
@@ -556,25 +568,38 @@ fn inline_draws_alike(
         return false;
     }
     let text = options.width - cells..options.width;
-    let drawn = |line: &PatchLine| {
-        drawn_cells(
-            inline_line_rows(line, lang, palette, options),
-            options.width,
-            std::slice::from_ref(&text),
-        )
-        .swap_remove(0)
+    let drawn = |rows: Vec<Line<'static>>| {
+        drawn_cells(rows, options.width, std::slice::from_ref(&text)).swap_remove(0)
     };
-    cells_alike(&drawn(old), &drawn(new))
+    let mut old_rows = inline_line_rows(old, lang, palette, options).into_iter();
+    let mut new_rows = inline_line_rows(new, lang, palette, options).into_iter();
+    batches_alike(|| {
+        let a: Vec<_> = old_rows.by_ref().take(batch).collect();
+        let b: Vec<_> = new_rows.by_ref().take(batch).collect();
+        (!a.is_empty() || !b.is_empty()).then(|| (drawn(a), drawn(b)))
+    })
 }
 
 /// [`inline_draws_alike`] side by side: the pair's rows built and drawn as the pane builds and
 /// draws them, and the left column's text cells compared with the right column's.
 fn side_draws_alike(
-    (old, new): (&PatchLine, &PatchLine),
+    pair: (&PatchLine, &PatchLine),
     lang: Language,
     palette: &Palette,
     col: Col,
     wrap_lines: bool,
+) -> bool {
+    let batch = batch_rows(2 * col.cells + 3);
+    side_draws_alike_in(pair, lang, palette, (col, wrap_lines), batch)
+}
+
+/// [`side_draws_alike`], drawn and compared `batch` rows at a time.
+fn side_draws_alike_in(
+    (old, new): (&PatchLine, &PatchLine),
+    lang: Language,
+    palette: &Palette,
+    (col, wrap_lines): (Col, bool),
+    batch: usize,
 ) -> bool {
     let cells = side_text_cells(col);
     if old.text == new.text || surely_differs(&old.text, &new.text, judged_limit(cells, wrap_lines))
@@ -582,15 +607,41 @@ fn side_draws_alike(
         return false;
     }
     let width = 2 * col.cells + 3;
-    let (left, right) = (col.cells - cells..col.cells, width - cells..width);
-    let mut drawn = drawn_cells(
-        side_pair_rows((Some(old), Some(new)), lang, palette, col, wrap_lines),
-        width,
-        &[left, right],
-    );
-    let new_cells = drawn.pop().unwrap_or_default();
-    let old_cells = drawn.pop().unwrap_or_default();
-    cells_alike(&old_cells, &new_cells)
+    let ranges = [col.cells - cells..col.cells, width - cells..width];
+    let mut rows =
+        side_pair_rows((Some(old), Some(new)), lang, palette, col, wrap_lines).into_iter();
+    batches_alike(|| {
+        let some: Vec<_> = rows.by_ref().take(batch).collect();
+        if some.is_empty() {
+            return None;
+        }
+        let mut drawn = drawn_cells(some, width, &ranges);
+        let new_cells = drawn.pop().unwrap_or_default();
+        let old_cells = drawn.pop().unwrap_or_default();
+        Some((old_cells, new_cells))
+    })
+}
+
+/// The most cells one scratch batch of the judgement draws: a pair's rows are drawn and compared
+/// a batch at a time, so the scratch buffer is bounded by the batch, not by the line (lane TUI,
+/// TUI-04d row 2: one buffer of all the rows, its height a `u16`, stopped at wrapped row 65,535,
+/// and a pair that differed only below it was judged alike).
+const DRAWN_BATCH_CELLS: usize = 1 << 16;
+
+/// The rows of one scratch batch `width` cells wide: at least one, at most a buffer's height.
+fn batch_rows(width: usize) -> usize {
+    (DRAWN_BATCH_CELLS / width.max(1)).clamp(1, usize::from(u16::MAX))
+}
+
+/// Whether every batch `next` draws reads alike, old against new, row for row ([`cells_alike`]);
+/// the first batch that does not ends the comparison. `next` gives `None` once the rows end.
+fn batches_alike(mut next: impl FnMut() -> Option<(Vec<String>, Vec<String>)>) -> bool {
+    while let Some((old, new)) = next() {
+        if !cells_alike(&old, &new) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The limit of the look-alike judgement: the text cells really painted, none included, and no
@@ -3172,6 +3223,72 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Lane TUI, TUI-04d row 2: the judgement compares every row of a wrapped pair, a batch of
+    /// rows at a time. With batches forced to 1, 2, 3 and 4 rows (and the default), a difference
+    /// in the last row (alone in its batch at 2), in the first and the last row of a batch, and in
+    /// the first row is found, inline and side by side; trailing blanks on a row of their own read
+    /// alike. Seven rows of five text cells; a two-cell `界` first keeps the quick "no" out of it.
+    #[test]
+    fn the_judgement_compares_every_batch_of_rows() {
+        let palette = ThemeKind::Dark.palette();
+        let lang = detect_language("n.txt");
+        // A line of 31 cells: `界`, then 29 `x`, the cell `at` (counted from 0) an `o`.
+        let line = |at: Option<usize>| -> String {
+            std::iter::once("界".to_string())
+                .chain((2..31).map(|c| if Some(c) == at { "o" } else { "x" }.to_string()))
+                .collect()
+        };
+        let pair = |old: &str, new: &str| {
+            let patch = format!("--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-{old}\n+{new}\n");
+            let lines = parse(&patch).unwrap()[0].patch_twin.hunks[0].lines.clone();
+            (lines[0].clone(), lines[1].clone())
+        };
+        let inline = RowOptions {
+            fold: true,
+            side: false,
+            width: 20,
+            wrap_lines: true,
+            gutter: 4,
+        };
+        assert_eq!(inline_text_cells(inline), 5);
+        let col = Col { cells: 13, num: 4 };
+        assert_eq!(side_text_cells(col), 5);
+        let base = line(None);
+        // Row 6 is the last; rows 2 and 3 are the first and the last of the second batch of 2.
+        for (what, at) in [
+            ("row 6", 30),
+            ("row 2", 10),
+            ("row 3", 15),
+            ("row 1", 9),
+            ("row 0", 2),
+        ] {
+            let (old, new) = pair(&base, &line(Some(at)));
+            for batch in [1, 2, 3, 4, usize::from(u16::MAX)] {
+                assert!(
+                    !inline_draws_alike_in(&old, &new, lang, &palette, inline, batch),
+                    "inline, a difference in {what}, batches of {batch}"
+                );
+                assert!(
+                    !side_draws_alike_in((&old, &new), lang, &palette, (col, true), batch),
+                    "side by side, a difference in {what}, batches of {batch}"
+                );
+            }
+        }
+        let (old, new) = pair(&base, &format!("{base}     "));
+        for batch in [1, 2, 3, 4] {
+            assert!(inline_draws_alike_in(
+                &old, &new, lang, &palette, inline, batch
+            ));
+            assert!(side_draws_alike_in(
+                (&old, &new),
+                lang,
+                &palette,
+                (col, true),
+                batch
+            ));
         }
     }
 
