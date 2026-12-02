@@ -801,7 +801,10 @@ fn tuicr_binary() -> Result<PathBuf> {
 fn tuicr(binary: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Stopped, run_bounded};
     let mut command = Command::new(binary);
-    command.args(args).current_dir(cwd);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_remove(crate::cli::RESTARTED_BY);
     let output = run_bounded(&mut command, input, TUICR_LIMITS).map_err(|stop| match stop {
         Stopped::Spawn(e) => TuicrExportError::TuicrUnavailable(e.to_string()),
         stopped => TuicrExportError::TuicrFailed {

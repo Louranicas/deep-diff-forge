@@ -124,7 +124,9 @@ impl Sandbox {
     )]
     fn command(&self) -> Command {
         let mut command = Command::new(&self.runtime[0]);
-        command.args(&self.runtime[1..]);
+        command
+            .args(&self.runtime[1..])
+            .env_remove(crate::cli::RESTARTED_BY);
         command
     }
     /// Run one runtime control command under [`CONTROL_DEADLINE`]; `None` means it did not finish.

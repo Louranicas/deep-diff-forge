@@ -182,7 +182,9 @@ fn job_command(
     stderr: &Path,
 ) -> Result<Option<Command>> {
     if gate {
-        return Ok(Some(Command::new(program)));
+        let mut command = Command::new(program);
+        command.env_remove(crate::cli::RESTARTED_BY);
+        return Ok(Some(command));
     }
     if let Some(path) = crate::program(program) {
         let mut command = Command::new(path);

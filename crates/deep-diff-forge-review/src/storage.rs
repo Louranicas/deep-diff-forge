@@ -276,6 +276,7 @@ pub(crate) fn git_bytes(repository: &Path, args: &[&str], cap: u64) -> Result<Ve
 fn git_command(repository: &Path) -> Command {
     let mut command = Command::new("git");
     command
+        .env_remove(crate::cli::RESTARTED_BY)
         .args(deep_diff_forge_core::git::ARGS)
         .envs(deep_diff_forge_core::git::ENV_SET.iter().copied())
         .current_dir(repository);

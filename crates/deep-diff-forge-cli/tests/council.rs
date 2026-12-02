@@ -503,6 +503,7 @@ mode,_,only=os.environ.get('DDF_FAKE_RUNTIME','normal').partition(':')
 image_id='0123456789abcdef'*4
 def control():
     with open(os.path.join(here,'runtime-control.log'),'a') as log:log.write(json.dumps(args)+'\n')
+with open(os.path.join(here,'runtime-env.log'),'a') as seen:seen.write(' '.join(sorted(os.environ))+'\n')
 if args[:2]==['image','inspect']:
     if mode=='hang_inspect':time.sleep(120)
     if args[-1]!='fake-gate':sys.exit(125)
@@ -519,7 +520,8 @@ if args[:2]==['image','inspect']:
     declared='not json' if mode=='bad_env_json' else json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8'])
     print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+declared);sys.exit(0)
 if args[:1]==['info']:
-    print('false null' if mode=='rootful' else 'true '+json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}],'gidmap':[{'container_id':0,'host_id':os.getegid(),'size':1}]}));sys.exit(0)
+    maps=json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}],'gidmap':[{'container_id':0,'host_id':os.getegid(),'size':1}]})
+    print(('false ' if mode=='rootful' else 'true ')+maps);sys.exit(0)
 if args[:1]==['rm']:control();sys.exit(0)
 if args[:2]==['container','exists']:
     control()
@@ -2969,7 +2971,8 @@ fn a_provider_gets_only_the_allow_listed_environment() {
     for (name, _) in canaries {
         assert!(
             !seen.contains_key(name),
-            "{name} reached the provider: {seen:?}"
+            "{name} reached the provider; it had: {:?}",
+            seen.keys().collect::<Vec<_>>()
         );
     }
     for name in [
@@ -3109,6 +3112,60 @@ fn each_provider_gets_its_own_variables_and_none_of_a_calling_session() {
             "the listed name did not reach {program}"
         );
     }
+}
+
+/// Lane CN closing, row 6: the re-start marker reaches no program the council starts (here the
+/// runtime, with the controller re-started for an inherited descriptor), and a stray marker in
+/// the caller's environment is refused with words that say to unset it.
+#[test]
+fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let inner = f.command(
+        &["gate", f.run.to_str().unwrap(), "tests", "--execute"],
+        "normal",
+    );
+    let mut outer = Command::new("/bin/sh");
+    outer
+        .arg("-c")
+        .arg("exec 9</dev/null; exec \"$@\"")
+        .arg("sh")
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(value) => outer.env(key, value),
+            None => outer.env_remove(key),
+        };
+    }
+    let gate = outer.output().unwrap();
+    assert_eq!(
+        gate.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+    let seen = fs::read_to_string(f.bin.join("runtime-env.log")).unwrap();
+    assert_ne!(seen.lines().count(), 0, "the runtime recorded no call");
+    assert!(
+        !seen.contains("DDF_COUNCIL_RESTARTED_BY"),
+        "the marker reached the runtime"
+    );
+    let stray = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env("DDF_COUNCIL_RESTARTED_BY", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&stray.stderr);
+    assert_eq!(stray.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("DDF_COUNCIL_RESTARTED_BY is set in the caller's environment"),
+        "{stderr}"
+    );
 }
 
 /// Lane CN round 2, row 1: a provider starts, in its review and in its `--version` run, with

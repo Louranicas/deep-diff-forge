@@ -93,7 +93,8 @@ fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
     }
 }
 /// The variable a re-started controller carries: the process id of the controller that started it.
-const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
+/// No program the council starts is given it (lane CN closing, row 6).
+pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
 /// A command that starts other programs (a provider and its `--version` run, Podman, tuicr) runs
 /// in a controller that holds no descriptor but 0, 1 and 2 (lane CN round 2, row 1), so none of
 /// them is started with one. The descriptors a controller opens itself are close-on-exec (Rust's
@@ -121,7 +122,7 @@ fn start_without_inherited_descriptors() -> Result<Option<i32>> {
         nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM).map_err(spawn_failure)?;
         require(
             starter.to_str() == Some(nix::unistd::getppid().to_string().as_str()),
-            "council: the controller that re-started this one is gone",
+            "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it",
         )?;
         require(
             inherited.is_empty(),
