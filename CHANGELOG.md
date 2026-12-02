@@ -397,14 +397,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   content in the patch and the policy at its commit, and staging refreshes the modification
   times of existing objects there; a checked-out submodule whose `.git` names an outside Git
   directory puts that directory's `HEAD` into the judge's patch (register KI-252). The patch
-  lies in the stop's scratch directory and is removed when the stop ends normally; a killed
-  stop, or a failed cleanup, leaves it until a later hook removes stale scratch (measured on
-  0.11.1 and this release; held by
-  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`).
+  lies in the stop's scratch directory.
+  At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup
+  failure can leave the patch under the Git common directory. A later hook that allocates scratch
+  examines up to 4,096 entries and attempts to remove eligible stale directories it can lock.
+  (Measured on 0.11.1 and this release; held by
+  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)
 - **The daemon's reference and operations documents say the same** (KI-113): the reference's
   bounded sessions, connections and I/O, and the operations document's "Worker ends on
-  disconnect" (it does not: the request runs until it is done or the first check after its
-  deadline) and memory sizing.
+  disconnect", which is untrue: Disconnecting does not cancel dispatch. On a data connection the
+  daemon sets a 30-second execution deadline before processing the request. Dispatch checks it
+  between stages, so a stage already running can finish later. The admission permit is released
+  when dispatch returns. The connection worker still has to finish handling the response.
+  Control-slot requests have no execution deadline. And its memory sizing.
 - **The reference says that the views of a Git change differ by surface** (contracts RC-12,
   KI-117): the daemon's and `rpc`'s `review.change` takes `review` and `rank` and refuses
   `diagnostics` (-32602), MCP's `review_change` the reverse. The Python package's install line
@@ -418,13 +423,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   on `agent verify-branch`. It said the check judged "the units a stop judges, with a stop's judge
   and policy" and quoted the sentences lane C3 replaced.
 - **`agent-hooks.md` states what a filter driver does to a stop's patch** (register KI-063, the
-  statement; PRD5 changes the behaviour in 0.12.0): each untouched file of a clean/smudge driver
-  (Git LFS, git-crypt) whose working-tree bytes differ from its committed blob is in the judge's
-  patch as a change from its committed form to its working-tree content when another file
-  changed, while plain Git reports only that file (measured with a rot13 driver and with Git
-  LFS 3.8.1; git-crypt not measured); where that patch would pass the hooks' 64 MiB, the stop is
-  UNJUDGED and the judge gets no patch of the change. The patch is removed when the stop or the
-  check ends normally; a killed one leaves it until a later hook removes stale scratch.
+  statement; PRD5 changes the behaviour in 0.12.0). For the working-tree patch, the hook compares
+  the base tree with the tree produced by scratch staging. A tracked file can appear even when
+  ordinary Git reports it unchanged. Its entry appears as changed if scratch staging produces a
+  different blob or mode. Scratch staging still applies built-in conversions selected by the
+  working tree's `.gitattributes`. An untouched file of a clean/smudge driver (Git LFS, git-crypt)
+  can so be in the judge's patch while plain Git reports only the change that was made (examples
+  in the measured configurations: a rot13 driver and Git LFS 3.8.1; git-crypt not measured); where
+  that patch would pass the hooks' 64 MiB, the stop is UNJUDGED and the judge gets no patch of the
+  change. At normal exit the hook attempts to remove its scratch directory. Interruption or
+  cleanup failure can leave the patch under the Git common directory. A later hook that allocates
+  scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can
+  lock.
 - **Smaller texts made true** (register KI-114 to KI-117, KI-143; contracts RC-04, RC-11):
   `BASH_API_CONTRACTS.md` names `agent policy-accept` beside `review` as the commands that
   prompt (since 0.11.1) and gives its range examples from the merge base

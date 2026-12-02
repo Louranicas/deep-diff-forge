@@ -467,27 +467,29 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `.gitattributes` file in the working tree does convert content, and is itself in the
   patch. Where configuration would make a commit differ (`core.autocrlf`,
   `core.fileMode=false`, a filter), the judged tree is the working tree's bytes and modes.
-  So a filter driver's files can be judged as changed (stated; changed by PRD5 in 0.12.0): in a
-  repository whose `.gitattributes` names a clean/smudge filter driver (Git LFS, git-crypt), the
-  patch a stop and `agent check` give the judge holds each untouched file of that driver whose
-  working-tree bytes differ from its committed blob, as a change from that blob (the cleaned
-  form: an LFS pointer, a ciphertext) to its working-tree content (the smudged form), when
-  another file of the tree has changed, while plain `git status` and `git diff` report only that
-  other file. A file the driver leaves unchanged does not appear (measured: a file of digits
-  under a rot13 driver), nor, by reading, an LFS file that was never smudged. It is so whether
-  the driver is defined in the repository's configuration or the user's (staging reads neither).
-  Measured with a rot13 driver and with Git LFS 3.8.1 on a clone of a local bare repository:
-  beside a one-line change, one untouched LFS text file of 729 KB made a patch of 749 KB. The
-  judge then judges a change the user did not make. git-crypt was not measured. Where the patch
+  So a filter driver's files can be judged as changed (stated; changed by PRD5 in 0.12.0). For
+  the working-tree patch, the hook compares the base tree with the tree produced by scratch
+  staging. A tracked file can appear even when ordinary Git reports it unchanged. Its entry
+  appears as changed if scratch staging produces a different blob or mode. Scratch staging still
+  applies built-in conversions selected by the working tree's `.gitattributes`. In a repository
+  whose `.gitattributes` names a clean/smudge filter driver (Git LFS, git-crypt), an untouched
+  file of that driver can so appear in the patch a stop and `agent check` give the judge, as a
+  change from its committed blob (the cleaned form: an LFS pointer, a ciphertext) to its
+  working-tree content (the smudged form), while plain `git status` and `git diff` report only
+  the change that was made, whether the driver is defined in the repository's configuration or
+  the user's (staging reads neither). Examples in the measured configurations: under a rot13
+  driver, beside a one-line change, an untouched file of letters appeared and a file of digits
+  did not; with Git LFS 3.8.1 on a clone of a local bare repository, beside a one-line change,
+  one untouched LFS text file of 729 KB made a patch of 749 KB. The judge then judges a change
+  the user did not make. git-crypt was not measured. Where the patch
   would pass the 64 MiB the hooks make a patch to, no patch of the change is given to the judge:
   the stop is UNJUDGED and says "the change could not be read from Git: Git output exceeds the
   67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file). The
   patch lies in the scratch directory `.git/deep-diff-forge/tmp-r<16 hex digits>` under the Git
-  common directory while the stop or the check runs, and is removed when it ends normally; a stop
-  or check that is killed, or whose cleanup fails, leaves it there, and a later hook of the
-  repository removes stale scratch within its bound ("One deadline for each hook", below).
+  common directory while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch under the Git common directory. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock. ("One deadline for each
+  hook", below.)
   Making the patch stages nothing in the repository: the index and the objects are in a
-  scratch directory under the Git directory, removed afterwards. Stated: the listing of
+  scratch directory under the Git directory (its cleanup as above). Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
   the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have
   Git refresh the timestamp cache in the
@@ -821,10 +823,9 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   UNJUDGED with the reason). With a judge it writes one scratch directory,
   `.git/deep-diff-forge/tmp-r<16 hex digits>` under the repository's Git common directory,
   holding the scratch indexes and objects of what it stages, the lists of commits Git is
-  given, the policy and the patches it gives the judge, and removes it before it exits; it
+  given, the policy and the patches it gives the judge. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch under the Git common directory. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock. It
   makes `.git/deep-diff-forge/` when that is missing and removes it again when it made it and
-  it is empty. Making its directory, it removes what killed hooks left there, as every hook
-  does. It stages nothing and changes neither the working tree nor anything in the state
+  it is empty. It stages nothing and changes neither the working tree nor anything in the state
   directory; where it makes a judge's patch, Git can refresh cached stat data in the index (the
   listing of intent-to-add entries, as at a stop). A check with `--session` that ran a judge
   also appends one record to the project's ledger (below), in one bounded append: the
@@ -1007,8 +1008,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left, never a limit of
-  its own on top. The scratch directory a hook that was killed left behind is removed by the
-  next hook of the repository: a hook holds a lock (`flock`) on its scratch directory while it
+  its own on top. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch under the Git common directory. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
   live stop's scratch.)
