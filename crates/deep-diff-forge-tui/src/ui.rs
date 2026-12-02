@@ -203,11 +203,7 @@ fn render_diff(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rect
     // is a `u16`, which pinned every view past document row 65,535 there.
     let window = diff_window(app, palette, inner_width, app.scroll(), inner_height);
     let total = window.total;
-    // The rows are drawn by the function the look-alike judgement draws a pair with (lane TUI,
-    // TUI-04d), so the judgement reads the cells drawn here.
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    crate::diffview::draw_rows(window.lines, inner, frame.buffer_mut());
+    frame.render_widget(Paragraph::new(window.lines).block(block), area);
     // A scrollbar on the right border when the document overflows the viewport.
     if total > inner_height {
         let track = Rect {

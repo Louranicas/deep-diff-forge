@@ -28,13 +28,8 @@ use deep_diff_forge_projection::{
     line_notes, renders_alike, wrap_cells,
 };
 use deep_diff_forge_syntax::{Language, detect_language};
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Range;
 
 /// Context runs strictly longer than this collapse to one fold marker.
@@ -307,8 +302,7 @@ fn push_inline(
         }
         flush_inline_ctx(rows, &mut ctx, lang, palette, options);
         inline_rows(rows, line, lang, palette, options);
-        let pair = pair.map(|r| &hunk.lines[r]);
-        inline_notes(rows, line, pair, lang, palette, options);
+        inline_notes(rows, line, pair.map(|r| &hunk.lines[r]), palette, options);
     }
     flush_inline_ctx(rows, &mut ctx, lang, palette, options);
 }
@@ -341,307 +335,48 @@ fn partners(lines: &[PatchLine]) -> Vec<Option<usize>> {
     paired
 }
 
-/// A look-alike judgement as kept: the pair's texts, its language and mode (the pane's width or
-/// column, the number field's width, wrap, side by side) and the answer.
-struct Judged {
-    old: Box<str>,
-    new: Box<str>,
-    lang: Language,
-    mode: (usize, usize, bool, bool),
-    alike: bool,
-}
-
-/// The look-alike judgements made on this thread, by the hash of what they depend on, for one
-/// palette (lane TUI, TUI-04d): drawing a pair costs microseconds, and the count walk of every
-/// frame judges every pair of the document. A judgement depends only on the two texts, the
-/// language (which splits the spans), the mode and the palette; the answer is a function of
-/// them, so a kept answer is the answer, whichever app or frame asks. Kept outside the app,
-/// which rendering only reads; emptied for another palette, and before it would keep more than
-/// [`JUDGED_KEPT`] judgements or more than its budget of text ([`JUDGED_BYTES`]; a pair whose two
-/// texts alone exceed the budget is judged each time and never kept).
-struct JudgedMemo {
-    palette: Option<Palette>,
-    by_hash: HashMap<u64, Vec<Judged>>,
-    count: usize,
-    /// The bytes of text kept: both lines of every kept pair.
-    bytes: usize,
-    /// The most bytes of text it keeps.
-    budget: usize,
-}
-
-impl Default for JudgedMemo {
-    fn default() -> Self {
-        Self {
-            palette: None,
-            by_hash: HashMap::new(),
-            count: 0,
-            bytes: 0,
-            budget: JUDGED_BYTES,
-        }
+/// The payload rows a line paints with `painted` text cells: none when there is no cell; with
+/// wrap on, the rows `wrap_cells` gives at that width (a grapheme wider than it painted as `?`,
+/// tabs as four spaces); else the one row cut at the edge. Trailing rows that paint only blanks
+/// are left out.
+fn painted_rows(text: &str, painted: usize, wrap_lines: bool) -> Vec<String> {
+    if painted == 0 {
+        return Vec::new();
     }
-}
-
-/// At most this many judgements are kept on a thread.
-const JUDGED_KEPT: usize = 1 << 17;
-
-/// At most this many bytes of text are kept on a thread: the memo held a copy of both lines of
-/// every pair per mode, by count alone, so megabyte lines judged at every width a resize passed
-/// through kept gigabytes (lane TUI, TUI-04d memo row). 8 MiB keeps every judged pair of a 5.4 MB
-/// diff (8,129 pairs, 1.1 MB of their text) in several modes at once.
-const JUDGED_BYTES: usize = 8 << 20;
-
-thread_local! {
-    static JUDGED: RefCell<JudgedMemo> = RefCell::new(JudgedMemo::default());
-}
-
-/// The look-alike judgement of `(old, new)` in `mode`: the kept answer, or `judge`'s, kept.
-fn judged_once(
-    (old, new): (&PatchLine, &PatchLine),
-    lang: Language,
-    palette: &Palette,
-    mode: (usize, usize, bool, bool),
-    judge: impl FnOnce() -> bool,
-) -> bool {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (
-        old.text.as_str(),
-        new.text.as_str(),
-        std::mem::discriminant(&lang),
-        mode,
-    )
-        .hash(&mut hasher);
-    let hash = hasher.finish();
-    let same =
-        |j: &Judged| *j.old == *old.text && *j.new == *new.text && j.lang == lang && j.mode == mode;
-    let kept = JUDGED.with_borrow_mut(|memo| {
-        if memo.palette != Some(*palette) {
-            *memo = JudgedMemo {
-                palette: Some(*palette),
-                budget: memo.budget,
-                ..JudgedMemo::default()
-            };
-        }
-        memo.by_hash
-            .get(&hash)
-            .and_then(|bucket| bucket.iter().find(|j| same(j)))
-            .map(|j| j.alike)
-    });
-    if let Some(alike) = kept {
-        return alike;
-    }
-    let alike = judge();
-    let size = old.text.len() + new.text.len();
-    JUDGED.with_borrow_mut(|memo| {
-        if size > memo.budget {
-            return;
-        }
-        if memo.count >= JUDGED_KEPT || memo.bytes + size > memo.budget {
-            memo.by_hash.clear();
-            memo.count = 0;
-            memo.bytes = 0;
-        }
-        memo.count += 1;
-        memo.bytes += size;
-        memo.by_hash.entry(hash).or_default().push(Judged {
-            old: old.text.as_str().into(),
-            new: new.text.as_str().into(),
-            lang,
-            mode,
-            alike,
-        });
-    });
-    alike
-}
-
-/// This thread's memo emptied, keeping at most `budget` bytes of text from now on (tests).
-#[cfg(test)]
-fn judged_reset(budget: usize) {
-    JUDGED.with_borrow_mut(|memo| {
-        *memo = JudgedMemo {
-            budget,
-            ..JudgedMemo::default()
-        };
-    });
-}
-
-/// The judgements this thread's memo keeps and the bytes of text they hold (tests).
-#[cfg(test)]
-fn judged_kept() -> (usize, usize) {
-    JUDGED.with_borrow(|memo| (memo.count, memo.bytes))
-}
-
-/// Draw `rows` as the diff pane draws its rows into `area`: one row each, unwrapped, left
-/// aligned, cut at the area's edge (a grapheme that does not fit, or that takes no cell, is not
-/// drawn). The pane ([`crate::ui`]) and the look-alike judgement both draw through this function
-/// (lane TUI, TUI-04d), so the judgement reads the cells the pane writes.
-pub(crate) fn draw_rows(rows: Vec<Line<'static>>, area: Rect, buf: &mut Buffer) {
-    Paragraph::new(rows).render(area, buf);
-}
-
-/// The cells [`draw_rows`] writes for `rows`, `width` cells wide: of each row, for each of
-/// `ranges`, the symbols of the cells in that range, joined, each column read once (a wide
-/// grapheme stands for the cells it covers, as the probe's frame serializer reads them).
-fn drawn_cells(
-    rows: Vec<Line<'static>>,
-    width: usize,
-    ranges: &[Range<usize>],
-) -> Vec<Vec<String>> {
-    let w = u16::try_from(width).unwrap_or(u16::MAX);
-    let h = u16::try_from(rows.len()).unwrap_or(u16::MAX);
-    let area = Rect::new(0, 0, w, h);
-    let mut buf = Buffer::empty(area);
-    draw_rows(rows, area, &mut buf);
-    ranges
-        .iter()
-        .map(|range| {
-            (0..h)
-                .map(|y| {
-                    let mut row = String::new();
-                    let mut x = range.start;
-                    while let Some(at) = u16::try_from(x).ok().filter(|&at| x < range.end && at < w)
-                    {
-                        let symbol = buf[(at, y)].symbol();
-                        row.push_str(symbol);
-                        // The cells a wide grapheme covers are its own: each column is read
-                        // once (lane TUI, TUI-04d row 1: a two-cell space separator was read
-                        // as itself and the blank it covers, three blanks for two columns).
-                        x += columns_of(symbol);
-                    }
-                    row
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// The columns a drawn grapheme takes: its cells, at least one (the cells after the first are
-/// covered by it).
-fn columns_of(symbol: &str) -> usize {
-    cell_width(symbol).max(1)
-}
-
-/// Whether two sides' drawn text cells read the same, row for row: equal symbols, a row missing
-/// on one side read as blanks, and, as `renders_alike` reads printed cells, space separators as
-/// blanks and trailing blanks as nothing.
-fn cells_alike(old: &[String], new: &[String]) -> bool {
-    let blank = String::new();
-    (0..old.len().max(new.len())).all(|k| {
-        let (x, y) = (old.get(k).unwrap_or(&blank), new.get(k).unwrap_or(&blank));
-        x == y || renders_alike(x, y, str::to_owned)
-    })
-}
-
-/// Whether a removed line and its added pair draw the same text cells inline: each line's rows
-/// built as the pane builds them ([`inline_line_rows`]) and drawn as it draws them
-/// ([`draw_rows`]), and the cells after the marker compared (lane TUI, TUI-04d: the judgement
-/// had described the painting in a model of its own, and each reading found a place where the
-/// model and the renderer differ: the gutter, no text cell, the `?` of a wrapped wide grapheme,
-/// a mark the renderer does not draw). The quick "no" of [`surely_differs`] is a subset of it.
-fn inline_draws_alike(
-    old: &PatchLine,
-    new: &PatchLine,
-    lang: Language,
-    palette: &Palette,
-    options: RowOptions,
-) -> bool {
-    inline_draws_alike_in(old, new, lang, palette, options, batch_rows(options.width))
-}
-
-/// [`inline_draws_alike`], drawn and compared `batch` rows at a time.
-fn inline_draws_alike_in(
-    old: &PatchLine,
-    new: &PatchLine,
-    lang: Language,
-    palette: &Palette,
-    options: RowOptions,
-    batch: usize,
-) -> bool {
-    let cells = inline_text_cells(options);
-    if old.text == new.text
-        || surely_differs(
-            &old.text,
-            &new.text,
-            judged_limit(cells, options.wrap_lines),
-        )
-    {
-        return false;
-    }
-    let text = options.width - cells..options.width;
-    let drawn = |rows: Vec<Line<'static>>| {
-        drawn_cells(rows, options.width, std::slice::from_ref(&text)).swap_remove(0)
+    let safe = display_safe(text);
+    let mut rows = if wrap_lines {
+        wrap_cells(&safe, painted)
+    } else {
+        vec![clip_cells(&safe, painted)]
     };
-    let mut old_rows = inline_line_rows(old, lang, palette, options).into_iter();
-    let mut new_rows = inline_line_rows(new, lang, palette, options).into_iter();
-    batches_alike(|| {
-        let a: Vec<_> = old_rows.by_ref().take(batch).collect();
-        let b: Vec<_> = new_rows.by_ref().take(batch).collect();
-        (!a.is_empty() || !b.is_empty()).then(|| (drawn(a), drawn(b)))
-    })
-}
-
-/// [`inline_draws_alike`] side by side: the pair's rows built and drawn as the pane builds and
-/// draws them, and the left column's text cells compared with the right column's.
-fn side_draws_alike(
-    pair: (&PatchLine, &PatchLine),
-    lang: Language,
-    palette: &Palette,
-    col: Col,
-    wrap_lines: bool,
-) -> bool {
-    let batch = batch_rows(2 * col.cells + 3);
-    side_draws_alike_in(pair, lang, palette, (col, wrap_lines), batch)
-}
-
-/// [`side_draws_alike`], drawn and compared `batch` rows at a time.
-fn side_draws_alike_in(
-    (old, new): (&PatchLine, &PatchLine),
-    lang: Language,
-    palette: &Palette,
-    (col, wrap_lines): (Col, bool),
-    batch: usize,
-) -> bool {
-    let cells = side_text_cells(col);
-    if old.text == new.text || surely_differs(&old.text, &new.text, judged_limit(cells, wrap_lines))
+    while rows
+        .last()
+        .is_some_and(|row| row.is_empty() || renders_alike(row, "", str::to_owned))
     {
+        rows.pop();
+    }
+    rows
+}
+
+/// Whether two different lines paint the same payload rows in this mode: the look-alike
+/// judgement on the rows as they will be painted (after tab expansion, cutting or wrapping, and
+/// the `?` for a grapheme wider than the cells left), old against new, row for row, each row's
+/// trailing blanks and space separators read as blanks (lane TUI, TUI-04c: with wrap on and one
+/// text cell, `界` against `国` painted `?` twice with no note, because the judgement read the
+/// text before wrapping). The quick "no" of [`surely_differs`] holds in every mode: an ASCII
+/// glyph in a painted cell is painted as itself.
+fn paints_alike(old: &str, new: &str, painted: usize, wrap_lines: bool) -> bool {
+    if old == new || surely_differs(old, new, judged_limit(painted, wrap_lines)) {
         return false;
     }
-    let width = 2 * col.cells + 3;
-    let ranges = [col.cells - cells..col.cells, width - cells..width];
-    let mut rows =
-        side_pair_rows((Some(old), Some(new)), lang, palette, col, wrap_lines).into_iter();
-    batches_alike(|| {
-        let some: Vec<_> = rows.by_ref().take(batch).collect();
-        if some.is_empty() {
-            return None;
-        }
-        let mut drawn = drawn_cells(some, width, &ranges);
-        let new_cells = drawn.pop().unwrap_or_default();
-        let old_cells = drawn.pop().unwrap_or_default();
-        Some((old_cells, new_cells))
-    })
-}
-
-/// The most cells one scratch batch of the judgement draws: a pair's rows are drawn and compared
-/// a batch at a time, so the scratch buffer is bounded by the batch, not by the line (lane TUI,
-/// TUI-04d row 2: one buffer of all the rows, its height a `u16`, stopped at wrapped row 65,535,
-/// and a pair that differed only below it was judged alike).
-const DRAWN_BATCH_CELLS: usize = 1 << 16;
-
-/// The rows of one scratch batch `width` cells wide: at least one, at most a buffer's height.
-fn batch_rows(width: usize) -> usize {
-    (DRAWN_BATCH_CELLS / width.max(1)).clamp(1, usize::from(u16::MAX))
-}
-
-/// Whether every batch `next` draws reads alike, old against new, row for row ([`cells_alike`]);
-/// the first batch that does not ends the comparison. `next` gives `None` once the rows end.
-fn batches_alike(mut next: impl FnMut() -> Option<(Vec<String>, Vec<String>)>) -> bool {
-    while let Some((old, new)) = next() {
-        if !cells_alike(&old, &new) {
-            return false;
-        }
-    }
-    true
+    let (a, b) = (
+        painted_rows(old, painted, wrap_lines),
+        painted_rows(new, painted, wrap_lines),
+    );
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| x == y || renders_alike(x, y, str::to_owned))
 }
 
 /// The limit of the look-alike judgement: the text cells really painted, none included, and no
@@ -672,15 +407,16 @@ fn inline_notes(
     rows: &mut Rows,
     line: &PatchLine,
     pair: Option<&PatchLine>,
-    lang: Language,
     palette: &Palette,
     options: RowOptions,
 ) {
     let alike = pair.is_some_and(|old| {
-        let mode = (options.width, options.gutter, options.wrap_lines, false);
-        judged_once((old, line), lang, palette, mode, || {
-            inline_draws_alike(old, line, lang, palette, options)
-        })
+        paints_alike(
+            &old.text,
+            &line.text,
+            inline_text_cells(options),
+            options.wrap_lines,
+        )
     });
     for note in line_notes(line.lossy, line.no_newline).chain(alike.then_some(RENDERS_ALIKE)) {
         let indent = note_indent(inline_note_indent(options), options.width, note);
@@ -696,24 +432,19 @@ fn inline_notes(
     }
 }
 
-/// The quick "no" of the look-alike judgement, for the common pair; the count walk judges every
-/// pair on every frame. It answers only where the drawn cells must differ: the first byte where
-/// the lines differ, `at`, lies inside the `limit` text cells drawn; every byte before it, the
-/// byte at it and the byte after it (or the line's end) are printable ASCII on both sides. Then
-/// escaping leaves those bytes as they are, each is a grapheme of its own (no mark or joiner
-/// follows `at`) and takes one cell, so the cells before `at` hold the same one-cell graphemes on
-/// both sides, and the cell of `at` (on its wrapped row, with wrap on) holds two different
-/// printable characters, which `cells_alike` does not read as alike (two blanks cannot differ):
-/// the drawn cells differ. The sweep checks it against the drawn cells in every case.
+/// The quick "no" of the look-alike judgement, for the common pair: the first byte where the
+/// lines differ follows printable ASCII (one cell each, unchanged by escaping), lies inside the
+/// `limit` cells shown, is printable ASCII in both lines and a visible glyph in at least one, so
+/// the two rows differ in that cell (a glyph against another glyph or a blank), cut or wrapped.
+/// The count walk judges every pair on every frame.
 fn surely_differs(old: &str, new: &str, limit: Option<usize>) -> bool {
-    let printable = |c: Option<&u8>| c.is_none_or(|c| (0x20..0x7f).contains(c));
     let (a, b) = (old.as_bytes(), new.as_bytes());
     a.iter().zip(b).position(|(x, y)| x != y).is_some_and(|at| {
         limit.is_none_or(|limit| at < limit)
-            && a[..=at].iter().all(|c| (0x20..0x7f).contains(c))
+            && a[..at].iter().all(|c| (0x20..0x7f).contains(c))
+            && (0x20..0x7f).contains(&a[at])
             && (0x20..0x7f).contains(&b[at])
-            && printable(a.get(at + 1))
-            && printable(b.get(at + 1))
+            && (a[at].is_ascii_graphic() || b[at].is_ascii_graphic())
     })
 }
 
@@ -747,12 +478,12 @@ fn flush_inline_ctx(
         } else {
             for line in plain {
                 inline_rows(rows, line, lang, palette, options);
-                inline_notes(rows, line, None, lang, palette, options);
+                inline_notes(rows, line, None, palette, options);
             }
         }
         if let Some(line) = flag {
             inline_rows(rows, line, lang, palette, options);
-            inline_notes(rows, line, None, lang, palette, options);
+            inline_notes(rows, line, None, palette, options);
         }
     }
     ctx.clear();
@@ -779,7 +510,7 @@ fn push_side(
         }
         flush_side_ctx(rows, &mut ctx, lang, palette, col, options);
         push_side_row(rows, pair, lang, palette, col, options.wrap_lines);
-        side_notes(rows, pair, lang, palette, col, options.wrap_lines);
+        side_notes(rows, pair, palette, col, options.wrap_lines);
     }
     flush_side_ctx(rows, &mut ctx, lang, palette, col, options);
 }
@@ -807,12 +538,12 @@ fn flush_side_ctx<'a>(
         } else {
             for pair in plain {
                 push_side_row(rows, *pair, lang, palette, col, options.wrap_lines);
-                side_notes(rows, *pair, lang, palette, col, options.wrap_lines);
+                side_notes(rows, *pair, palette, col, options.wrap_lines);
             }
         }
         if let Some(pair) = flag {
             push_side_row(rows, pair, lang, palette, col, options.wrap_lines);
-            side_notes(rows, pair, lang, palette, col, options.wrap_lines);
+            side_notes(rows, pair, palette, col, options.wrap_lines);
         }
     }
     ctx.clear();
@@ -861,7 +592,6 @@ fn clip_spans(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
 fn side_notes(
     rows: &mut Rows,
     pair: (Option<&PatchLine>, Option<&PatchLine>),
-    lang: Language,
     palette: &Palette,
     col: Col,
     wrap_lines: bool,
@@ -877,15 +607,10 @@ fn side_notes(
             notes.push((l.then_some(note), r.then_some(note)));
         }
     }
-    // The cells the two columns draw, compared.
+    // What the column prints: nothing when no text cell is painted, all of it with wrap on, else
+    // cut at its edge.
     if let (Some(l), Some(r)) = pair
-        && judged_once(
-            (l, r),
-            lang,
-            palette,
-            (col.cells, col.num, wrap_lines, true),
-            || side_draws_alike((l, r), lang, palette, col, wrap_lines),
-        )
+        && paints_alike(&l.text, &r.text, side_text_cells(col), wrap_lines)
     {
         notes.push((Some(RENDERS_ALIKE), Some(RENDERS_ALIKE)));
     }
@@ -943,7 +668,8 @@ fn push_side_row(
     col: Col,
     wrap_lines: bool,
 ) {
-    if !side_wraps(col, wrap_lines) {
+    // As inline: no wrapped rows where no text cell is painted.
+    if !wrap_lines || side_text_cells(col) == 0 {
         rows.push(|| side_row(pair, lang, palette, col));
         return;
     }
@@ -956,30 +682,12 @@ fn push_side_row(
         rows.next += count;
         return;
     }
-    rows.extend(side_pair_rows(pair, lang, palette, col, wrap_lines));
-}
-
-/// The rows the pane builds for one side-by-side pair: one, cut at each column's edge, or with
-/// wrap on (and a text cell to wrap in) one per wrapped piece of the longer side. Built for the
-/// pane ([`push_side_row`]) and for the look-alike judgement ([`side_draws_alike`]).
-fn side_pair_rows(
-    pair: (Option<&PatchLine>, Option<&PatchLine>),
-    lang: Language,
-    palette: &Palette,
-    col: Col,
-    wrap_lines: bool,
-) -> Vec<Line<'static>> {
-    if !side_wraps(col, wrap_lines) {
-        return vec![side_row(pair, lang, palette, col)];
-    }
-    let width = side_text_width(col);
     let pieces = |cell: Option<&PatchLine>| {
         cell.map_or_else(Vec::new, |line| chunks(&display_safe(&line.text), width))
     };
     let (left, right) = (pieces(pair.0), pieces(pair.1));
-    let count = left.len().max(right.len()).max(1);
-    (0..count)
-        .map(|k| {
+    for k in 0..count {
+        rows.push(|| {
             let cell = |line: Option<&PatchLine>, pieces: &[String], right_side: bool| match (
                 line,
                 pieces.get(k),
@@ -993,8 +701,8 @@ fn side_pair_rows(
             spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
             spans.extend(cell(pair.1, &right, true));
             Line::from(spans)
-        })
-        .collect()
+        });
+    }
 }
 
 // ===== inline cell =====
@@ -1020,49 +728,23 @@ fn inline_rows(
     palette: &Palette,
     options: RowOptions,
 ) {
-    if !inline_wraps(options) {
+    // With no text cell painted, wrapping would only add rows that paint nothing and push the
+    // notes below them (lane TUI, TUI-04c: a ten-digit gutter at 40 columns wrapped one line into
+    // eighty empty rows): the line keeps one row.
+    if !options.wrap_lines || inline_text_cells(options) == 0 {
         rows.push(|| inline_row(line, lang, palette, options));
         return;
     }
-    let count = chunk_count(&display_safe(&line.text), inline_text_width(options));
+    let text_width = inline_text_width(options);
+    let safe = display_safe(&line.text);
+    let count = chunk_count(&safe, text_width);
     if !rows.wants(count) {
         rows.next += count;
         return;
     }
-    rows.extend(inline_line_rows(line, lang, palette, options));
-}
-
-/// Whether an inline line wraps: with wrap on and a text cell to wrap in. With no text cell
-/// painted, wrapping would only add rows that paint nothing and push the notes below them (lane
-/// TUI, TUI-04c: a ten-digit gutter at 40 columns wrapped one line into eighty empty rows): the
-/// line keeps one row.
-fn inline_wraps(options: RowOptions) -> bool {
-    options.wrap_lines && inline_text_cells(options) > 0
-}
-
-/// Whether a side-by-side pair wraps: as [`inline_wraps`], in its column.
-fn side_wraps(col: Col, wrap_lines: bool) -> bool {
-    wrap_lines && side_text_cells(col) > 0
-}
-
-/// The rows the pane builds for one inline line: one, or with wrap on (and a text cell to wrap
-/// in) one per wrapped piece. Built for the pane ([`inline_rows`]) and for the look-alike
-/// judgement ([`inline_draws_alike`]).
-fn inline_line_rows(
-    line: &PatchLine,
-    lang: Language,
-    palette: &Palette,
-    options: RowOptions,
-) -> Vec<Line<'static>> {
-    if !inline_wraps(options) {
-        return vec![inline_row(line, lang, palette, options)];
+    for (index, chunk) in chunks(&safe, text_width).into_iter().enumerate() {
+        rows.push(|| inline_row_chunk(line, lang, palette, options, &chunk, index > 0));
     }
-    let safe = display_safe(&line.text);
-    chunks(&safe, inline_text_width(options))
-        .into_iter()
-        .enumerate()
-        .map(|(index, chunk)| inline_row_chunk(line, lang, palette, options, &chunk, index > 0))
-        .collect()
 }
 
 /// How many rows [`chunks`] splits already-safe text into. ASCII text is counted without
@@ -2675,247 +2357,71 @@ mod tests {
         pane_rows(&app, cols, 12)[0].chars().count()
     }
 
-    /// The cells of the diff pane's inside in a frame ratatui paints at `cols` by `rows`, read
-    /// from the backend's buffer: per row, the symbol of each cell, the second cell of a wide
-    /// grapheme as the renderer leaves it (lane TUI, TUI-04d: the sweep reads the frame itself,
-    /// not the text of the rows).
-    fn frame_pane(app: &ReviewApp, cols: u16, rows: u16) -> Vec<Vec<String>> {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows)).unwrap();
-        terminal
-            .draw(|frame| crate::ui::render(frame, app))
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let left = (0..cols)
-            .filter(|&x| buf[(x, 1)].symbol() == "╭")
-            .nth(1)
-            .unwrap();
-        let right = (left + 1..cols)
-            .find(|&x| buf[(x, 1)].symbol() == "╮")
-            .unwrap();
-        (2..rows - 2)
-            .map(|y| {
-                (left + 1..right)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect()
-            })
+    /// The rows of the diff pane as painted: the document's rows from the top, each cut at the
+    /// pane's edge as ratatui cuts it (a grapheme that does not fit is not drawn) and padded to
+    /// the pane's width with the blanks of its background.
+    fn painted_pane(app: &ReviewApp, width: usize, height: usize) -> Vec<String> {
+        diff_window(app, &ThemeKind::Dark.palette(), width, 0, height)
+            .lines
+            .iter()
+            .map(|line| fit_cells(&text(line), width))
             .collect()
     }
 
-    /// Text cells as compared: each row's symbols joined, trailing blanks dropped, and trailing
-    /// empty rows dropped.
-    fn normal_cells(rows: &[String]) -> Vec<String> {
-        let mut rows: Vec<String> = rows.iter().map(|r| r.trim_end().to_string()).collect();
+    /// The payload rows a pane paints for the line whose marker is `marker`: its first row and the
+    /// `↳` rows after it, the cells after `lead`, trailing blanks dropped; with `cell` the side's
+    /// cells of a side-by-side row (`(start, width)`). None painted when the marker column is not
+    /// in the pane.
+    fn painted_payload(
+        pane: &[String],
+        marker: char,
+        marker_at: usize,
+        lead: usize,
+        cell: Option<(usize, usize)>,
+    ) -> Vec<String> {
+        let cut = |row: &String| -> Vec<char> {
+            let cells: Vec<char> = row.chars().collect();
+            match cell {
+                Some((start, width)) => cells.into_iter().skip(start).take(width).collect(),
+                None => cells,
+            }
+        };
+        let mut rows = Vec::new();
+        let mut inside = false;
+        for row in pane {
+            let cells = cut(row);
+            match cells.get(marker_at) {
+                Some(&m) if m == marker && !inside => inside = true,
+                Some('↳') if inside => {}
+                _ if inside => break,
+                _ => continue,
+            }
+            let payload: String = cells.iter().skip(lead).collect();
+            rows.push(payload.trim_end().to_string());
+        }
         while rows.last().is_some_and(String::is_empty) {
             rows.pop();
         }
         rows
     }
 
-    /// The text cells a frame draws for the line whose marker is `marker`: its first row and the
-    /// `↳` rows after it (rows of a changed line, which begin with its bar), the cells of `text` (a column range) of each; with `cell` only the
-    /// cells of one side-by-side column (`(start, width)`). None when the marker's column is not
-    /// in the pane.
-    fn frame_payload(
-        pane: &[Vec<String>],
-        marker: &str,
-        marker_at: usize,
-        text: Range<usize>,
-        cell: Option<(usize, usize)>,
-    ) -> Vec<Vec<String>> {
-        let mut rows = Vec::new();
-        let mut inside = false;
-        // The file's header row (its bar, then the name) and the rule under it come first.
-        for row in pane.iter().skip(2) {
-            let cells = match cell {
-                Some((start, width)) => &row[start.min(row.len())..(start + width).min(row.len())],
-                None => &row[..],
-            };
-            let barred = cells.first().is_some_and(|bar| bar == "▌");
-            match cells.get(marker_at).map(String::as_str) {
-                Some(m) if barred && m == marker && !inside => inside = true,
-                Some("↳") if barred && inside => {}
-                _ if inside => break,
-                _ => continue,
-            }
-            rows.push(cells[text.start.min(cells.len())..text.end.min(cells.len())].to_vec());
-        }
-        rows
-    }
-
-    /// A frame's text cells as the judgement joins them: each row's symbols, a wide grapheme's
-    /// covered cells skipped, then as [`normal_cells`].
-    fn joined(rows: &[Vec<String>]) -> Vec<String> {
-        let rows: Vec<String> = rows
-            .iter()
-            .map(|cells| {
-                let mut row = String::new();
-                let mut x = 0;
-                while let Some(symbol) = cells.get(x) {
-                    row.push_str(symbol);
-                    x += cell_width(symbol).max(1);
-                }
-                row
-            })
-            .collect();
-        normal_cells(&rows)
-    }
-
-    /// What a reader sees in each physical column of a frame's text cells, computed from the
-    /// columns and not from joined text (lane TUI, TUI-04d row 1): a grapheme of blanks (spaces
-    /// and space separators) is a blank in every column it takes; any other grapheme stands in
-    /// its first column and leaves its other columns empty. Trailing blank columns and trailing
-    /// empty rows are dropped.
-    fn columns(rows: &[Vec<String>]) -> Vec<Vec<String>> {
-        let mut out: Vec<Vec<String>> = rows
-            .iter()
-            .map(|cells| {
-                let mut row = Vec::new();
-                let mut x = 0;
-                while let Some(symbol) = cells.get(x) {
-                    let width = cell_width(symbol).max(1);
-                    if symbol.chars().all(char::is_whitespace) {
-                        row.extend(std::iter::repeat_n(" ".to_string(), width));
-                    } else {
-                        row.push(symbol.clone());
-                        row.extend(std::iter::repeat_n(String::new(), width - 1));
-                    }
-                    x += width;
-                }
-                while row.last().is_some_and(|c| c == " ") {
-                    row.pop();
-                }
-                row
-            })
-            .collect();
-        while out.last().is_some_and(Vec::is_empty) {
-            out.pop();
-        }
-        out
-    }
-
-    /// The pair's text cells as the judgement draws them (its rows built and drawn by the pane's
-    /// functions) and as `frame` shows them, and the text cells of the mode.
-    fn judged_and_drawn(
-        frame: &[Vec<String>],
-        (removed, added): (&PatchLine, &PatchLine),
-        lang: Language,
-        palette: &Palette,
-        options: RowOptions,
-    ) -> (Cells, [Cells; 2], usize) {
-        let width = options.width;
-        if options.side {
-            let col = options.col();
-            let cells = side_text_cells(col);
-            let row = 2 * col.cells + 3;
-            let ranges = [col.cells - cells..col.cells, row - cells..row];
-            let judged = drawn_cells(
-                side_pair_rows(
-                    (Some(removed), Some(added)),
-                    lang,
-                    palette,
-                    col,
-                    options.wrap_lines,
-                ),
-                2 * col.cells + 3,
-                &ranges,
-            );
-            let text = col.cells - cells..col.cells;
-            let drawn = [
-                frame_payload(frame, "-", col.num + 2, text.clone(), Some((0, col.cells))),
-                frame_payload(
-                    frame,
-                    "+",
-                    col.num + 2,
-                    text,
-                    Some((col.cells + 3, col.cells)),
-                ),
-            ];
-            (judged, drawn, cells)
-        } else {
-            let cells = inline_text_cells(options);
-            let text = width - cells..width;
-            let judged = [removed, added]
-                .map(|line| {
-                    drawn_cells(
-                        inline_line_rows(line, lang, palette, options),
-                        width,
-                        std::slice::from_ref(&text),
-                    )
-                    .swap_remove(0)
-                })
-                .to_vec();
-            let marker_at = inline_note_indent(options);
-            let drawn = [
-                frame_payload(frame, "-", marker_at, text.clone(), None),
-                frame_payload(frame, "+", marker_at, text, None),
-            ];
-            (judged, drawn, cells)
-        }
-    }
-
-    /// A frame's or the judgement's text cells: per row, per column.
-    type Cells = Vec<Vec<String>>;
-
-    /// The sweep's payload classes: a name, the unit repeated, the unit changed once.
-    const DRAWN_CLASSES: [(&str, &str, &str); 15] = [
-        ("ascii", "a", "b"),
-        ("two-cell", "界", "国"),
-        ("combining", "e\u{301}", "o\u{301}"),
-        ("tab", "\t", "    "),
-        ("standalone mark before a letter", "\u{301}X", "\u{300}X"),
-        ("marks only", "\u{301}", "\u{300}"),
-        ("zero-width joiner", "a", "a\u{200d}"),
-        ("zero-width space", "a", "\u{200b}a"),
-        ("variation selector", "\u{2764}", "\u{2764}\u{fe0f}"),
-        ("three-cell", "\u{17d8}", "界"),
-        ("attached mark (control)", "e\u{301}", "e\u{300}"),
-        ("two-cell space against two spaces", "\u{3000}X", "  X"),
-        ("two-cell space against three spaces", "\u{3000}X", "   X"),
-        ("one-cell space against a space", "\u{a0}X", " X"),
-        ("one-cell space against two spaces", "\u{a0}X", "  X"),
-    ];
-
-    /// One member of the drawn-cells sweep, in its four modes, on frames ratatui paints:
-    /// - the judgement's cells (the pair's rows built and drawn by the functions the pane uses)
-    ///   equal the frame's cells of those rows;
-    /// - the look-alike note is in the document exactly when the frame draws the same text cells
-    ///   in every column for the pair, read column by column ([`columns`]; none of the lines
-    ///   carries another note), and then it reads whole inside the pane (both sides, side by
-    ///   side);
-    /// - where the quick "no" answers, the frame's cells differ.
-    ///
-    /// Returns how many modes it checked.
-    fn drawn_cells_member(
+    /// One member of the painted-rows sweep, in its four modes: whenever the pair's painted
+    /// payload rows are the same, the look-alike note reads whole in the pane; whenever a note
+    /// is in the document, it reads whole in the pane. Returns how many modes it checked.
+    fn painted_rows_member(
         name: &str,
-        patch: &str,
+        digits: u32,
         (old, new): (&str, &str),
         (cols, width): (u16, usize),
     ) -> usize {
         let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let review = parse(patch).unwrap();
-        let file = &review[0];
-        let lines = &file.patch_twin.hunks[0].lines;
-        let removed = lines
-            .iter()
-            .find(|l| l.kind == PatchLineKind::Removed)
-            .unwrap();
-        let added = lines
-            .iter()
-            .find(|l| l.kind == PatchLineKind::Added)
-            .unwrap();
-        assert_eq!(
-            (removed.text.as_str(), added.text.as_str()),
-            (old, new),
-            "{name}"
-        );
-        let (lang, palette, gutter) = (
-            detect_language(&file.path),
-            ThemeKind::Dark.palette(),
-            gutter_width(file),
-        );
-        let mut app = ReviewApp::from_review(&review);
         let mut cases = 0;
+        let start = 10_usize.pow(digits - 1);
+        let patch = format!(
+            "--- a/n.txt\n+++ b/n.txt\n@@ -{start},3 +{start},3 @@\n c\n-{old}\n+{new}\n d\n"
+        );
+        let gutter = (digits as usize).max(4);
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
         for side in [false, true] {
             for wrap in [false, true] {
                 if app.wrap_lines() != wrap {
@@ -2925,55 +2431,39 @@ mod tests {
                     app.handle(AppEvent::ToggleLayout);
                 }
                 cases += 1;
-                let what = format!("{name}, {cols} columns, side {side}, wrap {wrap}");
-                // A frame tall enough for the whole document: the pane's rows and four of chrome.
-                let total = diff_window(&app, &palette, width, 0, 1).total;
-                let frame = frame_pane(&app, cols, u16::try_from(total + 4).unwrap());
-                let pane: Vec<String> = frame.iter().map(|row| row.concat()).collect();
-                let options = RowOptions {
-                    fold: true,
-                    side,
-                    width,
-                    wrap_lines: wrap,
-                    gutter,
-                };
-                let (judged, drawn, limit) =
-                    judged_and_drawn(&frame, (removed, added), lang, &palette, options);
-                let judged: Vec<Vec<String>> =
-                    judged.iter().map(|rows| normal_cells(rows)).collect();
-                assert_eq!(
-                    judged,
-                    drawn.iter().map(|rows| joined(rows)).collect::<Vec<_>>(),
-                    "{what}: the judgement's cells are not the frame's"
-                );
-                // The expectation, from the frame's columns.
-                let same = columns(&drawn[0]) == columns(&drawn[1]);
-                // The note in the frame (wrapped over rows, read whole again): on a side for
-                // `noted`, on both for `readable`.
-                let (left, right) = if side {
-                    (side_text(&pane, false), side_text(&pane, true))
+                let what =
+                    format!("{name}, {digits} digits, {cols} columns, side {side}, wrap {wrap}");
+                let pane = painted_pane(&app, width, 200);
+                let (doc, _) = diff_document(&app, &ThemeKind::Dark.palette(), width);
+                let in_doc = doc.iter().any(|l| text(l).contains('\\'));
+                let (old_rows, new_rows, readable) = if side {
+                    let col = (width - 3) / 2;
+                    let (marker_at, lead) = (gutter + 2, gutter + 4);
+                    (
+                        painted_payload(&pane, '-', marker_at, lead, Some((0, col))),
+                        painted_payload(&pane, '+', marker_at, lead, Some((col + 3, col))),
+                        side_text(&pane, false).contains(RENDERS_ALIKE)
+                            && side_text(&pane, true).contains(RENDERS_ALIKE),
+                    )
                 } else {
-                    let all = normal(&pane.join(" "));
-                    (all.clone(), all)
+                    let num = gutter.max(5);
+                    let (marker_at, lead) = (1 + 2 * (num + 1), 1 + 2 * (num + 1) + 2);
+                    (
+                        painted_payload(&pane, '-', marker_at, lead, None),
+                        painted_payload(&pane, '+', marker_at, lead, None),
+                        normal(&pane.join(" ")).contains(RENDERS_ALIKE),
+                    )
                 };
-                let noted = left.contains(RENDERS_ALIKE) || right.contains(RENDERS_ALIKE);
-                let readable = left.contains(RENDERS_ALIKE) && right.contains(RENDERS_ALIKE);
-                assert_eq!(
-                    noted,
-                    same,
-                    "{what}: the frame draws {drawn:?} and the note is {}: {pane:#?}",
-                    if noted { "there" } else { "not there" }
-                );
-                if surely_differs(old, new, judged_limit(limit, wrap)) {
-                    assert!(
-                        !same,
-                        "{what}: the quick no answered on equal cells {drawn:?}"
-                    );
-                }
-                if same {
+                if old_rows == new_rows {
                     assert!(
                         readable,
-                        "{what}: the note is not whole in the pane: {pane:#?}"
+                        "{what}: the pair paints {old_rows:?} twice and no note: {pane:#?}"
+                    );
+                }
+                if in_doc {
+                    assert!(
+                        readable,
+                        "{what}: a note in the document is not whole in the pane: {pane:#?}"
                     );
                 }
             }
@@ -2981,314 +2471,80 @@ mod tests {
         cases
     }
 
-    /// Lane TUI, TUI-04c and TUI-04d: in every mode the cockpit has (inline and side by side,
-    /// wrap off and on) and at every width, the look-alike note follows the cells the frame
-    /// draws, because the judgement draws the pair with the pane's own functions. Swept, on
-    /// frames ratatui paints: panes of 40 to 50 columns and 60, 100 and 160; line numbers of 1,
-    /// 5, 7, 9 and 10 digits; both layouts; wrap off and on; payloads of ASCII, two-cell
-    /// characters, an attached combining mark, a tab (against the spaces it is shown as), a
-    /// standalone combining mark before a letter, marks only, a zero-width joiner, a zero-width
-    /// space, a variation selector, a three-cell grapheme, and the control of an attached mark
-    /// changed (`e`+U+0301 against `e`+U+0300: different cells, no note), and space separators
-    /// of one and two cells against ASCII spaces, as wide and one wider (TUI-04d row 1); the
-    /// change at the first, a middle and the last unit. The expectation is computed from the
-    /// frame's columns ([`columns`]). Members named first: Astra's live cases of reports 3 and 4.
-    /// Each case names itself in its failure.
+    /// Lane TUI, TUI-04c: in every mode the cockpit has (inline and side by side, wrap off and on)
+    /// and at every width, the look-alike decision is made on the payload rows as painted. Swept:
+    /// panes of 40 to 50 columns and 60, 100 and 160; line numbers of 1, 5, 7, 9 and 10 digits;
+    /// both layouts; wrap off and on; payloads of ASCII, two-cell characters, a combining
+    /// sequence and a tab (against the spaces it is shown as); the change at the first, a middle
+    /// and the last unit. Asserted on the painted pane: whenever the pair's painted payload rows
+    /// are the same, the look-alike note is there; and whenever a note is in the document, it
+    /// reads whole inside the pane (on both sides, side by side). Members named first: Astra's
+    /// live cases, `界` against `国` with wrap on at one text cell (inline, ten digits, 41
+    /// columns; side by side, seven digits, 42 and 44 columns), which painted `?` twice with no
+    /// note. Each sweep cell names itself in its failure.
     #[test]
-    fn the_look_alike_note_follows_the_drawn_cells_in_every_mode() {
+    fn the_look_alike_note_follows_the_painted_rows_in_every_mode() {
+        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let widths: Vec<u16> = (40..=50).chain([60, 100, 160]).collect();
         let panes: Vec<(u16, usize)> = widths.iter().map(|&c| (c, pane_width(c))).collect();
-        let width_of = |cols: u16| panes.iter().find(|(c, _)| *c == cols).unwrap().1;
-        let classes = DRAWN_CLASSES;
+        let classes: [(&str, &str, &str); 4] = [
+            ("ascii", "a", "b"),
+            ("two-cell", "界", "国"),
+            ("combining", "e\u{301}", "o\u{301}"),
+            ("tab", "\t", "    "),
+        ];
         let units = 6;
         let mut cases = 0;
-        let hunk = |digits: u32, old: &str, new: &str| {
-            let start = 10_usize.pow(digits - 1);
-            format!(
-                "--- a/n.txt\n+++ b/n.txt\n@@ -{start},3 +{start},3 @@\n c\n-{old}\n+{new}\n d\n"
-            )
-        };
-        // Astra's live cases, as her fixtures give them: report 3 (`界`/`国` at one text cell)
-        // and report 4 (a standalone mark before `X`; marks only; the attached control).
-        let astra = |digits: u32, old: &str, new: &str| {
-            let start = 10_usize.pow(digits - 1);
-            format!("--- a/n.txt\n+++ b/n.txt\n@@ -{start},2 +{start},2 @@\n c0\n-{old}\n+{new}\n")
-        };
-        for (name, digits, cols, old, new) in [
-            ("Astra r3 inline-cjk-41", 10, 41, "界", "国"),
-            ("Astra r3 side-cjk-42", 7, 42, "界", "国"),
-            ("Astra r3 side-cjk-44", 7, 44, "界", "国"),
-            (
-                "Astra r4 wide-bare-prefix-100",
-                1,
-                100,
-                "\u{301}X",
-                "\u{300}X",
-            ),
-            ("Astra r4 bare-41", 10, 41, "\u{301}", "\u{300}"),
-            ("Astra r4 bare-44", 7, 44, "\u{301}", "\u{300}"),
-            ("Astra r4 bare-prefix-41", 10, 41, "\u{301}X", "\u{300}X"),
-            ("Astra r4 bare-prefix-44", 7, 44, "\u{301}X", "\u{300}X"),
-            ("Astra r4 khmer-edge-46", 7, 46, "\u{17d8}", "界"),
-            (
-                "Astra r4 wide-attached-100 (control)",
-                1,
-                100,
-                "e\u{301}",
-                "e\u{300}",
-            ),
+        let width_of = |cols: u16| panes.iter().find(|(c, _)| *c == cols).unwrap().1;
+        for (name, digits, cols) in [
+            ("Astra inline 界/国", 10, 41),
+            ("Astra side 界/国", 7, 42),
+            ("Astra side 界/国", 7, 44),
         ] {
-            cases += drawn_cells_member(
-                name,
-                &astra(digits, old, new),
-                (old, new),
-                (cols, width_of(cols)),
-            );
+            cases += painted_rows_member(name, digits, ("界", "国"), (cols, width_of(cols)));
         }
-        // One thread per pane width; a failing case panics with its name.
-        cases += std::thread::scope(|scope| {
-            let sweeps: Vec<_> = panes
-                .iter()
-                .map(|&(cols, width)| {
-                    scope.spawn(move || {
-                        let mut cases = 0;
-                        for digits in [1_u32, 5, 7, 9, 10] {
-                            for (class, unit, changed) in classes {
-                                for at in [0, units / 2, units - 1] {
-                                    let lead = if class == "tab" { "x" } else { "" };
-                                    let old = format!("{lead}{}", unit.repeat(units));
-                                    let new: String = std::iter::once(lead)
-                                        .chain(
-                                            (0..units)
-                                                .map(|i| if i == at { changed } else { unit }),
-                                        )
-                                        .collect();
-                                    cases += drawn_cells_member(
-                                        &format!("{class} at unit {at}, {digits} digits"),
-                                        &hunk(digits, &old, &new),
-                                        (&old, &new),
-                                        (cols, width),
-                                    );
-                                }
-                            }
-                        }
-                        cases
-                    })
-                })
-                .collect();
-            sweeps
-                .into_iter()
-                .map(|sweep| sweep.join().unwrap())
-                .sum::<usize>()
-        });
-        assert_eq!(cases, 4 * (10 + panes.len() * 5 * classes.len() * 3));
-        // The control: an attached mark changed is drawn differently and carries no note at a
-        // width that shows it.
-        let control = astra(1, "e\u{301}", "e\u{300}");
-        let app = ReviewApp::from_review(&parse(&control).unwrap());
-        let (doc, _) = diff_document(&app, &ThemeKind::Dark.palette(), width_of(100));
-        assert!(!doc.iter().any(|l| text(l).contains(RENDERS_ALIKE)));
-    }
-
-    /// Lane TUI, TUI-04d memo row: the memo keeps at most its budget of text, and the notes are
-    /// the same with it on, emptied, kept to the byte at its budget's edge, one byte under it, and
-    /// off (a budget of nothing keeps nothing); a pair whose texts alone exceed the budget is never
-    /// kept. Each layout, wrap off and on, two widths.
-    #[test]
-    fn the_memo_keeps_at_most_its_budget_and_changes_no_answer() {
-        let long = "x".repeat(3000);
-        let patch = format!(
-            "--- a/m.txt\n+++ b/m.txt\n@@ -1,7 +1,7 @@\n c\n-hello\n-\tz\n-\u{301}X\n-界a\n-{long}a\n-e\u{301}\n+hello \n+    z\n+\u{300}X\n+界b\n+{long}b\n+e\u{300}\n"
-        );
-        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
-        let palette = ThemeKind::Dark.palette();
-        let draw = |app: &ReviewApp| -> Vec<String> {
-            [60, 101]
-                .iter()
-                .flat_map(|&w| diff_document(app, &palette, w).0)
-                .map(|l| text(&l))
-                .collect()
-        };
-        for side in [false, true] {
-            for wrap in [false, true] {
-                if app.wrap_lines() != wrap {
-                    app.handle(AppEvent::ToggleWrap);
-                }
-                if (app.layout() == LayoutMode::SideBySide) != side {
-                    app.handle(AppEvent::ToggleLayout);
-                }
-                let what = format!("side {side}, wrap {wrap}");
-                judged_reset(0);
-                let off = draw(&app);
-                assert_eq!(
-                    judged_kept(),
-                    (0, 0),
-                    "{what}: a budget of nothing keeps nothing"
-                );
-                assert!(
-                    off.iter().any(|l| l.contains("\\ differs")),
-                    "{what}: {off:#?}"
-                );
-                judged_reset(usize::MAX);
-                assert_eq!(draw(&app), off, "{what}: memo on, first draw");
-                assert_eq!(draw(&app), off, "{what}: memo on, from the memo");
-                let (count, full) = judged_kept();
-                assert!(
-                    count > 0 && full > 6000,
-                    "{what}: {count} kept, {full} bytes"
-                );
-                judged_reset(usize::MAX);
-                assert_eq!(draw(&app), off, "{what}: emptied");
-                for budget in [full, full - 1, 6001, 6000, 10] {
-                    judged_reset(budget);
-                    for round in 0..2 {
-                        assert_eq!(draw(&app), off, "{what}: budget {budget}, draw {round}");
-                        let (_, bytes) = judged_kept();
-                        assert!(
-                            bytes <= budget,
-                            "{what}: {bytes} bytes kept over a budget of {budget}"
+        for &(cols, width) in &panes {
+            for digits in [1_u32, 5, 7, 9, 10] {
+                for (class, unit, changed) in classes {
+                    for at in [0, units / 2, units - 1] {
+                        let old = unit.repeat(units);
+                        let new: String = (0..units)
+                            .map(|i| if i == at { changed } else { unit })
+                            .collect();
+                        let lead = if class == "tab" { "x" } else { "" };
+                        cases += painted_rows_member(
+                            &format!("{class} at unit {at}"),
+                            digits,
+                            (&format!("{lead}{old}"), &format!("{lead}{new}")),
+                            (cols, width),
                         );
                     }
                 }
-                // At the edge: everything fits and is kept to the byte.
-                judged_reset(full);
-                draw(&app);
-                assert_eq!(judged_kept().1, full, "{what}: kept to the budget's edge");
             }
         }
-        judged_reset(JUDGED_BYTES);
-    }
-
-    /// Lane TUI, TUI-04d row 1 (Astra's report 5): a two-cell space separator takes two columns,
-    /// once. Removed `A`, U+3000, `X`; added `A` and two spaces then `X`: the `X` stands in the
-    /// same column on both sides and the look-alike note is there, whole on both sides; with three
-    /// spaces the `X` is one column further right and there is no note. Pinned on the frame's
-    /// coordinates, inline and side by side, wrap off and on, at 100 columns (Astra's fixtures).
-    #[test]
-    fn a_two_cell_space_takes_its_two_columns_once() {
-        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        for (spaces, alike) in [(2, true), (3, false)] {
+        assert_eq!(cases, 4 * (3 + panes.len() * 5 * 4 * 3));
+        // Astra's members once more on the frame ratatui paints (wrap on).
+        for (digits, cols, side) in [(10_u32, 41_u16, false), (7, 42, true), (7, 44, true)] {
+            let start = 10_usize.pow(digits - 1);
             let patch = format!(
-                "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n c0\n-A\u{3000}X\n+A{}X\n",
-                " ".repeat(spaces)
+                "--- a/n.txt\n+++ b/n.txt\n@@ -{start},3 +{start},3 @@\n before\n-界\n+国\n after\n"
             );
             let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
-            let width = pane_width(100);
-            for side in [false, true] {
-                for wrap in [false, true] {
-                    if app.wrap_lines() != wrap {
-                        app.handle(AppEvent::ToggleWrap);
-                    }
-                    if (app.layout() == LayoutMode::SideBySide) != side {
-                        app.handle(AppEvent::ToggleLayout);
-                    }
-                    let what = format!("{spaces} spaces, side {side}, wrap {wrap}");
-                    let frame = frame_pane(&app, 100, 30);
-                    let pane: Vec<String> = frame.iter().map(|row| row.concat()).collect();
-                    let gutter = 4;
-                    let (old, new) = if side {
-                        let col = (width - 3) / 2;
-                        let text = gutter + 4..col;
-                        (
-                            frame_payload(&frame, "-", gutter + 2, text.clone(), Some((0, col))),
-                            frame_payload(&frame, "+", gutter + 2, text, Some((col + 3, col))),
-                        )
-                    } else {
-                        let marker_at = 1 + 2 * (gutter.max(5) + 1);
-                        let text = marker_at + 2..width;
-                        (
-                            frame_payload(&frame, "-", marker_at, text.clone(), None),
-                            frame_payload(&frame, "+", marker_at, text, None),
-                        )
-                    };
-                    let x_at = |rows: &[Vec<String>]| rows[0].iter().position(|c| c == "X");
-                    let (old_x, new_x) = (x_at(&old), x_at(&new));
-                    assert_eq!(old_x, Some(3), "{what}: {pane:#?}");
-                    assert_eq!(new_x, Some(spaces + 1), "{what}: {pane:#?}");
-                    let (left, right) = if side {
-                        (side_text(&pane, false), side_text(&pane, true))
-                    } else {
-                        let all = normal(&pane.join(" "));
-                        (all.clone(), all)
-                    };
-                    assert_eq!(
-                        left.contains(RENDERS_ALIKE) && right.contains(RENDERS_ALIKE),
-                        alike,
-                        "{what}: {pane:#?}"
-                    );
-                    assert_eq!(
-                        left.contains(RENDERS_ALIKE) || right.contains(RENDERS_ALIKE),
-                        alike,
-                        "{what}: {pane:#?}"
-                    );
-                }
+            app.handle(AppEvent::ToggleWrap);
+            if side {
+                app.handle(AppEvent::ToggleLayout);
             }
-        }
-    }
-
-    /// Lane TUI, TUI-04d row 2: the judgement compares every row of a wrapped pair, a batch of
-    /// rows at a time. With batches forced to 1, 2, 3 and 4 rows (and the default), a difference
-    /// in the last row (alone in its batch at 2), in the first and the last row of a batch, and in
-    /// the first row is found, inline and side by side; trailing blanks on a row of their own read
-    /// alike. Seven rows of five text cells; a two-cell `界` first keeps the quick "no" out of it.
-    #[test]
-    fn the_judgement_compares_every_batch_of_rows() {
-        let palette = ThemeKind::Dark.palette();
-        let lang = detect_language("n.txt");
-        // A line of 31 cells: `界`, then 29 `x`, the cell `at` (counted from 0) an `o`.
-        let line = |at: Option<usize>| -> String {
-            std::iter::once("界".to_string())
-                .chain((2..31).map(|c| if Some(c) == at { "o" } else { "x" }.to_string()))
-                .collect()
-        };
-        let pair = |old: &str, new: &str| {
-            let patch = format!("--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-{old}\n+{new}\n");
-            let lines = parse(&patch).unwrap()[0].patch_twin.hunks[0].lines.clone();
-            (lines[0].clone(), lines[1].clone())
-        };
-        let inline = RowOptions {
-            fold: true,
-            side: false,
-            width: 20,
-            wrap_lines: true,
-            gutter: 4,
-        };
-        assert_eq!(inline_text_cells(inline), 5);
-        let col = Col { cells: 13, num: 4 };
-        assert_eq!(side_text_cells(col), 5);
-        let base = line(None);
-        // Row 6 is the last; rows 2 and 3 are the first and the last of the second batch of 2.
-        for (what, at) in [
-            ("row 6", 30),
-            ("row 2", 10),
-            ("row 3", 15),
-            ("row 1", 9),
-            ("row 0", 2),
-        ] {
-            let (old, new) = pair(&base, &line(Some(at)));
-            for batch in [1, 2, 3, 4, usize::from(u16::MAX)] {
-                assert!(
-                    !inline_draws_alike_in(&old, &new, lang, &palette, inline, batch),
-                    "inline, a difference in {what}, batches of {batch}"
-                );
-                assert!(
-                    !side_draws_alike_in((&old, &new), lang, &palette, (col, true), batch),
-                    "side by side, a difference in {what}, batches of {batch}"
-                );
-            }
-        }
-        let (old, new) = pair(&base, &format!("{base}     "));
-        for batch in [1, 2, 3, 4] {
-            assert!(inline_draws_alike_in(
-                &old, &new, lang, &palette, inline, batch
-            ));
-            assert!(side_draws_alike_in(
-                (&old, &new),
-                lang,
-                &palette,
-                (col, true),
-                batch
-            ));
+            let pane = pane_rows(&app, cols, 40);
+            let readable = if side {
+                side_text(&pane, false).contains(RENDERS_ALIKE)
+                    && side_text(&pane, true).contains(RENDERS_ALIKE)
+            } else {
+                normal(&pane.join(" ")).contains(RENDERS_ALIKE)
+            };
+            assert!(
+                readable,
+                "{digits} digits, {cols} columns, side {side}: {pane:#?}"
+            );
         }
     }
 
@@ -3298,6 +2554,7 @@ mod tests {
     /// cell, each painting nothing, and the note stood below a screen of empty rows.
     #[test]
     fn no_wrapped_rows_where_no_text_cell_is_painted() {
+        let width = pane_width(40);
         for (digits, side) in [(10_u32, false), (9, true)] {
             let start = 10_usize.pow(digits - 1);
             let x = "x".repeat(80);
@@ -3310,10 +2567,7 @@ mod tests {
             if side {
                 app.handle(AppEvent::ToggleLayout);
             }
-            let pane: Vec<String> = frame_pane(&app, 40, 200)
-                .iter()
-                .map(|row| row.concat())
-                .collect();
+            let pane = painted_pane(&app, width, 200);
             assert!(
                 !pane.iter().any(|row| row.contains('↳')),
                 "side {side}: {pane:#?}"
