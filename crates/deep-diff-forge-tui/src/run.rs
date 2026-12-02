@@ -75,85 +75,186 @@ impl<W: Write> Drop for TerminalGuard<W> {
 /// scripted events against a `TestBackend`; the CLI's `review_tty` test runs this function
 /// itself in a pseudo-terminal. The terminal is always restored, even on error or panic.
 ///
+/// While it runs it takes SIGTERM, SIGHUP and SIGINT for the process: each gives the terminal
+/// back as `q` does and exits with 128 plus the signal's number. On every way out (return, error,
+/// unwind) the signal worker is closed and joined, so none outlives the call and a handler the
+/// caller registered through `signal-hook` sees the signals again. A caller with no handler of its
+/// own finds the three signals ignored after the call: `signal-hook`'s registry does not put the
+/// default action back when the last action is removed (its documented limit). The command line
+/// exits after the call.
+///
 /// # Errors
 ///
 /// Returns any terminal setup, draw, or input I/O error, and refuses with an error before it
 /// touches any terminal when standard output is not one: crossterm takes raw mode on
 /// `/dev/tty` whatever stdout is, so a redirected review wrote its escape sequences into the
 /// file and waited for a key (lane TUI, TUI-02).
-pub fn run(mut app: ReviewApp) -> io::Result<()> {
+pub fn run(app: ReviewApp) -> io::Result<()> {
     use std::io::IsTerminal as _;
     if !io::stdout().is_terminal() {
         return Err(io::Error::other("standard output is not a terminal"));
     }
-    let signals = watch_signals()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let tty = Tty {
-        out: io::stdout(),
-        raw_on: enable_raw_mode,
-        raw_off: disable_raw_mode,
-        read: event::read,
-        poll: event::poll,
-    };
-    let result = session(&mut terminal, tty, &mut app);
-    signals.close();
-    result
+    run_owned(app, give_back_and_exit, &TAKEOVER, || {
+        let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        let tty = Tty {
+            out: io::stdout(),
+            raw_on: enable_raw_mode,
+            raw_off: disable_raw_mode,
+            read: event::read,
+            poll: event::poll,
+        };
+        Ok((terminal, tty))
+    })
 }
 
-/// SIGTERM, SIGHUP (the terminal closing) and SIGINT end a live review with the terminal given
-/// back as `q` gives it back (raw mode off, mouse capture off, the cursor shown, the alternate
-/// screen left), then exit with 128 plus the signal's number. Before 0.11.2 such a signal killed
-/// the review and left the terminal raw, in the alternate screen, with mouse capture on and the
-/// cursor hidden (lane TUI, TUI-08). The restore holds standard output's lock until the process
-/// exits, so no frame is written after it. Ctrl-C at the keyboard is a key in raw mode (see
-/// [`crate::map_key`]); a SIGINT comes from outside. The daemon stops on its signals the same
-/// way, through the same iterator.
-fn watch_signals() -> io::Result<signal_hook::iterator::Handle> {
-    use deep_diff_forge_core::exit::SIGNAL_BASE;
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    const EXIT_AFTER_SIGTERM: i32 = SIGNAL_BASE + SIGTERM;
-    const EXIT_AFTER_SIGHUP: i32 = SIGNAL_BASE + SIGHUP;
-    const EXIT_AFTER_SIGINT: i32 = SIGNAL_BASE + SIGINT;
-    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT])?;
-    let handle = signals.handle();
-    std::thread::Builder::new()
-        .name("ddf-review-signals".to_string())
-        .spawn(move || {
-            if let Some(signal) = signals.forever().next() {
-                let mut tty = Tty {
-                    out: io::stdout().lock(),
-                    raw_on: enable_raw_mode,
-                    raw_off: disable_raw_mode,
-                    read: event::read,
-                    poll: event::poll,
-                };
-                let _ = tty.restore();
-                let _ = tty.out.flush();
-                // One named code per signal (the CLI's exit-code contract test admits only
-                // named constants outside its listed pass-through sites).
-                match signal {
-                    SIGHUP => std::process::exit(EXIT_AFTER_SIGHUP),
-                    SIGINT => std::process::exit(EXIT_AFTER_SIGINT),
-                    _ => std::process::exit(EXIT_AFTER_SIGTERM),
-                }
-            }
-        })?;
-    Ok(handle)
-}
-
-/// Take over the terminal, run the loop, and give the terminal back.
-///
-/// Raw mode is switched on first; if that fails nothing has changed and nothing is written. From
-/// then on the guard is armed, so a failure entering the alternate screen, an error in the loop
-/// or a panic all leave raw mode, mouse capture and the alternate screen. The loop's own error is
-/// returned unless the restore itself fails.
-fn session<B, W>(terminal: &mut Terminal<B>, tty: Tty<W>, app: &mut ReviewApp) -> io::Result<()>
+/// [`run`] after its terminal check: the signal worker first, owned for the whole call, then the
+/// terminal `setup` makes, then the session.
+fn run_owned<B, W>(
+    mut app: ReviewApp,
+    on_signal: fn(i32),
+    takeover: &Takeover,
+    setup: impl FnOnce() -> io::Result<(Terminal<B>, Tty<W>)>,
+) -> io::Result<()>
 where
     B: Backend,
     io::Error: From<B::Error>,
     W: Write,
 {
-    (tty.raw_on)()?;
+    let _signals = watch_signals(on_signal)?;
+    let (mut terminal, tty) = setup()?;
+    session(&mut terminal, tty, &mut app, takeover)
+}
+
+/// Taking the terminal and giving it back, in one order for the process (lane TUI round 2,
+/// row 6): raw mode is entered only while no give-back has begun, and a give-back waits for an
+/// entry in progress, then marks the terminal given back and restores it. Before, a signal in
+/// start-up could restore first and let the main thread turn raw mode on after it, leaving the
+/// terminal raw (measured once in 1,000 starts).
+struct Takeover {
+    given_back: std::sync::Mutex<bool>,
+}
+
+impl Takeover {
+    const fn new() -> Self {
+        Self {
+            given_back: std::sync::Mutex::new(false),
+        }
+    }
+
+    /// Switch raw mode on, unless the terminal is being given back.
+    fn enter(&self, raw_on: fn() -> io::Result<()>) -> io::Result<()> {
+        let given_back = self
+            .given_back
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *given_back {
+            return Err(io::Error::other("the terminal is being given back"));
+        }
+        raw_on()
+    }
+
+    /// Mark the terminal given back and restore it. The returned lock keeps any later entry out
+    /// for as long as it is held (a signal holds it until the process exits).
+    fn give_back<W: Write>(&self, tty: &mut Tty<W>) -> std::sync::MutexGuard<'_, bool> {
+        let mut given_back = self
+            .given_back
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *given_back = true;
+        let _ = tty.restore();
+        let _ = tty.out.flush();
+        given_back
+    }
+}
+
+/// The process's one terminal.
+static TAKEOVER: Takeover = Takeover::new();
+
+/// The signal worker of one live review. Dropping it closes the iterator and joins the thread, on
+/// every way out of [`run`] (lane TUI round 2, row 7: the worker outlived a session that failed in
+/// set-up or panicked, and could still end a host that went on).
+struct SignalWorker {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SignalWorker {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Watch SIGTERM, SIGHUP (the terminal closing) and SIGINT; the first one is handed to
+/// `on_signal`. The daemon stops on its signals the same way, through the same iterator.
+fn watch_signals(on_signal: fn(i32)) -> io::Result<SignalWorker> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT])?;
+    let handle = signals.handle();
+    let thread = std::thread::Builder::new()
+        .name("ddf-review-signals".to_string())
+        .spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                on_signal(signal);
+            }
+        })?;
+    Ok(SignalWorker {
+        handle,
+        thread: Some(thread),
+    })
+}
+
+/// What a signal does to a live review: the terminal given back as `q` gives it back (raw mode
+/// off, mouse capture off, the cursor shown, the alternate screen left), then an exit with 128
+/// plus the signal's number. Before 0.11.2 such a signal killed the review and left the terminal
+/// raw, in the alternate screen, with mouse capture on and the cursor hidden (lane TUI, TUI-08).
+/// Standard output's lock and the takeover's are held until the process exits, so no frame is
+/// written and raw mode is not entered after the give-back. Ctrl-C at the keyboard is a key in
+/// raw mode (see [`crate::map_key`]); a SIGINT comes from outside.
+fn give_back_and_exit(signal: i32) {
+    use deep_diff_forge_core::exit::SIGNAL_BASE;
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    const EXIT_AFTER_SIGTERM: i32 = SIGNAL_BASE + SIGTERM;
+    const EXIT_AFTER_SIGHUP: i32 = SIGNAL_BASE + SIGHUP;
+    const EXIT_AFTER_SIGINT: i32 = SIGNAL_BASE + SIGINT;
+    let mut tty = Tty {
+        out: io::stdout().lock(),
+        raw_on: enable_raw_mode,
+        raw_off: disable_raw_mode,
+        read: event::read,
+        poll: event::poll,
+    };
+    let _held = TAKEOVER.give_back(&mut tty);
+    // One named code per signal (the CLI's exit-code contract test admits only named constants
+    // outside its listed pass-through sites).
+    match signal {
+        SIGHUP => std::process::exit(EXIT_AFTER_SIGHUP),
+        SIGINT => std::process::exit(EXIT_AFTER_SIGINT),
+        _ => std::process::exit(EXIT_AFTER_SIGTERM),
+    }
+}
+
+/// Take over the terminal, run the loop, and give the terminal back.
+///
+/// Raw mode is switched on first, through `takeover`; if that fails (or the terminal is already
+/// being given back) nothing has changed and nothing is written. From then on the guard is
+/// armed, so a failure entering the alternate screen, an error in the loop or a panic all leave
+/// raw mode, mouse capture and the alternate screen. The loop's own error is returned unless the
+/// restore itself fails.
+fn session<B, W>(
+    terminal: &mut Terminal<B>,
+    tty: Tty<W>,
+    app: &mut ReviewApp,
+    takeover: &Takeover,
+) -> io::Result<()>
+where
+    B: Backend,
+    io::Error: From<B::Error>,
+    W: Write,
+{
+    takeover.enter(tty.raw_on)?;
     let mut guard = TerminalGuard { tty, armed: true };
     crossterm::execute!(guard.tty.out, EnterAlternateScreen, EnableMouseCapture)?;
 
@@ -506,7 +607,7 @@ mod tests {
         Device::install(script);
         Device::with(|d| d.fault = fault);
         let mut terminal = Terminal::new(Screen).unwrap();
-        let result = session(&mut terminal, tty(), app);
+        let result = session(&mut terminal, tty(), app, &Takeover::new());
         Outcome {
             result,
             frames: terminal.get_frame().count(),
@@ -734,7 +835,7 @@ mod tests {
         let mut terminal = Terminal::new(Screen).unwrap();
         let mut live = app();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            session(&mut terminal, tty(), &mut live)
+            session(&mut terminal, tty(), &mut live, &Takeover::new())
         }));
         assert!(unwound.is_err(), "the panic propagates after the restore");
         assert_restored();
@@ -753,7 +854,7 @@ mod tests {
             let mut terminal = Terminal::new(Screen).unwrap();
             let mut live = app();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                session(&mut terminal, tty(), &mut live)
+                session(&mut terminal, tty(), &mut live, &Takeover::new())
             }));
             Device::with(|d| {
                 let drawn = d.written.len() - restored().len();
@@ -809,5 +910,89 @@ mod tests {
         assert_eq!(out.result.unwrap_err().to_string(), "stdout closed");
         assert_eq!(out.frames, 0);
         assert!(!Device::with(|d| d.raw), "raw mode left on");
+    }
+
+    /// Lane TUI round 2, row 6: a give-back that comes first (a signal during start-up, before
+    /// the main thread turns raw mode on) keeps raw mode off: the session refuses to take the
+    /// terminal and writes nothing after the give-back. Before, the main thread could enter raw
+    /// mode after the signal's restore and leave the terminal raw (once in 1,000 starts).
+    #[test]
+    fn a_give_back_before_raw_mode_keeps_raw_mode_off() {
+        Device::install(vec![Step::Later(key('q'))]);
+        let takeover = Takeover::new();
+        drop(takeover.give_back(&mut tty()));
+        let given_back = Device::with(|d| d.written.clone());
+        assert_eq!(given_back, restored());
+        let mut terminal = Terminal::new(Screen).unwrap();
+        let result = session(&mut terminal, tty(), &mut app(), &takeover);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the terminal is being given back"
+        );
+        Device::with(|d| {
+            assert!(!d.raw, "raw mode entered after the give-back");
+            assert_eq!(d.written, given_back, "nothing written after the give-back");
+        });
+    }
+
+    /// Lane TUI round 2, row 6: a give-back after raw mode was entered leaves it.
+    #[test]
+    fn a_give_back_after_raw_mode_leaves_it() {
+        Device::install(Vec::new());
+        let takeover = Takeover::new();
+        takeover.enter(raw_on).unwrap();
+        assert!(Device::with(|d| d.raw));
+        drop(takeover.give_back(&mut tty()));
+        assert_restored();
+        assert_eq!(
+            takeover.enter(raw_on).unwrap_err().to_string(),
+            "the terminal is being given back"
+        );
+        assert!(!Device::with(|d| d.raw));
+    }
+
+    /// The signals a worker under test handed on.
+    static HANDED: std::sync::Mutex<Option<std::sync::mpsc::Sender<i32>>> =
+        std::sync::Mutex::new(None);
+
+    fn hand_on(signal: i32) {
+        if let Some(sender) = HANDED.lock().unwrap().as_ref() {
+            let _ = sender.send(signal);
+        }
+    }
+
+    /// Lane TUI round 2, row 7: the signal worker is closed and joined on every way out of the
+    /// review, here a set-up that fails and one that panics, and the host goes on: a later
+    /// SIGTERM reaches the host's own handler and no worker of the review. Before, the worker was
+    /// closed only after a session that returned, so it outlived both and would have ended the
+    /// host on the signal.
+    #[test]
+    fn no_signal_worker_outlives_the_review() {
+        use signal_hook::consts::SIGTERM;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (sender, handed) = std::sync::mpsc::channel();
+        *HANDED.lock().unwrap() = Some(sender);
+        let host = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(SIGTERM, Arc::clone(&host)).unwrap();
+        Device::install(Vec::new());
+        let failed = run_owned::<Screen, Sink>(app(), hand_on, &Takeover::new(), || {
+            Err(io::Error::other("set-up failed"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "set-up failed");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_owned::<Screen, Sink>(app(), hand_on, &Takeover::new(), || {
+                panic!("set-up panicked")
+            })
+        }));
+        assert!(unwound.is_err());
+        signal_hook::low_level::raise(SIGTERM).unwrap();
+        assert!(host.load(Ordering::SeqCst), "the host's own handler saw it");
+        assert_eq!(
+            handed.recv_timeout(Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a worker of the review took the signal"
+        );
+        assert!(!Device::with(|d| d.raw), "the terminal was never taken");
     }
 }
