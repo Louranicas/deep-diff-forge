@@ -2503,9 +2503,9 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
             return Err(Why::new(
                 git_class(&error),
                 format!(
-                    "the commits that are there as the session begins could not be listed, so its own could not be told from them: {} (`{} agent doctor --gate` checks this as the link `commits`; when it is ready, start a new session)",
+                    "the commits that are there as the session begins could not be listed, so its own could not be told from them: {} ({} checks this as the link `commits`; when it is ready, start a new session)",
                     git_words(&error),
-                    hook::this_binary()
+                    hook::command_named("agent doctor --gate")
                 ),
             ));
         }
@@ -11349,8 +11349,8 @@ fn companion(
     let this = this.as_deref().and_then(Path::to_str);
     let mut close: Option<String> = None;
     let not_printed = format!(
-        "is not the command `{} agent setup --client claude --hooks` prints",
-        hook::this_binary()
+        "is not the command {} prints",
+        hook::command_named("agent setup --client claude --hooks")
     );
     for file in settings_files(&place.top) {
         let Some(settings) = settings(&file) else {
@@ -11376,8 +11376,8 @@ fn companion(
     }
     Err(close.unwrap_or_else(|| {
         format!(
-            "no Claude Code settings file registers a {event} hook of this program: {READ_HERE} (`{} agent setup --client claude --hooks` prints the block)",
-            hook::this_binary()
+            "no Claude Code settings file registers a {event} hook of this program: {READ_HERE} ({} prints the block)",
+            hook::command_named("agent setup --client claude --hooks")
         )
     }))
 }
@@ -11433,8 +11433,8 @@ fn not_this_chain(
 ) -> Option<String> {
     let Some(read) = hook::stop_command(command) else {
         return Some(format!(
-            "is not the command `{} agent setup --client claude --hooks` prints (this program by its absolute path with the event stop and --client claude, then only --judge, --policy and --ranker-dir)",
-            hook::this_binary()
+            "is not the command {} prints (this program by its absolute path with the event stop and --client claude, then only --judge, --policy and --ranker-dir)",
+            hook::command_named("agent setup --client claude --hooks")
         ));
     };
     // The word itself, not what it leads to: a shell runs `A=ddf agent …` as the program
@@ -11525,8 +11525,8 @@ fn registered(
     }
     Err(close.unwrap_or_else(|| {
         format!(
-            "no Claude Code settings file registers a stop hook: {READ_HERE} (`{} agent setup --client claude --hooks` prints the block)",
-            hook::this_binary()
+            "no Claude Code settings file registers a stop hook: {READ_HERE} ({} prints the block)",
+            hook::command_named("agent setup --client claude --hooks")
         )
     }))
 }

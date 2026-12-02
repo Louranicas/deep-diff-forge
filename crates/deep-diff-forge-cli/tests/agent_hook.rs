@@ -3230,8 +3230,11 @@ fn only_gits_own_words_for_no_repository_with_no_project_known_make_a_silent_sto
 
 /// U1 row S300 (lane T3a of 0.11.1): every command a hook names is this binary's own absolute
 /// path, quoted for the shell. The binary is run from a directory whose name a shell splits at
-/// its space and ends a quote at: the command the start of a session names is that path in
-/// single quotes, its own quote written the way a shell reads one inside them.
+/// its space and ends a quote at. Until lane ESC the command the start of a session names was
+/// that path in single quotes inside a code span; a `'` is not among the characters a code span
+/// may hold (review 1, V-H2), so the span now holds the plain program name and the path is
+/// named beside it, quoted as every path is (`hook_binary_path.rs` keeps the path with a space
+/// alone, which stays in the span, single-quoted).
 #[test]
 fn a_command_the_hooks_name_is_their_own_path_quoted_for_the_shell() {
     let scratch = Scratch::new("hook-binary-quoted");
@@ -3275,10 +3278,14 @@ fn a_command_the_hooks_name_is_their_own_path_quoted_for_the_shell() {
     assert_eq!(out.status.code(), Some(0));
     let said = String::from_utf8(out.stdout).unwrap();
     let path = copy.to_str().unwrap();
-    let quoted = format!("'{}'", path.replace('\'', r"'\''"));
+    // (the path's end, which a cut of a long temporary directory keeps)
+    let named = said
+        .split("`deep-diff-forge agent doctor --gate` (the binary at \"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("the command names no binary beside its plain name: {said}"));
     assert!(
-        said.contains(&format!("`{quoted} agent doctor --gate`")),
-        "the command is not this binary's path quoted for the shell ({quoted}): {said}"
+        named.starts_with(&path[..20]) && named.contains("/a dir's name/deep-diff-forge\")"),
+        "the binary beside the command is not this one ({path}): {said}"
     );
     assert!(
         !said.contains(&format!("`{path} agent")),

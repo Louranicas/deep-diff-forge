@@ -1172,7 +1172,10 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   and the rules of a stop's message say, for each label, the change that answers it, never a
   substitute that does not count (0.9.0 named the first of them, and some no label raises: a
   list of what the tool will not catch), and the agent is not pointed at `explain signal`.
-  Every command a hook names is this binary's own absolute path, quoted for the shell.
+  Every command a hook names is this binary's own absolute path, quoted for the shell, in a
+  code span only when no character of the path can close it; otherwise the command holds the
+  plain program name and the path is named beside it as every path is (the set of characters:
+  `docs/reference/agent-hooks.md`).
 - **The gate reads the notes of the judge's verdict on its probe.** A note `claims_unverified`
   (a policy that requires verified claims) fails the link `claims_verified` of `agent doctor
   --gate`. With a judge that takes bound mode (0.11.0, S3.25.b) a commit with one parent is

@@ -677,8 +677,11 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   handed a list of what the tool will not catch. The agent is not pointed at `explain
   signal`, which is for people and lists those substitutes. Every command a hook names to
   the agent (`agent doctor --gate`, `agent setup --client claude --hooks`) is this binary by
-  its own absolute path, quoted for the shell: a bare `deep-diff-forge` runs whatever `PATH`
-  finds when it is typed.
+  its own absolute path, quoted for the shell, in a code span when every character of the path
+  is an ASCII letter or digit, `/`, `.`, `_`, `-`, `+`, `@` or a space: a bare `deep-diff-forge`
+  runs whatever `PATH` finds when it is typed. A path with any other character (a backtick
+  would close the span) is named beside the command instead, quoted as every path is:
+  `` `deep-diff-forge agent doctor --gate` (the binary at "…") `` (since lane ESC of 0.11.2).
 - **UNJUDGED says why, in the judge's words.** For example, on a machine where forge-warden
   has no Git allowlist enrolled: "the judge could not read its inputs or its environment
   (exit 3): io: Git admission: no Git allowlist enrolled".
