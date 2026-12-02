@@ -253,12 +253,12 @@ Stated limits by row:
   object store the `objects` link names. A checked-out submodule whose `.git` names a Git
   directory outside the workspace puts that directory's `HEAD` into the patch given to the judge,
   not into a hook's message: the hooks do not run the look `review_change` runs. The patch lies in
-  the stop's scratch directory under the Git common directory while the stop runs and is removed
-  when it ends normally; a stop or check that is killed, or whose cleanup fails, leaves it under
-  the Git common directory, and a later hook of the repository removes stale scratch within its
-  bound ("One deadline for each hook" in
-  [the agent hooks reference](docs/reference/agent-hooks.md)) (measured on 0.11.1 and this build;
-  `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`).
+  the stop's scratch directory under the Git common directory while the stop runs. At normal exit
+  the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the
+  patch under the Git common directory. A later hook that allocates scratch examines up to 4,096
+  entries and attempts to remove eligible stale directories it can lock. ("One deadline for each
+  hook" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and
+  this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)
 - **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on
   what stands there.
 - **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory,
@@ -471,14 +471,12 @@ flowchart LR
   (`MAX_READ_BYTES`, `admission.rs`, since 2026-11-03). Before, eight connections
   could each hold an 80 MiB line, and parse it, outside the in-flight budget. A
   line over the shared budget is answered `RESOURCE_EXHAUSTED` and its connection
-  closed. Work on a socket request stops at its client's 30 s read deadline
-  (`deadline.rs`), checked between stages, so a client that has given up does not
-  hold a worker and admission weight beyond the first check after that deadline (a stage
-  already running, such as a Git run of up to 30 s, finishes first). A client that disconnects
-  does not end its request's work: a data request checks its 30-second execution deadline
-  between stages and can run past it (measured: a 16 MB `diff.compute` whose client closed right
-  after sending took 1.5 to 2.1 s of the daemon's CPU after the close, in two runs). A control
-  slot's one request has no execution deadline; it answers only the four control methods.
+  closed. Disconnecting does not cancel dispatch. On a data connection the daemon sets a
+  30-second execution deadline before processing the request. Dispatch checks it between stages,
+  so a stage already running can finish later. The admission permit is released when dispatch
+  returns. The connection worker still has to finish handling the response. Control-slot
+  requests have no execution deadline. (Measured: a 16 MB `diff.compute` whose client closed
+  right after sending took 1.5 to 2.1 s of the daemon's CPU after the close, in two runs.)
 - Sessions are LRU-bounded to 64 (`MAX_SESSIONS`) and their aggregate retained
   payload is capped at 128 MiB (`MAX_RETAINED_SESSION_BYTES`, `handler.rs`). The retained size
   counts a session's text, not the body of a binary patch, so sessions of binary patches hold
@@ -957,8 +955,9 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   the repository's index when a tracked file's time changed and its content did not, as a
   plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
   moment, so a Git command of the user's at the same instant can fail on the lock; threat table,
-  row 6). A scratch directory that a killed hook left (`tmp-<pid>`) is removed by the next hook
-  once `/proc` says its process is gone: only a directory directly under `deep-diff-forge/`,
+  row 6). For scratch names created before 0.11.0: a scratch directory that a killed hook left
+  (`tmp-<pid>`) is removed by a later hook that allocates scratch once `/proc` says its process
+  is gone: only a directory directly under `deep-diff-forge/`,
   never what a link of that name points at. Two hooks in different process-id namespaces
   that share one repository can take each other's process for gone; the hook that loses its
   directory then reports UNJUDGED, not a pass.
