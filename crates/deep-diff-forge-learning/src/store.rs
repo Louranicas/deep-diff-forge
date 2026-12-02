@@ -142,15 +142,15 @@ pub fn receipts_path(dir: &Path) -> PathBuf {
 ///
 /// It never makes a readable store unreadable (register KI-279): under an exclusive `flock` of
 /// the store, taken before the store is read and held until the write, it reads the store's
-/// lines as [`load_receipts`] does ([`scan_lines`]) and appends only when the store then holds
-/// at most [`MAX_RECEIPTS`] records and [`MAX_RECEIPTS_BYTES`] bytes. Two writers at once are
-/// counted one after the other. (Before 0.11.2 the record count was not checked and the size
+/// lines as [`load_receipts`] does (one function, `scan_lines`) and appends only when the store
+/// then holds at most [`MAX_RECEIPTS`] records and 64 MiB. Two writers at once are counted one
+/// after the other. (Before 0.11.2 the record count was not checked and the size
 /// was checked without a lock.)
 ///
 /// # Errors
 /// Returns an error if the directory cannot be created, the receipt cannot be
 /// serialized, the write fails, another writer holds the store's lock for longer than
-/// [`LOCK_WAIT`], the store cannot be read as [`load_receipts`] reads it, or a budget would be
+/// 10 s, the store cannot be read as [`load_receipts`] reads it, or a budget would be
 /// passed: the record budget as [`RecordBudget::Full`] (or [`RecordBudget::Over`] for a store
 /// already over it).
 pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), LearningError> {

@@ -485,5 +485,10 @@ fn the_store_s_place_is_shown_safe_and_kept_exact_in_json() {
     let (code, _, err) = learn(&state, &["record", "--stdin"], RECEIPT);
     assert_eq!(code, 3, "{err}");
     assert_terminal_safe(&err);
-    assert!(err.contains(r"st\x1b[2Jate\u{202e}/"), "{err}");
+    // (the place is a shown path: under a long temporary directory its middle is cut, so only
+    // its end is certain to be shown)
+    assert!(
+        err.contains("strategy.jsonl\" holds 100000 receipts, its record budget"),
+        "{err}"
+    );
 }
