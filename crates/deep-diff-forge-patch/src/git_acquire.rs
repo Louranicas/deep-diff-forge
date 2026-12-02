@@ -908,8 +908,9 @@ impl Look {
 /// ls-files --stage` of the whole index, run with the checked `GIT_DIR` and `GIT_WORK_TREE`
 /// (a listing over 64 MiB is refused). A gitlink whose working-tree entry is a regular file or a
 /// symbolic link, or lies under a regular file, is passed: Git reads it as a type change or a
-/// deletion and opens nothing at or under it, nor through the link (C2.8b); a symbolic link in a
-/// component above the entry refuses. For each with a `<path>/.git` entry: that entry is a
+/// deletion, can open a regular file at the entry for its contents, does not descend into it as a
+/// submodule, and reads nothing through a link at the entry (C2.8b; measured with Git 2.56.1); a
+/// symbolic link in a component above the entry refuses. For each with a `<path>/.git` entry: that entry is a
 /// directory, a link (followed), or a regular file `exact_name` reads byte for byte as Git reads
 /// it; the Git directory it names must satisfy `allowed` before anything in it is opened; its
 /// `commondir`,
@@ -992,7 +993,8 @@ pub fn look_at_submodules(
             // (C2.8b, KI-041: an entry that is a regular file, or lies under one, is read by Git
             // as a type change or a deletion: `ce_match_stat_basic` resolves a gitlink's HEAD
             // only for a directory, and `lstat` under a file fails with ENOTDIR; measured with
-            // Git 2.56.1, every command of a working-tree read opens nothing at or under it.
+            // Git 2.56.1, Git opens a regular file at the entry for its contents and nothing
+            // under it; above the entry, a read with untracked files reads it as untracked.
             // KI-042: an entry that is itself a symbolic link is a type change too, and Git
             // only `lstat`s it and reads the link's text; a link in a component above the entry
             // is refused, since Git opens `<component>/.gitattributes` through it, measured)
@@ -1063,7 +1065,8 @@ enum Way {
     /// A component does not exist: the gitlink is not checked out.
     Absent,
     /// The entry, or a component above it, is a regular file (by `lstat`): Git reads the gitlink
-    /// as a type change or a deletion and opens nothing at or under it (C2.8b).
+    /// as a type change or a deletion; it can open a regular file at the entry for its contents,
+    /// and does not descend into it as a submodule (C2.8b).
     File,
     /// The entry itself is a symbolic link (by `lstat`; no component above it is one): Git reads
     /// the gitlink as a type change, `lstat`s the entry and reads the link's text, and opens
@@ -1149,7 +1152,9 @@ const BASE_FILE_MOST: u64 = 4096;
 const JOINED_MOST: usize = 4096;
 
 /// The path a `.git` file (`prefix` `gitdir: `) or a `commondir` file (`prefix` empty) names,
-/// read byte for byte as Git 2.56.1 reads it, or not at all (review of part two, C2P2-CL-H2;
+/// its prefix and final line ends read as Git 2.56.1 reads them and its name's bytes unchanged
+/// (the directory is then resolved by this server's rules, which refuse some names Git
+/// resolves), or not at all (review of part two, C2P2-CL-H2;
 /// ruling 3 row 2; lane C2.8b, KI-044): a regular file by `lstat` (never a link, FIFO or device),
 /// at most [`NAME_FILE_MOST`] bytes, read whole and refused when what was read is not exactly the
 /// size `lstat` gave (never a prefix); it starts with `prefix`; every final `\n` and `\r` is
@@ -1157,7 +1162,7 @@ const JOINED_MOST: usize = 4096;
 /// final space or tab, a control byte, a byte that is not UTF-8 are part of the name, as they are
 /// to Git (`gitdir: ../clean \n` names `clean `; a trimmed read named `clean`, a link outside,
 /// in C2P2-CL-H2). Refused: an empty name, and a name holding a NUL (Git's path ends there, where
-/// this name would not). The name is the bytes themselves, never a lossy text (off Unix, where a
+/// this name would not; a second guard: the system's path conversion refuses it too). The name is the bytes themselves, never a lossy text (off Unix, where a
 /// path is text, a name that is not UTF-8 is refused). (A file replaced between the `lstat` and the
 /// open is read as it is then: `SECURITY.md`, L3b.)
 /// Returns the name and the file's size.

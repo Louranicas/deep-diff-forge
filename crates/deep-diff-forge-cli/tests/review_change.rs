@@ -2404,8 +2404,8 @@ fn named_by(
     (sup, head)
 }
 
-/// Lane C2.8b of 0.11.2, KI-044: a submodule's `.git` file and `commondir` are read byte for byte
-/// as Git 2.56.1 reads them (`read_gitfile_raw`, `get_common_dir_noenv`: every final `\n` and `\r`
+/// Lane C2.8b of 0.11.2, KI-044: a submodule's `.git` file and `commondir` have their prefix and
+/// final line ends read as Git 2.56.1 reads them, the name's bytes unchanged (`read_gitfile_raw`, `get_common_dir_noenv`: every final `\n` and `\r`
 /// dropped, nothing else; a final space or tab, a control byte, a byte that is not UTF-8 kept;
 /// a `.git` file up to 1 MiB), and each such form is answered as the acquisition answers it,
 /// carrying the submodule's own HEAD. Measured: Git reads the directory these bytes name and not
