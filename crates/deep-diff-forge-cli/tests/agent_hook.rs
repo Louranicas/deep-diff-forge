@@ -11637,6 +11637,16 @@ fn trees_where_a_failure_stands(
 /// seconds), so the fifth has under 0.2 and is not looked at; the sixth has what is left,
 /// and is looked at. The counts were caught by no test (`*` or `-` for `+` there), nor was
 /// `==` for `<`, which looked at the fifth with what little was left.
+///
+/// The sixth's look (0.11.2) is two or three Git calls, each a shell and Git,
+/// in what is left, about 0.375 seconds less what the stop spent between looks: where it
+/// ends in that time the tree is named for its change, and where the runner starts processes
+/// too slowly for that (GitHub's macOS runner on `07b79313`) the tree is counted with those
+/// not reached; on a slower runner still, before its `git status` is asked. The verdict is the
+/// same either way: five trees are asked something by Git in the looks, the four whose `git
+/// status` hangs and the sixth, and the fifth is asked nothing; every tree is either named or
+/// counted. (The looks are the stop's last step and begin with the first `git status` in a
+/// linked tree; the calls made in those trees before it judge the session's commits there.)
 #[test]
 fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     let scratch = Scratch::new("hook-late-trees");
@@ -11645,22 +11655,32 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     start(&root, "s");
     let trees = trees_where_a_failure_stands(&scratch, &root, &script, 6);
     let calls = scratch.join("status-calls");
+    let asked = scratch.join("asked");
     let slow = git_with(
         &scratch,
         "slow-status",
         &format!(
-            "case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            "case \"$(pwd)\" in */t[0-9]*) case \" $* \" in *\" status \"*) pwd >> '{asked}';; *) if [ -f '{calls}' ]; then pwd >> '{asked}'; fi;; esac;; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            asked = asked.display(),
             calls = calls.display()
         ),
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
-    assert!(
-        said.contains("5 working trees of this project were not reached in that time")
-            && said
-                .contains("Failures that have blocked a stop of this session stand in 5 of them"),
-        "{said}"
+    // the four that hang and the sixth are asked something, the fifth (under 0.2 s) nothing
+    let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+    let asked: std::collections::BTreeSet<&str> = asked
+        .lines()
+        .filter_map(|line| {
+            line.rsplit('/')
+                .find(|part| part.len() == 2 && part.starts_with('t'))
+        })
+        .collect();
+    assert_eq!(
+        asked.len(),
+        5,
+        "a tree whose share was under 0.2 seconds was looked at, or the last tree did not have what was left: {asked:?} {said}"
     );
-    // the sixth was looked at, and is named for what it has
+    // the sixth is named for what it has, or counted where its look did not end in time
     let named = trees
         .iter()
         .filter(|tree| {
@@ -11670,11 +11690,15 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
             ))
         })
         .count();
-    assert_eq!(named, 1, "{said}");
-    assert_eq!(
-        std::fs::read_to_string(&calls).unwrap().lines().count(),
-        5,
-        "a tree whose share was under 0.2 seconds was looked at"
+    assert!(named <= 1, "{said}");
+    let not_reached = 6 - named;
+    assert!(
+        said.contains(&format!(
+            "{not_reached} working trees of this project were not reached in that time"
+        )) && said.contains(&format!(
+            "Failures that have blocked a stop of this session stand in {not_reached} of them"
+        )),
+        "{said}"
     );
 }
 
