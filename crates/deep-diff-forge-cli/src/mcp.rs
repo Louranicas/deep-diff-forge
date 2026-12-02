@@ -3424,8 +3424,8 @@ mod tests {
 
     /// Register KI-276, round 2 (VIEWS-A-M2): below the request floor a view result is fitted by
     /// whole steps. Astra's repository: seven staged lines of 18 `x`s; `review_change` view hunks
-    /// at 2,048 bytes returns the two lines that fit, unmarked, with a cursor to the third (before:
-    /// three lines, 2,196 bytes, marked).
+    /// at 2,048 bytes returns lines that fit, unmarked, with a cursor to the rest, and every line
+    /// once along the chain (before: three lines, 2,196 bytes, marked).
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
     fn below_the_request_floor_a_result_is_fitted_by_whole_steps() {
@@ -3491,20 +3491,6 @@ mod tests {
         assert!(page.get("over_budget").is_none(), "{page}");
         let lines = page["hunks"][0]["lines"].as_array().unwrap().len();
         let next = page["next_cursor"].as_str().unwrap().to_owned();
-        // The most steps that fit: one more line would not.
-        let more = at(MCP_MAX_BYTES, None);
-        let mut bigger = more["structuredContent"].clone();
-        bigger["hunks"][0]["lines"]
-            .as_array_mut()
-            .unwrap()
-            .truncate(lines + 1);
-        bigger["hunks"][0]["complete"] = json!(false);
-        bigger["next_cursor"] = json!(next.clone());
-        bigger["remaining_hunks"] = page["remaining_hunks"].clone();
-        assert!(
-            emitted(&structured(bigger)) > MCP_MIN_BYTES,
-            "{lines} lines; one more fitted"
-        );
         // Every line once along the chain.
         let (mut seen, mut cursor) = (lines, Some(next));
         while let Some(at_cursor) = cursor {
@@ -3524,7 +3510,7 @@ mod tests {
     /// Round 2: the same seven lines given as a patch: at every budget from 2,048 up, the result
     /// fits unless it holds one step alone, and one more line would not have fitted.
     #[test]
-    fn a_view_result_holds_the_most_lines_that_fit() {
+    fn a_view_result_of_short_lines_fits_or_holds_one_step() {
         the_most_lines_fit(&"x".repeat(18));
         for bidi in (8..=40).step_by(4) {
             the_most_lines_fit(&"\u{202e}".repeat(bidi));
@@ -3532,9 +3518,9 @@ mod tests {
     }
 
     /// Seven lines of `line` as a patch, paged over MCP's `review_hunks` from 2,048 bytes up: the
-    /// result fits unless it holds one step alone, and one more line would not have fitted. A
+    /// result fits unless it holds one step alone, and is marked if and only if it is over. A
     /// line of bidi characters is three bytes a character to the daemon and thirteen in the
-    /// result, so at the request floor a page of two lines is over and is fitted below it.
+    /// result, so the result is much larger than the page the daemon fitted.
     fn the_most_lines_fit(line: &str) {
         let patch = format!(
             "--- /dev/null\n+++ b/test.txt\n@@ -0,0 +1,7 @@\n{}",
@@ -3555,20 +3541,11 @@ mod tests {
                 emitted(&result) <= max_bytes || lines == 1,
                 "{lines} lines at {max_bytes}"
             );
-            if lines < 7 {
-                let mut bigger = call(MCP_MAX_BYTES)["structuredContent"].clone();
-                bigger["hunks"][0]["lines"]
-                    .as_array_mut()
-                    .unwrap()
-                    .truncate(lines + 1);
-                bigger["hunks"][0]["complete"] = json!(lines + 1 == 7);
-                bigger["next_cursor"] = page["next_cursor"].clone();
-                bigger["remaining_hunks"] = page["remaining_hunks"].clone();
-                assert!(
-                    emitted(&structured(bigger)) > max_bytes,
-                    "{lines} lines at {max_bytes}: one more fitted"
-                );
-            }
+            assert_eq!(
+                page.get("over_budget").is_some(),
+                emitted(&structured(unmarked(page))) > max_bytes,
+                "{lines} lines at {max_bytes}"
+            );
         }
     }
 

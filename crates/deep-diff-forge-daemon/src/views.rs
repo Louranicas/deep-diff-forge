@@ -41,9 +41,10 @@ const SECTION_VIEW_BYTES: usize = 256;
 /// fits by whole steps: it halves between `least` and the smallest budget tried for the largest
 /// one whose answer fits, and returns the answer at `least`, its first step alone, when none
 /// does (register KI-276, round 2: before, the adapter stopped at [`MIN_MAX_BYTES`] and returned
-/// a page of three short lines where two would have fitted). Such a caller's first answer that
-/// fits, when it has more to give, is grown ([`grow`]) to the largest one found that still fits.
-/// A caller with `least` at [`MIN_MAX_BYTES`] gets the answers as released.
+/// a page of three short lines where two would have fitted). Above the request floor the first
+/// answer that fits is returned, as released: it need not hold the most steps that would fit
+/// (a page keeps back a fixed room for its envelope), since finding them costs a view for each
+/// halving of the budget. A caller with `least` at [`MIN_MAX_BYTES`] gets the answers as released.
 ///
 /// # Errors
 /// Whatever `view` returns.
@@ -62,16 +63,7 @@ pub fn fit_emitted<E>(
         let answer = view(inner)?;
         let size = emitted(&answer);
         if size <= max_bytes {
-            if least >= MIN_MAX_BYTES || answer["next_cursor"].is_null() {
-                return Ok(answer);
-            }
-            return grow(
-                max_bytes,
-                (inner, answer, size),
-                over.1.map(|_| over.0),
-                &emitted,
-                &mut view,
-            );
+            return Ok(answer);
         }
         over = (inner, Some(answer));
         if inner == MIN_MAX_BYTES {
@@ -104,44 +96,6 @@ pub fn fit_emitted<E>(
     }
     Ok(best)
 }
-
-/// [`fit_emitted`] after an answer that fits and has more to give, for a caller that fits by
-/// whole steps: at most [`GROW_ATTEMPTS`] views more, the first at the budget in proportion to the
-/// room left and then halving towards the smallest budget known over (`over`, or `max_bytes`),
-/// keeping the largest answer that fits. The view keeps back room for its envelope, so the
-/// first answer that fits can hold fewer steps than the result's budget allows (register KI-276,
-/// round 2: Astra's two lines that fitted were returned as one).
-fn grow<E>(
-    max_bytes: usize,
-    fitted: (usize, Value, usize),
-    over: Option<usize>,
-    emitted: &impl Fn(&Value) -> usize,
-    view: &mut impl FnMut(usize) -> Result<Value, E>,
-) -> Result<Value, E> {
-    let (mut low, mut best, size) = fitted;
-    let mut high = over.unwrap_or(max_bytes.min(MAX_MAX_BYTES) + 1);
-    let mut guess = Some(low.saturating_mul(max_bytes) / size.max(1));
-    for _ in 0..GROW_ATTEMPTS {
-        if high - low <= 1 || best["next_cursor"].is_null() {
-            break;
-        }
-        let mid = guess
-            .take()
-            .filter(|g| *g > low && *g < high)
-            .unwrap_or(low + (high - low) / 2);
-        let answer = view(mid)?;
-        if emitted(&answer) <= max_bytes {
-            low = mid;
-            best = answer;
-        } else {
-            high = mid;
-        }
-    }
-    Ok(best)
-}
-
-/// How many views [`grow`] runs at most.
-pub const GROW_ATTEMPTS: usize = 4;
 
 /// The smallest inner budget a caller in this process may page a view at ([`Bounds::least`]):
 /// the bytes kept back for a page's envelope, so that a page at it holds its first step alone
