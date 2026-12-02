@@ -1181,6 +1181,20 @@ fn read_form(text: &str) -> Option<(String, &str)> {
     None
 }
 
+/// Whether `read` (a shown form read back) names `path`: the path whole, or, where its escaped
+/// form passed 120 characters (a long temporary directory), its first and its last characters
+/// with the cut mark between them.
+fn names(read: &str, path: &str) -> bool {
+    read == path
+        || read.split_once('…').is_some_and(|(head, tail)| {
+            !head.is_empty()
+                && !tail.is_empty()
+                && head.len() + tail.len() < path.len()
+                && path.starts_with(head)
+                && path.ends_with(tail)
+        })
+}
+
 /// `text` with every shown form in it taken out (each `"` begins one): what stands outside
 /// the quotes. A quote that begins no whole form is kept, with what follows it.
 fn outside_quotes(text: &str) -> String {
@@ -1329,7 +1343,10 @@ fn a_gate_detail_holds_no_control_byte_and_quotes_every_name() {
             };
             if stdout.contains("ok    repository ") {
                 let top = std::fs::canonicalize(&root).unwrap();
-                assert_eq!(read("repository"), top.to_string_lossy(), "{case}");
+                assert!(
+                    names(&read("repository"), &top.to_string_lossy()),
+                    "{case}: {stdout:?}"
+                );
             } else {
                 assert!(
                     !outside_quotes(&shown("repository")).contains("SYSTEM NOTE"),
@@ -1338,7 +1355,10 @@ fn a_gate_detail_holds_no_control_byte_and_quotes_every_name() {
             }
             if stdout.contains("ok    judge ") {
                 let judge = std::fs::canonicalize(&program).unwrap();
-                assert_eq!(read("judge"), judge.to_string_lossy(), "{case}");
+                assert!(
+                    names(&read("judge"), &judge.to_string_lossy()),
+                    "{case}: {stdout:?}"
+                );
             }
             assert!(
                 !outside_quotes(&stdout).contains("SYSTEM NOTE"),
@@ -4855,9 +4875,12 @@ fn doctor_gate_checks_the_state_directory() {
     };
     let (found, doc) = gate(&|_| {});
     assert_eq!(found, (0, gate_but(&[])), "{doc:#}");
-    assert_eq!(
-        detail(&doc, "state_directory"),
-        format!("\"{}\"", sessions().display())
+    let shown = detail(&doc, "state_directory");
+    assert!(
+        read_form(&shown).is_some_and(
+            |(name, after)| after.is_empty() && names(&name, &sessions().to_string_lossy())
+        ),
+        "the state directory is not shown as its path: {shown}"
     );
     assert_eq!(std::fs::read_dir(sessions()).unwrap().count(), 0);
 
