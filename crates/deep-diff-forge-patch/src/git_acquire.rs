@@ -1147,15 +1147,25 @@ const BASE_FILE_MOST: u64 = 4096;
 /// This server's own bound, for every `.git` file or `commondir` the earlier reader
 /// ([`base_reads`]) does not accept with the same name (read only since C2.8b): a name joined to
 /// the directory it is read against into a path of this many bytes or more is refused. It is not
-/// Git's: Git can resolve such a `commondir`. A file the earlier reader accepted is resolved as
-/// then, with no bound on the joined path: the base's answers are kept, and nothing else is
+/// Git's: Git can resolve such a `commondir`. An unchanged regular file whose whole read has the
+/// length `lstat` gave, and which the earlier reader's parser accepts, is resolved as then, with no bound on the joined path: the base's answers are kept, and nothing else is
 /// exempt (review of C2.8b, ruling 1 row 1 and the closing ruling row 1: a 4,096-byte `commondir`
 /// the base answered was refused by a bound on every file; then a short file in a form only
 /// C2.8b reads, two final line feeds, was exempt by its size alone).
 const JOINED_MOST: usize = 4096;
 
-/// The earlier reader, verbatim from `1327e556` (C2.8's `exact_name`) as a function of the file's
-/// original bytes: at most [`BASE_FILE_MOST`] bytes, valid UTF-8, `prefix`, then the name and
+/// Whether `bytes`, read whole from a file, have the length `looked` that `lstat` gave it just
+/// before: a file whose length changes between the look and the read is refused, shorter or
+/// longer (the earlier reader parsed a shorter read; review of C2.8b, Vesper's re-read of the
+/// closing row 1).
+fn read_as_looked(looked: u64, bytes: &[u8]) -> bool {
+    bytes.len() as u64 == looked
+}
+
+/// The earlier reader's parser, verbatim from `1327e556` (C2.8's `exact_name`) as a function of
+/// the file's original bytes, for an unchanged regular file whose whole read has the length
+/// `lstat` gave ([`read_as_looked`]; the earlier reader also parsed a shorter read, which is
+/// refused here): at most [`BASE_FILE_MOST`] bytes, valid UTF-8, `prefix`, then the name and
 /// nothing or one `\n`; the name not empty, holding no `char::is_control` character and not ending
 /// in a `char::is_whitespace` character. It decides one thing only: whether [`named_dir`] may
 /// skip [`JOINED_MOST`] (the closing ruling of C2.8b, row 1).
@@ -1186,6 +1196,8 @@ fn base_reads(bytes: &[u8], prefix: &str) -> Option<String> {
 /// this name would not; a second guard: the system's path conversion refuses it too). The name is the bytes themselves, never a lossy text (off Unix, where a
 /// path is text, a name that is not UTF-8 is refused). (A file replaced between the `lstat` and the
 /// open is read as it is then: `SECURITY.md`, L3b.)
+/// A file whose length changes between the look and the read is refused (the earlier reader
+/// parsed a shorter read): see [`read_as_looked`].
 /// Returns the name, and whether [`base_reads`] accepts the same bytes with the same name.
 fn exact_name(file: &Path, prefix: &[u8]) -> Option<(OsString, bool)> {
     use std::io::Read as _;
@@ -1199,7 +1211,7 @@ fn exact_name(file: &Path, prefix: &[u8]) -> Option<(OsString, bool)> {
         .take(NAME_FILE_MOST + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 != looked.len() {
+    if !read_as_looked(looked.len(), &bytes) {
         return None;
     }
     // (decided on the original bytes, before any line end is dropped: after it, one final `\n`
@@ -2019,6 +2031,24 @@ mod runner_tests {
             ..GitAcquireOptions::default()
         };
         (dir, options)
+    }
+
+    /// Review of C2.8b, Vesper's re-read of the closing row 1: a read whose length is not the
+    /// length looked at is refused, shorter or longer; the equal length is read.
+    #[test]
+    fn a_read_of_another_length_than_was_looked_at_is_refused() {
+        assert!(
+            !read_as_looked(4096, &[b'g'; 13]),
+            "a shorter read than was looked at was accepted"
+        );
+        assert!(
+            !read_as_looked(13, &[b'g'; 4096]),
+            "a longer read than was looked at was accepted"
+        );
+        assert!(
+            read_as_looked(13, &[b'g'; 13]),
+            "(control) a read of the length looked at was refused"
+        );
     }
 
     /// Review of C2.8b, ruling 1 row 8: a name holding a NUL is refused by `exact_name` itself

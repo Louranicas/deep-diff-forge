@@ -289,7 +289,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   own bound); a name this server's strict resolution refuses where Git resolves it component by
   component (a regular file followed by `..`); a `.git` that is a FIFO or a socket; a FIFO or an
   unreadable directory above the gitlink (before C2.8b also a name ending in white space, ASCII or
-  Unicode, or not UTF-8, a final `\r`, more than one final line end, a file over 4,096 bytes); where the index listing passes 64 MiB
+  Unicode, or not UTF-8, a final `\r`, more than one final line end, a file over 4,096 bytes); and,
+  concurrently, a `.git` file or `commondir` whose length changes between the look and the read
+  (the earlier reader parsed a shorter read; a look followed by a use, `SECURITY.md` L3b); where the index listing passes 64 MiB
   ("Git output exceeds the 67108864-byte budget"); where `git ls-files` fails (a socket at
   `index`), the answer names that command instead of `git diff`.
 
@@ -634,12 +636,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   directory under the roots. This server now reads the prefix and the final line ends of these
   files as Git 2.56.1 does (`read_gitfile_raw`, `get_common_dir_noenv`) and takes the name's bytes
   unchanged: a regular file by `lstat` of at most 1 MiB (Git's bound for a `.git` file), read
-  whole; every final `\n` and `\r` dropped and nothing else (a lone final newline was read before
+  whole (a file whose length changes between the look and the read is refused: the earlier reader
+  parsed a shorter read); every final `\n` and `\r` dropped and nothing else (a lone final newline was read before
   too); the name kept as bytes (white space, a control byte, an inner line end, a byte that is not
   UTF-8 are part of it), joined to the `.git` file's directory or the Git directory as Git joins
   it. The directory is then resolved by this server's own rules (the system's strict resolution;
   for every other file this server reads, a bound on the joined path), which refuse some names
-  Git resolves; a file the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space) is resolved as before, and only such a file
+  Git resolves; an unchanged regular file whose whole read has the length `lstat` gave, and which the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space), is resolved as before, and only such a file
   (review round 1, ruling row 1, and the closing ruling row 1: a bound on
   every file had refused a 4,096-byte `commondir` the base answered). Then, as before, the roots
   before anything in it is opened, and the walk. Measured with Git 2.56.1: Git reads the

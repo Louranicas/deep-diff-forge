@@ -2676,8 +2676,9 @@ fn moved_store(name: &str, commondir: bool) -> (Dir, PathBuf) {
 }
 
 /// Review of C2.8b, ruling 1 row 1 (Astra A-M1, C28B-CL-1): the base's answers are kept. A
-/// `.git` file or a `commondir` of at most 4,096 bytes (the size the base `1327e556` read) is
-/// resolved as the base resolved it, with no bound on the joined path: a 4,096-byte `commondir`
+/// `.git` file or a `commondir` the base `1327e556` read (at most 4,096 bytes; an unchanged regular
+/// file whose whole read has the length `lstat` gave) is resolved as the base resolved it, with
+/// no bound on the joined path: a 4,096-byte `commondir`
 /// with no final newline naming a store under the root by an absolute spelling (Astra's
 /// `common-4096-no-lf`); a relative `commondir` whose joined spelling is 4,096 bytes (Astra's
 /// `common-relative4096`); a `commondir` of `../../cd` and `/.` to a name of 4,088 bytes (the
@@ -2760,8 +2761,9 @@ fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes()
 }
 
 /// Review of C2.8b, the closing ruling row 1 (Vesper M1, Astra A-M1, C28B-CL-1): the join bound is
-/// skipped only for a file the earlier reader accepted with the same name, decided on the file's
-/// original bytes; a form only this package reads keeps it in a short file too. Each member is a
+/// skipped only for an unchanged regular file whose whole read has the length `lstat` gave and
+/// which the earlier reader's parser accepted with the same name, decided on the file's original
+/// bytes; a form only this package reads keeps it in a short file too. Each member is a
 /// `.git` file of at most 4,096 bytes naming the submodule's Git directory, moved to `<sup>/<dir>`
 /// under the root: joined to 4,096 bytes it is refused (round 2 exempted it by its size, and
 /// answered the terminator forms where the base and round 1 refused: Vesper's two inputs among
