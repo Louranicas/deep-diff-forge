@@ -1934,5 +1934,5 @@ fn a_report_that_forges_a_note_header_is_not_exported() {
     let session = f.session("session.json", |_| {});
     let result = json(&f.export(&session, &[], "normal"));
     assert_eq!(result["notes"].as_array().unwrap().len(), NOTES);
-    assert!(result["skipped_reports"].as_array().unwrap().is_empty());
+    assert_eq!(result["skipped_reports"], serde_json::json!([]));
 }

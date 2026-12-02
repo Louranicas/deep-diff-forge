@@ -580,6 +580,36 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
     assert_eq!(lines.len(), PROBES.len());
     assert!(!forged.exists(), "gate forged {}", forged.display());
     let environment = json(&job.join("environment.json"));
+    environment_is_the_record(&run, &log, &environment, uid);
+    assert_eq!(environment["network"], "none");
+    assert_eq!(environment["host_home_mounted"], false);
+    assert_eq!(environment["image_id"], image_id);
+    assert_eq!(
+        environment["read_only_mounts"],
+        serde_json::json!(["/src", "/cargo-home", "/vendor"])
+    );
+    let name = environment["container_name"].as_str().unwrap();
+    assert_eq!(
+        runtime_output(&["container", "exists", name]).status.code(),
+        Some(1)
+    );
+    // The seal was recorded and every gate mounted the sealed copy.
+    let seal = json(&run.join("jobs/sandbox-vendor/vendor-seal.json"));
+    assert_eq!(environment["vendor_sha256"], seal["sha256"]);
+    let mutation = gate(&run, "mutation", None);
+    assert_eq!(
+        mutation.status.code(),
+        Some(0),
+        "positive control: an unplanted mutation gate must qualify: {}",
+        String::from_utf8_lossy(&mutation.stderr)
+    );
+    assert!(json(&run.join("jobs/gate-mutation/qualification.json"))["witness_sha256"].is_string());
+}
+
+/// KI-020 and KI-021 in the tests gate's job: the container started with exactly the recorded
+/// environment, no canary of the caller's environment (nor of the operator configuration) is in
+/// any stored log of the run, and rootless was measured, not assumed.
+fn environment_is_the_record(run: &Path, log: &str, environment: &serde_json::Value, uid: u32) {
     // KI-020: the container started with exactly the recorded environment, and no canary of the
     // caller's environment is in any stored log of the run.
     let mut inside = log
@@ -623,29 +653,6 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
     assert_eq!(rootless["podman_rootless"], true, "{environment}");
     assert_eq!(rootless["container_uid"], uid, "{environment}");
     assert_ne!(rootless["controller_uid"], 0, "{environment}");
-    assert_eq!(environment["network"], "none");
-    assert_eq!(environment["host_home_mounted"], false);
-    assert_eq!(environment["image_id"], image_id);
-    assert_eq!(
-        environment["read_only_mounts"],
-        serde_json::json!(["/src", "/cargo-home", "/vendor"])
-    );
-    let name = environment["container_name"].as_str().unwrap();
-    assert_eq!(
-        runtime_output(&["container", "exists", name]).status.code(),
-        Some(1)
-    );
-    // The seal was recorded and every gate mounted the sealed copy.
-    let seal = json(&run.join("jobs/sandbox-vendor/vendor-seal.json"));
-    assert_eq!(environment["vendor_sha256"], seal["sha256"]);
-    let mutation = gate(&run, "mutation", None);
-    assert_eq!(
-        mutation.status.code(),
-        Some(0),
-        "positive control: an unplanted mutation gate must qualify: {}",
-        String::from_utf8_lossy(&mutation.stderr)
-    );
-    assert!(json(&run.join("jobs/gate-mutation/qualification.json"))["witness_sha256"].is_string());
 }
 
 /// A witness reached through a container-written directory symlink is refused, not followed.
