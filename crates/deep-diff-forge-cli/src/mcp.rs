@@ -1317,7 +1317,7 @@ mod tests {
         let mut server = Server::default();
         let zeros = format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{{"x":[{}]}}}}"#,
-            vec!["0"; 200_000].join(",")
+            vec!["0"; 1_100_000].join(",")
         );
         let refused = server.handle_line(&zeros).unwrap();
         assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
@@ -1329,7 +1329,7 @@ mod tests {
                 .ends_with("send fewer values"),
             "{refused}"
         );
-        let padded = modern("ping", &json!({"pad": "p".repeat(400_000)}));
+        let padded = modern("ping", &json!({"pad": "p".repeat(2_200_000)}));
         let answered = server.handle_line(&padded).unwrap();
         assert_eq!(answered["id"], 1, "{answered}");
         assert!(answered["error"].is_null(), "{answered}");

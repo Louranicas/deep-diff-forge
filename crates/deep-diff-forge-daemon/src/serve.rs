@@ -4675,7 +4675,7 @@ mod ds_tests {
                 vec!["0"; n].join(",")
             )
         };
-        let refused = answer(&process_line(&zeros(200_000), &e));
+        let refused = answer(&process_line(&zeros(1_100_000), &e));
         assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
         assert!(refused["id"].is_null(), "{refused}");
         let words = refused["error"]["message"].as_str().unwrap();

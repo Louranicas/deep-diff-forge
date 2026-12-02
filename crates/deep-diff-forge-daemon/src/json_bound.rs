@@ -13,8 +13,8 @@
 //!
 //! A line is parsed only when its bound is at most [`MAX_PARSE_FACTOR`] times its length plus
 //! [`PARSE_ALLOWANCE`], and at most [`MAX_PARSE_BYTES`]. So before admission a request holds its
-//! line and at most `MAX_PARSE_BYTES` (241 MiB) of parsed form: at most four times the 80 MiB
-//! request limit, plus 1 MiB. A patch, the largest thing a request carries, is one string: its
+//! line and at most `MAX_PARSE_BYTES` (256 MiB) of parsed form: 336 MiB with an 80 MiB line,
+//! 4.2 times the request limit. A patch, the largest thing a request carries, is one string: its
 //! bound is about three times its length (the string and the parser's escape buffer, which grows
 //! by doubling).
 
@@ -22,9 +22,12 @@ use serde_json::Value;
 
 /// A line may parse into at most this many times its length (plus [`PARSE_ALLOWANCE`]).
 pub const MAX_PARSE_FACTOR: usize = 8;
-/// What any line may parse into beyond [`MAX_PARSE_FACTOR`] times its length: room for a short
-/// request's fixed costs (an object's first tree node is 728 bytes).
-pub const PARSE_ALLOWANCE: usize = 1024 * 1024;
+/// What any line may parse into beyond [`MAX_PARSE_FACTOR`] times its length: room for a request
+/// of many small objects, which parse into up to 30 times their bytes (an object's tree node is
+/// 728 bytes): `findings.verify` with its 10,000 findings (`MAX_FINDINGS`) of two short members
+/// each parses into about 7.8 MB. With 1 MiB here such a request was refused (measured on the
+/// release binary, where 0.11.1 answered it).
+pub const PARSE_ALLOWANCE: usize = 16 * 1024 * 1024;
 /// The most any one line may parse into: three times the 80 MiB request limit (a patch string at
 /// the limit and the parser's buffer for it), plus [`PARSE_ALLOWANCE`].
 pub const MAX_PARSE_BYTES: usize = 3 * crate::serve::MAX_REQUEST_BYTES + PARSE_ALLOWANCE;
@@ -402,30 +405,39 @@ mod tests {
         );
     }
 
-    /// DS-2: the limit, stated once: a line parses into at most 8 times its length plus 1 MiB,
-    /// and at most 241 MiB (three times the 80 MiB line limit plus 1 MiB). The shapes that
-    /// amplify are refused beyond a few hundred KB; a patch (one string) never is.
+    /// DS-2: the limit, stated once: a line parses into at most 8 times its length plus 16 MiB,
+    /// and at most 256 MiB (three times the 80 MiB line limit plus 16 MiB). The shapes that
+    /// amplify are refused beyond a few MB; a patch (one string) never is, nor 10,000 findings of
+    /// two short members (`findings.verify`'s most).
     #[test]
     fn a_line_too_dense_to_parse_is_refused_and_a_patch_is_not() {
         assert_eq!(MAX_PARSE_FACTOR, 8);
-        assert_eq!(PARSE_ALLOWANCE, 1 << 20);
-        assert_eq!(MAX_PARSE_BYTES, (241 << 20));
+        assert_eq!(PARSE_ALLOWANCE, 16 << 20);
+        assert_eq!(MAX_PARSE_BYTES, 256 << 20);
         assert_eq!(ParseBound::limit(1 << 30), MAX_PARSE_BYTES);
-        assert_eq!(ParseBound::limit(100), 800 + (1 << 20));
+        assert_eq!(ParseBound::limit(100), 800 + (16 << 20));
         let zeros = format!(
             r#"{{"method":"daemon.health","params":[{}]}}"#,
-            vec!["0"; 200_000].join(",")
+            vec!["0"; 1_100_000].join(",")
         );
-        let refused = check(&zeros).expect_err("400 KB of zeros parse into 8 MiB of values");
+        let refused = check(&zeros).expect_err("2.2 MB of zeros parse into 64 MiB of values");
         assert!(
             refused.to_string().contains("send fewer values"),
             "{refused}"
         );
         let fewer = format!(
             r#"{{"method":"daemon.health","params":[{}]}}"#,
-            vec!["0"; 10_000].join(",")
+            vec!["0"; 500_000].join(",")
         );
-        assert!(check(&fewer).is_ok(), "within the 1 MiB allowance");
+        assert!(
+            check(&fewer).is_ok(),
+            "16 MiB of values, within the allowance"
+        );
+        let findings = format!(
+            r#"{{"method":"findings.verify","params":{{"patch":"","findings":[{}]}}}}"#,
+            vec![r#"{"path":"a","line":1}"#; 10_000].join(",")
+        );
+        assert!(check(&findings).is_ok(), "10,000 two-member findings parse");
         let patch = format!(
             r#"{{"method":"diff.plan","params":{{"patch":"{}"}}}}"#,
             "+line\\n".repeat(200_000)

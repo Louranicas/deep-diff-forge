@@ -378,7 +378,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `peak_retained_bytes` report the larger figures.
 - **A request line is parsed only when its parse is bounded** (`json_bound.rs`). A linear scan
   bounds what parsing the line into JSON values allocates; a line whose bound is over 8 times its
-  length plus 1 MiB, or over 241 MiB, is refused unparsed with `INVALID_REQUEST` (-32600, null id,
+  length plus 16 MiB, or over 256 MiB, is refused unparsed with `INVALID_REQUEST` (-32600, null id,
   "request's JSON would take up to N bytes to parse, … send fewer values"), on the socket, in
   `rpc` and in the MCP server. Before, every line was parsed whole first: a 79 MiB line of
   `[0,0,…]` took the daemon to 2.67 GB and two at once to 5.34 GB (the MCP server 1.1 GB for a
