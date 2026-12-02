@@ -2277,6 +2277,44 @@ mod runner_tests {
         );
     }
 
+    /// Lane C2.8m of 0.11.2: the walk's two other refusals, each by its own member: a name after
+    /// a regular file, and a component it cannot look at (under a directory it may not search);
+    /// [`canonical_dir`] names no directory for either. (An empty link text, its last refusal,
+    /// cannot be made on Linux, whose `symlink(2)` refuses one.)
+    #[test]
+    fn the_walk_refuses_a_name_after_a_file_and_a_component_it_cannot_look_at() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::new("walk-exits");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(d.join("cd")).unwrap();
+        std::fs::create_dir_all(d.join("locked/in")).unwrap();
+        std::fs::write(d.join("cd/ordinary"), "x\n").unwrap();
+        let after_a_file = d.join("cd/ordinary/x");
+        assert_eq!(
+            resolved_as_git_reads(&after_a_file),
+            None,
+            "a name after a file"
+        );
+        assert_eq!(canonical_dir(&after_a_file), None, "a name after a file");
+        let locked = d.join("locked/in");
+        assert_eq!(
+            resolved_as_git_reads(&locked),
+            Some(locked.clone()),
+            "(control) before the lock"
+        );
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (walked, named) = (resolved_as_git_reads(&locked), canonical_dir(&locked));
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            walked, None,
+            "a component under a directory it may not search"
+        );
+        assert_eq!(
+            named, None,
+            "a component under a directory it may not search"
+        );
+    }
+
     /// Lane C2.8m of 0.11.2: the walk follows [`LINKS_MOST`] links (glibc's bound, measured: 40
     /// followed, a 41st refused) and refuses one more, so that it refuses no chain Linux resolved.
     #[test]
