@@ -286,8 +286,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `commondir` of line ends only, which Git reads as the Git directory itself); a NUL in the name;
   a name that resolves to nothing or to a regular file; a file over 1 MiB (Git reads a `commondir`
   of any length); for every other file this server reads, a name joined to 4,096 bytes or more (this server's
-  own bound); a name this server's strict resolution refuses where Git resolves it component by
-  component (a regular file followed by `..`); a `.git` that is a FIFO or a socket; a FIFO or an
+  own bound); on macOS, which resolves no path of 1,024 bytes or more, a name joined to that
+  length (Git reads such a `commondir`, one component at a time, and nothing of such a `.git`
+  file; since C2.8m); a name with a `..` after a component that is not a directory, which Git
+  resolves component by component (a regular file followed by `..`; since C2.8m refused on every
+  system by this server's own walk, which the system's `realpath(3)` must agree with: macOS's took
+  such a `..` by its text and the name was answered there); a `.git` that is a FIFO or a socket; a FIFO or an
   unreadable directory above the gitlink (before C2.8b also a name ending in white space, ASCII or
   Unicode, or not UTF-8, a final `\r`, more than one final line end, a file over 4,096 bytes); and,
   concurrently, a `.git` file or `commondir` whose length changes between the look and the read
@@ -640,7 +644,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   parsed a shorter read); every final `\n` and `\r` dropped and nothing else (a lone final newline was read before
   too); the name kept as bytes (white space, a control byte, an inner line end, a byte that is not
   UTF-8 are part of it), joined to the `.git` file's directory or the Git directory as Git joins
-  it. The directory is then resolved by this server's own rules (the system's strict resolution;
+  it. The directory is then resolved by this server's own rules (the system's strict resolution,
+  since C2.8m with this server's own walk, which must agree with it;
   for every other file this server reads, a bound on the joined path), which refuse some names
   Git resolves; an unchanged regular file whose whole read has the length `lstat` gave, and which the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space), is resolved as before, and only such a file
   (review round 1, ruling row 1, and the closing ruling row 1: a bound on
@@ -652,13 +657,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (`submodule_git_file_and_commondir_forms_git_reads_are_answered`: the alternate-name members
   place a link at the other spelling; the exact-size and the 4,093-byte cases are separate checks,
   a file of exactly 1 MiB answered, and a 4,093-byte absolute spelling Git does not resolve,
-  answered without the submodule's HEAD;
+  answered without the submodule's HEAD, on macOS refused;
   `the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes`). Still refused:
   a NUL in the path (Git's path ends there), a file over 1 MiB, for every other file this server
   reads, a name joined to 4,096 bytes or more (this server's own bound: Git can resolve such a
-  `commondir`), a
-  name the strict resolution refuses where Git resolves it component by component (a regular file
-  followed by `..`), an empty path, and a `.git` that is a link to a `.git` file: Git 2.56.1 reads HEAD
+  `commondir`), on macOS a name joined to 1,024 bytes or more (since C2.8m), a
+  name with a `..` after a component that is not a directory, which Git resolves component by
+  component (a regular file followed by `..`; on every system since C2.8m), an empty path, and a `.git` that is a link to a `.git` file: Git 2.56.1 reads HEAD
   relative to the link's directory and the configuration and object store relative to the
   file's (measured), so no one reading is Git's. An embedded submodule whose refs are in reftable
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through

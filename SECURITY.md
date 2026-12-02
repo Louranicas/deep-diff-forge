@@ -225,6 +225,11 @@ Stated limits by row:
   the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs`
   as links to a repository outside the root put its history in a range and a working-tree answer,
   and an `index` that is a link had a working-tree read refresh the file outside (measured).
+  On macOS, which resolves no path of 1,024 bytes or more, a submodule whose `.git` file or
+  `commondir` names its directory by a joined spelling that long is refused, where Git reads such
+  a `commondir` (it resolves it one component at a time) and nothing of such a `.git` file (it
+  checks the spelling with `/HEAD` appended); since C2.8m, the refusal measured on the macOS CI
+  job, Git's reading from its source.
 - **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a
   file that also has a name outside the roots is read (measured).
 - **L2d** (row 2): a working-tree read can have Git refresh the cached stat data of the
