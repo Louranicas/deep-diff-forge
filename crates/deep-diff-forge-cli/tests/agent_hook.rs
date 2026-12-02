@@ -11690,14 +11690,16 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
         seen
     };
     let (asked, hung) = (trees_in(&asked), trees_in(&hung));
-    // At least two trees are asked and the first hung: the first look begins with all six
-    // seconds and its `git status` hangs until its share ends, and the second's first Git call
-    // starts at once in its share of about 1.5 seconds, at any speed at which the first was
-    // asked (review of `QA2d`, QA2D-CL-1: `Looks::new(1)`, a hanging tree given all six seconds,
-    // passed "one to six"; CL-4: an empty `hung` passed). (The stand-in matches the trees'
-    // own directories, `*/t<digit>`, not every path holding such a component: CL-5.)
+    // At least one tree is asked, and the first tree whose `git status` was asked hung: that
+    // holds while the listing of the trees and the first tree's first Git call end inside the
+    // looks' six seconds (a listing delayed 5.65 s still left it: review of `QA2d`, closing 3).
+    // How many trees are asked depends on the time left and is the unit tests' matter
+    // (`Looks`, `looks_for`, `to_look`): "two at least" failed on a correct product whose
+    // listing took most of the six seconds. An empty `hung` would make "a hung tree is never
+    // named" say nothing (QA2D-CL-4). (The stand-in matches the trees' own directories,
+    // `*/t<digit>`, not every path holding such a component: CL-5.)
     assert!(
-        (2..=6).contains(&asked.len())
+        (1..=6).contains(&asked.len())
             && !hung.is_empty()
             && hung.iter().all(|name| asked.contains(name))
             && hung.len() <= 4,
@@ -12462,44 +12464,36 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
         "const KEY: &str = \"SECRET\"; // SLOWLINKED\n",
     )
     .unwrap();
-    // The look at the project's tree (`known_clean`: `git status --porcelain=v1
-    // --ignore-submodules=dirty`, the arguments no other call of these stops has) is
-    // recorded by where it ran: in the project's tree and nowhere else, in particular not in
-    // the tree the stop is in (review of `QA2d`, its question 4: the unit tests cannot see a
-    // caller that looks at the wrong tree). A stop made from a linked tree judges that tree and
-    // then the project's, whatever the project's tree holds, so it makes the look in both stops
-    // here, and in both it must be seen (one `git config` comes before its `git status`, in its
-    // two seconds): the positive control of the marker, which matched nothing in this lane's
-    // first form. (Review of `QA2d`, QA2D-CL-2: this comment and the lane's account said the
-    // clean stop made no look; the frozen binary made it once there.)
-    let looks = scratch.join("clean-looks");
+    // Where the look at the project's tree (`known_clean`, in its two seconds) runs, from the
+    // stand-in's record of every Git call: the directory and the arguments, written when the
+    // call is made, before Git runs (review of `QA2d`, its question 4: the unit tests cannot
+    // see a caller that looks at the wrong tree). A stop made from a linked tree reads that
+    // tree first and then looks at the project's, whatever the project's tree holds (QA2D-CL-2),
+    // so in both stops:
+    // - the look began in the project's tree: the first call made there after the stop's first
+    //   call in the linked tree is the look's first, `git config --list …` (its filters,
+    //   `repository_filters_off`). That holds at any speed at which the stop reaches the look
+    //   before its judging time (35 s) is over, because the order in which a stop starts its
+    //   Git calls is its code's, not the machine's; a look whose `git config` takes the two
+    //   seconds is still seen (closing 3: the `git status` marker of closing 2 was not reached
+    //   then, on a correct product);
+    // - every `git status --porcelain=v1 … --ignore-submodules=dirty`, the look's own call
+    //   (no other call of these stops has those arguments), ran in the project's tree: at any
+    //   speed, as it says nothing when none was made.
+    let calls = scratch.join("calls");
     let marked = git_with(
         &scratch,
         "git-marks-looks",
         &format!(
-            "case \" $* \" in *\" status --porcelain=v1 \"*\"--ignore-submodules=dirty \"*) pwd -P >> '{}';; esac",
-            looks.display()
+            "printf '%s\\t%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'",
+            calls.display()
         ),
     );
     let (top, side) = (
         std::fs::canonicalize(&root).unwrap(),
         std::fs::canonicalize(&linked).unwrap(),
     );
-    let looked_only_in_the_project = || -> usize {
-        let dirs = std::fs::read_to_string(&looks)
-            .unwrap_or_default()
-            .lines()
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
-        std::fs::write(&looks, "").unwrap();
-        assert!(
-            dirs.iter().all(|dir| *dir == top),
-            "the look at the project's tree ({}) ran elsewhere ({} is the tree the stop is in): {dirs:?}",
-            top.display(),
-            side.display()
-        );
-        dirs.len()
-    };
+    let looked_in_the_project = || look_began_in_the_project(&calls, &top, &side);
     // the project's tree is clean: the own tree's run keeps back what the asks need, three
     // seconds, where the look at the project's tree ended in its two seconds, else six (a look
     // that cannot be done counts as a change: `known_clean`); or it has the most one run has,
@@ -12510,10 +12504,7 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     start(&root, "clean");
     let decision = stop_with_path(&marked, &linked, "clean", &slow);
     let said = stop_words(&decision).to_owned();
-    assert!(
-        looked_only_in_the_project() >= 1,
-        "the project's tree was not looked at in the clean stop: {said}"
-    );
+    looked_in_the_project();
     match own_run_had(&said, "linked") {
         RunHad::Of { had, left } => assert!(
             (left - had - 3.0).abs() < 0.11 || (left - had - 6.0).abs() < 0.11,
@@ -12529,10 +12520,7 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
     secret(&root, "main.rs");
     let decision = stop_with_path(&marked, &linked, "both", &slow);
     let said = stop_words(&decision).to_owned();
-    assert!(
-        looked_only_in_the_project() >= 1,
-        "the project's tree, which has a change, was not looked at: {said}"
-    );
+    looked_in_the_project();
     match own_run_had(&said, "linked") {
         RunHad::Of { had, left } => assert!(
             (left - had - 6.0).abs() < 0.11,
@@ -12544,6 +12532,47 @@ fn the_stops_own_tree_has_the_time_the_projects_tree_does_not_need() {
         ),
         RunHad::All { had } => assert!(had <= 9.0, "{said}"),
     }
+}
+
+/// The checks of test 2 on the stand-in's record of a stop's Git calls (`calls`: a line for
+/// each call, its directory and its arguments): the first call made in the project's tree
+/// (`top`) after the stop's first call in the linked tree (`side`) is the look's first, its
+/// `git config --list …`; and every call with the look's `git status` arguments ran in the
+/// project's tree. The record is emptied for the next stop.
+fn look_began_in_the_project(calls: &Path, top: &Path, side: &Path) {
+    let text = std::fs::read_to_string(calls).unwrap_or_default();
+    std::fs::write(calls, "").unwrap();
+    let made: Vec<(PathBuf, &str)> = text
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(dir, args)| (PathBuf::from(dir), args))
+        .collect();
+    let began = made
+        .iter()
+        .skip_while(|(dir, _)| dir != side)
+        .find(|(dir, _)| dir == top)
+        .map(|(_, args)| *args);
+    assert!(
+        began.is_some_and(|args| {
+            args.ends_with(" config --list --includes --show-scope --null --name-only")
+        }),
+        "the first Git call in the project's tree ({}) after the linked tree's ({}) was not the look's: {began:?}",
+        top.display(),
+        side.display()
+    );
+    let elsewhere: Vec<&PathBuf> = made
+        .iter()
+        .filter(|(_, args)| {
+            args.contains(" status --porcelain=v1 ") && args.contains(" --ignore-submodules=dirty ")
+        })
+        .map(|(dir, _)| dir)
+        .filter(|dir| *dir != top)
+        .collect();
+    assert!(
+        elsewhere.is_empty(),
+        "the look at the project's tree ({}) ran elsewhere: {elsewhere:?}",
+        top.display()
+    );
 }
 
 /// What a stop says a run of the judge that it stopped had ([`own_run_had`]).
