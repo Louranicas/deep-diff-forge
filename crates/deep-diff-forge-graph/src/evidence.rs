@@ -4067,7 +4067,7 @@ type SecretPrefix = (&'static str, usize, fn(u8) -> bool);
 
 /// The token prefixes [`looks_like_secret`] knows, each with the least number of bytes of its
 /// kind that must follow it, in the order they are tried.
-const SECRET_PREFIXES: [SecretPrefix; 18] = {
+const SECRET_PREFIXES: [SecretPrefix; 24] = {
     const fn upper_digit(b: u8) -> bool {
         b.is_ascii_uppercase() || b.is_ascii_digit()
     }
@@ -4105,6 +4105,23 @@ const SECRET_PREFIXES: [SecretPrefix; 18] = {
         ("glcbt-", 20, gitlab),
         ("gloas-", 64, gitlab),
         ("github_pat_", 82, word),
+        // Added in 0.11.2 (KI-321; the forms from `799b8618` of pull request 137, their least
+        // runs re-derived), the rows above unchanged. Each least run is the shortest the issuer
+        // states or shows, read 2026-12-03: AWS names `ASIA` the prefix of temporary (STS)
+        // access key IDs, 20 bytes like `AKIA` ones (IAM user guide, "Understanding unique ID
+        // prefixes"); a Google API key is `AIza` and 35 more letters, digits, `-` and `_` (the
+        // example in Google's "Manage API keys"); a PyPI token is `pypi-` and 85 or more of
+        // those, `AgEI` first on pypi.org (docs.pypi.org, "API secrets"); npm's tokens follow
+        // GitHub's form, 36 letters and digits (GitHub blog, 2021-09-23). Anthropic and OpenAI
+        // state no length: Anthropic's keys hold 95 bytes after `sk-ant-api03-` (93 and `AA`,
+        // as the open scanner gitleaks matches them); OpenAI's project keys held 48 after
+        // `sk-proj-` before they grew to 156 (OpenAI's community forum, 2024), so 48.
+        ("ASIA", 16, upper_digit),
+        ("AIza", 35, gitlab),
+        ("sk-ant-api03-", 95, gitlab),
+        ("sk-proj-", 48, gitlab),
+        ("pypi-AgEI", 81, gitlab),
+        ("npm_", 36, alnum),
     ]
 };
 
@@ -4825,29 +4842,99 @@ mod tests {
         assert!(found > 200, "{found} items found by the released reading");
     }
 
-    /// The forms 0.10.0 adds (DDF-2026-007): prefix, least run, and whether `-` is a body byte
-    /// (GitLab's bodies are letters, digits, `_` and `-`; GitHub's are letters, digits and `_`).
-    const ADDED_SECRETS: [(&str, usize, bool); 7] = [
-        ("glpat-", 20, true),
-        ("gldt-", 20, true),
-        ("glrt-", 20, true),
-        ("glptt-", 40, true),
-        ("glcbt-", 20, true),
-        ("gloas-", 64, true),
-        ("github_pat_", 82, false),
-    ];
+    /// The forms added after release 0.8.3: 0.10.0's (DDF-2026-007, GitLab and fine-grained GitHub
+    /// tokens) and 0.11.2's (KI-321: AWS STS `ASIA`, Google `AIza`, Anthropic `sk-ant-api03-`,
+    /// `OpenAI` `sk-proj-`, the Python package index's `pypi-AgEI`, npm `npm_`): prefix, least
+    /// run, body bytes.
+    const ADDED_SECRETS: [SecretPrefix; 13] = {
+        const fn upper_digit(b: u8) -> bool {
+            b.is_ascii_uppercase() || b.is_ascii_digit()
+        }
+        const fn alnum(b: u8) -> bool {
+            b.is_ascii_alphanumeric()
+        }
+        const fn word(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_'
+        }
+        const fn gitlab(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+        }
+        [
+            ("glpat-", 20, gitlab),
+            ("gldt-", 20, gitlab),
+            ("glrt-", 20, gitlab),
+            ("glptt-", 40, gitlab),
+            ("glcbt-", 20, gitlab),
+            ("gloas-", 64, gitlab),
+            ("github_pat_", 82, word),
+            ("ASIA", 16, upper_digit),
+            ("AIza", 35, gitlab),
+            ("sk-ant-api03-", 95, gitlab),
+            ("sk-proj-", 48, gitlab),
+            ("pypi-AgEI", 81, gitlab),
+            ("npm_", 36, alnum),
+        ]
+    };
 
-    /// Whether `text` holds the added form `(prefix, min, dash)`, its run walked to the end.
-    fn added_secret(text: &str, (prefix, min, dash): (&str, usize, bool)) -> bool {
+    /// [`SECRET_PREFIXES`] as release 0.11.1 shipped it, the floor of KI-321's change: every line
+    /// and patch these rows call a secret, the set of 0.11.2 calls one too.
+    const SECRET_PREFIXES_0_11_1: [SecretPrefix; 18] = {
+        const fn upper_digit(b: u8) -> bool {
+            b.is_ascii_uppercase() || b.is_ascii_digit()
+        }
+        const fn alnum(b: u8) -> bool {
+            b.is_ascii_alphanumeric()
+        }
+        const fn slack(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'-'
+        }
+        const fn word(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_'
+        }
+        const fn gitlab(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+        }
+        [
+            ("AKIA", 16, upper_digit),
+            ("ghp_", 36, alnum),
+            ("gho_", 36, alnum),
+            ("ghs_", 36, alnum),
+            ("ghu_", 36, alnum),
+            ("ghr_", 36, alnum),
+            ("xoxb-", 10, slack),
+            ("xoxp-", 10, slack),
+            ("xoxa-", 10, slack),
+            ("xoxr-", 10, slack),
+            ("sk_live_", 16, alnum),
+            ("glpat-", 20, gitlab),
+            ("gldt-", 20, gitlab),
+            ("glrt-", 20, gitlab),
+            ("glptt-", 40, gitlab),
+            ("glcbt-", 20, gitlab),
+            ("gloas-", 64, gitlab),
+            ("github_pat_", 82, word),
+        ]
+    };
+
+    /// Whether `text` holds the form `(prefix, min, ok)`, its run walked to the end.
+    fn added_secret(text: &str, (prefix, min, ok): SecretPrefix) -> bool {
         text.match_indices(prefix).any(|(i, _)| {
             let before = i.checked_sub(1).map(|j| text.as_bytes()[j]);
             let boundary = before.is_none_or(|b| !b.is_ascii_alphanumeric());
             let run = text.as_bytes()[i + prefix.len()..]
                 .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || (dash && **b == b'-'))
+                .take_while(|b| ok(**b))
                 .count();
             boundary && run >= min
         })
+    }
+
+    /// Release 0.11.1's secret reading: a private key header, or one of its eighteen forms.
+    fn released_0_11_1(text: &str) -> bool {
+        (text.contains("-----BEGIN") && text.contains("PRIVATE KEY"))
+            || SECRET_PREFIXES_0_11_1
+                .iter()
+                .any(|form| added_secret(text, *form))
     }
 
     /// The secret rule keeps the released reading whole and reads at most the bytes of a run
@@ -4919,7 +5006,10 @@ mod tests {
             seed ^= seed << 17;
             usize::try_from(seed % (below as u64)).unwrap()
         };
-        let (mut yes, mut gained) = (0, [0_usize; ADDED_SECRETS.len()]);
+        // The forms of 0.10.0; this generator holds no prefix of 0.11.2's six, which the test
+        // below holds against release 0.11.1.
+        let added_0_10_0 = &ADDED_SECRETS[..7];
+        let (mut yes, mut gained) = (0, [0_usize; 7]);
         for _ in 0..20_000 {
             let mut line = String::new();
             for _ in 0..=next(12) {
@@ -4928,7 +5018,7 @@ mod tests {
             }
             let (now, old) = (looks_like_secret(&line), released(&line));
             assert!(now || !old, "released implies now: {line:?}");
-            let new: Vec<bool> = ADDED_SECRETS
+            let new: Vec<bool> = added_0_10_0
                 .iter()
                 .map(|f| added_secret(&line, *f))
                 .collect();
@@ -4944,7 +5034,101 @@ mod tests {
         );
         assert!(
             gained.iter().all(|count| *count >= 20),
-            "lines only an added form finds, per form of {ADDED_SECRETS:?}: {gained:?}"
+            "lines only an added form finds, per form of {added_0_10_0:?}: {gained:?}"
+        );
+    }
+
+    /// KI-321 (0.11.2): the six forms are added to release 0.11.1's set and nothing of it is
+    /// rewritten, so every line and every patch 0.11.1 calls a secret is still one, and the rule
+    /// answers as 0.11.1's eighteen forms or the six, each walked to its run's end. 20,000
+    /// generated lines of the prefixes of both sets, parts of them, runs of their bytes and
+    /// breaks; every fourth is also read as an added line of a patch, whose `secret_like` label
+    /// must be the rule's answer.
+    #[test]
+    fn the_0_11_1_secret_reading_is_kept_and_six_forms_are_added() {
+        const ATOMS: [&str; 41] = [
+            "AKIA",
+            "ghp_",
+            "xoxb-",
+            "sk_live_",
+            "glpat-",
+            "gloas-",
+            "github_pat_",
+            "ASIA",
+            "AIza",
+            "sk-ant-api03-",
+            "sk-proj-",
+            "pypi-AgEI",
+            "npm_",
+            "AS",
+            "IA",
+            "AI",
+            "za",
+            "sk-",
+            "sk-ant-",
+            "api03-",
+            "proj-",
+            "pypi-",
+            "AgEI",
+            "npm",
+            "A",
+            "Q",
+            "a",
+            "z",
+            "7",
+            "-",
+            "_",
+            ".",
+            " ",
+            "é",
+            "QZ27QZ27",
+            "aZ09aZ09aZ09aZ09",
+            "aZ09-_aZ09-_aZ09-_",
+            "-----BEGIN",
+            "PRIVATE KEY",
+            "x",
+            "/",
+        ];
+        let mut seed = 0x5EED_F1D5_0000_0321_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (below as u64)).unwrap()
+        };
+        let six = &ADDED_SECRETS[7..];
+        let (mut yes, mut patches, mut gained) = (0, 0, [0_usize; 6]);
+        for at in 0..20_000 {
+            let mut line = String::new();
+            for _ in 0..=next(12) {
+                let atom = ATOMS[next(ATOMS.len())];
+                line.push_str(&atom.repeat(1 + next(3) * next(20)));
+            }
+            let (now, old) = (looks_like_secret(&line), released_0_11_1(&line));
+            assert!(now || !old, "0.11.1 implies now: {line:?}");
+            let new: Vec<bool> = six.iter().map(|f| added_secret(&line, *f)).collect();
+            assert_eq!(now, old || new.contains(&true), "{line:?}");
+            if at % 4 == 0 {
+                let labelled = signals(&added("notes.txt", &[&line])).contains(&S::SecretLike);
+                assert_eq!(
+                    labelled, now,
+                    "the patch's label is not the rule's: {line:?}"
+                );
+                patches += 1;
+            }
+            yes += usize::from(old);
+            for (count, hit) in gained.iter_mut().zip(new) {
+                *count += usize::from(hit && !old);
+            }
+        }
+        assert_eq!(patches, 5_000);
+        assert!(
+            (2_000..18_000).contains(&yes),
+            "{yes} of 20,000 lines look like secrets to release 0.11.1"
+        );
+        assert!(
+            gained.iter().all(|count| *count >= 20),
+            "lines only a form of 0.11.2 finds, per form of {six:?}: {gained:?}"
         );
     }
 
@@ -8201,6 +8385,92 @@ mod tests {
             [(S::SecretLike, 2), (S::SecretLike, 4)],
             "one item per token line"
         );
+    }
+
+    /// KI-321 (0.11.2; the forms of `799b8618` of pull request 137, their least runs taken from
+    /// the issuers): an AWS STS `ASIA`, a Google `AIza`, an Anthropic `sk-ant-api03-`, an
+    /// `OpenAI` `sk-proj-`, the Python package index's `pypi-AgEI` and an npm `npm_` token are
+    /// each a secret at the least run of their bytes and not one byte below it; a near miss is
+    /// not one: glued to a word, a byte outside the class at the last place, a placeholder, the
+    /// prefix in prose, and the ordinary code each prefix is part of. Every line is built at run
+    /// time from a prefix in two parts and a repeated or cycled body, so no token is in the
+    /// source, and the evidence never repeats one.
+    #[test]
+    fn cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not() {
+        // Prefix (in two parts), least run, the body's bytes, and bytes its class does not hold.
+        let forms: [(&str, &str, usize, &str, &[&str]); 6] = [
+            ("AS", "IA", 16, "QZ27", &["a", "_", "-", "."]),
+            ("AI", "za", 35, "aZ09_-", &[".", "/"]),
+            ("sk-ant-", "api03-", 95, "aZ09_-", &[".", "/"]),
+            ("sk-", "proj-", 48, "aZ09_-", &[".", "/"]),
+            ("pypi-", "AgEI", 81, "aZ09_-", &[".", "/"]),
+            ("np", "m_", 36, "aZ09", &["_", "-", "."]),
+        ];
+        for (head, rest, min, charset, outside) in forms {
+            let prefix = format!("{head}{rest}");
+            let alphabet: Vec<char> = charset.chars().collect();
+            let body: String = (0..min).map(|i| alphabet[i % alphabet.len()]).collect();
+            let letter = &charset[..1];
+            let positives = [
+                format!("token = \"{prefix}{body}\""),
+                format!("{prefix}{}", letter.repeat(min)),
+                format!("export T={prefix}{body}{body} # rotated"),
+            ];
+            for line in &positives {
+                let file = added("notes.txt", &[line]);
+                assert_eq!(
+                    signals(&file),
+                    [S::SecretLike],
+                    "{prefix} min {min}: {line}"
+                );
+                let found = format!("{:?}", file_evidence(&file));
+                assert!(
+                    !found.contains(&prefix) && !found.contains(&body),
+                    "a {prefix} token was copied into evidence: {found}"
+                );
+            }
+            let mut negatives = vec![
+                format!("{prefix}{}", &body[..min - 1]),
+                format!("{prefix}{}", letter.repeat(min - 1)),
+                format!("x{prefix}{body}"),
+                format!("9{prefix}{body}"),
+                format!("t = \"{prefix}xxxxxxxx\""),
+                format!("Create a key; its value starts with {prefix} and is shown once."),
+            ];
+            for bad in outside {
+                let mut broken = body.clone();
+                broken.replace_range(min - 1.., bad);
+                negatives.push(format!("t = \"{prefix}{broken}\""));
+            }
+            for line in &negatives {
+                assert_eq!(
+                    signals(&added("notes.txt", &[line])),
+                    [],
+                    "near miss of {prefix} min {min}: {line}"
+                );
+            }
+        }
+        // Ordinary code each prefix is part of: an upper-case name, an identifier, npm's own
+        // environment variables, a project's name, a package index's address.
+        for line in [
+            "const ASIATIC_PACIFIC_REGION_2024: &str = \"ap-southeast-2\";",
+            "REGION=ASIAPACIFIC",
+            "let myAIzaKeyHolderForTheGoogleMapsWidget = load();",
+            "export npm_config_cache=/var/cache/npm npm_package_json=package.json",
+            "npm_lifecycle_event=prepublishOnly",
+            "name = \"sk-project-name-for-the-billing-dashboard-service-v2\"",
+            "pip install --index-url https://pypi.org/simple/ pypi-AgEI-example-package",
+        ] {
+            assert_eq!(signals(&added("notes.txt", &[line])), [], "{line}");
+        }
+        // A prefix that repeats inside its own run is read once per place, not to the run's end.
+        let aiza = format!("{}{}", "AI", "za");
+        let asia = format!("{}{}", "AS", "IA");
+        let proj = format!("{}{}.", "sk-", "proj-");
+        assert!(looks_like_secret(&aiza.repeat(10_000)));
+        assert!(!looks_like_secret(&format!("x{}", aiza.repeat(10_000))));
+        assert!(!looks_like_secret(&format!("x{}", asia.repeat(10_000))));
+        assert!(!looks_like_secret(&proj.repeat(10_000)));
     }
 
     #[test]

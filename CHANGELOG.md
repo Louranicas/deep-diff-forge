@@ -716,7 +716,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through
   the table files `reftable/tables.list` names, which this server does not read.
 
-### Security (lane AGY-1: the system's attributes file)
+### Security (lane AGY-1: the system's attributes file and six token forms)
 
 - **No Git call reads the system's attributes file** (register KI-322; the idea from `2b94af5c`
   of pull request 137). `GIT_ATTR_NOSYSTEM=1` is now in the hardening set every Git call of DDF
@@ -736,6 +736,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   default reading of those files. To keep such an attribute for a review, put it in the
   repository's `.gitattributes` or `.git/info/attributes`, or in your own attributes file
   (`core.attributesFile`, by default `~/.config/git/attributes`).
+- **Six more token forms are `secret_like`** (register KI-321; the forms from `799b8618` and
+  `8c9aeb72` of pull request 137, their least runs taken from the issuers): an AWS STS
+  `ASIA…` (16 upper-case letters or digits), an npm `npm_…` (36 letters or digits), a Google
+  `AIza…` (35), an OpenAI `sk-proj-…` (48), a PyPI `pypi-AgEI…` (81) and an Anthropic
+  `sk-ant-api03-…` (95) token (letters, digits, `_` and `-`). Every earlier release missed them
+  (measured on 0.11.1: an added `token = "…"` line of each form was not labelled, the `AKIA`
+  control was). The forms are added to the set and none of its eighteen is changed, so every line
+  0.11.1 calls a secret is still one (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
+  `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`).
 
 ## [0.11.1] - 2026-11-30
 
