@@ -692,10 +692,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `a_link_on_the_way_to_a_compared_path_is_refused_with_its_sentence`; the no-leak canary's
   member `links_out_of_the_working_tree_put_no_outside_marker_in_an_answer`). A directory
   replaced by a link, or a link retargeted, between the look and Git's open is read as it is then
-  (`SECURITY.md`, L3b). Cost, the median of seven reads over rpc of a repository of 100,000
-  tracked files with 100 changed: working tree 75.6 to 109.3 ms, with untracked files 167.7 to
-  200.4 ms, staged 23.2 to 39.3 ms, range 16.6 to 20.0 ms (one more Git process, which on a
-  working tree reads the whole index as the diff does).
+  (`SECURITY.md`, L3b). Cost, the median of fifteen reads over rpc with no other build running,
+  on a repository of 100,000 tracked files in 10,110 directories with 100 changed, from the
+  lane's base build to this change: working tree 75.3 to 108.3 ms, staged 23.2 to 38.8 ms, range
+  16.2 to 19.5 ms (one more Git process, which on a working tree reads the whole index as the diff
+  does); on this repository (821 tracked files) 3 ms a read.
 - **An untracked link is never read through** (lane C2.10, register KI-308, HIGH; in 0.11.1
   too). With untracked files, an untracked symbolic link whose target is a FIFO was given to `git
   diff --no-index`, which reads a FIFO, or a link that resolves to one, as a pipe (Git 2.56.1,
@@ -732,10 +733,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (`an_untracked_nested_git_directory_that_leads_outside_is_refused`,
   `what_the_look_at_nested_git_directories_lets_through_is_answered_as_before`,
   `an_untracked_nested_git_directory_leading_outside_is_refused_with_its_sentence`; the canary's
-  member). Cost, the median of seven reads with untracked files over rpc of a repository of
-  100,000 tracked files and 10,110 directories: 219.7 ms after row 1, 341.8 ms after this
-  (0.11.1's base 186.8 ms): the walk reads the same directories as Git's own untracked listing,
-  and lists and parses the index; a read without untracked files is unchanged.
+  member). Cost, the median of fifteen reads with untracked files over rpc with no other build
+  running, on a repository of 100,000 tracked files in 10,110 directories: 200.4 ms before this
+  change, 322.2 ms after it (the lane's base build: 167.3 ms): the walk reads the same directories
+  as Git's own untracked listing, and lists and parses the index; on this repository (821 tracked
+  files) 4 ms; a read without untracked files is unchanged.
 - **An untracked path in an error's words is shown safe and bounded** (register KI-305): the
   refusals of an untracked link to a directory or to a FIFO, and the mismatch of an untracked
   addition, put the path raw between backticks; it is now rendered as `display_safe_bounded`
