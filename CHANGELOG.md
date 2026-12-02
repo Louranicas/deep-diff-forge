@@ -285,7 +285,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `gitdir: ` (a byte order mark, empty, one byte); an empty name (`gitdir: ` and line ends only; a
   `commondir` of line ends only, which Git reads as the Git directory itself); a NUL in the name;
   a name that resolves to nothing or to a regular file; a file over 1 MiB (Git reads a `commondir`
-  of any length); for a file over 4,096 bytes, a name joined to 4,096 bytes or more (this server's
+  of any length); for every other file this server reads, a name joined to 4,096 bytes or more (this server's
   own bound); a name this server's strict resolution refuses where Git resolves it component by
   component (a regular file followed by `..`); a `.git` that is a FIFO or a socket; a FIFO or an
   unreadable directory above the gitlink (before C2.8b also a name ending in white space, ASCII or
@@ -574,19 +574,22 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   too); the name kept as bytes (white space, a control byte, an inner line end, a byte that is not
   UTF-8 are part of it), joined to the `.git` file's directory or the Git directory as Git joins
   it. The directory is then resolved by this server's own rules (the system's strict resolution;
-  for a file over 4,096 bytes, a bound on the joined path), which refuse some names Git resolves;
-  a file of at most 4,096 bytes is resolved as before (review round 1, ruling row 1: a bound on
+  for every other file this server reads, a bound on the joined path), which refuse some names
+  Git resolves; a file the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space) is resolved as before, and only such a file
+  (review round 1, ruling row 1, and the closing ruling row 1: a bound on
   every file had refused a 4,096-byte `commondir` the base answered). Then, as before, the roots
   before anything in it is opened, and the walk. Measured with Git 2.56.1: Git reads the
   directory these bytes name and not the one a trimmed, a first-line, a one-newline or a lossy
   reading would (decoys untouched); each form is answered as the acquisition answers it, and an
   answer contains a changed submodule's id only where Git resolves the submodule and reports it
-  (`submodule_git_file_and_commondir_forms_git_reads_are_answered`, each member with a link to an
-  outside Git directory where another reading lands, and a 4,093-byte absolute spelling Git does
-  not resolve, answered without the submodule's HEAD;
+  (`submodule_git_file_and_commondir_forms_git_reads_are_answered`: the alternate-name members
+  place a link at the other spelling; the exact-size and the 4,093-byte cases are separate checks,
+  a file of exactly 1 MiB answered, and a 4,093-byte absolute spelling Git does not resolve,
+  answered without the submodule's HEAD;
   `the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes`). Still refused:
-  a NUL in the path (Git's path ends there), a file over 1 MiB, for a file over 4,096 bytes a path
-  joined to 4,096 bytes or more (this server's own bound: Git can resolve such a `commondir`), a
+  a NUL in the path (Git's path ends there), a file over 1 MiB, for every other file this server
+  reads, a name joined to 4,096 bytes or more (this server's own bound: Git can resolve such a
+  `commondir`), a
   name the strict resolution refuses where Git resolves it component by component (a regular file
   followed by `..`), an empty path, and a `.git` that is a link to a `.git` file: Git 2.56.1 reads HEAD
   relative to the link's directory and the configuration and object store relative to the

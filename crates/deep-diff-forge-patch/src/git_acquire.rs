@@ -911,8 +911,9 @@ impl Look {
 /// deletion, can open a regular file at the entry for its contents, does not descend into it as a
 /// submodule, and reads nothing through a link at the entry (C2.8b; measured with Git 2.56.1); a
 /// symbolic link in a component above the entry refuses. For each with a `<path>/.git` entry: that entry is a
-/// directory, a link (followed), or a regular file `exact_name` reads byte for byte as Git reads
-/// it; the Git directory it names must satisfy `allowed` before anything in it is opened; its
+/// directory, a link (followed), or a regular file whose prefix and final line ends `exact_name`
+/// reads as Git does, keeping the name's bytes; the directory is then resolved by this server's own
+/// rules; the Git directory it names must satisfy `allowed` before anything in it is opened; its
 /// `commondir`,
 /// where there is one, must be a regular file `exact_name` reads and name a directory that
 /// satisfies `allowed`; each is then walked as [`look_inside`] walks (no symbolic link, FIFO or
@@ -2020,8 +2021,6 @@ mod runner_tests {
         (dir, options)
     }
 
-    /// Directories laid out as a Git directory for [`look_within`]: `.git` under a top level,
-    /// with `objects/ab` and `refs/heads/main`.
     /// Review of C2.8b, ruling 1 row 8: a name holding a NUL is refused by `exact_name` itself
     /// (the system's path conversion refuses it too: this is held here, not only there); the
     /// same name without the NUL is read, and its final line ends dropped.
@@ -2043,6 +2042,8 @@ mod runner_tests {
         );
     }
 
+    /// Directories laid out as a Git directory for [`look_within`]: `.git` under a top level,
+    /// with `objects/ab` and `refs/heads/main`.
     fn layout(name: &str) -> (Scratch, RepositoryDirs) {
         let dir = Scratch::new(&format!("look-{name}"));
         let top = dir.path().to_path_buf();

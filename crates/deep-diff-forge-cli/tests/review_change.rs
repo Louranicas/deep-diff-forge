@@ -2308,8 +2308,9 @@ fn answered_as_the_acquisition(sup: &Path, what: &str, changed: &str, outside: (
 
 /// Lane C2.8b of 0.11.2, KI-041: a gitlink whose working-tree entry is a regular file, or lies
 /// under one (the ordinary change from a submodule to a file, not yet staged), is answered as the
-/// acquisition answers it: Git reads it as a type change (or, under a file, a deletion) and opens
-/// nothing at or under it. Measured with Git 2.56.1 on every Git command a working-tree read runs
+/// acquisition answers it: Git reads it as a type change (or, under a file, a deletion): it can
+/// open the file at the entry and put its content in the diff, and it does not descend into it as
+/// a submodule. Measured with Git 2.56.1 on every Git command a working-tree read runs
 /// (lane C2.8b, `out/c28b-trace-m1.txt` T1 and T2: `lstat` and the file's own content, nothing
 /// beneath it; no open outside); Git's source: `ce_match_stat_basic` reads a gitlink's HEAD only
 /// for a directory. 0.11.1 answered both; part two of lane C2 refused them. The file's bytes name
