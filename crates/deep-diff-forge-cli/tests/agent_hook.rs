@@ -11733,27 +11733,50 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     );
 }
 
-/// The paths a message shows in its sentences `{before}<path>{after}`, as the hook shows them:
+/// The paths a message shows in its sentences `{before}<path>{after}`, as the hook shows them,
+/// where `before` ends with the path's opening quote and `after` begins with its closing one:
 /// a path over 120 characters loses its middle there (`hook::shown_path`), and its end stays,
 /// so a test recognises a fixture tree by its last component. (Lane `QA2d`, round 2, review
 /// QA2d-A-M1: under a long `TMPDIR` the whole canonical path a test looked for was cut, and a
-/// tree the hook named correctly was not found.) A candidate with a quote in it is not a path
-/// of these sentences: the next `before` is tried.
+/// tree the hook named correctly was not found.) The path is read by the hook's quoting
+/// ([`shown_path_end`]), so a quote in a directory's name does not end it (closing round:
+/// such a `TMPDIR` made the named tree unfound again); each path is given as the hook wrote
+/// it, its quotes escaped.
 fn shown_paths<'a>(said: &'a str, before: &str, after: &str) -> Vec<&'a str> {
+    let closing = after
+        .strip_prefix('"')
+        .expect("`after` begins with the closing quote");
     let mut found = Vec::new();
     let mut rest = said;
     while let Some(at) = rest.find(before) {
         let tail = &rest[at + before.len()..];
-        match tail.find(after) {
-            Some(end) if !tail[..end].contains('"') => {
-                found.push(&tail[..end]);
-                rest = &tail[end..];
-            }
-            Some(_) => rest = tail,
-            None => break,
+        let Some(end) = shown_path_end(tail) else {
+            break;
+        };
+        if tail[end + 1..].starts_with(closing) {
+            found.push(&tail[..end]);
         }
+        rest = &tail[end + 1..];
     }
     found
+}
+
+/// Where a path the hook wrote between quotes ends: the index in `text`, which begins just
+/// after the opening quote, of the closing quote. The rule is `hook::shown_path`'s at this
+/// base, in this one place: it writes a `"` of the path as `\"` and escapes nothing else, so
+/// `\"` is a quote of the path and the first other `"` closes it. A change to how
+/// `shown_path` escapes changes this reader with it.
+fn shown_path_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if bytes.get(at + 1) == Some(&b'"') => at += 2,
+            b'"' => return Some(at),
+            _ => at += 1,
+        }
+    }
+    None
 }
 
 /// The whole number written just before `after` in `said`: every digit before it, none
@@ -11781,7 +11804,8 @@ fn number_after(said: &str, before: &str, then: &str) -> Option<usize> {
 /// Lane `QA2d`, round 2: the readers test 1 and test 2 use. A count is read whole ("6", "16"
 /// and "60" are three numbers), and a path is found by its end whether or not the hook cut its
 /// middle (a short path, and one of 200 characters shown as the hook shows it: its first 60
-/// characters, `…`, its last 60).
+/// characters, `…`, its last 60), and whether or not a quote, written `\"`, stands in the part
+/// that is kept.
 #[test]
 fn the_tests_readers_take_whole_counts_and_paths_cut_in_the_middle() {
     let late = " working trees of this project were not reached in that time";
@@ -11815,6 +11839,60 @@ fn the_tests_readers_take_whole_counts_and_paths_cut_in_the_middle() {
             .iter()
             .all(|shown| shown.rsplit('/').next() == Some("t5"))
     );
+    // a quote in a directory's name, in the part the cut keeps: the hook writes it `\"`, and
+    // it does not end the path (closing round of `QA2d`: a `TMPDIR` like that made the named
+    // tree unfound), in the counting message and in the timing message alike
+    let quoted = format!("/var/q\"-{}/t5", "d".repeat(190));
+    let cut = {
+        let chars: Vec<char> = quoted.chars().collect();
+        let kept: String = chars[..60]
+            .iter()
+            .chain(['…'].iter())
+            .chain(&chars[chars.len() - 60..])
+            .collect();
+        kept.replace('"', "\\\"")
+    };
+    assert!(cut.starts_with("/var/q\\\"-"));
+    let said = format!(
+        "{before}/s/t4{after} (said first). {before}{cut}{after}, and the session's directory is not in it. 5{late}."
+    );
+    assert_eq!(shown_paths(&said, before, after), ["/s/t4", cut.as_str()]);
+    // the words of the stop in the review's run that failed (a `TMPDIR` with a quote, cut): one
+    // tree named, five not reached, five standing failures
+    let real = concat!(
+        "deep-diff-forge: The working tree \"/var/mnt/storage/ddf-tmp/qa2d-astra-r2.1IwkXxl5/q\\\"-rust-inte…",
+        "2345678901234567890123456789/ddf-hook-late-trees-266828-0/t5\" of this project has changes that are not committed, ",
+        "and the session's directory is not in it. A stop looks at the project's other working trees for at most 6 seconds, ",
+        "after everything it judges: 5 working trees of this project were not reached in that time, so they were not looked at ",
+        "for changes that are not committed. Failures that have blocked a stop of this session stand in 5 of them: they were not ",
+        "looked at at this stop."
+    );
+    let named: Vec<&str> = shown_paths(real, before, after)
+        .into_iter()
+        .filter_map(|shown| shown.rsplit('/').next())
+        .collect();
+    assert_eq!(named, ["t5"]);
+    assert_eq!(number_before(real, late), Some(5));
+    assert_eq!(
+        number_after(
+            real,
+            "Failures that have blocked a stop of this session stand in ",
+            " of them"
+        ),
+        Some(5)
+    );
+    let linked = "/var/q\\\"-x…/linked";
+    let timing = format!(
+        "deep-diff-forge: UNJUDGED.\nUncommitted changes in \"{linked}\": UNJUDGED\n  not judged: the judge was stopped before it gave a verdict (this run had 20.0 of the 26.0 seconds that were left of the stop's judging: the rest is kept for what is judged after it).\nUncommitted changes in \"/var/q\\\"-x…/repo\": FAIL\n"
+    );
+    assert_eq!(
+        shown_paths(&timing, "Uncommitted changes in \"", "\": "),
+        [linked, "/var/q\\\"-x…/repo"]
+    );
+    assert!(matches!(
+        own_run_had(&timing, "linked"),
+        RunHad::Of { had, left } if (had - 20.0).abs() < 1e-9 && (left - 26.0).abs() < 1e-9
+    ));
 }
 
 /// Mutation run on `07df120`, `judge_units`: the submodules are looked at in half of the
