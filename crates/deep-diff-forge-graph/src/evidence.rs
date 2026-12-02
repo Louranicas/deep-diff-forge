@@ -4178,16 +4178,16 @@ enum Length {
 type SecretForm = (&'static str, usize, fn(u8) -> bool, Length);
 
 /// The token forms added in 0.11.2 (KI-321; the forms of `799b8618` of pull request 137, their runs
-/// re-derived), read beside [`SECRET_PREFIXES`], which they leave as 0.11.1 shipped it. Each run is
-/// the issuer's, read 2026-12-03. Exactly: AWS names `ASIA` the prefix of temporary (STS) access
-/// key IDs, which are 20 characters like `AKIA` ones (IAM user guide, "Understanding unique ID
-/// prefixes"); a Google API key is `AIza` and 35 more letters, digits, `-` and `_` (the example in
-/// Google's "Manage API keys"); npm's tokens follow GitHub's form, 36 letters and digits (GitHub
-/// blog, 2021-09-23). At least: a Python package index token is `pypi-` and 85 or more of letters,
-/// digits, `-` and `_`, `AgEI` first on pypi.org (docs.pypi.org, "API secrets"); Anthropic and
-/// `OpenAI` state no length: Anthropic's keys hold 95 bytes after `sk-ant-api03-` (93 and `AA`, as
-/// the open scanner gitleaks matches them); `OpenAI`'s project keys held 48 after `sk-proj-` before
-/// they grew to 156 (`OpenAI`'s community forum, 2024).
+/// re-derived), read beside [`SECRET_PREFIXES`], which they leave as 0.11.1 shipped it. Sources
+/// read 2026-12-03. Exactly, from each issuer's own page: AWS names `ASIA` the prefix of temporary
+/// (STS) access key IDs, which are 20 characters like `AKIA` ones (IAM user guide, "Understanding
+/// unique ID prefixes"); a Google API key is `AIza` and 35 more letters, digits, `-` and `_`
+/// (Google's own example in "Manage API keys"); npm's tokens follow GitHub's form, 36 letters and
+/// digits (GitHub blog, 2021-09-23). At least, from the issuer's own document: a Python package
+/// index token is `pypi-` and 85 or more of letters, digits, `-` and `_`, `AgEI` first on pypi.org
+/// (docs.pypi.org, "API secrets"). At least, heuristic least runs that no issuer states: 95 after
+/// `sk-ant-api03-` (the open scanner gitleaks' rule: 93 and `AA`) and 48 after `sk-proj-` (a dated
+/// observation in `OpenAI`'s community forum, 2024-08-24: project keys of 48, later 156).
 const SECRET_FORMS_0_11_2: [SecretForm; 6] = {
     const fn upper_digit(b: u8) -> bool {
         b.is_ascii_uppercase() || b.is_ascii_digit()
@@ -8555,15 +8555,16 @@ mod tests {
         );
     }
 
-    /// KI-321 (0.11.2; the forms of `799b8618` of pull request 137, their runs taken from the
-    /// issuers): an AWS STS `ASIA` (exactly 16), a Google `AIza` (exactly 35) and an npm `npm_`
-    /// (exactly 36) token, and an Anthropic `sk-ant-api03-` (95), an `OpenAI` `sk-proj-` (48) and
-    /// the Python package index's `pypi-AgEI` (81) token at least that long, are each a secret at
-    /// that run and not one byte below it; an exact form is not one a byte above it either. A
-    /// near miss is not one: glued to a word, a byte outside the class at the last place, a
-    /// placeholder, the prefix in prose, and the ordinary code each prefix is part of. Every line
-    /// is built at run time from a prefix in two parts and a repeated or cycled body, so no
-    /// token is in the source, and the evidence never repeats one.
+    /// KI-321 (0.11.2; the forms of `799b8618` of pull request 137): an AWS STS `ASIA` (exactly
+    /// 16), a Google `AIza` (exactly 35) and an npm `npm_` (exactly 36) token, runs from each
+    /// issuer's own page; a Python package index `pypi-AgEI` token of 81 or more, from the issuer's
+    /// document; and an Anthropic `sk-ant-api03-` (95) and an `OpenAI` `sk-proj-` (48) token of at
+    /// least that, heuristic least runs (a scanner's rule; a dated forum observation), are each a
+    /// secret at that run and not one byte below it; an exact form is not one a byte above it
+    /// either. A near miss is not one: glued to a word, a byte outside the class at the last place,
+    /// a placeholder, the prefix in prose, and the ordinary code each prefix is part of. Every line
+    /// is built at run time from a prefix in two parts and a repeated or cycled body, so no token
+    /// is in the source, and the evidence never repeats one.
     #[test]
     fn cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not() {
         // Prefix (in two parts), run, exactly that long, the body's bytes, and bytes its class

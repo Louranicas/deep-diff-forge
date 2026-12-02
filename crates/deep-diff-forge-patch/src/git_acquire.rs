@@ -55,8 +55,10 @@
 //! Repository-redirecting variables (`GIT_DIR`, `GIT_WORK_TREE`,
 //! `GIT_INDEX_FILE`, …) and diff-shaping ones (`GIT_EXTERNAL_DIFF`,
 //! `GIT_DIFF_OPTS`) are removed so the named repository is the one read. `GIT_ATTR_NOSYSTEM=1`
-//! is set on every call (`deep_diff_forge_core::git::ENV_SET`, since 0.11.2), so the machine's
-//! system attributes file cannot change what a read shows; an inherited value of it is replaced.
+//! is set on every call (`deep_diff_forge_core::git::ENV_SET`, since 0.11.2), so Git does not
+//! read its implicit system attributes file; an inherited value of it is replaced (a caller's
+//! own [`GitAcquireOptions::env`] is applied after it). An attributes file that configuration
+//! names with `core.attributesFile` is still read (`SECURITY.md`, limit L2a).
 //!
 //! # Configuration trust
 //!

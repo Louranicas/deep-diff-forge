@@ -718,34 +718,43 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Security (lane AGY-1: the system's attributes file and six token forms)
 
-- **No Git call reads the system's attributes file** (register KI-322; the idea from `2b94af5c`
-  of pull request 137). `GIT_ATTR_NOSYSTEM=1` is now in the hardening set every Git call of DDF
-  carries (`deep_diff_forge_core::git::ENV_SET`): the `--git-*` inputs, `review_change` over
-  `mcp`, `rpc` and the socket, every hook's Git call, `deploy doctor` and `agent doctor`, and the
-  council's storage. It is set on the command, so an inherited `GIT_ATTR_NOSYSTEM=0` cannot
-  switch it off. Before, only the file-pair comparison and the hooks' scratch repository set it,
-  and a machine-level `* -diff` in `$(prefix)/etc/gitattributes` turned every captured change
-  into "Binary files differ" (`every_git_call_runs_with_the_system_attributes_file_off`,
+- **Git no longer reads its implicit system attributes file** (register KI-322; the idea from
+  `2b94af5c` of pull request 137). Every Git process the product starts sets `GIT_ATTR_NOSYSTEM=1`
+  (`deep_diff_forge_core::git::ENV_SET`): the `--git-*` inputs, `review_change` over `mcp`, `rpc`
+  and the socket, every hook's Git call, `deploy doctor` and `agent doctor`, and the council's
+  storage. It is set on the command, so an inherited `GIT_ATTR_NOSYSTEM=0` cannot switch it off.
+  Before, only the file-pair comparison and the hooks' scratch repository set it, and a `* -diff`
+  in `$(prefix)/etc/gitattributes` turned every captured change into "Binary files differ". An
+  attributes file that configuration names with `core.attributesFile` (the system's, the user's
+  or the repository's) is still read, as limit L2a states
+  (`every_git_call_runs_with_the_system_attributes_file_off`,
   `the_cli_git_inputs_never_read_the_system_attributes_file`,
   `review_change_over_mcp_and_rpc_never_reads_the_system_attributes_file`,
   `the_doctors_never_read_the_system_attributes_file`,
   `no_git_call_of_a_hook_reads_the_system_attributes_file`,
-  `council_git_calls_never_read_the_system_attributes_file`).
+  `council_git_calls_never_read_the_system_attributes_file`,
+  `an_attributes_file_configuration_names_is_still_read`).
 - **Changed behaviour.** On a machine whose administrator set attributes in the system file
   (for example a `diff` driver, or `-diff` or `binary` for a file type), a read now gets Git's
-  default reading of those files. To keep such an attribute for a review, put it in the
-  repository's `.gitattributes` or `.git/info/attributes`, or in your own attributes file
-  (`core.attributesFile`, by default `~/.config/git/attributes`).
+  default reading of those files, unless configuration names an attributes file. To keep such an
+  attribute for a review, put it in the repository's `.gitattributes` or `.git/info/attributes`,
+  or in your own attributes file (`core.attributesFile`, by default `~/.config/git/attributes`).
 - **Six more token forms are `secret_like`** (register KI-321; the forms from `799b8618` and
-  `8c9aeb72` of pull request 137, their runs taken from the issuers): an AWS STS `ASIA…`
-  (exactly 16 upper-case letters or digits), an npm `npm_…` (exactly 36 letters or digits) and a
-  Google `AIza…` (exactly 35 letters, digits, `_` and `-`) token, and an OpenAI `sk-proj-…` (48 or
-  more), a PyPI `pypi-AgEI…` (81 or more) and an Anthropic `sk-ant-api03-…` (95 or more) token.
-  Every earlier release missed them (measured on 0.11.1: an added `token = "…"` line of each form
-  was not labelled, the `AKIA` control was). The forms are read beside the set's eighteen, none of
-  which is changed, so every line 0.11.1 calls a secret is still one
-  (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
-  `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`). A token glued to further
+  `8c9aeb72` of pull request 137): an AWS STS `ASIA…` (exactly 16 upper-case letters or digits:
+  AWS's IAM guide names the prefix and its key ids are 20 characters), an npm `npm_…` (exactly 36
+  letters or digits: npm's tokens follow GitHub's format, GitHub blog of 2021-09-23) and a Google
+  `AIza…` (exactly 35 letters, digits, `_` and `-`: Google's own example key) token, and a PyPI
+  `pypi-AgEI…` token of 81 or more (PyPI's own document: `pypi-` and 85 or more). Two runs are
+  heuristic least runs, not an issuer's statement: an Anthropic `sk-ant-api03-…` token of 95 or
+  more (the open scanner gitleaks' rule) and an OpenAI `sk-proj-…` token of 48 or more (a dated
+  observation in OpenAI's community forum, 2024-08-24). Every earlier release missed them
+  (measured on 0.11.1: an added `token = "…"` line of each form was not labelled, the `AKIA`
+  control was). The forms are read beside the set's eighteen, none of which is changed, so every
+  line 0.11.1 calls a secret is still one; and an item is marked as one release 0.8.3 listed only
+  by that release's own reading, so the six never take a place the bounded evidence list keeps
+  for those items (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
+  `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`,
+  `the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed`). A token glued to further
   characters of its alphabet is not flagged by the three exact forms.
 
 ## [0.11.1] - 2026-11-30

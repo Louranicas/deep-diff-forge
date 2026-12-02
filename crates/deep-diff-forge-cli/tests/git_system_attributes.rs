@@ -1,9 +1,10 @@
-//! KI-322 (lane AGY-1 of 0.11.2; the idea from `2b94af5c` of pull request 137): no Git process
-//! the product starts for a read reads the system attributes file (`$(prefix)/etc/gitattributes`).
-//! Every Git call carries `GIT_ATTR_NOSYSTEM=1` (`deep_diff_forge_core::git::ENV_SET`), set on
-//! the command, so an inherited `GIT_ATTR_NOSYSTEM=0` cannot switch it off. Before 0.11.2 only the
-//! file-pair comparison set it: a machine-level `* -diff` turned every captured change into
-//! "Binary files differ".
+//! KI-322 (lane AGY-1 of 0.11.2; the idea from `2b94af5c` of pull request 137): every Git process
+//! the product starts for a read sets `GIT_ATTR_NOSYSTEM=1` (`deep_diff_forge_core::git::ENV_SET`),
+//! on the command, so an inherited `GIT_ATTR_NOSYSTEM=0` cannot switch it off and Git does not
+//! read its implicit system attributes file (`$(prefix)/etc/gitattributes`). Before 0.11.2 only
+//! the file-pair comparison set it: a machine-level `* -diff` turned every captured change into
+//! "Binary files differ". An attributes file that configuration names with `core.attributesFile`
+//! is still read (limit L2a): the last test holds that carve-out, so the sentence cannot grow back.
 //!
 //! Each surface is run with a `git` first in `PATH` that records the value it was given for every
 //! call and then runs the real Git, and with `GIT_ATTR_NOSYSTEM=0` in the environment the binary
@@ -124,6 +125,16 @@ impl Probe {
     /// The binary with `args`, `input` on stdin, the recording `git` first in `PATH` and an
     /// inherited `GIT_ATTR_NOSYSTEM=0`.
     fn run(&self, args: &[&str], input: &str) -> (i32, String, String) {
+        self.run_with(args, input, &[])
+    }
+
+    /// [`Self::run`] with `extra` set last in the environment.
+    fn run_with(
+        &self,
+        args: &[&str],
+        input: &str,
+        extra: &[(&str, &str)],
+    ) -> (i32, String, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
             .current_dir(&self.root)
             .envs(ISOLATE)
@@ -137,6 +148,7 @@ impl Probe {
                 "PATH",
                 format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap()),
             )
+            .envs(extra.iter().copied())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -284,4 +296,71 @@ fn the_file_pair_never_reads_the_system_attributes_file() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("process_spawn"), "{stdout}");
     p.every_call_has_it_off("the file pair", 1, true);
+}
+
+/// Ruling 1 row 2 of lane AGY-1 (Vesper L1 and the Claude reviewer's F1, measured): the variable
+/// stops Git's implicit system attributes file only. An attributes file that configuration names
+/// with `core.attributesFile` is read, whichever file it is: one named by the system's
+/// configuration and one named by the repository's own configuration put `diff_suppressed` on the
+/// change, as limit L2a states. Control: with neither, the same change has no such label.
+#[test]
+fn an_attributes_file_configuration_names_is_still_read() {
+    let p = Probe::new("named");
+    let attributes = p.home.join("attributes");
+    std::fs::write(&attributes, "*.rs -diff\n").unwrap();
+    let system = p.home.join("system-config");
+    std::fs::write(
+        &system,
+        format!("[core]\n\tattributesFile = {}\n", attributes.display()),
+    )
+    .unwrap();
+    let labels = |extra: &[(&str, &str)]| -> Vec<String> {
+        let (code, stdout, stderr) = p.run_with(
+            &["--git-range", "HEAD~1..HEAD", "--rank", "--json"],
+            "",
+            extra,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        let doc: Value = serde_json::from_str(&stdout).unwrap();
+        let entry = doc["ranked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "a.rs")
+            .cloned()
+            .unwrap_or_else(|| panic!("a.rs not ranked: {doc}"));
+        entry["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let plain = labels(&[]);
+    assert!(
+        plain.contains(&"process_spawn".to_owned())
+            && !plain.contains(&"diff_suppressed".to_owned()),
+        "(control) {plain:?}"
+    );
+    let by_system = labels(&[
+        ("GIT_CONFIG_NOSYSTEM", "0"),
+        ("GIT_CONFIG_SYSTEM", system.to_str().unwrap()),
+    ]);
+    assert!(
+        by_system.contains(&"diff_suppressed".to_owned()),
+        "an attributes file the system's configuration names was not read, so the sentence that it is read (limit L2a) is false: {by_system:?}"
+    );
+    git(
+        &p.root,
+        &[
+            "config",
+            "core.attributesFile",
+            attributes.to_str().unwrap(),
+        ],
+    );
+    let by_repository = labels(&[]);
+    assert!(
+        by_repository.contains(&"diff_suppressed".to_owned()),
+        "an attributes file the repository's configuration names was not read, so the sentence that it is read (limit L2a) is false: {by_repository:?}"
+    );
 }
