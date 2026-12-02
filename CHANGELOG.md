@@ -636,7 +636,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   33554432", "code must be an integer"); `null` for an optional parameter is the parameter absent
   for every one alike (`max_bytes`, `require_files`, `require_hunks`, `addresses`, `paths`,
   `include_untracked`, `view`, and MCP's `detail`, `paths`, `family`, `view`; 0.11.1 refused all
-  but `cursor`, whose `null` was already absent). `engine.initialize`'s `protocol: null` stays
+  but `cursor`, whose `null` was already absent); a REQUIRED parameter that is `null` keeps its
+  0.11.1 words (MCP `selection: null`: `selection must be one of [...]`). A whole number written
+  as a float is that number: `protocol: 0.0` and `-0.0` are served as `protocol: 0` (0.11.1: error
+  2), `protocol: 2.0` as 2; `max_bytes` written `1e3`, `2.0`, `0.0` or `-0.0` is refused as
+  outside the range (`max_bytes 1000 is outside 1024..=16777216`; 0.11.1: "must be a
+  non-negative integer"); a number past 2^53 written as a float is the number the JSON reader
+  makes of it, not exact (`9007199254740993.0` is read as 9007199254740994). `review.change` judges `view` before it runs Git. `engine.initialize`'s `protocol: null` stays
   refused: it names no protocol, and is not read as the newest. **Reported differently:** a `max_bytes` that is a
   whole number below zero or from 2^64 up is refused as outside the range, `max_bytes -1 is
   outside 1024..=16777216`, as every other out-of-range one is (0.11.1: "must be a non-negative

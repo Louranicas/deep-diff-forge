@@ -993,9 +993,8 @@ fn review_change_within(
     wording: Wording,
     least: usize,
 ) -> Result<Value, RpcError> {
-    let (review, acquisition) = acquire_change(params, allowed, wording)?;
     // Absent (or `null`) is the outline; a value that is not a string is refused, never read as
-    // the outline (register KI-283).
+    // the outline (register KI-283), and before Git is run (round 2, VIEWS-CL-8).
     let view = match optional_param(params, "view") {
         None => "outline",
         Some(Value::String(view)) => view.as_str(),
@@ -1006,6 +1005,7 @@ fn review_change_within(
             )));
         }
     };
+    let (review, acquisition) = acquire_change(params, allowed, wording)?;
     let page = || page_param(params, least);
     // The member as the answer writes it: `"acquisition":` and its value, and one comma.
     let bounds = crate::views::Bounds {
@@ -2889,5 +2889,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Round 2 (VIEWS-CL-8): a `view` that is not a string is refused before Git is run: with a
+    /// repository no root allows (whose read is refused), the `view` refusal comes first; a
+    /// string `view` gets the repository's refusal.
+    #[test]
+    fn a_view_is_judged_before_the_repository_is_read() {
+        use crate::protocol::INVALID_PARAMS;
+        let change = |view: Value| {
+            let params = json!({"repo": "no-such-repo", "selection": "staged", "view": view});
+            review_change(&params, &[], Wording::Released).map_err(|e| (e.code, e.message))
+        };
+        assert_eq!(
+            change(json!(5)),
+            Err((
+                INVALID_PARAMS,
+                "view must be outline, hunks, review or rank, not 5".to_owned()
+            ))
+        );
+        let refused = change(json!("outline")).unwrap_err();
+        assert!(!refused.1.starts_with("view must be"), "{}", refused.1);
+    }
+
+    /// Round 2 (VIEWS-CL-5): a whole number written as a float is the integer it names:
+    /// `protocol: 0.0` and `-0.0` are served as `protocol: 0` is, with its answer; `max_bytes`
+    /// written `1e3`, `2.0` or `0.0` is refused as outside its range; a value past 2^53 written as
+    /// a float is the number this server's JSON reader makes of it, which is not exact.
+    #[test]
+    fn a_whole_number_in_any_form_is_that_number() {
+        use crate::protocol::INVALID_PARAMS;
+        let e = Engine::new();
+        let zero = answer(&e, "engine.initialize", &json!({"protocol": 0})).unwrap();
+        for form in [json!(0.0), json!(-0.0)] {
+            assert_eq!(
+                answer(&e, "engine.initialize", &json!({"protocol": form})),
+                Ok(zero.clone()),
+                "{form}"
+            );
+        }
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        for (form, shown) in [
+            (json!(1e3), "1000"),
+            (json!(2.0), "2"),
+            (json!(0.0), "0"),
+            (json!(-0.0), "0"),
+        ] {
+            assert_eq!(
+                answer(
+                    &e,
+                    "review.outline",
+                    &json!({"patch": patch, "max_bytes": form})
+                ),
+                Err((
+                    INVALID_PARAMS,
+                    format!("max_bytes {shown} is outside 1024..=16777216")
+                )),
+                "{form}"
+            );
+        }
+        let far = serde_json::from_str::<Value>("9007199254740993.0").unwrap();
+        let nearest = whole_number(&far).unwrap().unwrap();
+        // Not the nearest float (…992): the JSON reader's own reading, stated as measured.
+        assert_eq!(nearest, 9_007_199_254_740_994);
     }
 }

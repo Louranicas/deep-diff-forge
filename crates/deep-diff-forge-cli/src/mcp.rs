@@ -616,10 +616,16 @@ fn call_tool(mut params: Value, allowed: &[std::path::PathBuf]) -> Result<Value,
     }
     // An argument the schema limits to an enum takes only those values: `review_change` with
     // `view: "review"` returned 6.4 MB past its budget (bug hunt 2026-10-28, H2-03).
-    // `null` is an absent argument, as for every optional argument (register KI-282).
+    // `null` is an absent argument when the argument is optional (register KI-282); a required
+    // one that is `null` keeps the words it had (round 2, VIEWS-CL-5).
+    let required = |key: &str| {
+        spec["inputSchema"]["required"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == key))
+    };
     for (key, value) in &arguments {
         if let Some(allowed) = spec["inputSchema"]["properties"][key.as_str()]["enum"].as_array()
-            && !value.is_null()
+            && (required(key) || !value.is_null())
             && !allowed.contains(value)
         {
             return Ok(tool_error(&format!(
@@ -3533,5 +3539,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Round 2 (VIEWS-CL-5): `null` is the absence of an OPTIONAL argument only: a required one
+    /// that is `null` keeps 0.11.1's words (`selection must be one of [...]`), while an optional
+    /// enum argument's `null` is absent.
+    #[test]
+    fn a_required_argument_that_is_null_keeps_its_words() {
+        let call = |arguments: Value| {
+            call_tool(
+                json!({"name": "review_change", "arguments": arguments}),
+                &[],
+            )
+            .unwrap()
+        };
+        let required = call(json!({"repo": ".", "selection": null}));
+        assert_eq!(required["isError"], true);
+        assert_eq!(
+            required["content"][0]["text"],
+            "selection must be one of [\"staged\",\"working_tree\",\"range\"]"
+        );
+        let optional = call(json!({"repo": ".", "selection": "staged", "view": null}));
+        let text = optional["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("must be one of"), "{text}");
     }
 }
