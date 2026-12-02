@@ -1570,15 +1570,23 @@ fn a_working_tree_index_listing_over_64_mib_is_refused() {
     );
 }
 
-/// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2): a gitlink whose working-tree
-/// entry is a symbolic link, or lies under one, is refused on the working-tree read before
-/// anything where the link leads is looked at. The reviewer's four targets (a repository outside;
-/// a directory with no `.git`; a directory whose `.git` file names a clean Git directory under
-/// the root; a directory with a FIFO at `.git`), a dangling link, and a link in a component above
-/// the gitlink: each refused (rounds 1 and 2 answered the second and third), no outside HEAD;
-/// staged and range answered. Control: the plain checked-out gitlink, answered.
+/// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2), narrowed by C2.8b (KI-042):
+/// nothing where a gitlink's link leads is looked at by the server. The reviewer's four targets
+/// of a link at the entry itself (a repository outside; a directory with no `.git`; a directory
+/// whose `.git` file names a clean Git directory under the root; a directory with a FIFO at
+/// `.git`) and a dangling link: answered as the acquisition answers them (old: refused, since
+/// C2.8c; new: answered, since C2.8b; 0.11.1 answered): Git reads such a gitlink as a type change,
+/// `lstat`s the entry and reads the link's text, and opens nothing through it (measured with Git
+/// 2.56.1, lane C2.8b `out/c28b-trace-m1.txt` T3 to T6, the FIFO never opened). A link in a
+/// component above the gitlink stays refused (Git opens `<component>/.gitattributes` through it:
+/// T7b). No outside HEAD in any answer; staged and range answered. Control: the plain checked-out
+/// gitlink, answered.
 #[test]
-fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per link target, each read with all three selections"
+)]
+fn a_gitlink_entry_that_is_a_link_is_answered_and_one_under_a_link_refused() {
     let outside = outside_with("linkentry-outside", "LINKENTRY_OUTSIDE_3391");
     let outside_head = head_of(&outside.0);
     let elsewhere = Scratch::new("linkentry-targets");
@@ -1654,11 +1662,24 @@ fn a_gitlink_entry_that_is_a_link_or_lies_under_one_is_refused() {
         for selection in ["working_tree", "staged", "range"] {
             let answer = ask_within(&sup.0, &sup.0, selection)
                 .unwrap_or_else(|| panic!("{form}, {selection}: no answer within 60 s"));
-            if selection == "working_tree" && form != "control" {
+            if selection == "working_tree" && form == "a link above the gitlink" {
                 let error = answer
                     .err()
                     .unwrap_or_else(|| panic!("{form}: a working-tree read was answered"));
                 assert_eq!(error.message, submodule_refusal(&sup.0), "{form}");
+            } else if selection == "working_tree" && form != "control" {
+                answer.unwrap_or_else(|e| {
+                    panic!(
+                        "C2.8b, {form}: the working-tree read was refused: {}",
+                        e.message
+                    )
+                });
+                answered_as_the_acquisition(
+                    &sup.0,
+                    form,
+                    "p/m",
+                    (&outside_head, "LINKENTRY_OUTSIDE_3391"),
+                );
             } else {
                 let answer = answer
                     .unwrap_or_else(|e| panic!("{form}, {selection}: refused: {}", e.message));
