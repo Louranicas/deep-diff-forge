@@ -490,7 +490,9 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// whose name contains `job`. A name listed in `fake-bin/occupied-names` is
 /// refused as in use, like a container another invocation still holds. `info` answers rootless
 /// (`rootful`: not), the rootless probe container reports the caller's uid (`root_probe`: 0) and
-/// maps it to id 0 of Podman's namespace (`stand_in_map`: its uid map is `0 5000 1`), and
+/// maps it to id 0 of Podman's namespace (`stand_in_map`: its uid map is `0 5000 1`), shows the
+/// mounts Podman 6.2.1 makes (`extra_mount`: and a bind at `/ddf-cn-hostile`; `device`: and
+/// `/dev/fuse`), and
 /// `other_image` resolves the tag to another image ID.
 const FAKE_RUNTIME: &str = r"#!/usr/bin/python3
 import json,os,re,shutil,subprocess,sys,time
@@ -526,7 +528,11 @@ assert args[0]=='run',args
 if any(a.startswith('--name=') and '-rootless-probe-' in a for a in args):
     uid=0 if mode=='root_probe' else os.geteuid();gid=os.getegid()
     own='0 5000 1' if mode=='stand_in_map' else '0 1 %d\n%d 0 1'%(uid,uid)
-    print('==> /proc/self/status <==\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n\n==> /proc/self/uid_map <==\n%s\n\n==> /proc/self/gid_map <==\n0 1 %d\n%d 0 1'%(uid,uid,uid,uid,gid,gid,gid,gid,own,gid,gid));sys.exit(0)
+    MOUNTS=[('/run/secrets','tmpfs','/c/userdata/run/secrets'),('/etc/hostname','tmpfs','/c/userdata/hostname'),('/etc/hosts','tmpfs','/c/userdata/hosts'),('/dev/shm','tmpfs','/'),('/etc/passwd','btrfs','/c/userdata/passwd'),('/etc/group','btrfs','/c/userdata/group'),('/run/.containerenv','tmpfs','/c/userdata/.containerenv'),('/dev/null','devtmpfs','/null'),('/dev/zero','devtmpfs','/zero'),('/dev/full','devtmpfs','/full'),('/dev/tty','devtmpfs','/tty'),('/dev/random','devtmpfs','/random'),('/dev/urandom','devtmpfs','/urandom'),('/','overlay','/'),('/run','tmpfs','/'),('/tmp','tmpfs','/'),('/proc','proc','/'),('/dev','tmpfs','/'),('/sys','sysfs','/'),('/var/tmp','tmpfs','/'),('/dev/pts','devpts','/'),('/dev/mqueue','mqueue','/'),('/sys/fs/cgroup','cgroup2','/'),('/proc/acpi','tmpfs','/'),('/proc/scsi','tmpfs','/'),('/proc/kcore','devtmpfs','/null'),('/proc/keys','devtmpfs','/null'),('/proc/latency_stats','devtmpfs','/null'),('/sys/devices/virtual/powercap','tmpfs','/'),('/proc/timer_list','devtmpfs','/null'),('/sys/firmware','tmpfs','/'),('/sys/fs/selinux','tmpfs','/'),('/proc/interrupts','devtmpfs','/null'),('/proc/asound','proc','/asound'),('/proc/bus','proc','/bus'),('/proc/fs','proc','/fs'),('/proc/irq','proc','/irq'),('/proc/sys','proc','/sys'),('/proc/sysrq-trigger','proc','/sysrq-trigger')]
+    if mode=='extra_mount':MOUNTS.append(('/ddf-cn-hostile','ext4','/x'))
+    if mode=='device':MOUNTS.append(('/dev/fuse','devtmpfs','/fuse'))
+    mi='\n'.join('%d 1 0:1 %s %s ro - %s src rw'%(i,r,p,k) for i,(p,k,r) in enumerate(MOUNTS))
+    print('==> /proc/self/status <==\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n\n==> /proc/self/uid_map <==\n%s\n\n==> /proc/self/gid_map <==\n0 1 %d\n%d 0 1\n\n==> /proc/self/mountinfo <==\n%s'%(uid,uid,uid,uid,gid,gid,gid,gid,own,gid,gid,mi));sys.exit(0)
 mounts={};env={};workdir=None;name=None;i=1
 while args[i].startswith('--'):
     flag,_,value=args[i].partition('=')
@@ -2730,6 +2736,8 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
         ("rootful", "Podman reports rootless=false"),
         ("root_probe", "the probe container ran as 0:"),
         ("stand_in_map", "the probe container's maps put its"),
+        ("extra_mount", "/ddf-cn-hostile (ext4)"),
+        ("device", "/dev/fuse (devtmpfs)"),
     ] {
         let f = Fixture::new();
         f.prepare();
@@ -2755,6 +2763,8 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
     assert_eq!(rootless["podman_rootless"], true);
     assert_eq!(rootless["container_uid"], rootless["controller_uid"]);
     assert_ne!(rootless["container_uid"], 0);
+    // KI-307: the probe's mounts were judged; the list is Podman's own.
+    assert_eq!(rootless["probe_mounts"].as_array().unwrap().len(), 39);
     // The probe container was proved gone like every gate container.
     assert!(
         f.control_log()

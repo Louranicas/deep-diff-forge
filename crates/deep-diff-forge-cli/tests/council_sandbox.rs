@@ -312,12 +312,16 @@ fn hostile_conf() -> &'static Path {
         .1
 }
 fn council(args: &[&str], runtime: Option<&str>) -> Output {
+    council_with(args, runtime, hostile_conf())
+}
+/// [`council`] under another operator configuration.
+fn council_with(args: &[&str], runtime: Option<&str>, conf: &Path) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
     command
         .arg("council")
         .args(args)
         .envs(CANARIES)
-        .env("CONTAINERS_CONF_OVERRIDE", hostile_conf());
+        .env("CONTAINERS_CONF_OVERRIDE", conf);
     if let Some(runtime) = runtime {
         command.env("DDF_COUNCIL_PODMAN", runtime);
     }
@@ -444,6 +448,7 @@ fn real_sandbox_refuses_planted_breaches() {
         );
     }
     breach_probes(&home, uid, &image_id);
+    hostile_mount_probes(&home, uid, &image_id);
     // Also the oracle's positive control: an honest crate reaches the mutation job slot.
     witness_symlink_probe(&home, uid);
     vendor_symlink_probe(&home, uid);
@@ -662,6 +667,93 @@ fn environment_is_the_record(run: &Path, log: &str, environment: &serde_json::Va
         rootless["podman_container_root_on_host"],
         controller.as_str()
     );
+}
+
+/// KI-307: an operator `containers.conf` with a `volumes`, `mounts` or `devices` entry adds a mount
+/// to every container, the gate's and the rootless probe's alike; a gate refuses it before any job
+/// slot. The positive control: the `volumes` entry reaches a container started with the gate's
+/// flags, and code there reads the host canary (the relabelling `z` stays inside the scratch).
+fn hostile_mount_probes(home: &str, uid: u32, image_id: &str) {
+    let (_scratch, root, request) = fixture(home, uid, "mounts", &[]);
+    let host = root.join("hostile");
+    fs::create_dir(&host).unwrap();
+    fs::write(host.join("canary"), "cn-r2-hostile-mount-canary\n").unwrap();
+    let entries = [
+        (
+            "volumes",
+            format!(
+                "[containers]\nvolumes = [\"{}:/ddf-cn-hostile-vol:ro,z\"]\n",
+                host.display()
+            ),
+            "/ddf-cn-hostile-vol",
+        ),
+        (
+            "mounts",
+            format!(
+                "[containers]\nmounts = [\"type=bind,source={},destination=/ddf-cn-hostile-mount,ro=true\"]\n",
+                host.display()
+            ),
+            "/ddf-cn-hostile-mount",
+        ),
+        (
+            "devices",
+            "[containers]\ndevices = [\"/dev/null:/dev/ddf-cn-null:rwm\"]\n".to_owned(),
+            "/dev/ddf-cn-null",
+        ),
+    ];
+    let run = root.join("run");
+    prepare(&request, &run);
+    for (key, text, point) in entries {
+        let conf = root.join(format!("{key}.conf"));
+        fs::write(&conf, text).unwrap();
+        if key == "volumes" {
+            let runtime = runtime();
+            let control = Command::new(&runtime[0])
+                .args(&runtime[1..])
+                .args([
+                    "run",
+                    "--rm",
+                    "--pull=never",
+                    "--read-only",
+                    "--cap-drop=all",
+                    "--security-opt=no-new-privileges",
+                    "--userns=keep-id",
+                    "--http-proxy=false",
+                    "--env-host=false",
+                    "--unsetenv-all",
+                    "--network=none",
+                    "--env=PATH=/usr/bin",
+                    image_id,
+                    "cat",
+                    "/ddf-cn-hostile-vol/canary",
+                ])
+                .env("CONTAINERS_CONF_OVERRIDE", &conf)
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&control.stdout).contains("cn-r2-hostile-mount-canary"),
+                "positive control failed: the volumes entry did not reach a container with the gate's flags, so its refusal would be vacuous: {}",
+                String::from_utf8_lossy(&control.stderr)
+            );
+        }
+        let refused = council_with(
+            &["gate", run.to_str().unwrap(), "tests", "--execute"],
+            None,
+            &conf,
+        );
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(4), "{key}: {stderr}");
+        assert!(
+            stderr.contains("mounts neither the controller nor Podman makes")
+                && stderr.contains(point),
+            "{key}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_dir(run.join("jobs")).unwrap().count(),
+            0,
+            "{key}: a job slot was spent"
+        );
+    }
 }
 
 /// A witness reached through a container-written directory symlink is refused, not followed.

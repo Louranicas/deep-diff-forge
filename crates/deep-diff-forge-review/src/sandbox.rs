@@ -265,7 +265,11 @@ impl Sandbox {
             }
             _ => None,
         };
-        judge_rootless(uid, gid, info.as_deref(), probe.as_deref())
+        let mut record = judge_rootless(uid, gid, info.as_deref(), probe.as_deref())?;
+        // The probe carries what a gate container carries but the controller's own volumes, so a
+        // mount the operator's configuration adds shows in it (KI-307).
+        record["probe_mounts"] = judge_mounts(probe.as_deref().unwrap_or_default())?;
+        Ok(record)
     }
     /// Remove a container that may outlive its killed client, then prove it is gone: `container exists`
     /// must answer 1 (no such container). Any other answer, or no answer in time, is a refusal.
@@ -426,7 +430,7 @@ fn judge_controller(uid: u32) -> Result<()> {
 }
 /// The probe container's command: each file it reads under a `==> FILE <==` header, so the maps
 /// cannot be told apart wrongly.
-const PROBE_COMMAND: [&str; 7] = [
+const PROBE_COMMAND: [&str; 8] = [
     "head",
     "-v",
     "-n",
@@ -434,7 +438,122 @@ const PROBE_COMMAND: [&str; 7] = [
     "/proc/self/status",
     "/proc/self/uid_map",
     "/proc/self/gid_map",
+    "/proc/self/mountinfo",
 ];
+/// The source root a known mount may have.
+#[derive(Clone, Copy)]
+enum Root {
+    /// Exactly this.
+    Is(&'static str),
+    /// A file of the container's own `userdata` directory in Podman's storage.
+    EndsWith(&'static str),
+}
+/// Any filesystem type: the container's own files bound from Podman's storage, whose type is the
+/// host's.
+const ANY_TYPE: &str = "";
+/// Every mount Podman itself makes in a container started with the council's flags and no
+/// `--volume` (KI-307), by mount point, filesystem type and source root, as measured on Podman
+/// 6.2.1 (rootless, crun, cgroups v2, overlay storage; Fedora 45): the root and the special
+/// filesystems, the read-only container's tmpfs directories, the container's own files, and the
+/// masks over `/proc` and `/sys`. Judged by point and type, not by a path prefix, so a `devices`
+/// entry under `/dev` (measured: `/dev/fuse` as `devtmpfs`) or a bind under `/proc` is refused.
+const PODMAN_MOUNTS: [(&str, &str, Root); 39] = [
+    ("/", "overlay", Root::Is("/")),
+    ("/proc", "proc", Root::Is("/")),
+    ("/dev", "tmpfs", Root::Is("/")),
+    ("/sys", "sysfs", Root::Is("/")),
+    ("/dev/pts", "devpts", Root::Is("/")),
+    ("/dev/mqueue", "mqueue", Root::Is("/")),
+    ("/sys/fs/cgroup", "cgroup2", Root::Is("/")),
+    ("/dev/shm", "tmpfs", Root::Is("/")),
+    ("/run", "tmpfs", Root::Is("/")),
+    ("/tmp", "tmpfs", Root::Is("/")),
+    ("/var/tmp", "tmpfs", Root::Is("/")),
+    (
+        "/etc/hostname",
+        "tmpfs",
+        Root::EndsWith("/userdata/hostname"),
+    ),
+    ("/etc/hosts", "tmpfs", Root::EndsWith("/userdata/hosts")),
+    (
+        "/run/.containerenv",
+        "tmpfs",
+        Root::EndsWith("/userdata/.containerenv"),
+    ),
+    (
+        "/run/secrets",
+        "tmpfs",
+        Root::EndsWith("/userdata/run/secrets"),
+    ),
+    ("/etc/passwd", ANY_TYPE, Root::EndsWith("/userdata/passwd")),
+    ("/etc/group", ANY_TYPE, Root::EndsWith("/userdata/group")),
+    ("/dev/null", "devtmpfs", Root::Is("/null")),
+    ("/dev/zero", "devtmpfs", Root::Is("/zero")),
+    ("/dev/full", "devtmpfs", Root::Is("/full")),
+    ("/dev/tty", "devtmpfs", Root::Is("/tty")),
+    ("/dev/random", "devtmpfs", Root::Is("/random")),
+    ("/dev/urandom", "devtmpfs", Root::Is("/urandom")),
+    ("/proc/acpi", "tmpfs", Root::Is("/")),
+    ("/proc/scsi", "tmpfs", Root::Is("/")),
+    ("/proc/kcore", "devtmpfs", Root::Is("/null")),
+    ("/proc/keys", "devtmpfs", Root::Is("/null")),
+    ("/proc/latency_stats", "devtmpfs", Root::Is("/null")),
+    ("/proc/timer_list", "devtmpfs", Root::Is("/null")),
+    ("/proc/interrupts", "devtmpfs", Root::Is("/null")),
+    ("/sys/devices/virtual/powercap", "tmpfs", Root::Is("/")),
+    ("/sys/firmware", "tmpfs", Root::Is("/")),
+    ("/sys/fs/selinux", "tmpfs", Root::Is("/")),
+    ("/proc/asound", "proc", Root::Is("/asound")),
+    ("/proc/bus", "proc", Root::Is("/bus")),
+    ("/proc/fs", "proc", Root::Is("/fs")),
+    ("/proc/irq", "proc", Root::Is("/irq")),
+    ("/proc/sys", "proc", Root::Is("/sys")),
+    ("/proc/sysrq-trigger", "proc", Root::Is("/sysrq-trigger")),
+];
+/// Judge the probe's `/proc/self/mountinfo` (KI-307): every mount point is one Podman itself makes
+/// ([`PODMAN_MOUNTS`]: point, type and source root), each at most once. Returns the judged list
+/// (`<point> <type>`), or a refusal naming the other mount points (escaped).
+fn judge_mounts(probe: &str) -> Result<serde_json::Value> {
+    let lines = probe_section(probe, "/proc/self/mountinfo")
+        .filter(|lines| !lines.is_empty())
+        .ok_or_else(|| unreadable("the probe container's mountinfo"))?;
+    let mut judged = Vec::new();
+    let mut other = Vec::new();
+    for line in lines {
+        let fields = line.split(' ').collect::<Vec<_>>();
+        let separator = fields.iter().position(|field| *field == "-");
+        let (Some(root), Some(point), Some(kind)) = (
+            fields.get(3),
+            fields.get(4),
+            separator.and_then(|at| fields.get(at + 1)),
+        ) else {
+            other.push(line.to_owned());
+            continue;
+        };
+        let known = PODMAN_MOUNTS.iter().any(|(known, known_kind, known_root)| {
+            known == point
+                && (known_kind.is_empty() || known_kind == kind)
+                && match known_root {
+                    Root::Is(exact) => root == exact,
+                    Root::EndsWith(end) => root.ends_with(end),
+                }
+        });
+        let entry = format!("{point} {kind}");
+        if known && !judged.contains(&entry) {
+            judged.push(entry);
+        } else {
+            other.push(format!("{point} ({kind})"));
+        }
+    }
+    require(
+        other.is_empty(),
+        format!(
+            "gate sandbox refused: mounts neither the controller nor Podman makes: {}; look for volumes, mounts or devices in CONTAINERS_CONF*, ~/.config/containers/containers.conf, /etc/containers/containers.conf, mounts.conf; a mount of Podman's own not in the set measured on Podman 6.2.1 is to be reported",
+            deep_diff_forge_core::display_safe(&other.join(", "))
+        ),
+    )?;
+    Ok(serde_json::json!(judged))
+}
 /// The lines of one file in the probe's output, by its `==> FILE <==` header; `None` without one.
 fn probe_section<'a>(probe: &'a str, file: &str) -> Option<Vec<&'a str>> {
     let header = format!("==> {file} <==");
@@ -990,6 +1109,107 @@ mod tests {
         assert!(
             refused(1000, Some(info), Some(&elsewhere))
                 .contains("put its 1000:1000 on host ids 524292:1000")
+        );
+    }
+
+    /// The probe's `/proc/self/mountinfo` as Podman 6.2.1 showed it (KI-307; options cut, the
+    /// container id and the account's home shortened).
+    const MOUNTINFO: &str = "\
+1817 2508 0:92 /containers/overlay-containers/c0ffee/userdata/run/secrets /run/secrets ro - tmpfs tmpfs rw\n\
+1870 2507 0:92 /containers/overlay-containers/c0ffee/userdata/hostname /etc/hostname ro - tmpfs tmpfs rw\n\
+1905 2507 0:92 /containers/overlay-containers/c0ffee/userdata/hosts /etc/hosts ro - tmpfs tmpfs rw\n\
+2076 2511 0:163 / /dev/shm ro - tmpfs shm rw\n\
+2077 2507 0:38 /home/user/.local/share/containers/storage/overlay-containers/c0ffee/userdata/passwd /etc/passwd ro - btrfs /dev/mapper/luks-ae7860f1-37a3-4769-a0a4-8863d8280560 rw\n\
+2078 2507 0:38 /home/user/.local/share/containers/storage/overlay-containers/c0ffee/userdata/group /etc/group ro - btrfs /dev/mapper/luks-ae7860f1-37a3-4769-a0a4-8863d8280560 rw\n\
+2079 2508 0:92 /containers/overlay-containers/c0ffee/userdata/.containerenv /run/.containerenv ro - tmpfs tmpfs rw\n\
+2080 2511 0:9 /null /dev/null ro - devtmpfs devtmpfs rw\n\
+2081 2511 0:9 /zero /dev/zero ro - devtmpfs devtmpfs rw\n\
+2082 2511 0:9 /full /dev/full ro - devtmpfs devtmpfs rw\n\
+2083 2511 0:9 /tty /dev/tty ro - devtmpfs devtmpfs rw\n\
+2084 2511 0:9 /random /dev/random ro - devtmpfs devtmpfs rw\n\
+2085 2511 0:9 /urandom /dev/urandom ro - devtmpfs devtmpfs rw\n\
+2507 2086 0:165 / / ro - overlay overlay rw\n\
+2508 2507 0:168 / /run ro - tmpfs tmpfs rw\n\
+2509 2507 0:169 / /tmp ro - tmpfs tmpfs rw\n\
+2510 2507 0:170 / /proc ro - proc proc rw\n\
+2511 2507 0:171 / /dev ro - tmpfs tmpfs rw\n\
+2512 2507 0:172 / /sys ro - sysfs sysfs rw\n\
+2513 2507 0:173 / /var/tmp ro - tmpfs tmpfs rw\n\
+2514 2511 0:174 / /dev/pts ro - devpts devpts rw\n\
+2515 2511 0:167 / /dev/mqueue ro - mqueue mqueue rw\n\
+2516 2512 0:31 / /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n\
+2517 2510 0:175 / /proc/acpi ro - tmpfs tmpfs rw\n\
+2518 2510 0:175 / /proc/scsi ro - tmpfs tmpfs rw\n\
+2519 2510 0:9 /null /proc/kcore ro - devtmpfs devtmpfs rw\n\
+2520 2510 0:9 /null /proc/keys ro - devtmpfs devtmpfs rw\n\
+2521 2510 0:9 /null /proc/latency_stats ro - devtmpfs devtmpfs rw\n\
+2522 2512 0:175 / /sys/devices/virtual/powercap ro - tmpfs tmpfs rw\n\
+2523 2510 0:9 /null /proc/timer_list ro - devtmpfs devtmpfs rw\n\
+2524 2512 0:175 / /sys/firmware ro - tmpfs tmpfs rw\n\
+2525 2512 0:175 / /sys/fs/selinux ro - tmpfs tmpfs rw\n\
+2527 2510 0:9 /null /proc/interrupts ro - devtmpfs devtmpfs rw\n\
+2528 2510 0:170 /asound /proc/asound ro - proc proc rw\n\
+2529 2510 0:170 /bus /proc/bus ro - proc proc rw\n\
+2530 2510 0:170 /fs /proc/fs ro - proc proc rw\n\
+2531 2510 0:170 /irq /proc/irq ro - proc proc rw\n\
+2532 2510 0:170 /sys /proc/sys ro - proc proc rw\n\
+2533 2510 0:170 /sysrq-trigger /proc/sysrq-trigger ro - proc proc rw\n\
+";
+
+    /// KI-307: a mount Podman does not make (a `volumes` or `mounts` bind, a `devices` node, a bind
+    /// under `/proc`, a point mounted twice) is refused with words that name it and where to look;
+    /// the measured set passes and is the judged list.
+    #[test]
+    fn mounts_podman_does_not_make_are_refused() {
+        use super::judge_mounts;
+        let probe = |extra: &str| format!("==> /proc/self/mountinfo <==\n{MOUNTINFO}{extra}");
+        let judged = judge_mounts(&probe("")).unwrap();
+        assert_eq!(judged.as_array().unwrap().len(), 39);
+        assert!(
+            judged
+                .as_array()
+                .unwrap()
+                .contains(&"/dev/null devtmpfs".into())
+        );
+        for (extra, shown) in [
+            (
+                "2078 2514 8:17 /ddf-tmp/hostile /ddf-cn-hostile-vol ro - ext4 /dev/sdb1 rw\n",
+                "/ddf-cn-hostile-vol (ext4)",
+            ),
+            (
+                "2079 2514 8:17 /ddf-tmp/hostile /ddf-cn-hostile-mount ro - btrfs /dev/sdb1 rw\n",
+                "/ddf-cn-hostile-mount (btrfs)",
+            ),
+            (
+                "2080 2516 0:5 /fuse /dev/fuse rw - devtmpfs devtmpfs rw\n",
+                "/dev/fuse (devtmpfs)",
+            ),
+            (
+                "2081 2514 8:17 /home/user/x /proc/kcore ro - ext4 /dev/sdb1 rw\n",
+                "/proc/kcore (ext4)",
+            ),
+            (
+                "2082 2516 0:5 /null /dev/null rw - devtmpfs devtmpfs rw\n",
+                "/dev/null (devtmpfs)",
+            ),
+            (
+                "2083 2507 0:92 /elsewhere/hostname /etc/hostname ro - tmpfs tmpfs rw\n",
+                "/etc/hostname (tmpfs)",
+            ),
+        ] {
+            let refused = judge_mounts(&probe(extra)).unwrap_err().to_string();
+            assert!(
+                refused.contains(shown)
+                    && refused.contains("~/.config/containers/containers.conf")
+                    && refused.contains("is to be reported"),
+                "{shown}: {refused}"
+            );
+        }
+        assert!(
+            judge_mounts("==> /proc/self/status <==\n")
+                .unwrap_err()
+                .to_string()
+                .contains("the probe container's mountinfo could not be read")
         );
     }
 

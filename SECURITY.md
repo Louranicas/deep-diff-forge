@@ -533,8 +533,17 @@ the `environment` list of `environment.json`: Podman adds none of the host's
 the controller passes every variable, the image's declared ones included, with
 `--env`. The candidate source, the
 vendored dependencies and the Cargo home are mounted read-only; only the job's
-scratch directory is writable. The controller removes the container by name and
-proves it gone before reading anything it wrote.
+scratch directory is writable. No other mount is admitted: before any job slot
+the rootless probe container, which carries the gates' flags, image and the
+operator's Podman configuration but none of the controller's volumes, has its
+`/proc/self/mountinfo` judged, and every mount point must be one Podman itself
+makes, by point, filesystem type and source (the set measured on Podman
+6.2.1). A `volumes`, `mounts` or `devices` entry of a `containers.conf` or
+`mounts.conf` is refused (measured: such an entry reached the gate container,
+and code there read a host file); a mount of Podman's own that the set does
+not know, as another Podman release may make, is refused too, with words that
+say where to look. The controller removes the container by name and proves it
+gone before reading anything it wrote.
 
 The container runs as the controller's own `uid:gid`, taken from
 `geteuid()`/`getegid()` (`operator()` in `sandbox.rs`). Before 2026-10-28 it was
