@@ -341,7 +341,10 @@ mod tests {
                 }
                 if path.is_dir() {
                     stack.push(path);
-                } else if rel.ends_with(".md") {
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                {
                     let text = flat(&std::fs::read_to_string(&path).unwrap()).to_lowercase();
                     for form in ["until grounded", "grounded means", "grounded is decided"] {
                         for _ in text.matches(form) {

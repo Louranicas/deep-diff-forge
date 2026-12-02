@@ -1917,8 +1917,8 @@ mod tests {
                 let row = |marker: char| {
                     lines
                         .iter()
-                        .find(|l| visible(l, width).get(lead - 2) == Some(&marker))
                         .map(|l| visible(l, width))
+                        .find(|cells| cells.get(lead - 2) == Some(&marker))
                         .unwrap_or_else(|| panic!("a {marker} row: {lines:?}"))
                 };
                 let (minus, plus) = (row('-'), row('+'));
@@ -2002,7 +2002,8 @@ mod tests {
     #[test]
     fn the_look_alike_note_is_judged_by_each_surfaces_own_cells() {
         use deep_diff_forge_projection::{render_inline, render_side_by_side};
-        let count = |out: &str| out.matches(RENDERS_ALIKE).count();
+        // Notes started (a side-by-side note can wrap in the cockpit's narrow column).
+        let count = |out: &str| out.matches("\\ differs from its pair").count();
         let surfaces = |patch: &str| {
             let files = parse(patch).unwrap();
             let mut app = ReviewApp::from_review(&files);
