@@ -5135,15 +5135,37 @@ mod tests {
                 .any(|&(prefix, min, ok)| walked(text, (prefix, min, ok, Length::AtLeast)))
     }
 
-    /// KI-321 (0.11.2): the six forms are added beside release 0.11.1's set, which is not
-    /// rewritten, so every line and every patch 0.11.1 calls a secret is still one, and the rule
-    /// answers as 0.11.1's eighteen forms or the six, each walked to its run's end. 40,000
-    /// generated lines of the prefixes of both sets, parts of them, runs of their bytes (some of
-    /// exactly an exact form's length, ended) and breaks; every eighth is also read as an added
-    /// line of a patch, whose `secret_like` label must be the rule's answer.
+    /// Ruling 1 row 3 of lane AGY-1 (the Claude reviewer's F2): the product's table of 0.11.1's
+    /// forms is that release's, row for row: the same prefix and least run, and byte classes that
+    /// agree on all 256 bytes. (The generated lines below also hold every one of the eighteen.)
     #[test]
-    fn the_0_11_1_secret_reading_is_kept_and_six_forms_are_added() {
-        const ATOMS: [&str; 44] = [
+    fn the_table_of_0_11_1_s_forms_is_that_release_s_row_for_row() {
+        assert_eq!(SECRET_PREFIXES.len(), SECRET_PREFIXES_0_11_1.len());
+        for (row, (now, then)) in SECRET_PREFIXES
+            .iter()
+            .zip(&SECRET_PREFIXES_0_11_1)
+            .enumerate()
+        {
+            assert_eq!(
+                (now.0, now.1),
+                (then.0, then.1),
+                "row {row} of SECRET_PREFIXES is not 0.11.1's"
+            );
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    (now.2)(byte),
+                    (then.2)(byte),
+                    "row {row} ({}): the byte class differs from 0.11.1's at byte {byte}",
+                    then.0
+                );
+            }
+        }
+    }
+
+    /// The parts the generated lines of the test below are made of: the prefixes of both sets,
+    /// parts of them, runs of their bytes and breaks, and one whole token of each exact form.
+    fn secret_line_atoms() -> Vec<String> {
+        const ATOMS: [&str; 55] = [
             "AKIA",
             "ghp_",
             "xoxb-",
@@ -5188,7 +5210,39 @@ mod tests {
             "QZ27QZ27QZ27QZ27.",
             "aZ09-aZ09-aZ09-aZ09-aZ09-aZ09-aZ09_.",
             "aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09aZ09.",
+            // The other eleven of 0.11.1's prefixes (ruling 1 row 3): every one of the eighteen
+            // is in the lines, at its least run.
+            "gho_",
+            "ghs_",
+            "ghu_",
+            "ghr_",
+            "xoxp-",
+            "xoxa-",
+            "xoxr-",
+            "gldt-",
+            "glrt-",
+            "glptt-",
+            "glcbt-",
         ];
+        // And one whole token of each exact form, ended, built here from its parts so that no
+        // token is in the source.
+        let exact = [
+            format!("{}{}{}.", "AI", "za", "aZ09-".repeat(7)),
+            format!("{}{}{}.", "AS", "IA", "QZ27".repeat(4)),
+            format!("{}{}{}.", "np", "m_", "aZ09".repeat(9)),
+        ];
+        ATOMS.iter().map(|atom| (*atom).to_owned()).chain(exact).collect()
+    }
+
+    /// KI-321 (0.11.2): the six forms are added beside release 0.11.1's set, which is not
+    /// rewritten, so every line and every patch 0.11.1 calls a secret is still one, and the rule
+    /// answers as 0.11.1's eighteen forms or the six, each walked to its run's end. 40,000
+    /// generated lines of the prefixes of both sets, parts of them, runs of their bytes (some of
+    /// exactly an exact form's length, ended) and breaks; every eighth is also read as an added
+    /// line of a patch, whose `secret_like` label must be the rule's answer.
+    #[test]
+    fn the_0_11_1_secret_reading_is_kept_and_six_forms_are_added() {
+        let atoms = secret_line_atoms();
         let mut seed = 0x5EED_F1D5_0000_0321_u64;
         let mut next = move |below: usize| {
             seed ^= seed << 13;
@@ -5198,10 +5252,11 @@ mod tests {
         };
         let six = &FORMS_0_11_2;
         let (mut yes, mut patches, mut gained) = (0, 0, [0_usize; 6]);
+        let mut by_old = [0_usize; 18];
         for at in 0..40_000 {
             let mut line = String::new();
             for _ in 0..=next(12) {
-                let atom = ATOMS[next(ATOMS.len())];
+                let atom = &atoms[next(atoms.len())];
                 line.push_str(&atom.repeat(1 + next(3) * next(20)));
             }
             let (now, old) = (looks_like_secret(&line), released_0_11_1(&line));
@@ -5217,6 +5272,9 @@ mod tests {
                 patches += 1;
             }
             yes += usize::from(old);
+            for (count, &(prefix, min, ok)) in by_old.iter_mut().zip(&SECRET_PREFIXES_0_11_1) {
+                *count += usize::from(walked(&line, (prefix, min, ok, Length::AtLeast)));
+            }
             for (count, hit) in gained.iter_mut().zip(new) {
                 *count += usize::from(hit && !old);
             }
@@ -5227,8 +5285,13 @@ mod tests {
             "{yes} of 40,000 lines look like secrets to release 0.11.1"
         );
         assert!(
-            gained.iter().all(|count| *count >= 10),
+            gained.iter().all(|count| *count >= 20),
             "lines only a form of 0.11.2 finds, per form of {six:?}: {gained:?}"
+        );
+        assert!(
+            by_old.iter().all(|count| *count >= 20),
+            "lines each of 0.11.1's forms finds, per prefix of {:?}: {by_old:?}",
+            SECRET_PREFIXES_0_11_1.map(|(prefix, _, _)| prefix)
         );
     }
 
