@@ -37,6 +37,42 @@ const STABLE_TOOLCHAIN: &str = "1.99.1";
 /// Bound on each runtime control command (`image inspect`, `rm`, `container exists`).
 const CONTROL_DEADLINE: Duration = Duration::from_secs(30);
 
+/// The variables that send a Podman client to a remote service (Podman's documentation).
+const REMOTE_VARIABLES: [&str; 2] = ["CONTAINER_HOST", "CONTAINER_CONNECTION"];
+/// Podman's global flags that select a remote service, as a word or before `=`.
+const REMOTE_FLAGS: [&str; 5] = ["--remote", "-r", "--url", "--connection", "-c"];
+/// The runtime named by `DDF_COUNCIL_PODMAN` (or found on `PATH`) is trusted: the controller
+/// believes its answers and does not establish that the Podman service is local. What it can
+/// refuse is Podman's documented remote selectors (lane CN round 2, row 4): a set
+/// `CONTAINER_HOST` or `CONTAINER_CONNECTION`, a remote flag among the runtime's words, or a
+/// program named `podman-remote`.
+fn refuse_remote_selectors(runtime: &[String], set: &[&str]) -> Result<()> {
+    let flag = runtime.iter().skip(1).find(|word| {
+        REMOTE_FLAGS.iter().any(|flag| {
+            word.as_str() == *flag
+                || word
+                    .strip_prefix(*flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    let program = runtime.iter().find(|word| {
+        Path::new(word.as_str())
+            .file_name()
+            .is_some_and(|name| name == "podman-remote")
+    });
+    let selector = set
+        .first()
+        .map(|name| format!("{name} is set"))
+        .or_else(|| flag.map(|word| format!("DDF_COUNCIL_PODMAN holds {word}")))
+        .or_else(|| program.map(|word| format!("DDF_COUNCIL_PODMAN names {word}")));
+    match selector {
+        None => Ok(()),
+        Some(selector) => Err(ReviewFailure(format!(
+            "gate sandbox refused: {} selects a remote Podman service; council gates run only through a local Podman (refused: CONTAINER_HOST, CONTAINER_CONNECTION, --remote, -r, --url, --connection, -c, podman-remote)",
+            deep_diff_forge_core::display_safe(&selector)
+        ))),
+    }
+}
 pub(crate) struct Sandbox {
     runtime: Vec<String>,
     image: String,
@@ -60,6 +96,11 @@ impl Sandbox {
             !runtime.is_empty() && !image.is_empty(),
             "gate sandbox unavailable: empty runtime or image",
         )?;
+        let set = REMOTE_VARIABLES
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some())
+            .collect::<Vec<_>>();
+        refuse_remote_selectors(&runtime, &set)?;
         Self::with_runtime(runtime, image)
     }
     /// Resolve the runtime's program to an absolute path once (KI-023): the gate command line
@@ -950,6 +991,63 @@ mod tests {
             refused(1000, Some(info), Some(&elsewhere))
                 .contains("put its 1000:1000 on host ids 524292:1000")
         );
+    }
+
+    /// Lane CN round 2, row 4: each of Podman's documented remote selectors is refused before
+    /// a slot; a local runtime with other global flags is not.
+    #[test]
+    fn remote_selectors_are_refused() {
+        use super::refuse_remote_selectors;
+        let words = |line: &str| {
+            line.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        refuse_remote_selectors(&words("/usr/bin/podman --log-level=warn"), &[]).unwrap();
+        for (runtime, set, shown) in [
+            (
+                "/usr/bin/podman",
+                &["CONTAINER_HOST"][..],
+                "CONTAINER_HOST is set",
+            ),
+            (
+                "/usr/bin/podman",
+                &["CONTAINER_CONNECTION"][..],
+                "CONTAINER_CONNECTION is set",
+            ),
+            ("/usr/bin/podman --remote", &[][..], "holds --remote"),
+            ("/usr/bin/podman -r", &[][..], "holds -r"),
+            ("/usr/bin/podman --url unix:///s", &[][..], "holds --url"),
+            (
+                "/usr/bin/podman --url=unix:///s",
+                &[][..],
+                "holds --url=unix:///s",
+            ),
+            (
+                "/usr/bin/podman --connection other",
+                &[][..],
+                "holds --connection",
+            ),
+            ("/usr/bin/podman -c other", &[][..], "holds -c"),
+            (
+                "/usr/bin/podman-remote",
+                &[][..],
+                "names /usr/bin/podman-remote",
+            ),
+            (
+                "/usr/local/bin/wrap podman-remote",
+                &[][..],
+                "names podman-remote",
+            ),
+        ] {
+            let refused = refuse_remote_selectors(&words(runtime), set)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(shown) && refused.contains("selects a remote Podman service"),
+                "{runtime}: {refused}"
+            );
+        }
     }
 
     /// KI-023: the runtime's program is an absolute path, or a bare name found in an absolute

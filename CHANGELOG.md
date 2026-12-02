@@ -410,8 +410,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Changed behaviour (review council)
 
 - `council gate` refuses as root, under a rootful Podman, with a relative runtime path, with a gate
-  image whose declared environment holds an entry that is not `NAME=value`, through a remote Podman
-  client (no `--env-host`), and when the gate image changed within a run; `prepare` refuses a run
+  image whose declared environment holds an entry that is not `NAME=value`, with one of Podman's
+  documented remote selectors (`CONTAINER_HOST` or `CONTAINER_CONNECTION` set, `--remote`, `-r`,
+  `--url`, `--connection` or `-c` in `DDF_COUNCIL_PODMAN`, a program named `podman-remote`; the
+  runtime itself is trusted, and whether its service is local is not established), and when the gate
+  image changed within a run; `prepare` refuses a run
   path with `:` or `,` and a `DDF_COUNCIL_PROVIDER_ENV` name that is not a variable name.
 - A reviewer configured through any variable outside its default list (for example `AWS_*` for
   Bedrock, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_ACCESS_TOKEN`, or any other `CODEX_*`, `OPENAI_*`,

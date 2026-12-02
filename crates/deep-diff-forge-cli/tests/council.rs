@@ -2763,6 +2763,41 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
     );
 }
 
+/// Lane CN round 2, row 4: Podman's documented remote selectors, in the controller's environment
+/// or in the runtime's words, refuse the gate before any job slot.
+#[test]
+fn a_remote_podman_selector_refuses_the_gate_before_a_slot() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let remote = format!("{} --remote", f.bin.join("podman").display());
+    for (key, value) in [
+        ("CONTAINER_HOST", "unix:///run/cn-remote.sock"),
+        ("CONTAINER_CONNECTION", "cn-remote"),
+        ("DDF_COUNCIL_PODMAN", remote.as_str()),
+    ] {
+        let out = f
+            .command(
+                &["gate", f.run.to_str().unwrap(), "tests", "--execute"],
+                "normal",
+            )
+            .env(key, value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{key}: {stderr}");
+        assert!(
+            stderr.contains("selects a remote Podman service"),
+            "{key}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_dir(f.run.join("jobs")).unwrap().count(),
+            0,
+            "{key}"
+        );
+    }
+}
+
 /// KI-023: with a relative entry first on `PATH`, a planted `podman` or `codex` in the working
 /// directory is never run; the council finds programs in absolute entries only.
 #[test]
