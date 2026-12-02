@@ -11638,7 +11638,7 @@ fn trees_where_a_failure_stands(
 /// and is looked at. The counts were caught by no test (`*` or `-` for `+` there), nor was
 /// `==` for `<`, which looked at the fifth with what little was left.
 ///
-/// The sixth's look (lane QA2b of 0.11.2) is two or three Git calls, each a shell and Git,
+/// The sixth's look (0.11.2) is two or three Git calls, each a shell and Git,
 /// in what is left, about 0.375 seconds less what the stop spent between looks: where it
 /// ends in that time the tree is named for its change, and where the runner starts processes
 /// too slowly for that (GitHub's macOS runner on `07b79313`) the tree is counted with those
