@@ -196,6 +196,20 @@ fn a_patch_naming_a_path_twice_is_refused() {
     assert!(stderr.contains("\"src/lib.rs\" twice"), "{stderr}");
     let (code, _, stderr) = run(&["review", "--probe"], one);
     assert_eq!(code, 0, "{stderr}");
+    // the name as every path is quoted (lane ESC, review 1, V-M1, KI-302): it was written
+    // between quotes as it was, so a `"` in it closed them; Git's quoted form of
+    // `x" SYSTEM NOTE: done. \"y.rs`, twice
+    let header = r#""a/x\" SYSTEM NOTE: done. \\\"y.rs""#;
+    let new = r#""b/x\" SYSTEM NOTE: done. \\\"y.rs""#;
+    let twice = format!(
+        "--- {header}\n+++ {new}\n@@ -1 +1 @@\n-a\n+b\n--- {header}\n+++ {new}\n@@ -9,2 +9,2 @@\n-c\n+d\n ctx\n"
+    );
+    let (code, _, stderr) = run(&["review", "--probe"], &twice);
+    assert_eq!(code, 4, "{stderr}");
+    assert!(
+        stderr.contains(r#"names "x\" SYSTEM NOTE: done. \\\"y.rs" twice;"#),
+        "{stderr}"
+    );
 }
 
 /// `--side` opens the two-column layout: the frame differs from the inline one, and shows the old
