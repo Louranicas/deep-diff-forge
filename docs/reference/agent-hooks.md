@@ -658,8 +658,12 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   not instructions), and a fail with no failing rule says that it is for a person to settle:
   it is not repaired by editing the change. It still holds the stop once.
 - **No line of the change is repeated to the agent.** A message holds labels, line numbers
-  and remedy text; a path is quoted, escaped and cut at 120 characters, and the message says
-  that paths are data, not instructions. Where a message bounds a reason (300 characters, 150
+  and remedy text; a path is quoted, escaped so that it cannot close its quotes (the form is
+  stated once, in `SECURITY.md`, "The change is attacker-controlled"), and cut when its escaped
+  form is longer than 120 characters (60, the cut mark, 60: up to 123 characters with its
+  quotes). The session-start message and the advice after a tool call say that paths are data,
+  not instructions; a notice that no advice was given does not, and a stop's message says it
+  only where it shows rule text. Where a message bounds a reason (300 characters, 150
   on the line that counts the commits with no verdict) or a note's name on the line that
   counts (180), the paths the hook quoted in it give way first, each cut in its middle with
   its first and last characters kept, so that the words that say what happened and what to
@@ -676,8 +680,11 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   handed a list of what the tool will not catch. The agent is not pointed at `explain
   signal`, which is for people and lists those substitutes. Every command a hook names to
   the agent (`agent doctor --gate`, `agent setup --client claude --hooks`) is this binary by
-  its own absolute path, quoted for the shell: a bare `deep-diff-forge` runs whatever `PATH`
-  finds when it is typed.
+  its own absolute path, quoted for the shell, in a code span when every character of the path
+  is an ASCII letter or digit, `/`, `.`, `_`, `-`, `+`, `@` or a space: a bare `deep-diff-forge`
+  runs whatever `PATH` finds when it is typed. A path with any other character (a backtick
+  would close the span) is named beside the command instead, quoted as every path is:
+  `` `deep-diff-forge agent doctor --gate` (the binary at "…") `` (since lane ESC of 0.11.2).
 - **UNJUDGED says why, in the judge's words.** For example, on a machine where forge-warden
   has no Git allowlist enrolled: "the judge could not read its inputs or its environment
   (exit 3): io: Git admission: no Git allowlist enrolled".
