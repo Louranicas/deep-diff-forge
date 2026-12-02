@@ -3,7 +3,7 @@
 // Module index: docs/REVIEW_COUNCIL.md#cratesdeep-diff-forge-reviewsrcexecutionrs
 //! Controller-owned subprocesses. No model-produced command text is executed.
 use crate::model::Qualification;
-use crate::sandbox::{self, Sandbox, Spec, WORK};
+use crate::sandbox::{self, Image, Sandbox, Spec, WORK};
 use crate::storage::{INVENTORY_FILE, Inventory, MUTATION_DIFF, MUTATION_WITNESS, SNAPSHOT_DIR};
 use crate::{
     Execution, Gate, Manifest, Outcome, Provider, Report, Result, ReviewFailure, Reviewer, Round,
@@ -48,7 +48,9 @@ fn require_fresh(manifest: &Manifest) -> Result<()> {
 /// How a gate job runs: inside the sandbox, against its private copy of the sealed snapshot.
 struct GateLaunch<'a> {
     sandbox: &'a Sandbox,
-    image_id: &'a str,
+    image: &'a Image,
+    /// What [`Sandbox::rootless`] measured before this gate command's first slot.
+    rootless: &'a serde_json::Value,
     vendor: Option<(&'a Path, &'a str)>,
     network: bool,
     mutation: bool,
@@ -64,8 +66,7 @@ fn run(
     manifest: &Manifest,
     job: &str,
     argv: &[String],
-    cwd: &Path,
-    input: &[u8],
+    (cwd, input): (&Path, &[u8]),
     gate: Option<&GateLaunch<'_>>,
 ) -> Result<Execution> {
     let repository = Path::new(&manifest.request.repository);
@@ -101,21 +102,25 @@ fn run(
         .open(&stderr)?;
     let (launched, name) = launch_argv(manifest, &jobdir, job, argv, gate)?;
     let start = Instant::now();
-    let mut command = Command::new(&launched[0]);
-    command
-        .args(&launched[1..])
-        .current_dir(cwd)
-        .stdin(File::open(jobdir.join("stdin.txt"))?)
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::from(errors))
-        .process_group(0);
-    let supervised = supervise(
-        &mut command,
-        &stdout,
-        &stderr,
-        start,
-        manifest.request.timeout_seconds,
-    );
+    let supervised = match job_command(&launched[0], gate.is_some(), &stderr)? {
+        Some(mut command) => {
+            command
+                .args(&launched[1..])
+                .current_dir(cwd)
+                .stdin(File::open(jobdir.join("stdin.txt"))?)
+                .stdout(Stdio::from(output))
+                .stderr(Stdio::from(errors))
+                .process_group(0);
+            supervise(
+                &mut command,
+                &stdout,
+                &stderr,
+                start,
+                manifest.request.timeout_seconds,
+            )
+        }
+        None => Ok((Outcome::Unavailable, None)),
+    };
     // conmon can keep a container running after its client is killed; remove it by name and
     // prove it gone before anything it could still write is read.
     let removal = match (gate, &name) {
@@ -154,10 +159,36 @@ fn run(
         argv: argv.to_vec(),
         stdout_sha256: sha256_hex(&storage::read_bytes(&stdout, LOG_CAP * 2)?),
         stderr_sha256: sha256_hex(&storage::read_bytes(&stderr, LOG_CAP * 2)?),
-        image_id: gate.map(|g| g.image_id.to_owned()),
+        image_id: gate.map(|g| g.image.id.clone()),
     };
     storage::write_json(&jobdir.join("execution.json"), &receipt)?;
     Ok(receipt)
+}
+/// The command a job starts. A gate's runtime was resolved to an absolute path by the sandbox; a
+/// provider's program is looked up here, in absolute PATH entries only (KI-023). `None`, said in
+/// the job's stderr, when the provider's program is not found.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the council execution door: names the program a job starts"
+)]
+fn job_command(
+    program: &str,
+    gate: bool,
+    stderr: &Path,
+) -> Result<Option<Command>> {
+    if gate {
+        return Ok(Some(Command::new(program)));
+    }
+    if let Some(path) = crate::program(program) {
+        return Ok(Some(Command::new(path)));
+    }
+    let mut log = OpenOptions::new().append(true).open(stderr)?;
+    writeln!(
+        log,
+        "could not start command: {} is neither an absolute path to an executable nor found in an absolute PATH entry (a relative PATH entry is never searched)",
+        deep_diff_forge_core::display_safe(program)
+    )?;
+    Ok(None)
 }
 /// Full command line: a gate is wrapped in the sandbox and its environment recorded; a provider runs as given.
 /// Also returns the gate's container name.
@@ -175,7 +206,8 @@ fn launch_argv(
     let cargo_home = jobdir.join("cargo-home");
     let spec = Spec {
         name: &name,
-        image_id: gate.image_id,
+        image: gate.image,
+        rootless: gate.rootless,
         work: &jobdir.join("work"),
         source: &jobdir.join("src"),
         cargo_home: gate.vendor.map(|_| cargo_home.as_path()),
@@ -348,8 +380,7 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
         &manifest,
         &job,
         &argv,
-        &directory.join("workspace"),
-        text.as_bytes(),
+        (&directory.join("workspace"), text.as_bytes()),
         None,
     )?;
     if receipt.outcome != Outcome::Passed {
@@ -798,7 +829,7 @@ fn vendored_dependencies(
     directory: &Path,
     manifest: &Manifest,
     sandbox: &Sandbox,
-    image_id: &str,
+    (image, rootless): (&Image, &serde_json::Value),
 ) -> Result<(PathBuf, String)> {
     let jobdir = directory.join("jobs").join(VENDOR_JOB);
     let sealed = directory.join(VENDOR_DIR);
@@ -815,7 +846,8 @@ fn vendored_dependencies(
         argv.push(format!("{WORK}/vendor"));
         let launch = GateLaunch {
             sandbox,
-            image_id,
+            image,
+            rootless,
             vendor: None,
             network: true,
             mutation: false,
@@ -826,8 +858,7 @@ fn vendored_dependencies(
             manifest,
             VENDOR_JOB,
             &argv,
-            &jobdir,
-            b"",
+            (&jobdir, b""),
             Some(&launch),
         )?;
         let mut outcome = receipt.outcome;
@@ -914,6 +945,20 @@ fn oracle_passed(verdict: &serde_json::Value) -> bool {
                 }))
 }
 
+/// The oracle's witness, read only when its container was proved gone. A container that was not
+/// could still write it: `run` has then recorded that (`qualification-error.txt`), and the
+/// witness is never read (KI-086). Returns whether it was proved gone, and the verdict read.
+fn oracle_verdict(jobdir: &Path) -> (bool, serde_json::Value) {
+    if jobdir.join("qualification-error.txt").exists() {
+        return (false, serde_json::Value::Null);
+    }
+    let verdict = storage::read_untrusted(jobdir, Path::new(ORACLE_WITNESS), 1 << 20)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_default();
+    (true, verdict)
+}
+
 /// Refuse, before the mutation gate's job slot exists, a candidate whose shipped code cargo-mutants
 /// would skip. The embedded oracle lists the mutation scope with the gate's cargo-mutants and with
 /// the image's strict and no-exclusion builds. A function hidden by anything but `#[cfg(test)]`
@@ -925,18 +970,9 @@ fn oracle_passed(verdict: &serde_json::Value) -> bool {
 fn refuse_hidden_exemptions(
     directory: &Path,
     manifest: &Manifest,
-    (sandbox, image_id, vendor): (&Sandbox, &str, Option<&(PathBuf, String)>),
+    launch: &GateLaunch<'_>,
     mutation_diff: Option<&[u8]>,
 ) -> Result<()> {
-    let launch = GateLaunch {
-        sandbox,
-        image_id,
-        vendor: vendor.map(|(path, digest)| (path.as_path(), digest.as_str())),
-        network: false,
-        // The mutation gate's environment (no `CARGO_TARGET_DIR`), so builds are the gate's own.
-        mutation: true,
-        fuzz: false,
-    };
     let jobdir = directory.join("jobs").join(ORACLE_JOB);
     if !jobdir.exists() {
         require_fresh(manifest)?;
@@ -969,18 +1005,14 @@ fn refuse_hidden_exemptions(
             manifest,
             ORACLE_JOB,
             &argv,
-            &jobdir,
-            b"",
-            Some(&launch),
+            (&jobdir, b""),
+            Some(launch),
         )?;
-        let verdict = storage::read_untrusted(&jobdir, Path::new(ORACLE_WITNESS), 1 << 20)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .unwrap_or_default();
+        let (removed, verdict) = oracle_verdict(&jobdir);
         // A pass needs no hidden functions, or a reproducible comparison whose positive control saw
         // a change (council r14: both are checked here, not taken from the oracle's state).
-        let passed = receipt.outcome == Outcome::Passed && oracle_passed(&verdict);
-        if !passed {
+        let passed = removed && receipt.outcome == Outcome::Passed && oracle_passed(&verdict);
+        if !passed && removed {
             let refused = verdict["refused"]
                 .as_array()
                 .into_iter()
@@ -1026,9 +1058,16 @@ fn refuse_hidden_exemptions(
     let detail = storage::read_bytes(&jobdir.join("qualification-error.txt"), storage::REPORT_CAP)
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
         .unwrap_or_default();
-    Err(ReviewFailure(format!(
-        "candidate code cannot exempt itself from the mutation gate: {detail}; inspect jobs/{ORACLE_JOB} and prepare a new run"
-    )))
+    // The marker is the controller's own words (`run` wrote it), never the candidate's.
+    Err(ReviewFailure(if detail.starts_with(sandbox::NOT_REMOVED) {
+        format!(
+            "the exemption oracle's container was not provably removed, so its witness was not read: {detail}; inspect jobs/{ORACLE_JOB} and prepare a new run"
+        )
+    } else {
+        format!(
+            "candidate code cannot exempt itself from the mutation gate: {detail}; inspect jobs/{ORACLE_JOB} and prepare a new run"
+        )
+    }))
 }
 
 /// Place a gate's controller-supplied inputs in its scratch directory; returns whether the job gets
@@ -1072,6 +1111,25 @@ fn stage_inputs(
     }
 }
 
+/// Refuse, under the lock and before any job slot, a gate command whose image is not the one every
+/// earlier job of the run ran (KI-088): the tag is resolved per command, so a re-pointed tag would
+/// otherwise measure one run's gates on different toolchains.
+fn refuse_another_image(directory: &Path, image_id: &str) -> Result<()> {
+    for entry in fs::read_dir(directory.join("jobs"))? {
+        let receipt = entry?.path().join("execution.json");
+        if !receipt.exists() {
+            continue;
+        }
+        let earlier: Execution = storage::read_json(&receipt, storage::REPORT_CAP)?;
+        if let Some(earlier) = earlier.image_id.filter(|id| id != image_id) {
+            return Err(ReviewFailure(format!(
+                "gate image changed within this run: its earlier jobs ran image {earlier}, DDF_COUNCIL_GATE_IMAGE now resolves to {image_id}; every gate of one run uses one image, so point the tag back or prepare a new run"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Execute a fixed, admitted quality check. Models can request a check but cannot write its receipt.
 /// # Errors
 /// Refuses stale sources, duplicate jobs and malformed mutation coverage results.
@@ -1082,11 +1140,13 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
     // Refuse before creating any job: an unavailable sandbox, candidate toolchain configuration, a
     // held lock, a changed workspace or a tampered snapshot must not burn an immutable job slot.
     let sandbox = Sandbox::from_env()?;
-    let image_id = sandbox.image_id()?;
+    let image = sandbox.image()?;
+    let rootless = sandbox.rootless(&manifest.run_id, &image)?;
     let inventory: Inventory =
         storage::read_json(&directory.join(INVENTORY_FILE), storage::INVENTORY_CAP)?;
     refuse_snapshot_paths(&inventory, &directory.join(SNAPSHOT_DIR))?;
     let _lock = admit(directory, &manifest)?;
+    refuse_another_image(directory, &image.id)?;
     require(
         storage::fingerprint_tree(&directory.join(SNAPSHOT_DIR), &inventory)?
             == manifest.source_tree,
@@ -1101,12 +1161,26 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
         None
     } else {
         Some(vendored_dependencies(
-            directory, &manifest, &sandbox, &image_id,
+            directory,
+            &manifest,
+            &sandbox,
+            (&image, &rootless),
         )?)
     };
+    let base = GateLaunch {
+        sandbox: &sandbox,
+        image: &image,
+        rootless: &rootless,
+        vendor: vendor
+            .as_ref()
+            .map(|(path, digest)| (path.as_path(), digest.as_str())),
+        network: false,
+        // The mutation gate's environment (no `CARGO_TARGET_DIR`), so builds are the gate's own.
+        mutation: gate == Gate::Mutation,
+        fuzz: false,
+    };
     if gate == Gate::Mutation {
-        let launch = (&sandbox, image_id.as_str(), vendor.as_ref());
-        refuse_hidden_exemptions(directory, &manifest, launch, mutation_diff.as_deref())?;
+        refuse_hidden_exemptions(directory, &manifest, &base, mutation_diff.as_deref())?;
     }
     let commands = gate_argv(&manifest, gate);
     let mut receipts = Vec::new();
@@ -1126,22 +1200,15 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
             storage::write_new(&jobdir.join("cargo-home").join(MUTATION_DIFF), diff)?;
         }
         let launch = GateLaunch {
-            sandbox: &sandbox,
-            image_id: &image_id,
-            vendor: vendor
-                .as_ref()
-                .map(|(path, digest)| (path.as_path(), digest.as_str())),
-            network: false,
-            mutation: gate == Gate::Mutation,
             fuzz: fuzz_mount,
+            ..base
         };
         let mut receipt = run(
             directory,
             &manifest,
             &job,
             argv,
-            &jobdir,
-            b"",
+            (&jobdir, b""),
             Some(&launch),
         )?;
         let witness_sha256 = qualify_gate(directory, &job, gate, &mut receipt)?;

@@ -472,7 +472,9 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// `orphan_inspect` (answers, then leaves a descendant holding the output pipe), `linger`
 /// (the container never goes away) and `hang_exists`; `mode:job` limits a removal fault to containers
 /// whose name contains `job`. A name listed in `fake-bin/occupied-names` is
-/// refused as in use, like a container another invocation still holds.
+/// refused as in use, like a container another invocation still holds. `info` answers rootless
+/// (`rootful`: not), the rootless probe container reports the caller's uid (`root_probe`: 0), and
+/// `other_image` resolves the tag to another image ID.
 const FAKE_RUNTIME: &str = r"#!/usr/bin/python3
 import json,os,re,shutil,subprocess,sys,time
 args=sys.argv[1:]
@@ -493,7 +495,10 @@ if args[:2]==['image','inspect']:
             time.sleep(120);os._exit(0)
         # Exit only once the descendant is recorded, so the controller cannot kill it first.
         while not os.path.exists(pidfile):time.sleep(0.01)
-    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+image_id);sys.exit(0)
+    shown='fedcba9876543210'*4 if mode=='other_image' else image_id
+    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8']));sys.exit(0)
+if args[:1]==['info']:
+    print('false null' if mode=='rootful' else 'true '+json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}]}));sys.exit(0)
 if args[:1]==['rm']:control();sys.exit(0)
 if args[:2]==['container','exists']:
     control()
@@ -501,6 +506,9 @@ if args[:2]==['container','exists']:
     if mode=='hang_exists':time.sleep(120)
     sys.exit(0 if mode=='linger' else 1)
 assert args[0]=='run',args
+if any(a.startswith('--name=') and '-rootless-probe-' in a for a in args):
+    uid=0 if mode=='root_probe' else os.geteuid()
+    print('Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n         0          1       %d'%(uid,uid,uid,uid,os.getegid(),os.getegid(),os.getegid(),os.getegid(),os.geteuid()));sys.exit(0)
 mounts={};env={};workdir=None;name=None;i=1
 while args[i].startswith('--'):
     flag,_,value=args[i].partition('=')
@@ -2646,4 +2654,261 @@ fn council_errors_are_terminal_safe_and_bounded() {
     assert!(!output.stderr.contains(&0x1b));
     assert!(output.stderr.len() < 400, "{}", output.stderr.len());
     assert!(String::from_utf8_lossy(&output.stderr).contains("bytes omitted"));
+}
+
+/// KI-020: the fake runtime is handed the whole container environment as `--env` values (and the
+/// flags that switch off every source Podman adds), and those values are exactly the job record's
+/// `environment`. The real container's own environment is compared in `council_sandbox.rs`.
+#[test]
+fn the_gate_container_environment_is_the_recorded_list() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let result = f.gate("tests");
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for job in ["sandbox-vendor", "gate-tests"] {
+        let argv = f.runtime_argv(job).concat();
+        for flag in ["--http-proxy=false", "--env-host=false", "--unsetenv-all"] {
+            assert!(argv.iter().any(|a| a == flag), "{job}: {flag}: {argv:?}");
+        }
+        let passed = argv
+            .iter()
+            .filter_map(|a| a.strip_prefix("--env="))
+            .map(serde_json::Value::from)
+            .collect::<Vec<_>>();
+        let environment: serde_json::Value = serde_json::from_slice(
+            &fs::read(f.run.join("jobs").join(job).join("environment.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::from(passed),
+            environment["environment"],
+            "{job}"
+        );
+        // The image's own variables are passed and recorded too.
+        assert_eq!(
+            environment["image_environment"],
+            serde_json::json!(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+        );
+        assert_eq!(environment["inherited_environment"], "none");
+        assert_eq!(
+            environment["rootless"]["podman_rootless"], true,
+            "{environment}"
+        );
+    }
+}
+
+/// KI-021: rootless is measured before any job slot; a rootful Podman or a probe container that
+/// runs as root refuses with words and makes no job directory. The measurement is recorded.
+#[test]
+fn a_gate_runs_only_under_measured_rootless_podman() {
+    for (mode, words) in [
+        ("rootful", "Podman reports rootless=false"),
+        ("root_probe", "the probe container ran as 0:"),
+    ] {
+        let f = Fixture::new();
+        f.prepare();
+        f.install_gate("valid");
+        let result = f.gate_with("tests", mode);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
+        assert!(stderr.contains(words), "{mode}: {stderr}");
+        assert_eq!(
+            fs::read_dir(f.run.join("jobs")).unwrap().count(),
+            0,
+            "{mode}"
+        );
+    }
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    assert_eq!(f.gate("tests").status.code(), Some(0));
+    let environment: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.run.join("jobs/gate-tests/environment.json")).unwrap())
+            .unwrap();
+    let rootless = &environment["rootless"];
+    assert_eq!(rootless["podman_rootless"], true);
+    assert_eq!(rootless["container_uid"], rootless["controller_uid"]);
+    assert_ne!(rootless["container_uid"], 0);
+    // The probe container was proved gone like every gate container.
+    assert!(
+        f.control_log()
+            .iter()
+            .any(|c| c[..2] == ["container", "exists"] && c[2].contains("-rootless-probe-"))
+    );
+}
+
+/// KI-023: with a relative entry first on `PATH`, a planted `podman` or `codex` in the working
+/// directory is never run; the council finds programs in absolute entries only.
+#[test]
+fn a_relative_path_entry_is_never_searched() {
+    let f = Fixture::new();
+    f.prepare();
+    let planted = f.root.join("cwd");
+    fs::create_dir(&planted).unwrap();
+    let marker = f.root.join("planted-ran");
+    for name in ["podman", "codex"] {
+        let p = planted.join(name);
+        fs::write(
+            &p,
+            format!("#!/bin/sh\necho {name} >> '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = ".:/usr/bin:/bin";
+    let gate = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env_remove("DDF_COUNCIL_PODMAN")
+        .env("PATH", path)
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert_eq!(
+        gate.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+    let review = f
+        .command(
+            &[
+                "review",
+                f.run.to_str().unwrap(),
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            "normal",
+        )
+        .env("PATH", path)
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "a planted program ran: {}",
+        fs::read_to_string(&marker).unwrap()
+    );
+    let log = fs::read_to_string(
+        f.run
+            .join("jobs/review-correctness-codex-independent/stderr.log"),
+    )
+    .unwrap();
+    assert!(log.contains("codex is neither an absolute path"), "{log}");
+    // A relative runtime named by the operator is refused the same way.
+    let relative = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env("DDF_COUNCIL_PODMAN", "./podman")
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&relative.stderr)
+            .contains("runtime ./podman is neither an absolute path"),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    assert!(!marker.exists());
+}
+
+/// KI-087: a run directory whose path holds `:` or `,` is refused at `prepare`, before anything
+/// exists, instead of passing every review round and having each gate refused later.
+#[test]
+fn a_run_path_with_a_colon_or_comma_is_refused_at_prepare() {
+    for name in ["run:x", "run,x"] {
+        let f = Fixture::new();
+        let run = f.root.join(name);
+        let result = f.call(
+            &[
+                "prepare",
+                f.request.to_str().unwrap(),
+                run.to_str().unwrap(),
+            ],
+            "normal",
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{name}: {stderr}");
+        assert!(
+            stderr.contains("run directory path is not UTF-8 or holds ':' or ','"),
+            "{stderr}"
+        );
+        assert!(!run.exists(), "{name}");
+    }
+}
+
+/// KI-088: every gate of one run uses one image. A gate command whose tag now resolves to another
+/// image is refused under the lock, before its slot; a run whose receipts name two images (as an
+/// earlier controller could write) is held by `status`.
+#[test]
+fn every_gate_of_one_run_uses_one_image() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    assert_eq!(f.gate("format").status.code(), Some(0));
+    let result = f.gate_with("check", "other_image");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("gate image changed within this run"),
+        "{stderr}"
+    );
+    assert!(!f.run.join("jobs/gate-check").exists());
+    // The control: the same image passes.
+    assert_eq!(f.gate("check").status.code(), Some(0));
+    let receipt = f.run.join("jobs/gate-check/execution.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    value["image_id"] = "f".repeat(64).into();
+    fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+    let status = String::from_utf8_lossy(&f.status().stdout).into_owned();
+    assert!(
+        status.contains("gate receipts name more than one image ID"),
+        "{status}"
+    );
+}
+
+/// KI-086: when the exemption oracle's container is not proved gone, its witness is never read,
+/// and the refusal says so (before, a second write of the refusal marker failed with "File exists"
+/// and left the slot without a qualification).
+#[test]
+fn an_oracle_container_that_is_not_proved_gone_is_not_read() {
+    let f = oracle_fixture("hidden_test");
+    for attempt in 0..2 {
+        let result = f.gate_with("mutation", "linger:sandbox-exemption-oracle");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{attempt}: {stderr}");
+        assert!(
+            stderr.contains("the exemption oracle's container was not provably removed, so its witness was not read"),
+            "{attempt}: {stderr}"
+        );
+        assert!(!stderr.contains("already exists"), "{attempt}: {stderr}");
+    }
+    let qualification: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            f.run
+                .join("jobs/sandbox-exemption-oracle/qualification.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(qualification["outcome"], "failed");
+    assert!(!f.run.join("jobs/gate-mutation").exists());
 }

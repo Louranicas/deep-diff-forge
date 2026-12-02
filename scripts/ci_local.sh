@@ -63,6 +63,45 @@ sys.exit(0 if s(gen.OUTPUT.read_text()) == s(committed) else 1)
 PY
 }
 if [ -n "$sbom_only" ]; then sbom_gate && echo "the SBOM matches HEAD's"; exit; fi
+# The council's planted-breach suite against the real gate sandbox (KI-157). It needs Podman and the
+# gate image built from review-policy/sandbox/Containerfile (the tag its build line names, or
+# DDF_COUNCIL_GATE_IMAGE), and the two credential files whose refused reads it measures; where one
+# is missing the step says so on a `skipped:` line and the gate proves nothing about the real
+# sandbox. Inside a toolbox Podman is the host's, reached through flatpak-spawn, which passes no
+# environment of its own accord: the wrapper forwards the proxy variables and CONTAINERS_CONF_OVERRIDE,
+# so the suite's caller environment reaches Podman as a host caller's would (its environment probe
+# has a positive control).
+council_sandbox() {
+  local img rt
+  img=${DDF_COUNCIL_GATE_IMAGE:-$(sed -n 's/.* -t \(localhost\/ddf-council-gate:[^ ]*\) .*/\1/p' review-policy/sandbox/Containerfile)}
+  if [ -n "${DDF_COUNCIL_PODMAN:-}" ]; then rt=$DDF_COUNCIL_PODMAN
+  elif command -v podman >/dev/null; then rt=podman
+  elif command -v flatpak-spawn >/dev/null && flatpak-spawn --host podman --version >/dev/null 2>&1 </dev/null; then
+    rt="$scratch/podman-host"
+    cat >"$rt" <<'SH'
+#!/bin/sh
+set -- podman "$@"
+for v in HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY FTP_PROXY http_proxy https_proxy no_proxy all_proxy ftp_proxy CONTAINERS_CONF_OVERRIDE; do
+  if printenv "$v" >/dev/null; then set -- "--env=$v=$(printenv "$v")" "$@"; fi
+done
+exec flatpak-spawn --host "$@"
+SH
+    chmod 700 "$rt"
+  else
+    echo "skipped: no podman here; the council's real-sandbox suite did not run"; return 0
+  fi
+  $rt image exists "$img" </dev/null || { echo "skipped: gate image $img is not present (podman build, review-policy/sandbox/Containerfile); the council's real-sandbox suite did not run"; return 0; }
+  for f in "$HOME/.codex/auth.json" "$HOME/.claude/.credentials.json"; do
+    [ -r "$f" ] || { echo "skipped: $f is not readable, so the credential probes would be vacuous; the council's real-sandbox suite did not run"; return 0; }
+  done
+  local out
+  out=$(DDF_COUNCIL_SANDBOX_IT=1 DDF_COUNCIL_PODMAN="$rt" DDF_COUNCIL_GATE_IMAGE="$img" cargo test --locked \
+    -p deep-diff-forge-cli --test council_sandbox -- --ignored --exact real_sandbox_refuses_planted_breaches 2>&1)
+  local rc=$?
+  printf '%s\n' "$out" | grep -E '^(PROBE |test |test result)'
+  [ $rc -eq 0 ] && printf '%s\n' "$out" | grep -q '^test result: ok. 1 passed; 0 failed' || { printf '%s\n' "$out" | tail -40; return 1; }
+  echo "council sandbox on $($rt --version </dev/null), image $($rt image inspect --format '{{.Id}}' "$img" </dev/null | cut -c1-12)"
+}
 echo "gate on $(git rev-parse HEAD 2>/dev/null || echo unknown)$(git status --porcelain 2>/dev/null | grep -q . && echo ' (uncommitted changes)')"
 step "gitleaks (pinned release, checksum-verified)" "$gitleaks" git --no-banner --redact --exit-code 1 .
 step "check on Rust 1.88" cargo +1.88.0 check --workspace --all-targets --locked
@@ -89,6 +128,7 @@ if [ "${TMPDIR+set}" = set ]; then gate_tmpdir=$TMPDIR; else gate_tmpdir=; fi
 export TMPDIR="$long_tmp"
 step "test" scripts/test_step.sh
 if [ -n "$gate_tmpdir" ]; then export TMPDIR="$gate_tmpdir"; else unset TMPDIR; fi
+step "council sandbox planted breaches (real Podman)" council_sandbox
 step "docs" env RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --workspace --no-deps --locked
 for c in --self-test doctor claude-code-contract chain-contract cluster-contract loom-contract; do
   step "contracts :: $c" cargo run -q --locked -p deep-diff-forge-cli -- "$c"
