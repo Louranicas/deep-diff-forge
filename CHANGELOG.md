@@ -723,37 +723,64 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   100,000 records, and the writer checked only the 64 MiB size: record 100,001 was written,
   `learn record` said "recorded", and from then on `learn status` (and the cockpit's learning
   panel) failed for the whole store. Two writers at once could also pass the size budget
-  (measured on 0.11.1: two of eight writers 300 bytes under it appended). The writer now takes an
-  exclusive `flock` of the store, reads its lines through the readers' own scan, and appends only
-  when the store then stays within both budgets; otherwise it writes nothing
+  (measured on 0.11.1: two of eight writers 300 bytes under it appended), and a store whose last
+  line had no final newline and was exactly 1 MiB was made unreadable by the newline put after it.
+  The writer now takes an exclusive `flock` of the store, checks that the store's path still
+  names the file it locked, counts the store's lines as its readers count them (their lengths,
+  the size, UTF-8 and the number of records), and appends only when the store then stays within
+  every budget; otherwise it writes nothing. This holds between writers of this release on a
+  filesystem that enforces their locks
   (`an_append_at_the_record_budget_is_refused_and_writes_nothing`,
   `writers_at_once_at_the_record_budget_never_pass_it`,
   `writers_at_once_near_the_size_budget_never_pass_it`,
+  `an_unterminated_last_line_at_the_per_record_budget_takes_no_append`,
   `learn_record_at_the_record_budget_is_refused_by_name_and_writes_nothing`).
+- **A store replaced while `learn record` waits takes no record.** A copy renamed over the store
+  while a writer waited for the lock (an editor's save) got the record in the unlinked file, and
+  "recorded" was said; the writer now refuses
+  (`learn_record_refuses_a_store_replaced_while_it_waits`).
 - **`learn` shows a refused receipt's and a stored line's error safely** (register KI-280,
   READ-B-5). The parser's words quote the input (`unknown variant` with the input's text), and
   `learn record --stdin` and `learn status` printed them with the input's escape sequences,
   bells, carriage returns and bidi controls raw and whole. They now pass through
-  `display_safe_bounded`: every such character shown as an escape, at most 1,024 rendered bytes,
-  the cut between whole escapes and the rest counted (`... [N bytes omitted]`). The store's place
-  on `learn status`'s `store:` line passes through `display_safe`; `--json` is unchanged
-  (`a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes`,
+  `display_safe_bounded_ends`: every such character shown as an escape, up to 1,024 rendered
+  bytes of the quoted error text (about its first and its last 512), with the count of bytes left
+  out between them when it is cut, so the parser's "expected …" stays. The store's place on
+  `learn status`'s `store:` line passes through `display_safe`, without that cap; `--json` is
+  unchanged (`a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes`,
   `a_stored_line_reaches_the_terminal_safe_and_cut`,
   `the_store_s_place_is_shown_safe_and_kept_exact_in_json`).
-- **Changed behaviour.** `learn record` on a store of 100,000 records exits 3 with "error: could
-  not record receipt: the learning store "PATH" holds 100000 receipts, its record budget: one
-  more would make it unreadable; nothing was recorded. Deep-Diff-Forge never trims it: move the
-  file aside to start an empty store, or delete lines from it yourself." where 0.11.1 wrote and
-  exited 0. On a store over the budget (one 0.11.1 wrote) `learn status` and `learn record` exit 3
-  with "the learning store "PATH" holds more than 100000 receipts, its record budget, and cannot
-  be read" and the same remedy, where 0.11.1's `learn status` said "io error: receipt store
-  exceeds the record-count budget" and its `learn record` appended. `learn record` on a store its
-  reader refuses for a line over 1 MiB or for invalid UTF-8 now refuses (exit 3) instead of
-  appending to it. A writer that waits more than 10 s for another writer's lock refuses (exit 3).
-  A refused receipt's and a stored line's error words are shown with `\x1b`, `\x07`, `\x0d`,
-  `\u{202e}` and the like for the characters a terminal would act on, and cut after 1,024
-  rendered bytes; a `store:` path holding such a character is shown the same way. Nothing removes
-  records from a store: it is its user's data.
+- **Changed behaviour.** Every refusal of the store's budgets exits 3 with a sentence that names
+  the file, the cause and what to do (`every_budget_refusal_names_the_file_the_cause_and_the_remedy`):
+  - `learn record` on a store of 100,000 records: "error: could not record receipt: the learning
+    store "PATH" holds 100000 receipts, its record budget: one more would make it unreadable;
+    nothing was recorded. Deep-Diff-Forge never trims it: to record more, the store needs fewer
+    than 100000 receipts and room for the record; remove complete receipts from it, or move the
+    file aside to start an empty store." where 0.11.1 wrote and exited 0.
+  - `learn record` with too few bytes left: "… has N bytes left of its 64 MiB size budget and this
+    receipt needs M; nothing was recorded." and the same remedy, where 0.11.1 said "io error:
+    receipt store exceeds the on-disk size budget". A last line without its newline at 1 MiB:
+    "… ends in a line without a final newline that is at the 1 MiB per-record budget …".
+  - On a store over the record budget or over 64 MiB (one 0.11.1 could write), `learn status` and
+    `learn record` exit 3 with "the learning store "PATH" holds more than 100000 receipts, its
+    record budget, and cannot be read …" or "… is larger than its 64 MiB size budget and cannot be
+    read …" and "remove complete receipts until the store is within its budgets (100000 receipts,
+    64 MiB), or move the file aside to start an empty store", where 0.11.1 said "io error: receipt
+    store exceeds the record-count budget" or "… the on-disk size budget" and its `learn record`
+    appended to the first. Both commands name the same first cause where a store crosses two
+    budgets.
+  - `learn record` on a store its readers refuse for a line over 1 MiB or for invalid UTF-8
+    refuses (exit 3) instead of appending to it. On a store replaced while it waited it refuses
+    with "… was replaced or moved while this write waited for its lock; nothing was recorded. Run
+    the command again …". After 10 s of another writer's lock it refuses with "io error: another
+    writer held the receipt store's lock; nothing was appended"; on a filesystem that refuses file
+    locks every `learn record` refuses with "io error: the receipt store's lock (flock) could not
+    be taken: …". All exit 3: a script tells them apart by those first words
+    (`docs/LEARNING_LOOP.md`, exit codes).
+  - A refused receipt's and a stored line's error words are shown with `\x1b`, `\x07`, `\x0d`,
+    `\u{202e}` and the like for the characters a terminal would act on, and cut in the middle past
+    1,024 rendered bytes; a `store:` path holding such a character is shown the same way.
+  - Nothing removes records from a store: it is its user's data.
 
 ## [0.11.1] - 2026-11-30
 

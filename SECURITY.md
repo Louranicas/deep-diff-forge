@@ -551,23 +551,36 @@ path to mount that is not UTF-8 or holds `:` or `,` is refused before the sandbo
   caught (a process of the same user that can replace a parent directory can replace
   the store itself).
 - The store is capped at 64 MiB, individual JSONL records at 1 MiB, and retained
-  records at 100,000. `learn record` holds an exclusive `flock` of the store while it
-  reads the store's lines as every reader does and appends, so no sequence of
-  `learn record` calls, one at a time or together, makes a store its reader accepts
-  unreadable: a receipt that would pass the record or size budget is refused (exit 3)
-  and nothing is written (since 0.11.2; 0.11.1 wrote past the record budget, and two
-  writers at once could pass the size budget;
+  records at 100,000. Since 0.11.2, `learn record` holds an exclusive `flock` of the
+  store, checks that the store's path still names the file it locked, counts the
+  store's lines as its readers count them (each line's length, the size, UTF-8 and the
+  number of records; only the report's loader parses the receipts) and only then
+  appends. So no sequence of `learn record` calls of this release, one at a time or
+  together on a filesystem that enforces their locks, makes a store its readers accept
+  unreadable: a receipt that would pass the record budget, the size budget, or take an
+  unterminated last line past the per-record budget is refused (exit 3) and nothing is
+  written (0.11.1 wrote past the record budget, two writers at once could pass the size
+  budget, and a last line of exactly 1 MiB with no newline was made unreadable;
   `an_append_at_the_record_budget_is_refused_and_writes_nothing`,
   `writers_at_once_at_the_record_budget_never_pass_it`,
-  `writers_at_once_near_the_size_budget_never_pass_it`). The lock is advisory: a
-  program that writes the file itself is not held by it. A store already over a budget
-  is refused by every reader and by `learn record`, whose sentence names the file;
-  nothing trims or rotates it
-  (`a_store_over_the_record_budget_names_its_file_and_what_to_do`).
-- `learn` shows the words of an error that quotes a refused receipt or a stored line
-  through `display_safe_bounded`, at most 1,024 rendered bytes and never parting an
-  escape, and the store's place through `display_safe` (since 0.11.2; 0.11.1 printed
-  them raw and whole;
+  `writers_at_once_near_the_size_budget_never_pass_it`,
+  `an_unterminated_last_line_at_the_per_record_budget_takes_no_append`). A store
+  replaced while a writer waits for the lock takes no record (the writer refuses;
+  `learn_record_refuses_a_store_replaced_while_it_waits`). The lock is advisory: a
+  program that writes the file without it, a writer of 0.11.1 or earlier, and a
+  replacement between the writer's check and its append are not held by it; on a
+  filesystem that refuses file locks `learn record` refuses. A store already over a
+  budget is refused by every reader and by `learn record`, whose sentence names the
+  file, the budget and what to do; nothing trims or rotates it
+  (`every_budget_refusal_names_the_file_the_cause_and_the_remedy`). A store that was
+  already unreadable for its content (a line that is not a receipt) takes an append and
+  stays as unreadable as it was.
+- Since 0.11.2, `learn` shows the words of an error that quotes a refused receipt or a
+  stored line through `display_safe_bounded_ends`: up to 1,024 rendered bytes of the
+  quoted error text (about its first and its last 512), with the count of bytes left out
+  between them when it is cut, never parting an escape. The human `store:` line of
+  `learn status` passes through `display_safe`, without that cap (0.11.1 printed them
+  raw and whole;
   `a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes`,
   `a_stored_line_reaches_the_terminal_safe_and_cut`).
 - File identifiers must be redacted lowercase hexadecimal values; language and

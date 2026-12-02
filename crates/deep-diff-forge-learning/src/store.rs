@@ -293,7 +293,16 @@ fn lock_exclusive(file: &File) -> Result<(), LearningError> {
                 )
                 .into());
             }
-            Err(errno) => return Err(std::io::Error::from(errno).into()),
+            Err(errno) => {
+                let error = std::io::Error::from(errno);
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "the receipt store's lock (flock) could not be taken: {error}; nothing was appended"
+                    ),
+                )
+                .into());
+            }
         }
     }
 }
