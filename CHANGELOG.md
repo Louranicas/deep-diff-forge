@@ -383,6 +383,100 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that the state directory grows with sessions; and that `agent policy-accept` takes the digest
   from standard input (also an erratum of DDF-2026-012).
 
+### Security (lane CN: the review council's sandbox)
+
+- **The review council's gate containers get only the environment their record lists** (KI-020):
+  Podman passed the caller's proxy variables into every gate container by default (credentials
+  included; a candidate's test printed them into the stored `stdout.log`, measured on Podman 6.2.1
+  with 0.11.1), and an operator's `containers.conf` `env_host` or `env` passed more. Gates now run
+  with `--http-proxy=false --env-host=false --unsetenv-all`, the image's own variables are passed
+  explicitly, and `environment.json`'s `environment` is the container's whole environment, compared
+  with the real container's by `council_sandbox.rs`.
+- **Rootless is judged, not assumed** (KI-021): a gate command refuses, before any job slot, a
+  controller running as root, a Podman reporting `rootless=false`, a Podman whose id mappings are
+  missing, unparseable or do not put container id 0 on the controller's uid and gid, or a probe
+  container whose own `uid_map` and `gid_map` do not lead its ids, through Podman's mappings, to the
+  controller's; `environment.json` records the judged values under `rootless`.
+- **Programs are found in absolute `PATH` entries only** (KI-023): `podman`, `codex`, `claude` and a
+  relative `DDF_COUNCIL_PODMAN` were found through a relative entry such as `.` (a planted
+  `./podman` ran with `PATH=.:…` on 0.11.1).
+- **Reviewers start with an allow-listed environment** (KI-022): the controller's whole
+  environment reached `codex` and `claude` (106 variables in the measurement). Now only the names in
+  `execution.rs` `PROVIDER_ENV` and each provider's own named variables, exact names only (`codex`:
+  `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`, `CODEX_HOME`; `claude`: `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CONFIG_DIR`). By default a reviewer gets the
+  base list and its own provider's named variables: no variable of a calling agent's session and
+  none of the other provider. A name the operator lists in `DDF_COUNCIL_PROVIDER_ENV` is passed to
+  both reviewers, whatever it is; the names passed are recorded, with the CLI's version.
+- **Model text reaches tuicr notes escaped** (KI-024), by `display_safe`, and a report whose text
+  holds a note tag is not exported.
+- **The council's smaller refusals** (KI-086, KI-087, KI-088): the exemption oracle's witness is not
+  read when its container was not proved gone (the refusal said "File exists" and left the slot
+  without a qualification); a run directory whose path holds `:` or `,` is refused at `prepare`
+  (every gate was refused after the vendoring slot was spent); every gate of one run uses one image
+  ID, compared before each gate's slot and by `status`.
+- **The antipatterns gate fails lint waivers above item level** (KI-025): a crate-wide
+  `#![expect(clippy::all, ..)]`, an `#![allow]` that also allows `allow_attributes`, a workspace
+  lint at `allow` and a clippy.toml threshold each passed the clippy gates on 0.11.1. The rule, and
+  what stays with the reviewers, is in `docs/REVIEW_COUNCIL.md`.
+- **The local gate runs the council's planted-breach suite against real Podman** (KI-157), or says
+  on a `skipped:` line why it did not.
+
+### Changed behaviour (review council)
+
+- `council gate` refuses as root, under a rootful Podman, with a relative runtime path, with a gate
+  image whose declared environment holds an entry that is not `NAME=value`, with one of Podman's
+  documented remote selectors (`CONTAINER_HOST` or `CONTAINER_CONNECTION` set, `--remote`, `-r`,
+  `--url`, `--connection` or `-c` in `DDF_COUNCIL_PODMAN`, a program named `podman-remote`; the
+  runtime itself is trusted, and whether its service is local is not established), and when the gate
+  image changed within a run; `prepare` refuses a run
+  path with `:` or `,` and a `DDF_COUNCIL_PROVIDER_ENV` name that is not a variable name.
+- A reviewer configured through any variable outside its default list (for example `AWS_*` for
+  Bedrock, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_ACCESS_TOKEN`, or any other `CODEX_*`, `OPENAI_*`,
+  `ANTHROPIC_*` or `CLAUDE_*` setting) fails until its exact name is listed in
+  `DDF_COUNCIL_PROVIDER_ENV`; `council review` then prints the names the provider ran with and
+  names that variable.
+- `export-tuicr` skips a report whose model text or reported model name holds `[DDF-COUNCIL ` or
+  `[ddf:` (a model name with `[` or `]` is no identity), and notes quote
+  claims and summaries with `> `.
+- The antipatterns gate fails a candidate with a crate- or workspace-level lint waiver in the scanned
+  source forms and the parsed manifest rules, other than the integration-test door
+  `#![expect(clippy::disallowed_methods, reason = ..)]`; it also refuses text that spells such an
+  attribute inside a macro's arguments or a documentation attribute (it reads tokens, not the
+  compiled program), and it checks the workspace's members as the manifests state them (an
+  `exclude`d crate is not checked; a root package is).
+- `prepare` refuses a run directory whose whole resolved path is not UTF-8, parent directories
+  included (0.11.1 accepted it).
+- After a review, each provider is also run once with `--version` under the same environment. The
+  controller attempts a separate version query with a ten-second deadline and records its outcome.
+  A failed query does not invalidate an otherwise qualified review.
+- An exemption-oracle container not proved gone is not read and is refused in words of its own
+  (0.11.1 ended with a generic "File exists").
+- Gate receipts (`environment.json`) carry the judged `rootless` object (with `probe_mounts`) and
+  the image's declared environment (`image_environment`): new fields for schema consumers.
+- `council review`, `gate`, `export-tuicr` and `import-tuicr` re-start the controller without the
+  descriptors it was started with when it holds any (one more process while they run).
+- A gate refuses when the rootless probe container (started from the same arguments as every
+  gate, `--init` and `--image-volume=ignore` included) holds a mount Podman itself does not make,
+  or a host-backed mount at a point where Podman backs none: an operator's `volumes`, `mounts` or
+  `devices` entry, a host `/dev/shm`, `/tmp` or `/sys` where Podman mounts its own, or a mount
+  another Podman release makes (the set is measured on Podman 6.2.1 on Fedora and Podman 5.7.0 on
+  CI's Ubuntu runner; on any other release the two rules still apply). Not refused (KI-307, open):
+  a configuration's `volumes` entry at one of Podman's six own file points (`/etc/passwd`,
+  `/etc/group`, `/etc/hostname`, `/etc/hosts`, `/run/.containerenv`, `/run/secrets`) whose
+  source path ends as Podman's own does (`…/userdata/<name>`). On a mount-list refusal the CLI
+  prints up to ten mount entries, one per line, then "and N more" if needed, followed by the
+  error and where to look. The init program is recorded, not verified. The configuration can
+  change in the seconds between the probe and the gate.
+- A model label holding `[` or `]` is no longer an identity: `export-tuicr` writes `unknown` as
+  the note's model and author (0.11.1 wrote the label).
+- The antipatterns gate also fails a nested `.clippy.toml` or `clippy.toml` even when it holds only
+  comments, and a Rust source that is not UTF-8 (0.11.1 passed both); a member listed as `.`
+  is the root package (0.11.1's checker crashed). An exclusion resolving outside the snapshot now
+  fails the checker, even when it excludes no declared member. Remove it or name an in-snapshot
+  path.
+- A controller ended by a signal after re-starting itself makes the command exit 128 plus that
+  signal; `DDF_COUNCIL_RESTARTED_BY` set in the caller's environment is refused ("unset it").
 ### The review cockpit tells what the other surfaces tell (lane TUI)
 
 - **`deep-diff-forge-agent`, `grounding_of`: A note is classified as grounded when its recorded
@@ -511,10 +605,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   daemon's peak memory by 659 MiB); a disconnect does not end a request's work; the retained
   sessions' cap does not count a binary patch's body; sessions are shared by every client of
   the account (measured on this release's code).
-- **The council's sandbox is not said to be rootless** (register KI-112; lane CN of a later
-  release measures and records it): whether Podman runs rootless, and whether the gates' IDs are
-  root's, is the operator's setup and not checked, and Podman's default `--http-proxy=true`
-  passes the host's proxy variables into each gate container.
+- **The council's sandbox is not said to be rootless unchecked** (register KI-112): the
+  documents stated it as a fact while it was the operator's setup; lane CN of this release
+  measures it and refuses otherwise, and keeps the host's proxy variables out of the gate
+  containers (below, "Security (lane CN …)").
 - **"A repository's own filters never run" is narrowed** (register KI-111): the Git call
   disables the repository-defined driver names found during its listing; a driver not covered
   by the listing may run if subsequently selected (threat table, L3a and L6f).
