@@ -12,6 +12,9 @@ pub fn map_key(key: KeyEvent) -> AppEvent {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Char('q') => AppEvent::Quit,
+        // Raw mode turns Ctrl-C into a key, not SIGINT: it quits as `q` does (lane TUI, TUI-08;
+        // before 0.11.2 it did nothing).
+        KeyCode::Char('c') if ctrl => AppEvent::Quit,
         KeyCode::Esc => AppEvent::Cancel,
         KeyCode::Enter => AppEvent::Select,
         KeyCode::Char(':') => AppEvent::OpenPalette,
@@ -188,6 +191,13 @@ mod tests {
         assert_eq!(map_key(key(KeyCode::Left)), AppEvent::FocusSidebar);
         assert_eq!(map_key(key(KeyCode::Char('l'))), AppEvent::FocusDiff);
         assert_eq!(map_key(key(KeyCode::Right)), AppEvent::FocusDiff);
+    }
+
+    /// Lane TUI, TUI-08: raw mode delivers Ctrl-C as a key; it quits (before 0.11.2: ignored).
+    #[test]
+    fn ctrl_c_quits() {
+        assert_eq!(map_key(ctrl('c')), AppEvent::Quit);
+        assert_eq!(map_key(key(KeyCode::Char('c'))), AppEvent::None);
     }
 
     #[test]

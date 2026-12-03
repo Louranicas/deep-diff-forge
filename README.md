@@ -29,7 +29,7 @@ to people, scripts and agents:
 Underneath sits one rule. The apply-able patch is truth, and nothing may rewrite it.
 
 <p align="center">
-  <img src="assets/terminal-session.svg" alt="A terminal session: deep-diff-forge ranks the eleven files of a real change by review risk, prints the sealed JSON review with its input SHA-256, refuses empty input with exit code 7, and explains exit code 7" width="100%">
+  <img src="assets/terminal-session.svg" alt="A terminal session: deep-diff-forge ranks the eleven files of a real change by review risk, prints the sealed JSON review with its input SHA-256, refuses empty input with exit code 4, and with exit code 7 under --require-files, and explains exit code 7" width="100%">
   <br>
   <sub>Real output, not a mock-up: <code>scripts/docs/render_terminal_svg.py</code> runs the binary on the crate changes of PR #23 and draws what it prints.</sub>
 </p>
@@ -37,7 +37,7 @@ Underneath sits one rule. The apply-able patch is truth, and nothing may rewrite
 <p align="center">
   <img src="assets/review-cockpit.png" alt="The review cockpit: a risk-ranked file sidebar, a side-by-side syntax-highlighted diff, and the top menu bar" width="100%">
   <br>
-  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with engine notes, and the menu bar. <code>git diff | deep-diff-forge review</code></sub>
+  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with the engine's grounded notes, and the menu bar (from an earlier build: the picture predates this release's note titles, source · word · file, and labels, and its status line says <code>v viewed</code> where it now says <code>v reviewed</code>). <code>git diff | deep-diff-forge review --side</code></sub>
 </p>
 
 ---
@@ -176,11 +176,13 @@ refuses each whole.
    `diff.diagnostics`, MCP's `review_patch`, `rank_patch` and `diagnose_patch`, and the SDKs.
    - `--jsonl` streams through the pipeline crate under the same parser and contracts, but
      unsealed.
-   - The cockpit, `diff.plan` and `session.open` use the same strict parser without a seal.
+   - The cockpit decodes and parses the bytes as this door does, without a seal; `diff.plan`
+     and `session.open` use the same strict parser without a seal.
    - Git runs with a fixed argv, and paths, modes and blob IDs come from NUL-delimited
      records.
-2. **One model.** `deep-diff-forge-core` holds files, hunks, line anchors, the seal and the tool
-   identity. It has no I/O and no parsing.
+2. **One model.** `deep-diff-forge-core` holds files, hunks, line anchors, the seal, the tool
+   identity and the exit-code registry. It parses no patch; its one door to the outside is
+   `process::run_bounded`, which runs a child a caller built under a deadline and an output cap.
 3. **Enrichment reads, never writes.** Projection, the risk graph, cluster lanes, tree-sitter
    syntax, agent notes and the learning loop each read the model.
 4. **Every surface tells the same truth.** For the same bytes, `--stdin-patch --json`, the
@@ -207,8 +209,10 @@ sha256sum -c deep-diff-forge-v0.11.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 
 Check all the downloaded files from a clone with
 `scripts/release_local.sh verify v0.11.1 <dir> .github/release_allowed_signers`: the tag's signature, every checksum and
-its signature, and a rebuild that must give the same binary
-([local release](docs/RELEASE_AND_PUBLICATION.md#local-release-from-084)).
+its signature, and a rebuild that must give the same binary. The clone needs a remote named `gitlab` with its
+`main` and the tag fetched (the tool fetches nothing and stops without them), the Rust toolchain
+`scripts/ci_local.sh` pins (1.99.1) and one `cargo fetch --locked`; the rebuild matches only at the
+build's `CARGO_HOME` path ([local release](docs/RELEASE_AND_PUBLICATION.md#local-release-from-084), "Verify").
 
 **From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags): `cargo install deep-diff-forge-cli --locked`
 builds the same CLI from the fourteen published crates.
@@ -263,12 +267,15 @@ git diff | deep-diff-forge review                       # the interactive cockpi
 git diff | deep-diff-forge --stdin-patch --rank         # what to look at first, and why
 git diff | deep-diff-forge --stdin-patch --diagnostics  # located labels and repairs (diagnostics.v0)
 deep-diff-forge --git-staged --rank                     # the same, without the pipe
-deep-diff-forge --git-range main..HEAD --json           # a sealed review document
+deep-diff-forge --git-range "$(git merge-base main HEAD)"..HEAD --json   # a sealed review of the branch
 git diff | deep-diff-forge --stdin-patch --layout side-by-side
 deep-diff-forge semantic src/lib.rs                     # tree-sitter symbols
 deep-diff-forge structural old.rs new.rs                # reformat-aware diff
 deep-diff-forge explain 4                               # what an exit code means
 ```
+
+`--git-range A..B` compares the two trees, so `main..HEAD` on a branch that `main` has moved past
+also shows `main`'s newer changes, reversed; from the merge base it shows only the branch's own.
 
 ### For agents: look before you read
 
@@ -334,7 +341,7 @@ moved from this page. The release archive ships this README alone: read them in 
 | [Verified agent findings](docs/reference/verified-agent-findings.md#verified-agent-findings) | Agent findings, one JSON object per line, checked against patch truth before anyone reads them. |
 | [Benchmarks and evaluation](docs/reference/evaluation.md#benchmarks-and-evaluation) | `bench`, which times the hot paths on generated inputs, and `eval`, which scores the engine against the labelled corpus in `fixtures/eval`. |
 | [Risk ranking](docs/reference/risk-ranking.md#risk-ranking) | The one deterministic, additive score per file that `--rank`, `--cluster`, the cockpit and `rank_patch` share, with its signal tables. |
-| [Architecture](docs/reference/architecture-overview.md#architecture) | The 14 published crates (plus test-only `testkit`) with one-way dependencies; `core` is pure vocabulary. |
+| [Architecture](docs/reference/architecture-overview.md#architecture) | The 14 published crates (plus test-only `testkit`) with one-way dependencies; `core` is the vocabulary plus one bounded child-process door. |
 | [Quality gates](docs/reference/quality-gates.md#quality-gates) · [Review council and evidence gates](docs/reference/quality-gates.md#review-council-and-evidence-gates) | The required checks up to 0.8.3 and the local gate a release commit passes from 0.8.4; a map of the review council (`docs/REVIEW_COUNCIL.md` has the full design). |
 
 ---

@@ -4,7 +4,9 @@
 //! A dual-era MCP server (specification 2026-07-28, with the 2025-11-25 `initialize` handshake for
 //! legacy clients) whose tools are the daemon's own methods, so an MCP client gets exactly what the
 //! CLI and the daemon give: `review_patch` is `diff.compute`, `rank_patch` is `diff.rank`. Every
-//! tool is read-only; nothing it does writes a file, a store or a session.
+//! tool is read-only: nothing it does writes a file, a store or a session, except that the Git
+//! that `review_change` runs for a working-tree read can refresh the timestamp cache of the
+//! repository's index, as a plain `git diff` does (SECURITY.md, "Repository reads are opt-in").
 //!
 //! Framing is the stdio binding's: one JSON-RPC message per line, nothing else on stdout. A line
 //! longer than [`LINE_CAP`] is refused and skipped, so input can never grow memory past the cap.
@@ -77,6 +79,23 @@ impl Server {
 
     /// Answer one line: `Some(response)` for a request, `None` for a notification.
     pub fn handle_line(&mut self, line: &str) -> Option<Value> {
+        // Before the parse, as the daemon does: a line of tiny values parses into many times its
+        // length (lane DS, DS-2: a 64 MiB line of `[0,0,…]` took this server to 1.1 GB).
+        if let Err(dense) = deep_diff_forge_daemon::json_bound::check(line) {
+            // Only a line proved to be a notification gets no answer, as before the lane; every
+            // other line is answered, with its own id when a linear read finds a valid one and
+            // null otherwise (lane DS, round 2; closing, DS-A8: an escaped `id` key, a batch or a
+            // byte-order mark went unanswered when "no id found" was taken for a notification).
+            use deep_diff_forge_daemon::json_bound::{
+                TopLevelId, proves_notification, top_level_id,
+            };
+            let id = match top_level_id(line.as_bytes()) {
+                TopLevelId::Absent if proves_notification(line.as_bytes()) => return None,
+                TopLevelId::Echo(id) if id.is_string() || id.is_i64() || id.is_u64() => id,
+                TopLevelId::Absent | TopLevelId::Echo(_) | TopLevelId::Unreadable => Value::Null,
+            };
+            return Some(error(&id, INVALID_REQUEST, &dense.to_string(), None));
+        }
         let mut message: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(e) => {
@@ -96,11 +115,12 @@ impl Server {
                 None,
             ));
         };
-        let method = object
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let id = object.get("id").cloned();
+        // Moved out, not cloned (lane DS): a method or id string can be most of the line.
+        let method = match object.remove("method") {
+            Some(Value::String(method)) => Some(method),
+            _ => None,
+        };
+        let id = object.remove("id");
         let valid_id = id
             .as_ref()
             .filter(|id| id.is_string() || id.is_i64() || id.is_u64());
@@ -119,10 +139,11 @@ impl Server {
                     })
                 });
         }
-        let Some(id) = valid_id.cloned() else {
+        let had_id = id.is_some();
+        let Some(id) = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64()) else {
             // A notification (or a malformed id): never answered. `notifications/initialized`
             // and `notifications/cancelled` need no action from a synchronous server.
-            return (id.is_some() && method.is_some()).then(|| {
+            return (had_id && method.is_some()).then(|| {
                 error(
                     &Value::Null,
                     INVALID_REQUEST,
@@ -222,7 +243,17 @@ fn era_of(params: &Value, legacy: Option<&str>) -> Result<Era, Reject> {
             }
         }
         Some(requested) => {
-            let requested = requested.clone();
+            // Repeated as the other echoes are (MCP security assessment of 2026-12-01, F3: it came
+            // back whole, 1 MiB in, 1 MiB out): a string bounded with its hidden characters shown
+            // as escapes, anything else named by its JSON type.
+            let requested = match requested {
+                Value::String(text) => deep_diff_forge_core::display_safe_bounded(text, ECHO_BYTES),
+                Value::Null => "(a JSON null)".to_owned(),
+                Value::Bool(_) => "(a JSON boolean)".to_owned(),
+                Value::Number(_) => "(a JSON number)".to_owned(),
+                Value::Array(_) => "(a JSON array)".to_owned(),
+                Value::Object(_) => "(a JSON object)".to_owned(),
+            };
             Err(Box::new(move |id: &Value| {
                 let mut supported = vec![MODERN];
                 supported.extend(LEGACY);
@@ -1284,6 +1315,128 @@ mod tests {
         json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()
     }
 
+    /// Lane DS, DS-2: a line whose JSON the daemon's scan bounds over its limit is refused before
+    /// it is parsed (`-32600`, the daemon's words), and a patch-sized request of the same length is
+    /// not. Before, a 64 MiB line of `[0,0,…]` was parsed whole (1.1 GB measured). The id and the
+    /// method are moved out of the message, not copied: a request still gets its own id back.
+    #[test]
+    fn a_line_too_dense_to_parse_is_refused_unparsed() {
+        let mut server = Server::default();
+        let zeros = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{{"x":[{}]}}}}"#,
+            vec!["0"; 1_100_000].join(",")
+        );
+        let refused = server.handle_line(&zeros).unwrap();
+        assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
+        assert_eq!(
+            refused["id"], 7,
+            "the request's own id (round 2): {refused}"
+        );
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("send fewer values"),
+            "{refused}"
+        );
+        let padded = modern("ping", &json!({"pad": "p".repeat(2_200_000)}));
+        let answered = server.handle_line(&padded).unwrap();
+        assert_eq!(answered["id"], 1, "{answered}");
+        assert!(answered["error"].is_null(), "{answered}");
+        let string_id = r#"{"jsonrpc":"2.0","id":"x-1","method":"no/such"}"#;
+        assert_eq!(server.handle_line(string_id).unwrap()["id"], "x-1");
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none(),
+            "a notification is not answered"
+        );
+        assert_eq!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#)
+                .unwrap()["error"]["code"],
+            INVALID_REQUEST
+        );
+    }
+
+    /// Lane DS, round 2 (DS-A8, DS-CL-L2): in a stream of requests the dense one is answered with
+    /// its own id, so the answers match by id in order, and a dense notification gets no answer,
+    /// as before the lane; the next request is answered.
+    #[test]
+    fn a_dense_request_keeps_its_id_and_a_dense_notification_gets_no_answer() {
+        let mut server = Server::default();
+        let zeros = vec!["0"; 1_100_000].join(",");
+        let lines = [
+            modern("ping", &json!({})),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"dense","method":"tools/list","params":{{"x":[{zeros}]}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"x":[{zeros}]}}}}"#
+            ),
+            modern("tools/list", &json!({})),
+        ];
+        let answers: Vec<Value> = lines
+            .iter()
+            .filter_map(|line| server.handle_line(line))
+            .collect();
+        let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
+        assert_eq!(ids, [&json!(1), &json!("dense"), &json!(1)], "{answers:?}");
+        assert_eq!(answers[1]["error"]["code"], INVALID_REQUEST);
+        assert!(answers[2]["error"].is_null(), "{}", answers[2]);
+    }
+
+    /// Closing (DS-A8, DS-CL-R2-M1): a stream of dense lines on MCP, each between small requests,
+    /// gets one answer for every line but the true notification, in order: the literal `id` key
+    /// echoed; the key spelled `"\u0069d"`, a string id with an escaped quote, a byte-order mark
+    /// and a batch each answered with a null id; the notification not answered. In round 2 the
+    /// escaped key, the byte-order mark and the batch went unanswered.
+    #[test]
+    fn every_dense_line_but_a_proved_notification_is_answered_in_order() {
+        let mut server = Server::default();
+        let zeros = vec!["0"; 1_100_000].join(",");
+        // The braces are made, not written: the contract scan counts braces in the source to find
+        // where this test module ends.
+        let (open, close) = (char::from(0x7b), char::from(0x7d));
+        let dense = |members: &str| {
+            format!(
+                r#"{open}{members}"method":"tools/list","params":{open}"x":[{zeros}]{close}{close}"#
+            )
+        };
+        let lines = [
+            modern("ping", &json!({})),
+            dense(r#""jsonrpc":"2.0","id":"literal","#),
+            dense(r#""jsonrpc":"2.0","\u0069d":"escaped key","#),
+            dense(r#""jsonrpc":"2.0","id":"a\"b","#),
+            format!("\u{feff}{}", dense(r#""jsonrpc":"2.0","id":"bom","#)),
+            format!("[{}]", dense(r#""jsonrpc":"2.0","id":"batch","#)),
+            dense(r#""jsonrpc":"2.0","#).replace("tools/list", "notifications/cancelled"),
+            modern("tools/list", &json!({})),
+        ];
+        let answers: Vec<Value> = lines
+            .iter()
+            .filter_map(|line| server.handle_line(line))
+            .collect();
+        let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
+        assert_eq!(
+            ids,
+            [
+                &json!(1),
+                &json!("literal"),
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &json!(1)
+            ],
+            "{answers:?}"
+        );
+        for refused in &answers[1..6] {
+            assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
+        }
+        assert!(answers[6]["error"].is_null(), "{}", answers[6]);
+    }
+
     /// Run `f` on a thread and fail if it does not finish in `seconds`: a reading loop that never
     /// ends is a failure here, not a hung test.
     fn within<T: Send + 'static>(seconds: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -1551,6 +1704,33 @@ mod tests {
         );
         assert_eq!(v["error"]["data"]["supported"][0], MODERN);
         assert_eq!(v["error"]["data"]["requested"], "1900-01-01");
+        // (MCP security assessment of 2026-12-01, F3) a long version comes back bounded, its
+        // hidden characters as escapes; a value that is not a string is named by its JSON type
+        let long = format!("\u{202e}{}", "9".repeat(1 << 20));
+        for (sent, back) in [
+            (json!(long), None),
+            (json!(19_000_101), Some("(a JSON number)")),
+            (json!(["2025-06-18"]), Some("(a JSON array)")),
+            (json!({"v": "x"}), Some("(a JSON object)")),
+            (json!(null), Some("(a JSON null)")),
+            (json!(true), Some("(a JSON boolean)")),
+        ] {
+            let asked = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {"_meta": {PROTOCOL_VERSION_KEY: sent, CLIENT_CAPABILITIES_KEY: {}}}});
+            let v = server.handle_line(&asked.to_string()).unwrap();
+            assert_eq!(v["error"]["code"], -32022, "{sent:.40}");
+            let requested = v["error"]["data"]["requested"].as_str().unwrap_or_default();
+            match back {
+                Some(back) => assert_eq!(requested, back, "{sent}"),
+                None => assert!(
+                    requested.starts_with("\\u{202e}9")
+                        && requested.ends_with(" bytes omitted]")
+                        && requested.len() <= ECHO_BYTES + 32,
+                    "a long version came back whole: {:.80} ({} bytes)",
+                    requested,
+                    requested.len()
+                ),
+            }
+        }
         let bare = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
         assert_eq!(
             server.handle_line(&bare.to_string()).unwrap()["error"]["code"],
@@ -1825,13 +2005,12 @@ mod tests {
         .unwrap();
         assert_eq!(repo["isError"], true);
         let message = text(&repo);
+        assert!(message.starts_with("repo \\u{202e}"), "{message:.80}");
+        // The repo is cut to `ECHO_BYTES`, and the refusal's words still follow it.
         assert!(
-            message.starts_with("cannot resolve repo \\u{202e}"),
-            "{message:.80}"
-        );
-        // The repo is cut to `ECHO_BYTES`, and Git's reason still follows it.
-        assert!(
-            message.contains("... [299616 bytes omitted]: "),
+            message.ends_with(
+                "... [299616 bytes omitted] does not resolve to a path under the roots this server may read (--allow-repo)"
+            ),
             "{message:.80}"
         );
         assert!(message.len() <= ECHO_BYTES + 256, "{}", message.len());

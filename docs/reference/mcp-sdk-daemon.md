@@ -13,12 +13,23 @@ tools over stdio, one JSON-RPC message per line.
 | `review_outline` | **Start here.** `deep-diff-forge.review-outline.v0` for `patch`: files in review-risk order with their hunks' addresses, ranges, `@@` headings and counts, no line text. Fits `max_bytes`; `cursor` continues |
 | `review_hunks` | `deep-diff-forge.review-hunks.v0`: chosen hunks verbatim, by `addresses` or `paths` (or all). Fits `max_bytes`; `cursor` continues |
 | `diagnose_patch` | One page of the [`deep-diff-forge.diagnostics.v0`](diagnostics.md) document `--stdin-patch --diagnostics --json` prints for `patch`: every label of the ranking, located, with the ids of its repairs. `max_bytes` (12,364 to 33,554,432, default 32,768) counts the tool result as the server writes it on the line, both copies; for a modern client the line adds 144 bytes, the server's version, the id as written and a line feed (the JSON-RPC envelope, `_meta` and `resultType`), for a legacy client fewer; 12,364 is three pages at the pager's floor of 4,096 (escaping at most doubles the text copy) and the 76 bytes around them. `cursor` continues; `page.document_sha256` is the SHA-256 of the whole document's bytes ([In MCP and the SDKs](diagnostics.md#in-mcp-and-the-sdks)) |
-| `review_change` | The outline, hunks or diagnostics (`view`: `outline`, `hunks`, `diagnostics`) of a change read straight from Git (`selection`: `staged`, `working_tree`, `range`), with an `acquisition` member that lists any `omitted_untracked` directories (a nested repository is not captured). Only for repositories the server was started with `--allow-repo`; Git is stopped after 30 s |
+| `review_change` | The outline, hunks or diagnostics (`view`: `outline`, `hunks`, `diagnostics`) of a change read straight from Git (`selection`: `staged`, `working_tree`, `range`), with an `acquisition` member that lists any `omitted_untracked` directories (a nested repository is not captured; an untracked link to a directory is refused, with words). Only for repositories the server was started with `--allow-repo`; Git is stopped after 30 s. The daemon's and `rpc`'s `review.change` takes `review` and `rank` instead of `diagnostics` (it answers `diagnostics` with error `-32602`), so the views of a Git change differ by surface; no document records a reason ([API and IPC](../API_AND_IPC.md)) |
 | `explain_exit_code` | One exit code's family, name, meaning and next action |
 | `verify_findings` | `deep-diff-forge.findings.v0`: each agent finding in `findings` checked against `patch` (address, line, path, freshness, size, duplicates) and accepted with its anchor normalised, or refused with a reason; `claim_verified` is always `false` |
 | `exit_code_registry` | Every documented exit code |
 
-Every tool is annotated `readOnlyHint: true`, and none writes anything. Every tool declares an
+Every tool is annotated `readOnlyHint: true`. DDF does not stage content or update refs during
+acquisition. Git can refresh cached stat data for a `working_tree` read of `review_change`
+(the index, when a tracked file's time changed and its content did not, as a plain `git diff`
+does; a Git command of the user's at the same instant can fail on `index.lock`). With a split
+index, staged reads and untracked listings can also update the shared index file's
+modification time, and a refresh then also writes `sharedindex.*` files. The server checks a
+repository once, before Git reads it (where it lies, and which filters its configuration
+defines): a process that can write under an allowed root while a call runs can have a filter
+written into the configuration after that run, or a checked path replaced by a link read (a
+repository outside the roots, named by the path under the root); do not allow a root that a
+process you trust less than the server can write. A file under a root is in scope by its name
+there: an untracked hard link to a file that also has a name outside the roots is read. Every tool declares an
 `outputSchema`. The patch tools' results always carry `schema`, `input_sha256` and `tool`, so an
 agent can check which bytes an answer is about. A full result arrives twice, as
 `structuredContent` and as a text copy, because the MCP specification asks servers to keep the
@@ -65,7 +76,7 @@ not parse, the daemon's words without the patch's text.
 
 **Python:** `sdk/python/deep_diff_forge.py` uses only the standard library, and installs as the
 package `deep-diff-forge` (`python3 -m pip install ./sdk/python`, or from GitHub with
-`"deep-diff-forge @ git+https://github.com/Louranicas/deep-diff-forge@v0.11.0#subdirectory=sdk/python"`;
+`"deep-diff-forge @ git+https://github.com/Louranicas/deep-diff-forge@v0.11.1#subdirectory=sdk/python"`;
 not on PyPI; the package metadata arrived in 0.6.0, so `@v0.5.0` and older tags have no `pyproject.toml` to install). It drives the `deep-diff-forge` binary, which it does not ship. It speaks the
 daemon protocol over two transports with the same calls:
 
@@ -117,12 +128,29 @@ server on an owner-private Unix domain socket.
   socket that nothing answers on. A live daemon is never displaced, and a regular file,
   directory or symlink is never deleted.
 - **Bounded sessions.** Sessions are capped at 64 sessions (LRU) and 128 MiB of total payload.
-- **Bounded connections and work.** At most eight connections are admitted, and their
-  requests run in parallel. The request bytes in flight are capped at 128 MiB, first come,
-  first served, so a heavy request waits rather than multiplying peak memory, and a waiting
-  request is never overtaken.
-- **Bounded I/O.** Each request line has an absolute read deadline, each response write a
-  per-write timeout, and both are held to the line cap. A response over the cap becomes a
+  The payload is the parsed patch a session holds, every field counted (a binary patch's body
+  included, since 0.11.2). Sessions belong to the account, not to a connection: any client reads
+  or closes a session another opened, and 64 successful opens by one client can evict every
+  session other clients hold and have not used since ([`SECURITY.md`, local
+  daemon](../../SECURITY.md#local-daemon)).
+- **Bounded connections and work.** At most eight data connections are admitted (two control
+  slots beyond them answer only the `daemon.*` control methods), and their requests run in parallel. Beyond the reserved slots, only shutdown is eligible for a reply. The worker sets a 250 ms read deadline when it takes a connection from the handoff queue. Either full stage may discard its own oldest connection without a reply. In the 12- and 64-silent-connection tests, the stop received a reply within one second. A client of the daemon's own account can hold
+  every data slot for as long as it keeps sending requests; the control slots still answer
+  daemon.health, daemon.status, daemon.metrics and daemon.shutdown, and beyond them a stop is eligible for a reply. Data requests are screened before full parsing. Reserved and overflow connections first classify a frame of at most 4,096 bytes, including its newline. A data request line is parsed only when its parse estimate is at most 8 times its length
+  plus 16 MiB and at most 256 MiB; a denser line is refused `INVALID_REQUEST` (-32600) with its
+  id when one can be read, and on MCP only a line the scan proves to be a notification (valid JSON, an object whose top-level member names are all written literally, none of them `id`) gets no answer. MCP can return a −32600 error with null ID for a genuine density-refused notification when any top-level member name contains a JSON escape. Earlier versions that stayed silent on that spelling include 0.11.1. On the MCP dense refusal path, identifying a possible notification takes additional linear passes over the frame. The syntax pass builds no JSON value tree and uses temporary heap storage proportional to nesting depth. The check is a skipped-value syntax pass: it accepts some number and escape forms the ordinary reader rejects, and it decides only silence, never acceptance. The request weights in
+  flight are capped at 128 MiB, first come, first served among data requests, a request weighing
+  the larger of its line and its parsed form; a request heavier than the cap runs alone;
+  requests waiting for admission hold their line and parsed form (at most about 1.55 GiB across
+  connections, computed); the four control requests skip the data admission queue. These limits
+  are constants of the build. Disconnecting does not cancel dispatch. On a data connection the daemon
+  sets a 30-second execution deadline before processing the request. Dispatch checks it between
+  stages, so a stage already running can finish later. The admission permit is released when
+  dispatch returns. The connection worker still has to finish handling the response. Control-slot
+  requests have no execution deadline.
+- **Bounded I/O.** Each request line has an absolute read deadline, each response a bound on
+  its write (`RESPONSE_WRITE_LIMIT`, as [`SECURITY.md`](../../SECURITY.md#local-daemon) states
+  it), and both are held to the line cap. A response over the cap becomes a
   `RESOURCE_EXHAUSTED` (8) error for the same id.
 - **One line cap.** A line, request or answer, is at most 80 MiB (83,886,080 bytes,
   `MAX_REQUEST_BYTES`) counting its newline. The daemon and `deep-diff-forge rpc` refuse a

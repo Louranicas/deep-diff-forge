@@ -1022,20 +1022,49 @@ fn review_cmd(opts: &[String]) {
         },
         REVIEW_USAGE,
     );
+    let probe = opts.iter().any(|a| a == "--probe");
+    // The live cockpit draws on standard output. Redirected, it put the terminal in raw mode,
+    // wrote its escape sequences into the file and waited for `q` (lane TUI, TUI-02); now it is
+    // refused as a usage error, as `agent policy-accept` refuses a standard input that is not a
+    // terminal, before any file is opened, stdin is read or any terminal is touched (lane TUI
+    // round 2, row 8: an unreadable `--findings` file was reported first, with exit 3).
+    if !probe && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        eprintln!(
+            "error: review: standard output is not a terminal; the live cockpit needs one (for one frame as text, use review --probe)"
+        );
+        std::process::exit(exit::USAGE);
+    }
     let findings = flag_value(opts, "--findings").map(|path| read_findings_or_exit(&path));
     // An unknown command name or a size that is not a number is refused before stdin is read.
     // Before, the name fell through to `rank` and the size to its default, both with exit 0.
     let command = flag_value(opts, "--cmd").map(|name| palette_index_or_exit(&name));
     let cols = probe_size_or_exit(opts, "--cols", 100).max(40);
     let rows = probe_size_or_exit(opts, "--rows", 30).max(8);
-
-    let input = read_capped_or_exit(std::io::stdin().lock(), "stdin");
-    let files = parse_or_exit(&input);
-    if let Some(path) = deep_diff_forge_tui::duplicate_path(&files) {
+    // A flag that changes nothing in this run is said, not refused: the run is what it was
+    // (lane TUI, TUI-10; before, each was taken in silence).
+    for size in ["--cols", "--rows"] {
+        if !probe && opts.iter().any(|a| a == size) {
+            eprintln!(
+                "note: {size} has no effect without --probe: the live cockpit takes the terminal's size"
+            );
+        }
+    }
+    if command.is_some() && opts.iter().any(|a| a == "--palette") {
         eprintln!(
-            "error: the patch names \"{}\" twice; the cockpit matches content and notes by path and \
+            "note: --palette has no effect with --cmd: the command runs and its panel is shown"
+        );
+    }
+
+    // The patch is read as `--stdin-patch` reads it: the exact bytes, a non-UTF-8 line decoded
+    // per file and marked (anchor C-12). Before 0.11.2 `review` refused such a patch (exit 3).
+    let input = read_capped_bytes_or_exit(std::io::stdin().lock(), "stdin");
+    let files = parse_decoded_or_exit(&deep_diff_forge_patch::decode(&input));
+    if let Some(path) = deep_diff_forge_tui::duplicate_path(&files) {
+        // (the path as every path is quoted: a `"` in it cannot close the quotes, KI-302)
+        eprintln!(
+            "error: the patch names {} twice; the cockpit matches content and notes by path and \
              would show one section for both. Review each patch on its own.",
-            deep_diff_forge_core::display_safe(path)
+            hook::shown_path(path)
         );
         std::process::exit(exit::INVALID_INPUT);
     }
@@ -1048,7 +1077,7 @@ fn review_cmd(opts: &[String]) {
     // become notes, as agent notes that are never grounded.
     if let Some(findings) = findings {
         use deep_diff_forge_agent::findings::{annotations, verify};
-        let seal = deep_diff_forge_core::sha256_hex(input.as_bytes());
+        let seal = deep_diff_forge_core::sha256_hex(&input);
         let verdict = verify(&files, &seal, findings.lines());
         eprintln!(
             "findings: {} accepted, {} refused, {} over the limit (findings verify shows why)",
@@ -1070,7 +1099,7 @@ fn review_cmd(opts: &[String]) {
     } else if opts.iter().any(|a| a == "--palette") {
         app.handle(deep_diff_forge_tui::AppEvent::OpenPalette);
     }
-    if opts.iter().any(|a| a == "--probe") {
+    if probe {
         // Probe size is configurable so callers can render a roomy frame; the
         // floor keeps the layout from degenerating on absurd inputs.
         for line in deep_diff_forge_tui::render_to_lines(&app, cols, rows) {
@@ -2447,10 +2476,12 @@ fn claude_code_contract() {
 deep-diff-forge claude-code-contract v0
 
 GUARANTEES:
-  - stdout is machine-readable for contract commands unless --human is added later.
+  - a contract command takes no arguments and prints the same fixed text on stdout.
   - non-zero exit code means the requested contract failed.
   - patch truth is never replaced by agent annotations.
-  - future JSON/JSONL modes will use stable file, hunk, span, and annotation ids.
+  - the review document (--json, review.v0) gives each hunk an `address` (SHA-256
+    over its path, ranges and body) and a `body_sha256`; the same input gives
+    byte-identical output.
 
 BOOTSTRAP COMMANDS:
   deep-diff-forge --self-test
@@ -2467,12 +2498,18 @@ deep-diff-forge chain-contract v0
 
 GUARANTEES:
   - stdin is read only by --stdin-patch, learn record --stdin, findings verify and
-    review (each takes the patch or receipt there), and rpc and mcp (their protocol).
+    review (each takes the patch or receipt there), rpc and mcp (their protocol),
+    agent hook (the client's event), agent policy-accept (the typed digest, at a
+    terminal or with --yes-from-pipe), and envelope, which hands it to the command
+    it wraps.
   - stdout carries primary records; stderr carries diagnostics and progress.
   - JSON output is one complete document; JSONL output is one event per line.
   - every JSON document names its schema; every JSONL record names its event.
   - a closed stdout pipe (`| head`) exits 0 and the reader keeps what it read;
-    any other write failure exits 3 (io).
+    any other write failure exits 3 (io). Except: a verdict refusal that is
+    pending exits 7 with its reasons in both cases; envelope keeps the wrapped
+    command's exit code when its reader closes the pipe; and the review cockpit
+    exits 6 when its terminal fails.
 
 SHIPPED MODES (each one command; the shell joins them):
   deep-diff-forge --git-working-tree --json

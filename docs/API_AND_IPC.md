@@ -245,7 +245,7 @@ unless `--allow-empty` is passed.
 | `review.outline` | `patch: string, require_files?: boolean, require_hunks?: boolean, max_bytes?: integer, cursor?: string` | `deep-diff-forge.review-outline.v0`: files in review-risk order with their hunks' addresses, ranges, `@@` headings (at most 256 bytes, `section_truncated: true` if cut) and counts, no line text; `max_bytes` 1,024–16,777,216 (default 65,536); `next_cursor` continues | 1 |
 | `review.hunks` | `patch: string, require_files?: boolean, require_hunks?: boolean, addresses?: [string], paths?: [string], max_bytes?: integer, cursor?: string` | `deep-diff-forge.review-hunks.v0`: the chosen hunks verbatim (`addresses` or `paths`, not both, or all), continued at a line (`complete: false` until the hunk's last page); `max_bytes` 1,024–16,777,216 (default 65,536). A path selects every section of that path, an address every hunk with it; a repeated name selects its hunks once in order of first mention; headings capped at 256 bytes (`section_truncated: true`) | 1 |
 | `review.change` | `repo: string, selection: "staged"\|"working_tree"\|"range", range?: "A..B", include_untracked?: boolean, view?: "outline"\|"hunks"\|"review"\|"rank", require_files?: boolean, require_hunks?: boolean, addresses?: [string], paths?: [string], max_bytes?: integer, cursor?: string` | that view (`outline` default) of the change Git returns, sealed over Git's exact bytes, with an `acquisition` member (`repo`, `selection`, `base`, `target`, `include_untracked`, `omitted_untracked`); only under an `--allow-repo` root (canonical path, top level, `git_dir` and `common_dir` all inside allowed roots; `objects/info/alternates` refused); Git stopped after 30 s; Git failure is error 3; non-UTF-8 Git header is error 4 | 1 |
-| `session.open` | `patch: string` | `{session, files}` (up to 64 retained sessions and 128 MiB aggregate payload; LRU evicted) | 0 |
+| `session.open` | `patch: string` | `{session, files}` (up to 64 retained sessions and 128 MiB of accounted session data, the parsed patch payload with a binary patch's body counted: [daemon reference](reference/mcp-sdk-daemon.md); LRU evicted) | 0 |
 | `session.snapshot` | `session: string` | `[ranked file]` (refreshes LRU tick; ranks outside the session lock) | 0 |
 | `session.close` | `session: string` | `{closed}` | 0 |
 | `daemon.metrics` | — | `deep-diff-forge.daemon-metrics.v0`: requests, errors and 24-bucket log₂ latency per method; admission, connection and engine counters since start ([operations](OPERATIONS_AND_DAEMON.md#observability)) | 2 |
@@ -254,6 +254,13 @@ unless `--allow-empty` is passed.
 
 `cache_entries` is always `0`: there is no response cache (`handler.rs`, decision
 D-03).
+
+For a Git change the two surfaces offer different views: the daemon's and `rpc`'s `review.change`
+takes `view` `outline`, `hunks`, `review` or `rank` and refuses `diagnostics` (error `-32602`),
+while MCP's `review_change` takes `outline`, `hunks` or `diagnostics` and refuses `review` and
+`rank`. So the daemon, `rpc` and the SDKs cannot get the diagnostics of a Git change, and MCP cannot
+get its full review or ranking. No document records a reason for the difference; it is stated
+here as it stands.
 
 **Parity:** `diff.compute`, `diff.rank` and `diff.diagnostics` share the parser,
 input seal, renderer and `InputGuards` with the CLI. `agent doctor` verifies
@@ -463,7 +470,10 @@ runs in the foreground; a supervisor owns the process. A client may call
   per line, 30-second cooperative execution deadline, 30-second non-blocking
   response write deadline (`RESPONSE_WRITE_LIMIT`), 8 concurrent data connections
   plus 2 control slots (4 KiB / 5 s read cap), 64 retained sessions (LRU evicted)
-  and a 128 MiB aggregate retained session-payload budget.
+  and 128 MiB of accounted session data (the parsed patch payload, a binary patch's body
+  counted: [daemon reference](reference/mcp-sdk-daemon.md)); a request line is parsed only when
+  its parse estimate is at most 8 times its length plus 16 MiB and at most 256 MiB, and a denser
+  one is refused `INVALID_REQUEST` (-32600).
 
 See [`SECURITY.md`](../SECURITY.md) for the maintained threat model, operational
 requirements and residual risks.
@@ -574,7 +584,9 @@ annotations.
 - **Refusal reasons:** `malformed`, `stale_review`, `unknown_path`,
   `unknown_address`, `line_outside_hunk`, `duplicate` and `too_long`.
 - **Limits.** 10,000 findings per call (`MAX_FINDINGS`; the rest are `over_limit`)
-  and 8 MiB (`MAX_FINDINGS_BYTES`):
+  and 8 MiB (`MAX_FINDINGS_BYTES`); over the daemon, `rpc` and MCP a request whose findings parse
+  into more than 8 times their bytes plus 16 MiB (about 17,000 findings of a few short members) is
+  refused with -32600 before it is read:
   - the CLI exits 4 on an oversized file or non-regular file;
   - the daemon answers `RESOURCE_EXHAUSTED` (8) when the array's JSONL is over 8 MiB.
 - **CLI exits:** 0; 7 with `--require-all` when any finding is refused or over
