@@ -611,7 +611,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   upgrade between two pages, the MCP server keeping no state, so a restart onto a new build, was
   enough). A cursor is a position, not a proof of what was read: an altered position inside the
   listing is served from there; the three fields are 64-bit digest prefixes that detect a cursor
-  used with another patch, selection or engine by accident, not an authenticated token. A cursor is still four dot-separated fields; its second is now
+  used with another patch, selection or engine by accident, not an authenticated token.
+  The engine part is computed on every page, each file's path hashed once for all its hunks: an
+  outline page over 10,000 one-line files took about 30 ms more than on 0.11.1 (135 against
+  106 ms, best of five, beside other lanes' builds; the reviewer measured about 16 ms), and time
+  stays linear in the patch (a 32,768-byte path with 4,000 hunks: 0.07 s an MCP outline page,
+  where hashing the path for each hunk took 2.2 s). A cursor is still four dot-separated fields; its second is now
   `<selection key>-<engine part>`, both 16 hex digits: the engine part is the SHA-256 of the
   scorer's identity (`tool.scorer_sha256` of `rank.v0`, which `diff.diagnostics` cursors bind)
   and of the listing itself (for the outline, file by file its path, score, signals and the

@@ -392,10 +392,12 @@ fn line_counts(hunk: &PatchHunk) -> (usize, usize) {
 }
 
 /// A hunk's header facts, without its lines.
+/// `address` is the hunk's ([`PatchHunk::address`]), computed by the caller with its file's
+/// others.
 fn hunk_head(
-    file: &ReviewFile,
     hunk: &PatchHunk,
     evidence: &[&'static str],
+    address: &str,
 ) -> serde_json::Map<String, Value> {
     let (old_lines, new_lines) = hunk.counts();
     let (additions, deletions) = line_counts(hunk);
@@ -419,7 +421,7 @@ fn hunk_head(
     };
     // An object literal is always an object; the empty map is only the other arm (T-18c).
     let mut map = match json!({
-        "address": hunk.address(&file.path),
+        "address": address,
         "old_start": hunk.old_start,
         "old_lines": old_lines,
         "new_start": hunk.new_start,
@@ -550,13 +552,34 @@ fn outline_listing<'a>(
                 path: &file.path,
                 score: *score,
                 signals,
-                hunks: file
-                    .patch_twin
-                    .hunks
-                    .iter()
-                    .map(|hunk| hunk.address(&file.path))
-                    .collect(),
+                hunks: file_addresses(file),
             }
+        })
+        .collect()
+}
+
+/// The address of every hunk of `file`, in order, its path hashed once for the file
+/// ([`PatchHunk::address_prefix`]): the work is linear in the file's bytes, where an address
+/// computed whole for each hunk hashed the path once a hunk (closing 2, Vesper: 2 s an outline
+/// page for a 32,768-byte path and 4,000 hunks).
+fn file_addresses(file: &ReviewFile) -> Vec<String> {
+    let prefix = PatchHunk::address_prefix(&file.path);
+    file.patch_twin
+        .hunks
+        .iter()
+        .map(|hunk| hunk.address_after(&prefix))
+        .collect()
+}
+
+/// The address of each unit, its file's path hashed once for each file it names.
+fn unit_addresses(files: &[ReviewFile], units: &[(usize, usize)]) -> Vec<String> {
+    let mut prefixes: Vec<Option<deep_diff_forge_core::Sha256>> = vec![None; files.len()];
+    units
+        .iter()
+        .map(|&(f, h)| {
+            let prefix =
+                prefixes[f].get_or_insert_with(|| PatchHunk::address_prefix(&files[f].path));
+            files[f].patch_twin.hunks[h].address_after(prefix)
         })
         .collect()
 }
@@ -603,21 +626,25 @@ fn units_engine<'a>(scorer: &str, addresses: impl IntoIterator<Item = &'a str>) 
 
 /// The binding of an outline: its selection key and its engine part.
 fn outline_binding(files: &[ReviewFile], order: &[(usize, u32, Vec<&'static str>)]) -> Binding {
+    listing_binding(&outline_listing(files, order))
+}
+
+/// The binding of an outline's listing (whose addresses the page then shows).
+fn listing_binding(listing: &[Listed]) -> Binding {
     Binding {
         selection: selection_key("outline", &[]),
-        engine: outline_engine(
-            deep_diff_forge_graph::scorer_sha256(),
-            &outline_listing(files, order),
-        ),
+        engine: outline_engine(deep_diff_forge_graph::scorer_sha256(), listing),
     }
 }
 
 /// The binding of a listing of hunks: its selection key and its engine part.
+#[cfg(test)]
 fn units_binding(files: &[ReviewFile], units: &[(usize, usize)], key: String) -> Binding {
-    let addresses: Vec<String> = units
-        .iter()
-        .map(|&(f, h)| files[f].patch_twin.hunks[h].address(&files[f].path))
-        .collect();
+    addresses_binding(&unit_addresses(files, units), key)
+}
+
+/// The binding of a listing of hunks whose units' addresses are `addresses`.
+fn addresses_binding(addresses: &[String], key: String) -> Binding {
     Binding {
         selection: key,
         engine: units_engine(
@@ -754,7 +781,8 @@ pub fn outline_within(
     let (files, seal) = (review.files(), review.seal());
     let scans = Scans::of(files);
     let order = risk_order(&scans);
-    let binding = outline_binding(files, &order);
+    let listing = outline_listing(files, &order);
+    let binding = listing_binding(&listing);
     let (start_file, start_hunk) = resume(page, bounds.least, seal, &binding, |item| {
         order
             .get(item)
@@ -792,7 +820,11 @@ pub fn outline_within(
         });
         let mut used = size(&entry) + 1;
         for (h, hunk) in file.patch_twin.hunks.iter().enumerate().skip(first) {
-            let head = Value::Object(hunk_head(file, hunk, &scans.labels(*index, hunk)));
+            let head = Value::Object(hunk_head(
+                hunk,
+                &scans.labels(*index, hunk),
+                &listing[position].hunks[h],
+            ));
             let cost = size(&head) + 1;
             // A page always makes progress: its first hunk is listed even when it is over.
             let first_on_page = entries.is_empty() && h == first;
@@ -874,7 +906,8 @@ fn hunks_with(
 ) -> Result<Value, ViewError> {
     let (files, seal) = (review.files(), review.seal());
     let (units, key) = select(scans, selection)?;
-    let binding = units_binding(files, &units, key);
+    let addresses = unit_addresses(files, &units);
+    let binding = addresses_binding(&addresses, key);
     // Only the listing of every hunk scans every file (for the order): then the labels are
     // those scans'. A selection scans what it shows.
     let whole = matches!(selection, Selection::All);
@@ -897,7 +930,7 @@ fn hunks_with(
             0
         };
         let labels = shown_labels(scans, whole, units.len() == 1, f, h);
-        let mut entry = Value::Object(hunk_head(file, hunk, &labels));
+        let mut entry = Value::Object(hunk_head(hunk, &labels, &addresses[position]));
         entry["path"] = json!(file.path);
         entry["line_offset"] = json!(offset);
         entry["complete"] = json!(true);
@@ -952,8 +985,22 @@ fn select(
     scans: &Scans,
     selection: &Selection,
 ) -> Result<(Vec<(usize, usize)>, String), ViewError> {
+    // The path of the last file asked for and its address prefix: the hunks of one file come
+    // together, so each file's path is hashed once.
+    let last: std::cell::RefCell<Option<(*const u8, usize, deep_diff_forge_core::Sha256)>> =
+        std::cell::RefCell::new(None);
     select_with(scans, selection, &|hunk: &PatchHunk, path: &str| {
-        hunk.address(path)
+        let mut last = last.borrow_mut();
+        let same = last
+            .as_ref()
+            .is_some_and(|(at, len, _)| std::ptr::eq(*at, path.as_ptr()) && *len == path.len());
+        if !same {
+            *last = Some((path.as_ptr(), path.len(), PatchHunk::address_prefix(path)));
+        }
+        last.as_ref().map_or_else(
+            || hunk.address(path),
+            |(_, _, prefix)| hunk.address_after(prefix),
+        )
     })
 }
 
@@ -1107,10 +1154,10 @@ mod tests {
         let file = &r.files()[0];
         let hunks = &file.patch_twin.hunks;
         assert_eq!(
-            hunk_head(file, &hunks[0], &[])["hazards"],
+            hunk_head(&hunks[0], &[], &hunks[0].address(&file.path))["hazards"],
             json!(["bidi_control"])
         );
-        assert!(!hunk_head(file, &hunks[1], &[]).contains_key("hazards"));
+        assert!(!hunk_head(&hunks[1], &[], &hunks[1].address(&file.path)).contains_key("hazards"));
         let lines: Vec<Value> = hunks[0].lines.iter().map(line_json).collect();
         assert_eq!(lines[0]["hazards"], json!(["bidi_control"]));
         assert_eq!(lines[1]["hazards"], json!(["bidi_control"]));
@@ -2056,7 +2103,11 @@ mod tests {
         let r = review(&format!(
             "--- a/x.rs\n+++ b/x.rs\n@@ -1,25 +1,25 @@ {long}\n{pairs}"
         ));
-        let head = hunk_head(&r.files()[0], &r.files()[0].patch_twin.hunks[0], &[]);
+        let head = hunk_head(
+            &r.files()[0].patch_twin.hunks[0],
+            &[],
+            &r.files()[0].patch_twin.hunks[0].address(&r.files()[0].path),
+        );
         assert_eq!(head["section"], "S".repeat(SECTION_VIEW_BYTES - 1));
         assert_eq!(head["section_truncated"], true);
         for view in [
@@ -2069,7 +2120,11 @@ mod tests {
         let r = review(&format!(
             "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@ {exact}\n-a\n+b\n"
         ));
-        let head = hunk_head(&r.files()[0], &r.files()[0].patch_twin.hunks[0], &[]);
+        let head = hunk_head(
+            &r.files()[0].patch_twin.hunks[0],
+            &[],
+            &r.files()[0].patch_twin.hunks[0].address(&r.files()[0].path),
+        );
         assert_eq!(head["section"], exact);
         assert!(!head.contains_key("section_truncated"));
     }
@@ -2993,6 +3048,78 @@ mod tests {
         assert_eq!(
             at(files).unwrap_err().to_string(),
             "invalid cursor: its position is outside the selection"
+        );
+    }
+
+    /// Closing 2: every address a page or a listing computes from its file's prefix is the
+    /// address the documents print (`PatchHunk::address`), bit for bit, for every hunk of the
+    /// generated corpus, on both views' listings.
+    #[test]
+    fn listing_addresses_are_the_printed_addresses() {
+        for seed in 0..40 {
+            let review = review(&generated(seed));
+            let files = review.files();
+            let mut units = Vec::new();
+            for (f, file) in files.iter().enumerate() {
+                let expected: Vec<String> = file
+                    .patch_twin
+                    .hunks
+                    .iter()
+                    .map(|hunk| hunk.address(&file.path))
+                    .collect();
+                assert_eq!(file_addresses(file), expected, "seed {seed}, {}", file.path);
+                units.extend((0..file.patch_twin.hunks.len()).map(|h| (f, h)));
+            }
+            units.reverse();
+            let expected: Vec<String> = units
+                .iter()
+                .map(|&(f, h)| files[f].patch_twin.hunks[h].address(&files[f].path))
+                .collect();
+            assert_eq!(unit_addresses(files, &units), expected, "seed {seed}");
+        }
+    }
+
+    /// Closing 2 (Vesper, VIEWS-V-R2-M1): an outline's cost follows the patch's bytes, not its
+    /// path length times its number of hunks. One file of 4,000 one-line hunks under a 32,768-byte
+    /// path against the same hunks under a 64-byte path: the patch is about 2.5 times larger, and
+    /// the outline may take at most 10 times as long (each address hashing the path again made it
+    /// about 240 times on the release binary).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: a ratio of two timings of one process"
+    )]
+    fn an_outline_costs_the_patch_not_path_times_hunks() {
+        use std::fmt::Write as _;
+        let patch = |path: &str| {
+            let mut text = format!("--- a/{path}\n+++ b/{path}\n");
+            for h in 0..4000 {
+                let start = 1 + 10 * h;
+                let _ = write!(text, "@@ -{start},3 +{start},3 @@\n a\n-b{h}\n+c{h}\n z\n");
+            }
+            text
+        };
+        let short = patch(&format!("src/{}.rs", "s".repeat(57)));
+        let long = patch(&format!("src/{}.rs", "l".repeat(32_761)));
+        let time = |text: &str| {
+            let review = review(text);
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (fast, slow) = (time(&short), time(&long));
+        let bytes = long.len() / short.len();
+        assert!(bytes <= 3, "{bytes}");
+        assert!(
+            slow < fast * 10,
+            "a {} byte patch took {slow:?}, a {} byte one {fast:?}",
+            long.len(),
+            short.len()
         );
     }
 }
