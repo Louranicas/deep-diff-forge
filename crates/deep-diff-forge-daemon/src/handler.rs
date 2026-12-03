@@ -7,7 +7,8 @@ use crate::protocol::{
     INPUT_CONTRACT_REFUSED, PATCH_PARSE_FAILED, PROTOCOL_UNSUPPORTED, PROTOCOL_VERSION,
     RESOURCE_EXHAUSTED, Request, RpcError, SESSION_NOT_FOUND,
 };
-use deep_diff_forge_core::{PatchHunk, PatchLine, ReviewFile, SemanticSpan};
+use crate::retained::estimated_session_bytes;
+use deep_diff_forge_core::ReviewFile;
 use deep_diff_forge_graph::{RankedFile, rank};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ const MAX_RETAINED_SESSION_BYTES: usize = 128 * 1024 * 1024;
 struct SessionEntry {
     /// Shared, so a snapshot ranks it after the session lock is released.
     files: Arc<Vec<ReviewFile>>,
-    /// Estimated heap allocation held by `files` and its nested collections.
+    /// The heap bytes `files` holds, every field counted ([`estimated_session_bytes`]).
     retained_bytes: usize,
     /// Monotonically increasing access tick; updated on open and on snapshot.
     /// The session with the smallest tick is the least-recently-used candidate
@@ -223,6 +224,8 @@ pub struct Engine {
     write_limit: std::time::Duration,
     /// How a parse failure is worded in the protocol-2 methods' errors.
     wording: Wording,
+    /// The smallest `max_bytes` a view accepts ([`crate::views::Bounds::least`]).
+    view_least: usize,
 }
 
 /// How an error worded from a [`deep_diff_forge_patch::PatchParseError`] reads: as released (the
@@ -281,6 +284,7 @@ impl Engine {
             log_format: crate::log::LogFormat::Text,
             write_limit: crate::serve::RESPONSE_WRITE_LIMIT,
             wording: Wording::Released,
+            view_least: crate::views::MIN_MAX_BYTES,
         }
     }
 
@@ -301,6 +305,16 @@ impl Engine {
     #[must_use]
     pub const fn without_input_in_errors(mut self) -> Self {
         self.wording = Wording::WithoutInput;
+        self
+    }
+
+    /// Let a view page at any `max_bytes` from [`crate::views::STEP_FLOOR`] (a page at it holds
+    /// its first step alone), for an in-process caller that fits a page by whole steps (MCP's,
+    /// whose answer carries the page twice). A socket or `rpc` engine keeps the documented
+    /// range from [`crate::views::MIN_MAX_BYTES`].
+    #[must_use]
+    pub const fn paging_by_steps(mut self) -> Self {
+        self.view_least = crate::views::STEP_FLOOR;
         self
     }
 
@@ -380,6 +394,14 @@ impl Engine {
         self
     }
 
+    /// The engine with an in-flight budget of `budget` bytes, for tests that fill it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_admission_budget(mut self, budget: usize) -> Self {
+        self.admission = Admission::new(budget);
+        self
+    }
+
     /// How long a client has to read one whole response before its connection is closed.
     #[must_use]
     pub fn write_limit(&self) -> std::time::Duration {
@@ -425,62 +447,6 @@ impl Engine {
         let _table = self.sessions();
         panic!("test-only panic while holding the session table");
     }
-}
-
-/// Estimate nested heap allocations retained by a parsed review model. Vector
-/// element storage is counted by capacity; owned string buffers are added
-/// separately. Saturating arithmetic fails closed at the retention gate.
-fn estimated_session_bytes(files: &Vec<ReviewFile>) -> usize {
-    let mut total = files
-        .capacity()
-        .saturating_mul(std::mem::size_of::<ReviewFile>());
-    for file in files {
-        total = total.saturating_add(file.path.capacity());
-        total = total.saturating_add(
-            file.patch_twin
-                .hunks
-                .capacity()
-                .saturating_mul(std::mem::size_of::<PatchHunk>()),
-        );
-        for hunk in &file.patch_twin.hunks {
-            total = total.saturating_add(
-                hunk.lines
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PatchLine>()),
-            );
-            for line in &hunk.lines {
-                total = total.saturating_add(line.text.capacity());
-            }
-        }
-        total = total.saturating_add(
-            file.patch_twin
-                .metadata
-                .capacity()
-                .saturating_mul(std::mem::size_of::<String>()),
-        );
-        for metadata in &file.patch_twin.metadata {
-            total = total.saturating_add(metadata.capacity());
-        }
-        if let Some(semantic) = &file.semantic_twin {
-            total = total.saturating_add(semantic.language.capacity());
-            total = total.saturating_add(
-                semantic
-                    .spans
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<SemanticSpan>()),
-            );
-        }
-        total = total.saturating_add(
-            file.planner
-                .notes
-                .capacity()
-                .saturating_mul(std::mem::size_of::<String>()),
-        );
-        for note in &file.planner.notes {
-            total = total.saturating_add(note.capacity());
-        }
-    }
-    total
 }
 
 /// One method the daemon implements, as `engine.methods` reports it.
@@ -695,12 +661,18 @@ pub fn dispatch(request: &Request, engine: &Engine) -> Result<Value, RpcError> {
             // Versions are additive, so any version up to ours is served, and the answer lists the
             // methods that version has. A newer one, or a non-integer, is refused rather than
             // silently answered in another dialect.
+            // `null` names no protocol: refused as before, never read as "the newest" (the one
+            // optional param whose `null` is not its absence).
             let speaks = match request.params.get("protocol") {
                 None => PROTOCOL_VERSION,
-                Some(Value::Number(n))
-                    if n.as_u64().is_some_and(|n| n <= u64::from(PROTOCOL_VERSION)) =>
+                Some(value)
+                    if whole_number(value)
+                        .is_some_and(|n| n.is_ok_and(|n| n <= u64::from(PROTOCOL_VERSION))) =>
                 {
-                    u32::try_from(n.as_u64().unwrap_or_default()).unwrap_or(PROTOCOL_VERSION)
+                    whole_number(value)
+                        .and_then(Result::ok)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(PROTOCOL_VERSION)
                 }
                 Some(other) => {
                     return Err(RpcError::new(
@@ -744,16 +716,13 @@ pub fn dispatch(request: &Request, engine: &Engine) -> Result<Value, RpcError> {
         "diff.compute" => review_document(&sealed(request, wording)?),
         "diff.rank" => Ok(rank_document(&sealed(request, wording)?)),
         "diff.diagnostics" => {
-            let page = page_param(&request.params)?;
+            let page = page_param(&request.params, crate::pages::MIN_PAGE_BYTES)?;
             crate::pages::page(&sealed(request, wording)?, &page)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))
         }
-        "review.change" => review_change(&request.params, &engine.allowed_repos, wording),
-        "review.outline" => {
-            let page = page_param(&request.params)?;
-            crate::views::outline(&sealed(request, wording)?, &page).map_err(|e| view_error(&e))
-        }
-        "review.hunks" => review_hunks(request, wording),
+        "review.change" => change_request(&request.params, engine, wording),
+        "review.outline" => review_outline(request, wording, engine.view_least),
+        "review.hunks" => review_hunks(request, wording, engine.view_least),
         "session.open" => session_open(request, engine),
         "session.snapshot" => {
             let id = str_param(&request.params, "session")?;
@@ -853,11 +822,26 @@ fn sealed(
     Ok(review)
 }
 
+/// `review.change` on `engine`: its allowed roots and the smallest `max_bytes` its views take.
+fn change_request(params: &Value, engine: &Engine, wording: Wording) -> Result<Value, RpcError> {
+    review_change_within(params, &engine.allowed_repos, wording, engine.view_least)
+}
+
+/// `review.outline`: the outline of the sealed patch, one page.
+fn review_outline(request: &Request, wording: Wording, least: usize) -> Result<Value, RpcError> {
+    let page = page_param(&request.params, least)?;
+    let bounds = crate::views::Bounds { least, reserve: 0 };
+    crate::views::outline_within(&sealed(request, wording)?, &page, bounds)
+        .map_err(|e| view_error(&e))
+}
+
 /// `review.hunks`: the chosen hunks of the sealed patch, one page.
-fn review_hunks(request: &Request, wording: Wording) -> Result<Value, RpcError> {
+fn review_hunks(request: &Request, wording: Wording, least: usize) -> Result<Value, RpcError> {
     let selection = selection_param(&request.params)?;
-    let page = page_param(&request.params)?;
-    crate::views::hunks(&sealed(request, wording)?, &selection, &page).map_err(|e| view_error(&e))
+    let page = page_param(&request.params, least)?;
+    let bounds = crate::views::Bounds { least, reserve: 0 };
+    crate::views::hunks_within(&sealed(request, wording)?, &selection, &page, bounds)
+        .map_err(|e| view_error(&e))
 }
 
 /// `diff.compute`: the review document the CLI's `--stdin-patch --json` prints for the same patch.
@@ -913,7 +897,7 @@ fn findings_verify(request: &Request, wording: Wording) -> Result<Value, RpcErro
 }
 
 fn bool_param(params: &Value, key: &str) -> Result<bool, RpcError> {
-    match params.get(key) {
+    match optional_param(params, key) {
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(RpcError::invalid_params(format!(
@@ -960,39 +944,103 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
             };
             RpcError::new(i64::from(parse.exit_code()), message)
         }
+        // Git's own words are not repeated to a client: they quoted what Git read, a value of a
+        // file the repository's configuration includes from outside the roots among it (review
+        // of C1, Vesper M3). The command line's Git inputs print them to the user's terminal.
+        deep_diff_forge_patch::GitAcquireError::CommandFailed { command, code, .. } => {
+            let ended = code.map_or_else(
+                || "was stopped by a signal".to_owned(),
+                |code| format!("exited with status {code}"),
+            );
+            RpcError::new(
+                crate::protocol::GIT_FAILED,
+                format!("`{command}` {ended}; {NOT_REPEATED}"),
+            )
+        }
+        deep_diff_forge_patch::GitAcquireError::Spawn { command, .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("could not run `{command}` (the system's words are not repeated to a client)"),
+        ),
         other => RpcError::new(crate::protocol::GIT_FAILED, other.to_string()),
     }
 }
 
+/// What a `review.change` answer says in place of Git's own words (review of C1, Vesper M3).
+const NOT_REPEATED: &str =
+    "Git's own words are not repeated to a client: run the command in the repository to see them";
+
 /// `review.change`: acquire a change from Git in an allowed repository, seal it, and answer with
 /// the chosen view. Git runs with the acquisition crate's fixed argv and a 30 s limit; nothing
-/// is written. A repository outside every allowed root is refused before Git runs.
+/// is written by DDF (Git, for a working-tree selection, can refresh the timestamp cache of the
+/// repository's index, as a plain `git diff` does). A repository outside every allowed root is
+/// refused before Git reads content; Git finds it once, no higher than its root.
+#[cfg(test)]
 fn review_change(
     params: &Value,
     allowed: &[std::path::PathBuf],
     wording: Wording,
 ) -> Result<Value, RpcError> {
-    let (review, acquisition) = acquire_change(params, allowed, wording)?;
-    let mut answer = match params
-        .get("view")
-        .and_then(Value::as_str)
-        .unwrap_or("outline")
-    {
-        "outline" => {
-            crate::views::outline(&review, &page_param(params)?).map_err(|e| view_error(&e))?
+    review_change_within(params, allowed, wording, crate::views::MIN_MAX_BYTES)
+}
+
+/// [`review_change`] on an engine whose views accept `max_bytes` from `least`. A view's page
+/// keeps room for the `acquisition` member it will carry, and is marked `over_budget` on the
+/// final answer with it (register KI-276, round 2: before, the page was measured and marked
+/// without it, and an answer one byte over `max_bytes` went unmarked).
+fn review_change_within(
+    params: &Value,
+    allowed: &[std::path::PathBuf],
+    wording: Wording,
+    least: usize,
+) -> Result<Value, RpcError> {
+    // Absent (or `null`) is the outline; a value that is not a string is refused, never read as
+    // the outline (register KI-283); and any `view` outside the four names, a string or not, is
+    // refused before Git is run or the repository is looked at (round 2, VIEWS-CL-8; closing 2,
+    // VIEWS-CL-9: a string name was judged after the acquisition).
+    // The first refusals keep their released order (the 0.10.0 transcript holds a server with no
+    // roots asked for `view: "map"`): a missing `repo`, then a server that reads no repositories.
+    str_param(params, "repo")?;
+    if allowed.is_empty() {
+        return Err(no_repositories());
+    }
+    let refused = |shown: &str| {
+        RpcError::invalid_params(format!(
+            "view must be outline, hunks, review or rank, not {}",
+            deep_diff_forge_core::display_safe_bounded(shown, ECHO_BYTES)
+        ))
+    };
+    let view = match optional_param(params, "view") {
+        None => "outline",
+        Some(Value::String(view))
+            if matches!(view.as_str(), "outline" | "hunks" | "review" | "rank") =>
+        {
+            view.as_str()
         }
-        "hunks" => crate::views::hunks(&review, &selection_param(params)?, &page_param(params)?)
+        Some(Value::String(other)) => return Err(refused(other)),
+        Some(other) => return Err(refused(&other.to_string())),
+    };
+    let (review, acquisition) = acquire_change(params, allowed, wording)?;
+    let page = || page_param(params, least);
+    // The member as the answer writes it: `"acquisition":` and its value, and one comma.
+    let bounds = crate::views::Bounds {
+        least,
+        reserve: "\"acquisition\":,".len()
+            + deep_diff_forge_core::json_line_safe(&acquisition.to_string()).len(),
+    };
+    let paged = matches!(view, "outline" | "hunks");
+    let mut answer = match view {
+        "outline" => {
+            crate::views::outline_within(&review, &page()?, bounds).map_err(|e| view_error(&e))?
+        }
+        "hunks" => crate::views::hunks_within(&review, &selection_param(params)?, &page()?, bounds)
             .map_err(|e| view_error(&e))?,
         "review" => review_document(&review)?,
-        "rank" => rank_document(&review),
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "view must be outline, hunks, review or rank, not {}",
-                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
-            )));
-        }
+        _ => rank_document(&review),
     };
     answer["acquisition"] = acquisition;
+    if paged {
+        crate::views::mark_over_budget(&mut answer, page()?.max_bytes);
+    }
     Ok(answer)
 }
 
@@ -1012,62 +1060,86 @@ pub fn change_review(
     acquire_change(params, allowed, Wording::WithoutInput)
 }
 
+/// The refusal of `review.change` on a server started with no `--allow-repo` root.
+fn no_repositories() -> RpcError {
+    RpcError::invalid_params("this server reads no repositories; start it with --allow-repo <path>")
+}
+
 /// [`change_review`] with the parse failure worded as `wording` says.
 fn acquire_change(
     params: &Value,
     allowed: &[std::path::PathBuf],
     wording: Wording,
 ) -> Result<(deep_diff_forge_patch::SealedReview, Value), RpcError> {
-    use deep_diff_forge_patch::{GitSelection, acquire_git};
+    use deep_diff_forge_patch::GitSelection;
     let repo = std::path::PathBuf::from(str_param(params, "repo")?);
     if allowed.is_empty() {
-        return Err(RpcError::invalid_params(
-            "this server reads no repositories; start it with --allow-repo <path>",
-        ));
+        return Err(no_repositories());
     }
-    let canonical = std::fs::canonicalize(&repo).map_err(|e| {
+    // A repo that does not resolve to a path under a root gets one answer whatever the cause, and
+    // it names only the path as the client sent it: the errno and the resolved path told a client
+    // of an allowed root whether any path exists, whether it may be read and where a link points
+    // (MCP security assessment of 2026-12-01, F2).
+    let sent = deep_diff_forge_core::display_safe_bounded(&repo.to_string_lossy(), ECHO_BYTES);
+    let refused = |what: &str| {
         RpcError::invalid_params(format!(
-            "cannot resolve repo {}: {e}",
-            deep_diff_forge_core::display_safe_bounded(&repo.to_string_lossy(), ECHO_BYTES)
+            "repo {sent}{what} the roots this server may read (--allow-repo)"
         ))
+    };
+    // (a `..` is refused before anything is resolved: `R/../../etc/ssh/../../R` was answered
+    // when the directory between exists, and refused when it does not; review of C1, Claude M1)
+    let detour = repo
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    let canonical = (!detour)
+        .then(|| std::fs::canonicalize(&repo).ok())
+        .flatten()
+        .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
+        .ok_or_else(|| refused(" does not resolve to a path under"))?;
+    let mut options = change_options(bool_param(params, "include_untracked")?);
+    // Git looks for the repository no higher than the widest root that holds the path (lane C2
+    // of 0.11.2, C2.2): a repository above the roots was found, and refused with words that told
+    // a client a directory above the root is one.
+    options.env.extend(ceiling(&canonical, allowed).ok_or_else(|| {
+        RpcError::invalid_params(format!(
+            "repo {sent}: the directory above this server's root holds a `:`, which Git's ceiling list (GIT_CEILING_DIRECTORIES) cannot name, so Git's search for the repository cannot be stopped at the root; name a root whose parent directory has no `:`"
+        ))
+    })?);
+    let dirs = refuse_foreign_git_dirs(&canonical, allowed, &options).map_err(|why| match why {
+        Foreign::Outside(what) => refused(&format!(": the repository's {what} is outside")),
+        Foreign::Borrows => RpcError::invalid_params(
+            "the repository borrows objects from another (objects/info/alternates), which this server does not read",
+        ),
+        Foreign::Inside(why) => inside_refusal(&sent, why),
+        // (Git's words, and a path Git named with the system's error, are not repeated)
+        Foreign::Undiscovered => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!(
+                "repo {sent}: Git could not name the repository's directories (not a Git repository, or Git refused or failed); {NOT_REPEATED} (`git rev-parse --show-toplevel`)"
+            ),
+        ),
     })?;
-    if !allowed.iter().any(|root| canonical.starts_with(root)) {
-        return Err(RpcError::invalid_params(format!(
-            "repo {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&canonical.to_string_lossy(), ECHO_BYTES)
-        )));
-    }
-    let options = change_options(bool_param(params, "include_untracked")?);
-    refuse_foreign_git_dirs(&canonical, allowed, &options)?;
     // That was a Git stage of its own, under its own limit: past the client's deadline, the
     // acquisition is not started, so one request overruns its deadline by one stage at most
     // (C9), not two (production readiness 2026-11-04).
     crate::deadline::check()?;
-    let selection = match str_param(params, "selection")?.as_str() {
-        "staged" => GitSelection::Staged,
-        "working_tree" => GitSelection::WorkingTree,
-        "range" => GitSelection::parse_range(&str_param(params, "range")?)
-            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "selection must be staged, working_tree or range, not {}",
-                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
-            )));
-        }
-    };
-    let acquisition =
-        acquire_git(&canonical, &selection, &options).map_err(|e| acquire_error(e, wording))?;
-    crate::deadline::check()?;
-    // The repository is Git's top level, which can lie above the path asked for: a subdirectory
-    // of a larger repository would otherwise expose the whole outer repository's change.
-    let top =
-        std::fs::canonicalize(acquisition.root()).unwrap_or_else(|_| acquisition.root().into());
-    if !allowed.iter().any(|root| top.starts_with(root)) {
-        return Err(RpcError::invalid_params(format!(
-            "the repository's top level {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&top.to_string_lossy(), ECHO_BYTES)
-        )));
+    let selection = git_selection_param(params)?;
+    // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
+    // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8).
+    if selection == GitSelection::WorkingTree {
+        refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
+        crate::deadline::check()?;
     }
+    // Every Git command of the acquisition runs with the Git directory and the top level the
+    // check approved, and finds nothing again from the path asked for (lane C2 of 0.11.2, C2.2):
+    // the top level is the checked one, under a root. Before the diff, the directories on the way
+    // to every path it compares are looked at (lane C2.10 of 0.11.2, KI-297).
+    let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
+    let acquisition = deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within)
+        .map_err(|e| acquire_error(e, wording))?
+        .map_err(|why| inside_refusal(&sent, why))?;
+    crate::deadline::check()?;
+    let top = dirs.top;
     let captured = acquisition
         .diff()
         .capture()
@@ -1121,34 +1193,192 @@ fn refuse_unknown_params(spec: &MethodSpec, params: &Value) -> Result<(), RpcErr
     Ok(())
 }
 
-/// Every directory Git will read must be inside an allowed root, and the object store must not
-/// borrow another's: a `.git` file can point a worktree inside the root at a repository outside
-/// it (bug hunt 2026-10-28, H2-02).
+/// Why [`refuse_foreign_git_dirs`] refuses a repository.
+enum Foreign {
+    /// This directory of the repository (its top level, Git directory or common Git directory)
+    /// is outside the roots.
+    Outside(&'static str),
+    /// Its object store borrows another's (`objects/info/alternates`).
+    Borrows,
+    /// Git could not name its directories (Git's words are not repeated: review of C1).
+    Undiscovered,
+    /// The look inside its Git directories refused it ([`deep_diff_forge_patch::look_inside`]).
+    Inside(deep_diff_forge_patch::Indirection),
+}
+
+/// The top level, the Git directory and the common directory must be inside an allowed root, and
+/// the object store must not borrow another's: a `.git` file can point a worktree inside the
+/// root at a repository outside it (bug hunt 2026-10-28, H2-02). [`Foreign::Outside`] names which
+/// of them is outside, and not the path Git resolved: that told a client where a repository's
+/// `.git` file or a link in it points outside the roots (MCP security assessment of 2026-12-01,
+/// F2). Then, before the first Git command that reads content, the enumerated static layouts in
+/// which a path of the repository sends Git out of those directories are refused
+/// ([`deep_diff_forge_patch::look_inside`]: links, FIFOs and devices under them, a `.git` that is
+/// a link, an unknown ref storage; lane C2 of 0.11.2, C2.1: `objects` and `refs` linked to a
+/// repository outside the roots put its history in the answer). A look followed by a use: what
+/// a writer under the root changes after it is read (`SECURITY.md`'s threat table, L3b).
+///
+/// The first Git process, `repository_dirs`'s `git rev-parse`, runs before the look, from the
+/// path asked for: it reads, in each directory it walks up through, the `.git` it finds (a
+/// directory, or a file that names one), and of the Git directory it settles on `HEAD`,
+/// `commondir`, `config` with what it includes, and `config.worktree` where the repository turns
+/// it on; it checks that `objects` and `refs` exist. Its answer is the three directories, each
+/// checked here, and none of its words reach a client: a link among those files can steer only
+/// those three paths before the look refuses it. A FIFO in place of `config` holds that process
+/// until its time limit (30 s for `review.change`), and the answer is the one sentence of
+/// [`Foreign::Undiscovered`] (measured with Git 2.56.1).
 fn refuse_foreign_git_dirs(
     repo: &std::path::Path,
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
-) -> Result<(), RpcError> {
-    let dirs = deep_diff_forge_patch::repository_dirs(repo, options)
-        .map_err(|e| RpcError::new(crate::protocol::GIT_FAILED, e.to_string()))?;
+) -> Result<deep_diff_forge_patch::RepositoryDirs, Foreign> {
+    let dirs =
+        deep_diff_forge_patch::repository_dirs(repo, options).map_err(|_| Foreign::Undiscovered)?;
     for (what, dir) in [
         ("top level", &dirs.top),
         ("Git directory", &dirs.git_dir),
         ("common Git directory", &dirs.common_dir),
     ] {
         if !allowed.iter().any(|root| dir.starts_with(root)) {
-            return Err(RpcError::invalid_params(format!(
-                "the repository's {what} {} is outside the roots this server may read (--allow-repo)",
-                deep_diff_forge_core::display_safe_bounded(&dir.to_string_lossy(), ECHO_BYTES)
-            )));
+            return Err(Foreign::Outside(what));
         }
     }
+    // The look comes first: an `objects` that is a link would have the alternates' answer
+    // depend on a file outside the roots (review of C2 part one, C2-CL-L1). (`has_alternates`
+    // was taken by `repository_dirs` with one `stat` through such a link; no answer uses it
+    // before the look.)
+    deep_diff_forge_patch::look_inside(&dirs, options).map_err(Foreign::Inside)?;
     if dirs.has_alternates {
-        return Err(RpcError::invalid_params(
-            "the repository borrows objects from another (objects/info/alternates), which this server does not read",
-        ));
+        return Err(Foreign::Borrows);
     }
-    Ok(())
+    Ok(dirs)
+}
+
+/// The `selection` of a `review.change` request (and its `range`).
+fn git_selection_param(params: &Value) -> Result<deep_diff_forge_patch::GitSelection, RpcError> {
+    use deep_diff_forge_patch::GitSelection;
+    Ok(match str_param(params, "selection")?.as_str() {
+        "staged" => GitSelection::Staged,
+        "working_tree" => GitSelection::WorkingTree,
+        "range" => GitSelection::parse_range(&str_param(params, "range")?)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "selection must be staged, working_tree or range, not {}",
+                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
+            )));
+        }
+    })
+}
+
+/// Before a working-tree read: refused where a checked-out submodule's Git directory lies outside
+/// the roots, or the look at it does not pass ([`deep_diff_forge_patch::look_at_submodules`],
+/// lane C2 of 0.11.2, C2.8). `said`: the path as sent, and how Git's failures are worded.
+fn refuse_foreign_submodules(
+    dirs: &deep_diff_forge_patch::RepositoryDirs,
+    allowed: &[std::path::PathBuf],
+    options: &deep_diff_forge_patch::GitAcquireOptions,
+    (sent, wording): (&str, Wording),
+) -> Result<(), RpcError> {
+    let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
+    match deep_diff_forge_patch::look_at_submodules(dirs, options, &within)
+        .map_err(|e| acquire_error(e, wording))?
+    {
+        Ok(()) => Ok(()),
+        Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
+    }
+}
+
+/// What `review.change` says of a repository a look refused ([`deep_diff_forge_patch::look_inside`],
+/// [`deep_diff_forge_patch::look_at_submodules`], [`deep_diff_forge_patch::acquire_within`]): one
+/// fixed sentence each, naming no path but the one sent (lane C2 of 0.11.2, C2.1; lane C2.10).
+fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcError {
+    use deep_diff_forge_patch::Indirection;
+    RpcError::invalid_params(match why {
+        Indirection::Link => format!(
+            "repo {sent}: the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read through"
+        ),
+        Indirection::RefStorage => format!(
+            "repo {sent}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"
+        ),
+        Indirection::Submodule => submodule_refusal(sent),
+        Indirection::Unlooked => format!(
+            "repo {sent}: the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"
+        ),
+        Indirection::LinkOnTheWay => format!(
+            "repo {sent}: a directory on the way to a path this read compares is a symbolic link that resolves outside the roots this server may read (--allow-repo), or does not resolve, and Git would read that directory's .gitattributes through it, so this server refuses the read"
+        ),
+        Indirection::WayUnlooked => format!(
+            "repo {sent}: the directories on the way to the paths this read compares could not be looked at within this server's bounds (the time limit, or an entry that cannot be read), so this server refuses the read"
+        ),
+        Indirection::Nested => format!(
+            "repo {sent}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo), does not resolve, or cannot be read, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files"
+        ),
+        Indirection::NestedEntry => format!(
+            "repo {sent}: an untracked nested repository's Git directory holds a HEAD or commondir that is not a regular file (a symbolic link where Git reads a file, a FIFO, a socket, a directory or a device), which this server does not read through, so it refuses the read with untracked files: make it a regular file, ignore that directory, or review without untracked files"
+        ),
+        Indirection::NestedUnlooked => format!(
+            "repo {sent}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files"
+        ),
+        Indirection::UntrackedUnlooked => format!(
+            "repo {sent}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause"
+        ),
+        Indirection::UntrackedPipe => format!(
+            "repo {sent}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)"
+        ),
+    })
+}
+
+/// What `review.change` says of a repository with a submodule whose Git directory it could not
+/// verify (lane C2 of 0.11.2, C2.8; review of part two, ruling 3 row 4): one fixed sentence that
+/// claims only what the look knows, naming only the path as sent.
+fn submodule_refusal(sent: &str) -> String {
+    format!(
+        "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review."
+    )
+}
+
+/// `GIT_CEILING_DIRECTORIES` for a request whose path `repo` lies under `allowed`: the directory
+/// above the widest root that holds it (Git looks in that root, not above it), then the ceiling
+/// the server was started with. `None` where that directory's path holds a `:`, which Git reads
+/// as a separator of the list (measured with Git 2.56.1: such an entry stops nothing); a root of
+/// `/` has nothing above it.
+fn ceiling(
+    repo: &std::path::Path,
+    allowed: &[std::path::PathBuf],
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let widest = allowed
+        .iter()
+        .filter(|root| repo.starts_with(root))
+        .min_by_key(|root| root.components().count())?;
+    let mut list = std::ffi::OsString::new();
+    if let Some(above) = widest.parent() {
+        if above.as_os_str().as_bytes().contains(&b':') {
+            return None;
+        }
+        list.push(above.as_os_str());
+    }
+    if let Some(inherited) = callers_ceiling().filter(|inherited| !inherited.is_empty()) {
+        if !list.is_empty() {
+            list.push(":");
+        }
+        list.push(inherited);
+    }
+    Some(if list.is_empty() {
+        Vec::new()
+    } else {
+        vec![(std::ffi::OsString::from("GIT_CEILING_DIRECTORIES"), list)]
+    })
+}
+
+/// The `GIT_CEILING_DIRECTORIES` the server was started with: a user's ceiling stays one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Git-ceiling door: the server's own ceiling is kept after the root's"
+)]
+fn callers_ceiling() -> Option<std::ffi::OsString> {
+    std::env::var_os("GIT_CEILING_DIRECTORIES")
 }
 
 /// The acquisition options of `review.change`: the shorter Git time limit, and untracked files
@@ -1166,19 +1396,66 @@ fn view_error(error: &crate::views::ViewError) -> RpcError {
     RpcError::invalid_params(error.to_string())
 }
 
-/// `max_bytes` and `cursor` for a view; absent means the default budget and the first page.
-fn page_param(params: &Value) -> Result<crate::views::Page, RpcError> {
-    let max_bytes = match params.get("max_bytes") {
-        None => crate::views::DEFAULT_MAX_BYTES,
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| {
-                RpcError::invalid_params("param 'max_bytes' must be a non-negative integer")
-            })?,
+/// An optional param: `None` when it is absent or `null`, alike for every optional param of every
+/// method and of MCP's tools (register KI-282: `cursor: null` was absent, `max_bytes: null` and
+/// `view: null` were not).
+#[must_use]
+pub fn optional_param<'a>(params: &'a Value, key: &str) -> Option<&'a Value> {
+    params.get(key).filter(|value| !value.is_null())
+}
+
+/// A JSON number that is a whole number, as a schema's `integer` reads it: `4096` and `4096.0`
+/// alike (register KI-282: `4096.0` was refused as "must be an integer"). `Some(Ok(n))` when it
+/// fits a `u64`; `Some(Err(text))`, its decimal text, when it does not (below zero, or 2^64 and
+/// above, which a JSON reader holds as a float); `None` for anything else (a fraction, a string).
+#[must_use]
+pub fn whole_number(value: &Value) -> Option<Result<u64, String>> {
+    let Value::Number(number) = value else {
+        return None;
     };
-    let cursor = match params.get("cursor") {
-        None | Some(Value::Null) => None,
+    if let Some(n) = number.as_u64() {
+        return Some(Ok(n));
+    }
+    if let Some(n) = number.as_i64() {
+        return Some(Err(n.to_string()));
+    }
+    let float = number
+        .as_f64()
+        .filter(|f| f.is_finite() && f.fract() == 0.0)?;
+    if float == 0.0 {
+        return Some(Ok(0));
+    }
+    let text = format!("{float:.0}");
+    Some(text.parse::<u64>().map_err(|_| text))
+}
+
+/// `max_bytes` and `cursor` for a view or a diagnostics page; absent (or `null`) means the default
+/// budget and the first page. A whole number outside the method's range, from `least` to
+/// [`crate::views::MAX_MAX_BYTES`], is refused in the words the pager uses for one, whatever its
+/// size (`max_bytes 18446744073709551616 is outside 1024..=16777216`; it was "must be a
+/// non-negative integer" above 2^64 - 1 and below 0); a value that is not a whole number keeps
+/// the released words.
+fn page_param(params: &Value, least: usize) -> Result<crate::views::Page, RpcError> {
+    let outside = |text: &str| {
+        RpcError::invalid_params(format!(
+            "max_bytes {text} is outside {least}..={}",
+            crate::views::MAX_MAX_BYTES
+        ))
+    };
+    let max_bytes = match optional_param(params, "max_bytes") {
+        None => crate::views::DEFAULT_MAX_BYTES,
+        Some(value) => match whole_number(value) {
+            Some(Ok(n)) => usize::try_from(n).map_err(|_| outside(&n.to_string()))?,
+            Some(Err(text)) => return Err(outside(&text)),
+            None => {
+                return Err(RpcError::invalid_params(
+                    "param 'max_bytes' must be a non-negative integer",
+                ));
+            }
+        },
+    };
+    let cursor = match optional_param(params, "cursor") {
+        None => None,
         Some(Value::String(cursor)) => Some(cursor.clone()),
         Some(_) => return Err(RpcError::invalid_params("param 'cursor' must be a string")),
     };
@@ -1188,7 +1465,7 @@ fn page_param(params: &Value) -> Result<crate::views::Page, RpcError> {
 /// `addresses` or `paths` (not both) for `review.hunks`; neither means every hunk.
 fn selection_param(params: &Value) -> Result<crate::views::Selection, RpcError> {
     let list = |key: &str| -> Result<Option<Vec<String>>, RpcError> {
-        match params.get(key) {
+        match optional_param(params, key) {
             None => Ok(None),
             Some(Value::Array(items)) => items
                 .iter()
@@ -2349,5 +2626,476 @@ mod tests {
                 .code,
             crate::protocol::INVALID_PARAMS
         );
+    }
+
+    /// One request's answer: its result, or its error's code and message.
+    fn answer(engine: &Engine, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        call(&request.to_string(), engine).map_err(|e| (e.code, e.message))
+    }
+
+    /// Register KI-282: a param is read as its schema declares it, on every method alike. A whole
+    /// number is an integer whatever its JSON form (`4096`, `4096.0`, `4.096e3`); `null` is an
+    /// absent optional param (`max_bytes`, `cursor`, `addresses`, `paths`, `require_files`,
+    /// `require_hunks`; not `protocol`, whose `null` names no protocol and stays refused); a
+    /// whole number outside a budget's range is refused as
+    /// outside it, below zero and from 2^64 up included; a fraction or a string keeps the
+    /// released words. Before, `4096.0` and `max_bytes: null` were refused while `cursor: null`
+    /// was absent, and 2^64 was "must be a non-negative integer".
+    #[test]
+    fn params_are_read_as_their_schema_says() {
+        use crate::protocol::INVALID_PARAMS;
+        let e = Engine::new();
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let with = |member: &str, value: Value| {
+            let mut params = json!({"patch": patch});
+            params[member] = value;
+            params
+        };
+        for method in ["review.outline", "review.hunks", "diff.diagnostics"] {
+            let plain = answer(&e, method, &with("max_bytes", json!(8192))).unwrap();
+            for same in [json!(8192.0), json!(8.192e3)] {
+                assert_eq!(
+                    answer(&e, method, &with("max_bytes", same.clone())),
+                    Ok(plain.clone()),
+                    "{method} {same}"
+                );
+            }
+            let absent = answer(&e, method, &json!({"patch": patch})).unwrap();
+            for member in ["max_bytes", "cursor", "require_files", "require_hunks"] {
+                assert_eq!(
+                    answer(&e, method, &with(member, Value::Null)),
+                    Ok(absent.clone()),
+                    "{method} {member}: null"
+                );
+            }
+            let least = if method == "diff.diagnostics" {
+                4096
+            } else {
+                1024
+            };
+            let outside = |text: &str| {
+                Err((
+                    INVALID_PARAMS,
+                    format!("max_bytes {text} is outside {least}..=16777216"),
+                ))
+            };
+            for (value, text) in [
+                (json!(least - 1), (least - 1).to_string()),
+                (json!(-1), "-1".to_owned()),
+                (json!(-1.0), "-1".to_owned()),
+                (json!(16_777_217.0), "16777217".to_owned()),
+                (
+                    json!(1.844_674_407_370_955_2e19),
+                    "18446744073709551616".to_owned(),
+                ),
+                (json!(u64::MAX), u64::MAX.to_string()),
+            ] {
+                assert_eq!(
+                    answer(&e, method, &with("max_bytes", value.clone())),
+                    outside(&text),
+                    "{method} {value}"
+                );
+            }
+            for value in [json!(4096.5), json!("4096"), json!(true), json!([4096])] {
+                assert_eq!(
+                    answer(&e, method, &with("max_bytes", value.clone())),
+                    Err((
+                        INVALID_PARAMS,
+                        "param 'max_bytes' must be a non-negative integer".to_owned()
+                    )),
+                    "{method} {value}"
+                );
+            }
+        }
+        let all = answer(&e, "review.hunks", &json!({"patch": patch})).unwrap();
+        for member in ["addresses", "paths"] {
+            assert_eq!(
+                answer(&e, "review.hunks", &with(member, Value::Null)),
+                Ok(all.clone()),
+                "{member}: null"
+            );
+        }
+        let protocol = |value: Value| {
+            answer(&e, "engine.initialize", &json!({"protocol": value}))
+                .map(|r| r["protocol"].clone())
+        };
+        assert_eq!(protocol(json!(2.0)), Ok(json!(2)));
+        assert_eq!(
+            protocol(Value::Null),
+            Err((
+                PROTOCOL_UNSUPPORTED,
+                format!(
+                    "protocol null is not supported; this daemon speaks 0 to {PROTOCOL_VERSION}"
+                )
+            ))
+        );
+        assert_eq!(
+            protocol(json!(2.5)),
+            Err((
+                PROTOCOL_UNSUPPORTED,
+                format!(
+                    "protocol 2.5 is not supported; this daemon speaks 0 to {PROTOCOL_VERSION}"
+                )
+            ))
+        );
+    }
+
+    /// Register KI-283: `review.change`'s `view` is a string; absent or `null` is the outline,
+    /// and anything else is refused, never read as the outline (`5` and `[]` were).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn a_view_that_is_not_a_string_is_refused() {
+        use crate::protocol::INVALID_PARAMS;
+        let scratch = deep_diff_forge_testkit::Scratch::new("change-view");
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        std::fs::write(root.join("a.rs"), "fn b() {}\n").unwrap();
+        let roots = [root.clone()];
+        let change = |view: Option<Value>| {
+            let mut params = json!({"repo": root.to_str().unwrap(), "selection": "working_tree"});
+            if let Some(view) = view {
+                params["view"] = view;
+            }
+            review_change(&params, &roots, Wording::Released).map_err(|e| (e.code, e.message))
+        };
+        let outline = change(None).unwrap();
+        assert_eq!(outline["schema"], "deep-diff-forge.review-outline.v0");
+        assert_eq!(change(Some(Value::Null)), Ok(outline.clone()));
+        // `include_untracked: null` is the parameter absent (round 2: listed, now held).
+        let untracked = json!({"repo": root.to_str().unwrap(), "selection": "working_tree", "include_untracked": null});
+        assert_eq!(
+            review_change(&untracked, &roots, Wording::Released).map_err(|e| (e.code, e.message)),
+            Ok(outline.clone())
+        );
+        assert_eq!(change(Some(json!("outline"))), Ok(outline));
+        for (view, shown) in [(json!(5), "5"), (json!([]), "[]"), (json!(true), "true")] {
+            assert_eq!(
+                change(Some(view)),
+                Err((
+                    INVALID_PARAMS,
+                    format!("view must be outline, hunks, review or rank, not {shown}")
+                ))
+            );
+        }
+    }
+
+    /// Register KI-276: a view page whose one item alone is larger than `max_bytes` (a file entry
+    /// with a 1,500-byte path in the outline; a 3,000-byte line, its hunk's only line, in the
+    /// hunks) is returned alone, over the budget, and marked `over_budget: true`; at exactly its
+    /// size the same page fits and carries no mark. Before, nothing marked such a page.
+    #[test]
+    fn a_page_over_its_budget_is_marked_and_one_at_it_is_not() {
+        let e = Engine::new();
+        let long = format!("src/{}.rs", "p".repeat(1500));
+        let patch = format!(
+            "--- /dev/null\n+++ b/{long}\n@@ -0,0 +1 @@\n+{}\n",
+            "x".repeat(3000)
+        );
+        for method in ["review.outline", "review.hunks"] {
+            let at = |max_bytes: usize| {
+                answer(&e, method, &json!({"patch": patch, "max_bytes": max_bytes})).unwrap()
+            };
+            let emitted =
+                |page: &Value| deep_diff_forge_core::json_line_safe(&page.to_string()).len();
+            let whole = at(crate::views::MAX_MAX_BYTES);
+            let size = emitted(&whole);
+            assert!(size > crate::views::MIN_MAX_BYTES, "{method}: {size}");
+            assert!(whole.get("over_budget").is_none(), "{method}");
+            let fits = at(size);
+            assert_eq!(
+                (emitted(&fits), &fits),
+                (size, &whole),
+                "{method} at {size}"
+            );
+            let over = at(size - 1);
+            assert_eq!(over["over_budget"], true, "{method} at {}", size - 1);
+            assert!(emitted(&over) > size - 1);
+            let mut unmarked = over.clone();
+            unmarked.as_object_mut().unwrap().remove("over_budget");
+            assert_eq!(unmarked, whole, "{method}: the same one item");
+            assert!(
+                over["next_cursor"].is_null(),
+                "{method}: complete for its item"
+            );
+        }
+    }
+
+    /// A repository under a fresh scratch directory, with `files` staged (`stage`) or changed in
+    /// the working tree after one commit of empty versions of them.
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn repository(
+        name: &str,
+        files: &[(&str, String)],
+        stage: bool,
+    ) -> (deep_diff_forge_testkit::Scratch, std::path::PathBuf) {
+        let scratch = deep_diff_forge_testkit::Scratch::new(name);
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            if !stage {
+                std::fs::write(&file, "").unwrap();
+                git(&["add", "-A"]);
+                git(&["commit", "-q", "--no-gpg-sign", "-m", "empty"]);
+            }
+            std::fs::write(&file, text).unwrap();
+        }
+        if stage {
+            git(&["add", "-A"]);
+        }
+        (scratch, root)
+    }
+
+    /// Register KI-276, round 2 (VIEWS-A-M1, VIEWS-CL-2): `review.change`'s page keeps room for
+    /// the `acquisition` member it carries and is marked on the final answer: `over_budget` if and
+    /// only if the answer as written is over `max_bytes`. Astra's repository (one staged file of
+    /// 2,600 `a`s: before, an answer one byte over went unmarked), at its own size and one byte
+    /// below, both views; and the reviewer's sweep (a file three 120-byte directories deep, 47
+    /// budgets from 1,024): none over and unmarked, none marked and within.
+    #[test]
+    fn a_change_is_marked_on_the_answer_it_returns() {
+        let emitted =
+            |answer: &Value| deep_diff_forge_core::json_line_safe(&answer.to_string()).len();
+        // Astra's file, under a directory whose name puts the outline over the request floor.
+        let name = format!("{0}/{0}/test.txt", "d".repeat(200));
+        let (_one, root) = repository(
+            "change-budget",
+            &[(name.as_str(), format!("{}\n", "a".repeat(2600)))],
+            true,
+        );
+        let roots = [root.clone()];
+        let change = |view: &str, selection: &str, max_bytes: usize| {
+            let params = json!({"repo": root.to_str().unwrap(), "selection": selection, "view": view, "max_bytes": max_bytes});
+            review_change(&params, &roots, Wording::Released).unwrap()
+        };
+        for view in ["outline", "hunks"] {
+            let whole = change(view, "staged", crate::views::MAX_MAX_BYTES);
+            let size = emitted(&whole);
+            assert!(whole.get("over_budget").is_none(), "{view}");
+            let at = change(view, "staged", size);
+            assert_eq!((emitted(&at), &at), (size, &whole), "{view} at {size}");
+            let below = change(view, "staged", size - 1);
+            assert_eq!(below["over_budget"], true, "{view} at {}", size - 1);
+        }
+        let deep = format!("{0}/{0}/{0}/f.rs", "d".repeat(120));
+        let (_two, root) = repository(
+            "change-sweep",
+            &[(deep.as_str(), "fn a() {}\n".to_owned())],
+            false,
+        );
+        let roots = [root.clone()];
+        for view in ["outline", "hunks"] {
+            for max_bytes in (1024..=1392).step_by(8) {
+                let params = json!({"repo": root.to_str().unwrap(), "selection": "working_tree", "view": view, "max_bytes": max_bytes});
+                let answer = review_change(&params, &roots, Wording::Released).unwrap();
+                let mut bare = answer.clone();
+                bare.as_object_mut().unwrap().remove("over_budget");
+                assert_eq!(
+                    answer.get("over_budget") == Some(&json!(true)),
+                    emitted(&bare) > max_bytes,
+                    "{view} at {max_bytes}: {} bytes",
+                    emitted(&bare)
+                );
+            }
+        }
+    }
+
+    /// Round 2 (VIEWS-CL-8) and closing 2 (VIEWS-CL-9): a `view` outside the four names, a
+    /// string or not, is refused before Git is run: with a repository no root allows, and with an
+    /// allowed repository whose range Git cannot resolve, the `view` refusal comes first; one of
+    /// the four names gets the repository's or Git's refusal.
+    #[test]
+    fn a_view_is_judged_before_the_repository_is_read() {
+        use crate::protocol::INVALID_PARAMS;
+        // A server with roots, asked for a path none of them holds.
+        let (_roots, root) = repository("view-roots", &[], true);
+        let some = [root];
+        let change = |view: Value| {
+            let params = json!({"repo": "no-such-repo", "selection": "staged", "view": view});
+            review_change(&params, &some, Wording::Released).map_err(|e| (e.code, e.message))
+        };
+        assert_eq!(
+            change(json!(5)),
+            Err((
+                INVALID_PARAMS,
+                "view must be outline, hunks, review or rank, not 5".to_owned()
+            ))
+        );
+        let refused = change(json!("outline")).unwrap_err();
+        assert!(!refused.1.starts_with("view must be"), "{}", refused.1);
+        // Closing 2 (VIEWS-CL-9): a string outside the four names too, on a path no root allows
+        // and on an allowed repository whose range Git cannot resolve.
+        for name in ["bogus", "diagnostics"] {
+            assert_eq!(
+                change(json!(name)),
+                Err((
+                    INVALID_PARAMS,
+                    format!("view must be outline, hunks, review or rank, not {name}")
+                )),
+                "{name}"
+            );
+        }
+        let (_repo, root) = repository(
+            "view-before-git",
+            &[("a.rs", "fn a() {}\n".to_owned())],
+            false,
+        );
+        let roots = [root.clone()];
+        let ranged = |view: &str| {
+            let params = json!({"repo": root.to_str().unwrap(), "selection": "range", "range": "nosuchref..HEAD", "view": view});
+            review_change(&params, &roots, Wording::Released).map_err(|e| (e.code, e.message))
+        };
+        assert_eq!(
+            ranged("bogus"),
+            Err((
+                INVALID_PARAMS,
+                "view must be outline, hunks, review or rank, not bogus".to_owned()
+            ))
+        );
+        let git = ranged("outline").unwrap_err();
+        assert!(!git.1.starts_with("view must be"), "{}", git.1);
+        // Closing 3: the two refusals that still come before the view's, in their released
+        // order: a missing `repo`, then a server started with no `--allow-repo` root.
+        let missing = json!({"selection": "staged", "view": "bogus"});
+        assert_eq!(
+            review_change(&missing, &roots, Wording::Released).map_err(|e| (e.code, e.message)),
+            Err((INVALID_PARAMS, "missing string param 'repo'".to_owned()))
+        );
+        let rootless =
+            json!({"repo": root.to_str().unwrap(), "selection": "staged", "view": "bogus"});
+        assert_eq!(
+            review_change(&rootless, &[], Wording::Released).map_err(|e| (e.code, e.message)),
+            Err((
+                INVALID_PARAMS,
+                "this server reads no repositories; start it with --allow-repo <path>".to_owned()
+            ))
+        );
+    }
+
+    /// Round 2 (VIEWS-CL-5): a whole number written as a float is the integer it names:
+    /// `protocol: 0.0` and `-0.0` are served as `protocol: 0` is, with its answer; `max_bytes`
+    /// written `1e3`, `2.0` or `0.0` is refused as outside its range; a value past 2^53 written as
+    /// a float is the number this server's JSON reader makes of it, which is not exact.
+    #[test]
+    fn a_whole_number_in_any_form_is_that_number() {
+        use crate::protocol::INVALID_PARAMS;
+        let e = Engine::new();
+        let zero = answer(&e, "engine.initialize", &json!({"protocol": 0})).unwrap();
+        for form in [json!(0.0), json!(-0.0)] {
+            assert_eq!(
+                answer(&e, "engine.initialize", &json!({"protocol": form})),
+                Ok(zero.clone()),
+                "{form}"
+            );
+        }
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        for (form, shown) in [
+            (json!(1e3), "1000"),
+            (json!(2.0), "2"),
+            (json!(0.0), "0"),
+            (json!(-0.0), "0"),
+        ] {
+            assert_eq!(
+                answer(
+                    &e,
+                    "review.outline",
+                    &json!({"patch": patch, "max_bytes": form})
+                ),
+                Err((
+                    INVALID_PARAMS,
+                    format!("max_bytes {shown} is outside 1024..=16777216")
+                )),
+                "{form}"
+            );
+        }
+        let far = serde_json::from_str::<Value>("9007199254740993.0").unwrap();
+        let read = whole_number(&far).unwrap().unwrap();
+        // Not the nearest float (…992): the JSON reader's own reading, stated as measured.
+        assert_eq!(read, 9_007_199_254_740_994);
+    }
+
+    /// Closing 2 (Astra, VIEWS-A-R2-M1): required metadata can exceed the budget even when the
+    /// listing is empty. A staged mode-only change in a repository whose whole path is 760 bytes,
+    /// view hunks at 1,024 bytes: no hunk, `over_budget: true` (the complete empty page exceeds
+    /// the budget), and no next cursor. Closing 3: the path is 760 bytes, so with Git's own paths
+    /// under `.git` (under 100 bytes more) it stays well within macOS's 1,024-byte limit (the
+    /// fixture made 1,400 bytes before).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn an_empty_listing_over_its_budget_is_marked_with_no_cursor() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const WHOLE: usize = 760;
+        let scratch = deep_diff_forge_testkit::Scratch::new("change-empty-over");
+        let mut root = std::fs::canonicalize(scratch.path()).unwrap();
+        assert!(root.as_os_str().len() < 500, "{}", root.display());
+        while root.as_os_str().len() < WHOLE {
+            // The bytes of the next name after its `/`; a long stretch leaves at least two bytes,
+            // so the last name is never empty.
+            let left = WHOLE - root.as_os_str().len() - 1;
+            let name = if left > 200 { 200.min(left - 2) } else { left };
+            root.push("d".repeat(name));
+        }
+        assert_eq!(root.as_os_str().len(), WHOLE, "{}", root.display());
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        let file = root.join("run.sh");
+        std::fs::write(&file, "echo\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&["add", "-A"]);
+        let roots = [root.clone()];
+        let params = json!({"repo": root.to_str().unwrap(), "selection": "staged", "view": "hunks", "max_bytes": 1024});
+        let answer = review_change(&params, &roots, Wording::Released).unwrap();
+        assert_eq!(answer["hunks"], json!([]), "{answer}");
+        assert_eq!(answer["selected_hunks"], 0);
+        assert_eq!(answer["over_budget"], true);
+        assert!(answer["next_cursor"].is_null());
     }
 }

@@ -2,6 +2,7 @@
 
 Run: DDF_BIN=target/debug/deep-diff-forge python3 -I sdk/python/test_deep_diff_forge.py
 """
+import errno
 import hashlib
 import json
 import os
@@ -692,6 +693,103 @@ class Socket(unittest.TestCase):
                             client.call("daemon.health")
                     else:
                         self.assertEqual(client.call("daemon.health"), {})
+
+
+class _Closed:
+    """The client's view of a daemon that answered and closed early, without a socket, for
+    ``SocketClient._converse``: every send raises ``broke`` (or takes everything when it is None),
+    the receives hand out ``answer`` and then end as ``then`` (end of file when None)."""
+
+    def __init__(self, broke, answer, then):
+        self.broke, self.answer, self.then, self.received = broke, answer, then, False
+
+    def settimeout(self, _):
+        pass
+
+    def connect(self, _):
+        pass
+
+    def getsockopt(self, level, option, size):
+        uid = os.geteuid()
+        if hasattr(socket, "SO_PEERCRED") and option == socket.SO_PEERCRED:
+            return struct.pack("iII", 1, uid, 0)[:size]
+        return struct.pack("=II", 0, uid).ljust(size, b"\0")
+
+    def send(self, data):
+        if self.broke is not None:
+            raise self.broke
+        return len(data)
+
+    def recv(self, size):
+        self.received = True
+        chunk, self.answer = self.answer[:size], self.answer[size:]
+        if not chunk and self.then is not None:
+            raise self.then
+        return chunk
+
+
+def _converse_closed(broke, answer, then):
+    """``SocketClient._converse`` over a ``_Closed`` connection: its answer or the exception it
+    raised, and whether it received at all."""
+    closed = _Closed(broke, answer, then)
+    try:
+        got = ddf.SocketClient("/nonexistent/d.sock")._converse(closed, b"{}\n", time.monotonic() + 10)
+    except Exception as error:  # noqa: BLE001 - the row compares the very exception
+        got = error
+    return got, closed.received
+
+
+def _broken(kind):
+    """A send or receive error of ``kind``, each a new object so a row can tell which was raised."""
+    return {
+        "EPIPE": lambda: BrokenPipeError(errno.EPIPE, "the send broke"),
+        "ECONNRESET": lambda: ConnectionResetError(errno.ECONNRESET, "the send broke"),
+        "ENOTCONN": lambda: OSError(errno.ENOTCONN, "the send broke"),
+    }[kind]()
+
+
+class BrokenSend(unittest.TestCase):
+    """Lane S1: a send the daemon broke (a broken pipe, a reset, or "not connected" as macOS
+    raises it) reads the answer waiting. With none: the receive ends at end of file, or fails as
+    "not connected" with nothing read -> the send's own error is raised; it fails as a reset with
+    nothing read -> that reset is raised, as in 0.11.1."""
+
+    ANSWER = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"busy"}}\n'
+
+    def test_a_send_the_daemon_broke_reads_the_answer_waiting_or_raises_the_send(self):
+        for kind in ("EPIPE", "ECONNRESET", "ENOTCONN"):
+            with self.subTest(send=kind, answer="waiting"):
+                got, _ = _converse_closed(_broken(kind), self.ANSWER, None)
+                self.assertEqual(got, self.ANSWER, f"a send broken as {kind} lost the answer waiting")
+            for then in (None, OSError(errno.ENOTCONN, "the receive failed")):
+                with self.subTest(send=kind, answer="none", then=repr(then)):
+                    broke = _broken(kind)
+                    got, received = _converse_closed(broke, b"", then)
+                    self.assertTrue(received, f"a send broken as {kind} did not look for an answer")
+                    self.assertIs(got, broke, f"a send broken as {kind}, then a receive that ended as {then!r} "
+                                              f"with nothing read, did not raise the send's own error: {got!r}")
+            with self.subTest(send=kind, answer="none", then="ECONNRESET"):
+                then = ConnectionResetError(errno.ECONNRESET, "the receive failed")
+                got, _ = _converse_closed(_broken(kind), b"", then)
+                self.assertIs(got, then, f"a send broken as {kind}, then a receive that failed as a reset "
+                                         f"with nothing read, did not raise the reset itself: {got!r}")
+
+    def test_other_failures_of_the_exchange_raise_their_own_error(self):
+        for error in (PermissionError(errno.EACCES, "the send failed"), OSError(errno.EIO, "the send failed")):
+            got, received = _converse_closed(error, self.ANSWER, None)
+            self.assertEqual((got, received), (error, False), f"a send that failed as {error!r} was not raised at once")
+        for errno_value in (errno.ECONNRESET, errno.ENOTCONN):
+            then = OSError(errno_value, "the receive failed")
+            got, _ = _converse_closed(None, b"", then)
+            self.assertIs(got, then, f"after a whole send, a receive that failed as {then!r} was not raised as itself")
+            then = OSError(errno_value, "the receive failed")
+            got, _ = _converse_closed(_broken("EPIPE"), b'{"jsonrpc"', then)
+            self.assertIs(got, then, f"a receive that failed as {then!r} after part of an answer was not raised as itself")
+        then = socket.timeout("timed out")
+        got, _ = _converse_closed(_broken("EPIPE"), b"", then)
+        self.assertIs(got, then, "a receive that timed out after a broken send was not raised as the timeout")
+        got, _ = _converse_closed(None, b"", None)
+        self.assertIsInstance(got, ddf.TransportError, "a daemon that closed without an answer was not a TransportError")
 
 
 def _reap(client):
