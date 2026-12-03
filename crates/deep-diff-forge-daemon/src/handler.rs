@@ -1237,7 +1237,7 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
             "repo {sent}: the directories on the way to the paths this read compares could not be looked at within this server's bounds (the time limit, or an entry that cannot be read), so this server refuses the read"
         ),
         Indirection::Nested => format!(
-            "repo {sent}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo) or does not resolve, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files"
+            "repo {sent}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo), does not resolve, or cannot be read, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files"
         ),
         Indirection::NestedEntry => format!(
             "repo {sent}: an untracked nested repository's Git directory holds a HEAD or commondir that is not a regular file (a symbolic link where Git reads a file, a FIFO, a socket, a directory or a device), which this server does not read through, so it refuses the read with untracked files: make it a regular file, ignore that directory, or review without untracked files"
@@ -1246,7 +1246,7 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
             "repo {sent}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files"
         ),
         Indirection::UntrackedUnlooked => format!(
-            "repo {sent}: an untracked entry could not be looked at (its type could not be read, as for a name of 4,096 bytes or more), so this server refuses the read with untracked files: rename or remove it, or review without untracked files"
+            "repo {sent}: an untracked entry could not be looked at (its name is too long for this system by its full path, or its target lies under a directory this process may not search), so this server refuses the read with untracked files: ignore it, remove it, or review without untracked files; a shorter name helps only the first"
         ),
         Indirection::UntrackedPipe => format!(
             "repo {sent}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)"

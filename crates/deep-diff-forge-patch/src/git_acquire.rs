@@ -2560,11 +2560,13 @@ pub fn diff_files(
 
 /// What an untracked entry the look could not look at gives (review of C2.10, F1): with
 /// [`acquire_within`]'s look ([`Indirection::UntrackedUnlooked`]), else the command line's words,
-/// naming the entry in the quoted form of [`deep_diff_forge_core::shown_name`].
+/// naming the entry in the quoted form of [`deep_diff_forge_core::shown_name`]. Both are fixed
+/// text but for that name: nothing of the target or of the system's error (closing ruling row 5:
+/// they name both causes, a name too long by its full path or a target under a directory this
+/// process may not search, and which remedy helps which).
 fn untracked_unlooked(
     looked: bool,
     path: &GitPath,
-    error: &std::io::Error,
 ) -> Result<Result<Vec<GitPath>, Indirection>, GitAcquireError> {
     if looked {
         return Ok(Err(Indirection::UntrackedUnlooked));
@@ -2572,9 +2574,8 @@ fn untracked_unlooked(
     Err(GitAcquireError::FileRefused {
         side: "untracked",
         detail: format!(
-            "{} could not be looked at ({}), so it is not given to Git: rename or remove it, or review without untracked files",
+            "{} could not be looked at (its name is too long for this system by its full path, or its target lies under a directory this process may not search), so it is not given to Git: ignore it, remove it, or review without untracked files; a shorter name helps only the first",
             deep_diff_forge_core::shown_name(&path.display_lossy()),
-            error.kind()
         ),
     })
 }
@@ -2664,7 +2665,7 @@ fn capture_untracked(
         let own = match std::fs::symlink_metadata(&entry) {
             Ok(found) => Some(found.file_type()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return untracked_unlooked(way.is_some(), &path, &error),
+            Err(_) => return untracked_unlooked(way.is_some(), &path),
         };
         let target = match own.filter(std::fs::FileType::is_symlink) {
             None => None,
@@ -2675,7 +2676,7 @@ fn capture_untracked(
                 // same text from the same directory, gets the same error, sees no FIFO, and reads
                 // the link's text
                 Err(error) if link_to_nothing(&error) => None,
-                Err(error) => return untracked_unlooked(way.is_some(), &path, &error),
+                Err(_) => return untracked_unlooked(way.is_some(), &path),
             },
         };
         if target.is_some_and(|kind| kind.is_dir()) {

@@ -771,10 +771,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `an_untracked_link_to_a_fifo_is_refused_with_its_sentence`; the canary's member). A listed
   entry whose type cannot be read (its `lstat`, or a link's `stat`, fails otherwise than by
   finding nothing there, as for a name of 4,096 bytes or more by its absolute path, which Git
-  names by its shorter relative one) is refused as not looked at: "repo {sent}: an untracked
-  entry could not be looked at (its type could not be read, as for a name of 4,096 bytes or
-  more), so this server refuses the read with untracked files: rename or remove it, or review
-  without untracked files" (-32602; the command line names the entry in its quoted form). Before
+  names by its shorter relative one, or as for a link whose target lies under a directory this
+  process may not search) is refused as not looked at: "repo {sent}: an untracked entry could not
+  be looked at (its name is too long for this system by its full path, or its target lies under a
+  directory this process may not search), so this server refuses the read with untracked files:
+  ignore it, remove it, or review without untracked files; a shorter name helps only the first"
+  (-32602; the command line names the entry in its quoted form). Before
   this, such a link to a FIFO outside the roots was given to Git, and the bytes a writer sent
   into it were in the answer (review of C2.10, F1;
   `an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git`,
@@ -789,16 +791,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   server now walks the directories Git's untracked listing probes, and the tracked directories on
   the way, never through a link, asking one `git check-ignore --no-index --stdin` which untracked
   directories are ignored (paths written as `./<path>`: a top-level name beginning with `:` is
-  otherwise read as pathspec magic, measured); an ignored directory is neither looked at nor
-  entered, as Git's listing does not probe it. Three measurements, each on its own fixture: the
+  otherwise read as pathspec magic, measured). An ignored untracked directory is skipped, as
+  Git's listing does not probe it. The walk still enters a directory on the way to a tracked
+  path. Three measurements, each on its own fixture: the
   directories looked at were those Git's listing probes on an ordinary tree, on one with a
   300,000-file ignored tree (which costs one question), and on one with a directory named `:n`.
   A `.git` there that leads outside the roots (it, the Git directory it names, that directory's
   `commondir`, `objects` or `refs`) or does not resolve refuses the read with untracked files
   ("repo {sent}: an untracked directory holds a .git that leads outside the roots this server
-  may read (--allow-repo) or does not resolve, and Git's listing of untracked files would read
-  it, so this server refuses the read with untracked files: ignore that directory, or review
-  without untracked files", -32602). A nested Git directory whose `HEAD` is neither a regular file
+  may read (--allow-repo), does not resolve, or cannot be read, and Git's listing of untracked
+  files would read it, so this server refuses the read with untracked files: ignore that
+  directory, or review without untracked files", -32602; a `.git` file that cannot be read
+  gives the same sentence). A nested Git directory whose `HEAD` is neither a regular file
   nor a link, or whose `commondir` is not a regular file (a link to a file inside the same Git
   directory among them, which Git reads and this server does not read through), refuses with
   "repo {sent}: an untracked nested repository's Git directory holds a HEAD or commondir that is
@@ -811,8 +815,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory`). A directory the walk
   cannot open passes only where Git, opening it by its relative name as the same user, cannot
   either (it is gone, or its own permission denies the reading); any other error, a walk that
-  enters more than 250,000 directories (ignored ones are not entered and are bounded by the time
-  limit only), the time limit, or a `check-ignore` that fails refuses the read as not looked at
+  enters more than 250,000 directories (ignored untracked ones are not entered and are bounded by
+  the time limit only), the time limit, or a `check-ignore` that fails refuses the read as not looked at
   (review of C2.10, F2: `a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either`).
   An unignored untracked directory whose metadata cannot be inspected can refuse the whole read.
   Ignore that directory, review tracked changes only, or restore the intended search permissions
@@ -822,8 +826,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   member). Cost of this change, the median of fifteen reads with untracked files over rpc with no
   other build running, on a repository of 100,000 tracked files in 10,110 directories, the two
   columns being the build with the two changes above (200.4 ms) and the build with this one too
-  (322.2 ms): the walk reads the directories Git's own untracked listing reads, and lists and
-  parses the index; a read without untracked files is unchanged. End to end, from the lane's base
+  (322.2 ms): the walk reads the directories Git's own untracked listing reads, and the
+  directories on the way to tracked paths, ignored or not, and lists and parses the index; a read without untracked files is unchanged. End to end, from the lane's base
   build to the lane, the large untracked read went from 167 to 321 ms; on this repository (821
   tracked files) the difference is under 6 ms.
 - **An untracked path in an error's words is shown safe and bounded** (register KI-305): the
@@ -860,10 +864,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     `objects` or `refs` link, a `commondir` naming outside: Git only tests that they exist), or a
     `.git` file naming a directory that does not exist (a stale linked worktree), or an
     unreadable `.git` file (Git takes the directory for a nested repository);
-  - with untracked files, a nested Git directory whose `HEAD` is a directory, or whose
+  - with untracked files, a nested Git directory whose `HEAD` is a directory or a socket, or whose
     `commondir` is a symbolic link, also one to a regular file inside the same Git directory,
     which Git reads (review of C2.10, Astra M1);
-  - with untracked files, an ignore pattern over 64 KiB (`git check-ignore` cannot be asked);
+  - with untracked files: a read with untracked files can refuse if Git reports a matching
+    ignore pattern longer than 64 KiB for a directory the walk asks about;
   - with untracked files, a working tree whose walk enters more than 250,000 directories;
   - with untracked files, an unignored untracked directory whose metadata cannot be inspected
     (mode 000, or another owner's): it can refuse the whole read. Ignore that directory, review
@@ -875,15 +880,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   for, or allow a root that holds where it leads (a link that resolves inside the roots is
   answered); for a nested repository, ignore that directory or review without untracked files
   (and, for an entry its Git directory holds that this server does not read through, make it a
-  regular file: allowing more roots does not help there); for a name past the bound, rename it
-  shorter or review without untracked files.
-- **Changed behaviour, refused where 0.11.1 returned a result (with the FIFO's bytes) or timed
-  out** (lane C2.10, the security fix itself):
+  regular file: allowing more roots does not help there); for a long untracked entry, rename it
+  shorter or review without untracked files (a compared path under a prefix of 4,096 bytes or
+  more by its absolute name is refused in every selection); for an untracked link whose target
+  lies under a directory this process may not search, ignore or remove it, or review without
+  untracked files (a shorter name does not help).
+- **Changed behaviour, refused where 0.11.1 returned a result or timed out** (lane C2.10, the
+  security fix itself):
   - with untracked files, a read with an untracked link to a FIFO, or a listed path found to be
     a FIFO: 0.11.1 returned a result holding the bytes a writer sent into the FIFO, or held the
     read until the Git limit and timed out;
-  - with untracked files, a nested Git directory whose `HEAD` is a FIFO: 0.11.1 held the read
-    until the Git limit.
+  - with untracked files, a nested Git directory whose `HEAD` is a FIFO: with a FIFO at a nested
+    Git directory's `HEAD`, 0.11.1 could wait until the Git deadline; with input arriving it
+    returned a review. This build refuses the read.
 ### Dependencies
 
 - **`nix` 0.31.3 to 0.32.0** (Dependabot pull request 125, with the fuzz harness's

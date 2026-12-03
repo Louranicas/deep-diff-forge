@@ -3347,7 +3347,7 @@ fn an_untracked_link_to_a_fifo_is_refused_with_its_sentence() {
 /// `.git` that leads outside the roots (lane C2.10 of 0.11.2, KI-309).
 fn nested_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo) or does not resolve, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files",
+        "repo {}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo), does not resolve, or cannot be read, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files",
         sent.display()
     )
 }
@@ -3455,7 +3455,7 @@ fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
         &r.0,
         &away,
         &format!(
-            "repo {}: an untracked entry could not be looked at (its type could not be read, as for a name of 4,096 bytes or more), so this server refuses the read with untracked files: rename or remove it, or review without untracked files",
+            "repo {}: an untracked entry could not be looked at (its name is too long for this system by its full path, or its target lies under a directory this process may not search), so this server refuses the read with untracked files: ignore it, remove it, or review without untracked files; a shorter name helps only the first",
             r.0.display()
         ),
     );
@@ -3509,6 +3509,57 @@ fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
         std::panic::catch_unwind(|| c210_refused_only_with_untracked(&r.0, &away, &sentence));
     mode(0o755);
     if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Review of C2.10, closing ruling row 5: the two refusals whose sentences name a second cause,
+/// each pinned by its own layout. An untracked link whose target lies under a directory this
+/// process may not search (an outside directory of mode 000; a link into a private home has this
+/// shape) gives the `UntrackedUnlooked` sentence, the one an entry past the system's bound gives
+/// (`an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence`); an untracked
+/// directory whose `.git` file cannot be read (mode 000) gives the sentence for a `.git` that
+/// leads outside, does not resolve, or cannot be read. Both are fixed text: no name of the
+/// target, the entry or the system's error.
+#[test]
+fn a_target_that_cannot_be_searched_and_a_git_file_that_cannot_be_read_have_their_sentences() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |at: &Path, m: u32| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    let outside = Scratch::new("c210-c-private-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    let private = away.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("x"), "x\n").unwrap();
+    let r = two_commits("c210-c-private");
+    std::os::unix::fs::symlink(private.join("x"), r.0.join("q")).unwrap();
+    mode(&private, 0o000);
+    let link = std::panic::catch_unwind(|| {
+        c210_refused_only_with_untracked(
+            &r.0,
+            &away,
+            &format!(
+                "repo {}: an untracked entry could not be looked at (its name is too long for this system by its full path, or its target lies under a directory this process may not search), so this server refuses the read with untracked files: ignore it, remove it, or review without untracked files; a shorter name helps only the first",
+                r.0.display()
+            ),
+        );
+    });
+    mode(&private, 0o755);
+    if let Err(panic) = link {
+        std::panic::resume_unwind(panic);
+    }
+    let r = two_commits("c210-c-gitfile");
+    let n = r.0.join("n");
+    std::fs::create_dir_all(&n).unwrap();
+    std::fs::write(n.join(".git"), "gitdir: ../.git\n").unwrap();
+    std::fs::write(n.join("f"), "n\n").unwrap();
+    mode(&n.join(".git"), 0o000);
+    let gitfile = std::panic::catch_unwind(|| {
+        c210_refused_only_with_untracked(&r.0, &away, &nested_refusal(&r.0));
+    });
+    mode(&n.join(".git"), 0o644);
+    if let Err(panic) = gitfile {
         std::panic::resume_unwind(panic);
     }
 }

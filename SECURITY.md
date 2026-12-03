@@ -1596,8 +1596,9 @@ says when it closed:
   Git's untracked listing probes, and the tracked directories on the way, never through a link: a
   directory of a tracked path is entered, a gitlink is not, and any other directory is asked of
   one `git check-ignore --no-index --stdin` (each path written as `./<path>`, so a name beginning
-  with `:` is not read as pathspec magic): an ignored one is neither looked at nor entered, as the
-  listing neither probes nor enters it; any other has its `.git` looked at and refuses the read
+  with `:` is not read as pathspec magic): an ignored untracked directory is skipped, as the
+  listing neither probes nor enters it (the walk still enters a directory on the way to a tracked
+  path); any other has its `.git` looked at and refuses the read
   where it, the Git directory it names, that directory's `commondir`, `objects` or `refs` lead
   outside the roots or do not resolve, where its `HEAD` is neither a regular file nor a link, or
   where its `commondir` is not a regular file (a link to a file inside the same Git directory
@@ -1610,8 +1611,9 @@ says when it closed:
   with a 300,000-file ignored tree (which costs one question), and on one with a directory named
   `:n`. A directory the walk cannot open passes only where Git, opening it by its relative name
   as the same user, cannot either (it is gone, or its own permission denies the reading); any
-  other error, a walk that enters more than 250,000 directories (ignored ones are not entered and
-  are bounded by the time limit only), the time limit, or a `check-ignore` that fails refuses the
+  other error, a walk that enters more than 250,000 directories (ignored untracked ones are not
+  entered and are bounded by the time limit only), the time limit, or a `check-ignore` that fails
+  or reports a matching pattern longer than 64 KiB refuses the
   read as not looked at (`an_untracked_nested_git_directory_that_leads_outside_is_refused`,
   `what_the_look_at_nested_git_directories_lets_through_is_answered_as_before`,
   `a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either`,

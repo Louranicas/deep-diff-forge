@@ -5062,9 +5062,7 @@ mod tests {
     /// [`end_cut`]'s length, then a line end, and a shown form holds no raw newline);
     /// `counted_name` (around one shown form, by [`middle_cut`] and [`end_cut`]); `sections`
     /// (a patch parted whole at its section starts).
-    const CUT_FUNCTIONS: [(&str, &str); 12] = [
-        ("hook.rs", "escape_len"),
-        ("hook.rs", "cut_escaped"),
+    const CUT_FUNCTIONS: [(&str, &str); 10] = [
         ("hook.rs", "middle_cut"),
         ("hook.rs", "quoted_cut"),
         ("hook.rs", "end_cut"),
