@@ -2688,6 +2688,75 @@ fn council_errors_are_terminal_safe_and_bounded() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("bytes omitted"));
 }
 
+/// KI-322 (lane AGY-1 of 0.11.2; the idea from `2b94af5c` of pull request 137): council storage's
+/// Git calls (`prepare` captures the repository, `status` fingerprints it) run with the system
+/// attributes file off, also when the controller inherits `GIT_ATTR_NOSYSTEM=0`. A `git` first
+/// in `PATH` records the value of every call, then runs the real Git.
+#[test]
+fn council_git_calls_never_read_the_system_attributes_file() {
+    let f = Fixture::new();
+    let log = f.root.join("git-calls.log");
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s %s\\n' \"${{GIT_ATTR_NOSYSTEM-unset}}\" \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        real.trim()
+    );
+    // Written by a child process (ETXTBSY: see the fixture's other programs).
+    assert!(
+        Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+                &script,
+                f.bin.join("git").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        vec![
+            "prepare",
+            f.request.to_str().unwrap(),
+            f.run.to_str().unwrap(),
+        ],
+        vec!["status", f.run.to_str().unwrap()],
+    ] {
+        let out = f
+            .command(&args, "normal")
+            .env("GIT_ATTR_NOSYSTEM", "0")
+            .output()
+            .unwrap();
+        assert!(
+            matches!(out.status.code(), Some(0 | 7)),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        calls.lines().count() >= 2,
+        "(control) council made no Git call through the recording git: {calls}"
+    );
+    let on: Vec<&str> = calls
+        .lines()
+        .filter(|line| !line.starts_with("1 "))
+        .collect();
+    assert!(
+        on.is_empty(),
+        "a council Git call ran without GIT_ATTR_NOSYSTEM=1 (an inherited 0 or none), so it read the system attributes file: {on:?}"
+    );
+}
+
 /// KI-020: the fake runtime is handed the whole container environment as `--env` values (and the
 /// flags that switch off every source Podman adds), and those values are exactly the job record's
 /// `environment`. The real container's own environment is compared in `council_sandbox.rs`.

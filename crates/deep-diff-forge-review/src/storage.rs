@@ -1113,5 +1113,13 @@ mod tests {
                 .get_envs()
                 .any(|(name, value)| name == "GIT_NO_LAZY_FETCH" && value == Some("1".as_ref()))
         );
+        // KI-322: the system attributes file is not read, and the value is set on the command,
+        // so an inherited `GIT_ATTR_NOSYSTEM=0` is replaced.
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "GIT_ATTR_NOSYSTEM" && value == Some("1".as_ref())),
+            "council storage's Git reads the system attributes file"
+        );
     }
 }

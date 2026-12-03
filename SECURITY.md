@@ -1534,7 +1534,17 @@ says when it closed:
   directly and through `include.path` and `includeIf`
   (`protected_config_keeps_its_filters_and_runs_nothing_else`): only the user's filter ran and the
   capture was byte for byte the one taken without the planted programs. The review of an LFS file
-  is a review of its pointer, not of the object it names.
+  is a review of its pointer, not of the object it names. Since 0.11.2
+  every Git process the product starts sets `GIT_ATTR_NOSYSTEM=1`, over any inherited value, so
+  Git does not read its implicit system attributes file (`$(prefix)/etc/gitattributes`, the file
+  `git var GIT_ATTR_SYSTEM` names); before, only the file-pair comparison and the hooks' scratch
+  repository set it (`every_git_call_runs_with_the_system_attributes_file_off`,
+  `cli/tests/git_system_attributes.rs`). An attributes file that configuration names with
+  `core.attributesFile` (the system's, the user's or the repository's) is still read, that file
+  too (limit L2a states it for the repository's configuration; the same holds for the user's and the
+  system's; `an_attributes_file_configuration_names_is_still_read`). The
+  product's own call sites set the variable; a library caller can set it otherwise through
+  `GitAcquireOptions::env`.
 - **A file pair is compared through Git, outside any repository (since 0.6.0).**
   `deep-diff-forge <old> <new>` refuses a path that is itself a symbolic link, a directory or a
   special file, and two files over the 64 MiB budget, then runs `git diff --no-index` with the
