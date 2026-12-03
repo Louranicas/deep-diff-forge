@@ -796,7 +796,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   it. The directory is then resolved by this server's own rules (the system's strict resolution,
   since C2.8m with this server's own walk, which must agree with it;
   for every other file this server reads, a bound on the joined path), which refuse some names
-  Git resolves; an unchanged regular file whose whole read has the length `lstat` gave, and which the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space), is resolved as before, and only such a file
+  Git resolves; an unchanged regular file whose whole read has the length `lstat` gave, and which the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space), keeps the exemption from that bound on the joined path, and only such a file
   (review round 1, ruling row 1, and the closing ruling row 1: a bound on
   every file had refused a 4,096-byte `commondir` the base answered). Then, as before, the roots
   before anything in it is opened, and the walk. Measured with Git 2.56.1: Git reads the

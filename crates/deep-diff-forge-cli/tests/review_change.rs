@@ -2401,8 +2401,7 @@ fn refusal_differs(sup: &Path) -> Option<String> {
 const MACOS_SPELLING_REFUSED: usize = 1024;
 
 /// The mismatches of one of C2.8b's four tests, `member: expected …, got …`, reported together at
-/// its end, so that one run shows every member that differs, not the first (lane C2.8m: the
-/// first macOS run stopped each test at its first member).
+/// its end, so that one run shows every member that differs, not the first (lane C2.8m).
 #[derive(Default)]
 struct Mismatches(Vec<String>, usize);
 
