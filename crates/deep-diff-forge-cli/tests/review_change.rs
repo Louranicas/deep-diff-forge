@@ -3550,3 +3550,148 @@ fn a_target_that_cannot_be_searched_and_a_git_file_that_cannot_be_read_have_thei
         std::panic::resume_unwind(panic);
     }
 }
+
+/// Set the mode of the index entry `name` to `mode` in the version-2 index file `index`, and its
+/// trailing checksum to zeros (which Git takes as "not written"): what a writer under the root can
+/// do to `.git/index` (`git update-index` writes only the four modes Git makes).
+fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+    let mut bytes = std::fs::read(index).unwrap();
+    assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+    let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    let mut at = 12;
+    let mut hit = 0;
+    for _ in 0..count {
+        let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+        let len = usize::from(flags & 0xfff);
+        if &bytes[at + 62..at + 62 + len] == name {
+            bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+            hit += 1;
+        }
+        at += (62 + len + 8) / 8 * 8;
+    }
+    assert_eq!(hit, 1, "{name:?}");
+    let end = bytes.len();
+    bytes[end - 20..].fill(0);
+    std::fs::write(index, bytes).unwrap();
+}
+
+/// Lane STREAM, KI-339 and finding 3: Git reads a submodule's HEAD through `<path>/.git` for a
+/// gitlink of any mode with a gitlink's type bits (`160755`, `160644`: listed as such, skipped by
+/// C2.8's look, which tested the text `160000 `), and for a regular file or a symbolic link of
+/// the index whose working-tree entry has become a directory (`check_removed`); on the base and
+/// on 0.11.1 the outside HEAD's commit id was in the working-tree answer (measured). Each is
+/// looked at now and refused with C2.8's sentence where its `.git` leads outside; staged reads
+/// none of it and is answered. An index entry of a type Git does not read in a work tree (Git
+/// stops on it, "unsupported `ce_mode`") is refused with the same sentence. Controls: the same
+/// forms with the Git directory under the root are answered.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per form, each with its control"
+)]
+fn every_entry_git_reads_as_a_submodule_is_looked_at_by_its_type_bits() {
+    let outside = outside_with("stream-f1-outside", "STREAM_F1_OUTSIDE");
+    let outside_head = head_of(&outside.0);
+    for (form, lead_outside) in [
+        ("gitlink 160755", true),
+        ("gitlink 160644", true),
+        ("gitlink 160755 inside", false),
+        ("file replaced", true),
+        ("link replaced", true),
+        ("deep file replaced", true),
+        ("file replaced inside", false),
+        ("unknown type", true),
+    ] {
+        let sup = two_commits(&format!("stream-f1-{}", form.replace(' ', "-")));
+        let at = match form {
+            "link replaced" => {
+                std::os::unix::fs::symlink("src", sup.0.join("l")).unwrap();
+                git(&sup.0, &["add", "l"]);
+                git(&sup.0, &["commit", "-qm", "link"]);
+                sup.0.join("l")
+            }
+            "deep file replaced" => sup.0.join("sub/x.txt"),
+            f if f.starts_with("file replaced") => {
+                std::fs::write(sup.0.join("m"), "m\n").unwrap();
+                git(&sup.0, &["add", "m"]);
+                git(&sup.0, &["commit", "-qm", "file"]);
+                sup.0.join("m")
+            }
+            _ => {
+                let sub = sup.0.join("m");
+                std::fs::create_dir(&sub).unwrap();
+                git(&sub, &["init", "-q"]);
+                std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+                git(&sub, &["add", "f.txt"]);
+                git(&sub, &["commit", "-qm", "m"]);
+                git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+                git(&sup.0, &["commit", "-qm", "gitlink"]);
+                sub
+            }
+        };
+        // the entry: a directory whose `.git` names a Git directory outside the root, or one
+        // under it (`inside`, a copy of the outside repository's)
+        if std::fs::symlink_metadata(&at).unwrap().is_dir() {
+            std::fs::remove_dir_all(at.join(".git")).unwrap();
+        } else {
+            std::fs::remove_file(&at).unwrap();
+            std::fs::create_dir(&at).unwrap();
+        }
+        let named = if lead_outside {
+            outside.0.join(".git")
+        } else {
+            let inside = sup.0.join("inside");
+            git(
+                &sup.0,
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    &outside.0.display().to_string(),
+                    "inside",
+                ],
+            );
+            inside
+        };
+        std::fs::write(at.join(".git"), format!("gitdir: {}\n", named.display())).unwrap();
+        let rel = at
+            .strip_prefix(&sup.0)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec();
+        match form {
+            "gitlink 160755" | "gitlink 160755 inside" => {
+                set_index_mode(&sup.0.join(".git/index"), &rel, 0o160_755);
+            }
+            "gitlink 160644" => set_index_mode(&sup.0.join(".git/index"), &rel, 0o160_644),
+            "unknown type" => set_index_mode(&sup.0.join(".git/index"), &rel, 0o170_000),
+            _ => {}
+        }
+        let engine = allowing(&[&sup.0]);
+        let read = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+        );
+        if lead_outside {
+            let refused = read.err().unwrap_or_else(|| panic!("{form}: answered"));
+            assert_eq!(refused.message, submodule_refusal(&sup.0), "{form}");
+            assert!(!refused.message.contains(&outside_head), "{form}");
+        } else {
+            let answer = read.unwrap_or_else(|e| panic!("{form}: refused: {}", e.message));
+            assert!(
+                answer.to_string().contains(&outside_head),
+                "{form}: (control) not read"
+            );
+        }
+        let staged = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "staged", "view": "hunks"}),
+        )
+        .unwrap_or_else(|e| panic!("{form}: staged refused: {}", e.message));
+        assert!(
+            !staged.to_string().contains(&outside_head),
+            "{form}: staged"
+        );
+    }
+}

@@ -58,6 +58,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Security
 
+- **Every index entry Git reads as a submodule is looked at before a working-tree read** (lane
+  STREAM, register KI-339 and finding 3; advisory DDF-2026-013). Git 2.56.1 tells a gitlink by its
+  mode's type bits (`S_ISGITLINK`), and reads a submodule's HEAD through `<path>/.git` also where
+  the index has a regular file or a symbolic link and the working tree a directory
+  (`check_removed`). C2.8's look took only entries listed as exactly `160000`: a gitlink of mode
+  `160755` in an index a writer under the root changed, or a tracked file or link replaced by a
+  directory whose `.git` names a Git directory outside the roots, put the outside HEAD's commit id
+  in a working-tree answer (measured on 0.11.1 and on the earlier commits of 0.11.2). Both are
+  looked at now as gitlinks are; the hooks' list of submodules whose own filters are switched off
+  takes a gitlink by its type bits too (a stop ran the filter of a submodule whose gitlink had
+  mode `160755`, measured). **Changed behaviour:** a working-tree read is refused with the
+  submodule sentence where such an entry's Git directory cannot be verified, and where an index
+  entry has a type Git does not read in a work tree (Git itself stopped on it: "unsupported
+  ce_mode"); the hooks' submodule listing fails where `git ls-files` lists a record not in Git's
+  form. A tracked path whose working-tree entry cannot be looked at by `lstat` for a reason Git's
+  own `lstat` need not meet (a name too long for this process's absolute path but not for Git's
+  relative one) refuses too.
+
 - **A hook whose session lock file was found removed or replaced writes nothing over another
   hook's state** (package P5e, the limit 0.11.1 stated). A cleanup that removes the hooks' lock
   files one by one (`git clean -xfd` when a file of the hooks' directory is tracked, a

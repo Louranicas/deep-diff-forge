@@ -47,7 +47,7 @@
 //! and modes, not that commit's.
 
 use crate::git_acquire::{
-    Runner, deadline_after, neutral_filters, path_from_bytes, repository_filters_off,
+    Runner, deadline_after, index_record, neutral_filters, path_from_bytes, repository_filters_off,
     unprotected_filter_names,
 };
 use crate::{GitAcquireError, GitAcquireOptions};
@@ -1544,11 +1544,14 @@ struct SubmoduleLook<'a> {
 }
 
 impl SubmoduleLook<'_> {
-    /// The paths the index of the working tree at `top` records as submodules (mode 160000, at
-    /// any stage, each path once), from `top`, as Git wrote them. An unmerged gitlink (stages 1
-    /// to 3) is a checked-out submodule all the same, and `git add --all` had Git run a status
-    /// in it under its own configuration: its filter ran (review of C2 round 2, C2-CL-R2-H2,
-    /// package C2b; 0.11.1 too).
+    /// The paths the index of the working tree at `top` records as submodules (a mode with a
+    /// gitlink's type bits, `160000` and any other permission bits, as Git tests it with
+    /// `S_ISGITLINK`; at any stage, each path once), from `top`, as Git wrote them. An unmerged
+    /// gitlink (stages 1 to 3) is a checked-out submodule all the same, and `git add --all` had
+    /// Git run a status in it under its own configuration: its filter ran (review of C2 round 2,
+    /// C2-CL-R2-H2, package C2b; 0.11.1 too). A gitlink of mode `160755` was not listed, and a
+    /// stop ran that submodule's own filter (lane STREAM, KI-339, measured). A record not in the
+    /// form Git writes is an error, never skipped.
     fn gitlinks(&self, top: &Path) -> Result<Vec<Vec<u8>>, GitAcquireError> {
         let listing = Runner {
             options: self.options,
@@ -1566,14 +1569,21 @@ impl SubmoduleLook<'_> {
             &[0],
             INDEX_LISTING_CAP,
         )?;
-        // each entry is `MODE ID STAGE\tPATH`; the stages of one path are listed together
+        // each entry is `MODE ID STAGE\tPATH` and ends in a NUL; the stages of one path are
+        // listed together
         let mut paths: Vec<Vec<u8>> = Vec::new();
-        for entry in listing.split(|byte| *byte == 0) {
-            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
-                continue;
+        let records = listing.strip_suffix(&[0]).unwrap_or(&listing);
+        for entry in records
+            .split(|byte| *byte == 0)
+            .filter(|_| !listing.is_empty())
+        {
+            let Some((mode, path)) = index_record(entry) else {
+                return Err(GitAcquireError::InvalidSelection {
+                    detail: "git ls-files listed a record that is not in the form Git writes"
+                        .to_owned(),
+                });
             };
-            let (head, path) = (&entry[..tab], &entry[tab + 1..]);
-            if head.starts_with(b"160000 ") && paths.last().is_none_or(|last| last != path) {
+            if mode & 0o170_000 == 0o160_000 && paths.last().is_none_or(|last| last != path) {
                 paths.push(path.to_vec());
             }
         }
@@ -1885,5 +1895,108 @@ mod tests {
         // a file the account opens is not named
         let (found, whole) = unreadable_among(root, paths.into_iter(), &|_| true, 10, later);
         assert!(found.is_empty() && whole, "{found:?}");
+    }
+}
+
+/// Lane STREAM (KI-339): the hooks' list of submodules tests a gitlink as Git does.
+#[cfg(test)]
+#[cfg(unix)]
+mod gitlink_mode_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "advice.addEmbeddedRepo=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Set the mode of the index entry `name` to `mode` in a version-2 index file, and its
+    /// trailing checksum to zeros (which Git takes as "not written"): what a writer under the
+    /// root can do to `.git/index`.
+    fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+        let mut bytes = std::fs::read(index).unwrap();
+        assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+        let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let mut at = 12;
+        let mut hit = 0;
+        for _ in 0..count {
+            let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+            let len = usize::from(flags & 0xfff);
+            if &bytes[at + 62..at + 62 + len] == name {
+                bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+                hit += 1;
+            }
+            at += (62 + len + 8) / 8 * 8;
+        }
+        assert_eq!(hit, 1, "{name:?}");
+        let end = bytes.len();
+        bytes[end - 20..].fill(0);
+        std::fs::write(index, bytes).unwrap();
+    }
+
+    /// A gitlink whose index mode is `160755` (a gitlink's type bits, other permission bits) is
+    /// listed as a submodule, so its own filters are switched off at a stop (before: not listed,
+    /// and a stop ran the submodule's own filter, measured); `160000` is listed as before; a
+    /// regular file of mode `100755` is not.
+    #[test]
+    fn a_gitlink_is_listed_by_its_type_bits() {
+        let dir = Scratch::new("judge-gitlink-mode");
+        let top = dir.path().to_path_buf();
+        git(&top, &["init", "-q"]);
+        std::fs::write(top.join("a"), "a\n").unwrap();
+        let m = top.join("m");
+        std::fs::create_dir(&m).unwrap();
+        git(&m, &["init", "-q"]);
+        std::fs::write(m.join("s"), "s\n").unwrap();
+        git(&m, &["add", "s"]);
+        git(&m, &["commit", "-qm", "s"]);
+        git(&top, &["add", "a", "m"]);
+        git(&top, &["commit", "-qm", "one"]);
+        let options = GitAcquireOptions {
+            env: vec![
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ],
+            ..GitAcquireOptions::default()
+        };
+        let look = SubmoduleLook {
+            options: &options,
+            deadline: deadline_after(std::time::Duration::from_secs(30)),
+            left: SUBMODULES_CAP,
+        };
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "(control) 160000"
+        );
+        set_index_mode(&top.join(".git/index"), b"m", 0o160_755);
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "a gitlink of mode 160755 is not listed"
+        );
+        set_index_mode(&top.join(".git/index"), b"a", 0o100_755);
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "a file is listed"
+        );
     }
 }

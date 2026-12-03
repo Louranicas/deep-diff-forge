@@ -2925,3 +2925,70 @@ fn a_fifo_already_present_is_absent_and_an_unsearchable_untracked_directory_refu
         assert!(matches!(answer, Ok(Ok(_))), "private, {remedy}: {answer:?}");
     }
 }
+
+/// Set the mode of the index entry `name` to `mode` in the version-2 index file `index`, and its
+/// trailing checksum to zeros (which Git takes as "not written").
+fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+    let mut bytes = std::fs::read(index).unwrap();
+    assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+    let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    let mut at = 12;
+    let mut hit = 0;
+    for _ in 0..count {
+        let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+        let len = usize::from(flags & 0xfff);
+        if &bytes[at + 62..at + 62 + len] == name {
+            bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+            hit += 1;
+        }
+        at += (62 + len + 8) / 8 * 8;
+    }
+    assert_eq!(hit, 1, "{name:?}");
+    let end = bytes.len();
+    bytes[end - 20..].fill(0);
+    std::fs::write(index, bytes).unwrap();
+}
+
+/// Lane STREAM, KI-339, the third site: the walk of a read with untracked files does not enter a
+/// gitlink of mode `160000` (Git's untracked listing does not descend into a gitlink), and does
+/// enter one of another mode with a gitlink's type bits (Git does not descend into it either:
+/// entering is the safe direction, a superset of what Git probes; nothing is skipped that was
+/// looked at before). Measured on the library's read alone (the server's submodule look, which
+/// refuses both, runs before it).
+#[test]
+fn the_untracked_walk_enters_a_gitlink_of_another_mode() {
+    let scratch = Scratch::new("stream-f1-nested");
+    let top = scratch.path().to_path_buf();
+    let outside = outside_repository(&top, false);
+    let root = top.join("root");
+    let sup = root.join("sup");
+    std::fs::create_dir_all(&sup).unwrap();
+    git_out(&sup, &["init", "-q"]);
+    std::fs::write(sup.join("a"), "a\n").unwrap();
+    let m = sup.join("m");
+    std::fs::create_dir(&m).unwrap();
+    git_out(&m, &["init", "-q"]);
+    std::fs::write(m.join("f"), "f\n").unwrap();
+    git_out(&m, &["add", "f"]);
+    git_out(&m, &["commit", "-q", "-m", "m"]);
+    git_out(
+        &sup,
+        &["-c", "advice.addEmbeddedRepo=false", "add", "a", "m"],
+    );
+    git_out(&sup, &["commit", "-q", "-m", "one"]);
+    std::fs::remove_dir_all(m.join(".git")).unwrap();
+    std::fs::write(m.join(".git"), format!("gitdir: {}\n", outside.display())).unwrap();
+    std::fs::write(sup.join("u.txt"), "u\n").unwrap();
+    let canonical = std::fs::canonicalize(&root).unwrap();
+    let skipped = read_within(&sup, &canonical, &GitSelection::WorkingTree, true);
+    assert!(
+        !matches!(skipped, Ok(Err(Indirection::Nested))),
+        "(control) a gitlink of mode 160000 was entered: {skipped:?}"
+    );
+    set_index_mode(&sup.join(".git/index"), b"m", 0o160_755);
+    let entered = read_within(&sup, &canonical, &GitSelection::WorkingTree, true);
+    assert!(
+        matches!(entered, Ok(Err(Indirection::Nested))),
+        "a gitlink of mode 160755 was not entered: {entered:?}"
+    );
+}
