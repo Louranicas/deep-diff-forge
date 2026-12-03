@@ -1710,6 +1710,8 @@ fn an_unwritable_checkpoint_under_a_long_path_still_says_nothing_was_appended() 
 /// kill mid-append (`ulimit -f`, SIGXFSZ), is reported by a dry run, then cut off by the next
 /// executing import, its bytes kept beside the journal, and the import proceeds. The same limit
 /// with SIGXFSZ ignored is a write error that is cut off again: a refusal, nothing appended.
+/// The kill is either the command's own death by SIGXFSZ or, where the command re-started itself
+/// without an inherited descriptor, its exit 153 (lane C2.8m, part three, KI-338).
 #[test]
 fn a_torn_last_record_is_cut_off_and_kept_and_the_import_proceeds() {
     use std::os::unix::process::ExitStatusExt as _;
@@ -1732,10 +1734,15 @@ fn a_torn_last_record_is_cut_off_and_kept_and_the_import_proceeds() {
     refused(&efbig, "nothing was appended");
     assert_eq!(fs::read(f.journal()).unwrap(), before);
     let killed = limited("");
-    assert_eq!(
-        killed.status.signal(),
-        Some(25),
-        "SIGXFSZ: {}",
+    // (lane C2.8m, part three, KI-338: the command ended for SIGXFSZ (25) on either of its two
+    // paths: killed by it; or, where it was started holding a descriptor above 2 (as CI's runner
+    // hands one down), re-started without it (`start_without_inherited_descriptors`), its
+    // re-started controller killed by it and the command exiting 128 + 25 = 153, as
+    // `docs/REVIEW_COUNCIL.md` states)
+    assert!(
+        killed.status.signal() == Some(25) || killed.status.code() == Some(128 + 25),
+        "SIGXFSZ, killed or as a re-started controller's exit 153: {:?}: {}",
+        killed.status,
         stderr(&killed)
     );
     let torn = fs::read(f.journal()).unwrap();
