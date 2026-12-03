@@ -222,6 +222,12 @@ Stated limits by row:
   the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs`
   as links to a repository outside the root put its history in a range and a working-tree answer,
   and an `index` that is a link had a working-tree read refresh the file outside (measured).
+  On macOS, which resolves no path of 1,024 bytes or more, a submodule whose `.git` file or
+  `commondir` names its directory by a joined spelling that long is refused (already observed
+  before C2.8m on the macOS CI image: C2.8b's own check, by the system's path limit). Git can
+  resolve a long `commondir` spelling when the resolved path it builds stays within the system's
+  limit, and does not resolve the target of such a `.git` file (it checks the spelling with
+  `/HEAD` appended): the refusals measured on the macOS CI job, Git's reading from its source.
 - **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a
   file that also has a name outside the roots is read (measured).
 - **L2d** (row 2): a working-tree read can have Git refresh the cached stat data of the
@@ -1531,7 +1537,17 @@ says when it closed:
   directly and through `include.path` and `includeIf`
   (`protected_config_keeps_its_filters_and_runs_nothing_else`): only the user's filter ran and the
   capture was byte for byte the one taken without the planted programs. The review of an LFS file
-  is a review of its pointer, not of the object it names.
+  is a review of its pointer, not of the object it names. Since 0.11.2
+  every Git process the product starts sets `GIT_ATTR_NOSYSTEM=1`, over any inherited value, so
+  Git does not read its implicit system attributes file (`$(prefix)/etc/gitattributes`, the file
+  `git var GIT_ATTR_SYSTEM` names); before, only the file-pair comparison and the hooks' scratch
+  repository set it (`every_git_call_runs_with_the_system_attributes_file_off`,
+  `cli/tests/git_system_attributes.rs`). An attributes file that configuration names with
+  `core.attributesFile` (the system's, the user's or the repository's) is still read, that file
+  too (limit L2a states it for the repository's configuration; the same holds for the user's and the
+  system's; `an_attributes_file_configuration_names_is_still_read`). The
+  product's own call sites set the variable; a library caller can set it otherwise through
+  `GitAcquireOptions::env`.
 - **A file pair is compared through Git, outside any repository (since 0.6.0).**
   `deep-diff-forge <old> <new>` refuses a path that is itself a symbolic link, a directory or a
   special file, and two files over the 64 MiB budget, then runs `git diff --no-index` with the

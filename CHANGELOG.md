@@ -321,8 +321,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `commondir` of line ends only, which Git reads as the Git directory itself); a NUL in the name;
   a name that resolves to nothing or to a regular file; a file over 1 MiB (Git reads a `commondir`
   of any length); for every other file this server reads, a name joined to 4,096 bytes or more (this server's
-  own bound); a name this server's strict resolution refuses where Git resolves it component by
-  component (a regular file followed by `..`); a `.git` that is a FIFO or a socket; a FIFO or an
+  own bound); on macOS, which resolves no path of 1,024 bytes or more, a name joined to that
+  length (already observed before C2.8m on the macOS CI image: C2.8b's own check, by the system's
+  path limit; Git can resolve a long `commondir` spelling when the resolved path it builds stays
+  within the system's limit, and does not resolve the target of such a `.git` file); a name with a
+  `..` after a component that is not a directory, which Git resolves component by component (a
+  regular file followed by `..`; since C2.8m refused on every system by this server's own walk,
+  which the system's `realpath(3)` must agree with: macOS's took such a `..` by its text, and the
+  name was answered there before C2.8m, measured on the macOS CI job; 0.11.1's answers on macOS
+  are inferred, not run); a `.git` that is a FIFO or a socket; a FIFO or an
   unreadable directory above the gitlink (before C2.8b also a name ending in white space, ASCII or
   Unicode, or not UTF-8, a final `\r`, more than one final line end, a file over 4,096 bytes); and,
   concurrently, a `.git` file or `commondir` whose length changes between the look and the read
@@ -780,6 +787,120 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `stated_limit_ki303_names_that_are_not_utf8_can_be_shown_alike`); `agent policy-accept` prints a
   policy name unquoted (KI-304); an error of the Git acquisition puts an untracked path between
   backticks (KI-305).
+### Views: a cursor belongs to the engine that listed it (lane VIEWS)
+
+- **A cursor of `review.outline`, `review.hunks` and `review.change` (and `--outline`, `--hunks`,
+  `review_outline`, `review_hunks`, `review_change`) continues a listing only on an engine whose
+  listing gives every position the same unit** (register KI-277). A cursor was bound to the patch and
+  the selection, not to the engine whose risk order it paged: the published 0.10.0's cursor
+  `2c92f7261aaa5d22.31867882.5.0`, given to 0.11.1 with the same patch, gave an outline that
+  listed `src/f.sh` twice and `src/b.rs` never, and whose last page said it was the last (an
+  upgrade between two pages, the MCP server keeping no state, so a restart onto a new build, was
+  enough). A cursor is a position, not a proof of what was read: an altered position inside the
+  listing is served from there; the three fields are 64-bit digest prefixes that detect a cursor
+  used with another patch, selection or engine by accident, not an authenticated token.
+  The engine part is computed on every page, each file's path hashed once for all its hunks: an
+  outline page over 10,000 one-line files took about 30 ms more than on 0.11.1 (135 against
+  106 ms, best of five, beside other lanes' builds; the reviewer measured about 16 ms), and time
+  stays linear in the patch (a 32,768-byte path with 4,000 hunks: 0.07 s an MCP outline page,
+  where hashing the path for each hunk took 2.2 s). A cursor is still four dot-separated fields; its second is now
+  `<selection key>-<engine part>`, both 16 hex digits: the engine part is the SHA-256 of the
+  scorer's identity (`tool.scorer_sha256` of `rank.v0`, which `diff.diagnostics` cursors bind)
+  and of the listing itself (for the outline, file by file its path, score, signals and the
+  addresses of its hunks in order; for hunks, the address of every unit in order: the SHA-256 the
+  documents print for a hunk, of its path, ranges and lines), so a listing that would give a
+  position another file, hunk or line, whatever moved it (the scorer's sources, the parse, the
+  core crate's helpers), has another engine part. The selection
+  key reads each name whole (length-prefixed); before, names were joined by a newline, so
+  `paths: ["a", "b"]` and `["a\nb"]` shared a key. **Changed behaviour:** a cursor minted by
+  0.11.1 or earlier is refused with error -32602 (exit 2 on the command line), `invalid cursor:
+  it belongs to another engine (a cursor of release 0.11.1 or earlier); ask for the first page
+  again, without a cursor`, where 0.11.1 continued from it (and misread it when the order had
+  changed); a cursor of another engine of this form is refused with `invalid cursor: it belongs
+  to another engine; ask for the first page again, without a cursor`. A cursor of another patch
+  is still refused as `it belongs to another patch`, a malformed one as `expected four
+  dot-separated fields`, word for word as before. The `protocol_compat` replay of the published
+  0.10.0 transcript names the two cursors it records as changed (each checked to keep its patch
+  part and its positions) and holds that the tree refuses both as another engine's.
+- **Parameters are read as their schema says** (registers KI-282 and KI-283), on the daemon,
+  `rpc` and MCP alike, through one reading of an optional parameter and one of a whole number.
+  **Changed behaviour, accepted where 0.11.1 refused:** a whole number written with a fraction
+  part of zero is an `integer` (`max_bytes: 4096.0`, MCP `code: 7.0`, `protocol: 2.0`; 0.11.1:
+  "param 'max_bytes' must be a non-negative integer", "max_bytes must be an integer from 2048 to
+  33554432", "code must be an integer"); `null` for an optional parameter is the parameter absent
+  for every one alike (`max_bytes`, `require_files`, `require_hunks`, `addresses`, `paths`,
+  `include_untracked`, `view`, and MCP's `detail`, `paths`, `family`, `view`; 0.11.1 refused all
+  but `cursor`, whose `null` was already absent); a REQUIRED parameter that is `null` keeps its
+  0.11.1 words (MCP `selection: null`: `selection must be one of [...]`). A whole number written
+  as a float is that number: `protocol: 0.0` and `-0.0` are served as `protocol: 0` (0.11.1: error
+  2), `protocol: 2.0` as 2; `max_bytes` written `1e3`, `2.0`, `0.0` or `-0.0` is refused as
+  outside the range (`max_bytes 1000 is outside 1024..=16777216`; 0.11.1: "must be a
+  non-negative integer"); a number past 2^53 written as a float is the number the JSON reader
+  makes of it, not exact (`9007199254740993.0` is read as 9007199254740994). `review.change`
+  judges `view` (a string outside `outline`, `hunks`, `review`, `rank`, or any value that is not
+  a string) after it checks that `repo` is a string and that the server was started with an
+  `--allow-repo` root, and before it resolves the repository, reads `selection` or runs Git: an
+  invalid `view` with a repository outside the roots, an invalid `selection` or a range Git
+  cannot resolve now gets the view's refusal (0.11.1: the repository's, the selection's or
+  Git's).
+  `engine.initialize`'s `protocol: null` stays
+  refused: it names no protocol, and is not read as the newest. **Reported differently:** a `max_bytes` that is a
+  whole number below zero or from 2^64 up is refused as outside the range, `max_bytes -1 is
+  outside 1024..=16777216`, as every other out-of-range one is (0.11.1: "must be a non-negative
+  integer"); MCP's `explain_exit_code` names a `code` from 2^63 up as not documented rather than
+  "code must be an integer". **Refused where 0.11.1 answered:** `review.change` with a `view`
+  that is present and not a string (`5`, `[]`, `true`) is error -32602, `view must be outline,
+  hunks, review or rank, not 5`; 0.11.1 answered the outline. No request of the published 0.10.0
+  transcript changes its answer.
+- **`findings.verify` judges an agent's identity as it keeps it** (register KI-281; the daemon,
+  `rpc`, MCP `verify_findings`, `findings verify` and the Python SDK alike): `agent`, `model` and
+  `id` are cleaned (hidden and control characters removed, the ends trimmed) and then judged.
+  **Changed behaviour, refused where 0.11.1 accepted:** one that is empty after cleaning is
+  `malformed` (0.11.1 accepted an agent of only a zero-width space as the empty name, and an
+  empty or blank `model` or `id`); one longer than 200 characters (`MAX_IDENTITY_CHARS`) is
+  `too_long` (0.11.1 cut it to 4,096 characters silently, so of two 5,001-character agents that
+  differ in the last, the second was refused as a `duplicate` of the first; now both are
+  `too_long`), and one of 201 to 4,096 characters, which 0.11.1 accepted whole, is now
+  `too_long` too. Line feed and tab are kept, as in a body. An identity of at most 200 characters is kept whole, as before.
+- **MCP's summaries are bounded in bytes, as written, and no line the server writes is over its
+  line cap** (register KI-278). `review_patch`'s `deep-diff-forge.review-summary.v0` listed up to
+  1,000 files with their whole paths and was written twice (40 MB for a review of 1,000 files
+  with 20,000-byte paths, twice the 20 MB review it stood for); `rank_patch`'s
+  `deep-diff-forge.rank-summary.v0` counted one copy against its 256 KiB cap and was written at
+  twice it; the server wrote an answer line of any size. Now each summary's tool result, both
+  copies and every escape counted, is at most 256 KiB (the JSON-RPC line around it adds about 150
+  bytes): files are listed in order while they fit and the rest are
+  counted in `omitted_files`, a path over 4,096 bytes is cut and its entry says
+  `path_truncated: true`, and `selected` takes at most half the answer (`selected_truncated:
+  true` when a name was cut or left out); and an answer line longer than the 65 MiB line cap is
+  error 8 (`RESOURCE_EXHAUSTED`) naming its size; the limit bounds what is written, not what is
+  built (the line is formed before it is refused). **Changed behaviour (reports differently):** a
+  summary of a large review or ranking lists fewer files where their entries, both copies, did
+  not fit (counted in `omitted_files`), and cuts paths over 4,096 bytes (0.11.1 listed them
+  whole); a full document is returned below the same 256 KiB as before. **Refused where 0.11.1
+  answered:** an answer line over 65 MiB is error 8 (no such answer was measured on 0.11.1; the
+  bound is the one every request line already has).
+- **A view page over its budget says so** (register KI-276): `deep-diff-forge.review-outline.v0`
+  and `deep-diff-forge.review-hunks.v0` carry `over_budget: true` if and only if the answer as
+  written is larger than `max_bytes`: on `review.change` with its `acquisition` member (whose
+  room the page keeps), and on MCP the whole tool result with both copies (the daemon's own mark,
+  made against a smaller inner budget, is dropped). Required metadata can exceed the budget
+  even when the listing is empty: that page is marked and has no next cursor. For a nonempty
+  listing, a page is over its budget only when its smallest step (an outline's file entry with
+  its first hunk, a file with no hunks being a step by itself, or one hunk continued; one hunk's
+  header with its first line, or one line continued; with the page's own members and, over MCP,
+  both copies) is larger than the budget: it then holds that one step, and, if more items remain,
+  `next_cursor` continues after that step; otherwise it is null. On MCP `review_change` the page
+  keeps the acquisition's room (before, a page of three short lines was returned over 2,048 bytes
+  where two fitted), and a result still over at the 1,024-byte request floor is fitted below it by
+  whole steps, down to its first step.
+  A page may hold fewer items than would fit in the budget; every item arrives exactly once along
+  the chain of cursors. The member is absent on every page within the budget (the 0.10.0
+  transcript's pages are unchanged). The tool descriptions, `commands.md` and `API_AND_IPC.md` said "the whole answer
+  fits max_bytes" with no exception. **Changed behaviour (reports differently):** such a page has
+  one member more; 0.11.1 returned the same page unmarked (an outline of a 3,008-byte path at
+  `--max-bytes 1024` printed 3,624 bytes).
+
 ### Security (lane C2.8b: submodule forms answered where Git reads nothing outside)
 
 - **A working-tree read answers a gitlink whose entry is a regular file, or lies under one**
@@ -820,9 +941,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   parsed a shorter read); every final `\n` and `\r` dropped and nothing else (a lone final newline was read before
   too); the name kept as bytes (white space, a control byte, an inner line end, a byte that is not
   UTF-8 are part of it), joined to the `.git` file's directory or the Git directory as Git joins
-  it. The directory is then resolved by this server's own rules (the system's strict resolution;
+  it. The directory is then resolved by this server's own rules (the system's strict resolution,
+  since C2.8m with this server's own walk, which must agree with it;
   for every other file this server reads, a bound on the joined path), which refuse some names
-  Git resolves; an unchanged regular file whose whole read has the length `lstat` gave, and which the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space), is resolved as before, and only such a file
+  Git resolves; an unchanged regular file whose whole read has the length `lstat` gave, and which the earlier reader accepted (at most 4,096 bytes, valid UTF-8, its name ending in at most one line feed, holding no control character and not ending in white space), keeps the exemption from that bound on the joined path, and only such a file
   (review round 1, ruling row 1, and the closing ruling row 1: a bound on
   every file had refused a 4,096-byte `commondir` the base answered). Then, as before, the roots
   before anything in it is opened, and the walk. Measured with Git 2.56.1: Git reads the
@@ -832,13 +954,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (`submodule_git_file_and_commondir_forms_git_reads_are_answered`: the alternate-name members
   place a link at the other spelling; the exact-size and the 4,093-byte cases are separate checks,
   a file of exactly 1 MiB answered, and a 4,093-byte absolute spelling Git does not resolve,
-  answered without the submodule's HEAD;
+  answered without the submodule's HEAD, on macOS refused;
   `the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes`). Still refused:
   a NUL in the path (Git's path ends there), a file over 1 MiB, for every other file this server
   reads, a name joined to 4,096 bytes or more (this server's own bound: Git can resolve such a
-  `commondir`), a
-  name the strict resolution refuses where Git resolves it component by component (a regular file
-  followed by `..`), an empty path, and a `.git` that is a link to a `.git` file: Git 2.56.1 reads HEAD
+  `commondir`), on macOS a name joined to 1,024 bytes or more (the system's path limit; observed
+  before C2.8m on the macOS CI image), a
+  name with a `..` after a component that is not a directory, which Git resolves component by
+  component (a regular file followed by `..`; on every system since C2.8m), an empty path, and a `.git` that is a link to a `.git` file: Git 2.56.1 reads HEAD
   relative to the link's directory and the configuration and object store relative to the
   file's (measured), so no one reading is Git's. An embedded submodule whose refs are in reftable
   stays refused (register KI-043), as the repository's own reftable is: Git reads HEAD through
@@ -1024,6 +1147,51 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   - with untracked files, a nested Git directory whose `HEAD` is a FIFO: with a FIFO at a nested
     Git directory's `HEAD`, 0.11.1 could wait until the Git deadline; with input arriving it
     returned a review. This build refuses the read.
+### Security (lane AGY-1: the system's attributes file and six token forms)
+
+- **Git no longer reads its implicit system attributes file** (register KI-322; the idea from
+  `2b94af5c` of pull request 137). Every Git process the product starts sets `GIT_ATTR_NOSYSTEM=1`
+  (`deep_diff_forge_core::git::ENV_SET`): the `--git-*` inputs, `review_change` over `mcp`, `rpc`
+  and the socket, every hook's Git call, `deploy doctor` and `agent doctor`, and the council's
+  storage. It is set on the command, so an inherited `GIT_ATTR_NOSYSTEM=0` cannot switch it off.
+  Before, only the file-pair comparison and the hooks' scratch repository set it, and a `* -diff`
+  in `$(prefix)/etc/gitattributes` turned every captured change into "Binary files differ". An
+  attributes file that configuration names with `core.attributesFile` (the system's, the user's
+  or the repository's) is still read (limit L2a states it for the repository's configuration; the
+  same holds for the user's and the system's)
+  (`every_git_call_runs_with_the_system_attributes_file_off`,
+  `the_cli_git_inputs_never_read_the_system_attributes_file`,
+  `review_change_over_mcp_and_rpc_never_reads_the_system_attributes_file`,
+  `the_doctors_never_read_the_system_attributes_file`,
+  `no_git_call_of_a_hook_reads_the_system_attributes_file`,
+  `council_git_calls_never_read_the_system_attributes_file`,
+  `an_attributes_file_configuration_names_is_still_read`).
+- **Changed behaviour.** On a machine whose administrator set attributes in the system file
+  (for example a `diff` driver, or `-diff` or `binary` for a file type), a read now gets Git's
+  default reading of those files, unless configuration names an attributes file. To keep such an
+  attribute for a review, put it in the repository's `.gitattributes` or `.git/info/attributes`,
+  or in your own attributes file (`core.attributesFile`, by default `~/.config/git/attributes`).
+- **Six more token forms are `secret_like`** (register KI-321; the forms from `799b8618` and
+  `8c9aeb72` of pull request 137): an AWS STS `ASIA…` (exactly 16 upper-case letters or digits:
+  AWS's IAM guide names the prefix and its key ids are 20 characters), an npm `npm_…` (exactly 36
+  letters or digits: npm's tokens follow GitHub's format, GitHub blog of 2021-09-23) and a Google
+  `AIza…` (exactly 35 letters, digits, `_` and `-`: Google's own example key) token, and a PyPI
+  `pypi-AgEI…` token of 81 or more (PyPI's own document: `pypi-` and 85 or more). Two runs are
+  heuristic least runs, not an issuer's statement: an Anthropic `sk-ant-api03-…` token of 95 or
+  more (the open scanner gitleaks' rule) and an OpenAI `sk-proj-…` token of 48 or more (a dated
+  observation in OpenAI's community forum, 2024-08-24). Every earlier release missed them
+  (measured on 0.11.1: an added `token = "…"` line of each form was not labelled, the `AKIA`
+  control was). The forms are read beside the set's eighteen, none of which is changed, so every
+  line 0.11.1 calls a secret is still one; and an item is marked as one release 0.8.3 listed only
+  by the reading this code attributes to release 0.8.3: the eighteen forms of 0.11.1's table,
+  seven of which were added in 0.10.0 (KI-337). So the six never take a place the bounded
+  evidence list keeps for those items (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
+  `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`,
+  `the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed`). After release-attributed
+  locations are kept, an unrepresented signal can take a remaining place. With one new-form line
+  followed by 32 panic locations, the new location takes one place and the last panic location
+  leaves the list. Both signals remain on the file and `evidence_truncated` is true. A token glued
+  to further characters of its alphabet is not flagged by the three exact forms.
 ### Dependencies
 
 - **`nix` 0.31.3 to 0.32.0** (Dependabot pull request 125, with the fuzz harness's

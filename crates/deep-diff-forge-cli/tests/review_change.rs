@@ -1958,11 +1958,17 @@ fn embedded_at(sup: &Path, rel: &str) -> PathBuf {
 /// reader that stops at the first line end would answer: the reviewer's Y1); a `.git` file naming
 /// an outside Git directory whose `commondir` lies under the root (B11: only the Git directory's own
 /// roots check refuses it); a `.git` file of 1 MiB and one byte; a `commondir` through a regular file
-/// and `..` (Git resolves it component by component; this server's strict resolution refuses it);
+/// and `..` (Git resolves it component by component; this server's walk refuses it);
 /// the forms the list "Changed from 0.11.1" names: a `.git` file not beginning `gitdir: ` (a byte
 /// order mark, empty, one byte), naming nothing, naming a path that does not exist or a regular
 /// file; a `commondir` of line ends only; a socket at `.git`; an unreadable directory above the
-/// gitlink. The assertion is the refusal's code and sentence, the whole of the answer.
+/// gitlink. Lane C2.8m (KI-323): the siblings of the `..` form (a regular file, `..` and `..`; a
+/// directory, `..`, a regular file and `..`; a name that does not exist and `..`; a `.git` file
+/// through a regular file and `..`), each refused on every system by this server's walk, and a
+/// `commondir` through a link and `..` that leads outside (Git takes the link before the `..`; a
+/// reading that took `lnk/..` by its text would land on a store under the root). Every member
+/// is asked and the differences are reported together at the end. The assertion is the
+/// refusal's code and sentence, the whole of the answer.
 ///
 /// Not members: a device (making one needs a privilege the tests do not have; the look refuses
 /// any entry that is not a directory, a regular file or a socket); and the concurrent limit: an
@@ -1982,6 +1988,7 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
         assert!(made.success(), "mkfifo {}", path.display());
     };
     let gitfile_out = format!("gitdir: {}\n", outside.0.join(".git").display());
+    let mut wrong = Mismatches::default();
     for (n, form) in [
         "a gitfile naming a Git directory outside",
         "a .git link to a Git directory outside",
@@ -2019,6 +2026,13 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
         "a .git file naming a regular file",
         "a socket at .git",
         "an unreadable directory above the gitlink",
+        // (lane C2.8m: the siblings of A-M4's form, refused on every system by this server's
+        // walk; Linux's `realpath(3)` refused each before it)
+        "a commondir through a regular file, .. and ..",
+        "a commondir through a directory, .., a regular file and ..",
+        "a commondir through a name that does not exist and ..",
+        "a gitfile through a regular file and ..",
+        "a commondir through a link and .. that leads outside",
     ]
     .into_iter()
     .enumerate()
@@ -2194,7 +2208,8 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
             }
             "a commondir through a regular file and .." => {
                 // (Astra's A-M4 case: Git resolves `cd/ordinary/..` component by component to
-                // `cd`; the system's strict resolution fails on a regular file: refused here)
+                // `cd`; this server's walk refuses a `..` after a regular file on every system:
+                // Linux's `realpath(3)` refuses it too, macOS's takes it by its text, lane C2.8m)
                 let cd = sup.0.join("cd");
                 std::fs::create_dir(&cd).unwrap();
                 for entry in ["objects", "refs", "config"] {
@@ -2203,6 +2218,56 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
                 std::fs::create_dir(sub.join(".git/refs")).unwrap();
                 std::fs::write(cd.join("ordinary"), "x\n").unwrap();
                 std::fs::write(sub.join(".git/commondir"), "../../cd/ordinary/..\r\n").unwrap();
+            }
+            "a commondir through a regular file, .. and .."
+            | "a commondir through a directory, .., a regular file and .."
+            | "a commondir through a name that does not exist and .." => {
+                // (each spelling names `cd`, a store under the root, when `..` is taken by its
+                // text: as Git and macOS's `realpath(3)` take it; the kernel and Linux's
+                // `realpath(3)` refuse it. Git stops on a component that does not exist)
+                let cd = sup.0.join("cd");
+                std::fs::create_dir_all(cd.join("x")).unwrap();
+                for entry in ["objects", "refs", "config"] {
+                    std::fs::rename(sub.join(".git").join(entry), cd.join(entry)).unwrap();
+                }
+                std::fs::create_dir(sub.join(".git/refs")).unwrap();
+                std::fs::write(cd.join("ordinary"), "x\n").unwrap();
+                std::fs::write(cd.join("x/ordinary"), "x\n").unwrap();
+                let name = match form {
+                    "a commondir through a regular file, .. and .." => "../../cd/x/ordinary/../..",
+                    "a commondir through a directory, .., a regular file and .." => {
+                        "../../cd/x/../ordinary/.."
+                    }
+                    _ => "../../cd/missing/..",
+                };
+                std::fs::write(sub.join(".git/commondir"), format!("{name}\n")).unwrap();
+            }
+            "a gitfile through a regular file and .." => {
+                // (Git checks the spelling with `/HEAD` appended by `lstat`, which fails on a
+                // regular file: it reads nothing there; taken by its text it names `gd`)
+                std::fs::rename(sub.join(".git"), sup.0.join("gd")).unwrap();
+                std::fs::write(sup.0.join("gd/ordinary"), "x\n").unwrap();
+                std::fs::write(sub.join(".git"), "gitdir: ../gd/ordinary/..\n").unwrap();
+            }
+            "a commondir through a link and .. that leads outside" => {
+                // (`lnk` leads to `x` outside, whose parent holds `cd`, a link to the outside Git
+                // directory: Git resolves the link before the `..` (`strbuf_realpath`) and reads
+                // there; `cd` under the root, a store, is where a reading that took `lnk/..` by
+                // its text would land)
+                let cd = sup.0.join("cd");
+                std::fs::create_dir(&cd).unwrap();
+                for entry in ["objects", "refs", "config"] {
+                    std::fs::rename(sub.join(".git").join(entry), cd.join(entry)).unwrap();
+                }
+                std::fs::create_dir(sub.join(".git/refs")).unwrap();
+                std::fs::create_dir_all(target.join("x")).unwrap();
+                std::os::unix::fs::symlink(outside.0.join(".git"), target.join("cd")).unwrap();
+                std::os::unix::fs::symlink(target.join("x"), sup.0.join("lnk")).unwrap();
+                std::fs::write(
+                    sub.join(".git/commondir"),
+                    format!("{}\n", sup.0.join("lnk/../cd").display()),
+                )
+                .unwrap();
             }
             "a .git file beginning with a byte order mark"
             | "an empty .git file"
@@ -2240,22 +2305,21 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
             }
             _ => {}
         }
-        let answer = ask_within(&sup.0, &sup.0, "working_tree")
-            .unwrap_or_else(|| panic!("still refused, {form}: no answer within 60 s"));
+        // (every member refused on every system: lane C2.8m's walk refuses the `..` forms on
+        // macOS too, where the system's `realpath(3)` takes `<file>/..` by its text)
+        let got = refusal_differs(&sup.0);
         if form == "an unreadable directory above the gitlink" {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(sup.0.join("p"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
-        let error = answer
-            .err()
-            .unwrap_or_else(|| panic!("still refused, {form}: a working-tree read was answered"));
-        assert_eq!(
-            (error.code, error.message.as_str()),
-            (INVALID_PARAMS, submodule_refusal(&sup.0).as_str()),
-            "still refused, {form}"
+        wrong.note(
+            &format!("still refused, {form}"),
+            "the submodule refusal",
+            got,
         );
     }
+    wrong.finish("what_a_working_tree_read_still_refuses_among_submodule_forms");
 }
 
 /// The C2.8b differential: the working-tree answer for `sup` is the acquisition's own, the one
@@ -2264,51 +2328,128 @@ fn what_a_working_tree_read_still_refuses_among_submodule_forms() {
 /// the published 0.11.1 is in the lane's record), its files name `changed`, and neither the outline
 /// nor the hunks carry `outside_head` or `marker`.
 fn answered_as_the_acquisition(sup: &Path, what: &str, changed: &str, outside: (&str, &str)) {
+    if let Some(differs) = acquisition_differs(sup, changed, outside) {
+        panic!("C2.8b, {what}: {differs}");
+    }
+}
+
+/// What differs from [`answered_as_the_acquisition`]'s expectation for `sup`, or `None` where it
+/// holds (lane C2.8m: the members of C2.8b's four tests report every difference at the end).
+fn acquisition_differs(sup: &Path, changed: &str, outside: (&str, &str)) -> Option<String> {
     let engine = allowing(&[sup]);
-    let mut answer = call(&engine, &json!({"repo": sup, "selection": "working_tree"}))
-        .unwrap_or_else(|e| {
-            panic!(
-                "C2.8b, {what}: the working-tree read was refused: {}",
-                e.message
-            )
-        });
-    answer
+    let mut answer = match call(&engine, &json!({"repo": sup, "selection": "working_tree"})) {
+        Ok(answer) => answer,
+        Err(e) => return Some(format!("the working-tree read was refused: {}", e.message)),
+    };
+    if answer
         .as_object_mut()
-        .unwrap()
-        .remove("acquisition")
-        .unwrap();
+        .and_then(|fields| fields.remove("acquisition"))
+        .is_none()
+    {
+        return Some(format!("an answer without its acquisition: {answer}"));
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .args(["--git-working-tree", "--outline", "--repo"])
         .arg(sup)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "C2.8b, {what}: (control) the command line failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        answer, cli,
-        "C2.8b, {what}: the working-tree answer is not the acquisition's own"
-    );
-    assert!(
-        answer["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|file| file["path"] == changed),
-        "C2.8b, {what}: the answer does not name {changed}: {answer}"
-    );
-    let hunks = call(
+    if !out.status.success() {
+        return Some(format!(
+            "(control) the command line failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let Ok(cli) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Some("(control) the command line printed no JSON".to_owned());
+    };
+    if answer != cli {
+        return Some("the working-tree answer is not the acquisition's own".to_owned());
+    }
+    if !answer["files"]
+        .as_array()
+        .is_some_and(|files| files.iter().any(|file| file["path"] == changed))
+    {
+        return Some(format!("the answer does not name {changed}: {answer}"));
+    }
+    let hunks = match call(
         &engine,
         &json!({"repo": sup, "selection": "working_tree", "view": "hunks"}),
-    )
-    .unwrap_or_else(|e| panic!("C2.8b, {what}: the hunks view was refused: {}", e.message));
-    for text in [answer.to_string(), hunks.to_string()] {
+    ) {
+        Ok(hunks) => hunks,
+        Err(e) => return Some(format!("the hunks view was refused: {}", e.message)),
+    };
+    [answer.to_string(), hunks.to_string()]
+        .iter()
+        .any(|text| text.contains(outside.0) || text.contains(outside.1))
+        .then(|| "the outside repository is in the answer".to_owned())
+}
+
+/// What differs from the submodule refusal (its code and sentence, the whole of the answer) for a
+/// working-tree read of `sup`, or `None` where it is that refusal.
+fn refusal_differs(sup: &Path) -> Option<String> {
+    match ask_within(sup, sup, "working_tree") {
+        None => Some("no answer within 60 s".to_owned()),
+        Some(Ok(_)) => Some("a working-tree read was answered".to_owned()),
+        Some(Err(error)) => (error.code != INVALID_PARAMS
+            || error.message != submodule_refusal(sup))
+        .then(|| format!("another refusal: {} {}", error.code, error.message)),
+    }
+}
+
+/// The shortest spelling macOS refuses to resolve: its `PATH_MAX` is 1,024 bytes with the final
+/// NUL, and its `realpath(3)`, which this server resolves a submodule's `.git` file and `commondir`
+/// by, refuses a path of 1,024 bytes or more (lane C2.8m, KI-323: run 46953212791 on the CI's macOS
+/// job showed the first such refusals, each test stopping at its first mismatch; run 46997799196
+/// showed every enabled member below whose spelling is that long refused). The members sample
+/// lengths near 4 KiB; the exact 1,023/1,024 boundary is not measured. Git checks a `.git` file's
+/// spelling with `/HEAD` appended by `lstat` (`is_git_directory`), which fails there too, and does
+/// not resolve its target; it can resolve a long `commondir` spelling when the resolved path it
+/// builds one component at a time (`strbuf_realpath`) stays within the system's limit.
+const MACOS_SPELLING_REFUSED: usize = 1024;
+
+/// The mismatches of one of C2.8b's four tests, `member: expected …, got …`, reported together at
+/// its end, so that one run shows every member that differs, not the first (lane C2.8m).
+#[derive(Default)]
+struct Mismatches(Vec<String>, usize);
+
+impl Mismatches {
+    fn note(&mut self, member: &str, expected: &str, got: Option<String>) {
+        self.1 += 1;
+        if let Some(got) = got {
+            self.0
+                .push(format!("{member}: expected {expected}, got: {got}"));
+        }
+    }
+
+    /// `member` (the superproject `sup`) refused with the submodule refusal where `refused`, else
+    /// answered as the acquisition answers it.
+    fn expect(
+        &mut self,
+        member: &str,
+        refused: bool,
+        sup: &Path,
+        changed: &str,
+        outside: (&str, &str),
+    ) {
+        if refused {
+            self.note(member, "the submodule refusal", refusal_differs(sup));
+        } else {
+            self.note(
+                member,
+                "answered as the acquisition",
+                acquisition_differs(sup, changed, outside),
+            );
+        }
+    }
+
+    fn finish(self, test: &str) {
         assert!(
-            !text.contains(outside.0) && !text.contains(outside.1),
-            "C2.8b, {what}: the outside repository is in the answer"
+            self.0.is_empty(),
+            "{test}: {} of {} members differ (on {}):\n{}",
+            self.0.len(),
+            self.1,
+            std::env::consts::OS,
+            self.0.join("\n")
         );
     }
 }
@@ -2421,6 +2562,9 @@ fn named_by(
 /// C6). Each member has a decoy: a link to an outside Git directory at the name a trimmed, a
 /// one-newline or a lossy reading lands on, so a reader that differs from Git's reads outside and
 /// is refused (or answers with the outside HEAD). 0.11.1 answered each; C2.8 refused each.
+/// Lane C2.8m (KI-323): a `commondir` through a link and `..` that leads to a store under the
+/// root is answered (Git takes the link before the `..`); every member is asked and the
+/// differences are reported together at the end; the 4,093-byte spelling is refused on macOS.
 /// One KI-044 member: its name, whether the bytes are a `commondir`, the bytes, the name Git
 /// reads them as, and the decoy's name.
 type NamedForm<'a> = (&'a str, bool, Vec<u8>, &'a [u8], Option<&'a [u8]>);
@@ -2595,53 +2739,100 @@ fn submodule_git_file_and_commondir_forms_git_reads_are_answered() {
             Some("cd\u{fffd}".as_bytes()),
         ));
     }
+    let marker = (outside_head.as_str(), "NAMED_OUTSIDE_5150");
+    let mut wrong = Mismatches::default();
     for (n, (form, commondir, bytes, real, decoy)) in forms.into_iter().enumerate() {
         let (sup, head) = named_by(n, commondir, &bytes, (real, decoy), &outside.0);
-        let answer = ask_within(&sup.0, &sup.0, "working_tree")
-            .unwrap_or_else(|| panic!("C2.8b, {form}: no answer within 60 s"))
-            .unwrap_or_else(|e| {
-                panic!(
-                    "C2.8b, {form}: the working-tree read was refused: {}",
-                    e.message
-                )
-            });
-        assert!(
-            answer.to_string().contains(&head) || {
-                let hunks = call(
-                    &allowing(&[&sup.0]),
-                    &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
-                )
-                .unwrap();
-                hunks.to_string().contains(&head)
-            },
-            "C2.8b, {form}: the submodule's own HEAD is not in the answer"
+        wrong.note(
+            &format!("C2.8b, {form}"),
+            "answered with the submodule's own HEAD",
+            answered_with_head(&sup.0, &head, marker),
         );
-        answered_as_the_acquisition(&sup.0, form, "m", (&outside_head, "NAMED_OUTSIDE_5150"));
+    }
+    // (lane C2.8m: a `commondir` through a link and `..` that leads to a store under the root:
+    // Git resolves the link before the `..` (`strbuf_realpath`), and so do this server's walk and
+    // the system's `realpath(3)`, which must agree; `<sup>/cd`, where a reading that took
+    // `lnk/..` by its text would land, is a link to the outside Git directory)
+    {
+        let sup = two_commits("named-link-dotdot");
+        let sub = embedded_at(&sup.0, "m");
+        std::fs::write(sub.join("f.txt"), "g\n").unwrap();
+        git(&sub, &["commit", "-qam", "m2"]);
+        let head = head_of(&sub);
+        let cd = sup.0.join("a/cd");
+        std::fs::create_dir_all(sup.0.join("a/x")).unwrap();
+        std::fs::create_dir(&cd).unwrap();
+        for entry in ["objects", "refs", "config", "packed-refs"] {
+            if sub.join(".git").join(entry).exists() {
+                std::fs::rename(sub.join(".git").join(entry), cd.join(entry)).unwrap();
+            }
+        }
+        std::fs::create_dir(sub.join(".git/refs")).unwrap();
+        std::os::unix::fs::symlink(sup.0.join("a/x"), sup.0.join("lnk")).unwrap();
+        std::os::unix::fs::symlink(outside.0.join(".git"), sup.0.join("cd")).unwrap();
+        std::fs::write(
+            sub.join(".git/commondir"),
+            format!("{}\n", sup.0.join("lnk/../cd").display()),
+        )
+        .unwrap();
+        wrong.note(
+            "C2.8m, a commondir through a link and .. that leads inside",
+            "answered with the submodule's own HEAD",
+            answered_with_head(&sup.0, &head, marker),
+        );
     }
     // (round 2, ruling 1 row 4, Astra A-M4: a 4,102-byte `.git` file naming a Git directory under
     // the root by a 4,093-byte absolute spelling. Git does not resolve it (it checks the spelling
-    // with `/HEAD` appended, past the system's bound); this server does. Answered as the
+    // with `/HEAD` appended, past the system's bound); this server does on Linux. Answered as the
     // acquisition answers it, without the submodule's HEAD: an answer carries a changed
-    // submodule's id only where Git resolves the submodule and reports it)
+    // submodule's id only where Git resolves the submodule and reports it. On macOS refused: the
+    // spelling is past what macOS resolves (`MACOS_SPELLING_REFUSED`); Git reads nothing there
+    // either, lane C2.8m)
     let (sup, sub) = moved_store("named-abs-4093", false);
     let head = head_of(&sup.0.join("gd"));
     let name = padded(&sup.0.join("gd").to_string_lossy(), 4093);
     std::fs::write(sub.join(".git"), format!("gitdir: {name}\n")).unwrap();
-    answered_as_the_acquisition(
-        &sup.0,
-        "a 4,093-byte absolute spelling",
-        "src/lib.rs",
-        (&outside_head, "NAMED_OUTSIDE_5150"),
-    );
-    let hunks = call(
-        &allowing(&[&sup.0]),
-        &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
-    )
-    .unwrap();
-    assert!(
-        !hunks.to_string().contains(&head),
-        "C2.8b, a 4,093-byte absolute spelling: the submodule's HEAD is in the answer, which Git does not resolve"
-    );
+    let what = "C2.8b, a 4,093-byte absolute spelling";
+    let refused = cfg!(target_os = "macos") && name.len() >= MACOS_SPELLING_REFUSED;
+    wrong.expect(what, refused, &sup.0, "src/lib.rs", marker);
+    if !refused {
+        let carried = call(
+            &allowing(&[&sup.0]),
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+        )
+        .is_ok_and(|hunks| hunks.to_string().contains(&head));
+        wrong.note(
+            what,
+            "no submodule HEAD in the hunks, which Git does not resolve",
+            carried.then(|| "the submodule's HEAD is in the answer".to_owned()),
+        );
+    }
+    wrong.finish("submodule_git_file_and_commondir_forms_git_reads_are_answered");
+}
+
+/// What differs, for a working-tree read of `sup`, from an answer that carries the submodule's
+/// own `head` (in the outline, else in the hunks) and is the acquisition's own, or `None`.
+fn answered_with_head(sup: &Path, head: &str, outside: (&str, &str)) -> Option<String> {
+    let answer = match ask_within(sup, sup, "working_tree") {
+        None => return Some("no answer within 60 s".to_owned()),
+        Some(Err(e)) => {
+            return Some(format!("the working-tree read was refused: {}", e.message));
+        }
+        Some(Ok(answer)) => answer,
+    };
+    if !answer.to_string().contains(head) {
+        match call(
+            &allowing(&[sup]),
+            &json!({"repo": sup, "selection": "working_tree", "view": "hunks"}),
+        ) {
+            Err(e) => return Some(format!("the hunks view was refused: {}", e.message)),
+            Ok(hunks) if !hunks.to_string().contains(head) => {
+                return Some("the submodule's own HEAD is not in the answer".to_owned());
+            }
+            Ok(_) => {}
+        }
+    }
+    acquisition_differs(sup, "m", outside)
 }
 
 /// `lead` padded with `/.` (and one final `/` for an odd count) to exactly `len` bytes: a spelling
@@ -2694,18 +2885,28 @@ fn moved_store(name: &str, commondir: bool) -> (Dir, PathBuf) {
 /// (the three-binary table in the lane's record shows each equal to the base's answer). A file
 /// over 4,096 bytes (read only since C2.8b) keeps this server's own bound: a 4,097-byte `.git`
 /// file whose join is 4,095 bytes is answered, one whose join is 4,096 bytes is refused.
+/// Lane C2.8m (KI-323): on macOS every member is refused, each spelling being past what macOS
+/// resolves (`MACOS_SPELLING_REFUSED`); every member is asked and the differences are reported
+/// together at the end.
 #[test]
 fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes() {
     let outside = outside_with("kept-outside", "KEPT_OUTSIDE_4096");
     let outside_head = head_of(&outside.0);
     let marker = (outside_head.as_str(), "KEPT_OUTSIDE_4096");
+    // (lane C2.8m, KI-323: each spelling below is 1,024 bytes or more joined, past what macOS
+    // resolves (`MACOS_SPELLING_REFUSED`), so each is refused there. Git reads the `commondir`
+    // members there (it resolves a `commondir` one component at a time) and reads nothing of the
+    // `.git` file members (it checks the spelling with `/HEAD` appended): a stated limit of macOS)
+    let macos = |joined: usize| cfg!(target_os = "macos") && joined >= MACOS_SPELLING_REFUSED;
+    let mut wrong = Mismatches::default();
     // Astra's common-4096-no-lf: 4,096 bytes, an absolute spelling, no final newline
     let (sup, sub) = moved_store("kept-abs-4096", true);
     let name = padded(&sup.0.join("cd").to_string_lossy(), 4096);
     std::fs::write(sub.join(".git/commondir"), &name).unwrap();
-    answered_as_the_acquisition(
-        &sup.0,
+    wrong.expect(
         "the base's answers are kept, commondir 4,096 bytes absolute",
+        macos(name.len()),
+        &sup.0,
         "m",
         marker,
     );
@@ -2714,35 +2915,32 @@ fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes()
     let base = sub.join(".git").as_os_str().len() + 1;
     let name = padded("../../cd", 4096 - base);
     std::fs::write(sub.join(".git/commondir"), format!("{name}\n")).unwrap();
-    answered_as_the_acquisition(
-        &sup.0,
+    wrong.expect(
         "the base's answers are kept, commondir joined to 4,096 bytes",
+        macos(base + name.len()),
+        &sup.0,
         "m",
         marker,
     );
     // the reviewer's C8: a name of 4,088 bytes
     let (sup, sub) = moved_store("kept-c8", true);
-    std::fs::write(
-        sub.join(".git/commondir"),
-        format!("{}\n", padded("../../cd", 4088)),
-    )
-    .unwrap();
-    answered_as_the_acquisition(
-        &sup.0,
+    let name = padded("../../cd", 4088);
+    std::fs::write(sub.join(".git/commondir"), format!("{name}\n")).unwrap();
+    wrong.expect(
         "the base's answers are kept, commondir name of 4,088 bytes",
+        macos(sub.join(".git").as_os_str().len() + 1 + name.len()),
+        &sup.0,
         "m",
         marker,
     );
     // the reviewer's B2: a `.git` file whose name is 4,087 bytes
     let (sup, sub) = moved_store("kept-b2", false);
-    std::fs::write(
-        sub.join(".git"),
-        format!("gitdir: {}\n", padded("../gd", 4087)),
-    )
-    .unwrap();
-    answered_as_the_acquisition(
-        &sup.0,
+    let name = padded("../gd", 4087);
+    std::fs::write(sub.join(".git"), format!("gitdir: {name}\n")).unwrap();
+    wrong.expect(
         "the base's answers are kept, .git file name of 4,087 bytes",
+        macos(sub.as_os_str().len() + 1 + name.len()),
+        &sup.0,
         "src/lib.rs",
         marker,
     );
@@ -2755,16 +2953,15 @@ fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes()
         assert!(text.len() > 4096);
         std::fs::write(sub.join(".git"), &text).unwrap();
         let what = format!("a .git file of {} bytes joined to {joined}", text.len());
-        if answered {
-            answered_as_the_acquisition(&sup.0, &what, "src/lib.rs", marker);
-        } else {
-            let error = ask_within(&sup.0, &sup.0, "working_tree")
-                .unwrap_or_else(|| panic!("{what}: no answer within 60 s"))
-                .err()
-                .unwrap_or_else(|| panic!("{what}: a working-tree read was answered"));
-            assert_eq!(error.message, submodule_refusal(&sup.0), "{what}");
-        }
+        wrong.expect(
+            &what,
+            !answered || macos(joined),
+            &sup.0,
+            "src/lib.rs",
+            marker,
+        );
     }
+    wrong.finish("the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes");
 }
 
 /// Review of C2.8b, the closing ruling row 1 (Vesper M1, Astra A-M1, C28B-CL-1): the join bound is
@@ -2777,7 +2974,9 @@ fn the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes()
 /// them); joined to 4,095 bytes it is answered as the acquisition answers it (a form this package
 /// reads). The forms: a final `\r`, `\r\n`, `\n\n`, `\n\r`; an ASCII space and a tab at the end;
 /// U+00A0, U+2003, U+3000, U+1680, U+2028 at the end; U+0085, DEL, U+0090, a tab and a `\r`
-/// inside; a byte that is not UTF-8 (Linux).
+/// inside; a byte that is not UTF-8 (Linux). Lane C2.8m (KI-323): on macOS the members joined to
+/// 4,095 bytes are refused too, the spelling being past what macOS resolves; every member is
+/// asked and the differences are reported together at the end.
 #[test]
 fn a_form_only_this_package_reads_keeps_the_join_bound_in_a_short_file() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -2805,6 +3004,7 @@ fn a_form_only_this_package_reads_keeps_the_join_bound_in_a_short_file() {
     if cfg!(target_os = "linux") {
         forms.push(("a byte that is not UTF-8", b"gd\xff".to_vec(), b"\n"));
     }
+    let mut wrong = Mismatches::default();
     for (n, (form, dir, tail)) in forms.into_iter().enumerate() {
         for joined in [4096, 4095] {
             let sup = two_commits(&format!("short-form-{n}-{joined}"));
@@ -2838,26 +3038,22 @@ fn a_form_only_this_package_reads_keeps_the_join_bound_in_a_short_file() {
                 "C2.8b closing, {form}, a file of {} bytes joined to {joined}",
                 text.len()
             );
-            if joined == 4096 {
-                let error = ask_within(&sup.0, &sup.0, "working_tree")
-                    .unwrap_or_else(|| panic!("{what}: no answer within 60 s"))
-                    .err()
-                    .unwrap_or_else(|| panic!("{what}: a working-tree read was answered"));
-                assert_eq!(
-                    (error.code, error.message.as_str()),
-                    (INVALID_PARAMS, submodule_refusal(&sup.0).as_str()),
-                    "{what}"
-                );
-            } else {
-                answered_as_the_acquisition(
-                    &sup.0,
-                    &what,
-                    "src/lib.rs",
-                    (&outside_head, "SHORT_FORM_OUTSIDE_4158"),
-                );
-            }
+            // (joined to 4,096 bytes: this server's own bound, on every system; joined to 4,095
+            // bytes: answered, except on macOS, where the spelling is past what it resolves
+            // (`MACOS_SPELLING_REFUSED`) and Git, which checks it with `/HEAD` appended, reads
+            // nothing there either; lane C2.8m)
+            let refused =
+                joined == 4096 || (cfg!(target_os = "macos") && joined >= MACOS_SPELLING_REFUSED);
+            wrong.expect(
+                &what,
+                refused,
+                &sup.0,
+                "src/lib.rs",
+                (&outside_head, "SHORT_FORM_OUTSIDE_4158"),
+            );
         }
     }
+    wrong.finish("a_form_only_this_package_reads_keeps_the_join_bound_in_a_short_file");
 }
 
 /// Lane C2 of 0.11.2, a limit the look states, shown to hold as written: a pack hard linked from
