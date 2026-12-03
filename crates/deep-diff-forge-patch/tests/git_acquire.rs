@@ -2568,7 +2568,7 @@ fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
         Err(GitAcquireError::FileRefused { side, detail }) => {
             assert_eq!(side, "untracked");
             assert!(
-                detail.starts_with('"') && detail.contains("could not be looked at"),
+                detail.starts_with('"') && detail.contains("or its target could not be inspected"),
                 "{detail}"
             );
         }

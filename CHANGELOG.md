@@ -771,12 +771,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `an_untracked_link_to_a_fifo_is_refused_with_its_sentence`; the canary's member). A listed
   entry whose type cannot be read (its `lstat`, or a link's `stat`, fails otherwise than by
   finding nothing there, as for a name of 4,096 bytes or more by its absolute path, which Git
-  names by its shorter relative one, or as for a link whose target lies under a directory this
-  process may not search) is refused as not looked at: "repo {sent}: an untracked entry could not
-  be looked at (its name is too long for this system by its full path, or its target lies under a
-  directory this process may not search), so this server refuses the read with untracked files:
-  ignore it, remove it, or review without untracked files; a shorter name helps only the first"
-  (-32602; the command line names the entry in its quoted form). Before
+  names by its shorter relative one, or as for an untracked link whose target cannot be
+  inspected, for example because a directory on its way cannot be searched, a name in it is
+  longer than the system allows, or the system denies reading it) is refused as not looked at:
+  "repo {sent}: an untracked entry or its target could not be inspected (for example, its full
+  path may be too long for this system, or access to its target may be denied), so this server
+  refuses the read with untracked files: ignore the entry, remove it, or review without untracked
+  files; shortening the path helps only when length is the cause" (-32602; the command line says
+  the same after the entry's quoted name). Before
   this, such a link to a FIFO outside the roots was given to Git, and the bytes a writer sent
   into it were in the answer (review of C2.10, F1;
   `an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git`,
@@ -874,8 +876,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     (mode 000, or another owner's): it can refuse the whole read. Ignore that directory, review
     tracked changes only, or restore the intended search permissions;
   - with untracked files, an untracked entry whose name is 4,096 bytes or more by its absolute
-    path (its type cannot be read), and an untracked link whose target cannot be looked at (it
-    lies under a directory this process cannot search; 0.11.1 showed the link's text).
+    path (its type cannot be read), and an untracked link whose target cannot be inspected, for
+    example because a directory on its way cannot be searched, a name in it is longer than the
+    system allows, or the system denies reading it (0.11.1 showed the link's text).
   The remedies, by cause: for a link on the way, replace the link with the directory it stands
   for, or allow a root that holds where it leads (a link that resolves inside the roots is
   answered); for a nested repository, ignore that directory or review without untracked files
@@ -883,8 +886,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   regular file: allowing more roots does not help there); for a long untracked entry, rename it
   shorter or review without untracked files (a compared path under a prefix of 4,096 bytes or
   more by its absolute name is refused in every selection); for an untracked link whose target
-  lies under a directory this process may not search, ignore or remove it, or review without
-  untracked files (a shorter name does not help).
+  cannot be inspected, ignore or remove it, or review without untracked files (shortening the
+  path helps only when length is the cause).
 - **Changed behaviour, refused where 0.11.1 returned a result or timed out** (lane C2.10, the
   security fix itself):
   - with untracked files, a read with an untracked link to a FIFO, or a listed path found to be

@@ -2561,9 +2561,11 @@ pub fn diff_files(
 /// What an untracked entry the look could not look at gives (review of C2.10, F1): with
 /// [`acquire_within`]'s look ([`Indirection::UntrackedUnlooked`]), else the command line's words,
 /// naming the entry in the quoted form of [`deep_diff_forge_core::shown_name`]. Both are fixed
-/// text but for that name: nothing of the target or of the system's error (closing ruling row 5:
-/// they name both causes, a name too long by its full path or a target under a directory this
-/// process may not search, and which remedy helps which).
+/// text but for that name: nothing of the target or of the system's error. The causes are given
+/// as examples, not as the whole list (closing rulings of the review of C2.10: besides a name too
+/// long by its full path and a target under a directory this process may not search, a target
+/// holding a name longer than the system allows, or one the system denies reading, as
+/// `/proc/1/cwd`, end here), and shortening is said to help only when length is the cause.
 fn untracked_unlooked(
     looked: bool,
     path: &GitPath,
@@ -2574,7 +2576,7 @@ fn untracked_unlooked(
     Err(GitAcquireError::FileRefused {
         side: "untracked",
         detail: format!(
-            "{} could not be looked at (its name is too long for this system by its full path, or its target lies under a directory this process may not search), so it is not given to Git: ignore it, remove it, or review without untracked files; a shorter name helps only the first",
+            "{} or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so it is not given to Git: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause",
             deep_diff_forge_core::shown_name(&path.display_lossy()),
         ),
     })

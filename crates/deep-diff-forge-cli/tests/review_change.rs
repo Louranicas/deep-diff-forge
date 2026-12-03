@@ -3455,7 +3455,7 @@ fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
         &r.0,
         &away,
         &format!(
-            "repo {}: an untracked entry could not be looked at (its name is too long for this system by its full path, or its target lies under a directory this process may not search), so this server refuses the read with untracked files: ignore it, remove it, or review without untracked files; a shorter name helps only the first",
+            "repo {}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause",
             r.0.display()
         ),
     );
@@ -3513,10 +3513,11 @@ fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
     }
 }
 
-/// Review of C2.10, closing ruling row 5: the two refusals whose sentences name a second cause,
-/// each pinned by its own layout. An untracked link whose target lies under a directory this
+/// Review of C2.10, closing rulings: the two refusals whose sentences name more than one cause,
+/// each pinned by its own layouts. An untracked link whose target lies under a directory this
 /// process may not search (an outside directory of mode 000; a link into a private home has this
-/// shape) gives the `UntrackedUnlooked` sentence, the one an entry past the system's bound gives
+/// shape), and one whose target holds a name of 300 characters, longer than the system allows,
+/// give the `UntrackedUnlooked` sentence, the one an entry past the system's bound gives
 /// (`an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence`); an untracked
 /// directory whose `.git` file cannot be read (mode 000) gives the sentence for a `.git` that
 /// leads outside, does not resolve, or cannot be read. Both are fixed text: no name of the
@@ -3532,18 +3533,20 @@ fn a_target_that_cannot_be_searched_and_a_git_file_that_cannot_be_read_have_thei
     let private = away.join("private");
     std::fs::create_dir_all(&private).unwrap();
     std::fs::write(private.join("x"), "x\n").unwrap();
+    let sentence = |r: &Path| {
+        format!(
+            "repo {}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause",
+            r.display()
+        )
+    };
+    let r = two_commits("c210-c-longcomp");
+    std::os::unix::fs::symlink(away.join("x".repeat(300)).join("t"), r.0.join("q")).unwrap();
+    c210_refused_only_with_untracked(&r.0, &away, &sentence(&r.0));
     let r = two_commits("c210-c-private");
     std::os::unix::fs::symlink(private.join("x"), r.0.join("q")).unwrap();
     mode(&private, 0o000);
     let link = std::panic::catch_unwind(|| {
-        c210_refused_only_with_untracked(
-            &r.0,
-            &away,
-            &format!(
-                "repo {}: an untracked entry could not be looked at (its name is too long for this system by its full path, or its target lies under a directory this process may not search), so this server refuses the read with untracked files: ignore it, remove it, or review without untracked files; a shorter name helps only the first",
-                r.0.display()
-            ),
-        );
+        c210_refused_only_with_untracked(&r.0, &away, &sentence(&r.0));
     });
     mode(&private, 0o755);
     if let Err(panic) = link {
