@@ -324,7 +324,34 @@ fn write_program(path: &Path, body: &str) {
         .unwrap()
         .write_all(body.as_bytes())
         .unwrap();
-    assert!(writer.wait().unwrap().success());
+    assert!(
+        writer.wait().unwrap().success(),
+        "writing the program {} failed",
+        path.display()
+    );
+}
+
+/// EILSEQ on macOS (`errno.h`: 92, "Illegal byte sequence"), the error its file system gives a
+/// name that is not valid UTF-8 (seen on the CI's macOS job, run 46975245307).
+const MACOS_ILLEGAL_BYTE_SEQUENCE: i32 = 92;
+
+/// Lane C2.8m (KI-330): `true` where a test's name `name`, for the path `path`, cannot exist on
+/// this file system: on macOS a name that is not valid UTF-8, refused with
+/// [`MACOS_ILLEGAL_BYTE_SEQUENCE`]. There the refusal itself is asserted (a directory is asked
+/// for at `path`), so that a macOS that takes such a name fails the test and says so. Elsewhere,
+/// and for a valid UTF-8 name, `false` and nothing is made.
+fn a_name_this_file_system_refuses(name: &[u8], path: &Path) -> bool {
+    if !cfg!(target_os = "macos") || std::str::from_utf8(name).is_ok() {
+        return false;
+    }
+    let made = std::fs::create_dir(path);
+    assert_eq!(
+        made.as_ref().map_err(std::io::Error::raw_os_error),
+        Err(Some(MACOS_ILLEGAL_BYTE_SEQUENCE)),
+        "{}: macOS made a name that is not UTF-8, or refused it otherwise: {made:?}",
+        path.display()
+    );
+    true
 }
 
 /// A verdict document for the stand-in judge, with one rule. The document's outcome, its
@@ -1276,6 +1303,8 @@ fn doctor_streams_are_its_own(
 /// is refused as an argument): no byte of stdout or stderr is a control character but the line
 /// feeds, every line of stdout begins with the status the doctor wrote, every line of stderr is
 /// the doctor's own, and the repository's and the judge's details read back as their names.
+/// On macOS a name that is not UTF-8 cannot exist: there its refusal is asserted instead
+/// (lane C2.8m, KI-330).
 #[test]
 fn a_gate_detail_holds_no_control_byte_and_quotes_every_name() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -1303,6 +1332,11 @@ fn a_gate_detail_holds_no_control_byte_and_quotes_every_name() {
     let body = std::fs::read(&script).unwrap();
     for (n, dir) in dirs.iter().enumerate() {
         let root = scratch.join(OsStr::from_bytes(dir));
+        // (lane C2.8m, KI-330: on macOS a name that is not UTF-8 cannot exist; its refusal is
+        // asserted there and the name is not asked for: the case cannot arise on that system)
+        if a_name_this_file_system_refuses(dir, &root) {
+            continue;
+        }
         std::fs::create_dir(&root).unwrap();
         git(&root, &["init", "--quiet"]);
         std::fs::write(root.join("warden.toml"), "# policy\n").unwrap();
@@ -1313,6 +1347,11 @@ fn a_gate_detail_holds_no_control_byte_and_quotes_every_name() {
                 .join(format!("j{n}{m}"))
                 .join(OsStr::from_bytes(name));
             std::fs::create_dir(program.parent().unwrap()).unwrap();
+            // (the same for a judge's name: on macOS `judge\xff` cannot be written, which the
+            // macOS run of 711fa275 showed as this helper's failure)
+            if a_name_this_file_system_refuses(name, &program) {
+                continue;
+            }
             write_program(&program, std::str::from_utf8(&body).unwrap());
             let (_, stdout, stderr) =
                 doctor_gate_text(&root, &home, &[OsStr::new("--judge"), program.as_os_str()]);
@@ -11479,7 +11518,17 @@ fn a_directory_that_is_gone_is_in_the_tree_it_was_in() {
 /// tree is named as one with changes (old outcome: `git status` showed nothing, and the tree
 /// was named by the judge's own reading, "`git status` there shows none of them").
 /// | that file marked skip-worktree as well | "could not be looked at", stands | stands |
+///
+/// Lane C2.8m (KI-330): the clean filter's row in two states of the index entry, each fixed by
+/// the file's time: racy (the file not older than the index), the tree named as one with
+/// changes; clean by its size and time, the tree named on the counting line by the judge's
+/// reading, "(a failure stands there)". The failure stands in both. The test had reached the
+/// first by speed alone, and the macOS CI runner the second.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row of the table after another, through one session"
+)]
 fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() {
     let scratch = Scratch::new("hook-look-is-no-read");
     let root = repository(&scratch);
@@ -11545,24 +11594,69 @@ fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() 
     std::fs::create_dir_all(root.join(".git/info")).unwrap();
     std::fs::write(root.join(".git/info/attributes"), "a.rs filter=scrub\n").unwrap();
     key();
+    // (lane C2.8m, KI-330: what the stop's `git status`, which runs no filter, shows here
+    // depends on the index entry's time, not on the system. Git compares the contents of an
+    // entry whose file is not older than the index (a racy entry); a filterless reader then
+    // sees the change. An entry whose file is older is taken as clean by its size and time:
+    // then it shows nothing, and the tree is named by the judge's own reading.
+    // Measured with Git 2.56.1. The test made the first state by speed alone: the CI's slower
+    // macOS runner let a second pass and got the second state. Each row now fixes the file's
+    // time: an hour ahead, so that the entry stays racy at every index write; ten seconds
+    // back.)
+    let file_time = |seconds_ahead: i64| {
+        let now = std::time::SystemTime::now();
+        let offset = std::time::Duration::from_secs(seconds_ahead.unsigned_abs());
+        let at = if seconds_ahead >= 0 {
+            now + offset
+        } else {
+            now - offset
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(linked.join("a.rs"))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    file_time(3600);
     // (`git add` puts what the filter leaves, the committed bytes, in the index, with the
     // file's size and time: from then on `git status` has nothing to show)
     git(&linked, &["add", "a.rs"]);
     assert_eq!(status(), "", "git status shows the change");
     // (it was forgotten above, and is back: it blocks)
     blocked(&stop_from(&linked, "s", &script));
+    let named = std::fs::canonicalize(&linked).unwrap();
     let outside = allowed(&stop_from(&root, "s", &script)).to_owned();
     assert!(
         outside.contains(&format!(
             "{}\" of this project has changes that are not committed",
-            std::fs::canonicalize(&linked).unwrap().display()
+            named.display()
         )) && outside.contains("A failure there has blocked a stop of this session and stands"),
-        "a clean filter: the tree whose change the repository's filter hides from plain `git status` was not named with its failure: {outside}"
+        "a clean filter, the entry racy: the tree whose change the repository's filter hides from plain `git status` was not named with its failure: {outside}"
     );
     let inside = allowed(&stop_from(&linked, "s", &script)).to_owned();
     assert!(
         inside.starts_with("deep-diff-forge: FAIL STANDS. "),
-        "a clean filter: {inside}"
+        "a clean filter, the entry racy: {inside}"
+    );
+    // the same change, the entry clean by its size and time: the stop's `git status` shows
+    // nothing, and the tree is named on the counting line by the judge's reading, its failure
+    // standing (measured on Linux with the file's time set back: the text the macOS run gave)
+    file_time(-10);
+    git(&linked, &["add", "a.rs"]);
+    assert_eq!(status(), "", "git status shows the change");
+    let outside = allowed(&stop_from(&root, "s", &script)).to_owned();
+    assert!(
+        outside.contains(&format!(
+            "the working tree \"{}\" (a failure stands there)",
+            named.display()
+        )),
+        "a clean filter, the entry clean: the tree was not named with its failure: {outside}"
+    );
+    let inside = allowed(&stop_from(&linked, "s", &script)).to_owned();
+    assert!(
+        inside.starts_with("deep-diff-forge: FAIL STANDS. "),
+        "a clean filter, the entry clean: {inside}"
     );
 
     // the path marked skip-worktree as well: the judge's reading refuses such a tree, so
@@ -15124,19 +15218,32 @@ fn a_name_holding_a_backslash_and_a_quote_stays_inside_its_quotes() {
 /// UTF-8 is converted lossily before it is quoted, so nested repositories named `n<FF>`,
 /// `n<FE>` and `n�` are all shown `"n�"` in a stop's words. `SECURITY.md` says so ("where
 /// both are valid UTF-8"); when the rendering of such names changes, this test and that
-/// sentence change together.
+/// sentence change together. On macOS such a name cannot exist: the file system refuses it
+/// (EILSEQ), which is asserted there instead (lane C2.8m, KI-330).
 #[test]
 fn stated_limit_ki303_names_that_are_not_utf8_can_be_shown_alike() {
     use std::os::unix::ffi::OsStrExt as _;
     let scratch = Scratch::new("hook-ki303");
     let root = repository(&scratch);
     start(&root, "s1");
+    let mut refused = 0;
     for raw in [&b"n\xff"[..], b"n\xfe", "n\u{fffd}".as_bytes()] {
         let nested = root.join(OsStr::from_bytes(raw));
+        if a_name_this_file_system_refuses(raw, &nested) {
+            refused += 1;
+            continue;
+        }
         std::fs::create_dir(&nested).unwrap();
         git(&nested, &["init", "--quiet"]);
         std::fs::write(nested.join("f"), "x\n").unwrap();
     }
+    // (lane C2.8m, KI-330: on macOS such a name cannot exist on the file system, which refused
+    // both, asserted above: the limit cannot arise there, and the stop is not asked)
+    if cfg!(target_os = "macos") {
+        assert_eq!(refused, 2, "macOS refused names that are not UTF-8");
+        return;
+    }
+    assert_eq!(refused, 0, "(control) this file system took every name");
     silence_a_lint(&root);
     let (script, _, _) = failing_judge(&scratch);
     let decision = stop_from(&root, "s1", &script);
