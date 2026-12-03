@@ -694,8 +694,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   and `deep-diff-forge.review-hunks.v0` carry `over_budget: true` if and only if the answer as
   written is larger than `max_bytes`: on `review.change` with its `acquisition` member (whose
   room the page keeps), and on MCP the whole tool result with both copies (the daemon's own mark,
-  made against a smaller inner budget, is dropped). A page is over its budget only when its
-  smallest step (an outline's file entry with its first hunk, or one hunk continued; one hunk's
+  made against a smaller inner budget, is dropped). Required metadata can exceed the budget
+  even when the listing is empty: that page is marked and has no next cursor. For a nonempty
+  listing, a page is over its budget only when its smallest step (an outline's file entry with
+  its first hunk, a file with no hunks being a step by itself, or one hunk continued; one hunk's
   header with its first line, or one line continued; with the page's own members and, over MCP,
   both copies) is larger than the budget: it then holds that one step, and `next_cursor`
   continues after it. On MCP `review_change` the page keeps the acquisition's room (before, a

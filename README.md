@@ -296,9 +296,9 @@ deep-diff-forge agent doctor            # proves MCP, the daemon and the CLI agr
    hunks verbatim (or `view: "diagnostics"` for paged `diagnostics.v0` findings).
 3. Every answer is sealed (`input_sha256`) and fits `max_bytes`, 32 KiB by default, both copies
    counted, as printed (escapes included), unless its smallest step (a file entry with its first
-   hunk, a hunk header with its first line, or one line) is larger: it then holds that step
-   alone, marked `over_budget: true`. A `next_cursor` continues on that patch, selection and
-   engine's listing: a cursor from another patch, selection or engine (another release, or a
+   hunk, a hunk header with its first line, or one line), or an empty listing's metadata, is
+   larger: it then holds that alone, marked `over_budget: true`. A `next_cursor` continues on that
+   patch, selection and engine's listing: a cursor from another patch, selection or engine (another release, or a
    build that lists otherwise), or whose position is outside the selection, is refused; start
    again without a cursor.
 

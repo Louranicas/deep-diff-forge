@@ -3122,4 +3122,23 @@ mod tests {
             short.len()
         );
     }
+
+    /// Closing 2 (Astra, VIEWS-A-R2-M1): an outline file with no hunks is a step by itself. A
+    /// mode-only patch under a 1,386-byte path, at the smallest budget: one file, no hunks,
+    /// `over_budget: true`, and no next cursor.
+    #[test]
+    fn a_file_with_no_hunks_is_a_step_by_itself() {
+        let path = format!("src/{}.sh", "m".repeat(1379));
+        assert_eq!(path.len(), 1386);
+        let review = review(&format!(
+            "diff --git a/{path} b/{path}\nold mode 100644\nnew mode 100755\n"
+        ));
+        let answer = outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+        let files = answer["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{answer}");
+        assert_eq!(files[0]["hunk_count"], 0);
+        assert_eq!(files[0]["hunks"], json!([]));
+        assert_eq!(answer["over_budget"], true);
+        assert!(answer["next_cursor"].is_null());
+    }
 }

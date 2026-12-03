@@ -3005,4 +3005,45 @@ mod tests {
         // Not the nearest float (…992): the JSON reader's own reading, stated as measured.
         assert_eq!(read, 9_007_199_254_740_994);
     }
+
+    /// Closing 2 (Astra, VIEWS-A-R2-M1): required metadata can exceed the budget even when the
+    /// listing is empty. A staged mode-only change in a repository under a 1,400-byte path, view
+    /// hunks at 1,024 bytes: no hunk, `over_budget: true` (the acquisition alone is over), and no
+    /// next cursor.
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn an_empty_listing_over_its_budget_is_marked_with_no_cursor() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = deep_diff_forge_testkit::Scratch::new("change-empty-over");
+        let mut root = std::fs::canonicalize(scratch.path()).unwrap();
+        for _ in 0..7 {
+            root.push("d".repeat(200));
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        let file = root.join("run.sh");
+        std::fs::write(&file, "echo\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&["add", "-A"]);
+        let roots = [root.clone()];
+        let params = json!({"repo": root.to_str().unwrap(), "selection": "staged", "view": "hunks", "max_bytes": 1024});
+        let answer = review_change(&params, &roots, Wording::Released).unwrap();
+        assert_eq!(answer["hunks"], json!([]), "{answer}");
+        assert_eq!(answer["selected_hunks"], 0);
+        assert_eq!(answer["over_budget"], true);
+        assert!(answer["next_cursor"].is_null());
+    }
 }
