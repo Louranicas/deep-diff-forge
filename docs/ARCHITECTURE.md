@@ -137,7 +137,7 @@ Key structural invariants enforced by `docs/crate-edges.txt`:
 | `cluster` | Yes | Bounded `std::thread::scope` parallel `patch` and `risk` lanes over contiguous shards, deterministic `ranked-review-order` join, and structured `ClusterReceipt`. |
 | `learning` | Yes | Local-only receipt store under `$XDG_STATE_HOME/deep-diff-forge/learning/receipts/strategy.jsonl` (`0700`/`0600`, FNV-1a `RedactedId`), `TrustPolicy` scoring (`learn record|status`), plus library-implemented learners (`PlannerLearner`, `RankingWeights`, `AnnotationTrust`, `PromotionPolicy`). |
 | `daemon` | Yes | Unix-socket JSON-RPC 2.0 server and shared `dispatch` (`PROTOCOL_VERSION = 3`, 17 methods, `MAX_CONNECTIONS = 8` data + `CONTROL_CONNECTIONS = 2` reserved control slots, `160 MiB` shared read budget, `128 MiB` FIFO in-flight admission cap, 64 LRU sessions / `128 MiB` accounted, `cache_entries: 0`, byte-exact paging `pages.rs` and views `views.rs`, JSON/Prometheus metrics, peer UID security). Refuses non-Unix builds. |
-| `review` | Yes | Adversarial review council: sealed snapshots, 6 reviewer slots across 2 rounds (`independent`, `challenge`), 8 Podman evidence gates, `mutation_scope.rs`, `tuicr.rs` interop, append-only hash-chained `decisions.jsonl` with checkpoint fault recovery (`journal.rs`, council exit 3 `recorded_incomplete`). |
+| `review` | Yes | Adversarial review council: sealed snapshots, 6 reviewer slots across 2 rounds (`independent`, `challenge`), 8 rootless Podman evidence gates, `mutation_scope.rs`, `tuicr.rs` interop, append-only hash-chained `decisions.jsonl` with checkpoint fault recovery (`journal.rs`, council exit 3 `recorded_incomplete`). |
 | `tui` | Yes | Interactive review cockpit (`ratatui`/`crossterm`): ranked tree, inline/side-by-side diff pane, fold/notes/theme toggles, command palette, mouse + keyboard, verified `--findings`, headless `TestBackend` (`--probe`). |
 | `sdk` | Yes | Stable Rust facade: `review`, `rank`, `diagnostics`, `exit`, and Unix-only daemon `Client` (including `Client::diagnostics` page reassembly with `ProtocolTooOld`, `UnknownMembers`, and `Document` checks). |
 | `cli` | Yes | The `deep-diff-forge` binary: patch/Git/file-pair ingestion, `--diagnostics`/`--rank` with `--fail-on`, `--outline`/`--hunks`, `review`, `semantic`/`highlight`/`structural`/`analyze`, `daemon`, `rpc`, `mcp` (9 read-only tools), `envelope`, `schema`, `explain`, `findings verify`, `agent {setup,doctor,check,verify-branch,policy-accept,hook}` (state v13, HMAC-SHA-256, project ledger), `learn`, `eval` (73 cases), `bench`, `council`, `deploy`. |
@@ -333,7 +333,7 @@ flowchart LR
      from `agent::findings`, and supports headless rendering (`--probe`).
    - **Review council (`deep-diff-forge-review`):** `council` runs 6 reviewer slots over 2 rounds
      (`independent`, `challenge`) and 8 evidence gates (`format`, `check`, `clippy`, `pedantic`,
-     `tests`, `antipatterns`, `fuzz`, `mutation`) inside Podman (`--network none`,
+     `tests`, `antipatterns`, `fuzz`, `mutation`) inside rootless Podman (`--network none`,
      read-only `/src`, `/vendor`, `/cargo-home`, writable `/work`). Human dispositions from `tuicr`
      append to hash-chained `decisions.jsonl` with create-new checkpoints and fault recovery
      (`reconcile`, council exit 3 `recorded_incomplete`, DDF-2026-004).

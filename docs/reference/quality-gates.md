@@ -168,19 +168,22 @@ per-round history. This section is a map, not a copy.
   to real bytes in the snapshot. Missing evidence is `HOLD` with exit 7, never an empty pass
   (and an I/O failure after a decision is journaled by `import-tuicr --execute` exits 3,
   `recorded_incomplete`). Nothing is approved automatically.
-- **Eight evidence gates** run only inside a [Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox):
+- **Eight evidence gates** run only inside a [rootless Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox):
   format, check, clippy, pedantic, tests, antipatterns, fuzz and mutation. The sandbox:
   - uses the operator-admitted image, by ID;
   - runs with `--network=none` (only dependency vendoring is networked);
   - mounts the root and the source read-only;
   - drops all capabilities and sets `no-new-privileges` and `--userns=keep-id`;
-  - passes with `--env` the variables `environment.json` records; Podman's own default
-    (`--http-proxy=true`, which the council does not turn off) also passes the host's proxy
-    variables into the container (measured on Podman 6.2.1; `--http-proxy=false` stops it);
-  - runs as `--user=<uid>:<gid>` from the operator's effective IDs (`geteuid`/`getegid`). Whether
-    those are root's, and whether Podman runs rootless, is the operator's setup and is not
-    checked: started as root, the gates run as root (the record's `"sandbox": "podman-rootless"`
-    is a constant).
+  - passes with `--env` every variable of the container, the image's declared ones included,
+    and records them in `environment.json`; `--http-proxy=false --env-host=false --unsetenv-all`
+    keep Podman from adding any of the host's (measured on Podman 6.2.1: by default it passes the
+    host's proxy variables);
+  - runs as `--user=<uid>:<gid>` from the operator's effective IDs (`geteuid`/`getegid`), and only
+    when judged rootless before any job slot: a controller running as root, a Podman reporting
+    `rootless=false`, Podman id mappings that are missing, unparseable or do not put container id 0
+    on the controller's ids, or a probe container whose own maps do not lead its ids through
+    Podman's to the controller's is refused, and the record's `rootless` object holds the judged
+    values.
 
   Twelve planted-breach probes run in CI.
 - **Diff-scoped mutation.** cargo-mutants runs `--in-diff` against a scope built from the
