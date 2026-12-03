@@ -651,8 +651,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   non-negative integer"); a number past 2^53 written as a float is the number the JSON reader
   makes of it, not exact (`9007199254740993.0` is read as 9007199254740994). `review.change`
   judges `view` (a string outside `outline`, `hunks`, `review`, `rank`, or any value that is not
-  a string) before it runs Git or looks at the repository: an invalid `view` with an invalid
-  repository or range now gets the view's refusal (0.11.1: the repository's or Git's).
+  a string) after it checks that `repo` is a string and that the server was started with an
+  `--allow-repo` root, and before it resolves the repository, reads `selection` or runs Git: an
+  invalid `view` with a repository outside the roots, an invalid `selection` or a range Git
+  cannot resolve now gets the view's refusal (0.11.1: the repository's, the selection's or
+  Git's).
   `engine.initialize`'s `protocol: null` stays
   refused: it names no protocol, and is not read as the newest. **Reported differently:** a `max_bytes` that is a
   whole number below zero or from 2^64 up is refused as outside the range, `max_bytes -1 is
@@ -699,10 +702,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   listing, a page is over its budget only when its smallest step (an outline's file entry with
   its first hunk, a file with no hunks being a step by itself, or one hunk continued; one hunk's
   header with its first line, or one line continued; with the page's own members and, over MCP,
-  both copies) is larger than the budget: it then holds that one step, and `next_cursor`
-  continues after it. On MCP `review_change` the page keeps the acquisition's room (before, a
-  page of three short lines was returned over 2,048 bytes where two fitted), and a result still
-  over at the 1,024-byte request floor is fitted below it by whole steps, down to its first step.
+  both copies) is larger than the budget: it then holds that one step, and, if more items remain,
+  `next_cursor` continues after that step; otherwise it is null. On MCP `review_change` the page
+  keeps the acquisition's room (before, a page of three short lines was returned over 2,048 bytes
+  where two fitted), and a result still over at the 1,024-byte request floor is fitted below it by
+  whole steps, down to its first step.
   A page may hold fewer items than would fit in the budget; every item arrives exactly once along
   the chain of cursors. The member is absent on every page within the budget (the 0.10.0
   transcript's pages are unchanged). The tool descriptions, `commands.md` and `API_AND_IPC.md` said "the whole answer

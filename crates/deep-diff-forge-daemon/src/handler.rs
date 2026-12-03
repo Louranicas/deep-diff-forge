@@ -2962,6 +2962,22 @@ mod tests {
         );
         let git = ranged("outline").unwrap_err();
         assert!(!git.1.starts_with("view must be"), "{}", git.1);
+        // Closing 3: the two refusals that still come before the view's, in their released
+        // order: a missing `repo`, then a server started with no `--allow-repo` root.
+        let missing = json!({"selection": "staged", "view": "bogus"});
+        assert_eq!(
+            review_change(&missing, &roots, Wording::Released).map_err(|e| (e.code, e.message)),
+            Err((INVALID_PARAMS, "missing string param 'repo'".to_owned()))
+        );
+        let rootless =
+            json!({"repo": root.to_str().unwrap(), "selection": "staged", "view": "bogus"});
+        assert_eq!(
+            review_change(&rootless, &[], Wording::Released).map_err(|e| (e.code, e.message)),
+            Err((
+                INVALID_PARAMS,
+                "this server reads no repositories; start it with --allow-repo <path>".to_owned()
+            ))
+        );
     }
 
     /// Round 2 (VIEWS-CL-5): a whole number written as a float is the integer it names:
@@ -3007,18 +3023,27 @@ mod tests {
     }
 
     /// Closing 2 (Astra, VIEWS-A-R2-M1): required metadata can exceed the budget even when the
-    /// listing is empty. A staged mode-only change in a repository under a 1,400-byte path, view
-    /// hunks at 1,024 bytes: no hunk, `over_budget: true` (the acquisition alone is over), and no
-    /// next cursor.
+    /// listing is empty. A staged mode-only change in a repository whose whole path is 760 bytes,
+    /// view hunks at 1,024 bytes: no hunk, `over_budget: true` (the acquisition alone is over;
+    /// Astra measured 1,199 bytes at 772), and no next cursor. Closing 3: the path is 760 bytes
+    /// on every host, so with Git's own paths under `.git` (under 100 bytes more) it stays well
+    /// within macOS's 1,024-byte limit (the fixture made 1,400 bytes before).
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
     fn an_empty_listing_over_its_budget_is_marked_with_no_cursor() {
         use std::os::unix::fs::PermissionsExt as _;
+        const WHOLE: usize = 760;
         let scratch = deep_diff_forge_testkit::Scratch::new("change-empty-over");
         let mut root = std::fs::canonicalize(scratch.path()).unwrap();
-        for _ in 0..7 {
-            root.push("d".repeat(200));
+        assert!(root.as_os_str().len() < 500, "{}", root.display());
+        while root.as_os_str().len() < WHOLE {
+            // The bytes of the next name after its `/`; a long stretch leaves at least two bytes,
+            // so the last name is never empty.
+            let left = WHOLE - root.as_os_str().len() - 1;
+            let name = if left > 200 { 200.min(left - 2) } else { left };
+            root.push("d".repeat(name));
         }
+        assert_eq!(root.as_os_str().len(), WHOLE, "{}", root.display());
         std::fs::create_dir_all(&root).unwrap();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")

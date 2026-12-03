@@ -683,8 +683,8 @@ pub fn outline_cursor(review: &SealedReview, item: usize, inner: usize) -> Strin
 /// than `max_bytes`; any mark it carried is dropped first. A page makes progress, so one whose
 /// smallest step (one outline entry with its first hunk or one hunk continued; one hunk's header
 /// with its first line or one line continued; with the page's own members) is larger than the
-/// budget holds that step alone, over the budget, and `next_cursor` continues after it. A caller
-/// that adds members to a page (`review.change`'s `acquisition`) marks the final answer with it.
+/// budget holds that step alone, over the budget, and, if more items remain, `next_cursor`
+/// continues after that step; otherwise it is null. A caller that adds members to a page (`review.change`'s `acquisition`) marks the final answer with it.
 /// Before (register KI-276), nothing in such a page marked it.
 pub fn mark_over_budget(answer: &mut Value, max_bytes: usize) {
     if let Some(members) = answer.as_object_mut() {
