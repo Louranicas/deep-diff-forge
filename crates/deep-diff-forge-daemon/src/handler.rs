@@ -3024,10 +3024,10 @@ mod tests {
 
     /// Closing 2 (Astra, VIEWS-A-R2-M1): required metadata can exceed the budget even when the
     /// listing is empty. A staged mode-only change in a repository whose whole path is 760 bytes,
-    /// view hunks at 1,024 bytes: no hunk, `over_budget: true` (the acquisition alone is over;
-    /// Astra measured 1,199 bytes at 772), and no next cursor. Closing 3: the path is 760 bytes
-    /// on every host, so with Git's own paths under `.git` (under 100 bytes more) it stays well
-    /// within macOS's 1,024-byte limit (the fixture made 1,400 bytes before).
+    /// view hunks at 1,024 bytes: no hunk, `over_budget: true` (the complete empty page exceeds
+    /// the budget), and no next cursor. Closing 3: the path is 760 bytes, so with Git's own paths
+    /// under `.git` (under 100 bytes more) it stays well within macOS's 1,024-byte limit (the
+    /// fixture made 1,400 bytes before).
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
     fn an_empty_listing_over_its_budget_is_marked_with_no_cursor() {
