@@ -1582,8 +1582,10 @@ fn a_working_tree_index_listing_over_64_mib_is_refused() {
 /// `lstat`s the entry and reads the link's text, and opens nothing through it (measured with Git
 /// 2.56.1, lane C2.8b `out/c28b-trace-m1.txt` T3 to T6, the FIFO never opened). A link in a
 /// component above the gitlink stays refused (Git opens `<component>/.gitattributes` through it:
-/// T7b). No outside HEAD in any answer; staged and range answered. Control: the plain checked-out
-/// gitlink, answered.
+/// T7b). No outside HEAD in any answer; staged and range answered, except a range that compares the
+/// gitlink under a link to outside (lane C2.10, KI-297: old answered, as 0.11.1 did, Git having
+/// opened `<p>/.gitattributes` outside; new refused with the link-on-the-way sentence). Control:
+/// the plain checked-out gitlink, answered.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1701,6 +1703,11 @@ fn a_gitlink_entry_that_is_a_link_is_answered_and_one_under_a_link_refused() {
                     "p/m",
                     (&outside_head, "LINKENTRY_OUTSIDE_3391"),
                 );
+            } else if selection == "range" && form == "a link above the gitlink" {
+                let error = answer
+                    .err()
+                    .unwrap_or_else(|| panic!("{form}: a range read was answered"));
+                assert_eq!(error.message, way_refusal(&sup.0), "{form}");
             } else {
                 let answer = answer
                     .unwrap_or_else(|e| panic!("{form}, {selection}: refused: {}", e.message));
@@ -3205,4 +3212,357 @@ fn a_repository_is_found_once_and_no_higher_than_its_root() {
         answer["isError"], false,
         "a root whose own name holds a `:`: {answer}"
     );
+}
+
+/// What `review.change` says of a read whose compared paths pass through a symbolic link that
+/// leads outside the roots (lane C2.10 of 0.11.2, KI-297): one fixed sentence naming only the path
+/// as sent.
+fn way_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: a directory on the way to a path this read compares is a symbolic link that resolves outside the roots this server may read (--allow-repo), or does not resolve, and Git would read that directory's .gitattributes through it, so this server refuses the read",
+        sent.display()
+    )
+}
+
+/// `review.change` of `params` in an engine allowing `root`, on a thread of its own: `None` when
+/// it gives no answer within 60 s (a read held by a FIFO waits for the 30 s Git limit).
+fn asked_within(
+    root: &Path,
+    params: Value,
+) -> Option<Result<Value, deep_diff_forge_daemon::RpcError>> {
+    let root = root.to_path_buf();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let engine = allowing(&[&root]);
+        let _ = send.send(call(&engine, &params));
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .ok()
+}
+
+/// The four reads lane C2.10's members are asked with: the working tree with and without
+/// untracked files, the index, the last commit.
+fn c210_reads(repo: &Path) -> [(&'static str, Value); 4] {
+    [
+        (
+            "working_tree with untracked",
+            json!({"repo": repo, "selection": "working_tree", "include_untracked": true}),
+        ),
+        (
+            "working_tree",
+            json!({"repo": repo, "selection": "working_tree"}),
+        ),
+        ("staged", json!({"repo": repo, "selection": "staged"})),
+        (
+            "range",
+            json!({"repo": repo, "selection": "range", "range": "HEAD~1..HEAD"}),
+        ),
+    ]
+}
+
+/// Lane C2.10 of 0.11.2 (KI-297; measured on 0.11.1 and the base): a tracked directory replaced by
+/// a symbolic link to a directory outside the roots, whose `.gitattributes` 0.11.1 read, is refused
+/// by `review.change` with its one sentence, code -32602, in each read that compares a path under
+/// it (the working tree with and without untracked files, the index); the last commit compares
+/// none, and is answered. The sentence names no path but the one sent.
+#[test]
+fn a_link_on_the_way_to_a_compared_path_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-way-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    std::fs::write(away.join(".gitattributes"), "* -diff\n").unwrap();
+    let r = two_commits("c210-way");
+    std::fs::remove_dir_all(r.0.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&away, r.0.join("sub")).unwrap();
+    for (read, params) in c210_reads(&r.0) {
+        let answer =
+            asked_within(&r.0, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read == "range" {
+            // (the last commit changed `src/lib.rs` only)
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, way_refusal(&r.0).as_str()),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
+}
+
+/// What `review.change` says of a read with untracked files that meets an untracked FIFO or a
+/// link to one (lane C2.10 of 0.11.2, KI-308).
+fn pipe_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)",
+        sent.display()
+    )
+}
+
+/// `mkfifo path`.
+fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// Lane C2.10 of 0.11.2 (KI-308, HIGH; measured on 0.11.1 and the base, reproduced by the
+/// orchestrator): an untracked link to a FIFO outside the roots is refused by `review.change`
+/// with untracked files, with its one sentence, code -32602, before Git is given it (the FIFO has
+/// no writer: a read that opened it would wait for the 30 s Git limit and answer with its
+/// time-out); without untracked files the read is answered, the link not being read at all. The
+/// sentence names no path but the one sent.
+#[test]
+fn an_untracked_link_to_a_fifo_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-pipe-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    mkfifo(&away.join("fifo"));
+    let r = two_commits("c210-pipe");
+    std::os::unix::fs::symlink(away.join("fifo"), r.0.join("q")).unwrap();
+    for (read, params) in c210_reads(&r.0) {
+        let answer =
+            asked_within(&r.0, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read != "working_tree with untracked" {
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, pipe_refusal(&r.0).as_str()),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
+}
+
+/// What `review.change` says of a read with untracked files whose untracked directory holds a
+/// `.git` that leads outside the roots (lane C2.10 of 0.11.2, KI-309).
+fn nested_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo), does not resolve, or cannot be read, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files",
+        sent.display()
+    )
+}
+
+/// Lane C2.10 of 0.11.2 (KI-309; measured on 0.11.1 and the base): an untracked directory whose
+/// `.git` file names a repository outside the roots, whose `HEAD` is a FIFO with no writer (a read
+/// that opened it would wait for the 30 s Git limit), is refused by `review.change` with untracked
+/// files, with its one sentence, code -32602; without untracked files it is answered. The sentence
+/// names no path but the one sent.
+#[test]
+fn an_untracked_nested_git_directory_leading_outside_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-nested-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    git(&away, &["init", "-q"]);
+    std::fs::remove_file(away.join(".git/HEAD")).unwrap();
+    mkfifo(&away.join(".git/HEAD"));
+    let r = two_commits("c210-nested");
+    std::fs::create_dir_all(r.0.join("n")).unwrap();
+    std::fs::write(
+        r.0.join("n/.git"),
+        format!("gitdir: {}\n", away.join(".git").display()),
+    )
+    .unwrap();
+    for (read, params) in c210_reads(&r.0) {
+        let answer =
+            asked_within(&r.0, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read != "working_tree with untracked" {
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, nested_refusal(&r.0).as_str()),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
+}
+
+/// Review of C2.10, rows 1, 6 and 7: each refusal the round added or named apart, asked of
+/// `review.change` with the four reads of [`c210_reads`]: the read with untracked files refused
+/// with its own sentence (code -32602, naming no path but the one sent, and nothing of `away`), the
+/// other three answered.
+fn c210_refused_only_with_untracked(r: &Path, away: &Path, sentence: &str) {
+    for (read, params) in c210_reads(r) {
+        let answer =
+            asked_within(r, params).unwrap_or_else(|| panic!("{read}: no answer within 60 s"));
+        if read != "working_tree with untracked" {
+            answer.unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+            continue;
+        }
+        let error = answer.err().unwrap_or_else(|| panic!("{read}: answered"));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (INVALID_PARAMS, sentence),
+            "{read}"
+        );
+        assert!(
+            !error.message.contains(&away.display().to_string()),
+            "{read}: an outside path in the refusal"
+        );
+    }
+}
+
+/// Review of C2.10, F1 (high; round 1 put an outside FIFO's bytes in the answer): an untracked
+/// link to a FIFO outside the roots, at a name of 4,096 bytes or more by its absolute path (its
+/// name relative to the top, as Git names it, is shorter), cannot be looked at by its absolute
+/// name and is refused as not looked at before Git is given it (the FIFO has no writer: a read
+/// that opened it would wait for the Git limit).
+#[test]
+fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-r2-long-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    mkfifo(&away.join("fifo"));
+    let r = two_commits("c210-r2-long");
+    // a directory of about 4,088 bytes by its absolute name (shorter by its relative one), in
+    // components of at most 200 bytes
+    let want = 4088 - r.0.as_os_str().len() - 1;
+    let mut rel = String::new();
+    while rel.len() < want {
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        let n = (want - rel.len()).clamp(1, 200);
+        rel.push_str(&"d".repeat(n));
+    }
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "mkdir -p \"$1\" && cd \"$1\" && ln -s \"$2\" LLLLLLLLLL",
+            "sh",
+        ])
+        .arg(&rel)
+        .arg(away.join("fifo"))
+        .current_dir(&r.0)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert!(r.0.as_os_str().len() + 1 + rel.len() + "/LLLLLLLLLL".len() >= 4096);
+    c210_refused_only_with_untracked(
+        &r.0,
+        &away,
+        &format!(
+            "repo {}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause",
+            r.0.display()
+        ),
+    );
+}
+
+/// Review of C2.10, Astra M1 (0.11.1 and the base answered): an untracked nested repository whose
+/// `commondir` is a symbolic link to a regular file inside the same Git directory is refused, as
+/// round 1 refused it, but with a sentence of its own naming the cause and the remedies that work.
+#[test]
+fn a_nested_repository_entry_not_read_through_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-r2-entry-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    let r = two_commits("c210-r2-entry");
+    let n = r.0.join("n");
+    std::fs::create_dir_all(&n).unwrap();
+    git(&n, &["init", "-q"]);
+    std::fs::write(n.join(".git/commondir.real"), ".\n").unwrap();
+    std::os::unix::fs::symlink("commondir.real", n.join(".git/commondir")).unwrap();
+    std::fs::write(n.join("f"), "nested\n").unwrap();
+    c210_refused_only_with_untracked(
+        &r.0,
+        &away,
+        &format!(
+            "repo {}: an untracked nested repository's Git directory holds a HEAD or commondir that is not a regular file (a symbolic link where Git reads a file, a FIFO, a socket, a directory or a device), which this server does not read through, so it refuses the read with untracked files: make it a regular file, ignore that directory, or review without untracked files",
+            r.0.display()
+        ),
+    );
+}
+
+/// Review of C2.10, Astra M2 (0.11.1 answered): an untracked directory this process cannot search
+/// (mode 000) refuses the read with untracked files as not looked at, with the sentence that names
+/// the remedies (ignore it, restore its search permission, review without untracked files).
+#[test]
+fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
+    let outside = Scratch::new("c210-r2-private-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    let r = two_commits("c210-r2-private");
+    let p = r.0.join("private");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(p.join("f"), "p\n").unwrap();
+    let mode = |m: u32| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o000);
+    let sentence = format!(
+        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
+        r.0.display()
+    );
+    let checked =
+        std::panic::catch_unwind(|| c210_refused_only_with_untracked(&r.0, &away, &sentence));
+    mode(0o755);
+    if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Review of C2.10, closing rulings: the two refusals whose sentences name more than one cause,
+/// each pinned by its own layouts. An untracked link whose target lies under a directory this
+/// process may not search (an outside directory of mode 000; a link into a private home has this
+/// shape), and one whose target holds a name of 300 characters, longer than the system allows,
+/// give the `UntrackedUnlooked` sentence, the one an entry past the system's bound gives
+/// (`an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence`); an untracked
+/// directory whose `.git` file cannot be read (mode 000) gives the sentence for a `.git` that
+/// leads outside, does not resolve, or cannot be read. Both are fixed text: no name of the
+/// target, the entry or the system's error.
+#[test]
+fn a_target_that_cannot_be_searched_and_a_git_file_that_cannot_be_read_have_their_sentences() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |at: &Path, m: u32| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    let outside = Scratch::new("c210-c-private-outside");
+    let away = std::fs::canonicalize(outside.path()).unwrap();
+    let private = away.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("x"), "x\n").unwrap();
+    let sentence = |r: &Path| {
+        format!(
+            "repo {}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause",
+            r.display()
+        )
+    };
+    let r = two_commits("c210-c-longcomp");
+    std::os::unix::fs::symlink(away.join("x".repeat(300)).join("t"), r.0.join("q")).unwrap();
+    c210_refused_only_with_untracked(&r.0, &away, &sentence(&r.0));
+    let r = two_commits("c210-c-private");
+    std::os::unix::fs::symlink(private.join("x"), r.0.join("q")).unwrap();
+    mode(&private, 0o000);
+    let link = std::panic::catch_unwind(|| {
+        c210_refused_only_with_untracked(&r.0, &away, &sentence(&r.0));
+    });
+    mode(&private, 0o755);
+    if let Err(panic) = link {
+        std::panic::resume_unwind(panic);
+    }
+    let r = two_commits("c210-c-gitfile");
+    let n = r.0.join("n");
+    std::fs::create_dir_all(&n).unwrap();
+    std::fs::write(n.join(".git"), "gitdir: ../.git\n").unwrap();
+    std::fs::write(n.join("f"), "n\n").unwrap();
+    mode(&n.join(".git"), 0o000);
+    let gitfile = std::panic::catch_unwind(|| {
+        c210_refused_only_with_untracked(&r.0, &away, &nested_refusal(&r.0));
+    });
+    mode(&n.join(".git"), 0o644);
+    if let Err(panic) = gitfile {
+        std::panic::resume_unwind(panic);
+    }
 }

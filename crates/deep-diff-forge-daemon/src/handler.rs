@@ -1035,23 +1035,7 @@ fn acquire_change(
         Foreign::Borrows => RpcError::invalid_params(
             "the repository borrows objects from another (objects/info/alternates), which this server does not read",
         ),
-        // (one fixed sentence each, naming no path but the one sent: lane C2 of 0.11.2, C2.1)
-        Foreign::Inside(deep_diff_forge_patch::Indirection::Link) => RpcError::invalid_params(format!(
-            "repo {sent}: the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read through"
-        )),
-        Foreign::Inside(deep_diff_forge_patch::Indirection::RefStorage) => {
-            RpcError::invalid_params(format!(
-                "repo {sent}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"
-            ))
-        }
-        Foreign::Inside(deep_diff_forge_patch::Indirection::Submodule) => {
-            RpcError::invalid_params(submodule_refusal(&sent))
-        }
-        Foreign::Inside(deep_diff_forge_patch::Indirection::Unlooked) => {
-            RpcError::invalid_params(format!(
-                "repo {sent}: the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"
-            ))
-        }
+        Foreign::Inside(why) => inside_refusal(&sent, why),
         // (Git's words, and a path Git named with the system's error, are not repeated)
         Foreign::Undiscovered => RpcError::new(
             crate::protocol::GIT_FAILED,
@@ -1073,9 +1057,12 @@ fn acquire_change(
     }
     // Every Git command of the acquisition runs with the Git directory and the top level the
     // check approved, and finds nothing again from the path asked for (lane C2 of 0.11.2, C2.2):
-    // the top level is the checked one, under a root.
-    let acquisition = deep_diff_forge_patch::acquire_checked(&dirs, &selection, &options)
-        .map_err(|e| acquire_error(e, wording))?;
+    // the top level is the checked one, under a root. Before the diff, the directories on the way
+    // to every path it compares are looked at (lane C2.10 of 0.11.2, KI-297).
+    let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
+    let acquisition = deep_diff_forge_patch::acquire_within(&dirs, &selection, &options, &within)
+        .map_err(|e| acquire_error(e, wording))?
+        .map_err(|why| inside_refusal(&sent, why))?;
     crate::deadline::check()?;
     let top = dirs.top;
     let captured = acquisition
@@ -1225,6 +1212,46 @@ fn refuse_foreign_submodules(
         Ok(()) => Ok(()),
         Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
     }
+}
+
+/// What `review.change` says of a repository a look refused ([`deep_diff_forge_patch::look_inside`],
+/// [`deep_diff_forge_patch::look_at_submodules`], [`deep_diff_forge_patch::acquire_within`]): one
+/// fixed sentence each, naming no path but the one sent (lane C2 of 0.11.2, C2.1; lane C2.10).
+fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcError {
+    use deep_diff_forge_patch::Indirection;
+    RpcError::invalid_params(match why {
+        Indirection::Link => format!(
+            "repo {sent}: the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read through"
+        ),
+        Indirection::RefStorage => format!(
+            "repo {sent}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"
+        ),
+        Indirection::Submodule => submodule_refusal(sent),
+        Indirection::Unlooked => format!(
+            "repo {sent}: the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"
+        ),
+        Indirection::LinkOnTheWay => format!(
+            "repo {sent}: a directory on the way to a path this read compares is a symbolic link that resolves outside the roots this server may read (--allow-repo), or does not resolve, and Git would read that directory's .gitattributes through it, so this server refuses the read"
+        ),
+        Indirection::WayUnlooked => format!(
+            "repo {sent}: the directories on the way to the paths this read compares could not be looked at within this server's bounds (the time limit, or an entry that cannot be read), so this server refuses the read"
+        ),
+        Indirection::Nested => format!(
+            "repo {sent}: an untracked directory holds a .git that leads outside the roots this server may read (--allow-repo), does not resolve, or cannot be read, and Git's listing of untracked files would read it, so this server refuses the read with untracked files: ignore that directory, or review without untracked files"
+        ),
+        Indirection::NestedEntry => format!(
+            "repo {sent}: an untracked nested repository's Git directory holds a HEAD or commondir that is not a regular file (a symbolic link where Git reads a file, a FIFO, a socket, a directory or a device), which this server does not read through, so it refuses the read with untracked files: make it a regular file, ignore that directory, or review without untracked files"
+        ),
+        Indirection::NestedUnlooked => format!(
+            "repo {sent}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files"
+        ),
+        Indirection::UntrackedUnlooked => format!(
+            "repo {sent}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause"
+        ),
+        Indirection::UntrackedPipe => format!(
+            "repo {sent}: an untracked entry is a FIFO or a symbolic link to one, which Git would read through instead of reviewing the link as a link, so this server refuses the read with untracked files: ignore it, remove it, or stage it (a staged link is reviewed as a link)"
+        ),
+    })
 }
 
 /// What `review.change` says of a repository with a submodule whose Git directory it could not
