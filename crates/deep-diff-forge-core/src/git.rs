@@ -56,7 +56,8 @@ pub const ENV_REMOVED: &[&str] = &[
 /// before only the file-pair comparison set it). Set on the command, so an inherited
 /// `GIT_ATTR_NOSYSTEM=0` cannot switch it off at the product's own call sites. An attributes file
 /// that configuration names with `core.attributesFile` (the system's, the user's or the
-/// repository's) is still read, that one too (`SECURITY.md`, limit L2a). The system's
+/// repository's) is still read, that one too (`SECURITY.md`: limit L2a states it for the
+/// repository's configuration; the same holds for the user's and the system's). The system's
 /// configuration file is read: its filters are the user's own (`SECURITY.md`, "The user's own Git
 /// configuration is trusted for filters only").
 pub const ENV_SET: &[(&str, &str)] = &[

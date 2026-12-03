@@ -1508,7 +1508,8 @@ says when it closed:
   repository set it (`every_git_call_runs_with_the_system_attributes_file_off`,
   `cli/tests/git_system_attributes.rs`). An attributes file that configuration names with
   `core.attributesFile` (the system's, the user's or the repository's) is still read, that file
-  too, as limit L2a states (`an_attributes_file_configuration_names_is_still_read`). The
+  too (limit L2a states it for the repository's configuration; the same holds for the user's and the
+  system's; `an_attributes_file_configuration_names_is_still_read`). The
   product's own call sites set the variable; a library caller can set it otherwise through
   `GitAcquireOptions::env`.
 - **A file pair is compared through Git, outside any repository (since 0.6.0).**

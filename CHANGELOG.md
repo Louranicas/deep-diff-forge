@@ -726,7 +726,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   Before, only the file-pair comparison and the hooks' scratch repository set it, and a `* -diff`
   in `$(prefix)/etc/gitattributes` turned every captured change into "Binary files differ". An
   attributes file that configuration names with `core.attributesFile` (the system's, the user's
-  or the repository's) is still read, as limit L2a states
+  or the repository's) is still read (limit L2a states it for the repository's configuration; the
+  same holds for the user's and the system's)
   (`every_git_call_runs_with_the_system_attributes_file_off`,
   `the_cli_git_inputs_never_read_the_system_attributes_file`,
   `review_change_over_mcp_and_rpc_never_reads_the_system_attributes_file`,
@@ -751,11 +752,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (measured on 0.11.1: an added `token = "…"` line of each form was not labelled, the `AKIA`
   control was). The forms are read beside the set's eighteen, none of which is changed, so every
   line 0.11.1 calls a secret is still one; and an item is marked as one release 0.8.3 listed only
-  by that release's own reading, so the six never take a place the bounded evidence list keeps
-  for those items (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
+  by the reading this code attributes to release 0.8.3: the eighteen forms of 0.11.1's table,
+  seven of which were added in 0.10.0 (KI-337). So the six never take a place the bounded
+  evidence list keeps for those items (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
   `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`,
-  `the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed`). A token glued to further
-  characters of its alphabet is not flagged by the three exact forms.
+  `the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed`). In a file whose evidence
+  list is full (32 items), the first location of a newly recognised form takes one place, as
+  every signal's first location does; one later location of another signal can then leave the
+  list. The signal stays on the file and `evidence_truncated` says the list is cut. A token glued
+  to further characters of its alphabet is not flagged by the three exact forms.
 
 ## [0.11.1] - 2026-11-30
 

@@ -4,7 +4,8 @@
 //! read its implicit system attributes file (`$(prefix)/etc/gitattributes`). Before 0.11.2 only
 //! the file-pair comparison set it: a machine-level `* -diff` turned every captured change into
 //! "Binary files differ". An attributes file that configuration names with `core.attributesFile`
-//! is still read (limit L2a): the last test holds that carve-out, so the sentence cannot grow back.
+//! is still read (limit L2a states it for the repository's configuration; the same holds for the
+//! user's and the system's): the last test holds that carve-out, so the sentence cannot grow back.
 //!
 //! Each surface is run with a `git` first in `PATH` that records the value it was given for every
 //! call and then runs the real Git, and with `GIT_ATTR_NOSYSTEM=0` in the environment the binary
@@ -302,7 +303,8 @@ fn the_file_pair_never_reads_the_system_attributes_file() {
 /// stops Git's implicit system attributes file only. An attributes file that configuration names
 /// with `core.attributesFile` is read, whichever file it is: one named by the system's
 /// configuration and one named by the repository's own configuration put `diff_suppressed` on the
-/// change, as limit L2a states. Control: with neither, the same change has no such label.
+/// change (limit L2a states it for the repository's configuration; the same holds for the user's
+/// and the system's). Control: with neither, the same change has no such label.
 #[test]
 fn an_attributes_file_configuration_names_is_still_read() {
     let p = Probe::new("named");
