@@ -728,9 +728,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   The writer now takes an exclusive `flock` of the store, checks that the store's path still
   names the file it locked, counts the store's lines as its readers count them (their lengths,
   the size, UTF-8 and the number of records), and appends only when the store then stays within
-  every budget; otherwise it writes nothing. This holds between writers of this release on a
-  filesystem that enforces their locks
-  (`an_append_at_the_record_budget_is_refused_and_writes_nothing`,
+  every budget; otherwise it writes nothing. A write the system cuts short (a full disk, a
+  file-size limit) is taken back: the writer sets the file back to its length before the append
+  and says so (0.11.1 left part of the record: 20 of 200 bytes made the store unreadable, 199 left
+  a record without its newline that a retry duplicated). This holds between writers of this
+  release on a filesystem that enforces their locks, unless the writing process is killed during
+  the write (a signal, a crash, power): the incomplete last line then makes the store unreadable
+  until its user removes that line
+  (`a_write_cut_short_leaves_the_store_as_it_was`,
+  `an_append_at_the_record_budget_is_refused_and_writes_nothing`,
   `writers_at_once_at_the_record_budget_never_pass_it`,
   `writers_at_once_near_the_size_budget_never_pass_it`,
   `an_unterminated_last_line_at_the_per_record_budget_takes_no_append`,
@@ -780,6 +786,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   - A refused receipt's and a stored line's error words are shown with `\x1b`, `\x07`, `\x0d`,
     `\u{202e}` and the like for the characters a terminal would act on, and cut in the middle past
     1,024 rendered bytes; a `store:` path holding such a character is shown the same way.
+  - A write the system cuts short: "… could not take this receipt: the write failed (<the
+    system's words>) and the store was restored: nothing was recorded.", exit 3, where 0.11.1
+    left part of the record in the store; if setting the length back fails too, the sentence says
+    the last line may be incomplete and to remove it if the store cannot be read.
   - Nothing removes records from a store: it is its user's data.
 
 ## [0.11.1] - 2026-11-30

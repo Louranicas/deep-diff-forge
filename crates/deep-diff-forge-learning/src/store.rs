@@ -41,7 +41,7 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Where a store crosses two budgets, the readers and the writer meet them in one order (size on
 /// open; then, line by line, the per-record budget, the size, UTF-8 and the record count), so they
 /// name the same first cause.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum StoreRefusal {
     /// The store holds [`MAX_RECEIPTS`] records: one more would make it unreadable, so
     /// [`append_receipt`] wrote nothing.
@@ -66,6 +66,16 @@ pub enum StoreRefusal {
     /// The store's path named another file (or none) once the writer had the lock: the store was
     /// replaced or moved while it waited; nothing was written.
     Replaced,
+    /// The system cut the append short (a full disk, a file-size limit): `write` is its error.
+    /// The writer, still holding the lock, set the file back to its length before the append;
+    /// `restore` is `None` when that worked (nothing was recorded), else its error: the store's
+    /// last line may then be incomplete (review 2 of lane LEARN, row 1).
+    WriteFailed {
+        /// The system's error for the write.
+        write: String,
+        /// The system's error for setting the length back, if it failed.
+        restore: Option<String>,
+    },
 }
 
 impl std::fmt::Display for StoreRefusal {
@@ -85,6 +95,20 @@ impl std::fmt::Display for StoreRefusal {
             ),
             Self::Replaced => f.write_str(
                 "receipt store was replaced or moved while this write waited; nothing was appended",
+            ),
+            Self::WriteFailed {
+                write,
+                restore: None,
+            } => write!(
+                f,
+                "receipt store write failed ({write}) and the store was set back to its length before it; nothing was appended"
+            ),
+            Self::WriteFailed {
+                write,
+                restore: Some(restore),
+            } => write!(
+                f,
+                "receipt store write failed ({write}) and setting the store back to its length failed ({restore}): its last line may be incomplete"
             ),
         }
     }
@@ -107,7 +131,7 @@ pub fn store_refusal(error: &LearningError) -> Option<StoreRefusal> {
         LearningError::Io(io) => io
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<StoreRefusal>())
-            .copied(),
+            .cloned(),
         _ => None,
     }
 }
@@ -177,8 +201,10 @@ pub fn receipts_path(dir: &Path) -> PathBuf {
 /// the store, taken before the store is read and held until the write, it reads the store's
 /// lines as [`load_receipts`] does (one function, `scan_lines`) and appends only when the store
 /// then holds at most [`MAX_RECEIPTS`] records and 64 MiB. Two writers at once are counted one
-/// after the other. (Before 0.11.2 the record count was not checked and the size
-/// was checked without a lock.)
+/// after the other. A write the system cuts short is taken back ([`StoreRefusal::WriteFailed`]);
+/// a writer killed during the write (a signal, a crash, power) leaves an incomplete last line,
+/// which makes the store unreadable until its user removes that line. (Before 0.11.2 the record
+/// count was not checked, the size was checked without a lock, and a cut write stayed.)
 ///
 /// # Errors
 /// Returns an error if the directory cannot be created, the receipt cannot be
@@ -237,8 +263,31 @@ pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), Learn
             needed,
         }));
     }
-    file.write_all(line.as_bytes())?;
-    Ok(())
+    write_or_restore(&file, current_len, line.as_bytes(), |mut file, bytes| {
+        file.write_all(bytes)
+    })
+}
+
+/// Append `bytes` to the locked store `file` of `length` bytes through `write`; when the write
+/// fails (the system cut it short: a full disk, a file-size limit), set the file back to `length`
+/// on the same descriptor, still under the lock, so no part of the record stays in the store
+/// ([`StoreRefusal::WriteFailed`]; review 2 of lane LEARN, row 1). A writer killed during the
+/// write cannot do this: its incomplete last line then makes the store unreadable until its user
+/// removes that line.
+fn write_or_restore(
+    file: &File,
+    length: u64,
+    bytes: &[u8],
+    write: impl FnOnce(&File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), LearningError> {
+    let Err(error) = write(file, bytes) else {
+        return Ok(());
+    };
+    let restore = file.set_len(length).err().map(|error| error.to_string());
+    Err(refused(StoreRefusal::WriteFailed {
+        write: error.to_string(),
+        restore,
+    }))
 }
 
 /// The store's path still names `file`, a regular file that is not a link (review 1 of lane
@@ -1166,6 +1215,79 @@ mod tests {
         assert_eq!(load_receipts(&dir).unwrap().len(), 1);
     }
 
+    /// Review 2 of lane LEARN, row 1 (both readers, measured): a write the system cuts short left
+    /// part of a record in the store (20 of 200 bytes: the store unreadable; 199: the record whole
+    /// but for its newline, and a retry duplicated it). The writer sets the file back to its length
+    /// before the append and says so; when that fails too it says the last line may be incomplete.
+    /// (The whole path through the CLI under a file-size limit: the cli test
+    /// `a_write_cut_short_leaves_the_store_as_it_was`.)
+    #[test]
+    fn a_write_cut_short_is_taken_back() {
+        let scratch = Scratch::new("learn-store");
+        let dir = scratch.join("store");
+        append_receipt(&dir, &receipt(Strategy::Patch, ReviewOutcome::Accepted)).unwrap();
+        let path = receipts_path(&dir);
+        let before = fs::read(&path).unwrap();
+        let mut line = receipt(Strategy::Hybrid, ReviewOutcome::Accepted)
+            .to_json()
+            .unwrap();
+        line.push('\n');
+        for admitted in [0, 20, line.len() - 1] {
+            let file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let refused = write_or_restore(
+                &file,
+                before.len() as u64,
+                line.as_bytes(),
+                |mut file, bytes| {
+                    file.write_all(&bytes[..admitted])?;
+                    Err(std::io::Error::other("File too large"))
+                },
+            )
+            .expect_err("a cut write was reported written");
+            assert_eq!(
+                store_refusal(&refused),
+                Some(StoreRefusal::WriteFailed {
+                    write: "File too large".to_owned(),
+                    restore: None
+                }),
+                "{refused}"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                before,
+                "{admitted} bytes stayed in the store"
+            );
+            assert_eq!(load_receipts(&dir).unwrap().len(), 1);
+        }
+        // the restore fails too (a descriptor that cannot set the length): said, not hidden
+        let read_only = File::open(&path).unwrap();
+        let refused = write_or_restore(&read_only, 0, line.as_bytes(), |_, _| {
+            Err(std::io::Error::other("File too large"))
+        })
+        .expect_err("a cut write was reported written");
+        assert!(
+            matches!(
+                store_refusal(&refused),
+                Some(StoreRefusal::WriteFailed {
+                    restore: Some(_),
+                    ..
+                })
+            ),
+            "{refused}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("its last line may be incomplete"),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
     /// A writer that cannot get the lock within [`LOCK_WAIT`] refuses by name and appends
     /// nothing; the lock is released with the holder's handle.
     #[cfg(unix)]
@@ -1281,9 +1403,21 @@ mod tests {
                     assert!(words.contains("per-record budget"), "{words}");
                 }
             } else {
-                assert_eq!(count.as_ref().err().and_then(|e| e.0), read, "{count:?}");
-                assert_eq!(load.as_ref().err().and_then(|e| e.0), read, "{load:?}");
-                assert_eq!(append.as_ref().err().and_then(|e| e.0), write, "{append:?}");
+                assert_eq!(
+                    count.as_ref().err().and_then(|e| e.0.clone()),
+                    read,
+                    "{count:?}"
+                );
+                assert_eq!(
+                    load.as_ref().err().and_then(|e| e.0.clone()),
+                    read,
+                    "{load:?}"
+                );
+                assert_eq!(
+                    append.as_ref().err().and_then(|e| e.0.clone()),
+                    write,
+                    "{append:?}"
+                );
             }
             assert!(fs::read(&path).unwrap() == body, "the store changed");
         }

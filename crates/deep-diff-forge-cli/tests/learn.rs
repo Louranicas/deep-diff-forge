@@ -503,6 +503,76 @@ fn every_budget_refusal_names_the_file_the_cause_and_the_remedy() {
     }
 }
 
+/// Review 2 of lane LEARN, row 1 (Astra's cases, measured on 0.11.1 and round 2): `learn record`
+/// under a file-size limit that admits 0, 20, 199 and 200 bytes of its 200-byte record, with
+/// SIGXFSZ ignored so that the write's error returns (`prlimit` of util-linux, Linux only). Before,
+/// 20 bytes left the store unreadable and 199 left a record without its newline that a retry
+/// duplicated. Now the first three exit 3, say the store was restored, and leave it byte for byte
+/// as it was and readable; 200 records; a retry after the 199 case records once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_cut_short_leaves_the_store_as_it_was() {
+    let line = RECEIPT.len() + 1;
+    for admitted in [0, 20, line - 1, line] {
+        let scratch = Scratch::new("learn-cut-write");
+        let state = scratch.path().to_owned();
+        let (file, before) = store_of(&state, 1);
+        let limit = before.len() + admitted;
+        let out = Command::new("sh")
+            .args([
+                "-c",
+                "trap '' XFSZ; exec prlimit --fsize=$1:$1 -- \"$2\" learn record --stdin",
+                "sh",
+                &limit.to_string(),
+                env!("CARGO_BIN_EXE_deep-diff-forge"),
+            ])
+            .env("XDG_STATE_HOME", &state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                child.stdin.take().unwrap().write_all(RECEIPT.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        let (code, status, err) = (
+            out.status.code(),
+            learn(&state, &["status", "--json"], ""),
+            err,
+        );
+        if admitted == line {
+            assert_eq!(code, Some(0), "{err}");
+            assert_eq!(total(&status.1), 2);
+            continue;
+        }
+        assert_eq!(code, Some(3), "{admitted} bytes admitted: {err}");
+        assert!(
+            err.starts_with("error: could not record receipt: the learning store \""),
+            "{err}"
+        );
+        assert!(
+            err.contains("\" could not take this receipt: the write failed ("),
+            "{err}"
+        );
+        assert!(
+            err.ends_with(") and the store was restored: nothing was recorded.\n"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "{admitted} bytes of the record stayed in the store"
+        );
+        assert_eq!((status.0, total(&status.1)), (0, 1), "{}", status.2);
+        let (code, _, err) = learn(&state, &["record", "--stdin"], RECEIPT);
+        assert_eq!(code, 0, "the retry: {err}");
+        let (_, out, _) = learn(&state, &["status", "--json"], "");
+        assert_eq!(total(&out), 2, "the retry recorded once");
+    }
+}
+
 /// Every character of `text` a terminal would act on is shown as an escape: no control
 /// character but the line feed that ends it, no bidi override, one line.
 fn assert_terminal_safe(text: &str) {

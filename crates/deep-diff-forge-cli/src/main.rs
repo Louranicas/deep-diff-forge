@@ -1064,6 +1064,24 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
             "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
              earlier at once could write past it){nothing}. {to_read}"
         ),
+        StoreRefusal::WriteFailed {
+            write,
+            restore: None,
+        } => format!(
+            "could not take this receipt: the write failed ({}) and the store was restored: \
+             nothing was recorded.",
+            display_safe_bounded(&write, 200)
+        ),
+        StoreRefusal::WriteFailed {
+            write,
+            restore: Some(restore),
+        } => format!(
+            "could not take this receipt: the write failed ({}) and restoring the store failed \
+             ({}): its last line may be incomplete; if the store cannot be read, remove that \
+             line yourself.",
+            display_safe_bounded(&write, 200),
+            display_safe_bounded(&restore, 200)
+        ),
         StoreRefusal::Replaced => format!(
             "was replaced or moved while this write waited for its lock{nothing}. Run the command \
              again to record into the store that is there now."
