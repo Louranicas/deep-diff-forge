@@ -902,8 +902,9 @@ fn admits_every_documented_option(rows: &[(&str, Vec<&str>)]) {
     }
 }
 
-/// PATCH's one hunk address, and a first-page outline cursor for it: the seal's first 16 hex
-/// digits, the selection's digest, then the item and line to resume at.
+/// PATCH's one hunk address, and a first-page outline cursor for it, as this engine mints it
+/// (the patch, the selection and the engine's listing, then the item and hunk to resume at): a
+/// cursor of PATCH in the form of 0.11.1 is refused as another engine's (register KI-277).
 fn view_handles() -> (String, String) {
     let (_, outline, _) = run(&["--stdin-patch", "--outline"], PATCH);
     let outline: serde_json::Value = serde_json::from_str(&outline).unwrap();
@@ -911,12 +912,16 @@ fn view_handles() -> (String, String) {
         .as_str()
         .unwrap()
         .to_owned();
-    let seal = deep_diff_forge_core::sha256_hex(PATCH.as_bytes());
-    let cursor = format!(
-        "{}.{}.0.0",
-        &seal[..16],
-        &deep_diff_forge_core::sha256_hex(b"outline")[..8]
-    );
+    let review = deep_diff_forge_patch::SealedReview::new(
+        PATCH.as_bytes(),
+        deep_diff_forge_patch::InputGuards {
+            files: false,
+            hunks: false,
+        },
+        "0.0.0-test",
+    )
+    .unwrap();
+    let cursor = deep_diff_forge_daemon::views::outline_cursor(&review, 0, 0);
     (address, cursor)
 }
 

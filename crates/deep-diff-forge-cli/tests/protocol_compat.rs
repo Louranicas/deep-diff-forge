@@ -346,8 +346,9 @@ fn a_protocol_2_transcript_keeps_its_shapes() {
     assert_eq!(changed.len(), PROTOCOL_3_CHANGES, "{}", changed.join("\n"));
 }
 
-/// How many transcript answers protocol 3 changes, each named in [`protocol_3`].
-const PROTOCOL_3_CHANGES: usize = 12;
+/// How many transcript answers protocol 3 and the releases after it change, each named in
+/// [`protocol_3`]: twelve of protocol 3, and the two view cursors of 0.11.2 (register KI-277).
+const PROTOCOL_3_CHANGES: usize = 14;
 
 /// The changes of protocol 3 to a recorded protocol-2 answer (F5a.2, the replay rule's named
 /// members), applied to `recorded` so that the rest is compared exactly: the `protocol` that
@@ -355,7 +356,10 @@ const PROTOCOL_3_CHANGES: usize = 12;
 /// `daemon.status` report; `diff.diagnostics` added to the lists; the four refusals of a
 /// protocol the daemon does not speak, whose message states the newest it speaks; and the two
 /// requests a protocol-2 daemon refused and this one serves (`protocol: 3` and the method
-/// itself), checked by what they must hold. Returns the change it named.
+/// itself), checked by what they must hold. Since 0.11.2 (register KI-277), also the
+/// `next_cursor` of a view page: a cursor binds the engine whose listing it pages, so its second
+/// field is the selection key and the engine part (16 hex digits each, joined by `-`), while its
+/// patch part and its positions are the recorded ones exactly. Returns the change it named.
 fn protocol_3(request: &str, recorded: &mut Value, tree: &Value) -> Option<String> {
     let request: Value = serde_json::from_str(request).ok()?;
     let method = request.get("method")?.as_str()?;
@@ -402,6 +406,28 @@ fn protocol_3(request: &str, recorded: &mut Value, tree: &Value) -> Option<Strin
             let now = message.strip_suffix("this daemon speaks 0 to 2")?;
             recorded["error"]["message"] = format!("{now}this daemon speaks 0 to 3").into();
             Some("the refusal names the newest protocol, 3".into())
+        }
+        ("review.outline" | "review.hunks", _, false)
+            if recorded["result"]["next_cursor"].is_string() =>
+        {
+            let was = recorded["result"]["next_cursor"].as_str()?.to_owned();
+            let now = tree["result"]["next_cursor"].as_str().unwrap_or_default();
+            let (old, new): (Vec<&str>, Vec<&str>) =
+                (was.split('.').collect(), now.split('.').collect());
+            let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+            let bound = new.get(1).and_then(|field| field.split_once('-'));
+            assert!(
+                old.len() == 4
+                    && new.len() == 4
+                    && (old[0], old[2], old[3]) == (new[0], new[2], new[3])
+                    && bound.is_some_and(|(selection, engine)| hex(selection) && hex(engine)),
+                "a view cursor keeps its patch part and its positions: {was} -> {now}"
+            );
+            recorded["result"]["next_cursor"] = now.into();
+            Some(
+                "the view cursor binds the engine (KI-277): its patch part and positions kept"
+                    .into(),
+            )
         }
         ("diff.diagnostics", _, true) => {
             assert_eq!(
@@ -468,4 +494,133 @@ fn a_new_client_on_a_protocol_2_daemon_gets_a_named_refusal() {
         "{}",
         new[1]
     );
+}
+
+/// KI-277 against a real old engine: the transcript's view pages carry cursors the published
+/// 0.10.0 minted (`c3f7427a57931d6f.31867882.1.0`, `c3f7427a57931d6f.5ef5ef03.0.4`). Given the
+/// same request with that cursor, this tree refuses each as another engine's and continues
+/// neither: 0.11.1 continued from such a cursor and, where its order differed from 0.10.0's,
+/// listed one file twice and another never.
+#[test]
+fn the_published_0_10_0_view_cursors_are_refused_as_another_engines() {
+    let records = transcript();
+    let mut asked = Vec::new();
+    for record in &records {
+        // (the transcript holds requests that are not JSON, on purpose)
+        let Ok(mut request) = serde_json::from_str::<Value>(&record.request) else {
+            continue;
+        };
+        let answer: Value = serde_json::from_str(&record.response).unwrap();
+        let (Some(method), Some(cursor)) = (
+            request["method"].as_str(),
+            answer["result"]["next_cursor"].as_str(),
+        ) else {
+            continue;
+        };
+        assert!(method.starts_with("review."), "{method}");
+        request["params"]["cursor"] = cursor.into();
+        request["id"] = Value::from(10_000 + asked.len());
+        asked.push(Record {
+            request: request.to_string(),
+            response: String::new(),
+        });
+    }
+    let cursors = asked.len();
+    assert_eq!(cursors, 2, "the transcript's minted view cursors");
+    asked.push(Record {
+        request: records.last().unwrap().request.clone(),
+        response: String::new(),
+    });
+    let answers = replay(&asked);
+    for answer in &answers[..cursors] {
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        assert_eq!(
+            answer["error"],
+            serde_json::json!({"code": -32602, "message": "invalid cursor: it belongs to another engine (a cursor of release 0.11.1 or earlier); ask for the first page again, without a cursor"}),
+            "{answer}"
+        );
+    }
+}
+
+/// Round 2 (VIEWS-A-M3): the two cursors this tree mints for the transcript's paged requests (ids
+/// 113 and 120) continue their listings: following each from its page to the last gives every
+/// hunk (outline) or line (hunks) of the one-page listing, once and in order.
+#[test]
+fn the_tree_continues_the_two_cursors_it_mints_for_the_transcript() {
+    let records = transcript();
+    let shutdown = records.last().unwrap().request.clone();
+    let ask = |request: &Value| -> Value {
+        let answers = replay(&[
+            Record {
+                request: request.to_string(),
+                response: String::new(),
+            },
+            Record {
+                request: shutdown.clone(),
+                response: String::new(),
+            },
+        ]);
+        serde_json::from_str(&answers[0]).unwrap()
+    };
+    let units = |method: &str, page: &Value| -> Vec<Value> {
+        let result = &page["result"];
+        if method == "review.outline" {
+            result["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|f| {
+                    f["hunks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|h| h["address"].clone())
+                })
+                .collect()
+        } else {
+            result["hunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|h| {
+                    h["lines"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|l| serde_json::json!([h["address"], l]))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+    };
+    let mut continued = 0;
+    for record in &records {
+        let Ok(request) = serde_json::from_str::<Value>(&record.request) else {
+            continue;
+        };
+        let recorded: Value = serde_json::from_str(&record.response).unwrap();
+        if recorded["result"]["next_cursor"].as_str().is_none() {
+            continue;
+        }
+        let method = request["method"].as_str().unwrap().to_owned();
+        let mut whole = request.clone();
+        whole["params"].as_object_mut().unwrap().remove("max_bytes");
+        let expected = units(&method, &ask(&whole));
+        let mut page = ask(&request);
+        let mut seen = units(&method, &page);
+        let mut pages = 1;
+        while let Some(cursor) = page["result"]["next_cursor"].as_str() {
+            let mut next = request.clone();
+            next["params"]["cursor"] = cursor.into();
+            page = ask(&next);
+            assert!(page["result"].is_object(), "{method}: {page}");
+            seen.extend(units(&method, &page));
+            pages += 1;
+            assert!(pages < 100, "{method}: the pages did not end");
+        }
+        assert!(pages > 1, "{method}: one page");
+        assert_eq!(seen, expected, "{method}");
+        continued += 1;
+    }
+    assert_eq!(continued, 2);
 }

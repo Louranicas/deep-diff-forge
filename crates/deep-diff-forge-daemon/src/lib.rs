@@ -49,14 +49,17 @@ pub use admission::{
     ADMISSION_WAIT, Admission, Admitted, Busy, MAX_IN_FLIGHT_BYTES, MAX_READ_BYTES, Permit,
     ReadBudget, ReadReservation,
 };
-pub use handler::{Engine, METHODS, MethodSpec, Work, change_review, dispatch, request_weight};
+pub use handler::{
+    Engine, METHODS, MethodSpec, Work, change_review, dispatch, optional_param, request_weight,
+    whole_number,
+};
 pub use inspect::{DirState, Inspection, LockState, SocketState, Trouble, inspect};
 pub use log::LogFormat;
 pub use protocol::{
     GIT_FAILED, INPUT_CONTRACT_REFUSED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     MAX_ERROR_MESSAGE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR, PATCH_PARSE_FAILED,
-    PROTOCOL_UNSUPPORTED, PROTOCOL_VERSION, Request, RpcError, SESSION_NOT_FOUND, bounded_message,
-    error_response, parse_request, success_response,
+    PROTOCOL_UNSUPPORTED, PROTOCOL_VERSION, RESOURCE_EXHAUSTED, Request, RpcError,
+    SESSION_NOT_FOUND, bounded_message, error_response, parse_request, success_response,
 };
 pub use security::{
     SECURE_DIR_MODE, SECURE_SOCKET_MODE, SocketError, default_socket_path, ensure_runtime_dir,

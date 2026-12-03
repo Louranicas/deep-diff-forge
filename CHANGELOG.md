@@ -746,6 +746,120 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `stated_limit_ki303_names_that_are_not_utf8_can_be_shown_alike`); `agent policy-accept` prints a
   policy name unquoted (KI-304); an error of the Git acquisition puts an untracked path between
   backticks (KI-305).
+### Views: a cursor belongs to the engine that listed it (lane VIEWS)
+
+- **A cursor of `review.outline`, `review.hunks` and `review.change` (and `--outline`, `--hunks`,
+  `review_outline`, `review_hunks`, `review_change`) continues a listing only on an engine whose
+  listing gives every position the same unit** (register KI-277). A cursor was bound to the patch and
+  the selection, not to the engine whose risk order it paged: the published 0.10.0's cursor
+  `2c92f7261aaa5d22.31867882.5.0`, given to 0.11.1 with the same patch, gave an outline that
+  listed `src/f.sh` twice and `src/b.rs` never, and whose last page said it was the last (an
+  upgrade between two pages, the MCP server keeping no state, so a restart onto a new build, was
+  enough). A cursor is a position, not a proof of what was read: an altered position inside the
+  listing is served from there; the three fields are 64-bit digest prefixes that detect a cursor
+  used with another patch, selection or engine by accident, not an authenticated token.
+  The engine part is computed on every page, each file's path hashed once for all its hunks: an
+  outline page over 10,000 one-line files took about 30 ms more than on 0.11.1 (135 against
+  106 ms, best of five, beside other lanes' builds; the reviewer measured about 16 ms), and time
+  stays linear in the patch (a 32,768-byte path with 4,000 hunks: 0.07 s an MCP outline page,
+  where hashing the path for each hunk took 2.2 s). A cursor is still four dot-separated fields; its second is now
+  `<selection key>-<engine part>`, both 16 hex digits: the engine part is the SHA-256 of the
+  scorer's identity (`tool.scorer_sha256` of `rank.v0`, which `diff.diagnostics` cursors bind)
+  and of the listing itself (for the outline, file by file its path, score, signals and the
+  addresses of its hunks in order; for hunks, the address of every unit in order: the SHA-256 the
+  documents print for a hunk, of its path, ranges and lines), so a listing that would give a
+  position another file, hunk or line, whatever moved it (the scorer's sources, the parse, the
+  core crate's helpers), has another engine part. The selection
+  key reads each name whole (length-prefixed); before, names were joined by a newline, so
+  `paths: ["a", "b"]` and `["a\nb"]` shared a key. **Changed behaviour:** a cursor minted by
+  0.11.1 or earlier is refused with error -32602 (exit 2 on the command line), `invalid cursor:
+  it belongs to another engine (a cursor of release 0.11.1 or earlier); ask for the first page
+  again, without a cursor`, where 0.11.1 continued from it (and misread it when the order had
+  changed); a cursor of another engine of this form is refused with `invalid cursor: it belongs
+  to another engine; ask for the first page again, without a cursor`. A cursor of another patch
+  is still refused as `it belongs to another patch`, a malformed one as `expected four
+  dot-separated fields`, word for word as before. The `protocol_compat` replay of the published
+  0.10.0 transcript names the two cursors it records as changed (each checked to keep its patch
+  part and its positions) and holds that the tree refuses both as another engine's.
+- **Parameters are read as their schema says** (registers KI-282 and KI-283), on the daemon,
+  `rpc` and MCP alike, through one reading of an optional parameter and one of a whole number.
+  **Changed behaviour, accepted where 0.11.1 refused:** a whole number written with a fraction
+  part of zero is an `integer` (`max_bytes: 4096.0`, MCP `code: 7.0`, `protocol: 2.0`; 0.11.1:
+  "param 'max_bytes' must be a non-negative integer", "max_bytes must be an integer from 2048 to
+  33554432", "code must be an integer"); `null` for an optional parameter is the parameter absent
+  for every one alike (`max_bytes`, `require_files`, `require_hunks`, `addresses`, `paths`,
+  `include_untracked`, `view`, and MCP's `detail`, `paths`, `family`, `view`; 0.11.1 refused all
+  but `cursor`, whose `null` was already absent); a REQUIRED parameter that is `null` keeps its
+  0.11.1 words (MCP `selection: null`: `selection must be one of [...]`). A whole number written
+  as a float is that number: `protocol: 0.0` and `-0.0` are served as `protocol: 0` (0.11.1: error
+  2), `protocol: 2.0` as 2; `max_bytes` written `1e3`, `2.0`, `0.0` or `-0.0` is refused as
+  outside the range (`max_bytes 1000 is outside 1024..=16777216`; 0.11.1: "must be a
+  non-negative integer"); a number past 2^53 written as a float is the number the JSON reader
+  makes of it, not exact (`9007199254740993.0` is read as 9007199254740994). `review.change`
+  judges `view` (a string outside `outline`, `hunks`, `review`, `rank`, or any value that is not
+  a string) after it checks that `repo` is a string and that the server was started with an
+  `--allow-repo` root, and before it resolves the repository, reads `selection` or runs Git: an
+  invalid `view` with a repository outside the roots, an invalid `selection` or a range Git
+  cannot resolve now gets the view's refusal (0.11.1: the repository's, the selection's or
+  Git's).
+  `engine.initialize`'s `protocol: null` stays
+  refused: it names no protocol, and is not read as the newest. **Reported differently:** a `max_bytes` that is a
+  whole number below zero or from 2^64 up is refused as outside the range, `max_bytes -1 is
+  outside 1024..=16777216`, as every other out-of-range one is (0.11.1: "must be a non-negative
+  integer"); MCP's `explain_exit_code` names a `code` from 2^63 up as not documented rather than
+  "code must be an integer". **Refused where 0.11.1 answered:** `review.change` with a `view`
+  that is present and not a string (`5`, `[]`, `true`) is error -32602, `view must be outline,
+  hunks, review or rank, not 5`; 0.11.1 answered the outline. No request of the published 0.10.0
+  transcript changes its answer.
+- **`findings.verify` judges an agent's identity as it keeps it** (register KI-281; the daemon,
+  `rpc`, MCP `verify_findings`, `findings verify` and the Python SDK alike): `agent`, `model` and
+  `id` are cleaned (hidden and control characters removed, the ends trimmed) and then judged.
+  **Changed behaviour, refused where 0.11.1 accepted:** one that is empty after cleaning is
+  `malformed` (0.11.1 accepted an agent of only a zero-width space as the empty name, and an
+  empty or blank `model` or `id`); one longer than 200 characters (`MAX_IDENTITY_CHARS`) is
+  `too_long` (0.11.1 cut it to 4,096 characters silently, so of two 5,001-character agents that
+  differ in the last, the second was refused as a `duplicate` of the first; now both are
+  `too_long`), and one of 201 to 4,096 characters, which 0.11.1 accepted whole, is now
+  `too_long` too. Line feed and tab are kept, as in a body. An identity of at most 200 characters is kept whole, as before.
+- **MCP's summaries are bounded in bytes, as written, and no line the server writes is over its
+  line cap** (register KI-278). `review_patch`'s `deep-diff-forge.review-summary.v0` listed up to
+  1,000 files with their whole paths and was written twice (40 MB for a review of 1,000 files
+  with 20,000-byte paths, twice the 20 MB review it stood for); `rank_patch`'s
+  `deep-diff-forge.rank-summary.v0` counted one copy against its 256 KiB cap and was written at
+  twice it; the server wrote an answer line of any size. Now each summary's tool result, both
+  copies and every escape counted, is at most 256 KiB (the JSON-RPC line around it adds about 150
+  bytes): files are listed in order while they fit and the rest are
+  counted in `omitted_files`, a path over 4,096 bytes is cut and its entry says
+  `path_truncated: true`, and `selected` takes at most half the answer (`selected_truncated:
+  true` when a name was cut or left out); and an answer line longer than the 65 MiB line cap is
+  error 8 (`RESOURCE_EXHAUSTED`) naming its size; the limit bounds what is written, not what is
+  built (the line is formed before it is refused). **Changed behaviour (reports differently):** a
+  summary of a large review or ranking lists fewer files where their entries, both copies, did
+  not fit (counted in `omitted_files`), and cuts paths over 4,096 bytes (0.11.1 listed them
+  whole); a full document is returned below the same 256 KiB as before. **Refused where 0.11.1
+  answered:** an answer line over 65 MiB is error 8 (no such answer was measured on 0.11.1; the
+  bound is the one every request line already has).
+- **A view page over its budget says so** (register KI-276): `deep-diff-forge.review-outline.v0`
+  and `deep-diff-forge.review-hunks.v0` carry `over_budget: true` if and only if the answer as
+  written is larger than `max_bytes`: on `review.change` with its `acquisition` member (whose
+  room the page keeps), and on MCP the whole tool result with both copies (the daemon's own mark,
+  made against a smaller inner budget, is dropped). Required metadata can exceed the budget
+  even when the listing is empty: that page is marked and has no next cursor. For a nonempty
+  listing, a page is over its budget only when its smallest step (an outline's file entry with
+  its first hunk, a file with no hunks being a step by itself, or one hunk continued; one hunk's
+  header with its first line, or one line continued; with the page's own members and, over MCP,
+  both copies) is larger than the budget: it then holds that one step, and, if more items remain,
+  `next_cursor` continues after that step; otherwise it is null. On MCP `review_change` the page
+  keeps the acquisition's room (before, a page of three short lines was returned over 2,048 bytes
+  where two fitted), and a result still over at the 1,024-byte request floor is fitted below it by
+  whole steps, down to its first step.
+  A page may hold fewer items than would fit in the budget; every item arrives exactly once along
+  the chain of cursors. The member is absent on every page within the budget (the 0.10.0
+  transcript's pages are unchanged). The tool descriptions, `commands.md` and `API_AND_IPC.md` said "the whole answer
+  fits max_bytes" with no exception. **Changed behaviour (reports differently):** such a page has
+  one member more; 0.11.1 returned the same page unmarked (an outline of a 3,008-byte path at
+  `--max-bytes 1024` printed 3,624 bytes).
+
 ### Security (lane C2.8b: submodule forms answered where Git reads nothing outside)
 
 - **A working-tree read answers a gitlink whose entry is a regular file, or lies under one**

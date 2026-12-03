@@ -4,7 +4,8 @@
 //! file in review-risk order with its hunks' addresses, headings and counts, and no line text.
 //! [`hunks`] returns chosen hunks, verbatim, by address or by path. Both carry the review's seal,
 //! keep every answer within a byte budget, and continue through a cursor that is bound to the
-//! patch and to the selection, so a page can never be mixed with another patch's.
+//! patch, to the selection and to the listing the engine made of them, so a page can never be
+//! mixed with another patch's, another selection's or another engine's.
 //!
 //! The views read the sealed review and change nothing in it: a hunk is returned line for line
 //! as `review.v0` holds it, and a hunk too large for one page is continued at a line, never cut
@@ -35,30 +36,90 @@ const SECTION_VIEW_BYTES: usize = 256;
 /// re-encodes an answer (MCP's escaped text copy, the CLI's pretty print) keeps the bound on
 /// what it writes (bug hunt 2026-10-28, H2-06 and H5-02). Each retry shrinks the inner budget
 /// in proportion to the overshoot and by at least a quarter, at most [`FIT_ATTEMPTS`] times
-/// (a `review.change` retry re-reads Git); at [`MIN_MAX_BYTES`], or after the last attempt,
-/// the answer is returned as it is, the case of a single line larger than the page.
+/// (a `review.change` retry re-reads Git), down to [`MIN_MAX_BYTES`]. A caller that may page
+/// below it (`least`, at most [`STEP_FLOOR`], with a view of [`Bounds::least`] that low) then
+/// fits by whole steps: it halves between `least` and the smallest budget tried for the largest
+/// one whose answer fits, and returns the answer at `least`, its first step alone, when none
+/// does (register KI-276, round 2: before, the adapter stopped at [`MIN_MAX_BYTES`] and returned
+/// a page of three short lines where two would have fitted). Above the request floor the first
+/// answer that fits is returned, as released: it need not hold the most steps that would fit
+/// (a page keeps back a fixed room for its envelope), since finding them costs a view for each
+/// halving of the budget. A caller with `least` at [`MIN_MAX_BYTES`] gets the answers as released.
 ///
 /// # Errors
 /// Whatever `view` returns.
 pub fn fit_emitted<E>(
     max_bytes: usize,
     copies: usize,
+    least: usize,
     emitted: impl Fn(&Value) -> usize,
     mut view: impl FnMut(usize) -> Result<Value, E>,
 ) -> Result<Value, E> {
+    let fits = |answer: &Value| emitted(answer) <= max_bytes;
     let start = max_bytes / copies.max(1);
     let mut inner = start.clamp(MIN_MAX_BYTES, max_bytes.max(MIN_MAX_BYTES));
-    for _ in 1..FIT_ATTEMPTS {
+    let mut over = (inner, None);
+    for _ in 0..FIT_ATTEMPTS {
         let answer = view(inner)?;
         let size = emitted(&answer);
-        if size <= max_bytes || inner == MIN_MAX_BYTES {
+        if size <= max_bytes {
             return Ok(answer);
+        }
+        over = (inner, Some(answer));
+        if inner == MIN_MAX_BYTES {
+            break;
         }
         let proportional = inner.saturating_mul(max_bytes) / size;
         inner = proportional.min(inner - inner / 4).max(MIN_MAX_BYTES);
     }
-    // The last attempt's answer is returned as it is.
-    view(inner)
+    let (high, answer) = over;
+    let Some(answer) = answer else {
+        return view(high);
+    };
+    if least >= high || least >= MIN_MAX_BYTES {
+        return Ok(answer);
+    }
+    let first = view(least)?;
+    if !fits(&first) {
+        return Ok(first);
+    }
+    let (mut low, mut high, mut best) = (least, high, first);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        let answer = view(mid)?;
+        if fits(&answer) {
+            low = mid;
+            best = answer;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(best)
+}
+
+/// The smallest inner budget a caller in this process may page a view at ([`Bounds::least`]):
+/// the bytes kept back for a page's envelope, so that a page at it holds its first step alone
+/// (one outline entry with its first hunk, one hunk continued, one hunk's header with its first
+/// line, or one line continued).
+pub const STEP_FLOOR: usize = ENVELOPE_BYTES;
+
+/// How a caller pages a view: the smallest `max_bytes` it accepts, and the bytes of the members
+/// it adds to the page after (`review.change`'s `acquisition`), kept out of the page's room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// The smallest `max_bytes` accepted: [`MIN_MAX_BYTES`] for a request, down to
+    /// [`STEP_FLOOR`] for an in-process caller that fits a page by whole steps.
+    pub least: usize,
+    /// The bytes the caller adds to the page as written.
+    pub reserve: usize,
+}
+
+impl Bounds {
+    /// A request's bounds: the documented range, nothing added.
+    pub const REQUEST: Self = Self {
+        least: MIN_MAX_BYTES,
+        reserve: 0,
+    };
 }
 
 /// How many times [`fit_emitted`] runs a view at most.
@@ -103,8 +164,8 @@ const ECHO_BYTES: usize = 1024;
 pub enum ViewError {
     /// `max_bytes` is outside [`MIN_MAX_BYTES`]..=[`MAX_MAX_BYTES`].
     Budget(usize),
-    /// The cursor is malformed, belongs to another patch or another selection, or points outside
-    /// the selection (a position no page of it could have minted).
+    /// The cursor is malformed, belongs to another patch, selection or engine, or points outside
+    /// the selection.
     Cursor(String),
     /// No hunk of this patch has the address.
     UnknownAddress(String),
@@ -331,10 +392,12 @@ fn line_counts(hunk: &PatchHunk) -> (usize, usize) {
 }
 
 /// A hunk's header facts, without its lines.
+/// `address` is the hunk's ([`PatchHunk::address`]), computed by the caller with its file's
+/// others.
 fn hunk_head(
-    file: &ReviewFile,
     hunk: &PatchHunk,
     evidence: &[&'static str],
+    address: &str,
 ) -> serde_json::Map<String, Value> {
     let (old_lines, new_lines) = hunk.counts();
     let (additions, deletions) = line_counts(hunk);
@@ -358,7 +421,7 @@ fn hunk_head(
     };
     // An object literal is always an object; the empty map is only the other arm (T-18c).
     let mut map = match json!({
-        "address": hunk.address(&file.path),
+        "address": address,
         "old_start": hunk.old_start,
         "old_lines": old_lines,
         "new_start": hunk.new_start,
@@ -413,35 +476,249 @@ fn size(value: &Value) -> usize {
     deep_diff_forge_core::json_line_safe(&value.to_string()).len()
 }
 
-/// A cursor: the seal's first 16 hex digits, the selection's digest, then the item and the
-/// position inside it where the next page starts.
-fn cursor(seal: &InputSeal, selection: &str, item: usize, inner: usize) -> String {
+/// What a cursor is bound to besides the patch: the selection it pages ([`selection_key`]) and
+/// the listing this engine made of it ([`outline_engine`], [`units_engine`]), each as 16 hex
+/// digits of a SHA-256.
+struct Binding {
+    selection: String,
+    engine: String,
+}
+
+/// The refusal of a cursor whose listing this engine does not make: its pages and this engine's
+/// would list some item twice and another never (KI-277).
+const ANOTHER_ENGINE: &str =
+    "it belongs to another engine; ask for the first page again, without a cursor";
+
+/// The refusal of a cursor in the form releases up to 0.11.1 wrote (`<patch>.<8 hex>.<item>.
+/// <inner>`), which binds no engine: it is never read.
+const OLD_FORM: &str = "it belongs to another engine (a cursor of release 0.11.1 or earlier); ask for the first page again, without a cursor";
+
+/// `bytes` into `hasher` as `<decimal length>:<bytes>`, so a sequence of fields has one reading.
+fn put(hasher: &mut deep_diff_forge_core::Sha256, bytes: &[u8]) {
+    hasher.update(bytes.len().to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(bytes);
+}
+
+/// The first 16 hex digits of what `hasher` took.
+fn short_hex(hasher: deep_diff_forge_core::Sha256) -> String {
+    let mut hex = hasher.finish_hex();
+    hex.truncate(16);
+    hex
+}
+
+/// The key of a selection: its kind and each name, length-prefixed, so two selections share a key
+/// only when they are the same names in the same order (up to the 64 bits kept). Before (KI-277, "read, not shown"), the
+/// names were joined by a newline, and `["a", "b"]` and `["a\nb"]` shared one.
+fn selection_key(kind: &str, names: &[&str]) -> String {
+    let mut hasher = deep_diff_forge_core::Sha256::new();
+    put(&mut hasher, b"deep-diff-forge.view-selection.1");
+    put(&mut hasher, kind.as_bytes());
+    for name in names {
+        put(&mut hasher, name.as_bytes());
+    }
+    short_hex(hasher)
+}
+
+/// A hasher of a listing, started with a scorer's identity (in production
+/// [`deep_diff_forge_graph::scorer_sha256`], the digest `diff.diagnostics` cursors bind).
+fn engine_hasher(scorer: &str) -> deep_diff_forge_core::Sha256 {
+    let mut hasher = deep_diff_forge_core::Sha256::new();
+    put(&mut hasher, b"deep-diff-forge.view-listing.2");
+    put(&mut hasher, scorer.as_bytes());
+    hasher
+}
+
+/// One file of an outline listing as its engine part reads it: what its entry shows of the order
+/// (path, score, signals) and, in order, the address of every hunk a position can point at.
+struct Listed<'a> {
+    path: &'a str,
+    score: u32,
+    signals: &'a [&'static str],
+    hunks: Vec<String>,
+}
+
+/// The listing of an outline in the engine's order ([`risk_order`]), as [`outline_engine`] reads
+/// it.
+fn outline_listing<'a>(
+    files: &'a [ReviewFile],
+    order: &'a [(usize, u32, Vec<&'static str>)],
+) -> Vec<Listed<'a>> {
+    order
+        .iter()
+        .map(|(index, score, signals)| {
+            let file = &files[*index];
+            Listed {
+                path: &file.path,
+                score: *score,
+                signals,
+                hunks: file_addresses(file),
+            }
+        })
+        .collect()
+}
+
+/// The address of every hunk of `file`, in order, its path hashed once for the file
+/// ([`PatchHunk::address_prefix`]): the work is linear in the file's bytes, where an address
+/// computed whole for each hunk hashed the path once a hunk (closing 2, Vesper: 2 s an outline
+/// page for a 32,768-byte path and 4,000 hunks).
+fn file_addresses(file: &ReviewFile) -> Vec<String> {
+    let prefix = PatchHunk::address_prefix(&file.path);
+    file.patch_twin
+        .hunks
+        .iter()
+        .map(|hunk| hunk.address_after(&prefix))
+        .collect()
+}
+
+/// The address of each unit, its file's path hashed once for each file it names.
+fn unit_addresses(files: &[ReviewFile], units: &[(usize, usize)]) -> Vec<String> {
+    let mut prefixes: Vec<Option<deep_diff_forge_core::Sha256>> = vec![None; files.len()];
+    units
+        .iter()
+        .map(|&(f, h)| {
+            let prefix =
+                prefixes[f].get_or_insert_with(|| PatchHunk::address_prefix(&files[f].path));
+            files[f].patch_twin.hunks[h].address_after(prefix)
+        })
+        .collect()
+}
+
+/// The engine part of an outline cursor: the scorer's identity, then file by file in listing
+/// order its path, score, signals and the addresses of its hunks in order. An outline position is
+/// a file's place in this listing and a hunk's place in that file; a hunk's address is the one the
+/// documents print, the SHA-256 of its path, its ranges and every line of it, so two listings
+/// that give a position another hunk, or show another path, score or signal at it, have different
+/// engine parts (up to the 64 bits kept). The order depends on the scorer (the graph crate's
+/// sources) and on what it reads (the parse and the core crate's helpers, which no digest covers):
+/// binding the listing itself binds whatever of them changed it. Nothing else moves it: the scan
+/// reads no file, no environment and no clock.
+fn outline_engine(scorer: &str, files: &[Listed]) -> String {
+    let mut hasher = engine_hasher(scorer);
+    for file in files {
+        put(&mut hasher, file.path.as_bytes());
+        put(&mut hasher, file.score.to_string().as_bytes());
+        put(&mut hasher, file.signals.len().to_string().as_bytes());
+        for signal in file.signals {
+            put(&mut hasher, signal.as_bytes());
+        }
+        put(&mut hasher, file.hunks.len().to_string().as_bytes());
+        for address in &file.hunks {
+            put(&mut hasher, address.as_bytes());
+        }
+    }
+    short_hex(hasher)
+}
+
+/// The engine part of a hunks cursor: the scorer's identity, then the address of every unit in
+/// order. A hunks position is a unit's place in the selection and a line's place in that hunk;
+/// the address covers the hunk's path, ranges and lines, so a listing that gives a position
+/// another hunk or another line has another engine part (up to the 64 bits kept). The order of
+/// every hunk ([`Selection::All`]) is the engine's risk order; a selection by name is in the
+/// patch's order, which the parse decides.
+fn units_engine<'a>(scorer: &str, addresses: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = engine_hasher(scorer);
+    for address in addresses {
+        put(&mut hasher, address.as_bytes());
+    }
+    short_hex(hasher)
+}
+
+/// The binding of an outline: its selection key and its engine part.
+fn outline_binding(files: &[ReviewFile], order: &[(usize, u32, Vec<&'static str>)]) -> Binding {
+    listing_binding(&outline_listing(files, order))
+}
+
+/// The binding of an outline's listing (whose addresses the page then shows).
+fn listing_binding(listing: &[Listed]) -> Binding {
+    Binding {
+        selection: selection_key("outline", &[]),
+        engine: outline_engine(deep_diff_forge_graph::scorer_sha256(), listing),
+    }
+}
+
+/// The binding of a listing of hunks: its selection key and its engine part.
+#[cfg(test)]
+fn units_binding(files: &[ReviewFile], units: &[(usize, usize)], key: String) -> Binding {
+    addresses_binding(&unit_addresses(files, units), key)
+}
+
+/// The binding of a listing of hunks whose units' addresses are `addresses`.
+fn addresses_binding(addresses: &[String], key: String) -> Binding {
+    Binding {
+        selection: key,
+        engine: units_engine(
+            deep_diff_forge_graph::scorer_sha256(),
+            addresses.iter().map(String::as_str),
+        ),
+    }
+}
+
+/// A cursor: `<16 hex of the seal>.<selection key>-<engine part>.<item>.<inner>`, the item and
+/// the position inside it where the next page starts. It continues a listing only on an engine
+/// whose listing gives every position the same unit ([`Binding`]); the four dot-separated
+/// fields are those of the form before, whose second field was 8 hex digits of the selection
+/// alone.
+fn cursor(seal: &InputSeal, binding: &Binding, item: usize, inner: usize) -> String {
     format!(
-        "{}.{}.{item}.{inner}",
+        "{}.{}-{}.{item}.{inner}",
         &seal.input_sha256[..16],
-        &deep_diff_forge_core::sha256_hex(selection.as_bytes())[..8]
+        binding.selection,
+        binding.engine
     )
 }
 
-/// The `(item, inner)` position a page starts at. A cursor must be one this patch's pages could
-/// have minted for this selection: canonical decimal positions, an `item` inside the selection,
-/// and an `inner` position that is `0` or inside that item (`inner_len(item)` is its length, or
-/// `None` past the selection's end). Anything else is refused rather than answered: skipping past
-/// the end would report unseen lines or hunks as complete.
+/// Not part of the API, and may change: the cursor an outline page of `review` mints at file
+/// `item` of the listing, hunk `inner` (a test that needs a cursor of a patch too small to page).
+#[doc(hidden)]
+#[must_use]
+pub fn outline_cursor(review: &SealedReview, item: usize, inner: usize) -> String {
+    let files = review.files();
+    let order = risk_order(&Scans::of(files));
+    let binding = outline_binding(files, &order);
+    cursor(review.seal(), &binding, item, inner)
+}
+
+/// `over_budget: true` on `answer` if and only if `answer` without it, as emitted, is larger
+/// than `max_bytes`; any mark it carried is dropped first. A page makes progress, so one whose
+/// smallest step (one outline entry with its first hunk or one hunk continued; one hunk's header
+/// with its first line or one line continued; with the page's own members) is larger than the
+/// budget holds that step alone, over the budget, and, if more items remain, `next_cursor`
+/// continues after that step; otherwise it is null. A caller that adds members to a page (`review.change`'s `acquisition`) marks the final answer with it.
+/// Before (register KI-276), nothing in such a page marked it.
+pub fn mark_over_budget(answer: &mut Value, max_bytes: usize) {
+    if let Some(members) = answer.as_object_mut() {
+        members.remove("over_budget");
+    }
+    if size(answer) > max_bytes {
+        answer["over_budget"] = json!(true);
+    }
+}
+
+/// The `(item, inner)` position a page starts at. A cursor must belong to this patch, this
+/// selection and this engine's listing (up to the 64 bits of each field kept), with canonical
+/// decimal positions, an `item` inside the selection, and an `inner` position that is `0` or
+/// inside that item (`inner_len(item)` is its length, or `None` past the selection's end).
+/// Anything else is refused rather than answered: skipping past the end would report unseen
+/// lines or hunks as complete, and a position in another engine's listing lists one item twice
+/// and another never. A position inside the listing is served from there whether or not a page
+/// issued it: a cursor is a position, not a proof of what was read (round 2, Vesper H1: a client
+/// that alters its own cursor changes only what it is itself shown).
 fn resume(
     page: &Page,
+    least: usize,
     seal: &InputSeal,
-    selection: &str,
+    binding: &Binding,
     inner_len: impl Fn(usize) -> Option<usize>,
 ) -> Result<(usize, usize), ViewError> {
-    if !(MIN_MAX_BYTES..=MAX_MAX_BYTES).contains(&page.max_bytes) {
+    if !(least.max(STEP_FLOOR)..=MAX_MAX_BYTES).contains(&page.max_bytes) {
         return Err(ViewError::Budget(page.max_bytes));
     }
     let Some(text) = page.cursor.as_deref() else {
         return Ok((0, 0));
     };
     let parts: Vec<&str> = text.split('.').collect();
-    let [patch, picked, item, inner] = parts[..] else {
+    let [patch, bound, item, inner] = parts[..] else {
         return Err(ViewError::Cursor(
             "expected four dot-separated fields".into(),
         ));
@@ -449,8 +726,18 @@ fn resume(
     if patch != &seal.input_sha256[..16] {
         return Err(ViewError::Cursor("it belongs to another patch".into()));
     }
-    if picked != &deep_diff_forge_core::sha256_hex(selection.as_bytes())[..8] {
-        return Err(ViewError::Cursor("it belongs to another selection".into()));
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    match bound.split_once('-') {
+        Some((picked, engine)) if hex(picked, 16) && hex(engine, 16) => {
+            if picked != binding.selection {
+                return Err(ViewError::Cursor("it belongs to another selection".into()));
+            }
+            if engine != binding.engine {
+                return Err(ViewError::Cursor(ANOTHER_ENGINE.into()));
+            }
+        }
+        None if hex(bound, 8) => return Err(ViewError::Cursor(OLD_FORM.into())),
+        _ => return Err(ViewError::Cursor("it belongs to another selection".into())),
     }
     let (Some(item), Some(inner)) = (position(item), position(inner)) else {
         return Err(ViewError::Cursor("its positions are not numbers".into()));
@@ -478,10 +765,25 @@ fn position(text: &str) -> Option<usize> {
 /// # Errors
 /// [`ViewError::Budget`] or [`ViewError::Cursor`] for a bad page request.
 pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
+    outline_within(review, page, Bounds::REQUEST)
+}
+
+/// [`outline`] within `bounds`: a smaller `max_bytes` for an in-process caller that fits by whole
+/// steps, and room kept for members the caller adds.
+///
+/// # Errors
+/// [`ViewError::Budget`] or [`ViewError::Cursor`] for a bad page request.
+pub fn outline_within(
+    review: &SealedReview,
+    page: &Page,
+    bounds: Bounds,
+) -> Result<Value, ViewError> {
     let (files, seal) = (review.files(), review.seal());
     let scans = Scans::of(files);
     let order = risk_order(&scans);
-    let (start_file, start_hunk) = resume(page, seal, "outline", |item| {
+    let listing = outline_listing(files, &order);
+    let binding = listing_binding(&listing);
+    let (start_file, start_hunk) = resume(page, bounds.least, seal, &binding, |item| {
         order
             .get(item)
             .map(|(index, _, _)| files[*index].patch_twin.hunks.len())
@@ -493,7 +795,9 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
         .flat_map(|f| &f.patch_twin.hunks)
         .map(line_counts)
         .fold((0, 0), |(a, d), (x, y)| (a + x, d + y));
-    let mut budget = page.max_bytes - ENVELOPE_BYTES;
+    let mut budget = page
+        .max_bytes
+        .saturating_sub(ENVELOPE_BYTES + bounds.reserve);
     let mut entries: Vec<Value> = Vec::new();
     let mut next = None;
     'files: for (position, (index, score, signals)) in order.iter().enumerate().skip(start_file) {
@@ -516,7 +820,11 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
         });
         let mut used = size(&entry) + 1;
         for (h, hunk) in file.patch_twin.hunks.iter().enumerate().skip(first) {
-            let head = Value::Object(hunk_head(file, hunk, &scans.labels(*index, hunk)));
+            let head = Value::Object(hunk_head(
+                hunk,
+                &scans.labels(*index, hunk),
+                &listing[position].hunks[h],
+            ));
             let cost = size(&head) + 1;
             // A page always makes progress: its first hunk is listed even when it is over.
             let first_on_page = entries.is_empty() && h == first;
@@ -525,7 +833,7 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
                     entry["complete"] = json!(false);
                     entries.push(entry);
                 }
-                next = Some(cursor(seal, "outline", position, h));
+                next = Some(cursor(seal, &binding, position, h));
                 break 'files;
             }
             used += cost;
@@ -534,14 +842,14 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
             }
         }
         if used > budget && !entries.is_empty() {
-            next = Some(cursor(seal, "outline", position, first));
+            next = Some(cursor(seal, &binding, position, first));
             break;
         }
         budget = budget.saturating_sub(used);
         entries.push(entry);
     }
     let listed = entries.len();
-    Ok(json!({
+    let mut answer = json!({
         "schema": "deep-diff-forge.review-outline.v0",
         "input_sha256": input_sha256,
         "tool": tool,
@@ -554,7 +862,9 @@ pub fn outline(review: &SealedReview, page: &Page) -> Result<Value, ViewError> {
         "files": entries,
         "files_listed": listed,
         "next_cursor": next,
-    }))
+    });
+    mark_over_budget(&mut answer, page.max_bytes.saturating_sub(bounds.reserve));
+    Ok(answer)
 }
 
 /// `deep-diff-forge.review-hunks.v0`: the selected hunks, verbatim, each with its address, path,
@@ -569,7 +879,20 @@ pub fn hunks(
     selection: &Selection,
     page: &Page,
 ) -> Result<Value, ViewError> {
-    hunks_with(review, &Scans::of(review.files()), selection, page)
+    hunks_within(review, selection, page, Bounds::REQUEST)
+}
+
+/// [`hunks`] within `bounds` (see [`outline_within`]).
+///
+/// # Errors
+/// [`ViewError`] for a bad page request, an unknown address or an unknown path.
+pub fn hunks_within(
+    review: &SealedReview,
+    selection: &Selection,
+    page: &Page,
+    bounds: Bounds,
+) -> Result<Value, ViewError> {
+    hunks_with(review, &Scans::of(review.files()), selection, page, bounds)
 }
 
 /// [`hunks`], with the scans it makes left for the caller to see (a test looks at which files
@@ -579,19 +902,24 @@ fn hunks_with(
     scans: &Scans,
     selection: &Selection,
     page: &Page,
+    bounds: Bounds,
 ) -> Result<Value, ViewError> {
     let (files, seal) = (review.files(), review.seal());
     let (units, key) = select(scans, selection)?;
+    let addresses = unit_addresses(files, &units);
+    let binding = addresses_binding(&addresses, key);
     // Only the listing of every hunk scans every file (for the order): then the labels are
     // those scans'. A selection scans what it shows.
     let whole = matches!(selection, Selection::All);
-    let (start_unit, start_line) = resume(page, seal, &key, |item| {
+    let (start_unit, start_line) = resume(page, bounds.least, seal, &binding, |item| {
         units
             .get(item)
             .map(|&(f, h)| files[f].patch_twin.hunks[h].lines.len())
     })?;
     let (input_sha256, tool) = seal_members(seal);
-    let mut budget = page.max_bytes - ENVELOPE_BYTES;
+    let mut budget = page
+        .max_bytes
+        .saturating_sub(ENVELOPE_BYTES + bounds.reserve);
     let mut out = Vec::new();
     let mut next = None;
     for (position, &(f, h)) in units.iter().enumerate().skip(start_unit) {
@@ -602,7 +930,7 @@ fn hunks_with(
             0
         };
         let labels = shown_labels(scans, whole, units.len() == 1, f, h);
-        let mut entry = Value::Object(hunk_head(file, hunk, &labels));
+        let mut entry = Value::Object(hunk_head(hunk, &labels, &addresses[position]));
         entry["path"] = json!(file.path);
         entry["line_offset"] = json!(offset);
         entry["complete"] = json!(true);
@@ -625,12 +953,12 @@ fn hunks_with(
         let end = offset + taken;
         if end < hunk.lines.len() {
             if taken == 0 {
-                next = Some(cursor(seal, &key, position, offset));
+                next = Some(cursor(seal, &binding, position, offset));
                 break;
             }
             entry["complete"] = json!(false);
             out.push(entry);
-            next = Some(cursor(seal, &key, position, end));
+            next = Some(cursor(seal, &binding, position, end));
             break;
         }
         budget = budget.saturating_sub(used);
@@ -638,7 +966,7 @@ fn hunks_with(
     }
     let finished = out.iter().filter(|e| e["complete"] == true).count();
     let remaining = units.len() - start_unit.min(units.len()) - finished;
-    Ok(json!({
+    let mut answer = json!({
         "schema": "deep-diff-forge.review-hunks.v0",
         "input_sha256": input_sha256,
         "tool": tool,
@@ -646,16 +974,33 @@ fn hunks_with(
         "selected_hunks": units.len(),
         "remaining_hunks": remaining,
         "next_cursor": next,
-    }))
+    });
+    mark_over_budget(&mut answer, page.max_bytes.saturating_sub(bounds.reserve));
+    Ok(answer)
 }
 
-/// The (file, hunk) pairs a selection names, in order, and the key its cursor is bound to.
+/// The (file, hunk) pairs a selection names, in order, and the key its cursor is bound to
+/// ([`selection_key`]).
 fn select(
     scans: &Scans,
     selection: &Selection,
 ) -> Result<(Vec<(usize, usize)>, String), ViewError> {
+    // The path of the last file asked for and its address prefix: the hunks of one file come
+    // together, so each file's path is hashed once.
+    let last: std::cell::RefCell<Option<(*const u8, usize, deep_diff_forge_core::Sha256)>> =
+        std::cell::RefCell::new(None);
     select_with(scans, selection, &|hunk: &PatchHunk, path: &str| {
-        hunk.address(path)
+        let mut last = last.borrow_mut();
+        let same = last
+            .as_ref()
+            .is_some_and(|(at, len, _)| std::ptr::eq(*at, path.as_ptr()) && *len == path.len());
+        if !same {
+            *last = Some((path.as_ptr(), path.len(), PatchHunk::address_prefix(path)));
+        }
+        last.as_ref().map_or_else(
+            || hunk.address(path),
+            |(_, _, prefix)| hunk.address_after(prefix),
+        )
     })
 }
 
@@ -680,7 +1025,7 @@ fn select_with(
                 .into_iter()
                 .flat_map(|(f, _, _)| (0..files[f].patch_twin.hunks.len()).map(move |h| (f, h)))
                 .collect();
-            Ok((units, "all".into()))
+            Ok((units, selection_key("all", &[])))
         }
         Selection::Addresses(addresses) => {
             let mut seen = HashSet::new();
@@ -697,7 +1042,7 @@ fn select_with(
                     .ok_or_else(|| ViewError::UnknownAddress(wanted.to_owned()))?;
                 units.extend_from_slice(found);
             }
-            Ok((units, format!("a:{}", named.join("\n"))))
+            Ok((units, selection_key("a", &named)))
         }
         Selection::Paths(paths) => {
             // Every section with the path, in review order: a concatenated patch can name one
@@ -718,7 +1063,7 @@ fn select_with(
                 }
                 named.push(wanted.as_str());
             }
-            Ok((units, format!("p:{}", named.join("\n"))))
+            Ok((units, selection_key("p", &named)))
         }
     }
 }
@@ -809,10 +1154,10 @@ mod tests {
         let file = &r.files()[0];
         let hunks = &file.patch_twin.hunks;
         assert_eq!(
-            hunk_head(file, &hunks[0], &[])["hazards"],
+            hunk_head(&hunks[0], &[], &hunks[0].address(&file.path))["hazards"],
             json!(["bidi_control"])
         );
-        assert!(!hunk_head(file, &hunks[1], &[]).contains_key("hazards"));
+        assert!(!hunk_head(&hunks[1], &[], &hunks[1].address(&file.path)).contains_key("hazards"));
         let lines: Vec<Value> = hunks[0].lines.iter().map(line_json).collect();
         assert_eq!(lines[0]["hazards"], json!(["bidi_control"]));
         assert_eq!(lines[1]["hazards"], json!(["bidi_control"]));
@@ -1163,13 +1508,21 @@ mod tests {
             ),
         ] {
             let scans = Scans::of(files);
-            let answer = hunks_with(&r, &scans, &selection, &Page::default()).unwrap();
+            let answer =
+                hunks_with(&r, &scans, &selection, &Page::default(), Bounds::REQUEST).unwrap();
             assert_eq!(labels(&answer), expected, "{selection:?}");
             assert_eq!(scanned(&scans), [false, false], "{selection:?}");
         }
         // every hunk, in risk order: each file is scanned, once, and the labels are the same
         let scans = Scans::of(files);
-        let all = hunks_with(&r, &scans, &Selection::All, &Page::default()).unwrap();
+        let all = hunks_with(
+            &r,
+            &scans,
+            &Selection::All,
+            &Page::default(),
+            Bounds::REQUEST,
+        )
+        .unwrap();
         assert_eq!(scanned(&scans), [true, true]);
         let mut seen = labels(&all);
         seen.sort_by_key(Value::to_string);
@@ -1750,7 +2103,11 @@ mod tests {
         let r = review(&format!(
             "--- a/x.rs\n+++ b/x.rs\n@@ -1,25 +1,25 @@ {long}\n{pairs}"
         ));
-        let head = hunk_head(&r.files()[0], &r.files()[0].patch_twin.hunks[0], &[]);
+        let head = hunk_head(
+            &r.files()[0].patch_twin.hunks[0],
+            &[],
+            &r.files()[0].patch_twin.hunks[0].address(&r.files()[0].path),
+        );
         assert_eq!(head["section"], "S".repeat(SECTION_VIEW_BYTES - 1));
         assert_eq!(head["section_truncated"], true);
         for view in [
@@ -1763,7 +2120,11 @@ mod tests {
         let r = review(&format!(
             "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@ {exact}\n-a\n+b\n"
         ));
-        let head = hunk_head(&r.files()[0], &r.files()[0].patch_twin.hunks[0], &[]);
+        let head = hunk_head(
+            &r.files()[0].patch_twin.hunks[0],
+            &[],
+            &r.files()[0].patch_twin.hunks[0].address(&r.files()[0].path),
+        );
         assert_eq!(head["section"], exact);
         assert!(!head.contains_key("section_truncated"));
     }
@@ -1826,14 +2187,14 @@ mod tests {
         let (units, key) = select(&Scans::of(r.files()), &picked).unwrap();
         let files: Vec<usize> = units.iter().map(|&(f, _)| f).collect();
         assert_eq!(files, [2, 2, 2, 0, 0, 0]);
-        assert_eq!(key, "p:src/f2.rs\nsrc/f0.rs");
+        assert_eq!(key, selection_key("p", &["src/f2.rs", "src/f0.rs"]));
         // The same holds for addresses: a repeat is dropped, the order of the rest kept.
         let f1 = r.files()[1].patch_twin.hunks[1].address("src/f1.rs");
         let f3 = r.files()[3].patch_twin.hunks[0].address("src/f3.rs");
         let picked = Selection::Addresses(vec![f3.clone(), f1.clone(), f3.clone()]);
         let (units, key) = select(&Scans::of(r.files()), &picked).unwrap();
         assert_eq!(units, [(3, 0), (1, 1)]);
-        assert_eq!(key, format!("a:{f3}\n{f1}"));
+        assert_eq!(key, selection_key("a", &[&f3, &f1]));
     }
 
     /// Bug hunt 2026-11-01: each hunk's address is computed once per selection, however many
@@ -1929,23 +2290,29 @@ mod tests {
             Ok(json!(inner))
         };
         let twice = |v: &Value| usize::try_from(v.as_u64().unwrap()).unwrap() * 2;
-        let fitted = fit_emitted(10_000, 1, twice, doubled).unwrap();
+        let fitted = fit_emitted(10_000, 1, MIN_MAX_BYTES, twice, doubled).unwrap();
         assert!(twice(&fitted) <= 10_000, "{fitted}");
         assert_eq!(calls.borrow()[0], 10_000);
         assert_eq!(calls.borrow().len(), 2, "{:?}", calls.borrow());
         // Exactly at the budget is a fit.
         calls.borrow_mut().clear();
-        assert_eq!(fit_emitted(4000, 2, twice, doubled).unwrap(), 2000);
+        assert_eq!(
+            fit_emitted(4000, 2, MIN_MAX_BYTES, twice, doubled).unwrap(),
+            2000
+        );
         assert_eq!(*calls.borrow(), [2000]);
         // Never below the minimum: an answer that cannot fit is returned at MIN_MAX_BYTES.
         let huge = |_: &Value| usize::MAX;
         calls.borrow_mut().clear();
-        assert_eq!(fit_emitted(4096, 1, huge, doubled).unwrap(), MIN_MAX_BYTES);
+        assert_eq!(
+            fit_emitted(4096, 1, MIN_MAX_BYTES, huge, doubled).unwrap(),
+            MIN_MAX_BYTES
+        );
         assert_eq!(*calls.borrow(), [4096, MIN_MAX_BYTES]);
         // At most FIT_ATTEMPTS views, even when each shrink is the minimum quarter.
         let over = |_: &Value| MAX_MAX_BYTES;
         calls.borrow_mut().clear();
-        let _ = fit_emitted(MAX_MAX_BYTES - 1, 1, over, doubled);
+        let _ = fit_emitted(MAX_MAX_BYTES - 1, 1, MIN_MAX_BYTES, over, doubled);
         assert_eq!(calls.borrow().len(), FIT_ATTEMPTS);
         // A small overshoot still shrinks by a quarter each time, not by a byte.
         let seen = calls.borrow().clone();
@@ -1953,7 +2320,10 @@ mod tests {
             assert_eq!(pair[1], pair[0] - pair[0] / 4, "{seen:?}");
         }
         let failing = |_: usize| -> Result<Value, &str> { Err("refused") };
-        assert_eq!(fit_emitted(4096, 1, twice, failing), Err("refused"));
+        assert_eq!(
+            fit_emitted(4096, 1, MIN_MAX_BYTES, twice, failing),
+            Err("refused")
+        );
     }
 
     #[test]
@@ -2072,25 +2442,18 @@ mod tests {
         );
     }
 
-    /// Bug hunt 2026-11-01: a cursor no page could have minted is refused. Before, a position
-    /// past the hunk's end answered that hunk as `complete: true` with no lines,
+    /// Bug hunt 2026-11-01: a cursor whose position is outside the selection is refused. Before,
+    /// a position past the hunk's end answered that hunk as `complete: true` with no lines,
     /// `remaining_hunks: 0` and no `next_cursor`; one past the selection answered an empty page
     /// with nothing remaining; and `+0.05` was read as `0.5`.
     #[test]
     fn cursors_outside_the_selection_are_refused() {
         let text = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n-b\n+c\n+d\n";
         let one = review(text);
-        let prefix = |selection: &str| {
-            format!(
-                "{}.{}",
-                &one.seal().input_sha256[..16],
-                &deep_diff_forge_core::sha256_hex(selection.as_bytes())[..8]
-            )
-        };
         let at = |item: &str, inner: &str| {
             page(
                 MIN_MAX_BYTES,
-                Some(format!("{}.{item}.{inner}", prefix("all"))),
+                Some(format!("{}.{item}.{inner}", bound_prefix(&one, false))),
             )
         };
         // Genuine positions: the start, and every line inside the one hunk.
@@ -2124,7 +2487,7 @@ mod tests {
                 &one,
                 &page(
                     MIN_MAX_BYTES,
-                    Some(format!("{}.{item}.{inner}", prefix("outline"))),
+                    Some(format!("{}.{item}.{inner}", bound_prefix(&one, true))),
                 ),
             )
         };
@@ -2192,5 +2555,590 @@ mod tests {
             }
         }
         assert!(cursor.is_none(), "paging ended");
+    }
+
+    /// The first two fields of a cursor this engine mints for `review`'s outline (`outline`) or
+    /// its listing of every hunk: the patch, then the selection key and the engine part.
+    fn bound_prefix(review: &SealedReview, outline: bool) -> String {
+        let files = review.files();
+        let binding = if outline {
+            outline_binding(files, &risk_order(&Scans::of(files)))
+        } else {
+            let (units, key) = select(&Scans::of(files), &Selection::All).unwrap();
+            units_binding(files, &units, key)
+        };
+        format!(
+            "{}.{}-{}",
+            &review.seal().input_sha256[..16],
+            binding.selection,
+            binding.engine
+        )
+    }
+
+    /// The refusal a view gives `cursor`, or what it served instead.
+    fn refusal(answer: Result<Value, ViewError>) -> String {
+        match answer {
+            Err(e) => e.to_string(),
+            Ok(v) => format!("served a page: next_cursor {}", v["next_cursor"]),
+        }
+    }
+
+    /// KI-277: a cursor continues a listing only on an engine that lists the same items in the
+    /// same order. A cursor minted for a listing in another order (another engine's risk order),
+    /// with another engine part, or in the form releases up to 0.11.1 wrote (which binds no
+    /// engine) is refused by name, and the message holds no byte of the cursor. Before, the
+    /// published 0.10.0's cursor `2c92f7261aaa5d22.31867882.5.0` was read by 0.11.1: the outline
+    /// then listed one file twice and another never, and its last page said it was the last.
+    #[test]
+    fn a_cursor_of_another_engine_is_refused_by_name() {
+        let review = review(&patch());
+        let files = review.files();
+        let seal16 = &review.seal().input_sha256[..16];
+        let engine_refusal = "invalid cursor: it belongs to another engine; ask for the first page again, without a cursor";
+        let old_refusal = "invalid cursor: it belongs to another engine (a cursor of release 0.11.1 or earlier); ask for the first page again, without a cursor";
+        let first = outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+        let next = first["next_cursor"].as_str().unwrap().to_owned();
+        // The same engine continues.
+        assert!(outline(&review, &page(MIN_MAX_BYTES, Some(next.clone()))).is_ok());
+        let fields: Vec<&str> = next.split('.').collect();
+        assert_eq!(fields.len(), 4, "{next}");
+        assert_eq!(
+            format!("{}.{}", fields[0], fields[1]),
+            bound_prefix(&review, true)
+        );
+        // An engine that ranks two files the other way round mints the cursor of the same
+        // position with another engine part: this engine refuses it.
+        let mut order = risk_order(&Scans::of(files));
+        assert_ne!(files[order[0].0].path, files[order[1].0].path);
+        order.swap(0, 1);
+        let other = outline_binding(files, &order);
+        let (item, inner) = (fields[2].parse().unwrap(), fields[3].parse().unwrap());
+        let theirs = cursor(review.seal(), &other, item, inner);
+        assert_ne!(theirs, next);
+        assert_eq!(
+            refusal(outline(&review, &page(MIN_MAX_BYTES, Some(theirs)))),
+            engine_refusal
+        );
+        // Any other engine part, on the outline and on every listing of hunks.
+        let altered = format!(
+            "{}.{}-{}.{}.{}",
+            fields[0],
+            selection_key("outline", &[]),
+            "0".repeat(16),
+            fields[2],
+            fields[3]
+        );
+        assert_eq!(
+            refusal(outline(&review, &page(MIN_MAX_BYTES, Some(altered)))),
+            engine_refusal
+        );
+        let hunk_page = hunks(&review, &Selection::All, &page(MIN_MAX_BYTES, None)).unwrap();
+        let hunk_next = hunk_page["next_cursor"].as_str().unwrap().to_owned();
+        let selection = selection_key("all", &[]);
+        let altered = hunk_next.replace(
+            &format!("{selection}-{}", &hunk_next[34..50]),
+            &format!("{selection}-{}", "f".repeat(16)),
+        );
+        assert_ne!(altered, hunk_next);
+        assert_eq!(
+            refusal(hunks(
+                &review,
+                &Selection::All,
+                &page(MIN_MAX_BYTES, Some(altered))
+            )),
+            engine_refusal
+        );
+        // The form of 0.11.1 and earlier, exactly as they wrote it for these listings.
+        let old = |key: &str, item: usize, inner: usize| {
+            format!(
+                "{seal16}.{}.{item}.{inner}",
+                &deep_diff_forge_core::sha256_hex(key.as_bytes())[..8]
+            )
+        };
+        assert_eq!(
+            refusal(outline(
+                &review,
+                &page(MIN_MAX_BYTES, Some(old("outline", item, inner)))
+            )),
+            old_refusal
+        );
+        assert_eq!(
+            refusal(outline(
+                &review,
+                &page(MIN_MAX_BYTES, Some(old("outline", 0, 0)))
+            )),
+            old_refusal
+        );
+        for (selection, key) in [
+            (Selection::All, "all".to_owned()),
+            (
+                Selection::Paths(vec!["src/lib.rs".into()]),
+                "p:src/lib.rs".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                refusal(hunks(
+                    &review,
+                    &selection,
+                    &page(MIN_MAX_BYTES, Some(old(&key, 0, 1)))
+                )),
+                old_refusal,
+                "{key}"
+            );
+        }
+        // Another patch is still named first: a released answer kept word for word.
+        let x = review_of_one();
+        assert_eq!(
+            refusal(outline(&x, &page(MIN_MAX_BYTES, Some(next)))),
+            "invalid cursor: it belongs to another patch"
+        );
+    }
+
+    fn review_of_one() -> SealedReview {
+        review("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+    }
+
+    /// A patch made from `seed`: up to twelve sections of up to four hunks, some of one path
+    /// twice, with lines that raise different signals, so the risk order differs patch to patch.
+    fn generated(seed: u64) -> String {
+        use std::fmt::Write as _;
+        const NAMES: [&str; 10] = [
+            "src/a.rs",
+            "src/b.rs",
+            "tests/c.rs",
+            "build.rs",
+            "README.md",
+            "src/d.py",
+            "Cargo.toml",
+            ".github/workflows/ci.yml",
+            "src/e.sh",
+            "src/f.rs",
+        ];
+        const LINES: [&str; 7] = [
+            "let x = y.unwrap();",
+            "panic!(\"boom\");",
+            "assert!(true);",
+            "os.system(x)",
+            "plain text",
+            "unsafe { f() }",
+            "std::process::Command::new(\"sh\");",
+        ];
+        // Every fifth patch has a path and a line each larger than the smallest page, so a
+        // page's first step is over its budget (round 2: the property held only for pages
+        // within it).
+        let long_path = format!("src/{}.rs", "p".repeat(1200));
+        let long_line = "x".repeat(1500);
+        let big = seed % 5 == 4;
+        let mut state = seed;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap() % n
+        };
+        let mut text = String::new();
+        for _ in 0..=next(12) {
+            let pick = next(NAMES.len() + 1);
+            let path = if pick == NAMES.len() {
+                if big { long_path.as_str() } else { NAMES[0] }
+            } else {
+                NAMES[pick]
+            };
+            let _ = write!(text, "--- a/{path}\n+++ b/{path}\n");
+            let mut grown = 0;
+            for h in 0..=next(4) {
+                let start = 1 + 10 * h;
+                let added = 1 + next(6);
+                let _ = write!(
+                    text,
+                    "@@ -{start},2 +{},{} @@\n ctx\n",
+                    start + grown,
+                    added + 2
+                );
+                grown += added;
+                for _ in 0..added {
+                    let pick = next(LINES.len() + 1);
+                    let line = if pick == LINES.len() {
+                        if big { long_line.as_str() } else { LINES[0] }
+                    } else {
+                        LINES[pick]
+                    };
+                    let _ = writeln!(text, "+{line}");
+                }
+                text.push_str(" end\n");
+            }
+        }
+        text
+    }
+
+    /// KI-277, the property: on one engine the pages of a listing put together are the listing
+    /// of one page, every hunk once and in order, every file's entry starting once, and the last
+    /// page says it is the last; over generated patches and several budgets, for the outline and
+    /// for every hunk.
+    #[test]
+    fn pages_of_one_engine_list_every_item_once() {
+        for seed in 0..40 {
+            let review = review(&generated(seed));
+            let whole = outline(&review, &page(MAX_MAX_BYTES, None)).unwrap();
+            assert!(whole["next_cursor"].is_null());
+            let flatten = |pages: &[Value]| {
+                let (mut hunks, mut starts) = (Vec::new(), Vec::new());
+                for answer in pages {
+                    for file in answer["files"].as_array().unwrap() {
+                        if file["first_hunk"] == 0 {
+                            starts.push(file["path"].clone());
+                        }
+                        for hunk in file["hunks"].as_array().unwrap() {
+                            hunks.push((file["path"].clone(), hunk["address"].clone()));
+                        }
+                    }
+                }
+                (hunks, starts)
+            };
+            let expected = flatten(std::slice::from_ref(&whole));
+            let whole_hunks = hunks(&review, &Selection::All, &page(MAX_MAX_BYTES, None)).unwrap();
+            let lines = |pages: &[Value]| {
+                let mut out: Vec<(Value, Value)> = Vec::new();
+                for answer in pages {
+                    for hunk in answer["hunks"].as_array().unwrap() {
+                        for line in hunk["lines"].as_array().unwrap() {
+                            out.push((hunk["address"].clone(), line.clone()));
+                        }
+                    }
+                }
+                out
+            };
+            for max_bytes in [MIN_MAX_BYTES, 1500, 4096] {
+                let (mut pages, mut cursor) = (Vec::new(), None);
+                loop {
+                    let answer = outline(&review, &page(max_bytes, cursor.clone())).unwrap();
+                    cursor = answer["next_cursor"].as_str().map(str::to_owned);
+                    pages.push(answer);
+                    assert!(
+                        pages.len() < MAX_PAGES,
+                        "seed {seed}: the pages did not end"
+                    );
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    flatten(&pages),
+                    expected,
+                    "seed {seed}, max_bytes {max_bytes}"
+                );
+                let (mut pages, mut cursor) = (Vec::new(), None);
+                loop {
+                    let answer =
+                        hunks(&review, &Selection::All, &page(max_bytes, cursor.clone())).unwrap();
+                    cursor = answer["next_cursor"].as_str().map(str::to_owned);
+                    pages.push(answer);
+                    assert!(
+                        pages.len() < MAX_PAGES,
+                        "seed {seed}: the pages did not end"
+                    );
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    lines(&pages),
+                    lines(std::slice::from_ref(&whole_hunks)),
+                    "seed {seed}, max_bytes {max_bytes}"
+                );
+                assert_eq!(pages.last().unwrap()["remaining_hunks"], 0);
+            }
+        }
+    }
+
+    /// The selection key reads each name whole: `["a", "b"]` and `["a\nb"]` are two selections
+    /// (before, the names were joined by a newline and shared a key), as are a path and an
+    /// address with the same text, and the cursor of one is refused for the other.
+    #[test]
+    fn the_selection_key_tells_every_selection_apart() {
+        assert_ne!(
+            selection_key("p", &["a", "b"]),
+            selection_key("p", &["a\nb"])
+        );
+        assert_ne!(selection_key("p", &["ab"]), selection_key("p", &["a", "b"]));
+        assert_ne!(selection_key("p", &["x"]), selection_key("a", &["x"]));
+        assert_ne!(selection_key("all", &[]), selection_key("outline", &[]));
+        assert_eq!(selection_key("p", &["a", "b"]).len(), 16);
+        let review = review(&patch());
+        let two = Selection::Paths(vec!["src/f0.rs".into(), "src/f1.rs".into()]);
+        let answer = hunks(&review, &two, &page(MIN_MAX_BYTES, None)).unwrap();
+        let next = answer["next_cursor"].as_str().unwrap().to_owned();
+        assert!(hunks(&review, &two, &page(MIN_MAX_BYTES, Some(next.clone()))).is_ok());
+        let other = Selection::Paths(vec!["src/f1.rs".into(), "src/f0.rs".into()]);
+        assert_eq!(
+            refusal(hunks(&review, &other, &page(MIN_MAX_BYTES, Some(next)))),
+            "invalid cursor: it belongs to another selection"
+        );
+    }
+
+    /// Register KI-277, round 2 (VIEWS-A-H1): every component an engine part hashes moves it.
+    /// Each variant of a two-file listing changes one component: the scorer's identity, a path
+    /// (of a file with no hunks, where no address holds it), a score, a signal, a hunk's address,
+    /// the order of two hunks, the number of hunks, the order of two files; and for a listing of
+    /// hunks the scorer, an address, the order of two units and their number. Before, the engine
+    /// parts held each hunk's ordinal and line count, not which hunk it was: Astra's fixture
+    /// (two four-line hunks of one file) gave one digest in either order.
+    #[test]
+    fn every_component_of_an_engine_part_moves_it() {
+        type Change = Box<dyn Fn(&mut Vec<Listed>)>;
+        const SIGNALS: [&str; 2] = ["unwrap", "panic"];
+        const OTHER: [&str; 2] = ["unwrap", "todo"];
+        let base = || {
+            vec![
+                Listed {
+                    path: "src/a.rs",
+                    score: 7,
+                    signals: &SIGNALS[..],
+                    hunks: vec!["a0".into(), "a1".into()],
+                },
+                Listed {
+                    path: "assets/b.png",
+                    score: 3,
+                    signals: &SIGNALS[..1],
+                    hunks: vec![],
+                },
+            ]
+        };
+        let digest = |files: &[Listed]| outline_engine("scorer", files);
+        let reference = digest(&base());
+        assert_eq!(reference, digest(&base()), "deterministic");
+        let variants: [(&str, Change); 8] = [
+            ("path", Box::new(|f| f[1].path = "assets/c.png")),
+            ("score", Box::new(|f| f[0].score = 8)),
+            ("signal", Box::new(|f| f[0].signals = &OTHER[..])),
+            ("address", Box::new(|f| f[0].hunks[1] = "a2".into())),
+            ("hunk order", Box::new(|f| f[0].hunks.swap(0, 1))),
+            ("hunk count", Box::new(|f| drop(f[0].hunks.pop()))),
+            ("file order", Box::new(|f| f.swap(0, 1))),
+            ("nothing else", Box::new(|_| {})),
+        ];
+        for (component, change) in &variants {
+            let mut files = base();
+            change(&mut files);
+            if *component == "nothing else" {
+                assert_eq!(digest(&files), reference);
+            } else {
+                assert_ne!(digest(&files), reference, "outline: {component}");
+            }
+        }
+        assert_ne!(
+            outline_engine("another scorer", &base()),
+            reference,
+            "outline: scorer"
+        );
+        let units = |addresses: &[&str]| units_engine("scorer", addresses.iter().copied());
+        let reference = units(&["a0", "a1", "b0"]);
+        assert_ne!(units(&["a0", "a2", "b0"]), reference, "hunks: address");
+        assert_ne!(units(&["a1", "a0", "b0"]), reference, "hunks: order");
+        assert_ne!(units(&["a0", "a1"]), reference, "hunks: count");
+        assert_ne!(
+            units_engine("another scorer", ["a0", "a1", "b0"]),
+            reference,
+            "hunks: scorer"
+        );
+        // Astra's fixture: one file, two four-line hunks; the listing of the hunks in the other
+        // order has another engine part, on both views.
+        let review = review(
+            "--- a/f.rs\n+++ b/f.rs\n@@ -1,4 +1,4 @@\n a\n-b\n+B\n c\n d\n@@ -10,4 +10,4 @@\n w\n x\n-y\n+Y\n z\n",
+        );
+        let files = review.files();
+        assert_eq!(files[0].patch_twin.hunks.len(), 2);
+        let key = || selection_key("all", &[]);
+        assert_ne!(
+            units_binding(files, &[(0, 0), (0, 1)], key()).engine,
+            units_binding(files, &[(0, 1), (0, 0)], key()).engine
+        );
+        let order = risk_order(&Scans::of(files));
+        let mut listing = outline_listing(files, &order);
+        let forward = outline_engine("scorer", &listing);
+        listing[0].hunks.swap(0, 1);
+        assert_ne!(outline_engine("scorer", &listing), forward);
+    }
+
+    /// Round 2 (VIEWS-A-M3): the selection key and the engine part of a cursor this engine mints
+    /// are recomputed here from the returned listing alone (its paths, scores, signals and hunk
+    /// addresses, read from one page of the whole outline and of all hunks), by the encoding the
+    /// cursor's documentation states, and equal the cursor's fields.
+    #[test]
+    fn a_cursor_binds_the_listing_its_pages_return() {
+        use deep_diff_forge_core::Sha256;
+        let put = |hasher: &mut Sha256, bytes: &[u8]| {
+            hasher.update(format!("{}:", bytes.len()).as_bytes());
+            hasher.update(bytes);
+        };
+        let hex16 = |hasher: Sha256| hasher.finish_hex()[..16].to_owned();
+        let start = |tag: &[u8]| {
+            let mut hasher = Sha256::new();
+            put(&mut hasher, tag);
+            hasher
+        };
+        let review = review(&patch());
+        let whole = outline(&review, &page(MAX_MAX_BYTES, None)).unwrap();
+        let mut engine = start(b"deep-diff-forge.view-listing.2");
+        put(
+            &mut engine,
+            deep_diff_forge_graph::scorer_sha256().as_bytes(),
+        );
+        for file in whole["files"].as_array().unwrap() {
+            put(&mut engine, file["path"].as_str().unwrap().as_bytes());
+            put(&mut engine, file["score"].to_string().as_bytes());
+            let signals = file["signals"].as_array().unwrap();
+            put(&mut engine, signals.len().to_string().as_bytes());
+            for signal in signals {
+                put(&mut engine, signal.as_str().unwrap().as_bytes());
+            }
+            let hunks = file["hunks"].as_array().unwrap();
+            put(&mut engine, hunks.len().to_string().as_bytes());
+            for hunk in hunks {
+                put(&mut engine, hunk["address"].as_str().unwrap().as_bytes());
+            }
+        }
+        let mut selection = start(b"deep-diff-forge.view-selection.1");
+        put(&mut selection, b"outline");
+        let expected = format!("{}-{}", hex16(selection), hex16(engine));
+        let first = outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert_eq!(cursor.split('.').nth(1), Some(expected.as_str()), "outline");
+        let all = hunks(&review, &Selection::All, &page(MAX_MAX_BYTES, None)).unwrap();
+        let mut engine = start(b"deep-diff-forge.view-listing.2");
+        put(
+            &mut engine,
+            deep_diff_forge_graph::scorer_sha256().as_bytes(),
+        );
+        for hunk in all["hunks"].as_array().unwrap() {
+            put(&mut engine, hunk["address"].as_str().unwrap().as_bytes());
+        }
+        let mut selection = start(b"deep-diff-forge.view-selection.1");
+        put(&mut selection, b"all");
+        let expected = format!("{}-{}", hex16(selection), hex16(engine));
+        let first = hunks(&review, &Selection::All, &page(MIN_MAX_BYTES, None)).unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert_eq!(cursor.split('.').nth(1), Some(expected.as_str()), "hunks");
+    }
+
+    /// Round 2 (Vesper H1, stated): a cursor is a position, not a proof of what was read. A
+    /// genuine cursor whose position is altered to another one inside the listing is served from
+    /// there (a later file: the files before it are not listed; the last file: its page says it is
+    /// the last); a position past the listing is refused. The client that alters its own cursor
+    /// changes only what it is itself shown.
+    #[test]
+    fn an_altered_position_inside_the_listing_is_served_from_there() {
+        let review = review(&patch());
+        let first = outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+        let next = first["next_cursor"].as_str().unwrap();
+        let prefix = next.rsplitn(3, '.').nth(2).unwrap();
+        let files = review.files().len();
+        let at = |item: usize| {
+            outline(
+                &review,
+                &page(MAX_MAX_BYTES, Some(format!("{prefix}.{item}.0"))),
+            )
+        };
+        let whole = outline(&review, &page(MAX_MAX_BYTES, None)).unwrap();
+        let later = at(3).unwrap();
+        assert_eq!(later["files"][0]["path"], whole["files"][3]["path"]);
+        assert_eq!(later["files"].as_array().unwrap().len(), files - 3);
+        let last = at(files - 1).unwrap();
+        assert!(last["next_cursor"].is_null());
+        assert_eq!(
+            at(files).unwrap_err().to_string(),
+            "invalid cursor: its position is outside the selection"
+        );
+    }
+
+    /// Closing 2: every address a page or a listing computes from its file's prefix is the
+    /// address the documents print (`PatchHunk::address`), bit for bit, for every hunk of the
+    /// generated corpus, on both views' listings.
+    #[test]
+    fn listing_addresses_are_the_printed_addresses() {
+        for seed in 0..40 {
+            let review = review(&generated(seed));
+            let files = review.files();
+            let mut units = Vec::new();
+            for (f, file) in files.iter().enumerate() {
+                let expected: Vec<String> = file
+                    .patch_twin
+                    .hunks
+                    .iter()
+                    .map(|hunk| hunk.address(&file.path))
+                    .collect();
+                assert_eq!(file_addresses(file), expected, "seed {seed}, {}", file.path);
+                units.extend((0..file.patch_twin.hunks.len()).map(|h| (f, h)));
+            }
+            units.reverse();
+            let expected: Vec<String> = units
+                .iter()
+                .map(|&(f, h)| files[f].patch_twin.hunks[h].address(&files[f].path))
+                .collect();
+            assert_eq!(unit_addresses(files, &units), expected, "seed {seed}");
+        }
+    }
+
+    /// Closing 2 (Vesper, VIEWS-V-R2-M1): an outline's cost follows the patch's bytes, not its
+    /// path length times its number of hunks. One file of 4,000 one-line hunks under a 32,768-byte
+    /// path against the same hunks under a 64-byte path: the patch is about 2.5 times larger, and
+    /// the outline may take at most 10 times as long (each address hashing the path again made it
+    /// about 240 times on the release binary).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: a ratio of two timings of one process"
+    )]
+    fn an_outline_costs_the_patch_not_path_times_hunks() {
+        use std::fmt::Write as _;
+        let patch = |path: &str| {
+            let mut text = format!("--- a/{path}\n+++ b/{path}\n");
+            for h in 0..4000 {
+                let start = 1 + 10 * h;
+                let _ = write!(text, "@@ -{start},3 +{start},3 @@\n a\n-b{h}\n+c{h}\n z\n");
+            }
+            text
+        };
+        let short = patch(&format!("src/{}.rs", "s".repeat(57)));
+        let long = patch(&format!("src/{}.rs", "l".repeat(32_761)));
+        let time = |text: &str| {
+            let review = review(text);
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (fast, slow) = (time(&short), time(&long));
+        let bytes = long.len() / short.len();
+        assert!(bytes <= 3, "{bytes}");
+        assert!(
+            slow < fast * 10,
+            "a {} byte patch took {slow:?}, a {} byte one {fast:?}",
+            long.len(),
+            short.len()
+        );
+    }
+
+    /// Closing 2 (Astra, VIEWS-A-R2-M1): an outline file with no hunks is a step by itself. A
+    /// mode-only patch under a 1,386-byte path, at the smallest budget: one file, no hunks,
+    /// `over_budget: true`, and no next cursor.
+    #[test]
+    fn a_file_with_no_hunks_is_a_step_by_itself() {
+        let path = format!("src/{}.sh", "m".repeat(1379));
+        assert_eq!(path.len(), 1386);
+        let review = review(&format!(
+            "diff --git a/{path} b/{path}\nold mode 100644\nnew mode 100755\n"
+        ));
+        let answer = outline(&review, &page(MIN_MAX_BYTES, None)).unwrap();
+        let files = answer["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{answer}");
+        assert_eq!(files[0]["hunk_count"], 0);
+        assert_eq!(files[0]["hunks"], json!([]));
+        assert_eq!(answer["over_budget"], true);
+        assert!(answer["next_cursor"].is_null());
     }
 }
