@@ -2453,42 +2453,112 @@ fn an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded() {
     std::fs::create_dir_all(&outside).unwrap();
     let name = "a\u{1b}[31mb\u{202e}c";
     std::os::unix::fs::symlink(&outside, fx.root.join(name)).unwrap();
-    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
-    let Err(GitAcquireError::FileRefused { detail, .. }) = refused else {
-        panic!("{refused:?}");
+    // (each member's refusal words, or the whole answer when it is not a refusal)
+    let words = |refused: Result<GitAcquisition, GitAcquireError>| match refused {
+        Err(GitAcquireError::FileRefused { detail, .. }) => Ok(detail),
+        other => Err(format!("{other:?}")),
     };
-    assert!(
-        detail.starts_with("\"a\\x1b[31mb\\u{202e}c\" is a symbolic link to a directory"),
-        "{detail}"
+    let mut m = Mismatches::default();
+    let detail = words(acquire_git(
+        &fx.root,
+        &GitSelection::WorkingTree,
+        &options(true),
+    ));
+    m.check(
+        "escapes",
+        detail.as_ref().is_ok_and(|detail| {
+            detail.starts_with("\"a\\x1b[31mb\\u{202e}c\" is a symbolic link to a directory")
+        }),
+        "the quoted name's refusal",
+        || format!("{detail:?}"),
     );
     std::fs::remove_file(fx.root.join(name)).unwrap();
-    // five directories of 219 bytes and a link `q`: 5 * 220 + 1 = 1,101 bytes
-    let dirs = vec!["l".repeat(219); 5].join("/");
+    // five directories of 219 bytes and a link `q`: 5 * 220 + 1 = 1,101 bytes; on macOS three
+    // (661 bytes): five cannot be made there by any name Git also reads (PATH_MAX is 1,024 bytes
+    // there), and three are still cut in their middle (lane MAC2)
+    let dirs = vec!["l".repeat(219); if cfg!(target_os = "macos") { 3 } else { 5 }].join("/");
     std::fs::create_dir_all(fx.root.join(&dirs)).unwrap();
     std::os::unix::fs::symlink(&outside, fx.root.join(&dirs).join("q")).unwrap();
     let long = format!("{dirs}/q");
-    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
-    let Err(GitAcquireError::FileRefused { detail, .. }) = refused else {
-        panic!("{refused:?}");
-    };
-    assert!(
-        detail.starts_with(&format!(
-            "{} is a symbolic link",
-            deep_diff_forge_core::shown_name(&long)
-        )) && detail.starts_with(&format!("\"{}…", &long[..60])),
-        "{detail}"
+    let detail = words(acquire_git(
+        &fx.root,
+        &GitSelection::WorkingTree,
+        &options(true),
+    ));
+    m.check(
+        "long",
+        detail.as_ref().is_ok_and(|detail| {
+            detail.starts_with(&format!(
+                "{} is a symbolic link",
+                deep_diff_forge_core::shown_name(&long)
+            )) && detail.starts_with(&format!("\"{}…", &long[..60]))
+        }),
+        "the name cut in its middle",
+        || format!("{detail:?}"),
     );
     std::fs::remove_dir_all(fx.root.join("l".repeat(219))).unwrap();
     let quoted = "x`\"y";
     std::os::unix::fs::symlink(&outside, fx.root.join(quoted)).unwrap();
-    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
-    let Err(GitAcquireError::FileRefused { detail, .. }) = refused else {
-        panic!("{refused:?}");
-    };
-    assert!(
-        detail.starts_with("\"x`\\\"y\" is a symbolic link to a directory"),
-        "{detail}"
+    let detail = words(acquire_git(
+        &fx.root,
+        &GitSelection::WorkingTree,
+        &options(true),
+    ));
+    m.check(
+        "quoted",
+        detail.as_ref().is_ok_and(|detail| {
+            detail.starts_with("\"x`\\\"y\" is a symbolic link to a directory")
+        }),
+        "the name kept inside its quotes",
+        || format!("{detail:?}"),
     );
+    m.finish("an_untracked_path_in_an_errors_words_is_shown_safe_and_bounded");
+}
+
+/// The mismatches of one test with several members, `member: expected …, got …`, reported
+/// together at its end, so that one run on a system shows every member that differs, not the
+/// first (lane MAC2, as lane C2.8m did for C2.8b's tests).
+#[derive(Default)]
+struct Mismatches(Vec<String>, usize);
+
+impl Mismatches {
+    /// One member: `ok`, else `got` is noted with what was expected.
+    fn check(&mut self, member: &str, ok: bool, expected: &str, got: impl FnOnce() -> String) {
+        self.1 += 1;
+        if !ok {
+            self.0
+                .push(format!("{member}: expected {expected}, got: {}", got()));
+        }
+    }
+
+    fn finish(self, test: &str) {
+        assert!(
+            self.0.is_empty(),
+            "{test}: {} of {} members differ (on {}):\n{}",
+            self.0.len(),
+            self.1,
+            std::env::consts::OS,
+            self.0.join("\n")
+        );
+    }
+}
+
+/// The system's bound on a path given to a system call (`PATH_MAX`, the terminating NUL
+/// included): 4,096 bytes on Linux, 1,024 on macOS, where a name of 1,024 bytes or more fails with
+/// ENAMETOOLONG (lane MAC2).
+const PATH_BOUND: usize = if cfg!(target_os = "macos") {
+    1024
+} else {
+    4096
+};
+
+/// An absolute length written for Linux's bound, moved to this system's: `abs` itself on Linux,
+/// 3,072 bytes less on macOS. A member past the bound by its absolute name stays past it, and
+/// Git's relative name (its absolute name less the repository's) stays under it, which a name of
+/// 4,000 bytes on macOS is not: there Git could not read the entry either, and the member would
+/// not be the one it states (lane MAC2).
+fn at_bound(abs: usize) -> usize {
+    abs + PATH_BOUND - 4096
 }
 
 /// A directory of the repository `r` whose absolute path is `abs` bytes long, made by `mkdir -p`
@@ -2536,49 +2606,66 @@ fn link_in(dir: &Path, target: &Path, name: &str) {
 /// FIFO through the link. Now an `lstat` or a link's `stat` that fails otherwise than by finding
 /// nothing there refuses the read as not looked at (`UntrackedUnlooked`; the command line names
 /// the entry): the FIFO has no writer, and a read that opened it would wait for the 5 s limit
-/// given here. Without untracked files the read is answered.
+/// given here. Without untracked files the read is answered. On macOS the link's name is past
+/// that system's bound of 1,024 bytes instead ([`at_bound`], lane MAC2).
 #[test]
 fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
     let scratch = Scratch::new("c210-r2-f1");
     let top = std::fs::canonicalize(scratch.path()).unwrap();
     let r = c210_repo(&top, &["d/f"]);
-    let d = long_dir(&r, 4090, 'd');
+    let d = long_dir(&r, at_bound(4090), 'd');
     std::fs::write(r.join(&d).join("f"), "f\n").unwrap();
     git_out(&r, &["add", "-A"]);
     git_out(&r, &["commit", "-qm", "long"]);
     fifo(&top.join("outside/fifo"));
     link_in(&r.join(&d), &top.join("outside/fifo"), "LLLLLLLLLL");
     assert!(
-        r.join(&d).join("LLLLLLLLLL").as_os_str().len() >= 4096,
+        r.join(&d).join("LLLLLLLLLL").as_os_str().len() >= PATH_BOUND,
         "(control) the link's absolute name is not past the bound"
     );
     let quick = |untracked: bool| GitAcquireOptions {
         time_limit: std::time::Duration::from_secs(5),
         ..options(untracked)
     };
+    let mut m = Mismatches::default();
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
-    assert!(
+    m.check(
+        "within",
         matches!(answer, Ok(Err(Indirection::UntrackedUnlooked))),
-        "{:?}",
-        answer.map(|a| a.map(|a| a.diff().changes().len()))
+        "UntrackedUnlooked",
+        || format!("{:?}", answer.map(|a| a.map(|a| a.diff().changes().len()))),
     );
-    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    m.check(
+        "within, time",
+        took < std::time::Duration::from_secs(4),
+        "under 4 s",
+        || format!("{took:?}"),
+    );
     let words = acquire_git(&r, &GitSelection::WorkingTree, &quick(true));
-    match words {
-        Err(GitAcquireError::FileRefused { side, detail }) => {
-            assert_eq!(side, "untracked");
-            assert!(
-                detail.starts_with('"') && detail.contains("or its target could not be inspected"),
-                "{detail}"
-            );
-        }
-        other => panic!("{:?}", other.map(|a| a.diff().changes().len())),
-    }
+    let shown = match &words {
+        Err(GitAcquireError::FileRefused { side, detail }) => Some((*side, detail.as_str())),
+        _ => None,
+    };
+    m.check(
+        "words",
+        shown.is_some_and(|(side, detail)| {
+            side == "untracked"
+                && detail.starts_with('"')
+                && detail.contains("or its target could not be inspected")
+        }),
+        "the untracked entry's refusal",
+        || format!("{:?}", words.map(|a| a.diff().changes().len())),
+    );
     let dirs = repository_dirs(&r, &quick(false)).unwrap();
     let root = top.join("root");
     let within = |dir: &Path| dir.starts_with(&root);
     let without = acquire_within(&dirs, &GitSelection::WorkingTree, &quick(false), &within);
-    assert!(matches!(without, Ok(Ok(_))), "{without:?}");
+    m.check(
+        "without untracked files",
+        matches!(without, Ok(Ok(_))),
+        "answered",
+        || format!("{without:?}"),
+    );
     // a link's `stat` that fails otherwise than by finding nothing there (its target under a
     // directory this process cannot search: EACCES) refuses the same way (ruling row 1)
     let top = top.join("stat");
@@ -2590,12 +2677,19 @@ fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
     chmod(&private, 0o000);
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
     chmod(&private, 0o755);
-    assert!(
+    m.check(
+        "stat",
         matches!(answer, Ok(Err(Indirection::UntrackedUnlooked))),
-        "stat: {:?}",
-        answer.map(|a| a.map(|a| a.diff().changes().len()))
+        "UntrackedUnlooked",
+        || format!("{:?}", answer.map(|a| a.map(|a| a.diff().changes().len()))),
     );
-    assert!(took < std::time::Duration::from_secs(4), "stat: {took:?}");
+    m.check(
+        "stat, time",
+        took < std::time::Duration::from_secs(4),
+        "under 4 s",
+        || format!("{took:?}"),
+    );
+    m.finish("an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git");
 }
 
 /// Review of C2.10, F2 (medium; reproduced on the base and on round 1's build, red first by the
@@ -2618,7 +2712,7 @@ fn a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either(
     // the long tracked directory
     let top = base.join("long");
     let r = c210_repo(&top, &["d/f"]);
-    let t = long_dir(&r, 4100, 't');
+    let t = long_dir(&r, at_bound(4100), 't');
     let made = Command::new("sh")
         .args(["-c", "printf 'f\\n' > \"$1/f\"", "sh", &t])
         .current_dir(&r)
@@ -2640,13 +2734,25 @@ fn a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either(
         .status()
         .unwrap();
     assert!(made.success());
+    let mut m = Mismatches::default();
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
-    assert!(
+    m.check(
+        "long",
         matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
-        "long: {:?}",
-        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+        "NestedUnlooked",
+        || {
+            format!(
+                "{:?}",
+                answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+            )
+        },
     );
-    assert!(took < std::time::Duration::from_secs(4), "long: {took:?}");
+    m.check(
+        "long, time",
+        took < std::time::Duration::from_secs(4),
+        "under 4 s",
+        || format!("{took:?}"),
+    );
     // the PermissionDenied pass
     let top = base.join("denied");
     let r = c210_repo(&top, &["t/f"]);
@@ -2660,12 +2766,19 @@ fn a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either(
     chmod(&r.join("t"), 0o000);
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
     chmod(&r.join("t"), 0o755);
-    assert!(
-        matches!(answer, Ok(Ok(_))),
-        "denied: {:?}",
-        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+    m.check("denied", matches!(answer, Ok(Ok(_))), "answered", || {
+        format!(
+            "{:?}",
+            answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+        )
+    });
+    m.check(
+        "denied, time",
+        took < std::time::Duration::from_secs(4),
+        "under 4 s",
+        || format!("{took:?}"),
     );
-    assert!(took < std::time::Duration::from_secs(4), "denied: {took:?}");
+    m.finish("a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either");
 }
 
 /// Review of C2.10, F3 (medium; reproduced on the base and on round 1's build, red first by the
@@ -2795,6 +2908,9 @@ fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
 ///   `a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either`;
 /// - the walk's look at a `.git` (`nested_git_dir`): an untracked directory of 4,092 bytes whose
 ///   `.git` (4,097) its `lstat` cannot reach: `NestedUnlooked`.
+///
+/// The lengths are Linux's; on macOS, whose bound is 1,024 bytes, each is 3,072 bytes less
+/// ([`at_bound`]), so every member, F1's and F2's too, runs there at that bound (lane MAC2).
 #[test]
 fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
     let scratch = Scratch::new("c210-r2-toolong");
@@ -2814,7 +2930,7 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
     // the look on the way
     let top = base.join("way");
     let r = c210_repo(&top, &["f"]);
-    let w = long_dir(&r, 4100, 'w');
+    let w = long_dir(&r, at_bound(4100), 'w');
     in_r(&r, "printf 'one\\n' > \"$1/x\"", &w);
     git_out(&r, &["add", "-A"]);
     git_out(&r, &["commit", "-qm", "x"]);
@@ -2824,30 +2940,43 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
     in_r(&r, "printf 'three\\n' > \"$1/x\"", &w);
     git_out(&r, &["add", "-A"]);
     in_r(&r, "printf 'four\\n' > \"$1/x\"", &w);
+    let mut m = Mismatches::default();
     for (read, selection, untracked) in c210_reads() {
         let answer = read_within(&r, &top.join("root"), &selection, untracked);
-        assert!(
+        m.check(
+            &format!("way, {read}"),
             matches!(answer, Ok(Err(Indirection::WayUnlooked))),
-            "way, {read}: {:?}",
-            answer.map(|a| a.map(|a| a.diff().changes().len()))
+            "WayUnlooked",
+            || format!("{:?}", answer.map(|a| a.map(|a| a.diff().changes().len()))),
         );
     }
     // the look at a nested `.git`
     let top = base.join("nested");
     let r = c210_repo(&top, &["f"]);
-    let n = long_dir(&r, 4092, 'n');
+    let n = long_dir(&r, at_bound(4092), 'n');
     in_r(
         &r,
         "printf 'gitdir: /nonexistent-c210\\n' > \"$1/.git\"",
         &n,
     );
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
-    assert!(
+    m.check(
+        "nested",
         matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
-        "nested: {:?}",
-        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+        "NestedUnlooked",
+        || {
+            format!(
+                "{:?}",
+                answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+            )
+        },
     );
-    assert!(took < std::time::Duration::from_secs(4), "nested: {took:?}");
+    m.check(
+        "nested, time",
+        took < std::time::Duration::from_secs(4),
+        "under 4 s",
+        || format!("{took:?}"),
+    );
     // an unexpected error of the look inside a nested Git directory: its `HEAD` cannot be looked
     // at (the Git directory readable, not searchable); Git's `access` of `objects` fails too and
     // it enters the directory, so this is one of the over-refusals the round states ("an unignored
@@ -2860,11 +2989,18 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
     chmod(&r.join("D/.git"), 0o644);
     let (answer, _) = within_untracked(&r, &top.join("root"), &quick(true));
     chmod(&r.join("D/.git"), 0o755);
-    assert!(
+    m.check(
+        "unsearchable",
         matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
-        "unsearchable: {:?}",
-        answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+        "NestedUnlooked",
+        || {
+            format!(
+                "{:?}",
+                answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+            )
+        },
     );
+    m.finish("a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses");
 }
 
 /// Review of C2.10, ruling rows 5 and 7, what the round states rather than changes:

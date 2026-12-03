@@ -3420,7 +3420,8 @@ fn c210_refused_only_with_untracked(r: &Path, away: &Path, sentence: &str) {
 /// link to a FIFO outside the roots, at a name of 4,096 bytes or more by its absolute path (its
 /// name relative to the top, as Git names it, is shorter), cannot be looked at by its absolute
 /// name and is refused as not looked at before Git is given it (the FIFO has no writer: a read
-/// that opened it would wait for the Git limit).
+/// that opened it would wait for the Git limit). On macOS, whose bound is 1,024 bytes (a name of
+/// 4,000 bytes there is one Git cannot read either), the lengths are 3,072 bytes less (lane MAC2).
 #[test]
 fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
     let outside = Scratch::new("c210-r2-long-outside");
@@ -3428,8 +3429,14 @@ fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
     mkfifo(&away.join("fifo"));
     let r = two_commits("c210-r2-long");
     // a directory of about 4,088 bytes by its absolute name (shorter by its relative one), in
-    // components of at most 200 bytes
-    let want = 4088 - r.0.as_os_str().len() - 1;
+    // components of at most 200 bytes; the system's bound on a path is 4,096 bytes on Linux, 1,024
+    // on macOS
+    let bound: usize = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    let want = 4088 + bound - 4096 - r.0.as_os_str().len() - 1;
     let mut rel = String::new();
     while rel.len() < want {
         if !rel.is_empty() {
@@ -3450,7 +3457,7 @@ fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
         .status()
         .unwrap();
     assert!(made.success());
-    assert!(r.0.as_os_str().len() + 1 + rel.len() + "/LLLLLLLLLL".len() >= 4096);
+    assert!(r.0.as_os_str().len() + 1 + rel.len() + "/LLLLLLLLLL".len() >= bound);
     c210_refused_only_with_untracked(
         &r.0,
         &away,
