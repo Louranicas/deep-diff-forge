@@ -1180,27 +1180,136 @@ fn submodule_git_dir(at: &Path, dotgit: &Path, kind: std::fs::FileType) -> Optio
     if kind.is_file() {
         named_dir(at, dotgit, b"gitdir: ")
     } else if kind.is_dir() || kind.is_symlink() {
-        std::fs::canonicalize(dotgit)
-            .ok()
-            .filter(|dir| dir.is_dir())
+        canonical_dir(dotgit)
     } else {
         None
     }
 }
 
 /// The directory the `.git` file or `commondir` `file` names ([`exact_name`] with `prefix`),
-/// joined to `base` as Git joins it (a name that starts with `/` stands alone), canonical and a
-/// directory; unless the earlier reader ([`base_reads`]) accepts the file's bytes with the same
-/// name, the joined path shorter than [`JOINED_MOST`].
+/// joined to `base` as Git joins it (a name that starts with `/` stands alone), resolved by
+/// [`canonical_dir`]; unless the earlier reader ([`base_reads`]) accepts the file's bytes with the
+/// same name, the joined path shorter than [`JOINED_MOST`].
 fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
     let (name, as_before) = exact_name(file, prefix)?;
     let joined = base.join(name);
     if !as_before && joined.as_os_str().len() >= JOINED_MOST {
         return None;
     }
-    std::fs::canonicalize(joined)
-        .ok()
-        .filter(|dir| dir.is_dir())
+    canonical_dir(&joined)
+}
+
+/// `path` resolved to a directory where two readings name the same place, or `None`: the system's
+/// (`std::fs::canonicalize`, which is `realpath(3)`) and this server's own walk,
+/// [`resolved_as_git_reads`]. Lane C2.8m of 0.11.2 (KI-323): Linux's `realpath(3)` refuses a `..`
+/// after a component that is not a directory, macOS's takes `<file>/..` by its text, so the same
+/// `commondir` was refused on one and answered on the other; the walk refuses it on both, and where
+/// the walk resolves, an answer no longer rests on how a system's `realpath(3)` treats `..` after
+/// a link: the two must agree.
+fn canonical_dir(path: &Path) -> Option<PathBuf> {
+    agreed_dir(path, system_reading)
+}
+
+/// The system's reading of `path` that [`canonical_dir`] takes: `std::fs::canonicalize`. In this
+/// module's unit tests a reading they give stands in for it, so that a Linux test can show that
+/// `canonical_dir` itself goes through the agreement (the closing of C2.8m, row 4: a
+/// `canonical_dir` that called `canonicalize` past [`agreed_dir`] passed every Linux test).
+fn system_reading(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(all(test, unix))]
+    if let Some(given) = runner_tests::GIVEN_READING.with(|given| given.borrow().clone()) {
+        return Ok(given);
+    }
+    std::fs::canonicalize(path)
+}
+
+/// [`canonical_dir`] with the system's reading `system` given: the unit tests give one that
+/// disagrees with the walk, which no Linux file system makes `realpath(3)` do (lane C2.8m: the
+/// agreement rule had no Linux test that could fail).
+fn agreed_dir(path: &Path, system: impl Fn(&Path) -> std::io::Result<PathBuf>) -> Option<PathBuf> {
+    let real = system(path).ok().filter(|dir| dir.is_dir())?;
+    (resolved_as_git_reads(path).as_deref() == Some(real.as_path())).then_some(real)
+}
+
+/// The most symbolic links [`resolved_as_git_reads`] follows for one path: glibc's `realpath(3)`
+/// bound (40 followed, a 41st refused; measured with glibc 2.44, lane C2.8m), so that the walk
+/// refuses no chain Linux resolved before. Git 2.56.1 follows at most 33 (`MAXSYMLINKS` 32,
+/// `abspath.c`): for a chain of 34 to 40 links the walk and the system agree and Git refuses
+/// ("More than 32 nested symlinks"), so the read ends in Git's error and nothing is answered
+/// (measured by the review of C2.8m: code 3, no result).
+const LINKS_MOST: usize = 40;
+
+/// `path` (absolute) resolved by this server's own walk, in the order Git 2.56.1 resolves a Git
+/// directory's and a `commondir`'s name (`strbuf_realpath_1`, `abspath.c`): one component at a
+/// time; `.` and empty components skipped; `..` takes the last component off what is resolved so
+/// far; any other component is appended and looked at by `lstat`; a symbolic link is replaced by
+/// its text (from the root when the text is absolute, else from the link's directory), which is
+/// resolved before the rest. `None`, unlike Git and as Linux's `realpath(3)` does: where a `..`
+/// or a name follows a component that is not a directory (Git and macOS's `realpath(3)` take
+/// `<file>/..` by its text; the kernel refuses it), where a component does not exist or cannot be
+/// looked at (the last one too), for a link whose text is empty, past [`LINKS_MOST`] links, and
+/// for a relative `path`. Lane C2.8m of 0.11.2 (KI-323).
+fn resolved_as_git_reads(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    /// A component still to resolve.
+    enum Part {
+        Up,
+        Name(OsString),
+    }
+    /// The components of `text` onto `left`, last first, so that `pop` gives them in order (the
+    /// root is the caller's; `.` is skipped).
+    fn push_parts(text: &Path, left: &mut Vec<Part>) {
+        for part in text.components().rev() {
+            match part {
+                Component::ParentDir => left.push(Part::Up),
+                Component::Normal(name) => left.push(Part::Name(name.to_owned())),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+    if !path.has_root() {
+        return None;
+    }
+    let mut resolved = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+    let mut left = Vec::new();
+    push_parts(path, &mut left);
+    let mut links = 0_usize;
+    // (whether what is resolved so far is a directory: the root is, and so is the directory a
+    // link or a `..` leaves)
+    let mut directory = true;
+    while let Some(part) = left.pop() {
+        if !directory {
+            return None;
+        }
+        match part {
+            // (at the root `pop` leaves the root, as Git's `strip_last_component` does)
+            Part::Up => {
+                resolved.pop();
+            }
+            Part::Name(name) => {
+                resolved.push(&name);
+                let found = std::fs::symlink_metadata(&resolved).ok()?;
+                if found.file_type().is_symlink() {
+                    links += 1;
+                    if links > LINKS_MOST {
+                        return None;
+                    }
+                    let text = std::fs::read_link(&resolved).ok()?;
+                    if text.as_os_str().is_empty() {
+                        return None;
+                    }
+                    if text.has_root() {
+                        resolved = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+                    } else {
+                        resolved.pop();
+                    }
+                    push_parts(&text, &mut left);
+                } else {
+                    directory = found.is_dir();
+                }
+            }
+        }
+    }
+    Some(resolved)
 }
 
 /// The most bytes of a `.git` file or a `commondir` file [`exact_name`] reads: Git's own bound for
@@ -2867,6 +2976,220 @@ mod runner_tests {
             exact_name(&file, b"gitdir: ").map(|(name, _)| name),
             Some(OsString::from("../gd/../o")),
             "(control) the same name without the NUL"
+        );
+    }
+
+    /// Lane C2.8m of 0.11.2 (KI-323): this server's walk refuses a `..` after a component that is
+    /// not a directory, on every system, also where it comes from a link's text, and resolves a
+    /// link before a `..` that follows it (the target's parent, as Git 2.56.1 and the kernel do);
+    /// a directory is named only where the system's `realpath(3)` agrees. The system's own reading
+    /// of each form is asserted per system, so that a run shows it: Linux's `realpath(3)` refuses
+    /// `<file>/..`; macOS's takes it by its text (seen on the CI's macOS job, run 46953212791,
+    /// where the server answered such a `commondir`).
+    #[test]
+    fn a_dotdot_after_a_non_directory_is_refused_and_one_after_a_link_is_the_targets_parent() {
+        let dir = Scratch::new("walk-dotdot");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(d.join("in/cd/sub")).unwrap();
+        std::fs::create_dir_all(d.join("t/x")).unwrap();
+        std::fs::create_dir_all(d.join("t/cd")).unwrap();
+        std::fs::write(d.join("in/cd/ordinary"), "x\n").unwrap();
+        std::os::unix::fs::symlink(d.join("t/x"), d.join("in/lnk")).unwrap();
+        std::os::unix::fs::symlink("../t/x", d.join("in/rel")).unwrap();
+        std::os::unix::fs::symlink("cd/ordinary/..", d.join("in/through")).unwrap();
+        // (form, what the walk names, what `realpath(3)` names on Linux, on macOS)
+        let macos = cfg!(target_os = "macos");
+        for (form, walked, system) in [
+            ("in/cd/ordinary/..", None, macos.then_some("in/cd")),
+            ("in/cd/ordinary/../..", None, macos.then_some("in")),
+            ("in/cd/sub/../ordinary/..", None, macos.then_some("in/cd")),
+            ("in/cd/ordinary/./..", None, macos.then_some("in/cd")),
+            ("in/cd/missing/..", None, None),
+            ("in/through/sub", None, macos.then_some("in/cd/sub")),
+            ("in/lnk/..", Some("t"), Some("t")),
+            ("in/lnk/../cd", Some("t/cd"), Some("t/cd")),
+            ("in/rel/../cd", Some("t/cd"), Some("t/cd")),
+            ("in/cd/sub/..", Some("in/cd"), Some("in/cd")),
+            ("in/./cd//sub/.", Some("in/cd/sub"), Some("in/cd/sub")),
+        ] {
+            let path = d.join(form);
+            assert_eq!(
+                resolved_as_git_reads(&path),
+                walked.map(|to| d.join(to)),
+                "{form}: the walk"
+            );
+            assert_eq!(
+                std::fs::canonicalize(&path).ok(),
+                system.map(|to| d.join(to)),
+                "{form}: this system's realpath(3) (macOS: {macos})"
+            );
+            assert_eq!(
+                canonical_dir(&path),
+                walked.map(|to| d.join(to)),
+                "{form}: the directory named"
+            );
+        }
+        assert_eq!(
+            resolved_as_git_reads(&d.join("in/../..")),
+            d.parent().map(Path::to_path_buf),
+            "(control) `..` after a directory"
+        );
+        assert_eq!(
+            resolved_as_git_reads(Path::new("/..")),
+            Some(PathBuf::from("/")),
+            "the root's `..` is the root"
+        );
+        assert_eq!(
+            resolved_as_git_reads(Path::new("in/cd")),
+            None,
+            "a relative path"
+        );
+    }
+
+    thread_local! {
+        /// The reading [`system_reading`] gives in this thread instead of the system's, when set.
+        pub(super) static GIVEN_READING: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The closing of lane C2.8m, row 4: [`canonical_dir`] itself goes through the agreement.
+    /// Given a system reading that takes `lnk/..` by its text, it names no directory; given the
+    /// reading the walk gives, it names that one. (The same on every system: the reading is
+    /// given, not the system's.)
+    #[test]
+    fn canonical_dir_names_a_directory_only_through_the_agreement() {
+        let dir = Scratch::new("walk-through");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        std::fs::create_dir_all(d.join("t/x")).unwrap();
+        std::os::unix::fs::symlink(d.join("t/x"), d.join("in/lnk")).unwrap();
+        let path = d.join("in/lnk/..");
+        let given = |reading: &Path| {
+            GIVEN_READING.with(|given| *given.borrow_mut() = Some(reading.to_path_buf()));
+            let named = canonical_dir(&path);
+            GIVEN_READING.with(|given| *given.borrow_mut() = None);
+            named
+        };
+        assert_eq!(
+            given(&d.join("in")),
+            None,
+            "a reading of in/lnk/.. by its text was taken by canonical_dir"
+        );
+        assert_eq!(
+            given(&d.join("t")),
+            Some(d.join("t")),
+            "(control) the agreeing reading"
+        );
+        assert_eq!(
+            canonical_dir(&path),
+            Some(d.join("t")),
+            "(control) the system's own reading, nothing given"
+        );
+    }
+
+    /// Lane C2.8m of 0.11.2: a directory is named only where the system's reading agrees with the
+    /// walk. Linux's `realpath(3)` never disagrees with it, so a reading that does is given here:
+    /// one that takes `lnk/..` by its text (the reading that would have read outside), one that
+    /// takes `<file>/..` by its text (macOS's, measured on the CI's macOS job, run 46972541262),
+    /// and one that names another existing directory; each is refused, and the system's own
+    /// reading of the same paths is answered or refused as the walk is.
+    #[test]
+    fn a_directory_is_named_only_where_the_systems_reading_agrees_with_the_walk() {
+        let dir = Scratch::new("walk-agree");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(d.join("in/cd")).unwrap();
+        std::fs::create_dir_all(d.join("t/x")).unwrap();
+        std::fs::write(d.join("in/cd/ordinary"), "x\n").unwrap();
+        std::os::unix::fs::symlink(d.join("t/x"), d.join("in/lnk")).unwrap();
+        for (form, given) in [
+            ("in/lnk/..", "in"),
+            ("in/cd/ordinary/..", "in/cd"),
+            ("in/cd", "t/x"),
+        ] {
+            let path = d.join(form);
+            assert_eq!(
+                agreed_dir(&path, |_| Ok(d.join(given))),
+                None,
+                "{form}: a reading of {given}, which the walk does not give, was taken"
+            );
+        }
+        assert_eq!(
+            canonical_dir(&d.join("in/lnk/..")),
+            Some(d.join("t")),
+            "(control) the system's reading of a link and `..`"
+        );
+        assert_eq!(
+            canonical_dir(&d.join("in/cd")),
+            Some(d.join("in/cd")),
+            "(control) the system's reading of a directory"
+        );
+        assert_eq!(
+            agreed_dir(&d.join("in/cd"), |_| Ok(d.join("in/cd"))),
+            Some(d.join("in/cd")),
+            "(control) an agreeing reading"
+        );
+    }
+
+    /// Lane C2.8m of 0.11.2: the walk's two other refusals, each by its own member: a name after
+    /// a regular file, and a component it cannot look at (under a directory it may not search);
+    /// [`canonical_dir`] names no directory for either. (An empty link text, its last refusal,
+    /// cannot be made on Linux, whose `symlink(2)` refuses one.)
+    #[test]
+    fn the_walk_refuses_a_name_after_a_file_and_a_component_it_cannot_look_at() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::new("walk-exits");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(d.join("cd")).unwrap();
+        std::fs::create_dir_all(d.join("locked/in")).unwrap();
+        std::fs::write(d.join("cd/ordinary"), "x\n").unwrap();
+        let after_a_file = d.join("cd/ordinary/x");
+        assert_eq!(
+            resolved_as_git_reads(&after_a_file),
+            None,
+            "a name after a file"
+        );
+        assert_eq!(canonical_dir(&after_a_file), None, "a name after a file");
+        let locked = d.join("locked/in");
+        assert_eq!(
+            resolved_as_git_reads(&locked),
+            Some(locked.clone()),
+            "(control) before the lock"
+        );
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (walked, named) = (resolved_as_git_reads(&locked), canonical_dir(&locked));
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            walked, None,
+            "a component under a directory it may not search"
+        );
+        assert_eq!(
+            named, None,
+            "a component under a directory it may not search"
+        );
+    }
+
+    /// Lane C2.8m of 0.11.2: the walk follows [`LINKS_MOST`] links (glibc's bound, measured: 40
+    /// followed, a 41st refused) and refuses one more, so that it refuses no chain Linux resolved.
+    #[test]
+    fn the_walk_follows_forty_links_and_refuses_a_forty_first() {
+        let dir = Scratch::new("walk-links");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(d.join("end")).unwrap();
+        let mut previous = "end".to_owned();
+        for n in 1..=LINKS_MOST + 1 {
+            let name = format!("l{n}");
+            std::os::unix::fs::symlink(&previous, d.join(&name)).unwrap();
+            previous = name;
+        }
+        assert_eq!(
+            resolved_as_git_reads(&d.join(format!("l{LINKS_MOST}"))),
+            Some(d.join("end")),
+            "{LINKS_MOST} links"
+        );
+        assert_eq!(
+            resolved_as_git_reads(&d.join(format!("l{}", LINKS_MOST + 1))),
+            None,
+            "one link more"
         );
     }
 
