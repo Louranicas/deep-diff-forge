@@ -1554,6 +1554,22 @@ fn a_working_tree_index_listing_over_64_mib_is_answered() {
         let answer = call(&engine, &json!({"repo": r.0, "selection": "working_tree"}))
             .unwrap_or_else(|e| panic!("{name}: the listing was refused: {}", e.message));
         assert_eq!(answer["files"], json!([]), "{name}: answered with changes");
+        if permille > 1000 {
+            // a gitlink listed after the first 64 MiB, its Git directory outside the root: the
+            // stream reads to the listing's end, and this one is looked at and refused
+            let outside = outside_with("listing-over-outside", "LISTING_OVER_OUTSIDE");
+            let last = embedded_at(&r.0, "zz");
+            std::fs::remove_dir_all(last.join(".git")).unwrap();
+            std::fs::write(
+                last.join(".git"),
+                format!("gitdir: {}\n", outside.0.join(".git").display()),
+            )
+            .unwrap();
+            let refused = call(&engine, &json!({"repo": r.0, "selection": "working_tree"}))
+                .err()
+                .unwrap_or_else(|| panic!("{name}: the gitlink after 64 MiB was not looked at"));
+            assert_eq!(refused.message, submodule_refusal(&r.0), "{name}");
+        }
     }
 }
 
