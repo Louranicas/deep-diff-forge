@@ -1064,6 +1064,11 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
             "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
              earlier at once could write past it){nothing}. {to_read}"
         ),
+        StoreRefusal::LineOver => format!(
+            "holds a line longer than the 1 MiB per-record budget and cannot be read{nothing}. \
+             Deep-Diff-Forge never trims it: remove that line yourself, or move the file aside to \
+             start an empty store."
+        ),
         StoreRefusal::WriteFailed {
             write,
             restore: None,

@@ -786,6 +786,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   - A refused receipt's and a stored line's error words are shown with `\x1b`, `\x07`, `\x0d`,
     `\u{202e}` and the like for the characters a terminal would act on, and cut in the middle past
     1,024 rendered bytes; a `store:` path holding such a character is shown the same way.
+  - A store holding a line over the 1 MiB per-record budget: `learn status` and `learn record`
+    exit 3 with "… holds a line longer than the 1 MiB per-record budget and cannot be read …
+    remove that line yourself, or move the file aside to start an empty store.", where 0.11.1
+    said "io error: receipt record exceeds the per-record budget" (and its `learn record`
+    appended to the store).
   - A write the system cuts short: "… could not take this receipt: the write failed (<the
     system's words>) and the store was restored: nothing was recorded.", exit 3, where 0.11.1
     left part of the record in the store; if setting the length back fails too, the sentence says

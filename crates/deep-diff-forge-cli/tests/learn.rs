@@ -503,6 +503,41 @@ fn every_budget_refusal_names_the_file_the_cause_and_the_remedy() {
     }
 }
 
+/// Review 2 of lane LEARN, row 2 (Astra's fixture): a store holding a line one byte over the
+/// per-record budget (1,048,576 spaces and a newline) is named with the file, the cause and what
+/// to do on `status`, `status --json` and `record`, apart from a last line at the budget
+/// without its newline (`an_unterminated_last_line_…`); round 2 said only "io error: receipt
+/// record exceeds the per-record budget". The store is left as it was.
+#[test]
+fn a_store_holding_a_line_over_the_budget_names_it() {
+    let scratch = Scratch::new("learn-line-over");
+    let state = scratch.path().to_owned();
+    let (file, _) = store_of(&state, 1);
+    let mut body = std::fs::read(&file).unwrap();
+    body.extend(std::iter::repeat_n(b' ', 1024 * 1024));
+    body.push(b'\n');
+    std::fs::write(&file, &body).unwrap();
+    let said = "strategy.jsonl\" holds a line longer than the 1 MiB per-record budget and cannot \
+                be read{}. Deep-Diff-Forge never trims it: remove that line yourself, or move the \
+                file aside to start an empty store.\n";
+    for args in [&["status"][..], &["status", "--json"][..]] {
+        let (code, out, err) = learn(&state, args, "");
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+        assert!(
+            err.starts_with("error: could not read learning store: the learning store \""),
+            "{err}"
+        );
+        assert!(err.ends_with(&said.replace("{}", "")), "{args:?} {err}");
+    }
+    let (code, out, err) = learn(&state, &["record", "--stdin"], RECEIPT);
+    assert_eq!((code, out.as_str()), (3, ""), "{err}");
+    assert!(
+        err.ends_with(&said.replace("{}", "; nothing was recorded")),
+        "{err}"
+    );
+    assert!(std::fs::read(&file).unwrap() == body, "the store changed");
+}
+
 /// Review 2 of lane LEARN, row 1 (Astra's cases, measured on 0.11.1 and round 2): `learn record`
 /// under a file-size limit that admits 0, 20, 199 and 200 bytes of its 200-byte record, with
 /// SIGXFSZ ignored so that the write's error returns (`prlimit` of util-linux, Linux only). Before,

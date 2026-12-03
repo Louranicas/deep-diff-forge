@@ -63,6 +63,10 @@ pub enum StoreRefusal {
     /// The store's last line has no final newline and is at the 1 MiB per-record budget: the
     /// newline the writer would put after it would take it over; nothing was written.
     LastLineFull,
+    /// The store holds a line longer than the 1 MiB per-record budget (its newline included) and
+    /// cannot be read (review 2 of lane LEARN, row 2). Not [`StoreRefusal::LastLineFull`], which a
+    /// readable store gets on a write.
+    LineOver,
     /// The store's path named another file (or none) once the writer had the lock: the store was
     /// replaced or moved while it waited; nothing was written.
     Replaced,
@@ -93,6 +97,7 @@ impl std::fmt::Display for StoreRefusal {
             Self::LastLineFull => f.write_str(
                 "receipt store's last line has no final newline and is at the per-record budget: the newline before this receipt would pass it; nothing was appended",
             ),
+            Self::LineOver => f.write_str("receipt record exceeds the per-record budget"),
             Self::Replaced => f.write_str(
                 "receipt store was replaced or moved while this write waited; nothing was appended",
             ),
@@ -521,7 +526,7 @@ fn read_capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usi
         .take(MAX_RECEIPT_LINE_BYTES as u64 + 1)
         .read_until(b'\n', line)?;
     if line.len() > MAX_RECEIPT_LINE_BYTES {
-        return Err(invalid_data("receipt record exceeds the per-record budget"));
+        return Err(refused(StoreRefusal::LineOver));
     }
     Ok(read)
 }
@@ -1355,8 +1360,9 @@ mod tests {
     /// [`StoreRefusal::BytesOver`] on both read paths and on a write. Exactly at the size budget
     /// with 100,001 records: [`StoreRefusal::RecordsOver`] on both (the writer said the size
     /// before). Exactly at the size budget with 100,000 records: readable, and a write is refused by
-    /// the record budget. A sparse store of zero bytes: the per-record budget, everywhere. No
-    /// refusal changes the store.
+    /// the record budget. A sparse store of zero bytes, and a line of 1,048,576 spaces with its
+    /// newline: [`StoreRefusal::LineOver`], everywhere (review 2 of lane LEARN, row 2). No refusal
+    /// changes the store.
     #[test]
     fn an_unreadable_store_is_named_by_its_first_cause() {
         let size = usize::try_from(MAX_RECEIPTS_BYTES).unwrap();
@@ -1370,7 +1376,7 @@ mod tests {
             body.extend(blank_padding(size - body.len()));
             body
         };
-        let cases: [(Vec<u8>, Option<StoreRefusal>, Option<StoreRefusal>); 4] = [
+        let cases: [(Vec<u8>, Option<StoreRefusal>, Option<StoreRefusal>); 5] = [
             (
                 blank_padding(size + 1),
                 Some(StoreRefusal::BytesOver),
@@ -1382,7 +1388,16 @@ mod tests {
                 Some(StoreRefusal::RecordsOver),
             ),
             (at_size(MAX_RECEIPTS), None, Some(StoreRefusal::RecordsFull)),
-            (vec![0; size], None, None),
+            (
+                vec![0; size],
+                Some(StoreRefusal::LineOver),
+                Some(StoreRefusal::LineOver),
+            ),
+            (
+                [&vec![b' '; MAX_RECEIPT_LINE_BYTES][..], b"\n"].concat(),
+                Some(StoreRefusal::LineOver),
+                Some(StoreRefusal::LineOver),
+            ),
         ];
         for (body, read, write) in cases {
             let scratch = Scratch::new("learn-store");
@@ -1396,13 +1411,15 @@ mod tests {
             ];
             let [count, load, append] =
                 refusals.map(|r| r.map_err(|e| (store_refusal(&e), e.to_string())));
-            if body[0] == 0 {
+            if read == Some(StoreRefusal::LineOver) {
                 for refusal in [&count, &load, &append] {
-                    let (typed, words) = refusal.as_ref().expect_err("a sparse store was accepted");
-                    assert_eq!(*typed, None, "{words}");
+                    let (_, words) = refusal
+                        .as_ref()
+                        .expect_err("a line over the budget was read");
                     assert!(words.contains("per-record budget"), "{words}");
                 }
-            } else {
+            }
+            {
                 assert_eq!(
                     count.as_ref().err().and_then(|e| e.0.clone()),
                     read,
