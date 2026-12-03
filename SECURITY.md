@@ -512,29 +512,56 @@ flowchart LR
 
 ### Review council gate sandbox
 
-Council quality gates run candidate code only inside a Podman
+Council quality gates run candidate code only inside a rootless Podman
 container (`crates/deep-diff-forge-review/src/sandbox.rs`; design and threat
-model: [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)). The
+model: [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)). Rootless
+is judged before every gate command, before any job slot: a controller whose
+effective uid is 0, a Podman that reports `rootless=false`, Podman id mappings
+that are missing, unparseable or do not put container id 0 on the controller's
+uid and gid, or a probe container whose own `uid_map` and `gid_map` do not lead
+its ids through Podman's mappings to the controller's is refused ("gate sandbox
+refused"), and each gate-container job's `environment.json` records the judged
+values under `rootless`. The
 container is started with `--rm --pull=never --read-only --cap-drop=all
---security-opt=no-new-privileges --userns=keep-id --init --pids-limit=8192
---memory=32g --memory-swap=32g --log-driver=none`, all host CPUs but one,
-`--network=none` unless the job is dependency vendoring, and a conmon
-`--timeout` of the job's deadline plus 60 seconds. The candidate source, the
+--security-opt=no-new-privileges --userns=keep-id --log-driver=none
+--http-proxy=false --env-host=false --unsetenv-all --init --pids-limit=8192
+--memory=32g --memory-swap=32g --hostname=ddf-council-gate`, all host CPUs but
+one, `--network=none` unless the job is dependency vendoring, and a conmon
+`--timeout` of the job's deadline plus 60 seconds. Its environment is exactly
+the `environment` list of `environment.json`: Podman adds none of the host's
+(its default would pass the host's proxy variables, credentials included), and
+the controller passes every variable, the image's declared ones included, with
+`--env`. The candidate source, the
 vendored dependencies and the Cargo home are mounted read-only; only the job's
-scratch directory is writable. The controller removes the container by name and
-proves it gone before reading anything it wrote.
+scratch directory is writable. The rootless probe and every gate are started
+from one argument builder. Except for the explicitly named Podman
+`/etc/resolv.conf` mount of the networked dependency-vendoring container, the
+no-network probe judges the Podman and configuration mounts shared with the
+gates; it does not inspect each gate's live mount table. Before any job slot
+the probe's `/proc/self/mountinfo` is judged by two rules: every mount is one
+Podman itself makes (by point, filesystem type and source root; the set is
+measured on Podman 6.2.1 on Fedora and Podman 5.7.0 on CI's Ubuntu, and on any
+other release a mount outside it refuses every gate), and no mount on a device
+of the controller's own mount table except at the nineteen points where Podman
+itself binds from the host. An entry at a point Podman does not mount, or a
+host instance of `/dev/shm`, `/tmp` or `/sys` where Podman mounts its own, is
+refused (measured: such an entry reached the gate container, and code there
+read a host file); an entry at one of Podman's own file points whose source
+path ends as Podman's own does is not (KI-307, open). The init program (`--init`)
+is the trusted runtime's configuration: recorded, not verified. The
+configuration can change in the seconds between the probe and the gate. The
+controller removes the container by name and proves it gone before reading
+anything it wrote.
 
 The container runs as the controller's own `uid:gid`, taken from
 `geteuid()`/`getegid()` (`operator()` in `sandbox.rs`). Before 2026-10-28 it was
 read from `/proc/self` and fell back to `0:0`, so on a host without `/proc`
-every gate ran as root inside the container. Whether those IDs are root's, and whether Podman
-runs rootless, is the operator's setup and is not checked: started as root, the gates run as
-root, and `environment.json` records `"sandbox": "podman-rootless"` as a constant. The variables
-the controller passes (`--env`) are the ones `environment.json` lists; Podman's own default
-`--http-proxy=true`, which the council does not turn off, also passes the host's proxy variables
-into every gate container (measured on Podman 6.2.1; `--http-proxy=false` stops it; details in
-[`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)). Gates refuse to run unless
-`DDF_COUNCIL_GATE_IMAGE` names a local image.
+every gate ran as root inside the container. Gates refuse to run unless
+`DDF_COUNCIL_GATE_IMAGE` names a local image, and the runtime is found only as
+an absolute path or in an absolute `PATH` entry. Every gate of one run uses one
+image ID. Reviewers (`codex`, `claude`) are not sandboxed: they run on the host
+with an allow-listed environment (details in
+[`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)).
 
 The import lock (`decisions.lock`) is new in 0.10.0: an import by 0.9.0 or earlier takes
 none and can append beside a running 0.10.0 import of the same run, guarded only by the
@@ -1386,8 +1413,10 @@ The authoritative gate is [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 replica of its `secrets`, `msrv`, `gate` and `supply-chain` jobs (checked by
 `crates/deep-diff-forge-cli/tests/ci_replica.rs`, which also checks it runs on the
 toolchains ci.yml pins; it needs gitleaks, Rust 1.99.1 with rustfmt and clippy, Rust 1.88.0,
-cargo-deny and cargo-audit installed). It does not replay the review
-controller evidence job (the council's Podman gates) or the diff-mutation job; run
+cargo-deny and cargo-audit installed). It runs the council's planted-breach
+suite against real Podman where Podman and the gate image are present (a SKIP line
+saying why otherwise), but not the rest of the review controller evidence job or
+the diff-mutation job; run
 `scripts/diff_mutation.sh origin/main` for the latter. The principal local
 checks are:
 
