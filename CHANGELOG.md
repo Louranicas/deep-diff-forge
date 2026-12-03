@@ -8,6 +8,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Fixed
 
+- **A working-tree `review_change` reads the index as a stream** (lane STREAM, register KI-045 and
+  KI-340). The look at the submodules before a working-tree read read the whole `git ls-files
+  --stage` listing into memory under a 64 MiB budget, and refused a larger index ("Git output
+  exceeds the 67108864-byte budget": 600,000 tracked files of 70-byte paths, measured; 0.11.1
+  answered). It now reads the listing record by record as Git writes it and keeps only the
+  gitlinks, the bytes of each path it does not share with the gitlink before it; with untracked
+  files, the look at nested repositories keeps the names of the tracked directories, each name
+  once (it kept every directory prefix of every tracked path as its own path: a 1.2 MB listing of
+  300 deep paths held 1.2 GB with untracked files, measured; 0.11.1 had no such look). Each look
+  holds at most 64 MiB, which no listing within the earlier 64 MiB budget needs for its gitlinks;
+  a record over 64 MiB, a record not in the form Git writes (never skipped), or more than 64 MiB
+  kept refuses the read: the submodule look with its sentence, the look with untracked files with
+  its own, which now names the index. **Changed behaviour:** answered again where the earlier
+  commits of this release refused (an index listing over 64 MiB).
+
 - **A daemon's early answer is read when the client's write breaks as "not connected"**:
   `deep_diff_forge_daemon::request` (the `daemon` commands, `doctor`, the TUI and the Rust SDK's
   `Client`) and the Python `SocketClient` read the answer a daemon sent before it closed when the
@@ -246,10 +261,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the directories under them, an absorbed submodule's among them) and, before a working-tree
   read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a
   working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed
-  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole
-  index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the
-  67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long
-  paths). **Changed from 0.11.1** (each measured on
+  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`) as a stream and keeps only the gitlinks and, with untracked files, the names of the tracked directories, each name once (since lane STREAM; before, a listing over 64 MiB was refused, "Git output exceeds the 67108864-byte budget"): a record over 64 MiB or not in the form Git writes, or more than 64 MiB kept, refuses the read. **Changed from 0.11.1** (each measured on
   0.11.1, the lane's base and this build): a `git-new-workdir` checkout is refused, also when
   every link leads under the root; so is one whose Git directory contains a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"); a
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
@@ -278,7 +290,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   root that holds no link, FIFO or device, reached with no link on the way to the gitlink's entry; a submodule not checked out; a gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file (since C2.8b, below). Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. The entry and depth bounds hold per walked
   directory and one time limit holds for the whole look, checked before each gitlink and after
   each walk: a superproject with very many submodules is refused by the time limit, not by a
-  count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. An over-budget index listing or a failed git ls-files command returns code 3.): refused where a submodule's Git directory or its `commondir` lies outside the
+  count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. A failed git ls-files command returns code 3 (an index listing over 64 MiB did too, until lane STREAM).): refused where a submodule's Git directory or its `commondir` lies outside the
   roots, holds a symbolic link, a FIFO or a device, or cannot be looked through; where a symbolic link is a component above a gitlink's working-tree entry, the working-tree read is refused (Git reads the gitlink as deleted and opens `<component>/.gitattributes` through the link; 0.11.1 answered, or failed with a Git error where untracked files were asked for); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's `.git`
   or `commondir` is in a form the reading refuses: every `.git` or `commondir` form the exact
   reading refuses, measured: a `.git` that is a link to a `.git` file; a `.git` file not beginning
@@ -291,8 +303,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   unreadable directory above the gitlink (before C2.8b also a name ending in white space, ASCII or
   Unicode, or not UTF-8, a final `\r`, more than one final line end, a file over 4,096 bytes); and,
   concurrently, a `.git` file or `commondir` whose length changes between the look and the read
-  (the earlier reader parsed a shorter read; a look followed by a use, `SECURITY.md` L3b); where the index listing passes 64 MiB
-  ("Git output exceeds the 67108864-byte budget"); where `git ls-files` fails (a socket at
+  (the earlier reader parsed a shorter read; a look followed by a use, `SECURITY.md` L3b); where `git ls-files` fails (a socket at
   `index`), the answer names that command instead of `git diff`.
 
 - **A hook's look at a working tree runs none of the repository's filters** (lane C2, C2.3a).

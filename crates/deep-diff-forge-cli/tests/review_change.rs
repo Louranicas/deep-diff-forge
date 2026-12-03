@@ -1447,7 +1447,7 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
     );
 }
 
-/// The output budget of C2.8's `git ls-files --stage -z` (64 MiB).
+/// The output budget of C2.8's `git ls-files --stage -z` (64 MiB) until lane STREAM read it as a stream.
 const LISTING_BUDGET: usize = 64 * 1024 * 1024;
 
 /// The longest whole path, in bytes, a fixture of this file makes: macOS allows 1,024 bytes for
@@ -1532,45 +1532,29 @@ fn many_gitlinks(name: &str, permille: usize) -> (Dir, usize) {
     (r, count * record)
 }
 
-/// Review of part two round 2, Vesper M1 (ruling 4 row 1): a working-tree read lists the whole
-/// index with C2.8's `git ls-files --stage`, whose output budget is 64 MiB. Gitlinks on long paths
-/// whose listing is about 5 % over the budget are refused with the budget's words; as many as make
-/// it about 7 % under are answered (with no file: each gitlink's empty directory is checked out).
-/// 0.11.1 and part one answered both. Every path is at most 1,000 bytes (macOS allows 1,024); the
-/// member passes on Linux, and macOS is shown only by a run there (register KI-251: the first
-/// fixture's paths of about 3,900 bytes were refused on macOS).
+/// Lane STREAM (KI-045), which changes the outcome pinned by review of part two round 2, Vesper
+/// M1 (ruling 4 row 1): a working-tree read lists the whole index with C2.8's `git ls-files
+/// --stage`, now read as a stream that keeps the gitlinks only. Gitlinks on long paths whose
+/// listing is about 5 % over 64 MiB were refused with "Git output exceeds the 67108864-byte
+/// budget" (old outcome, at `b2f5f051`); they are answered now (new outcome), as 0.11.1 and part
+/// one answered them, and as many as make it about 7 % under are answered as before (with no file:
+/// each gitlink's empty directory is checked out). Every path is at most 1,000 bytes (macOS allows
+/// 1,024); the member passes on Linux, and macOS is shown only by a run there (register KI-251:
+/// the first fixture's paths of about 3,900 bytes were refused on macOS).
 #[test]
-fn a_working_tree_index_listing_over_64_mib_is_refused() {
-    let (under, listed) = many_gitlinks("listing-under", 930);
-    assert!(listed < LISTING_BUDGET, "{listed}");
-    let engine = allowing(&[&under.0]);
-    let answer = call(
-        &engine,
-        &json!({"repo": under.0, "selection": "working_tree"}),
-    )
-    .unwrap_or_else(|e| panic!("the under-budget listing was refused: {}", e.message));
-    assert_eq!(
-        answer["files"],
-        json!([]),
-        "the under-budget listing was answered with changes"
-    );
-    drop(under);
-    let (over, listed) = many_gitlinks("listing-over", 1050);
-    assert!(listed > LISTING_BUDGET, "{listed}");
-    let engine = allowing(&[&over.0]);
-    let refused = call(
-        &engine,
-        &json!({"repo": over.0, "selection": "working_tree"}),
-    )
-    .err()
-    .unwrap_or_else(|| panic!("the over-budget listing was answered"));
-    assert!(
-        refused
-            .message
-            .contains("Git output exceeds the 67108864-byte budget"),
-        "the over-budget listing was refused for another reason: {}",
-        refused.message
-    );
+fn a_working_tree_index_listing_over_64_mib_is_answered() {
+    for (name, permille) in [("listing-under", 930), ("listing-over", 1050)] {
+        let (r, listed) = many_gitlinks(name, permille);
+        assert_eq!(
+            listed > LISTING_BUDGET,
+            permille > 1000,
+            "{name}: {listed} bytes listed"
+        );
+        let engine = allowing(&[&r.0]);
+        let answer = call(&engine, &json!({"repo": r.0, "selection": "working_tree"}))
+            .unwrap_or_else(|e| panic!("{name}: the listing was refused: {}", e.message));
+        assert_eq!(answer["files"], json!([]), "{name}: answered with changes");
+    }
 }
 
 /// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2), narrowed by C2.8b (KI-042):
@@ -3502,7 +3486,7 @@ fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
     };
     mode(0o000);
     let sentence = format!(
-        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
+        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, more than 64 MiB of the index's directory names, an index listing this server does not read, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
         r.0.display()
     );
     let checked =
