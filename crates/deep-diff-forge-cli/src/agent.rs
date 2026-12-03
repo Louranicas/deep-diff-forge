@@ -15,13 +15,14 @@ const DOCTOR_USAGE: &str = "deep-diff-forge agent doctor [--gate [--judge PATH] 
 /// `agent setup`, `agent doctor`, `agent check`, `agent verify-branch`, `agent policy-accept` or
 /// `agent hook`.
 pub(crate) fn run(args: &[String]) {
+    let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
-        Some("setup") => setup(&args[1..]),
-        Some("doctor") => doctor(&args[1..]),
-        Some("check") => crate::agent_check::run(&args[1..]),
-        Some("verify-branch") => crate::ledger::verify_branch(&args[1..]),
-        Some("policy-accept") => crate::policy_accept::run(&args[1..]),
-        Some("hook") => crate::hook_run::run(&args[1..]),
+        Some("setup") => setup(rest),
+        Some("doctor") => doctor(rest),
+        Some("check") => crate::agent_check::run(rest),
+        Some("verify-branch") => crate::ledger::verify_branch(rest),
+        Some("policy-accept") => crate::policy_accept::run(rest),
+        Some("hook") => crate::hook_run::run(rest),
         _ => {
             eprintln!("usage: {SETUP_USAGE}");
             eprintln!("       {DOCTOR_USAGE}");
@@ -369,7 +370,10 @@ fn checks() -> Vec<Check> {
     checks.push(Check {
         name: "review_parity",
         ok: review_parity_ok(&expected, &cli, &daemon, &via_mcp),
-        detail: format!("CLI, daemon and MCP review.v0 for {}", &expected[..16]),
+        detail: format!(
+            "CLI, daemon and MCP review.v0 for {}",
+            crate::hook::short_id(&expected, 16)
+        ),
     });
 
     let cli_rank = review.as_ref().map_or(String::new(), |review| {
@@ -464,12 +468,15 @@ fn doctor(args: &[String]) {
             json!({"schema": "deep-diff-forge.agent-doctor.v0", "tool": {"name": "deep-diff-forge", "version": env!("CARGO_PKG_VERSION")}, "ok": ok, "checks": list})
         );
     } else {
+        // A second guard: a detail's names are shown quoted and escaped where they are written
+        // (`hook_run::shown`); whatever else a detail holds (Git's or a file's words) reaches the
+        // terminal with no control character, the tab included (V-H1 of lane ESC's review).
         for c in &checks {
             emitln!(
                 "{}  {:<22} {}",
                 if c.ok { "ok  " } else { "FAIL" },
                 c.name,
-                c.detail
+                display_safe(&c.detail).replace('\t', "\\x09")
             );
         }
     }

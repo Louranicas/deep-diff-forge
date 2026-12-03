@@ -256,6 +256,7 @@ pub fn assess(
             &mut reasons,
         );
     }
+    check_images(executions, &mut reasons);
     let families = check_lineage(manifest, &mut reasons);
     // A later retraction does not erase an earlier blocking observation. A fix/new
     // decision requires a fresh run; the journal must retain the dissent.
@@ -280,6 +281,20 @@ pub fn assess(
         provider_families: families.into_iter().collect(),
         decision_owner: "human".into(),
     })
+}
+/// One run, one gate image (KI-088): `run_gate` refuses a changed image before its slot; a run
+/// whose receipts still name two (an earlier controller wrote them) is held, not graded.
+fn check_images(executions: &[Execution], reasons: &mut Vec<String>) {
+    let images: BTreeSet<_> = executions
+        .iter()
+        .filter_map(|e| e.image_id.as_deref())
+        .collect();
+    if images.len() > 1 {
+        reasons.push(format!(
+            "gate receipts name more than one image ID ({}); every gate of one run uses one image",
+            images.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
 }
 fn check_lineage(manifest: &Manifest, reasons: &mut Vec<String>) -> BTreeSet<String> {
     let families: BTreeSet<_> = manifest

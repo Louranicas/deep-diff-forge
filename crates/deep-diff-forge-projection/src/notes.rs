@@ -86,6 +86,7 @@ pub fn side_shown(text: &str, width: usize) -> String {
 
 /// The width of a file's line-number fields: at least 4, and wide enough for its largest line
 /// number, so a hunk that crosses 9999 keeps every row's columns where they were.
+#[must_use]
 pub fn gutter_width(file: &ReviewFile) -> usize {
     file.patch_twin
         .hunks
