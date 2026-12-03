@@ -1049,7 +1049,9 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
         ),
         StoreRefusal::NoRoom { free, needed } => format!(
             "has {free} bytes left of its 64 MiB size budget and this receipt needs \
-             {needed}{nothing}. {to_write}"
+             {needed}{nothing}. Deep-Diff-Forge never trims it: to record more, the store needs \
+             room for the record; remove lines from it (complete receipts, or blank lines), or \
+             move the file aside to start an empty store."
         ),
         StoreRefusal::LastLineFull => format!(
             "ends in a line without a final newline that is at the 1 MiB per-record budget: the \
@@ -1062,7 +1064,9 @@ fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &st
         ),
         StoreRefusal::BytesOver => format!(
             "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
-             earlier at once could write past it){nothing}. {to_read}"
+             earlier at once could write past it){nothing}. Deep-Diff-Forge never trims it: \
+             remove lines from it (complete receipts, or blank lines) until it is within 64 MiB, \
+             or move the file aside to start an empty store."
         ),
         StoreRefusal::LineOver => format!(
             "holds a line longer than the 1 MiB per-record budget and cannot be read{nothing}. \

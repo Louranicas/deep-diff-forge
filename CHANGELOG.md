@@ -764,14 +764,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     than 100000 receipts and room for the record; remove complete receipts from it, or move the
     file aside to start an empty store." where 0.11.1 wrote and exited 0.
   - `learn record` with too few bytes left: "… has N bytes left of its 64 MiB size budget and this
-    receipt needs M; nothing was recorded." and the same remedy, where 0.11.1 said "io error:
-    receipt store exceeds the on-disk size budget". A last line without its newline at 1 MiB:
+    receipt needs M; nothing was recorded. Deep-Diff-Forge never trims it: to record more, the
+    store needs room for the record; remove lines from it (complete receipts, or blank lines), or
+    move the file aside to start an empty store.", where 0.11.1 said "io error: receipt store
+    exceeds the on-disk size budget". A last line without its newline at 1 MiB:
     "… ends in a line without a final newline that is at the 1 MiB per-record budget …".
   - On a store over the record budget or over 64 MiB (one 0.11.1 could write), `learn status` and
     `learn record` exit 3 with "the learning store "PATH" holds more than 100000 receipts, its
     record budget, and cannot be read …" or "… is larger than its 64 MiB size budget and cannot be
     read …" and "remove complete receipts until the store is within its budgets (100000 receipts,
-    64 MiB), or move the file aside to start an empty store", where 0.11.1 said "io error: receipt
+    64 MiB), or move the file aside to start an empty store" (over 64 MiB: "remove lines from it
+    (complete receipts, or blank lines) until it is within 64 MiB, or move the file aside"), where 0.11.1 said "io error: receipt
     store exceeds the record-count budget" or "… the on-disk size budget" and its `learn record`
     appended to the first. Both commands name the same first cause where a store crosses two
     budgets.

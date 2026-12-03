@@ -268,7 +268,18 @@ const TO_READ: &str = "Deep-Diff-Forge never trims it: remove complete receipts 
                        is within its budgets (100000 receipts, 64 MiB), or move the file aside to \
                        start an empty store.\n";
 
-/// What `learn record` tells a user whose store has no room for a record.
+/// What a user is told whose store is over its size budget (review 2 of lane LEARN, row 3:
+/// blank lines take room too, so removing complete receipts alone may not free it).
+const TO_FREE_READ: &str = "Deep-Diff-Forge never trims it: remove lines from it (complete \
+                            receipts, or blank lines) until it is within 64 MiB, or move the file \
+                            aside to start an empty store.\n";
+
+/// What `learn record` tells a user whose store has no room for this record.
+const TO_FREE_WRITE: &str = "Deep-Diff-Forge never trims it: to record more, the store needs room \
+                             for the record; remove lines from it (complete receipts, or blank \
+                             lines), or move the file aside to start an empty store.\n";
+
+/// What `learn record` tells a user whose store holds its record budget.
 const TO_WRITE: &str = "Deep-Diff-Forge never trims it: to record more, the store needs fewer \
                         than 100000 receipts and room for the record; remove complete receipts \
                         from it, or move the file aside to start an empty store.\n";
@@ -444,8 +455,8 @@ fn every_budget_refusal_names_the_file_the_cause_and_the_remedy() {
         (
             0,
             MIB64 + 1,
-            Some(format!("{larger}. {TO_READ}")),
-            format!("{larger}; nothing was recorded. {TO_READ}"),
+            Some(format!("{larger}. {TO_FREE_READ}")),
+            format!("{larger}; nothing was recorded. {TO_FREE_READ}"),
         ),
         (
             BUDGET + 1,
@@ -468,7 +479,7 @@ fn every_budget_refusal_names_the_file_the_cause_and_the_remedy() {
             None,
             format!(
                 "strategy.jsonl\" has 10 bytes left of its 64 MiB size budget and this receipt needs \
-                 {line}; nothing was recorded. {TO_WRITE}"
+                 {line}; nothing was recorded. {TO_FREE_WRITE}"
             ),
         ),
     ];
