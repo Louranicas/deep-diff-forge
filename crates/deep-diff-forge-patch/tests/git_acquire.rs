@@ -3061,3 +3061,126 @@ fn a_fifo_already_present_is_absent_and_an_unsearchable_untracked_directory_refu
         assert!(matches!(answer, Ok(Ok(_))), "private, {remedy}: {answer:?}");
     }
 }
+
+/// A FIFO at `path` with a writer that writes `marker` to every reader that opens it and records
+/// that one did (lane MAC2). Bounded: dropping it stops the writer, opening the FIFO itself (read
+/// and write) to release a writer that waits for a reader.
+struct Feeder {
+    path: PathBuf,
+    opened: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Feeder {
+    fn start(path: &Path, marker: &str) -> Self {
+        fifo(path);
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (at, seen, end, said) = (
+            path.to_path_buf(),
+            opened.clone(),
+            stop.clone(),
+            format!("{marker}\n"),
+        );
+        let thread = std::thread::spawn(move || {
+            use std::io::Write as _;
+            while !end.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(mut fifo) = std::fs::OpenOptions::new().write(true).open(&at) {
+                    if end.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = fifo.write_all(said.as_bytes());
+                }
+            }
+        });
+        Self {
+            path: path.to_path_buf(),
+            opened,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stop the writer; whether a reader opened the FIFO.
+    fn finish(mut self) -> bool {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let release = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        drop(release);
+        self.opened.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Lane MAC2 of 0.11.2 (KI-343, HIGH on macOS, found by reading before any release): with
+/// untracked files, an untracked directory `D` whose `.git` is a link `f/..` (`f` a regular file
+/// in `D`) beside `D/HEAD` naming a ref and `D/objects`, `D/refs` directories, and below it
+/// `D/E/.git` naming a repository outside the roots whose `HEAD` is a FIFO with a writer. macOS's
+/// `realpath(3)` took `f/..` by its text and named `D`, which the walk took for a repository Git
+/// reads and did not enter; Git, whose `stat` of `D/.git` through the kernel fails (ENOTDIR),
+/// entered `D` and read the outside `HEAD` below it. Now the look takes a `.git` only where the
+/// system's reading and its own walk agree, so the read is refused (`Nested`) on every system (on
+/// Linux it was already, by ENOTDIR), and the outside FIFO is not opened. The sibling: `D/.git ->
+/// f/../gitfile`, the file naming a Git directory inside the roots.
+#[test]
+fn a_nested_git_link_through_a_file_and_dotdot_is_refused_and_nothing_outside_is_opened() {
+    let scratch = Scratch::new("mac2-ki343");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(true)
+    };
+    let mut m = Mismatches::default();
+    for (n, link) in ["f/..", "f/../gitfile"].into_iter().enumerate() {
+        let top = base.join(format!("m{n}"));
+        let r = c210_repo(&top, &["t"]);
+        let outside = outside_repository(&top, false);
+        std::fs::remove_file(outside.join("HEAD")).unwrap();
+        let feeder = Feeder::start(&outside.join("HEAD"), "MAC2_KI343_OUTSIDE_HEAD");
+        let d = r.join("D");
+        for git in [d.clone(), d.join("G")] {
+            std::fs::create_dir_all(git.join("objects")).unwrap();
+            std::fs::create_dir_all(git.join("refs")).unwrap();
+            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+        std::fs::write(d.join("f"), "x\n").unwrap();
+        std::fs::write(d.join("gitfile"), "gitdir: G\n").unwrap();
+        std::os::unix::fs::symlink(link, d.join(".git")).unwrap();
+        std::fs::create_dir_all(d.join("E")).unwrap();
+        std::fs::write(d.join("E/.git"), format!("gitdir: {}\n", outside.display())).unwrap();
+        let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
+        let opened = feeder.finish();
+        m.check(
+            link,
+            matches!(answer, Ok(Err(Indirection::Nested))),
+            "Nested",
+            || {
+                format!(
+                    "{:?}",
+                    answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+                )
+            },
+        );
+        m.check(
+            &format!("{link}, the outside FIFO"),
+            !opened,
+            "not opened",
+            || "opened".to_owned(),
+        );
+        m.check(
+            &format!("{link}, time"),
+            took < std::time::Duration::from_secs(4),
+            "under 4 s",
+            || format!("{took:?}"),
+        );
+    }
+    m.finish(
+        "a_nested_git_link_through_a_file_and_dotdot_is_refused_and_nothing_outside_is_opened",
+    );
+}
