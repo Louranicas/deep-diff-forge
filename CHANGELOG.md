@@ -644,7 +644,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   2), `protocol: 2.0` as 2; `max_bytes` written `1e3`, `2.0`, `0.0` or `-0.0` is refused as
   outside the range (`max_bytes 1000 is outside 1024..=16777216`; 0.11.1: "must be a
   non-negative integer"); a number past 2^53 written as a float is the number the JSON reader
-  makes of it, not exact (`9007199254740993.0` is read as 9007199254740994). `review.change` judges `view` before it runs Git. `engine.initialize`'s `protocol: null` stays
+  makes of it, not exact (`9007199254740993.0` is read as 9007199254740994). `review.change`
+  judges `view` (a string outside `outline`, `hunks`, `review`, `rank`, or any value that is not
+  a string) before it runs Git or looks at the repository: an invalid `view` with an invalid
+  repository or range now gets the view's refusal (0.11.1: the repository's or Git's).
+  `engine.initialize`'s `protocol: null` stays
   refused: it names no protocol, and is not read as the newest. **Reported differently:** a `max_bytes` that is a
   whole number below zero or from 2^64 up is refused as outside the range, `max_bytes -1 is
   outside 1024..=16777216`, as every other out-of-range one is (0.11.1: "must be a non-negative

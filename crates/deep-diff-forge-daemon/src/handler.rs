@@ -994,16 +994,30 @@ fn review_change_within(
     least: usize,
 ) -> Result<Value, RpcError> {
     // Absent (or `null`) is the outline; a value that is not a string is refused, never read as
-    // the outline (register KI-283), and before Git is run (round 2, VIEWS-CL-8).
+    // the outline (register KI-283); and any `view` outside the four names, a string or not, is
+    // refused before Git is run or the repository is looked at (round 2, VIEWS-CL-8; closing 2,
+    // VIEWS-CL-9: a string name was judged after the acquisition).
+    // The first refusals keep their released order (the 0.10.0 transcript holds a server with no
+    // roots asked for `view: "map"`): a missing `repo`, then a server that reads no repositories.
+    str_param(params, "repo")?;
+    if allowed.is_empty() {
+        return Err(no_repositories());
+    }
+    let refused = |shown: &str| {
+        RpcError::invalid_params(format!(
+            "view must be outline, hunks, review or rank, not {}",
+            deep_diff_forge_core::display_safe_bounded(shown, ECHO_BYTES)
+        ))
+    };
     let view = match optional_param(params, "view") {
         None => "outline",
-        Some(Value::String(view)) => view.as_str(),
-        Some(other) => {
-            return Err(RpcError::invalid_params(format!(
-                "view must be outline, hunks, review or rank, not {}",
-                deep_diff_forge_core::display_safe_bounded(&other.to_string(), ECHO_BYTES)
-            )));
+        Some(Value::String(view))
+            if matches!(view.as_str(), "outline" | "hunks" | "review" | "rank") =>
+        {
+            view.as_str()
         }
+        Some(Value::String(other)) => return Err(refused(other)),
+        Some(other) => return Err(refused(&other.to_string())),
     };
     let (review, acquisition) = acquire_change(params, allowed, wording)?;
     let page = || page_param(params, least);
@@ -1021,13 +1035,7 @@ fn review_change_within(
         "hunks" => crate::views::hunks_within(&review, &selection_param(params)?, &page()?, bounds)
             .map_err(|e| view_error(&e))?,
         "review" => review_document(&review)?,
-        "rank" => rank_document(&review),
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "view must be outline, hunks, review or rank, not {}",
-                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
-            )));
-        }
+        _ => rank_document(&review),
     };
     answer["acquisition"] = acquisition;
     if paged {
@@ -1052,6 +1060,11 @@ pub fn change_review(
     acquire_change(params, allowed, Wording::WithoutInput)
 }
 
+/// The refusal of `review.change` on a server started with no `--allow-repo` root.
+fn no_repositories() -> RpcError {
+    RpcError::invalid_params("this server reads no repositories; start it with --allow-repo <path>")
+}
+
 /// [`change_review`] with the parse failure worded as `wording` says.
 fn acquire_change(
     params: &Value,
@@ -1061,9 +1074,7 @@ fn acquire_change(
     use deep_diff_forge_patch::GitSelection;
     let repo = std::path::PathBuf::from(str_param(params, "repo")?);
     if allowed.is_empty() {
-        return Err(RpcError::invalid_params(
-            "this server reads no repositories; start it with --allow-repo <path>",
-        ));
+        return Err(no_repositories());
     }
     // A repo that does not resolve to a path under a root gets one answer whatever the cause, and
     // it names only the path as the client sent it: the errno and the resolved path told a client
@@ -2897,15 +2908,19 @@ mod tests {
         }
     }
 
-    /// Round 2 (VIEWS-CL-8): a `view` that is not a string is refused before Git is run: with a
-    /// repository no root allows (whose read is refused), the `view` refusal comes first; a
-    /// string `view` gets the repository's refusal.
+    /// Round 2 (VIEWS-CL-8) and closing 2 (VIEWS-CL-9): a `view` outside the four names, a
+    /// string or not, is refused before Git is run: with a repository no root allows, and with an
+    /// allowed repository whose range Git cannot resolve, the `view` refusal comes first; one of
+    /// the four names gets the repository's or Git's refusal.
     #[test]
     fn a_view_is_judged_before_the_repository_is_read() {
         use crate::protocol::INVALID_PARAMS;
+        // A server with roots, asked for a path none of them holds.
+        let (_roots, root) = repository("view-roots", &[], true);
+        let some = [root];
         let change = |view: Value| {
             let params = json!({"repo": "no-such-repo", "selection": "staged", "view": view});
-            review_change(&params, &[], Wording::Released).map_err(|e| (e.code, e.message))
+            review_change(&params, &some, Wording::Released).map_err(|e| (e.code, e.message))
         };
         assert_eq!(
             change(json!(5)),
@@ -2916,6 +2931,37 @@ mod tests {
         );
         let refused = change(json!("outline")).unwrap_err();
         assert!(!refused.1.starts_with("view must be"), "{}", refused.1);
+        // Closing 2 (VIEWS-CL-9): a string outside the four names too, on a path no root allows
+        // and on an allowed repository whose range Git cannot resolve.
+        for name in ["bogus", "diagnostics"] {
+            assert_eq!(
+                change(json!(name)),
+                Err((
+                    INVALID_PARAMS,
+                    format!("view must be outline, hunks, review or rank, not {name}")
+                )),
+                "{name}"
+            );
+        }
+        let (_repo, root) = repository(
+            "view-before-git",
+            &[("a.rs", "fn a() {}\n".to_owned())],
+            false,
+        );
+        let roots = [root.clone()];
+        let ranged = |view: &str| {
+            let params = json!({"repo": root.to_str().unwrap(), "selection": "range", "range": "nosuchref..HEAD", "view": view});
+            review_change(&params, &roots, Wording::Released).map_err(|e| (e.code, e.message))
+        };
+        assert_eq!(
+            ranged("bogus"),
+            Err((
+                INVALID_PARAMS,
+                "view must be outline, hunks, review or rank, not bogus".to_owned()
+            ))
+        );
+        let git = ranged("outline").unwrap_err();
+        assert!(!git.1.starts_with("view must be"), "{}", git.1);
     }
 
     /// Round 2 (VIEWS-CL-5): a whole number written as a float is the integer it names:
