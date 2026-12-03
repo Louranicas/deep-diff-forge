@@ -1492,8 +1492,14 @@ pub enum Indirection {
     NestedUnlooked,
 }
 
-/// The most entries [`look_inside`] looks at; a repository with more is refused.
-pub const LOOK_ENTRIES: usize = 250_000;
+/// The most entries [`look_inside`] looks at; a repository with more is refused. 1,000,000 since
+/// lane STREAM of 0.11.2 (register KI-035; 250,000 before, about 187,900 Git LFS objects in a
+/// packed repository): measured on a real Git LFS store of 935,000 objects pinned at the bound, a
+/// staged read answered at 1,000,000 entries in 0.88 to 0.91 s and refused at 1,000,001 in 0.67 to
+/// 0.73 s, the server holding 7 MB at most (one exclusive turn, warm cache). Every entry is still
+/// looked at: nothing under the Git directory is passed by name (ruling R2-1: an ordinary LFS
+/// user's own filter reads and writes `.git/lfs` during working-tree reads).
+pub const LOOK_ENTRIES: usize = 1_000_000;
 /// The deepest directory under a Git directory that [`look_inside`] goes into; a deeper one
 /// refuses the repository.
 pub const LOOK_DEPTH: usize = 24;
@@ -3523,6 +3529,27 @@ mod runner_tests {
 
     fn ample() -> std::time::Instant {
         deadline_after(std::time::Duration::from_secs(60))
+    }
+
+    /// Lane STREAM, row 2 (KI-035, ruling R2-3): the walk's bound is 1,000,000 entries, and the
+    /// look refuses at the entry after its bound, never before: pinned at the unit the constant
+    /// feeds (`look_inside` passes `LOOK_ENTRIES` to `look_within`; the real store at 1,000,000
+    /// and 1,000,001 entries is in the lane's measurement, `logs/meas1m-excl.log`).
+    #[test]
+    fn the_walk_refuses_at_the_entry_after_its_bound() {
+        assert_eq!(LOOK_ENTRIES, 1_000_000, "the walk's bound");
+        let (_dir, dirs) = layout("edge");
+        // HEAD, objects, objects/ab, refs, refs/heads, refs/heads/main
+        assert_eq!(
+            look_within(&dirs, ample(), 6, LOOK_DEPTH),
+            Ok(()),
+            "at the bound"
+        );
+        assert_eq!(
+            look_within(&dirs, ample(), 5, LOOK_DEPTH),
+            Err(Indirection::Unlooked),
+            "past the bound"
+        );
     }
 
     /// Lane C2.10 (KI-297): the look on the way refuses as not looked at past its deadline, and

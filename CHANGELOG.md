@@ -8,6 +8,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Fixed
 
+- **The look at a repository's Git directory takes up to 1,000,000 entries** (lane STREAM,
+  register KI-035; 250,000 in the earlier commits of this release). A look past 1,000,000 entries (250,000 before lane STREAM) or 24 levels refuses too ("the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"). Every entry under the Git directory counts, a Git LFS object store under `.git/lfs` among them (measured with git-lfs 3.8.1: one entry per object and at most 65,792 fan-out directories): about 934,000 LFS objects in a packed repository (935,000 were 1,000,839 entries), about 467,000 while a large commit's objects are still loose (computed from those counts), and right after a 190,000-file `git add`, before any gc, `objects/` alone held 190,457 entries. `git gc` (a 5,000-file `git add` at the bound: 1,001,255 entries refused, 995,999 after it, answered) and, for LFS, `git lfs prune` (LFS objects of a commit ten days old replaced in a newer one: 1,001,009 entries refused, 997,019 after it, answered) bring a repository back under the bound. The look at 1,000,000 entries took 0.88 to 0.91 s of a staged read and held 7 MB (one exclusive turn, warm cache). **Changed
+  behaviour:** answered again where the earlier commits of this release refused (a Git directory of
+  250,001 to 1,000,000 entries; 0.11.1 had no such look).
+
 - **A working-tree `review_change` reads the index as a stream** (lane STREAM, register KI-045 and
   KI-340). The look at the submodules before a working-tree read read the whole `git ls-files
   --stage` listing into memory under a 64 MiB budget, and refused a larger index ("Git output
@@ -273,7 +278,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `lstat`, following no link, and refuses a symbolic link, a FIFO or a device anywhere under the
   Git directory and the common directory, a `.git` that is a link, and a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"), each with one sentence that names only the path as sent;
   the look comes before the alternates test, so the sentence does not depend on a file outside
-  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries, 24 levels or the time limit
+  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 1,000,000 entries (250,000 until lane STREAM), 24 levels or the time limit
   refuses too (the deadline is checked on entry, every 1,024 entries and before the answer: the
   look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers the repository's own Git directories in every selection (it opens and lists
   the directories under them, an absorbed submodule's among them) and, before a working-tree
@@ -284,7 +289,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   every link leads under the root; so is one whose Git directory contains a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"); a
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
   (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
-  private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS
+  private tool directory included); more than 1,000,000 entries (250,000 until lane STREAM) or nesting past 24 levels (an LFS
   object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory), also an absorbed submodule's `hooks` under `.git/modules`: refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
   hard link, a path replaced after the look, files the repository's configuration names outside
   the roots, and layouts the look does not enumerate.
