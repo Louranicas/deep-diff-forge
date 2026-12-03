@@ -2391,10 +2391,13 @@ fn refusal_differs(sup: &Path) -> Option<String> {
 
 /// The shortest spelling macOS refuses to resolve: its `PATH_MAX` is 1,024 bytes with the final
 /// NUL, and its `realpath(3)`, which this server resolves a submodule's `.git` file and `commondir`
-/// by, refuses a path of 1,024 bytes or more (lane C2.8m, KI-323: measured on the CI's macOS job,
-/// run 46953212791, where each member below whose spelling is that long was refused). Git checks a
-/// `.git` file's spelling with `/HEAD` appended by `lstat` (`is_git_directory`), which fails there
-/// too; it resolves a `commondir` one component at a time (`strbuf_realpath`) and can read it.
+/// by, refuses a path of 1,024 bytes or more (lane C2.8m, KI-323: run 46953212791 on the CI's macOS
+/// job showed the first such refusals, each test stopping at its first mismatch; run 46997799196
+/// showed every enabled member below whose spelling is that long refused). The members sample
+/// lengths near 4 KiB; the exact 1,023/1,024 boundary is not measured. Git checks a `.git` file's
+/// spelling with `/HEAD` appended by `lstat` (`is_git_directory`), which fails there too, and does
+/// not resolve its target; it can resolve a long `commondir` spelling when the resolved path it
+/// builds one component at a time (`strbuf_realpath`) stays within the system's limit.
 const MACOS_SPELLING_REFUSED: usize = 1024;
 
 /// The mismatches of one of C2.8b's four tests, `member: expected …, got …`, reported together at

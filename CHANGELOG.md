@@ -287,11 +287,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   a name that resolves to nothing or to a regular file; a file over 1 MiB (Git reads a `commondir`
   of any length); for every other file this server reads, a name joined to 4,096 bytes or more (this server's
   own bound); on macOS, which resolves no path of 1,024 bytes or more, a name joined to that
-  length (Git reads such a `commondir`, one component at a time, and nothing of such a `.git`
-  file; since C2.8m); a name with a `..` after a component that is not a directory, which Git
-  resolves component by component (a regular file followed by `..`; since C2.8m refused on every
-  system by this server's own walk, which the system's `realpath(3)` must agree with: macOS's took
-  such a `..` by its text and the name was answered there); a `.git` that is a FIFO or a socket; a FIFO or an
+  length (already observed before C2.8m on the macOS CI image: C2.8b's own check, by the system's
+  path limit; Git can resolve a long `commondir` spelling when the resolved path it builds stays
+  within the system's limit, and does not resolve the target of such a `.git` file); a name with a
+  `..` after a component that is not a directory, which Git resolves component by component (a
+  regular file followed by `..`; since C2.8m refused on every system by this server's own walk,
+  which the system's `realpath(3)` must agree with: macOS's took such a `..` by its text, and the
+  name was answered there before C2.8m, measured on the macOS CI job; 0.11.1's answers on macOS
+  are inferred, not run); a `.git` that is a FIFO or a socket; a FIFO or an
   unreadable directory above the gitlink (before C2.8b also a name ending in white space, ASCII or
   Unicode, or not UTF-8, a final `\r`, more than one final line end, a file over 4,096 bytes); and,
   concurrently, a `.git` file or `commondir` whose length changes between the look and the read
@@ -713,7 +716,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `the_base_answers_are_kept_for_a_git_file_or_commondir_of_at_most_4096_bytes`). Still refused:
   a NUL in the path (Git's path ends there), a file over 1 MiB, for every other file this server
   reads, a name joined to 4,096 bytes or more (this server's own bound: Git can resolve such a
-  `commondir`), on macOS a name joined to 1,024 bytes or more (since C2.8m), a
+  `commondir`), on macOS a name joined to 1,024 bytes or more (the system's path limit; observed
+  before C2.8m on the macOS CI image), a
   name with a `..` after a component that is not a directory, which Git resolves component by
   component (a regular file followed by `..`; on every system since C2.8m), an empty path, and a `.git` that is a link to a `.git` file: Git 2.56.1 reads HEAD
   relative to the link's directory and the configuration and object store relative to the

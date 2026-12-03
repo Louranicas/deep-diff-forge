@@ -1140,7 +1140,19 @@ fn named_dir(base: &Path, file: &Path, prefix: &[u8]) -> Option<PathBuf> {
 /// the walk resolves, an answer no longer rests on how a system's `realpath(3)` treats `..` after
 /// a link: the two must agree.
 fn canonical_dir(path: &Path) -> Option<PathBuf> {
-    agreed_dir(path, |path: &Path| std::fs::canonicalize(path))
+    agreed_dir(path, system_reading)
+}
+
+/// The system's reading of `path` that [`canonical_dir`] takes: `std::fs::canonicalize`. In this
+/// module's unit tests a reading they give stands in for it, so that a Linux test can show that
+/// `canonical_dir` itself goes through the agreement (the closing of C2.8m, row 4: a
+/// `canonical_dir` that called `canonicalize` past [`agreed_dir`] passed every Linux test).
+fn system_reading(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(all(test, unix))]
+    if let Some(given) = runner_tests::GIVEN_READING.with(|given| given.borrow().clone()) {
+        return Ok(given);
+    }
+    std::fs::canonicalize(path)
 }
 
 /// [`canonical_dir`] with the system's reading `system` given: the unit tests give one that
@@ -1154,7 +1166,9 @@ fn agreed_dir(path: &Path, system: impl Fn(&Path) -> std::io::Result<PathBuf>) -
 /// The most symbolic links [`resolved_as_git_reads`] follows for one path: glibc's `realpath(3)`
 /// bound (40 followed, a 41st refused; measured with glibc 2.44, lane C2.8m), so that the walk
 /// refuses no chain Linux resolved before. Git 2.56.1 follows at most 33 (`MAXSYMLINKS` 32,
-/// `abspath.c`).
+/// `abspath.c`): for a chain of 34 to 40 links the walk and the system agree and Git refuses
+/// ("More than 32 nested symlinks"), so the read ends in Git's error and nothing is answered
+/// (measured by the review of C2.8m: code 3, no result).
 const LINKS_MOST: usize = 40;
 
 /// `path` (absolute) resolved by this server's own walk, in the order Git 2.56.1 resolves a Git
@@ -2231,6 +2245,47 @@ mod runner_tests {
             resolved_as_git_reads(Path::new("in/cd")),
             None,
             "a relative path"
+        );
+    }
+
+    thread_local! {
+        /// The reading [`system_reading`] gives in this thread instead of the system's, when set.
+        pub(super) static GIVEN_READING: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The closing of lane C2.8m, row 4: [`canonical_dir`] itself goes through the agreement.
+    /// Given a system reading that takes `lnk/..` by its text, it names no directory; given the
+    /// reading the walk gives, it names that one. (The same on every system: the reading is
+    /// given, not the system's.)
+    #[test]
+    fn canonical_dir_names_a_directory_only_through_the_agreement() {
+        let dir = Scratch::new("walk-through");
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        std::fs::create_dir_all(d.join("t/x")).unwrap();
+        std::os::unix::fs::symlink(d.join("t/x"), d.join("in/lnk")).unwrap();
+        let path = d.join("in/lnk/..");
+        let given = |reading: &Path| {
+            GIVEN_READING.with(|given| *given.borrow_mut() = Some(reading.to_path_buf()));
+            let named = canonical_dir(&path);
+            GIVEN_READING.with(|given| *given.borrow_mut() = None);
+            named
+        };
+        assert_eq!(
+            given(&d.join("in")),
+            None,
+            "a reading of in/lnk/.. by its text was taken by canonical_dir"
+        );
+        assert_eq!(
+            given(&d.join("t")),
+            Some(d.join("t")),
+            "(control) the agreeing reading"
+        );
+        assert_eq!(
+            canonical_dir(&path),
+            Some(d.join("t")),
+            "(control) the system's own reading, nothing given"
         );
     }
 

@@ -11520,7 +11520,7 @@ fn a_directory_that_is_gone_is_in_the_tree_it_was_in() {
 /// | that file marked skip-worktree as well | "could not be looked at", stands | stands |
 ///
 /// Lane C2.8m (KI-330): the clean filter's row in two states of the index entry, each fixed by
-/// the file's time: smudged (the file not older than the index), the tree named as one with
+/// the file's time: racy (the file not older than the index), the tree named as one with
 /// changes; clean by its size and time, the tree named on the counting line by the judge's
 /// reading, "(a failure stands there)". The failure stands in both. The test had reached the
 /// first by speed alone, and the macOS CI runner the second.
@@ -11595,13 +11595,14 @@ fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() 
     std::fs::write(root.join(".git/info/attributes"), "a.rs filter=scrub\n").unwrap();
     key();
     // (lane C2.8m, KI-330: what the stop's `git status`, which runs no filter, shows here
-    // depends on the index entry's time, not on the system. Git smudges an entry whose file
-    // is not older than the index it writes (its size set to 0): then that `git status` reads
-    // the file and shows the change. An entry written when the file is older is clean by its
-    // size and time: then it shows nothing, and the tree is named by the judge's own reading.
+    // depends on the index entry's time, not on the system. Git compares the contents of an
+    // entry whose file is not older than the index (a racy entry); a filterless reader then
+    // sees the change. An entry whose file is older is taken as clean by its size and time:
+    // then it shows nothing, and the tree is named by the judge's own reading.
     // Measured with Git 2.56.1. The test made the first state by speed alone: the CI's slower
     // macOS runner let a second pass and got the second state. Each row now fixes the file's
-    // time: an hour ahead, so that every index write smudges the entry; ten seconds back.)
+    // time: an hour ahead, so that the entry stays racy at every index write; ten seconds
+    // back.)
     let file_time = |seconds_ahead: i64| {
         let now = std::time::SystemTime::now();
         let offset = std::time::Duration::from_secs(seconds_ahead.unsigned_abs());
@@ -11631,12 +11632,12 @@ fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() 
             "{}\" of this project has changes that are not committed",
             named.display()
         )) && outside.contains("A failure there has blocked a stop of this session and stands"),
-        "a clean filter, the entry smudged: the tree whose change the repository's filter hides from plain `git status` was not named with its failure: {outside}"
+        "a clean filter, the entry racy: the tree whose change the repository's filter hides from plain `git status` was not named with its failure: {outside}"
     );
     let inside = allowed(&stop_from(&linked, "s", &script)).to_owned();
     assert!(
         inside.starts_with("deep-diff-forge: FAIL STANDS. "),
-        "a clean filter, the entry smudged: {inside}"
+        "a clean filter, the entry racy: {inside}"
     );
     // the same change, the entry clean by its size and time: the stop's `git status` shows
     // nothing, and the tree is named on the counting line by the judge's reading, its failure
