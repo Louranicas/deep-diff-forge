@@ -807,8 +807,8 @@ impl Runner<'_> {
     }
 }
 
-/// The most bytes one record of `git ls-files --stage -z` may hold before its NUL
-/// ([`Runner::index_listing`]): the whole listing's earlier budget, 64 MiB, so that no record the
+/// The most bytes one record of `git ls-files --stage -z` may hold before its NUL (the
+/// streamed index listing of [`look_at_submodules`] and [`acquire_within`]): the whole listing's earlier budget, 64 MiB, so that no record the
 /// earlier reader read is refused by it. (Git's index holds and lists paths longer than the
 /// system's 4,096-byte path limit, measured with Git 2.56.1: 5,000 and 70,000 bytes; such a path
 /// cannot be opened in the work tree, but it can be listed.)
@@ -1639,7 +1639,7 @@ impl Look {
 /// read as a stream that keeps the gitlinks only (lane STREAM of 0.11.2, KI-045; before, the
 /// whole listing was read under a 64 MiB budget and a larger index refused): a record longer than
 /// [`INDEX_RECORD_MOST`] or not in the form Git writes, or gitlinks that take more than
-/// [`INDEX_KEPT_MOST`] to keep, refuse ([`Gitlinks`]: no repository whose listing fit the earlier
+/// [`INDEX_KEPT_MOST`] to keep, refuse (no repository whose listing fit the earlier
 /// budget). A gitlink whose working-tree entry is a regular file or a
 /// symbolic link, or lies under a regular file, is passed: Git reads it as a type change or a
 /// deletion, can open a regular file at the entry for its contents, does not descend into it as a
