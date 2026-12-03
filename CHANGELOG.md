@@ -850,10 +850,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   seven of which were added in 0.10.0 (KI-337). So the six never take a place the bounded
   evidence list keeps for those items (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
   `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`,
-  `the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed`). In a file whose evidence
-  list is full (32 items), the first location of a newly recognised form takes one place, as
-  every signal's first location does; one later location of another signal can then leave the
-  list. The signal stays on the file and `evidence_truncated` says the list is cut. A token glued
+  `the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed`). After release-attributed
+  locations are kept, an unrepresented signal can take a remaining place. With one new-form line
+  followed by 32 panic locations, the new location takes one place and the last panic location
+  leaves the list. Both signals remain on the file and `evidence_truncated` is true. A token glued
   to further characters of its alphabet is not flagged by the three exact forms.
 ### Dependencies
 
