@@ -996,6 +996,11 @@ struct DirectoryTypes {
     /// entry is a directory (`None`: not listed; each path under it is looked at by `lstat`).
     parent: Option<Vec<u8>>,
     entries: Option<std::collections::HashMap<Vec<u8>, bool>>,
+    /// The parent confirmed last to be reached from the top through directories only, each
+    /// component by `lstat` and none a symbolic link ([`DirectoryTypes::way`]); and the shortest
+    /// prefix found last that ends the way (a link, a non-directory, nothing there).
+    plain: Option<Vec<u8>>,
+    ended: Option<Vec<u8>>,
     /// Hashes of the parents listed so far (a collision only sends a path to `lstat`), at most
     /// [`LISTED_MOST`].
     listed: std::collections::HashSet<u64>,
@@ -1011,6 +1016,8 @@ impl DirectoryTypes {
         Self {
             parent: None,
             entries: None,
+            plain: None,
+            ended: None,
             listed: std::collections::HashSet::new(),
             hasher: std::collections::hash_map::RandomState::new(),
         }
@@ -1024,6 +1031,17 @@ impl DirectoryTypes {
             Some(at) => (&path[..at], &path[at + 1..]),
             None => (&b""[..], path),
         };
+        // (review of STREAM, C-M1 b, C-M2, C-M3: nothing is read through a symbolic link on the
+        // way. Git 2.56.1's `diff-lib.c` `check_removed` (lines 42 to 78) takes an entry with a
+        // symbolic link in a leading component as removed (`has_symlink_leading_path`, line 56)
+        // before it would resolve a repository at it (lines 58 to 75), and `read-cache.c`
+        // `refresh_cache_ent` (line 1405) does the same before its `lstat`: such an entry is not a
+        // directory to Git, and is neither listed nor `lstat`ed here. The round's first build
+        // listed the directory a link led to, outside the roots too, and refused a repository the
+        // base answered.)
+        if !self.way(top, parent)? {
+            return Ok(false);
+        }
         if matches!(name, b"" | b"." | b"..") {
             return entry_is_a_directory(top, path);
         }
@@ -1041,6 +1059,82 @@ impl DirectoryTypes {
         match self.entries.as_ref().and_then(|entries| entries.get(name)) {
             Some(&is_dir) => Ok(is_dir),
             None => entry_is_a_directory(top, path),
+        }
+    }
+}
+
+impl DirectoryTypes {
+    /// Whether every component of `parent` (relative to the top; empty: the top itself) is a
+    /// directory by `lstat`, none a symbolic link: the way Git's `lstat` of a path under it takes
+    /// with no link to follow. `false` where a component is a symbolic link (Git takes the entry
+    /// as removed, `has_symlink_leading_path`), is not a directory, or is not there, or may not be
+    /// searched (Git's own `lstat` of the entry fails there: nothing resolved); a name too long
+    /// for this process's absolute path but not for Git's relative one, or any other error,
+    /// refuses as not looked at. Components already confirmed for the parent before are not
+    /// looked at again; a prefix found to end the way ends it for every path under it.
+    fn way(&mut self, top: &Path, parent: &[u8]) -> Result<bool, ListingStop> {
+        /// `ELOOP` and `ENAMETOOLONG`: Linux's numbers, else the BSDs' and macOS's.
+        const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+        const ENAMETOOLONG: i32 = if cfg!(target_os = "linux") { 36 } else { 63 };
+        // `path` lies strictly under `prefix`
+        let under = |prefix: &[u8], path: &[u8]| {
+            path.len() > prefix.len() && path.starts_with(prefix) && path[prefix.len()] == b'/'
+        };
+        if parent.is_empty() {
+            return Ok(true);
+        }
+        if let Some(ended) = &self.ended
+            && (ended == parent || under(ended, parent))
+        {
+            return Ok(false);
+        }
+        let mut start = 0;
+        loop {
+            let end = parent[start..]
+                .iter()
+                .position(|&byte| byte == b'/')
+                .map_or(parent.len(), |at| start + at);
+            let prefix = &parent[..end];
+            // (a prefix of the parent confirmed last is confirmed)
+            let known = self
+                .plain
+                .as_deref()
+                .is_some_and(|plain| plain == prefix || under(prefix, plain));
+            if !known {
+                let ends =
+                    match std::fs::symlink_metadata(top.join(path_from_bytes(prefix.to_vec()))) {
+                        Ok(found) => !found.file_type().is_dir(),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::NotADirectory
+                                    | std::io::ErrorKind::PermissionDenied
+                            ) || error.raw_os_error() == Some(ELOOP) =>
+                        {
+                            true
+                        }
+                        Err(error)
+                            if error.raw_os_error() == Some(ENAMETOOLONG)
+                                && (prefix.len() >= 4096
+                                    || prefix
+                                        .split(|&byte| byte == b'/')
+                                        .any(|part| part.len() > 255)) =>
+                        {
+                            true
+                        }
+                        Err(_) => return Err(ListingStop::Unlooked),
+                    };
+                if ends {
+                    self.ended = Some(prefix.to_vec());
+                    return Ok(false);
+                }
+            }
+            if end == parent.len() {
+                self.plain = Some(parent.to_vec());
+                return Ok(true);
+            }
+            start = end + 1;
         }
     }
 }
@@ -4535,7 +4629,7 @@ mod index_listing_tests {
         std::os::unix::fs::symlink("d", top.join("a/l")).unwrap();
         std::os::unix::fs::symlink("a", top.join("la")).unwrap();
         std::fs::set_permissions(top.join("s"), std::fs::Permissions::from_mode(0o311)).unwrap();
-        let paths: [&[u8]; 17] = [
+        let paths: [&[u8]; 15] = [
             b"a/d",
             b"a/f",
             b"a/l",
@@ -4543,8 +4637,6 @@ mod index_listing_tests {
             b"a/f/x",
             b"a/missing",
             b"missing/x",
-            b"la/d",
-            b"la/f",
             b"s/d",
             b"s/f",
             b"a/.",
@@ -4563,6 +4655,11 @@ mod index_listing_tests {
                 String::from_utf8_lossy(path)
             );
         }
+        // (below the link `la` nothing is listed or `lstat`ed: not a directory, as Git's
+        // `check_removed` reads it, where an `lstat` through the link finds one: round 2, row 3)
+        assert_eq!(entry_is_a_directory(&top, b"la/d"), Ok(true), "(control)");
+        assert_eq!(types.is_directory(&top, b"la/d"), Ok(false), "below a link");
+        assert_eq!(types.is_directory(&top, b"la/f"), Ok(false), "below a link");
         // (the read of `s` was refused, so each path under it was looked at by itself, and both
         // agree that `s/d` is a directory)
         assert_eq!(types.is_directory(&top, b"s/d"), Ok(true), "(control)");
@@ -4598,6 +4695,66 @@ mod index_listing_tests {
         // (control) a name the read listed is answered from it
         types.entries = Some(std::collections::HashMap::from([(b"m".to_vec(), false)]));
         assert_eq!(types.is_directory(&top, b"m"), Ok(false), "(control)");
+    }
+
+    /// Review of STREAM, C-L3, pinned and not changed: a directory that may be read and not
+    /// searched (mode 0644) lists a child directory, whose own `lstat` (and Git's) fails: the read
+    /// takes it for a directory, and the look made then refuses. Stricter than Git, never looser
+    /// (on a file system that gives no entry types the read falls back to the `lstat`).
+    #[test]
+    fn a_directory_that_may_be_read_and_not_searched_is_read_strictly() {
+        let dir = Scratch::new("listing-read-not-search");
+        let top = dir.path().to_path_buf();
+        std::fs::create_dir_all(top.join("r/d")).unwrap();
+        std::fs::set_permissions(top.join("r"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut types = DirectoryTypes::new();
+        let answer = types.is_directory(&top, b"r/d");
+        let lstat = entry_is_a_directory(&top, b"r/d");
+        let read_stands = entry_types(&top.join("r"), INDEX_KEPT_MOST).is_some();
+        std::fs::set_permissions(top.join("r"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(lstat, Ok(false), "(control) the lstat is refused");
+        assert_eq!(
+            answer,
+            Ok(read_stands),
+            "the read stands for the lstat where it gives types"
+        );
+    }
+
+    /// Review of STREAM, round 2 row 3 (C-M1 b, C-M2, C-M3): below a symbolic link nothing is
+    /// listed or `lstat`ed, and the entry is not a directory, as Git's `check_removed` reads it.
+    /// The way is looked at component by component, never through a link; a component that
+    /// ends it (a link, a file, nothing there) ends it for the paths after it under that prefix.
+    #[test]
+    fn the_way_to_a_tracked_path_is_looked_at_without_following_a_link() {
+        let dir = Scratch::new("listing-way");
+        let top = dir.path().to_path_buf();
+        let outside = Scratch::new("listing-way-outside");
+        std::fs::create_dir_all(outside.join("t/d")).unwrap();
+        std::fs::create_dir_all(top.join("p/q/d")).unwrap();
+        std::fs::create_dir_all(top.join("t/d")).unwrap();
+        std::os::unix::fs::symlink("t", top.join("la")).unwrap();
+        std::os::unix::fs::symlink(outside.join("t"), top.join("lo")).unwrap();
+        std::os::unix::fs::symlink("../t", top.join("p/lq")).unwrap();
+        std::fs::write(top.join("f"), "f").unwrap();
+        let mut types = DirectoryTypes::new();
+        for (path, expected) in [
+            (&b"p/q/d"[..], true),
+            (b"la/d", false),
+            (b"la/d/x", false),
+            (b"lo/d", false),
+            (b"p/lq/d", false),
+            (b"p/q/d", true),
+            (b"f/d", false),
+            (b"t/d", true),
+            (b"gone/d", false),
+        ] {
+            assert_eq!(
+                types.is_directory(&top, path),
+                Ok(expected),
+                "{}",
+                String::from_utf8_lossy(path)
+            );
+        }
     }
 
     /// Review of STREAM, C-L2: the directory read counts each entry's name and 64 bytes beside

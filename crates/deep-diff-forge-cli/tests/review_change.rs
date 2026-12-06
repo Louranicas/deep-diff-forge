@@ -3950,3 +3950,66 @@ fn a_tracked_name_that_differs_in_case_from_the_directory_is_looked_at_as_lstat_
         );
     }
 }
+
+/// Review of STREAM, round 2 row 3 (C-M1 b, C-M2, C-M3; the reviewer's `linkabove.sh`): a tracked
+/// file `la/d` whose parent `la` has become a symbolic link to a directory holding a directory `d`.
+/// Git reads `la/d` as deleted (`has_symlink_leading_path`) and resolves nothing there. The
+/// round's first build listed the directory through the link and refused where the base and 0.11.1
+/// answered. Now, as the base: `plain-dir` (a plain `d`) answered, `la/d` deleted; `dotgit-outside`
+/// (`d/.git` names a Git directory outside the root) answered, no outside id; `link-outside` (`la`
+/// leads outside the root) refused with lane C2.10's on-the-way sentence, as the base refuses it.
+/// Runs the same on macOS and Linux.
+#[test]
+fn a_tracked_path_below_a_link_is_read_as_git_reads_it() {
+    let outside = outside_with("stream-la-outside", "STREAM_LA_OUTSIDE");
+    let outside_head = head_of(&outside.0);
+    let far = Scratch::new("stream-la-far");
+    std::fs::create_dir_all(far.join("t/d")).unwrap();
+    for variant in ["plain-dir", "dotgit-outside", "link-outside"] {
+        let sup = two_commits(&format!("stream-la-{variant}"));
+        std::fs::create_dir(sup.0.join("la")).unwrap();
+        std::fs::write(sup.0.join("la/d"), "d\n").unwrap();
+        git(&sup.0, &["add", "la/d"]);
+        git(&sup.0, &["commit", "-qm", "la"]);
+        std::fs::remove_dir_all(sup.0.join("la")).unwrap();
+        if variant == "link-outside" {
+            std::os::unix::fs::symlink(far.join("t"), sup.0.join("la")).unwrap();
+        } else {
+            std::fs::create_dir_all(sup.0.join("t/d")).unwrap();
+            if variant == "dotgit-outside" {
+                std::fs::write(
+                    sup.0.join("t/d/.git"),
+                    format!("gitdir: {}\n", outside.0.join(".git").display()),
+                )
+                .unwrap();
+            }
+            std::os::unix::fs::symlink("t", sup.0.join("la")).unwrap();
+        }
+        let engine = allowing(&[&sup.0]);
+        let read = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+        );
+        if variant == "link-outside" {
+            let refused = read.err().unwrap_or_else(|| panic!("{variant}: answered"));
+            assert_eq!(refused.message, way_refusal(&sup.0), "{variant}");
+        } else {
+            let answer = read.unwrap_or_else(|e| panic!("{variant}: refused: {}", e.message));
+            let outline = call(
+                &engine,
+                &json!({"repo": sup.0, "selection": "working_tree", "view": "outline"}),
+            )
+            .unwrap_or_else(|e| panic!("{variant}: outline refused: {}", e.message));
+            assert!(
+                outline["files"].as_array().is_some_and(|files| files
+                    .iter()
+                    .any(|file| file["path"] == "la/d" && file["status"] == "deleted")),
+                "{variant}: la/d is not read as deleted: {outline}"
+            );
+            assert!(
+                !answer.to_string().contains(&outside_head),
+                "{variant}: the outside HEAD is in the answer"
+            );
+        }
+    }
+}

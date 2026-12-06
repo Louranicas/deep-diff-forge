@@ -2992,3 +2992,54 @@ fn the_untracked_walk_enters_a_gitlink_of_another_mode() {
         "a gitlink of mode 160755 was not entered: {entered:?}"
     );
 }
+
+/// Review of STREAM, round 2 row 3 (C-M2): the look before a working-tree read lists nothing
+/// through a symbolic link. A tracked file `la/d` whose parent `la` has become a link to a
+/// directory outside the roots: the round's first build listed that directory (its access time
+/// moved, measured by the reviewer); now the outside directory's access time is unchanged by the
+/// look. Control: a listing of the same directory by this test moves it (where the file system
+/// records access times at all; where it does not, the control says so and nothing is concluded).
+#[test]
+fn the_submodule_look_lists_nothing_through_a_link() {
+    use deep_diff_forge_patch::look_at_submodules;
+    let scratch = Scratch::new("stream-la-atime");
+    let top = scratch.path().to_path_buf();
+    let far = top.join("far");
+    std::fs::create_dir_all(far.join("t/d")).unwrap();
+    let r = top.join("root/r");
+    std::fs::create_dir_all(r.join("la")).unwrap();
+    git_out(&r, &["init", "-q"]);
+    std::fs::write(r.join("la/d"), "d\n").unwrap();
+    git_out(&r, &["add", "la/d"]);
+    git_out(&r, &["commit", "-q", "-m", "la"]);
+    std::fs::remove_dir_all(r.join("la")).unwrap();
+    std::os::unix::fs::symlink(far.join("t"), r.join("la")).unwrap();
+    let watched = far.join("t");
+    let back = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+    let set_back = || {
+        std::fs::File::open(&watched)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_accessed(back))
+            .unwrap();
+    };
+    let accessed = || std::fs::metadata(&watched).unwrap().accessed().unwrap();
+    set_back();
+    let dirs = repository_dirs(&r, &options(false)).unwrap();
+    let root = std::fs::canonicalize(top.join("root")).unwrap();
+    let within = |dir: &Path| dir.starts_with(&root);
+    let looked = look_at_submodules(&dirs, &options(false), &within);
+    assert!(matches!(looked, Ok(Ok(()))), "{looked:?}");
+    let after_look = accessed();
+    // (control) a listing of the directory moves its access time
+    set_back();
+    assert_eq!(std::fs::read_dir(&watched).unwrap().count(), 1);
+    let after_control = accessed();
+    if after_control == back {
+        eprintln!("the file system records no access time here: nothing concluded");
+        return;
+    }
+    assert_eq!(
+        after_look, back,
+        "the look listed the directory through the link"
+    );
+}
