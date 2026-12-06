@@ -1275,6 +1275,27 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `staged_and_working_tree_refuse_an_unread_binary`, `accept_unread_takes_kinds_only`,
   `fail_on::tests::the_kinds_of_unread_files`.
 
+### Security (lane GATE-IN: a caller's note never reads as the engine's)
+
+- **The cockpit builds the engine's notes itself, and every note a caller passes is an agent's**
+  (register KI-253). A program that links the library could build a note with the engine's
+  reserved id and evidence and pass it to `ReviewApp::from_review_with_annotations`: the cockpit
+  showed it as `system note · grounded` (on 0.11.1: `system note · … · partially_grounded`),
+  without the agent's lead-in, and `AnnotationStore::add` counted it as the engine's and grounded.
+  Measured with an external crate that links the published 0.11.1 and the tip.
+- **Changed behaviour (library).** `ReviewApp::from_review_with_annotations(files, notes)` now
+  builds the engine's notes (`engine_annotations`) and shows them first; each note in `notes`
+  that claims the engine's id has it cleared, as `AnnotationStore::add_untrusted` does, and is
+  shown as `agent note · ungrounded` with the agent's lead-in. Passing `engine_annotations`
+  yourself now shows each of them twice, once as an agent's: pass only your own notes.
+  `ReviewApp::from_review` shows no notes, as before. `AnnotationStore::add` clears a claimed
+  engine id too (no product code stored the engine's notes there), so `by_source(System)` and
+  `by_grounding(Grounded)` count no stored note. The command line's `review` is unchanged in
+  what it shows. Not changed: `grounding_of` and `source_of` still read a value's recorded
+  source; a program that calls them on a value it built gets that value's word (the type change
+  that closes it is KI-253's remainder, at the next change of `AgentAnnotation`). Tests:
+  `a_callers_note_that_claims_the_engine_is_an_agents`, `no_door_of_the_store_keeps_the_engines_id`.
+
 ### Security (lane GATE-IN: a root is the directory the server was started with)
 
 - **A root removed, renamed or replaced while a server runs is no root** (register KI-027). The

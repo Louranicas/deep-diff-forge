@@ -549,8 +549,8 @@ mod tests {
 
     fn app() -> ReviewApp {
         let files = parse(PATCH).unwrap();
-        let notes = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-        ReviewApp::from_review_with_annotations(&files, notes)
+        // (the cockpit builds the engine's notes itself: KI-253)
+        ReviewApp::from_review_with_annotations(&files, Vec::new())
     }
 
     fn key(c: char) -> Event {

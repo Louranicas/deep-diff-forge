@@ -533,8 +533,8 @@ mod tests {
 
     fn app() -> ReviewApp {
         let files = parse(MULTI).unwrap();
-        let notes = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-        ReviewApp::from_review_with_annotations(&files, notes)
+        // (the cockpit builds the engine's notes itself: KI-253)
+        ReviewApp::from_review_with_annotations(&files, Vec::new())
     }
 
     fn screen(app: &ReviewApp) -> String {
@@ -1181,9 +1181,10 @@ mod tests {
             "{:?}",
             verdict.refused
         );
+        let engine = notes.len();
         notes.extend(annotations(&verdict.accepted, &files));
         let count = notes.len();
-        let mut app = ReviewApp::from_review_with_annotations(&files, notes);
+        let mut app = ReviewApp::from_review_with_annotations(&files, notes.split_off(engine));
         let notes_index = Command::all()
             .iter()
             .position(|c| *c == Command::Notes)
@@ -1302,9 +1303,10 @@ mod tests {
         let seal = deep_diff_forge_core::sha256_hex(patch.as_bytes());
         let verdict = verify(&files, &seal, lines.iter().map(String::as_str));
         assert_eq!(verdict.accepted.len(), paths.len(), "{:?}", verdict.refused);
+        let engine = notes.len();
         notes.extend(annotations(&verdict.accepted, &files));
         let count = notes.len();
-        let mut app = ReviewApp::from_review_with_annotations(&files, notes);
+        let mut app = ReviewApp::from_review_with_annotations(&files, notes.split_off(engine));
         let notes_index = Command::all()
             .iter()
             .position(|c| *c == Command::Notes)

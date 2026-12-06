@@ -1183,11 +1183,9 @@ fn review_cmd(opts: &[String]) {
         );
         std::process::exit(exit::INVALID_INPUT);
     }
-    // Surface the engine's own findings (risk signals, semantic changes) as
-    // grounded, anchored inline notes so the review explains *why* a file
-    // matters in-place.
-    let ranked = deep_diff_forge_graph::rank(&files);
-    let mut notes = deep_diff_forge_tui::engine_annotations(&files, &ranked);
+    // The cockpit builds the engine's own notes (risk signals, semantic changes) itself, as
+    // grounded, anchored inline notes; every note passed here is an agent's (KI-253).
+    let mut notes = Vec::new();
     // `--findings`: what agents found, checked against this patch first; only accepted findings
     // become notes, as agent notes that are never grounded.
     if let Some(findings) = findings {

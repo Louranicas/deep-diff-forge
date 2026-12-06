@@ -1179,8 +1179,8 @@ mod tests {
 
     fn app() -> ReviewApp {
         let files = parse(DIFF).unwrap();
-        let notes = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-        ReviewApp::from_review_with_annotations(&files, notes)
+        // (the cockpit builds the engine's notes itself: KI-253)
+        ReviewApp::from_review_with_annotations(&files, Vec::new())
     }
 
     fn text(line: &Line<'static>) -> String {
@@ -1585,7 +1585,7 @@ mod tests {
             );
         }
         // The whole document: one engine box, every member's box an agent's.
-        let app = ReviewApp::from_review_with_annotations(&files, notes.clone());
+        let app = ReviewApp::from_review_with_annotations(&files, notes[engine..].to_vec());
         let out = render(&app, 100);
         assert_eq!(out.matches("system note").count(), 1, "{out}");
         assert_eq!(out.matches(" · grounded ").count(), 1, "{out}");
