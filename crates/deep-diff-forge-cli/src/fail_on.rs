@@ -13,7 +13,7 @@
 //! `--accept-unread KINDS` accepts the named kinds, which are then a `note:` on stderr.
 
 use crate::hook::shown_path;
-use deep_diff_forge_core::{DiffSuppression, FileStatus, ReviewFile, display_safe, exit};
+use deep_diff_forge_core::{FileStatus, ReviewFile, display_safe, exit};
 use deep_diff_forge_graph::{
     MAX_EVIDENCE_PER_FILE, RankedFile, SignalClass, SignalFacts, vocabulary,
 };
@@ -32,8 +32,10 @@ const UNREAD_REFUSES: bool = true;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unread {
     /// A binary section no text of which was read: on stdin every binary section; from Git one
-    /// with no reading as text (`diff_suppressed` with a cause other than `unread`, or a reading
-    /// of stray text with hunks).
+    /// whose binary block still stands and whose reading of stray text has no hunks, whatever
+    /// `diff_suppressed` says (a file under a `diff` attribute that Git's text reading replaced
+    /// has no binary block left and is read). Round 1 of review, F4: an attribute-covered image or
+    /// a script drowned in bytes that are not text under `-diff` was counted as read.
     Binary,
     /// A submodule pointer (mode 160000): the commit it names is not read.
     Submodule,
@@ -100,14 +102,13 @@ impl Unread {
         if !twin.is_binary() {
             return None;
         }
-        let read = match twin.diff_suppressed {
-            Some(DiffSuppression::Unread) => false,
-            Some(_) => true,
-            None => twin
-                .stray_text
-                .as_ref()
-                .is_some_and(|hunks| !hunks.is_empty()),
-        };
+        // A binary block that still stands: read only through a reading of stray text with
+        // hunks. (`diff_suppressed` names why Git called the file binary, not that its text was
+        // read: where the text reading replaced the block, `is_binary` is false above.)
+        let read = twin
+            .stray_text
+            .as_ref()
+            .is_some_and(|hunks| !hunks.is_empty());
         (!read).then_some(Self::Binary)
     }
 }

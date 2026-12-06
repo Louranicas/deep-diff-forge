@@ -1308,8 +1308,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - **Changed behaviour: refuses where 0.11.1 passed.** `--rank` and `--diagnostics` with `--fail-on`
   naming a class (`security`, `integrity`, `shape`) or a label of class security or integrity now
   exit 7 when a file's content was not read (register KI-029, KI-350): a binary section no text of
-  which was read (on stdin every binary section; from Git one that could not be read again as text,
-  such as an image, or a script drowned in bytes that are not text), a submodule pointer, and a
+  which was read (on stdin every binary section; from Git one whose binary block still stands,
+  such as an image, an image under a `binary` attribute, or a script drowned in bytes that are
+  not text, under a `diff` attribute or not), a submodule pointer, and a
   rename or copy at 100 %. 0.11.1 passed all of them, measured on stdin, the Git selections and
   `<old> <new>`. **Remedy first:** to have the product read the file, give the change as a Git
   selection (it reads a binary again as text when it is text), make the patch with
