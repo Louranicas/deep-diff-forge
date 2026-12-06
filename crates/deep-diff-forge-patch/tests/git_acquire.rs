@@ -3184,3 +3184,213 @@ fn a_nested_git_link_through_a_file_and_dotdot_is_refused_and_nothing_outside_is
         "a_nested_git_link_through_a_file_and_dotdot_is_refused_and_nothing_outside_is_opened",
     );
 }
+
+/// Set the mode of the index entry `name` to `mode` in the version-2 index file `index`, and its
+/// trailing checksum to zeros (which Git takes as "not written").
+fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+    let mut bytes = std::fs::read(index).unwrap();
+    assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+    let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    let mut at = 12;
+    let mut hit = 0;
+    for _ in 0..count {
+        let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+        let len = usize::from(flags & 0xfff);
+        if &bytes[at + 62..at + 62 + len] == name {
+            bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+            hit += 1;
+        }
+        at += (62 + len + 8) / 8 * 8;
+    }
+    assert_eq!(hit, 1, "{name:?}");
+    let end = bytes.len();
+    bytes[end - 20..].fill(0);
+    std::fs::write(index, bytes).unwrap();
+}
+
+/// Lane STREAM, KI-339, the third site: the walk of a read with untracked files does not enter a
+/// gitlink of mode `160000` (Git's untracked listing does not descend into a gitlink), and does
+/// enter one of another mode with a gitlink's type bits (Git does not descend into it either:
+/// entering is the safe direction, a superset of what Git probes; nothing is skipped that was
+/// looked at before). Measured on the library's read alone (the server's submodule look, which
+/// refuses both, runs before it).
+#[test]
+fn the_untracked_walk_enters_a_gitlink_of_another_mode() {
+    let scratch = Scratch::new("stream-f1-nested");
+    let top = scratch.path().to_path_buf();
+    let outside = outside_repository(&top, false);
+    let root = top.join("root");
+    let sup = root.join("sup");
+    std::fs::create_dir_all(&sup).unwrap();
+    git_out(&sup, &["init", "-q"]);
+    std::fs::write(sup.join("a"), "a\n").unwrap();
+    let m = sup.join("m");
+    std::fs::create_dir(&m).unwrap();
+    git_out(&m, &["init", "-q"]);
+    std::fs::write(m.join("f"), "f\n").unwrap();
+    git_out(&m, &["add", "f"]);
+    git_out(&m, &["commit", "-q", "-m", "m"]);
+    git_out(
+        &sup,
+        &["-c", "advice.addEmbeddedRepo=false", "add", "a", "m"],
+    );
+    git_out(&sup, &["commit", "-q", "-m", "one"]);
+    std::fs::remove_dir_all(m.join(".git")).unwrap();
+    std::fs::write(m.join(".git"), format!("gitdir: {}\n", outside.display())).unwrap();
+    std::fs::write(sup.join("u.txt"), "u\n").unwrap();
+    let canonical = std::fs::canonicalize(&root).unwrap();
+    let skipped = read_within(&sup, &canonical, &GitSelection::WorkingTree, true);
+    assert!(
+        !matches!(skipped, Ok(Err(Indirection::Nested))),
+        "(control) a gitlink of mode 160000 was entered: {skipped:?}"
+    );
+    set_index_mode(&sup.join(".git/index"), b"m", 0o160_755);
+    let entered = read_within(&sup, &canonical, &GitSelection::WorkingTree, true);
+    assert!(
+        matches!(entered, Ok(Err(Indirection::Nested))),
+        "a gitlink of mode 160755 was not entered: {entered:?}"
+    );
+}
+
+/// Review of STREAM, round 2 row 3 (C-M2): the look before a working-tree read lists nothing
+/// through a symbolic link. A tracked file `la/d` whose parent `la` has become a link to a
+/// directory outside the roots: the round's first build listed that directory (its access time
+/// moved, measured by the reviewer); now the outside directory's access time is unchanged by the
+/// look. Control: a listing of the same directory by this test moves it (where the file system
+/// records access times at all; where it does not, the control says so and nothing is concluded).
+#[test]
+fn the_submodule_look_lists_nothing_through_a_link() {
+    use deep_diff_forge_patch::look_at_submodules;
+    let scratch = Scratch::new("stream-la-atime");
+    let top = scratch.path().to_path_buf();
+    let far = top.join("far");
+    std::fs::create_dir_all(far.join("t/d")).unwrap();
+    let r = top.join("root/r");
+    std::fs::create_dir_all(r.join("la")).unwrap();
+    git_out(&r, &["init", "-q"]);
+    std::fs::write(r.join("la/d"), "d\n").unwrap();
+    git_out(&r, &["add", "la/d"]);
+    git_out(&r, &["commit", "-q", "-m", "la"]);
+    std::fs::remove_dir_all(r.join("la")).unwrap();
+    std::os::unix::fs::symlink(far.join("t"), r.join("la")).unwrap();
+    let watched = far.join("t");
+    let back = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+    let set_back = || {
+        std::fs::File::open(&watched)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_accessed(back))
+            .unwrap();
+    };
+    let accessed = || std::fs::metadata(&watched).unwrap().accessed().unwrap();
+    set_back();
+    let dirs = repository_dirs(&r, &options(false)).unwrap();
+    let root = std::fs::canonicalize(top.join("root")).unwrap();
+    let within = |dir: &Path| dir.starts_with(&root);
+    let looked = look_at_submodules(&dirs, &options(false), &within);
+    let after_look = accessed();
+    // (control) a listing of the directory moves its access time
+    set_back();
+    assert_eq!(std::fs::read_dir(&watched).unwrap().count(), 1);
+    let after_control = accessed();
+    if after_control == back {
+        eprintln!("the file system records no access time here: nothing concluded");
+        return;
+    }
+    assert_eq!(
+        after_look, back,
+        "the look listed the directory through the link"
+    );
+    assert!(matches!(looked, Ok(Ok(()))), "{looked:?}");
+}
+
+/// Write `.git/index` of `r` by hand, version 2 with a zero checksum (Git takes it as not written),
+/// one regular-file entry per name, each naming the object `id`: what a writer under the root can
+/// do, and the only way to an index path Git's own `verify_path` refuses.
+fn write_index_by_hand(r: &Path, names: &[&[u8]], id: &str) {
+    let mut names: Vec<&[u8]> = names.to_vec();
+    names.sort_unstable();
+    let mut out = b"DIRC".to_vec();
+    out.extend_from_slice(&2_u32.to_be_bytes());
+    out.extend_from_slice(&u32::try_from(names.len()).unwrap().to_be_bytes());
+    let oid: Vec<u8> = (0..20)
+        .map(|at| u8::from_str_radix(&id[2 * at..2 * at + 2], 16).unwrap())
+        .collect();
+    for name in names {
+        let mut entry = Vec::new();
+        for field in [0_u32, 0, 0, 0, 0, 0, 0o100_644, 0, 0, 0] {
+            entry.extend_from_slice(&field.to_be_bytes());
+        }
+        entry.extend_from_slice(&oid);
+        entry.extend_from_slice(&u16::try_from(name.len().min(0xfff)).unwrap().to_be_bytes());
+        entry.extend_from_slice(name);
+        let padded = (62 + name.len() + 8) / 8 * 8;
+        entry.resize(padded, 0);
+        out.extend_from_slice(&entry);
+    }
+    out.extend_from_slice(&[0; 20]);
+    std::fs::write(r.join(".git/index"), out).unwrap();
+}
+
+/// Review of STREAM round 2, R2-M1: an index written by hand with a regular-file entry whose path
+/// leaves the work tree, `x/../../outside-dd/m` or an absolute path, the outside `m` a directory
+/// whose `.git` names an outside repository. Git's `verify_path` writes no such path; the round-2
+/// look joined it to the top and listed the outside directory (its access time moved). Now the
+/// record is refused as not understood before any file-system call: the submodule look refuses
+/// and the outside directory's access time does not move. Control: a listing of it by this test
+/// moves it (where the file system records access times; where not, nothing is concluded).
+#[test]
+fn an_index_path_that_leaves_the_work_tree_is_refused_before_any_look() {
+    use deep_diff_forge_patch::look_at_submodules;
+    let scratch = Scratch::new("stream-dotdot");
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    let watched = top.join("outside-dd");
+    std::fs::create_dir_all(watched.join("m")).unwrap();
+    std::fs::write(watched.join("m/.git"), "gitdir: /nonexistent/.git\n").unwrap();
+    let back = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+    let set_back = || {
+        std::fs::File::open(&watched)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_accessed(back))
+            .unwrap();
+    };
+    let accessed = || std::fs::metadata(&watched).unwrap().accessed().unwrap();
+    let absolute = watched.join("m");
+    for (form, leaving) in [
+        ("dotdot", &b"x/../../../outside-dd/m"[..]),
+        ("absolute", absolute.as_os_str().as_encoded_bytes()),
+    ] {
+        let r = top.join("root").join(form);
+        std::fs::create_dir_all(r.join("x")).unwrap();
+        git_out(&r, &["init", "-q"]);
+        std::fs::write(r.join("a.txt"), "a\n").unwrap();
+        std::fs::write(r.join("x/f"), "f\n").unwrap();
+        git_out(&r, &["add", "-A"]);
+        git_out(&r, &["commit", "-q", "-m", "one"]);
+        let empty = git_text(&r, &["hash-object", "-w", "--stdin"]);
+        write_index_by_hand(&r, &[b"a.txt", b"x/f", leaving], &empty);
+        assert!(
+            git_text(&r, &["ls-files"]).contains("outside-dd/m"),
+            "{form}: (control) Git lists the entry"
+        );
+        set_back();
+        let dirs = repository_dirs(&r, &options(false)).unwrap();
+        let root = top.join("root");
+        let within = |dir: &Path| dir.starts_with(&root);
+        let looked = look_at_submodules(&dirs, &options(false), &within);
+        let after_look = accessed();
+        set_back();
+        assert_eq!(std::fs::read_dir(&watched).unwrap().count(), 1);
+        if accessed() == back {
+            eprintln!("the file system records no access time here: nothing concluded");
+            return;
+        }
+        assert_eq!(
+            after_look, back,
+            "{form}: the look listed the outside directory"
+        );
+        assert!(
+            matches!(looked, Ok(Err(Indirection::Submodule))),
+            "{form}: {looked:?}"
+        );
+    }
+}
