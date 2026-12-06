@@ -69,6 +69,9 @@ const NAMES: [&str; 3] = [
     "GIT_IMPLICIT_WORK_TREE",
 ];
 
+/// Lane ENV-2's variables, which the recording `git` writes after [`NAMES`].
+const ENV2_NAMES: [&str; 3] = ["GIT_REFERENCE_BACKEND", "GIT_QUARANTINE_PATH", "GIT_CONFIG"];
+
 impl Probe {
     fn new(name: &str) -> Self {
         Self::made_by(name, &["init", "-q"])
@@ -108,7 +111,7 @@ impl Probe {
         )
         .unwrap();
         let script = format!(
-            "#!/bin/sh\nprintf '%s|%s|%s %s\\n' \"${{GIT_SHALLOW_FILE-unset}}\" \"${{GIT_REPLACE_REF_BASE-unset}}\" \"${{GIT_IMPLICIT_WORK_TREE-unset}}\" \"$*\" >> '{log}'\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s %s\\n' \"${{GIT_SHALLOW_FILE-unset}}\" \"${{GIT_REPLACE_REF_BASE-unset}}\" \"${{GIT_IMPLICIT_WORK_TREE-unset}}\" \"${{GIT_REFERENCE_BACKEND-unset}}\" \"${{GIT_QUARANTINE_PATH-unset}}\" \"${{GIT_CONFIG-unset}}\" \"$*\" >> '{log}'\nexec '{real}' \"$@\"\n",
             log = log.display(),
             real = real.trim()
         );
@@ -191,24 +194,42 @@ impl Probe {
             .collect()
     }
 
-    /// Every recorded call, read and cleared: the three values, then the arguments.
-    fn calls(&self) -> Vec<([String; 3], String)> {
+    /// Every recorded call, read and cleared: the six values ([`NAMES`], then [`ENV2_NAMES`]),
+    /// then the arguments.
+    fn calls(&self) -> Vec<([String; 6], String)> {
         let text = std::fs::read_to_string(&self.log).unwrap_or_default();
         let _ = std::fs::remove_file(&self.log);
         text.lines()
             .map(|line| {
                 let (values, args) = line.split_once(' ').unwrap_or((line, ""));
-                let mut v = values.splitn(3, '|').map(str::to_owned);
+                let mut v = values.splitn(6, '|').map(str::to_owned);
                 (
-                    [
-                        v.next().unwrap_or_default(),
-                        v.next().unwrap_or_default(),
-                        v.next().unwrap_or_default(),
-                    ],
+                    std::array::from_fn(|_| v.next().unwrap_or_default()),
                     args.to_owned(),
                 )
             })
             .collect()
+    }
+
+    /// The recorded calls (read and cleared) that the variable `name` of [`ENV2_NAMES`] reached,
+    /// after the positive control: the reads made Git calls through the recording `git`.
+    fn env2_reached(&self, name: &str) -> Vec<String> {
+        let at = NAMES.len() + ENV2_NAMES.iter().position(|n| *n == name).unwrap();
+        let calls = self.calls();
+        assert!(
+            calls.len() >= 3,
+            "(control) {name}: the reads made no Git calls through the recording git: {calls:?}"
+        );
+        calls
+            .into_iter()
+            .filter(|(values, _)| values[at] != "unset")
+            .map(|(values, args)| format!("{}={} {args}", name, values[at]))
+            .collect()
+    }
+
+    /// The `PATH` that puts the recording `git` first.
+    fn path(&self) -> String {
+        format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap())
     }
 }
 
@@ -386,7 +407,12 @@ impl Probe {
     /// The policy committed (so `agent check` reads one at the base) and a change of the working
     /// tree after it: the reads of this file's later members.
     fn with_policy(name: &str) -> Self {
-        let p = Self::new(name);
+        Self::with_policy_made_by(name, &["init", "-q"])
+    }
+
+    /// [`Probe::with_policy`], its repository made by `git <init>`.
+    fn with_policy_made_by(name: &str, init: &[&str]) -> Self {
+        let p = Self::made_by(name, init);
         std::fs::write(p.root.join("warden.toml"), "# policy\n").unwrap();
         git(&p.root, &["add", "warden.toml"]);
         git(&p.root, &["commit", "-q", "-m", "policy"]);
@@ -413,6 +439,7 @@ impl Probe {
             .current_dir(&self.root)
             .envs(ISOLATE)
             .env("HOME", &self.home)
+            .env("PATH", self.path())
             .env_remove("XDG_STATE_HOME")
             .env_remove("CLAUDE_PROJECT_DIR")
             .envs(extra.iter().copied())
@@ -440,6 +467,7 @@ impl Probe {
             let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
                 .envs(ISOLATE)
                 .env("HOME", &self.home)
+                .env("PATH", self.path())
                 .envs(extra.iter().copied())
                 .args(selection)
                 .args(["--repo", repo, "--acquisition-json"])
@@ -461,9 +489,10 @@ impl Probe {
 /// `.git/config` was not switched off and ran (measured on the base and on 0.11.1: a canary filter
 /// over `--git-working-tree`, `review_change` and the hooks). It is removed from every Git call
 /// now. Three forms of the variable (an empty file, another repository's configuration, a file
-/// that defines a filter of the same name): the canary runs on no read, and every answer (the
-/// three selections over `mcp` and on the command line, the patch `agent check` gives its judge)
-/// is the control's.
+/// that defines a filter of the same name): the canary runs on no read, every answer (the three
+/// selections over `mcp` and on the command line, the patch `agent check` gives its judge) is the
+/// control's, and the recording `git`, first on the `PATH` of all three, records the variable
+/// unset on every call.
 #[test]
 fn git_config_never_hides_a_filter_the_repository_defines() {
     let p = Probe::with_policy("git-config");
@@ -493,6 +522,7 @@ fn git_config_never_hides_a_filter_the_repository_defines() {
         )
     };
     let control = read(&[]);
+    let _ = p.calls();
     assert!(
         !ran.exists(),
         "(control) the repository's filter ran without GIT_CONFIG"
@@ -514,6 +544,11 @@ fn git_config_never_hides_a_filter_the_repository_defines() {
             "GIT_CONFIG={} changed an answer",
             form.display()
         );
+        let reached = p.env2_reached("GIT_CONFIG");
+        assert!(
+            reached.is_empty(),
+            "GIT_CONFIG reached the product's Git: {reached:?}"
+        );
     }
 }
 
@@ -523,7 +558,9 @@ fn git_config_never_hides_a_filter_the_repository_defines() {
 /// shown as added), a range was refused, and `agent check` ran no judge; with
 /// `GIT_QUARANTINE_PATH` the hooks' scratch `git init` failed and no judge ran (the base and
 /// 0.11.1). Both are removed from every Git call now: every answer (the three selections over
-/// `mcp` and on the command line, the patch `agent check` gives its judge) is the control's.
+/// `mcp` and on the command line, the patch `agent check` gives its judge) is the control's, and
+/// the recording `git`, first on the `PATH` of all three, records each variable unset on every
+/// call (so the removal is held also on a Git that does not read the variable).
 #[test]
 fn git_reference_backend_and_quarantine_path_never_reach_the_products_git() {
     let p = Probe::with_policy("ref-backend");
@@ -537,6 +574,7 @@ fn git_reference_backend_and_quarantine_path_never_reach_the_products_git() {
         )
     };
     let control = read(&[]);
+    let _ = p.calls();
     assert!(
         control.2.contains("h.txt") && control.1.iter().all(|(code, _)| *code == Some(0)),
         "(control) {control:?}"
@@ -545,9 +583,14 @@ fn git_reference_backend_and_quarantine_path_never_reach_the_products_git() {
         ("GIT_REFERENCE_BACKEND", "reftable"),
         ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
     ] {
+        let got = read(&[(name, value)]);
+        let reached = p.env2_reached(name);
+        assert!(
+            reached.is_empty(),
+            "{name}={value} reached the product's Git: the recording git saw it: {reached:?}"
+        );
         assert_eq!(
-            read(&[(name, value)]),
-            control,
+            got, control,
             "{name}={value} reached the product's Git: an answer changed"
         );
     }
@@ -555,9 +598,13 @@ fn git_reference_backend_and_quarantine_path_never_reach_the_products_git() {
 
 /// Lane ENV-2 of 0.11.2: a repository that really uses reftable (`git init --ref-format=reftable`)
 /// names its format in its own configuration (`extensions.refStorage`), which Git reads without
-/// `GIT_REFERENCE_BACKEND`: every answer is the same with the variable set either way and without
-/// it. Where this machine's Git cannot make such a repository (before Git 2.45), the member says
-/// so and holds nothing.
+/// `GIT_REFERENCE_BACKEND`: with a committed policy and an untracked file, the command line's three
+/// selections answer (exit 0) and `agent check` gives its judge the patch, and every answer (those,
+/// `mcp`'s, which refuses such a repository, and `agent check`'s whole) is the same with the
+/// variable set either way and without it; the recording `git` records it unset on every call.
+/// Where this machine's Git cannot make such a repository (before Git 2.45), the member fails
+/// where `CI` is set (CI's Git makes one) and elsewhere passes with a note on its error stream,
+/// shown only with `--nocapture`.
 #[test]
 fn a_reftable_repository_answers_alike_with_the_variable_and_without() {
     let scratch = Scratch::new("git-local-env-reftable-probe");
@@ -568,25 +615,37 @@ fn a_reftable_repository_answers_alike_with_the_variable_and_without() {
         .output()
         .unwrap();
     if !made.status.success() {
-        eprintln!(
-            "this Git makes no reftable repository ({}): nothing to hold",
-            String::from_utf8_lossy(&made.stderr).trim()
+        let why = String::from_utf8_lossy(&made.stderr).trim().to_owned();
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "this Git makes no reftable repository ({why}), and CI's Git should"
         );
+        eprintln!("this Git makes no reftable repository ({why}): nothing to hold");
         return;
     }
-    let p = Probe::made_by("reftable", &["init", "-q", "--ref-format=reftable"]);
+    let p = Probe::with_policy_made_by("reftable", &["init", "-q", "--ref-format=reftable"]);
     let read = |extra: &[(&str, &str)]| {
         (
             p.answers(extra),
             p.cli_selections(extra),
-            p.check_patch(extra).1,
+            p.check_patch(extra),
         )
     };
     let control = read(&[]);
+    let _ = p.calls();
+    assert!(
+        control.2.0.contains("h.txt") && control.1.iter().all(|(code, _)| *code == Some(0)),
+        "(control) {control:?}"
+    );
     for value in ["reftable", "files"] {
+        let got = read(&[("GIT_REFERENCE_BACKEND", value)]);
+        let reached = p.env2_reached("GIT_REFERENCE_BACKEND");
+        assert!(
+            reached.is_empty(),
+            "GIT_REFERENCE_BACKEND={value} reached the product's Git: the recording git saw it: {reached:?}"
+        );
         assert_eq!(
-            read(&[("GIT_REFERENCE_BACKEND", value)]),
-            control,
+            got, control,
             "GIT_REFERENCE_BACKEND={value} changed what a reftable repository answers"
         );
     }
