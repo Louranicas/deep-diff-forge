@@ -79,7 +79,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   of such a stop: it is on `tests/LOAD_SENSITIVE` with that cause, and runs alone in every gate.
   The crowded stop's test is there too (its fixture needs forty-five failing commits judged in
   one stop). A killed stop's test waits for its judge or its end instead of twenty seconds; the new
-  key's test gained a diagnostic (its failure was not reproduced and is not repaired).
+  key's test gained a diagnostic (its failure was not reproduced and is not repaired). Two of
+  the daemon crate's unit tests: `a_control_connection_answers_one_small_request` wrote its
+  oversized line in two writes and took the closed pipe of the slot's refusal for a failure (one
+  CI run); it writes the line at once and takes a closed pipe as that refusal, still asserting the
+  refusal's answer. `only_a_socket_nothing_listens_on_is_removed` looks again, for at most 5 s,
+  while the removal is refused as in use (a process another test thread forked holds a copy of
+  the listener until it executes its program; red once beside two builds).
 
 ### Security
 
