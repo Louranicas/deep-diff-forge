@@ -848,6 +848,20 @@ const SCRATCH_DIR: &str = "scratch";
 /// repository still borrows the judged repository's object store (its alternates file).
 fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
     let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
+    scratch_base_at(place, cwd, &named, nix::unistd::geteuid().as_raw())
+}
+
+/// [`scratch_base`] for the scratch directory `named` (in the user's state directory) and the
+/// effective user `euid`: the whole of it but where those two come from, so that a test can give
+/// it a directory of its own that looks like another account's (ruling 2 of lane C2.4: the order,
+/// the owner asked before anything is written into the directory).
+fn scratch_base_at(
+    place: &Place,
+    cwd: Option<&Path>,
+    named: &Path,
+    euid: u32,
+) -> Result<PathBuf, String> {
+    let named = named.to_path_buf();
     // (the project's directories are as Git named them, resolved: `repository_dirs`; the linked
     // trees as the repository records them, resolved as far as they exist: `linked_instances`)
     let mut judged = vec![
@@ -942,7 +956,7 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
     }
     // An existing scratch directory that is not the user's alone is refused before anything is
     // written into it, its `.gitignore` and the clearing of stale entries included.
-    existing_scratch_alone(&base, nix::unistd::geteuid().as_raw())?;
+    existing_scratch_alone(&base, euid)?;
     // The sessions' `.gitignore`, made the same way (ruling 1 of the lane, C-M1): where the state
     // directory lies in a working tree that no hook of this session judges (a home directory that
     // is a dotfiles repository, or another tree of the project: [`ignore_everything_at`]), Git
@@ -20116,8 +20130,7 @@ mod tests {
     /// (here: an owner other than the uid asked about) is refused with the words, and the check
     /// writes and removes nothing in it (its listing and another account's stale entry stay); the
     /// user's own is accepted. The order (this check before anything is written) is held by
-    /// `a_scratch_directory_another_account_owns_is_left_as_it_was` where a user namespace can be
-    /// made.
+    /// [`another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written`].
     #[test]
     fn an_existing_scratch_directory_of_another_account_is_refused() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -20148,6 +20161,52 @@ mod tests {
             "a scratch directory another account owns was taken: {refused:?}"
         );
         assert_eq!(existing_scratch_alone(&base, me), Ok(()), "(control)");
+    }
+
+    /// Lane C2.4 of 0.11.2, ruling 2 (the order, on any platform): the real [`scratch_base_at`]
+    /// with an effective user that is not the owner of the existing scratch directory (the test's
+    /// own directory then looks like another account's) refuses with the words before anything
+    /// is written into it: no `.gitignore`, the stale entry kept. The control, the owner as the
+    /// effective user, is accepted and gets its `.gitignore` (so the refused run reached the
+    /// directory the write would be made in).
+    #[test]
+    fn another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-other-owner-order");
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let place = Place {
+            top: repo.clone(),
+            own: repo.join(".git/deep-diff-forge"),
+            common: repo.join(".git"),
+            git_dir: repo.join(".git"),
+            id: "1".to_owned(),
+        };
+        let named = scratch.join("state/deep-diff-forge/scratch");
+        std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = std::fs::metadata(&named).unwrap().uid();
+        let refused = scratch_base_at(&place, None, &named, owner.wrapping_add(1));
+        assert!(
+            !named.join(".gitignore").exists(),
+            "the scratch directory's .gitignore was written before its owner was asked"
+        );
+        assert!(
+            named.join("tmp-r0123456789abcdef/work").is_dir(),
+            "the other account's stale entry was removed"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("is not the user's alone")),
+            "a scratch directory another account owns was taken: {refused:?}"
+        );
+        let taken = scratch_base_at(&place, None, &named, owner);
+        assert!(taken.is_ok(), "(control) {taken:?}");
+        assert!(
+            named.join(".gitignore").exists(),
+            "(control) the owner's scratch directory got no .gitignore"
+        );
     }
 
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with

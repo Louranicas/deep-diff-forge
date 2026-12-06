@@ -2501,22 +2501,13 @@ fn a_check_whose_session_cannot_be_resolved_answers_before_the_scratch() {
 /// wrote its `.gitignore` into it and cleared that account's stale `tmp-r…`. In a user namespace
 /// (`unshare --map-root-user --map-auto`: uid 0 there is this account, uid 1000 there a
 /// subordinate id, another account) the check is refused with the words and the other account's
-/// directory is as it was: its listing and its stale entry. Skipped where no such namespace can be
-/// made unprivileged (the order is then held by the unit member
-/// `an_existing_scratch_directory_of_another_account_is_refused` and the plant).
+/// directory is as it was: its listing and its stale entry. Skipped, with the cause, where the
+/// setup itself cannot be done: no such namespace can be made, or the directory cannot be given to
+/// another account inside it (a runner that restricts unprivileged namespaces). The order holds
+/// on every platform by the unit member
+/// `another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written`.
 #[test]
 fn a_scratch_directory_another_account_owns_is_left_as_it_was() {
-    let usable = Command::new("unshare")
-        .args(["--map-root-user", "--map-auto", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|done| done.success());
-    if !usable {
-        eprintln!("SKIPPED: no user namespace with subordinate ids can be made here");
-        return;
-    }
     let scratch = Scratch::new("agent-check-scratch-other-account");
     let (home, root) = repository(&scratch);
     let fail = scratch.join("judge");
@@ -2526,8 +2517,8 @@ fn a_scratch_directory_another_account_owns_is_left_as_it_was() {
     std::fs::create_dir_all(base.join("tmp-r0123456789abcdef/work")).unwrap();
     let out = scratch.join("seen");
     std::fs::create_dir(&out).unwrap();
-    // in the namespace: the directory given to uid 1000 there, the check run, what is there
-    // after read, and the directory given back to this account (uid 0 there) for the cleanup
+    // in the namespace: the directory given to uid 1000 there (the setup), the check run, what is
+    // there after read, and the directory given back to this account (uid 0 there) for the cleanup
     let inner = r#"set -u
 B=$1; S=$2; J=$3; O=$4
 if chown -R 1000:1000 "$S" && chmod 0700 "$S"; then
@@ -2538,6 +2529,7 @@ else
   echo setup >"$O/rc"
 fi
 chown -R 0:0 "$S"
+exit 0
 "#;
     let done = Command::new("unshare")
         .args(["--map-root-user", "--map-auto", "sh", "-c", inner, "sh"])
@@ -2552,15 +2544,35 @@ chown -R 0:0 "$S"
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(done.success(), "(control) the namespace's script failed");
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
     let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
-    assert_ne!(
-        read("rc").trim(),
-        "setup",
-        "(control) the directory could not be given to another account"
-    );
+    // The skip is decided by the setup itself, never by a separate probe.
+    let said =
+        |done: &std::process::Output| String::from_utf8_lossy(&done.stderr).trim().to_owned();
+    match &done {
+        Err(e) => {
+            eprintln!("SKIPPED: unshare could not be started: {e}");
+            return;
+        }
+        Ok(done) if !done.status.success() || read("rc").is_empty() => {
+            eprintln!(
+                "SKIPPED: no user namespace with subordinate ids could be made here ({}): {}",
+                done.status,
+                said(done)
+            );
+            return;
+        }
+        Ok(done) if read("rc").trim() == "setup" => {
+            eprintln!(
+                "SKIPPED: the directory could not be given to another account in the user namespace: {}",
+                said(done)
+            );
+            return;
+        }
+        Ok(_) => {}
+    }
     assert_eq!(
         read("owner").trim(),
         "1000",
