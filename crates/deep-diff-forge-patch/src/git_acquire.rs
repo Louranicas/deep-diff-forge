@@ -737,12 +737,19 @@ impl Runner<'_> {
             kept
         });
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // (review of STREAM, C-M1 a: set when the read is given up; the reader checks it before
+        // each record and the look within its per-record work, so it ends within one record's
+        // work. Before, a reader left at the deadline went on for minutes at a full core)
+        let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut keep = keep;
+        keep.halt_with(std::sync::Arc::clone(&halt));
         let stdout = child.stdout.take();
         let flag = std::sync::Arc::clone(&stopped);
+        let halted = std::sync::Arc::clone(&halt);
         let stdout_reader = std::thread::spawn(move || {
             let mut keep = keep;
             let read = stdout.map_or(Ok(()), |pipe| {
-                read_index_records(pipe, record_most, &mut keep)
+                read_index_records(pipe, record_most, &mut keep, &halted)
             });
             if matches!(read, Err(Stopped::Early(_))) {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -762,6 +769,7 @@ impl Runner<'_> {
         let mut pause = std::time::Duration::from_millis(1);
         let status = loop {
             if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                halt.store(true, std::sync::atomic::Ordering::SeqCst);
                 reaped(&mut child);
                 drop(stderr_reader);
                 // (the reader set the flag as its last act: it is ending, not waiting on Git)
@@ -777,9 +785,18 @@ impl Runner<'_> {
                 break status;
             }
             if deadline_after(std::time::Duration::ZERO) >= self.deadline {
+                halt.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Git finished, and the look at what it listed did not: the look is what did not
+                // finish within the bounds (review of STREAM, C-M1 a: "`git ls-files` did not
+                // finish" was said of a Git that had)
+                let finished = matches!(child.try_wait(), Ok(Some(_)));
                 reaped(&mut child);
-                // (detached, not joined: a process Git started can hold the pipes open)
+                // (detached, not joined: a process Git started can hold the pipes open; the
+                // reader ends within one record's work, by the flag)
                 drop((stdout_reader, stderr_reader));
+                if finished {
+                    return Ok(Err(ListingStop::Unfinished));
+                }
                 return Err(GitAcquireError::TimedOut {
                     command,
                     limit_ms: self.options.time_limit.as_millis(),
@@ -793,6 +810,7 @@ impl Runner<'_> {
         let at_end = match read {
             Ok(()) => None,
             Err(Stopped::Early(why)) => return Ok(Err(why)),
+            Err(Stopped::Halted) => return Ok(Err(ListingStop::Unfinished)),
             Err(Stopped::Io(e)) => return Err(spawn_err(e)),
             Err(Stopped::AtEnd(why)) => Some(why),
         };
@@ -834,6 +852,8 @@ enum ListingStop {
     /// A tracked path's working-tree entry could not be looked at by `lstat` for a reason Git,
     /// looking at the same path by its relative name, need not meet.
     Unlooked,
+    /// Git finished within the time limit and the look at what it listed did not.
+    Unfinished,
 }
 
 /// How [`read_index_records`] ended short of the listing's end.
@@ -845,6 +865,8 @@ enum Stopped {
     AtEnd(ListingStop),
     /// The pipe could not be read.
     Io(std::io::Error),
+    /// The read was given up ([`Runner::index_listing`]'s flag): the reader stopped before a record.
+    Halted,
 }
 
 /// What a look keeps of each record of a streamed index listing ([`Runner::index_listing`]).
@@ -852,6 +874,9 @@ trait KeepRecords {
     /// One record: its mode, as the octal number Git printed, and its path. An error stops the
     /// listing: what is kept would pass its bound, or the record is not one the look understands.
     fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop>;
+
+    /// The flag set when the read is given up, for a look whose per-record work can be long.
+    fn halt_with(&mut self, _halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
 }
 
 /// One record of `git ls-files --stage -z` without its NUL, read against the form Git 2.56.1
@@ -896,11 +921,15 @@ fn read_index_records<R: std::io::Read, K: KeepRecords>(
     pipe: R,
     most: usize,
     keep: &mut K,
+    halt: &std::sync::atomic::AtomicBool,
 ) -> Result<(), Stopped> {
     use std::io::BufRead as _;
     let mut pipe = std::io::BufReader::with_capacity(64 * 1024, pipe);
     let mut record = Vec::new();
     loop {
+        if halt.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Stopped::Halted);
+        }
         record.clear();
         let read = (&mut pipe)
             .take(most as u64 + 1)
@@ -1001,6 +1030,8 @@ struct DirectoryTypes {
     /// prefix found last that ends the way (a link, a non-directory, nothing there).
     plain: Option<Vec<u8>>,
     ended: Option<Vec<u8>>,
+    /// Set when the read is given up: a directory read stops (and stands for nothing).
+    halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Hashes of the parents listed so far (a collision only sends a path to `lstat`), at most
     /// [`LISTED_MOST`].
     listed: std::collections::HashSet<u64>,
@@ -1018,6 +1049,7 @@ impl DirectoryTypes {
             entries: None,
             plain: None,
             ended: None,
+            halt: None,
             listed: std::collections::HashSet::new(),
             hasher: std::collections::hash_map::RandomState::new(),
         }
@@ -1052,8 +1084,11 @@ impl DirectoryTypes {
             }
             self.listed.insert(key);
             self.parent = Some(parent.to_vec());
-            self.entries =
-                entry_types(&top.join(path_from_bytes(parent.to_vec())), INDEX_KEPT_MOST);
+            self.entries = entry_types(
+                &top.join(path_from_bytes(parent.to_vec())),
+                INDEX_KEPT_MOST,
+                self.halt.as_deref(),
+            );
         }
         // (only a name the read listed byte for byte is answered from it: review of STREAM, C-H1)
         match self.entries.as_ref().and_then(|entries| entries.get(name)) {
@@ -1148,7 +1183,11 @@ const ENTRY_COUNTED: usize = 64;
 /// empty where `dir` does not exist, is not a directory, or is a loop of links; `None` where it
 /// cannot stand for an `lstat` of each path under it (its names and [`ENTRY_COUNTED`] bytes each
 /// passing `most`, [`INDEX_KEPT_MOST`] for a read).
-fn entry_types(dir: &Path, most: usize) -> Option<std::collections::HashMap<Vec<u8>, bool>> {
+fn entry_types(
+    dir: &Path,
+    most: usize,
+    halt: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<std::collections::HashMap<Vec<u8>, bool>> {
     /// `ELOOP`: Linux's number, else the BSDs' and macOS's.
     const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
     let entries = match std::fs::read_dir(dir) {
@@ -1165,7 +1204,12 @@ fn entry_types(dir: &Path, most: usize) -> Option<std::collections::HashMap<Vec<
     };
     let mut types = std::collections::HashMap::new();
     let mut bytes = 0_usize;
-    for entry in entries {
+    for (at, entry) in entries.enumerate() {
+        // (the flag is read every 1,024 entries: a read given up stops here, standing for nothing)
+        if at % 1024 == 0 && halt.is_some_and(|halt| halt.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return None;
+        }
         let entry = entry.ok()?;
         // (`DirEntry::file_type` is the entry's own type, never followed)
         let is_dir = entry.file_type().ok()?.is_dir();
@@ -1228,6 +1272,10 @@ impl Gitlinks {
 }
 
 impl KeepRecords for Gitlinks {
+    fn halt_with(&mut self, halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.types.halt = Some(halt);
+    }
+
     fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop> {
         match (mode & TYPE_BITS, &self.top) {
             (GITLINK_TYPE, _) => {}
@@ -4314,6 +4362,15 @@ mod index_listing_tests {
 
     const ID: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    /// `read_index_records` with a flag that is never set.
+    fn read_now<R: std::io::Read, K: KeepRecords>(
+        pipe: R,
+        most: usize,
+        keep: &mut K,
+    ) -> Result<(), Stopped> {
+        read_index_records(pipe, most, keep, &std::sync::atomic::AtomicBool::new(false))
+    }
+
     /// The earlier reader of `look_at_submodules`, as it stood at `b2f5f051`: the whole listing,
     /// each NUL-ended entry split at its first tab, a gitlink where the entry starts `160000 `.
     fn whole_gitlinks(listing: &[u8]) -> Vec<Vec<u8>> {
@@ -4436,7 +4493,7 @@ mod index_listing_tests {
         assert!(whole.len() > 50, "(control) the corpus holds gitlinks");
         for step in 1..=64 {
             let mut kept = Gitlinks::new(INDEX_KEPT_MOST);
-            let read = read_index_records(
+            let read = read_now(
                 Chunked {
                     data: &listing,
                     step,
@@ -4451,7 +4508,7 @@ mod index_listing_tests {
                 "chunks of {step}: the gitlinks differ"
             );
             let mut tree = Tracked::new(INDEX_KEPT_MOST);
-            let read = read_index_records(
+            let read = read_now(
                 Chunked {
                     data: &listing,
                     step,
@@ -4535,7 +4592,7 @@ mod index_listing_tests {
     fn the_reader_stops_at_each_bound_and_never_skips() {
         let gitlink = record("160000", 0, b"m");
         let read = |data: &[u8], most: usize, keep: &mut Gitlinks| {
-            read_index_records(Chunked { data, step: 7 }, most, keep)
+            read_now(Chunked { data, step: 7 }, most, keep)
         };
         // a record of exactly `most` bytes is read; one more byte is too long
         let most = gitlink.len() - 1;
@@ -4572,13 +4629,13 @@ mod index_listing_tests {
         // the tree's bound: what it holds, never past it
         let deep = record("100644", 0, b"a/b/c/f");
         let mut tree = Tracked::new(usize::MAX);
-        assert!(read_index_records(&deep[..], 1024, &mut tree).is_ok());
+        assert!(read_now(&deep[..], 1024, &mut tree).is_ok());
         let held = tree.kept();
         let mut tree = Tracked::new(held);
-        assert!(read_index_records(&deep[..], 1024, &mut tree).is_ok());
+        assert!(read_now(&deep[..], 1024, &mut tree).is_ok());
         let mut tree = Tracked::new(held - 1);
         assert!(matches!(
-            read_index_records(&deep[..], 1024, &mut tree),
+            read_now(&deep[..], 1024, &mut tree),
             Err(Stopped::Early(ListingStop::Kept))
         ));
         assert!(tree.kept() < held, "the tree passed its bound");
@@ -4597,7 +4654,7 @@ mod index_listing_tests {
         let (_, prefixes) = whole_sets(&listing);
         let every_prefix: usize = prefixes.iter().map(Vec::len).sum();
         let mut tree = Tracked::new(INDEX_KEPT_MOST);
-        assert!(read_index_records(&listing[..], INDEX_RECORD_MOST, &mut tree).is_ok());
+        assert!(read_now(&listing[..], INDEX_RECORD_MOST, &mut tree).is_ok());
         assert!(
             every_prefix > 100 * listing.len(),
             "(control) every prefix as its own path: {every_prefix} bytes for a listing of {}",
@@ -4710,7 +4767,7 @@ mod index_listing_tests {
         let mut types = DirectoryTypes::new();
         let answer = types.is_directory(&top, b"r/d");
         let lstat = entry_is_a_directory(&top, b"r/d");
-        let read_stands = entry_types(&top.join("r"), INDEX_KEPT_MOST).is_some();
+        let read_stands = entry_types(&top.join("r"), INDEX_KEPT_MOST, None).is_some();
         std::fs::set_permissions(top.join("r"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(lstat, Ok(false), "(control) the lstat is refused");
         assert_eq!(
@@ -4757,6 +4814,43 @@ mod index_listing_tests {
         }
     }
 
+    /// Review of STREAM, C-M1 a: once the read is given up (the flag set), the reader stops before
+    /// the next record, and a directory read in progress stops too and stands for nothing.
+    #[test]
+    fn the_reader_stops_within_one_record_once_the_read_is_given_up() {
+        struct Halting {
+            seen: usize,
+            halt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl KeepRecords for Halting {
+            fn record(&mut self, _mode: u32, _path: &[u8]) -> Result<(), ListingStop> {
+                self.seen += 1;
+                self.halt.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let listing: Vec<u8> = (0..5).flat_map(|_| record("100644", 0, b"f")).collect();
+        let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut keep = Halting {
+            seen: 0,
+            halt: std::sync::Arc::clone(&halt),
+        };
+        let read = read_index_records(&listing[..], 1024, &mut keep, &halt);
+        assert!(matches!(read, Err(Stopped::Halted)), "{read:?}");
+        assert_eq!(keep.seen, 1, "records read after the flag");
+        let dir = Scratch::new("listing-halted-read");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        assert!(
+            entry_types(dir.path(), INDEX_KEPT_MOST, None).is_some(),
+            "(control)"
+        );
+        assert_eq!(
+            entry_types(dir.path(), INDEX_KEPT_MOST, Some(&halt)),
+            None,
+            "a directory read went on after the flag"
+        );
+    }
+
     /// Review of STREAM, C-L2: the directory read counts each entry's name and 64 bytes beside
     /// it, and stops standing for the `lstat`s past its bound, at the exact edge.
     #[test]
@@ -4767,10 +4861,10 @@ mod index_listing_tests {
         std::fs::write(top.join("bb"), "b").unwrap();
         std::fs::write(top.join("ccc"), "c").unwrap();
         let counted = 1 + 2 + 3 + 3 * ENTRY_COUNTED;
-        let read = entry_types(&top, counted).expect("at the bound");
+        let read = entry_types(&top, counted, None).expect("at the bound");
         assert_eq!(read.get(&b"a"[..]), Some(&true));
         assert_eq!(read.get(&b"bb"[..]), Some(&false));
-        assert_eq!(entry_types(&top, counted - 1), None, "past the bound");
+        assert_eq!(entry_types(&top, counted - 1, None), None, "past the bound");
     }
 
     /// A stand-in Git running `script` (its arguments ignored).
@@ -4819,6 +4913,63 @@ mod index_listing_tests {
     }
 
     const GL: &str = "printf '160000 0123456789abcdef0123456789abcdef01234567 0\\tm\\0'";
+
+    /// What a slow look keeps: each record counted, then a pause of 100 ms.
+    struct Slow(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl KeepRecords for Slow {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: a look slower than the read's time limit"
+        )]
+        fn record(&mut self, _mode: u32, _path: &[u8]) -> Result<(), ListingStop> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Ok(())
+        }
+    }
+
+    /// Review of STREAM, C-M1 a: Git lists 50 records and exits at once; the look at them is
+    /// slower than the time limit. The read is refused as a look that did not finish (not as a
+    /// Git that did not: the first build said "`git ls-files` did not finish"), and the reader,
+    /// given up, stops within one record: the count stays where it was.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: waits to see that the reader does not go on"
+    )]
+    fn a_look_slower_than_the_time_limit_stops_and_says_so() {
+        let one = "printf '100644 0123456789abcdef0123456789abcdef01234567 0\\tf\\0'";
+        let (dir, mut options) = stub(
+            "slow-look",
+            &format!("i=0; while [ $i -lt 50 ]; do {one}; i=$((i+1)); done\n"),
+        );
+        options.time_limit = std::time::Duration::from_millis(400);
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner = Runner {
+            options: &options,
+            cwd: dir.path().to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        };
+        let done = runner.index_listing(Slow(std::sync::Arc::clone(&seen)));
+        assert!(
+            matches!(done, Ok(Err(ListingStop::Unfinished))),
+            "{:?}",
+            done.map(|inner| inner.map(|_| ()))
+        );
+        let at_answer = seen.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let later = seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            later <= at_answer + 1,
+            "the reader went on: {at_answer} then {later}"
+        );
+        assert!(
+            later < 50,
+            "(control) the look was slower than the limit: {later}"
+        );
+    }
 
     /// One probe per way out of the streamed listing (the exit list of lane STREAM's row 1): the
     /// deadline; Git failing; Git killed by a signal inside a record; a record cut by the end
