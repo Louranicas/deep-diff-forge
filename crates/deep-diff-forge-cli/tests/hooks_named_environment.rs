@@ -492,6 +492,23 @@ fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
     }
 }
 
+/// What `said` says, comparable across two probes: the probe's own path written `<P>`, and a line
+/// in which a path was cut to fit (with `…`) kept up to its first quote (the cut falls elsewhere
+/// for paths of another length).
+fn comparable(said: &str, p: &Probe) -> String {
+    said.replace(p.base.to_str().unwrap(), "<P>")
+        .lines()
+        .map(|line| {
+            if line.contains('…') {
+                line.split('"').next().unwrap_or(line).to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// One entry point of the hooks, run in a probe with an environment: what it said.
 type Entry = Box<dyn Fn(&Probe, &[(&str, &str)]) -> String>;
 
@@ -499,8 +516,7 @@ type Entry = Box<dyn Fn(&Probe, &[(&str, &str)]) -> String>;
 /// `agent check`, `agent doctor --gate`, `agent verify-branch` and `agent policy-accept`, each run
 /// in two probes made alike (the same commits), one with the generated set of
 /// [`every_variable_outside_the_named_list_never_reaches_the_hooks_git`] and one without it: the
-/// answers are the same (each probe's own path written `<P>`) and no name of the set reaches a Git
-/// call.
+/// answers are the same ([`comparable`]) and no name of the set reaches a Git call.
 #[test]
 fn every_entry_point_starts_its_git_from_the_named_environment() {
     let judge_arg = |p: &Probe| p.judge.to_str().unwrap().to_owned();
@@ -566,11 +582,11 @@ fn every_entry_point_starts_its_git_from_the_named_environment() {
     ];
     for (what, entry) in &entries {
         let c = Probe::new("entries-control");
-        let control = entry(&c, &[]).replace(c.base.to_str().unwrap(), "<P>");
+        let control = comparable(&entry(&c, &[]), &c);
         let p = Probe::new("entries");
         let set = p.hostile();
         let extra: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let got = entry(&p, &extra).replace(p.base.to_str().unwrap(), "<P>");
+        let got = comparable(&entry(&p, &extra), &p);
         let reached = p.reached(&looked_for(&set), what);
         assert!(
             reached.is_empty(),
