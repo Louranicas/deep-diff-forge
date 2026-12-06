@@ -2335,3 +2335,74 @@ fn the_admitted_ranker_is_started_without_the_widening_variables() {
         );
     }
 }
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 6 (the Claude reviewer's C-L1): `XDG_STATE_HOME=<o>/lnk/../
+/// missing/..` with `<o>/lnk` a link into the working tree passed the check made before anything
+/// is made (read by name it lies outside), and `missing/` and `deep-diff-forge/scratch/` were made
+/// in the working tree before the check after the making refused. A part before a `..` that does
+/// not exist yet is refused before anything is made now: the check exits 3 with words, and the
+/// working tree's listing is unchanged.
+#[test]
+fn a_dot_dot_after_a_link_makes_nothing_in_the_working_tree() {
+    let scratch = Scratch::new("agent-check-dotdot-link");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/kept.rs"), "fn k() {}\n").unwrap();
+    git(&root, &["add", "sub/kept.rs"]);
+    git(&root, &["commit", "--quiet", "-m", "sub"]);
+    let outside = scratch.join("o");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(root.join("sub"), outside.join("lnk")).unwrap();
+    let listing = |root: &Path| {
+        let mut all: Vec<String> = walk_names(root);
+        all.sort();
+        all
+    };
+    let before = listing(&root);
+    let state = format!("{}/lnk/../missing/..", outside.display());
+    let mut command = ddf(&home, &root);
+    command.env("XDG_STATE_HOME", &state).args([
+        "agent",
+        "check",
+        "--judge",
+        fail.to_str().unwrap(),
+    ]);
+    let (code, stdout, stderr) = finish(command, "");
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(
+        stderr.contains("names a directory that does not exist yet before a `..`"),
+        "{stderr}"
+    );
+    assert_eq!(
+        listing(&root),
+        before,
+        "directories were made in the working tree before the refusal"
+    );
+}
+
+/// Every path under `dir`, relative, without what is under `.git`.
+fn walk_names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).unwrap().flatten() {
+            let path = entry.path();
+            let name = path
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if name == ".git" {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(name);
+        }
+    }
+    out
+}

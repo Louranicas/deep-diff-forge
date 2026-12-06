@@ -888,10 +888,24 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
             .find(|(_, dir)| at.starts_with(dir))
             .map(|(what, dir)| scratch_inside_words(&named, what, dir))
     };
-    // Before anything is made: as the path resolves as far as it exists, and as it reads with
-    // its `.` and `..` taken out by name (a `..` past a directory that does not exist yet would
-    // otherwise be made through); refused where either lies inside.
-    if let Some(words) = inside(&resolved(&named)).or_else(|| inside(&same_form(&named))) {
+    // Before anything is made: as the path resolves as far as it exists, as it reads with its
+    // `.` and `..` taken out by name, and as the system takes them out, each `..` from where the
+    // part before it leads ([`through_links`]); refused where any lies inside. Where a part
+    // before a `..` does not exist yet, the system's reading is not known before it is made
+    // (ruling 1 of the lane, the Claude reviewer's C-L1: `<o>/link/../missing/..`, the link into
+    // the working tree, made `missing/` and the scratch directory in the tree before the check
+    // after the making refused): refused before anything is made. So nothing is made in a judged
+    // tree, the Git directory or the common directory before a refusal.
+    let Some(by_system) = through_links(&named) else {
+        return Err(format!(
+            "the hooks' scratch directory {} names a directory that does not exist yet before a `..`, so where it would be made cannot be told before it is made: set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory, without such a `..`",
+            shown(&named)
+        ));
+    };
+    if let Some(words) = inside(&resolved(&named))
+        .or_else(|| inside(&same_form(&named)))
+        .or_else(|| inside(&by_system))
+    {
         return Err(words);
     }
     let base = match state_dir_at(Ok(named.clone()), true) {
