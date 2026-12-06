@@ -1149,9 +1149,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (measured on 0.11.1: an added `token = "…"` line of each form was not labelled, the `AKIA`
   control was). The forms are read beside the set's eighteen, none of which is changed, so every
   line 0.11.1 calls a secret is still one; and an item is marked as one release 0.8.3 listed only
-  by the reading this code attributes to release 0.8.3: the eighteen forms of 0.11.1's table,
-  seven of which were added in 0.10.0 (KI-337). So the six never take a place the bounded
-  evidence list keeps for those items (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
+  by that release's own reading of a secret (its eleven forms, since lane RANK-ATTR below; until
+  then the eighteen forms of 0.11.1's table, seven of which were added in 0.10.0: KI-337). So the
+  six never take a place the bounded evidence list keeps for those items (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
   `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`,
   `the_six_forms_never_take_the_places_kept_for_what_0_8_3_listed`). After release-attributed
   locations are kept, an unrepresented signal can take a remaining place. With one new-form line
@@ -1249,6 +1249,37 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     left part of the record in the store; if setting the length back fails too, the sentence says
     the last line may be incomplete and to remove it if the store cannot be read.
   - Nothing removes records from a store: it is its user's data.
+
+### Fixed (lane RANK-ATTR: the bounded evidence list keeps what release 0.8.3 really listed)
+
+- **The seven token forms 0.10.0 added no longer take the places kept for release 0.8.3's
+  items** (register KI-337; Astra's AGY1-A-R2-M2 and R3-M2, measured against the 0.8.3
+  binary). When a file has more than 32 evidence items, the list holds first the items 0.8.3
+  listed. Since 0.10.0 a `secret_like` item counted as that release's when any of the eighteen
+  forms of the table matched, seven of which (GitLab's `glpat-`, `gldt-`, `glrt-`, `glcbt-`,
+  `glptt-`, `gloas-` and `github_pat_`) 0.8.3 never had. So 31 earlier lines holding one of them,
+  then a line 0.8.3 found (`eval(` in Python, `unsafe` in Rust) and an `AKIA` credential line,
+  listed the first but not the credential line, and 32 listed neither, where 0.8.3 lists both
+  (each of the seven forms, in Python and in Rust; the same on 0.10.0, 0.11.1 and this branch
+  before the fix). An item is now 0.8.3's only by that release's own reading of a secret: its
+  private key header and its eleven forms (`AKIA`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`,
+  `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `sk_live_`), in each of the three readings that mark an
+  item as the release's. What is found does not change: every form flagged before is flagged,
+  and no score or `signals` list moves
+  (`the_seven_forms_of_0_10_0_never_take_the_places_kept_for_what_0_8_3_listed`,
+  `each_reader_attributes_a_secret_to_0_8_3_only_by_its_own_forms`,
+  `the_rows_attributed_to_0_8_3_are_its_eleven_forms`). The property test
+  `the_bounded_list_holds_every_item_0_8_3_listed` had passed throughout: its generated lines held
+  no token and its reference asked the product's own secret reading; it now holds token lines of
+  0.8.3, 0.10.0 and 0.11.2 and reads 0.8.3 with that release's forms written out in the test.
+- **Reports differently.** In a file with more than 32 evidence items, a location of one of the
+  seven forms that 0.10.0 to 0.11.1 listed ahead of later items, because it was taken for 0.8.3's,
+  now comes after 0.8.3's items: on the inputs above the list holds 30 of the early token lines
+  and both of 0.8.3's locations, where 0.11.1 held 31 or 32 token lines; a `diagnostics.v0` code of
+  such a location is `@line` where it was `@file` (33 `glpat-` lines above a `postinstall` line of
+  a `package.json`: `build_hook@line`, as 0.8.3 listed line 34). On the comparison corpus
+  (7,715 patches) no list changes: `rank.v0` and `diagnostics.v0` are byte-identical to the
+  branch's apart from `scorer_sha256`, which moves as for every ranking source change.
 
 ## [0.11.1] - 2026-11-30
 
