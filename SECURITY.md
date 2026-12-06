@@ -555,22 +555,27 @@ path to mount that is not UTF-8 or holds `:` or `,` is refused before the sandbo
   store, checks that the store's path still names the file it locked, counts the
   store's lines as its readers count them (each line's length, the size, UTF-8 and the
   number of records; only the report's loader parses the receipts) and only then
-  appends. So no sequence of `learn record` calls of this release, one at a time or
-  together on a filesystem that enforces their locks, makes a store its readers accept
-  unreadable: a receipt that would pass the record budget, the size budget, or take an
+  appends. A receipt that would pass the record budget, the size budget, or take an
   unterminated last line past the per-record budget is refused (exit 3) and nothing is
-  written (0.11.1 wrote past the record budget, two writers at once could pass the size
+  written, one call at a time or several together on a filesystem that enforces their
+  locks (0.11.1 wrote past the record budget, two writers at once could pass the size
   budget, and a last line of exactly 1 MiB with no newline was made unreadable;
   `an_append_at_the_record_budget_is_refused_and_writes_nothing`,
   `writers_at_once_at_the_record_budget_never_pass_it`,
   `writers_at_once_near_the_size_budget_never_pass_it`,
-  `an_unterminated_last_line_at_the_per_record_budget_takes_no_append`). A write the
-  system cuts short (a full disk, a file-size limit) is taken back: the writer, still
-  holding the lock, sets the file back to its length before the append and says the
-  store was restored (`a_write_cut_short_leaves_the_store_as_it_was`; if that fails too
-  it says the last line may be incomplete). This holds unless the writing process is
-  killed during the write (a signal, a crash, power): the incomplete last line then
-  makes the store unreadable until its user removes that line. A store
+  `an_unterminated_last_line_at_the_per_record_budget_takes_no_append`). Budget
+  refusals leave the file unchanged. After a write error the writer tries to restore the
+  original length while holding the lock. If restoration succeeds, nothing was recorded.
+  If it fails, the CLI reports both errors and part of the append may remain. A write
+  the system refuses part-way (a full disk, or a file-size limit when the process
+  ignores SIGXFSZ) is taken back: the writer, still holding the lock, sets the file back
+  to its length before the append and says the store was restored
+  (`a_write_cut_short_leaves_the_store_as_it_was`; if that fails too it says the last
+  line may be incomplete). This holds unless the writing process is killed during the
+  write (a signal, including the SIGXFSZ that a file-size limit sends by default, a
+  crash, power). If a writer stops before it restores the file, check the store before
+  retrying. A partial JSON receipt can make it unreadable. A complete receipt missing
+  only its newline already counts, and retrying can duplicate it. A store
   replaced while a writer waits for the lock takes no record (the writer refuses;
   `learn_record_refuses_a_store_replaced_while_it_waits`). The lock is advisory: a
   program that writes the file without it, a writer of 0.11.1 or earlier, and a

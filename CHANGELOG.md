@@ -728,19 +728,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   The writer now takes an exclusive `flock` of the store, checks that the store's path still
   names the file it locked, counts the store's lines as its readers count them (their lengths,
   the size, UTF-8 and the number of records), and appends only when the store then stays within
-  every budget; otherwise it writes nothing. A write the system cuts short (a full disk, a
-  file-size limit) is taken back: the writer sets the file back to its length before the append
-  and says so (0.11.1 left part of the record: 20 of 200 bytes made the store unreadable, 199 left
-  a record without its newline that a retry duplicated). This holds between writers of this
-  release on a filesystem that enforces their locks, unless the writing process is killed during
-  the write (a signal, a crash, power): the incomplete last line then makes the store unreadable
-  until its user removes that line
+  every budget; otherwise it writes nothing. Budget refusals leave the file unchanged. After a
+  write error the writer tries to restore the original length while holding the lock. If
+  restoration succeeds, nothing was recorded. If it fails, the CLI reports both errors and part
+  of the append may remain. A write the system refuses part-way (a full disk, or a file-size
+  limit when the process ignores SIGXFSZ) is taken back: the writer sets the file back to its
+  length before the append and says so (0.11.1 left part of the record: 20 of 200 bytes made the
+  store unreadable, 199 left a record without its newline that a retry duplicated). This holds
+  between writers of this release on a filesystem that enforces their locks, unless the writing
+  process is killed during the write (a signal, including the SIGXFSZ that a file-size limit
+  sends by default, a crash, power)
   (`a_write_cut_short_leaves_the_store_as_it_was`,
   `an_append_at_the_record_budget_is_refused_and_writes_nothing`,
   `writers_at_once_at_the_record_budget_never_pass_it`,
   `writers_at_once_near_the_size_budget_never_pass_it`,
   `an_unterminated_last_line_at_the_per_record_budget_takes_no_append`,
-  `learn_record_at_the_record_budget_is_refused_by_name_and_writes_nothing`).
+  `learn_record_at_the_record_budget_is_refused_by_name_and_writes_nothing`). If a writer stops
+  before it restores the file, check the store before retrying. A partial JSON receipt can make
+  it unreadable. A complete receipt missing only its newline already counts, and retrying can
+  duplicate it.
 - **A store replaced while `learn record` waits takes no record.** A copy renamed over the store
   while a writer waited for the lock (an editor's save) got the record in the unlinked file, and
   "recorded" was said; the writer now refuses
@@ -794,7 +800,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     remove that line yourself, or move the file aside to start an empty store.", where 0.11.1
     said "io error: receipt record exceeds the per-record budget" (and its `learn record`
     appended to the store).
-  - A write the system cuts short: "… could not take this receipt: the write failed (<the
+  - A write the system refuses part-way: "… could not take this receipt: the write failed (<the
     system's words>) and the store was restored: nothing was recorded.", exit 3, where 0.11.1
     left part of the record in the store; if setting the length back fails too, the sentence says
     the last line may be incomplete and to remove it if the store cannot be read.

@@ -70,7 +70,8 @@ pub enum StoreRefusal {
     /// The store's path named another file (or none) once the writer had the lock: the store was
     /// replaced or moved while it waited; nothing was written.
     Replaced,
-    /// The system cut the append short (a full disk, a file-size limit): `write` is its error.
+    /// The system refused the append part-way (a full disk, or a file-size limit when the
+    /// process ignores SIGXFSZ; by default that signal ends the process): `write` is its error.
     /// The writer, still holding the lock, set the file back to its length before the append;
     /// `restore` is `None` when that worked (nothing was recorded), else its error: the store's
     /// last line may then be incomplete (review 2 of lane LEARN, row 1).
@@ -202,14 +203,20 @@ pub fn receipts_path(dir: &Path) -> PathBuf {
 /// final newline) gets one first, so the new receipt is its own line and is
 /// never glued onto the last one.
 ///
-/// It never makes a readable store unreadable (register KI-279): under an exclusive `flock` of
+/// Budget refusals leave the file unchanged (register KI-279): under an exclusive `flock` of
 /// the store, taken before the store is read and held until the write, it reads the store's
 /// lines as [`load_receipts`] does (one function, `scan_lines`) and appends only when the store
 /// then holds at most [`MAX_RECEIPTS`] records and 64 MiB. Two writers at once are counted one
-/// after the other. A write the system cuts short is taken back ([`StoreRefusal::WriteFailed`]);
-/// a writer killed during the write (a signal, a crash, power) leaves an incomplete last line,
-/// which makes the store unreadable until its user removes that line. (Before 0.11.2 the record
-/// count was not checked, the size was checked without a lock, and a cut write stayed.)
+/// after the other. A write the system refuses part-way (a full disk, or a file-size limit when
+/// the process ignores SIGXFSZ) is taken back ([`StoreRefusal::WriteFailed`]). After a write
+/// error the writer tries to restore the original length while holding the lock. If restoration
+/// succeeds, nothing was recorded. If it fails, the CLI reports both errors and part of the
+/// append may remain. A writer killed during the write (a signal, including the SIGXFSZ that a
+/// file-size limit sends by default, a crash, power) cannot take it back. If a writer stops
+/// before it restores the file, check the store before retrying. A partial JSON receipt can make
+/// it unreadable. A complete receipt missing only its newline already counts, and retrying can
+/// duplicate it. (Before 0.11.2 the record count was not checked, the size was checked without
+/// a lock, and a cut write stayed.)
 ///
 /// # Errors
 /// Returns an error if the directory cannot be created, the receipt cannot be
@@ -274,11 +281,14 @@ pub fn append_receipt(dir: &Path, receipt: &StrategyReceipt) -> Result<(), Learn
 }
 
 /// Append `bytes` to the locked store `file` of `length` bytes through `write`; when the write
-/// fails (the system cut it short: a full disk, a file-size limit), set the file back to `length`
-/// on the same descriptor, still under the lock, so no part of the record stays in the store
+/// fails (the system refused it part-way: a full disk, or a file-size limit when the process
+/// ignores SIGXFSZ), set the file back to `length` on the same descriptor, still under the lock,
+/// so that, when that succeeds, no part of the record stays in the store
 /// ([`StoreRefusal::WriteFailed`]; review 2 of lane LEARN, row 1). A writer killed during the
-/// write cannot do this: its incomplete last line then makes the store unreadable until its user
-/// removes that line.
+/// write (a signal, including the default SIGXFSZ of a file-size limit, a crash, power) cannot do
+/// this. If a writer stops before it restores the file, check the store before retrying. A
+/// partial JSON receipt can make it unreadable. A complete receipt missing only its newline
+/// already counts, and retrying can duplicate it.
 fn write_or_restore(
     file: &File,
     length: u64,
