@@ -42,7 +42,12 @@ pub const ARGS: &[&str] = &[
 /// (measured on the base: a shallow file outside the allowed root naming `HEAD` made a range read
 /// answer that `HEAD~1` names no commit, and a FIFO there was opened by every read),
 /// `GIT_REPLACE_REF_BASE` and `GIT_IMPLICIT_WORK_TREE` (each changed no answer: replace refs are
-/// off, and the acquisition names its Git directory and top level).
+/// off, and the acquisition names its Git directory and top level). And two of the pathspec
+/// variables (lane C2.4, ruling 0, Q2): measured on the build of row 4, `GIT_LITERAL_PATHSPECS=1`
+/// made the hooks read "the base commit has no policy file" where it has one, and
+/// `GIT_ICASE_PATHSPECS=1` made their `git ls-tree` of the policy fail (status 128); neither
+/// changed an answer of `review_change`, nor did `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS` and
+/// `GIT_ATTR_SOURCE`, which stay (measured harmless).
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -57,6 +62,8 @@ pub const ENV_REMOVED: &[&str] = &[
     "GIT_SHALLOW_FILE",
     "GIT_REPLACE_REF_BASE",
     "GIT_IMPLICIT_WORK_TREE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
@@ -97,6 +104,8 @@ mod tests {
             "GIT_SHALLOW_FILE",
             "GIT_REPLACE_REF_BASE",
             "GIT_IMPLICIT_WORK_TREE",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
         ] {
             assert!(ENV_REMOVED.contains(&name), "{name}");
         }

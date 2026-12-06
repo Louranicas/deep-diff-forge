@@ -1223,7 +1223,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   or a directory)"; 0.11.1 followed it. Replace the link by the file it points at. A directory there
   was refused before too, with other words ("cannot read the repository's info/exclude: Is a
   directory").
-- **Three more inherited Git variables are removed from every Git call the product makes**
+- **Five more inherited Git variables are removed from every Git call the product makes**
   (lane C2.4, register KI-019): `GIT_SHALLOW_FILE`, `GIT_REPLACE_REF_BASE` and
   `GIT_IMPLICIT_WORK_TREE`, which Git itself clears for a Git process it starts in another
   repository (`local_repo_env`, Git 2.56.1). Measured on the base `d4b4de4a` over `mcp` (0.11.1 not
@@ -1234,10 +1234,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (`the_variables_git_clears_for_another_repository_never_reach_review_changes_git`). Every other
   `GIT_*` variable of Git's `environment.h` is either removed, set, trusted by decision (the
   command-scope configuration) or, by reading, harmless, except `GIT_EXEC_PATH`,
-  `GIT_ATTR_SOURCE` and the four pathspec-magic variables (`GIT_LITERAL_PATHSPECS`,
-  `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS`), which the server's and the
-  hooks' Git still inherit (not measured; recorded for a later package). **Changed behaviour:** an
-  operator who set one of the three for DDF's Git no longer has it applied.
+  `GIT_ATTR_SOURCE` and the four pathspec-magic variables, measured then (ruling 0, Q2): over
+  `review_change` none of the six changed an answer; in the hooks' Git `GIT_LITERAL_PATHSPECS=1`
+  made `agent check` say "the base commit has no policy file" where it has one (and a stop gave
+  its judge no patch), and
+  `GIT_ICASE_PATHSPECS=1` made the policy's `git ls-tree` fail: both are removed from every Git
+  call too (`the_pathspec_variables_never_reach_the_hooks_git`). `GIT_GLOB_PATHSPECS`,
+  `GIT_NOGLOB_PATHSPECS` and `GIT_ATTR_SOURCE` changed nothing and stay (measured harmless);
+  `GIT_EXEC_PATH` ran no program of a canary directory, changed nothing and stays, trusted as
+  `PATH` is (SECURITY.md). **Changed behaviour:** an
+  operator who set one of these five for DDF's Git no longer has it applied.
 - **The judge is started without the Git variables that widen its arguments** (lane C2.4,
   register KI-018). The judge a hook starts (a stop's and `agent check`'s run, the usage asked
   for bound mode, `agent policy-accept`'s reading of a policy) inherited the hook's whole

@@ -1554,7 +1554,10 @@ says when it closed:
   owner's `filter.NAME.clean`; so since lane C1).
   (`an_owner_filter_runs_unless_the_repository_names_its_driver`) Whoever can write those files already runs code as the user without Git (the
   same-account boundary above, and Git's own model in git-config(1), "Protected
-  configuration"), and a filter there such as Git LFS defines what the repository stores:
+  configuration"); the same holds for `GIT_EXEC_PATH`, where the user's Git finds its own programs,
+  as `PATH` finds Git itself: it is inherited and trusted (measured in lane C2.4 of 0.11.2: set to a
+  directory of logging wrappers of every program of `git --exec-path`, no read of `review_change`
+  or of the hooks ran one, and no answer changed); and a filter there such as Git LFS defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
   `git add` would never record. A hostile repository can still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it

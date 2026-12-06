@@ -254,3 +254,56 @@ fn the_variables_git_clears_for_another_repository_never_reach_review_changes_gi
         );
     }
 }
+
+/// Lane C2.4 of 0.11.2 (ruling 0, Q2): two of Git's pathspec variables changed what the hooks'
+/// Git read (measured: `GIT_LITERAL_PATHSPECS=1` made `agent check` say "the base commit has no
+/// policy file" where it has one, `GIT_ICASE_PATHSPECS=1` made the policy's `git ls-tree` fail).
+/// Each is removed from every Git call now: with it in the environment `agent check` reads the
+/// policy and runs the judge, as it does without (the control).
+#[test]
+fn the_pathspec_variables_never_reach_the_hooks_git() {
+    let p = Probe::new("pathspec");
+    std::fs::write(p.root.join("warden.toml"), "# policy\n").unwrap();
+    git(&p.root, &["add", "warden.toml"]);
+    git(&p.root, &["commit", "-q", "-m", "policy"]);
+    std::fs::write(p.root.join("h.rs"), "fn h() {}\n").unwrap();
+    let judge = p.home.join("judge");
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\nexit 3\\n' > \"$1\" && chmod 755 \"$1\"",
+            "sh",
+            judge.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let check = |extra: &[(&str, &str)]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .current_dir(&p.root)
+            .envs(ISOLATE)
+            .env("HOME", &p.home)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .envs(extra.iter().copied())
+            .args(["agent", "check", "--judge", judge.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let control = check(&[]);
+    assert!(
+        control.contains("the judge could not read its inputs or its environment (exit 3)"),
+        "(control) {control}"
+    );
+    for name in ["GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+        let said = check(&[(name, "1")]);
+        assert!(
+            said.contains("the judge could not read its inputs or its environment (exit 3)")
+                && !said.contains("has no policy file")
+                && !said.contains("git ls-tree"),
+            "{name} reached the hooks' Git: {said}"
+        );
+    }
+}
