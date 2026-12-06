@@ -776,6 +776,94 @@ fn a_git_directory_under_a_replaced_second_root_is_refused() {
     );
 }
 
+/// The stated limit L3b (SECURITY.md; `docs/reference/mcp-sdk-daemon.md`): a root replaced
+/// while a call runs is not seen. A stand-in `git` first on `rpc`'s `PATH` swaps the root for
+/// another directory holding a repository at the same place just before the call's third Git
+/// command (after the roots were checked and the repository's directories looked at): the
+/// replacement's staged change is served. This pins the limit as stated, so that no sentence
+/// broadens "since the server started" to cover a call already running (Vesper, round 1, L1).
+#[test]
+fn a_root_replaced_during_a_call_is_read_as_stated() {
+    let scratch = Scratch::new("review-change-root-in-call");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let root = base.join("root");
+    staged_repo_at(&root.join("R"), "original.rs");
+    let swap = base.join("swap");
+    staged_repo_at(&swap.join("R"), "replacement.rs");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    assert!(!real.is_empty(), "no git on PATH");
+    let stand_in = base.join("bin");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let count = base.join("count");
+    let script = format!(
+        "#!/bin/sh\necho x >> '{count}'\nn=$(wc -l < '{count}')\nif [ $((n)) -eq 3 ]; then mv '{root}' '{away}' && mv '{swap}' '{root}'; fi\nexec '{real}' \"$@\"\n",
+        count = count.display(),
+        root = root.display(),
+        away = base.join("root.away").display(),
+        swap = swap.display(),
+    );
+    std::fs::write(stand_in.join("git"), script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(stand_in.join("git"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        stand_in.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["rpc", "--allow-repo", root.to_str().unwrap()])
+        .env("PATH", path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut input = child.stdin.take().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": {"repo": root.join("R"), "selection": "staged"}})
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        base.join("root.away").exists(),
+        "the stand-in did not swap the root: {answer}"
+    );
+    assert_eq!(
+        answer["result"]["files"][0]["path"], "replacement.rs",
+        "the stated limit: a root replaced during a call is read: {answer}"
+    );
+    let words = |file: &str| -> String {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(file),
+        )
+        .unwrap();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert!(
+        words("SECURITY.md").contains("a root replaced while a call runs is not seen (L3b)"),
+        "SECURITY.md no longer states the limit this member pins"
+    );
+    assert!(
+        words("docs/reference/mcp-sdk-daemon.md")
+            .contains("a root replaced after it, while the call runs, is not seen"),
+        "mcp-sdk-daemon.md no longer states the limit this member pins"
+    );
+}
+
 /// Bug hunt 2026-10-28, H5-03: an untracked nested repository is not captured, and the sealed
 /// answer's `acquisition` names it, so an agent knows the review is not the whole change.
 #[test]
