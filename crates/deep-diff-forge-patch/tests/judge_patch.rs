@@ -2227,32 +2227,36 @@ fn the_working_trees_are_listed_and_one_that_is_gone_is_passed_over() {
 }
 
 /// A writer for a FIFO a test makes, bounded: unless `done` is set first (the call under test
-/// returned without opening the FIFO), once `after` has passed it opens the FIFO for reading and
-/// writing (which does not wait), writes one line, holds it open for two seconds and closes. A
-/// reader that opened the FIFO and waits gets the line and then the end: it is released, never
-/// held for good. (Closing at once could come before the waiting reader's open returned, and
-/// the line was then lost and the reader waited for good: the first form of this feeder did
-/// that in a plant.)
+/// returned without opening the FIFO), once `after` has passed it serves every reader for up to
+/// 60 seconds more, until `done` is set: it opens the FIFO for reading and writing (which does not
+/// wait), writes one line, holds it open for half a second and closes, again and again. A reader
+/// that opened the FIFO and waits gets a line and then the end, also a second reader of it. (A
+/// writer that served once and closed at once lost its line to a closing that came before the
+/// waiting reader's open returned, or released only the first of two readers; each held a
+/// planted hook for good.)
 fn bounded_feeder(
     fifo: PathBuf,
     after: std::time::Duration,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let until = std::time::Instant::now() + after;
-        while std::time::Instant::now() < until {
-            if done.load(std::sync::atomic::Ordering::SeqCst) {
+        let started = std::time::Instant::now();
+        let finished = || done.load(std::sync::atomic::Ordering::SeqCst);
+        while started.elapsed() < after {
+            if finished() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        if let Ok(mut held) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-        {
-            let _ = std::io::Write::write_all(&mut held, b"*.log\n");
-            std::thread::sleep(std::time::Duration::from_secs(2));
+        while !finished() && started.elapsed() < after + std::time::Duration::from_secs(60) {
+            if let Ok(mut held) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+            {
+                let _ = std::io::Write::write_all(&mut held, b"*.log\n");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
     })
 }
