@@ -892,7 +892,10 @@ fn learn_status(json: bool) {
     let report = match LearningReport::from_dir(&dir) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("error: could not read learning store: {err}");
+            eprintln!(
+                "error: could not read learning store: {}",
+                learn_store_error(&err, "")
+            );
             std::process::exit(exit::IO);
         }
     };
@@ -933,7 +936,7 @@ fn learn_status(json: bool) {
         ));
     } else {
         emitln!("deep-diff-forge learning (L9)");
-        emitln!("store:    {dir_str}");
+        emitln!("store:    {}", display_safe(&dir_str));
         emitln!("receipts: {}", report.total_receipts);
         emitln!(
             "trusted:  {}",
@@ -973,12 +976,20 @@ fn learn_record(opts: &[String]) {
     let receipt = match StrategyReceipt::from_json(input.trim()) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("error: invalid receipt: {err}");
+            // The parser's words quote the input (an unknown variant, a string where a number
+            // goes): shown safe and cut, never raw (register KI-280).
+            eprintln!(
+                "error: invalid receipt: {}",
+                deep_diff_forge_core::display_safe_bounded_ends(&err.to_string(), LEARN_ECHO_BYTES)
+            );
             std::process::exit(exit::INVALID_INPUT);
         }
     };
     if let Err(err) = record_receipt(&receipt) {
-        eprintln!("error: could not record receipt: {err}");
+        eprintln!(
+            "error: could not record receipt: {}",
+            learn_store_error(&err, "; nothing was recorded")
+        );
         // A refused receipt is the input's fault and repeats on retry; only the store is I/O.
         // Exhaustive, so a new error kind has to choose its exit code.
         let code = match err {
@@ -993,6 +1004,99 @@ fn learn_record(opts: &[String]) {
         receipt.language,
         receipt.outcome.label()
     );
+}
+
+/// The most rendered bytes of an error's own words a `learn` command prints (about its first and
+/// its last half, the count of bytes left out between them): the parser's words quote the receipt,
+/// and a stored line's error quotes the store (register KI-280); their end says what was expected
+/// and where (review 1 of lane LEARN, row 4).
+const LEARN_ECHO_BYTES: usize = 1024;
+
+/// What a `learn` command says of a store error. When the store refused the call by one of its
+/// budgets or by its replacement, a fixed sentence that names the store's file (a shown path),
+/// the cause and what its user can do; nothing trims the store but its user (KI-279, review 1 of
+/// lane LEARN). Any other error in its own words through `display_safe_bounded_ends`, so a stored
+/// line's text (an error quotes it) reaches the terminal safe and cut (KI-280). `nothing` is
+/// "; nothing was recorded" when the call was a write, else empty.
+fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &str) -> String {
+    use deep_diff_forge_learning::store::{
+        MAX_RECEIPTS, StoreRefusal, learning_dir, receipts_path, store_refusal,
+    };
+    let Some(why) = store_refusal(err) else {
+        return deep_diff_forge_core::display_safe_bounded_ends(&err.to_string(), LEARN_ECHO_BYTES);
+    };
+    let file = learning_dir()
+        .map(|dir| {
+            format!(
+                " {}",
+                hook::shown_path(&receipts_path(&dir).to_string_lossy())
+            )
+        })
+        .unwrap_or_default();
+    let to_read = format!(
+        "Deep-Diff-Forge never trims it: remove complete receipts until the store is within its \
+         budgets ({MAX_RECEIPTS} receipts, 64 MiB), or move the file aside to start an empty store."
+    );
+    let to_write = format!(
+        "Deep-Diff-Forge never trims it: to record more, the store needs fewer than \
+         {MAX_RECEIPTS} receipts and room for the record; remove complete receipts from it, or \
+         move the file aside to start an empty store."
+    );
+    let said = match why {
+        StoreRefusal::RecordsFull => format!(
+            "holds {MAX_RECEIPTS} receipts, its record budget: one more would make it \
+             unreadable{nothing}. {to_write}"
+        ),
+        StoreRefusal::NoRoom { free, needed } => format!(
+            "has {free} bytes left of its 64 MiB size budget and this receipt needs \
+             {needed}{nothing}. Deep-Diff-Forge never trims it: to record more, the store needs \
+             room for the record; remove lines from it (complete receipts, or blank lines), or \
+             move the file aside to start an empty store."
+        ),
+        StoreRefusal::LastLineFull => format!(
+            "ends in a line without a final newline that is at the 1 MiB per-record budget: the \
+             newline this receipt needs would take that line over{nothing}. Deep-Diff-Forge never \
+             trims it: remove that line yourself, or move the file aside to start an empty store."
+        ),
+        StoreRefusal::RecordsOver => format!(
+            "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be read \
+             (0.11.1 and earlier could write past the budget){nothing}. {to_read}"
+        ),
+        StoreRefusal::BytesOver => format!(
+            "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
+             earlier at once could write past it){nothing}. Deep-Diff-Forge never trims it: \
+             remove lines from it (complete receipts, or blank lines) until it is within 64 MiB, \
+             or move the file aside to start an empty store."
+        ),
+        StoreRefusal::LineOver => format!(
+            "holds a line longer than the 1 MiB per-record budget and cannot be read{nothing}. \
+             Deep-Diff-Forge never trims it: remove that line yourself, or move the file aside to \
+             start an empty store."
+        ),
+        StoreRefusal::WriteFailed {
+            write,
+            restore: None,
+        } => format!(
+            "could not take this receipt: the write failed ({}) and the store was restored: \
+             nothing was recorded.",
+            display_safe_bounded(&write, 200)
+        ),
+        StoreRefusal::WriteFailed {
+            write,
+            restore: Some(restore),
+        } => format!(
+            "could not take this receipt: the write failed ({}) and restoring the store failed \
+             ({}): its last line may be incomplete; if the store cannot be read, remove that \
+             line yourself.",
+            display_safe_bounded(&write, 200),
+            display_safe_bounded(&restore, 200)
+        ),
+        StoreRefusal::Replaced => format!(
+            "was replaced or moved while this write waited for its lock{nothing}. Run the command \
+             again to record into the store that is there now."
+        ),
+    };
+    format!("the learning store{file} {said}")
 }
 
 /// `review [--probe] [--side] [--palette | --cmd NAME]`: read a patch from stdin
@@ -1022,20 +1126,49 @@ fn review_cmd(opts: &[String]) {
         },
         REVIEW_USAGE,
     );
+    let probe = opts.iter().any(|a| a == "--probe");
+    // The live cockpit draws on standard output. Redirected, it put the terminal in raw mode,
+    // wrote its escape sequences into the file and waited for `q` (lane TUI, TUI-02); now it is
+    // refused as a usage error, as `agent policy-accept` refuses a standard input that is not a
+    // terminal, before any file is opened, stdin is read or any terminal is touched (lane TUI
+    // round 2, row 8: an unreadable `--findings` file was reported first, with exit 3).
+    if !probe && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        eprintln!(
+            "error: review: standard output is not a terminal; the live cockpit needs one (for one frame as text, use review --probe)"
+        );
+        std::process::exit(exit::USAGE);
+    }
     let findings = flag_value(opts, "--findings").map(|path| read_findings_or_exit(&path));
     // An unknown command name or a size that is not a number is refused before stdin is read.
     // Before, the name fell through to `rank` and the size to its default, both with exit 0.
     let command = flag_value(opts, "--cmd").map(|name| palette_index_or_exit(&name));
     let cols = probe_size_or_exit(opts, "--cols", 100).max(40);
     let rows = probe_size_or_exit(opts, "--rows", 30).max(8);
-
-    let input = read_capped_or_exit(std::io::stdin().lock(), "stdin");
-    let files = parse_or_exit(&input);
-    if let Some(path) = deep_diff_forge_tui::duplicate_path(&files) {
+    // A flag that changes nothing in this run is said, not refused: the run is what it was
+    // (lane TUI, TUI-10; before, each was taken in silence).
+    for size in ["--cols", "--rows"] {
+        if !probe && opts.iter().any(|a| a == size) {
+            eprintln!(
+                "note: {size} has no effect without --probe: the live cockpit takes the terminal's size"
+            );
+        }
+    }
+    if command.is_some() && opts.iter().any(|a| a == "--palette") {
         eprintln!(
-            "error: the patch names \"{}\" twice; the cockpit matches content and notes by path and \
+            "note: --palette has no effect with --cmd: the command runs and its panel is shown"
+        );
+    }
+
+    // The patch is read as `--stdin-patch` reads it: the exact bytes, a non-UTF-8 line decoded
+    // per file and marked (anchor C-12). Before 0.11.2 `review` refused such a patch (exit 3).
+    let input = read_capped_bytes_or_exit(std::io::stdin().lock(), "stdin");
+    let files = parse_decoded_or_exit(&deep_diff_forge_patch::decode(&input));
+    if let Some(path) = deep_diff_forge_tui::duplicate_path(&files) {
+        // (the path as every path is quoted: a `"` in it cannot close the quotes, KI-302)
+        eprintln!(
+            "error: the patch names {} twice; the cockpit matches content and notes by path and \
              would show one section for both. Review each patch on its own.",
-            deep_diff_forge_core::display_safe(path)
+            hook::shown_path(path)
         );
         std::process::exit(exit::INVALID_INPUT);
     }
@@ -1048,7 +1181,7 @@ fn review_cmd(opts: &[String]) {
     // become notes, as agent notes that are never grounded.
     if let Some(findings) = findings {
         use deep_diff_forge_agent::findings::{annotations, verify};
-        let seal = deep_diff_forge_core::sha256_hex(input.as_bytes());
+        let seal = deep_diff_forge_core::sha256_hex(&input);
         let verdict = verify(&files, &seal, findings.lines());
         eprintln!(
             "findings: {} accepted, {} refused, {} over the limit (findings verify shows why)",
@@ -1070,7 +1203,7 @@ fn review_cmd(opts: &[String]) {
     } else if opts.iter().any(|a| a == "--palette") {
         app.handle(deep_diff_forge_tui::AppEvent::OpenPalette);
     }
-    if opts.iter().any(|a| a == "--probe") {
+    if probe {
         // Probe size is configurable so callers can render a roomy frame; the
         // floor keeps the layout from degenerating on absurd inputs.
         for line in deep_diff_forge_tui::render_to_lines(&app, cols, rows) {
@@ -2447,10 +2580,12 @@ fn claude_code_contract() {
 deep-diff-forge claude-code-contract v0
 
 GUARANTEES:
-  - stdout is machine-readable for contract commands unless --human is added later.
+  - a contract command takes no arguments and prints the same fixed text on stdout.
   - non-zero exit code means the requested contract failed.
   - patch truth is never replaced by agent annotations.
-  - future JSON/JSONL modes will use stable file, hunk, span, and annotation ids.
+  - the review document (--json, review.v0) gives each hunk an `address` (SHA-256
+    over its path, ranges and body) and a `body_sha256`; the same input gives
+    byte-identical output.
 
 BOOTSTRAP COMMANDS:
   deep-diff-forge --self-test
@@ -2467,12 +2602,18 @@ deep-diff-forge chain-contract v0
 
 GUARANTEES:
   - stdin is read only by --stdin-patch, learn record --stdin, findings verify and
-    review (each takes the patch or receipt there), and rpc and mcp (their protocol).
+    review (each takes the patch or receipt there), rpc and mcp (their protocol),
+    agent hook (the client's event), agent policy-accept (the typed digest, at a
+    terminal or with --yes-from-pipe), and envelope, which hands it to the command
+    it wraps.
   - stdout carries primary records; stderr carries diagnostics and progress.
   - JSON output is one complete document; JSONL output is one event per line.
   - every JSON document names its schema; every JSONL record names its event.
   - a closed stdout pipe (`| head`) exits 0 and the reader keeps what it read;
-    any other write failure exits 3 (io).
+    any other write failure exits 3 (io). Except: a verdict refusal that is
+    pending exits 7 with its reasons in both cases; envelope keeps the wrapped
+    command's exit code when its reader closes the pipe; and the review cockpit
+    exits 6 when its terminal fails.
 
 SHIPPED MODES (each one command; the shell joins them):
   deep-diff-forge --git-working-tree --json

@@ -1985,3 +1985,78 @@ fn verify_branch_says_a_pass_with_no_seals_counts() {
         "the accepted_policy words do not say a pass with no seals counts: {said}"
     );
 }
+
+/// Lane C2.4 of 0.11.2 (register KI-018, ruling 0): the judge `agent policy-accept` starts to
+/// read the policy to accept (`lint`) is started without the Git variables that point a Git at
+/// another repository, index or configuration (Git's own `local_repo_env[]` and the product's
+/// `ENV_REMOVED`), and with everything else (a proxy, `GIT_CONFIG_GLOBAL`, `PATH`, `HOME`). A
+/// stand-in that writes its environment runs the stand-in judge after it.
+#[test]
+fn the_judge_reading_a_policy_to_accept_is_started_without_the_widening_variables() {
+    let (p, tight, _) = tightenable("accept-environment");
+    let seen = p.dir.join("lint-environment");
+    let wrapper = p.dir.join("judge-wrapper");
+    write_program(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = lint ]; then /usr/bin/env > '{}'; fi\nexec '{}' \"$@\"\n",
+            seen.display(),
+            p.judge.display()
+        ),
+    );
+    let other = p.dir.join("other");
+    let removed = [
+        ("GIT_DIR", other.join(".git")),
+        ("GIT_WORK_TREE", other.clone()),
+        ("GIT_INDEX_FILE", other.join("index")),
+        ("GIT_SHALLOW_FILE", other.join("shallow")),
+        ("GIT_CONFIG_COUNT", PathBuf::from("1")),
+        ("GIT_CONFIG_KEY_0", PathBuf::from("core.hooksPath")),
+        ("GIT_CONFIG_VALUE_0", other.join("hooks")),
+    ];
+    let mut command = p.command();
+    command
+        .args(["agent", "policy-accept", "--commit", &tight, "--judge"])
+        .arg(&wrapper)
+        .arg("--yes-from-pipe")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in &removed {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}\n", sha(TIGHT)).as_bytes());
+    let out = child.wait_with_output().unwrap();
+    let text = std::fs::read_to_string(&seen).unwrap_or_else(|e| {
+        panic!(
+            "(control) the judge did not read the policy ({e}): {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    let inherited: Vec<_> = removed
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| names.contains(name))
+        .collect();
+    assert!(
+        inherited.is_empty(),
+        "the judge reading the policy to accept inherited {inherited:?}"
+    );
+    for kept in ["HTTPS_PROXY", "GIT_CONFIG_GLOBAL", "PATH", "HOME"] {
+        assert!(
+            names.contains(&kept),
+            "(control) the judge was started without {kept}"
+        );
+    }
+}

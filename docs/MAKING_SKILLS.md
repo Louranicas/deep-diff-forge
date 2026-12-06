@@ -102,7 +102,7 @@ a review skill leans on:
 | Reformat-aware structural diff | `deep-diff-forge structural <old> <new> --json` | `deep-diff-forge.structural.v0` |
 | Headless review frame | `git diff \| deep-diff-forge review --probe` | rendered TUI frame (text) |
 | Check agent findings against the patch | `deep-diff-forge findings verify --findings found.jsonl --require-findings --require-all < change.patch` | `deep-diff-forge.findings.v0` (exit `7` on refusal) |
-| On-demand stop-judge check & branch ledger check | `deep-diff-forge agent check --require-pass --json` · `agent verify-branch BASE..HEAD --json` | `deep-diff-forge.agent-check.v0` · `deep-diff-forge.agent-verify-branch.v0` (exit `7` on refusal) |
+| On-demand stop-judge check & branch ledger check | `deep-diff-forge agent check --session "$SESSION_ID" --require-pass --json` · `agent verify-branch BASE..HEAD --json` | `deep-diff-forge.agent-check.v0` · `deep-diff-forge.agent-verify-branch.v0` (exit `7` on refusal; `agent check --require-pass` exits `0` only when a unit was judged, every unit passed and the check found none of the differences it tracks between itself and a stop of that session, which needs `--session`; it is no promise of what the next stop decides) |
 | Record a learning receipt | `echo '<receipt>' \| deep-diff-forge learn record --stdin` | `recorded: …` line (exit `4` for an invalid receipt) |
 | Any command as one JSON object | `deep-diff-forge envelope -- <command…>` | `ddf.result.v1` |
 | 9 read-only tools for an MCP client | `deep-diff-forge mcp [--allow-repo PATH]...` | MCP over stdio |
