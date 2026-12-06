@@ -863,8 +863,27 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
         {
             others.push(main.to_path_buf());
         }
+        let linked = linked_instances(&place.common);
+        // Every tree the stop judges must be in the refused set (ruling 1 of the lane, the Claude
+        // reviewer's C-L3): `trees_to_judge` reads the tree the stop is in from that tree's own
+        // records, while this list skips a tree whose records cannot be read and stops at
+        // [`TREES_READ`]. Where the list is not whole and the stop's directory is outside the
+        // project's tree (inside it, the tree it is in lies in the project's, which is refused
+        // already), whether the scratch would lie in the tree the stop judges cannot be told:
+        // refused.
+        let whole = linked.whole
+            && linked
+                .trees
+                .iter()
+                .all(|(top, _)| !top.as_os_str().is_empty());
+        if !whole && !cwd.starts_with(&place.top) {
+            return Err(format!(
+                "the working trees of the repository could not all be read (one whose records cannot be read, or more than {TREES_READ}), so whether the hooks' scratch directory {} lies in the tree this stop is in cannot be told: set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory",
+                shown(&named)
+            ));
+        }
         others.extend(
-            linked_instances(&place.common)
+            linked
                 .trees
                 .into_iter()
                 .map(|(top, _)| top)
