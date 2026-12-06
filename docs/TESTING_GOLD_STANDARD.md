@@ -242,12 +242,13 @@ era) no longer holds. How the standard is enforced at `v0.11.0`:
   every pull request.
 - **Locally (`just` & `scripts/ci_local.sh`):** `just ci`
   ([`scripts/ci_local.sh`](../scripts/ci_local.sh)) replays the `secrets`, `msrv`,
-  `gate` and `supply-chain` jobs step for step across 36 steps on the pinned
+  `gate` and `supply-chain` jobs step for step across 37 steps on the pinned
   toolchains (1.99.1, and 1.88.0 for the MSRV step), without modifying the
-  checkout (the SBOM check regenerates into a scratch directory). Four steps are
+  checkout (the SBOM check regenerates into a scratch directory). Five steps are
   `LOCAL_ONLY` (enforced by `cli/tests/ci_replica.rs`): `release-script self-test`,
   `comparison corpus manifest`, `diagnostics contract` (`agent doctor --json`
-  `diagnostics_parity` plus two named tests), and `contract matrix`. Faster local
+  `diagnostics_parity` plus two named tests), `contract matrix`, and `council sandbox planted
+  breaches (real Podman)` (from 0.11.2). Faster local
   recipes in `justfile` include `just gate-feature` (`fmt`, `check`, `clippy`,
   `pedantic`, `test`, `contracts`), `just docs`
   (`RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --workspace --no-deps --locked`),

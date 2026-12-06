@@ -194,7 +194,7 @@ refuses each whole.
 **Prebuilt binaries.** From 0.8.4 a release ships one binary, for Linux x86_64, built and
 tested on the owner's machine; Linux arm64 and macOS are not built for this release, and v0.8.3
 is the last release with binaries for them ([supported platforms](#supported-platforms)).
-GitLab is the place of release: **0.11.1** (the signed tag `v0.11.1`, 2026-11-30), **0.11.0**
+GitLab is the place of release: **0.11.2** (the signed tag `v0.11.2`, 2026-12-07), **0.11.1** (`v0.11.1`, 2026-11-30), **0.11.0**
 (`v0.11.0`, 2026-11-25), **0.10.0** (`v0.10.0`, 2026-11-23), **0.9.0** (`v0.9.0`, 2026-11-18) and **0.8.4** (`v0.8.4`, 2026-11-17) are on its [releases page](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases)
 with the archive and its `.sha256`, the SBOM, the build receipt, `SHA256SUMS` and the owner's
 signature of it, `SHA256SUMS.sig`, and from 0.11.0 `RELEASE-MANIFEST.json` with the owner's
@@ -202,19 +202,19 @@ signature of it, `RELEASE-MANIFEST.json.sig`. GitHub's [releases page](https://g
 mirrors the same files (since 2026-11-22):
 
 ```bash
-curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.1/deep-diff-forge-v0.11.1-x86_64-unknown-linux-gnu.tar.gz
-curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.1/deep-diff-forge-v0.11.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-sha256sum -c deep-diff-forge-v0.11.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.2/deep-diff-forge-v0.11.2-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.2/deep-diff-forge-v0.11.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c deep-diff-forge-v0.11.2-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 Check all the downloaded files from a clone with
-`scripts/release_local.sh verify v0.11.1 <dir> .github/release_allowed_signers`: the tag's signature, every checksum and
+`scripts/release_local.sh verify v0.11.2 <dir> .github/release_allowed_signers`: the tag's signature, every checksum and
 its signature, and a rebuild that must give the same binary. The clone needs a remote named `gitlab` with its
 `main` and the tag fetched (the tool fetches nothing and stops without them), the Rust toolchain
 `scripts/ci_local.sh` pins (1.99.1) and one `cargo fetch --locked`; the rebuild matches only at the
 build's `CARGO_HOME` path ([local release](docs/RELEASE_AND_PUBLICATION.md#local-release-from-084), "Verify").
 
-**From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags): `cargo install deep-diff-forge-cli --locked`
+**From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0, 0.11.1 and 0.11.2 from their tags): `cargo install deep-diff-forge-cli --locked`
 builds the same CLI from the fourteen published crates.
 
 **From source** (`main` on GitLab, mirrored to GitHub: everything in this README). This needs
@@ -351,7 +351,7 @@ moved from this page. The release archive ships this README alone: read them in 
 
 ## Project status
 
-- **Released:** 0.11.1 (2026-11-30), a signed tag on GitLab, Gitea and Forgejo, with release
+- **Released:** 0.11.2 (2026-12-07), a signed tag on GitLab, Gitea and Forgejo, with release
   pages on GitLab and, mirrored, on GitHub, and its crates on crates.io (0.9.0's since
   2026-11-23); from 0.8.4 a release is built only for `x86_64-unknown-linux-gnu`
   ([supported platforms](#supported-platforms)). With forge-warden as the judge, upgrade in the
@@ -359,7 +359,7 @@ moved from this page. The release archive ships this README alone: read them in 
 - **Readiness:** the last verdict (2026-11-18) found 0.9.0 not production-ready yet; none of
   0.8.4 to 0.11.1 has had an independent rescore, and 0.11.1's mapping of every `SECURITY.md`
   sentence to a test a plant turns red is not met ([evidence](EVIDENCE.md)).
-- **Not claimed:** multi-user or shared-host daemon deployment; the known issues of 0.11.1 are in [its notes](docs/release-notes/0.11.1.md#known-issues), the known limits in the [0.9.0 notes](docs/release-notes/0.9.0.md#status-at-release).
+- **Not claimed:** multi-user or shared-host daemon deployment; the known issues and stated limits of 0.11.2 are in [its notes](docs/release-notes/0.11.2.md#known-issues-and-stated-limits), the known limits in the [0.9.0 notes](docs/release-notes/0.9.0.md#status-at-release).
 - **History:** the notes of every release, and the dated history of this section, are in [`docs/release-notes/`](docs/release-notes/README.md).
 - **Known issues:** issues found after a release are listed on its [release page](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases).
 
