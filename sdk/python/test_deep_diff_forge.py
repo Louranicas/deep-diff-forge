@@ -661,6 +661,7 @@ class Shapes(unittest.TestCase):
                     with self.assertRaisesRegex(ddf.TransportError, reason):
                         run(client)
                     self.assertIsNotNone(client._process.poll(), "the child is killed")
+                    self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
                     with self.assertRaisesRegex(ddf.TransportError, "has ended: it was killed after a failed call"):
                         client.call("daemon.health")
                 finally:
@@ -703,6 +704,7 @@ class Shapes(unittest.TestCase):
             with self.assertRaisesRegex(ddf.TransportError, "^writing the request to deep-diff-forge rpc failed: .*Input/output"):
                 client.call("daemon.health")
             self.assertIsNotNone(client._process.poll(), "the child is killed")
+            self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
         finally:
             ddf.os.write = real
             _reap(client)
@@ -733,6 +735,7 @@ class OutOfStep(unittest.TestCase):
             with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc wrote more than one line for one request$"):
                 client.call("daemon.health")
             self.assertIsNotNone(client._process.poll(), "the child is killed")
+            self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
             with self.assertRaisesRegex(ddf.TransportError, "has ended"):
                 client.call("daemon.health")
         finally:
@@ -747,6 +750,7 @@ class OutOfStep(unittest.TestCase):
             with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc wrote a line no request asked for$"):
                 client.call("daemon.health")
             self.assertIsNotNone(client._process.poll(), "the child is killed")
+            self.assertTrue(_pipes_closed(client), "the kill path closes both pipes")
         finally:
             _reap(client)
 
@@ -1020,10 +1024,21 @@ class BrokenSend(unittest.TestCase):
 
 
 def _reap(client):
-    """Kill a test's child by its pid if it still runs, so no test leaves a process behind."""
+    """Kill a test's child by its pid if it still runs, so no test leaves a process behind, and
+    close its pipes: a test whose call succeeded never closed its client, and CI's Python printed
+    ResourceWarning for the pipes left open (test_a_large_answer_is_read_in_linear_time,
+    test_an_answer_line_at_the_cap_is_read_and_one_byte_over_is_refused, and the read-error
+    test's successful case; the client's own kill path closes both, `_pipes_closed`)."""
     if client._process.poll() is None:
         os.kill(client._process.pid, 9)
         client._process.wait()
+    for pipe in (client._process.stdin, client._process.stdout):
+        pipe.close()
+
+
+def _pipes_closed(client):
+    """Whether the client closed both of its child's pipes."""
+    return client._process.stdin.closed and client._process.stdout.closed
 
 
 class _lowered_cap:
