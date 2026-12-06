@@ -5056,7 +5056,13 @@ mod tests {
                 line.push_str(&atom.repeat(1 + next(3) * next(20)));
             }
             let (now, old) = (looks_like_secret(&line), secret_as_0_8_3_read_it(&line));
-            assert!(now || !old, "released implies now: {line:?}");
+            // Each assertion prints the line's length only: a generated line can hold a token's
+            // shape, and CI logs are public.
+            assert!(
+                now || !old,
+                "released implies now (a generated line of {} bytes)",
+                line.len()
+            );
             assert_eq!(
                 secret_of_0_8_3(&line),
                 old,
@@ -5068,7 +5074,12 @@ mod tests {
                 .iter()
                 .map(|f| added_secret(&line, *f))
                 .collect();
-            assert_eq!(now, old || new.contains(&true), "{line:?}");
+            assert_eq!(
+                now,
+                old || new.contains(&true),
+                "now is 0.8.3's reading or a form of 0.10.0 (a generated line of {} bytes)",
+                line.len()
+            );
             yes += usize::from(old);
             for (count, hit) in gained.iter_mut().zip(new) {
                 *count += usize::from(hit && !old);
@@ -6055,7 +6066,17 @@ mod tests {
     /// Until KI-337 the lines held no token and the reference asked the product's own secret
     /// reading, so this test agreed with the eighteen-form attribution that let 31 or 32
     /// earlier 0.10.0 tokens push out what 0.8.3 listed; in many of these files that
-    /// attribution would push one out (`contested`).
+    /// attribution would push one out (`contested`, a guard that the generator makes such
+    /// files: it is counted from the product's marks, so it is not the property check, which
+    /// is `bounded_list_holds`).
+    ///
+    /// The reference is written out from the v0.8.3 source for `secret_like` only; for every
+    /// other signal it asks the product's own reading (`hunk_matches_in`), so it does not hold
+    /// the property against a fault in that reading. KI-360 is one: a raw identifier that
+    /// begins `r#unsafe` and goes on with `unsafe` is a false `unsafe_added` marked as
+    /// 0.8.3's (held as stated by
+    /// `a_raw_identifier_that_begins_r_unsafe_takes_0_8_3_s_place_as_stated`); the generator
+    /// has no such piece, since this test would fail with one until package RAW-UNSAFE.
     #[test]
     fn the_bounded_list_holds_every_item_0_8_3_listed() {
         use std::fmt::Write as _;
@@ -8967,6 +8988,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// KI-360 as stated in `docs/reference/risk-ranking.md` and
+    /// `docs/ALGORITHMS_AND_HEURISTICS.md` (lane RANK-ATTR's review, the Claude reviewer's M1):
+    /// since 0.11.0 the reading of the floor exception `r#unsafe` ([`without_raw_prefixes`])
+    /// blanks the eight bytes of a raw identifier that begins `r#unsafe` and goes on with
+    /// `unsafe` (`r#unsafeunsafe`), so a false `unsafe_added` is found there and marked as
+    /// release 0.8.3's by `legacy_hits` and `Asking`; 32 such lines push out an item 0.8.3
+    /// listed. The reviewer's input: a Rust file changed by 32 hunks each adding
+    /// `r#unsafeunsafe`, then a hunk adding `unsafe { f() }` (line 354), which 0.8.3 and 0.10.0
+    /// list. This test holds the limit AS STATED: it turns red when package RAW-UNSAFE (KI-360)
+    /// lands, and is then replaced by the property (line 354 listed, no item on one such line).
+    #[test]
+    fn a_raw_identifier_that_begins_r_unsafe_takes_0_8_3_s_place_as_stated() {
+        use std::fmt::Write as _;
+        let mut patch = "--- a/src/a.rs\n+++ b/src/a.rs\n".to_owned();
+        for i in 0..32_u32 {
+            let (old, new) = (10 * i + 1, 11 * i + 1);
+            let _ = write!(patch, "@@ -{old},2 +{new},3 @@\n z\n+r#unsafeunsafe\n z\n");
+        }
+        patch.push_str("@@ -321,2 +353,3 @@\n z\n+unsafe { f() }\n z\n");
+        let file = parse(&patch).unwrap().remove(0);
+        let ranked = crate::rank::RankedFile::scored(&file);
+        let listed: Vec<(S, u32)> = ranked.evidence.iter().map(|e| (e.signal, e.line)).collect();
+        let stated = "KI-360 as stated (package RAW-UNSAFE has landed? then replace this test)";
+        assert!(ranked.evidence_truncated, "{stated}: {listed:?}");
+        assert!(
+            !listed.contains(&(S::UnsafeAdded, 354)),
+            "{stated}: the item 0.8.3 listed is listed: {listed:?}"
+        );
+        assert_eq!(
+            listed,
+            (0..32)
+                .map(|i| (S::UnsafeAdded, 11 * i + 2))
+                .collect::<Vec<_>>(),
+            "{stated}"
+        );
+        assert_eq!(
+            signals(&added("src/a.rs", &["r#unsafeunsafe"])),
+            [S::UnsafeAdded],
+            "{stated}: one such line alone raises unsafe_added (0.8.3 and 0.10.0 raise nothing)"
+        );
     }
 
     /// The rows [`secret_of_0_8_3`] reads are release 0.8.3's eleven forms, row for row, as its
@@ -13374,7 +13437,10 @@ mod tests {
     /// as the bound allows; and where there is room, every signal of the file has an item
     /// in the list. (Review of the released line's fix, VLF3-L-1: the list was the first 32
     /// of all items, and one item of a new reading on line 1 pushed out the last of 32 that
-    /// release listed.)
+    /// release listed.) Its generator holds no credential line, so the secret filter of its
+    /// reference ([`listed_by_release_0_8_3`]) is never exercised here and this test cannot
+    /// catch KI-337; for Rust its reference is `legacy_hits`, the product's own reading of
+    /// 0.8.3, so it shares KI-360 (`r#unsafeunsafe`).
     #[test]
     fn what_release_0_8_3_listed_is_in_the_bounded_list() {
         let mut seed = 0x2026_1115_0032_u64;
