@@ -1311,7 +1311,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   which was read (on stdin every binary section; from Git one whose binary block still stands,
   such as an image, an image under a `binary` attribute, or a script drowned in bytes that are
   not text, under a `diff` attribute or not), a submodule pointer, and a
-  rename or copy at 100 %. 0.11.1 passed all of them, measured on stdin, the Git selections and
+  rename or copy at 100 % (or with no hunks and no similarity line). 0.11.1 passed all of them, measured on stdin, the Git selections and
   `<old> <new>`. **Remedy first:** to have the product read the file, give the change as a Git
   selection (it reads a binary again as text when it is text), make the patch with
   `git diff --no-renames`, or review a submodule's commit in its own repository; to accept a kind,

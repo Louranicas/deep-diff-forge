@@ -327,8 +327,9 @@ A file whose content the product did not read carries no label read from content
 even when the same patch adds the `.gitattributes` line that made Git print it so; from Git one
 whose binary block still stands, because its text could not be read again or was read only as
 bytes that are not text, such as an image, an image under a `binary` attribute, or a script
-drowned in bytes that are not text, under a `diff` attribute or not), a submodule pointer (the commit it names is not read), and a rename or copy at 100 %
-(the patch holds none of the content it brings under the new path). A deleted file adds nothing
+drowned in bytes that are not text, under a `diff` attribute or not), a submodule pointer (the commit it names is not read), and a rename or copy at 100 %, or
+with no hunks and no similarity line (the patch holds none of the content it brings under the new
+path). A deleted file adds nothing
 and is not counted. The refusal names each file with its kind (`binary: not read`, `submodule:
 not read`, `renamed whole: not read`) and closes with what makes the product read it: a Git
 selection, which reads a binary again as text when it is text; a patch made with `git diff

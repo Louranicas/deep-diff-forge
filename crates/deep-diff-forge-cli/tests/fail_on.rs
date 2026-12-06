@@ -734,6 +734,19 @@ fn staged_and_working_tree_refuse_an_unread_binary() {
     }
 }
 
+/// Round 1 of review, F5: a rename on stdin with no `similarity index` line and no hunks (a
+/// producer other than Git may omit the line) is not read: refused, where round 1 passed it.
+#[test]
+fn a_rename_with_no_similarity_line_is_not_read() {
+    let patch = "diff --git a/a.rs b/.github/workflows/ci.yml\nrename from a.rs\nrename to .github/workflows/ci.yml\n";
+    let (code, stderr) = gate(&["--stdin-patch", "--rank", "--json"], "security", patch);
+    assert_eq!(code, Some(7), "{stderr}");
+    assert!(
+        stderr.contains("  \".github/workflows/ci.yml\": renamed whole: not read\n"),
+        "{stderr}"
+    );
+}
+
 /// `--accept-unread` takes kinds only, needs a value and needs `--fail-on`: exit 2 before input.
 #[test]
 fn accept_unread_takes_kinds_only() {

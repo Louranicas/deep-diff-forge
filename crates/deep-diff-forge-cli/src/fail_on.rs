@@ -39,8 +39,8 @@ pub(crate) enum Unread {
     Binary,
     /// A submodule pointer (mode 160000): the commit it names is not read.
     Submodule,
-    /// A rename or copy at 100 % similarity: the patch holds none of the content it brings under
-    /// the new path.
+    /// A rename or copy at 100 % similarity, or with no hunks and no binary block (no similarity
+    /// line given): the patch holds none of the content it brings under the new path.
     Renamed,
 }
 
@@ -88,7 +88,11 @@ impl Unread {
         let twin = &file.patch_twin;
         let says = |line: &str| twin.metadata.iter().any(|m| m == line);
         let begins = |prefix: &str| twin.metadata.iter().any(|m| m.starts_with(prefix));
-        if says("similarity index 100%") && (begins("rename from ") || begins("copy from ")) {
+        let moved = begins("rename from ") || begins("copy from ");
+        // At 100 %, or with no hunks and no binary block (a producer that writes no similarity
+        // line: round 1 of review, F5), the section holds none of the content it moves.
+        if moved && (says("similarity index 100%") || (twin.hunks.is_empty() && !twin.is_binary()))
+        {
             return Some(Self::Renamed);
         }
         let gitlink = twin.metadata.iter().any(|m| {
@@ -391,6 +395,12 @@ mod tests {
         let copied =
             "diff --git a/a.rs b/b.rs\nsimilarity index 100%\ncopy from a.rs\ncopy to b.rs\n";
         assert_eq!(kind(copied), Some(Unread::Renamed));
+        // Round 1 of review, F5: no similarity line and no hunks.
+        let bare =
+            "diff --git a/a.rs b/.github/workflows/ci.yml\nrename from a.rs\nrename to .github/workflows/ci.yml\n";
+        assert_eq!(kind(bare), Some(Unread::Renamed));
+        let bare_copy = "diff --git a/a.rs b/c.rs\ncopy from a.rs\ncopy to c.rs\n";
+        assert_eq!(kind(bare_copy), Some(Unread::Renamed));
         let edited = "diff --git a/a.rs b/b.rs\nsimilarity index 90%\nrename from a.rs\nrename to b.rs\n--- a/a.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(kind(edited), None);
         let mode = "diff --git a/r.sh b/r.sh\nold mode 100644\nnew mode 100755\n";
