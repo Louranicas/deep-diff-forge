@@ -155,6 +155,7 @@ def _diagnostics_bytes(header, cut, diagnostics, texts):
     return ("{\n" + ",\n".join("  " + _string(k) + ": " + v for k, v in members) + "\n}\n").encode()
 
 
+_SCHEMA = "deep-diff-forge.diagnostics.v0"
 _KNOWN = {"": ("schema", "input_sha256", "tool", "judge", "counts", "cut", "diagnostics", "texts"),
           "tool.": _ORDER["tool"], "judge.": _ORDER["judge"], "counts.": _ORDER["counts"],
           "cut[].": _ORDER["cut"], "diagnostics[].": _ORDER["diagnostic"]}
@@ -300,7 +301,8 @@ class _Client:
         where the last ended and hold a diagnostic, no cursor may come back and the cursors must
         end with the document: at most ``total`` pages (one for an empty document), ``total`` no
         more than the patch's length in bytes; otherwise ``PagingError``. The document is rebuilt
-        in the documented byte form and returned only when its bytes hash to ``document_sha256``.
+        in the documented byte form and returned only when its schema is
+        ``deep-diff-forge.diagnostics.v0`` and its bytes hash to ``document_sha256``.
         A daemon's refusal raises ``RpcError`` with its message as it came: the SDK cuts nothing
         from it, and ``diff.diagnostics`` words a parse failure with where the patch failed and
         none of its text."""
@@ -373,6 +375,11 @@ class _Client:
         members = _unknown_members(pages)
         if members:
             raise UnknownMembers(len(pages), members)
+        # The checksum holds the bytes, not what they are: the schema identifier is checked as the
+        # Rust client checks it (review round 1, SDK-A-M1: 0.11.1's client returned a document of
+        # another schema whose checksum matched).
+        if pages[0].get("schema") != _SCHEMA:
+            raise PagingError(len(pages), "its schema is not " + _SCHEMA)
         try:
             cut = [c for p in pages for c in p["cut"]]
             diagnostics = [d for p in pages for d in p["diagnostics"]]

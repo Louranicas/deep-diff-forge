@@ -357,6 +357,26 @@ class Diagnostics(unittest.TestCase):
             self.assertNotIn("\u202e", str(error))
             self.assertIsInstance(error, ddf.PagingError)
 
+    def test_a_document_of_another_schema_is_refused_though_it_hashes(self):
+        # Review round 1, SDK-A-M1: a genuine one-page answer with only its schema identifier
+        # changed and the checksum of those bytes was returned as Diagnostics; the Rust client
+        # refuses it (Error::Document). The checksum holds the bytes, not the schema.
+        with ddf.StdioClient((BIN, "rpc")) as client:
+            page = client.call("diff.diagnostics", patch=PATCH)
+        self.assertIsNone(page["page"]["next_cursor"])
+        other = cli_diagnostics(PATCH).replace(b'"deep-diff-forge.diagnostics.v0"', b'"example.diagnostics.v1"', 1)
+        self.assertIn(b'"example.diagnostics.v1"', other)
+        page["schema"] = "example.diagnostics.v1"
+        page["page"]["document_sha256"] = hashlib.sha256(other).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            source = pathlib.Path(directory) / "pages.json"
+            source.write_text(json.dumps([page]), encoding="utf-8")
+            with ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(source), "ok"), timeout=10) as stub:
+                with self.assertRaises(ddf.PagingError) as caught:
+                    stub.diagnostics_patch(PATCH)
+        self.assertEqual((caught.exception.pages, caught.exception.problem),
+                         (1, "its schema is not deep-diff-forge.diagnostics.v0"))
+
     def test_unknown_members_are_named_at_most_eight_each_cut_to_64_characters(self):
         # Register KI-284: the bounds of UnknownMembers.members. Nine unknown members of 70
         # characters at the top of the first page: eight are named, each its first 64 characters

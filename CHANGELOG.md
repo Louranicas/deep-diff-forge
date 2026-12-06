@@ -1274,6 +1274,10 @@ through as the server sends them.
     error with id null raised as that call's `RpcError` though the child never answered it.
   - An answer whose id is not the request's integer (`1.0` for request 1) is refused as another
     request's (`TransportError`), as the Rust client already refused it.
+  - `diagnostics_patch` refuses a document whose schema identifier is not
+    `deep-diff-forge.diagnostics.v0` (`PagingError`, "its schema is not
+    deep-diff-forge.diagnostics.v0"), as the Rust client refuses it (the identifier is now checked:
+    0.11.1's client returned such a document).
 - **What the paging check refuses is held by tests in both clients** (register KI-284). Five
   refusals of the Python `diagnostics_patch` (`total` over the patch's length in bytes, a page's
   `count` that is not its diagnostics, a `next_cursor` neither a string nor null, a page without

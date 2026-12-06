@@ -146,8 +146,8 @@ Exported exceptions (`__all__`):
   request) is killed; an early refusal sent by the daemon is still read and
   raised as `RpcError`.
 - **`PagingError(pages, problem)`** (subclass of `TransportError`) — pages
-  violated the `diff.diagnostics` paging contract or failed `document_sha256`
-  verification.
+  violated the `diff.diagnostics` paging contract, named a schema other than
+  `deep-diff-forge.diagnostics.v0`, or failed `document_sha256` verification.
 - **`UnknownMembers(pages, members)`** (subclass of `PagingError`) — pages carry
   additive `v0` members unknown to this SDK version (at most 8 names, escaped
   and truncated to 64 characters), so canonical bytes cannot be rebuilt and
