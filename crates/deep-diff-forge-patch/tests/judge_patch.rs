@@ -2226,9 +2226,13 @@ fn the_working_trees_are_listed_and_one_that_is_gone_is_passed_over() {
     assert!(has_uncommitted_changes(&plain, &options()).is_err());
 }
 
-/// A writer for a FIFO a test makes, bounded: once `after` has passed (or `done` is set, when the
-/// call under test has returned), it opens the FIFO for reading and writing (which does not
-/// wait), writes one line and closes, releasing a reader that opened it and waits; then it ends.
+/// A writer for a FIFO a test makes, bounded: unless `done` is set first (the call under test
+/// returned without opening the FIFO), once `after` has passed it opens the FIFO for reading and
+/// writing (which does not wait), writes one line, holds it open for two seconds and closes. A
+/// reader that opened the FIFO and waits gets the line and then the end: it is released, never
+/// held for good. (Closing at once could come before the waiting reader's open returned, and
+/// the line was then lost and the reader waited for good: the first form of this feeder did
+/// that in a plant.)
 fn bounded_feeder(
     fifo: PathBuf,
     after: std::time::Duration,
@@ -2236,7 +2240,10 @@ fn bounded_feeder(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let until = std::time::Instant::now() + after;
-        while std::time::Instant::now() < until && !done.load(std::sync::atomic::Ordering::SeqCst) {
+        while std::time::Instant::now() < until {
+            if done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         if let Ok(mut held) = std::fs::OpenOptions::new()
@@ -2245,6 +2252,7 @@ fn bounded_feeder(
             .open(&fifo)
         {
             let _ = std::io::Write::write_all(&mut held, b"*.log\n");
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
     })
 }

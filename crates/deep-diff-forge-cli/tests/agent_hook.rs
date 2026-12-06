@@ -19109,11 +19109,16 @@ fn the_repositorys_info_exclude_is_read_only_as_a_regular_file() {
                 let made = Command::new("mkfifo").arg(&exclude).status().unwrap();
                 assert!(made.success());
                 let (fifo, done) = (exclude.clone(), done.clone());
+                // (bounded: unless the stop returned first, after 30 s it opens the FIFO for
+                // reading and writing, writes a line and holds it two seconds, so a reader that
+                // waits is released; closing at once could lose the line before that reader's
+                // open returned, and it then waited for good: seen in a plant)
                 feeder = Some(std::thread::spawn(move || {
                     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    while std::time::Instant::now() < until
-                        && !done.load(std::sync::atomic::Ordering::SeqCst)
-                    {
+                    while std::time::Instant::now() < until {
+                        if done.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     if let Ok(mut held) = std::fs::OpenOptions::new()
@@ -19122,6 +19127,7 @@ fn the_repositorys_info_exclude_is_read_only_as_a_regular_file() {
                         .open(&fifo)
                     {
                         let _ = held.write_all(b"*.log\n");
+                        std::thread::sleep(std::time::Duration::from_secs(2));
                     }
                 }));
             }
