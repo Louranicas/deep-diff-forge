@@ -2127,22 +2127,29 @@ fn a_check_whose_state_directory_lies_inside_the_project_refuses() {
             );
         }
     }
-    // from the main tree, the state directory in the linked tree
+    // from the main tree, the state directory in the linked tree, which a check from the main
+    // tree does not judge: judged as 0.11.1 judged (ruling 0 of the lane, Q1: case (iii)), the
+    // scratch made there
     let mut command = ddf(&home, &root);
     command
         .env("XDG_STATE_HOME", linked.join("state"))
-        .args(["agent", "check", "--judge", judge_arg]);
+        .args(["agent", "check", "--json", "--judge", judge_arg]);
     let (code, stdout, stderr) = finish(command, "");
-    refused(code, &stdout, &stderr, "in the linked tree");
-    assert!(
-        stderr.contains("lies inside the project's linked working tree"),
-        "{stderr}"
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "in the linked tree: {stdout}"
     );
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["units"][0]["outcome"], "fail",
+        "in the linked tree: {doc}"
+    );
+    assert!(linked.join("state/deep-diff-forge/scratch").is_dir());
     // nothing of a scratch was made in the repository
     let made: Vec<String> = [
         own,
         in_git.join("deep-diff-forge"),
-        linked.join("state/deep-diff-forge"),
         root.join(".local/state/deep-diff-forge"),
     ]
     .iter()

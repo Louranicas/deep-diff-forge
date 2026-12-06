@@ -754,16 +754,16 @@ struct Scratch(
 );
 
 impl Scratch {
-    /// A scratch directory of this process for a hook of the project at `place`, in the hooks'
-    /// scratch directory ([`scratch_base`]). The hooks' own directory under the project's Git
+    /// A scratch directory of this process for a hook of the project at `place` (a stop's
+    /// directory `cwd`), in the hooks' scratch directory ([`scratch_base`]). The hooks' own directory under the project's Git
     /// common directory is looked at (and made) as before, though no scratch is made there now:
     /// a symbolic link or a file there still makes the hook refuse with its words, as it did
     /// (nothing that refused before 0.11.2 is let through by the move); and what a build before
     /// 0.11.2 left there (`tmp-…`) is cleared as before, never through a link.
-    fn new(place: &Place) -> Result<Self, String> {
+    fn new(place: &Place, cwd: Option<&Path>) -> Result<Self, String> {
         own_directory(&place.own)?;
         clear_stale(&place.own);
-        let base = scratch_base(place)?;
+        let base = scratch_base(place, cwd)?;
         Self::new_in(&base)
     }
 
@@ -833,15 +833,18 @@ const SCRATCH_DIR: &str = "scratch";
 /// its `git init` and the staging, and a filter the tree's `.gitattributes` names then ran
 /// (measured on 0.11.1: in 12 to 20 of 20 tries per hook, a watcher on the directory).
 ///
-/// It must lie outside the project's working tree, its Git directory, its common directory, its
-/// main working tree and every linked working tree the repository records, as it resolves: a
-/// home directory that is another working tree of the project (release 0.11.1, P5d's layouts,
-/// where the sessions' state is kept with a `.gitignore`) is one of them. A state directory set
-/// inside one, or reached through a link into one, is refused with words, and no scratch is made
-/// in the repository instead. A process of the same user can still write it: it is out of an
+/// It must lie outside every working tree the hook judges (the project's, and for a stop the
+/// tree of the repository its directory `cwd` is in: [`trees_to_judge`]), the project's Git
+/// directory and its common directory, as it resolves (ruling 0 of the lane: what the property
+/// needs). A state directory set inside one, or reached through a link into one, is refused with
+/// words, and no scratch is made in the repository instead. A state directory in another working
+/// tree of the same repository, which this hook does not judge, or in a working tree of another
+/// repository, is used as 0.11.1 used it (release 0.11.1, P5d's layouts, where the sessions'
+/// state is kept with a `.gitignore`): neither the judged tree nor the common directory leads to
+/// it. A process of the same user can still write it: it is out of an
 /// agent's reach only where the agent cannot write the user's state directory. The scratch
 /// repository still borrows the judged repository's object store (its alternates file).
-fn scratch_base(place: &Place) -> Result<PathBuf, String> {
+fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
     let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
     // (the project's directories are as Git named them, resolved: `repository_dirs`; the linked
     // trees as the repository records them, resolved as far as they exist: `linked_instances`)
@@ -850,20 +853,35 @@ fn scratch_base(place: &Place) -> Result<PathBuf, String> {
         ("Git directory", place.git_dir.clone()),
         ("common Git directory", place.common.clone()),
     ];
-    // the main working tree, where the common directory is its `.git` (as [`pair_of`] and `git
-    // worktree list` take it): a stop from it judges it, also for a session of a linked tree
-    if place.common.file_name() == Some(OsStr::new(".git"))
-        && let Some(main) = place.common.parent()
-    {
-        judged.push(("main working tree", main.to_path_buf()));
-    }
-    judged.extend(
-        linked_instances(&place.common)
-            .trees
+    // For a stop, the other tree of the repository its directory is in, which it judges too
+    // ([`trees_to_judge`]): the main working tree, where the common directory is its `.git` (as
+    // [`pair_of`] and `git worktree list` take it), or a linked one.
+    if let Some(cwd) = cwd.map(resolved) {
+        let mut others = Vec::new();
+        if place.common.file_name() == Some(OsStr::new(".git"))
+            && let Some(main) = place.common.parent()
+        {
+            others.push(main.to_path_buf());
+        }
+        others.extend(
+            linked_instances(&place.common)
+                .trees
+                .into_iter()
+                .map(|(top, _)| top)
+                .filter(|top| !top.as_os_str().is_empty()),
+        );
+        // (the tree the directory is in is the innermost that holds it: a linked tree made
+        // inside the main tree's directory holds it before the main tree does)
+        others.push(place.top.clone());
+        if let Some(inner) = others
             .into_iter()
-            .filter(|(top, _)| !top.as_os_str().is_empty())
-            .map(|(top, _)| ("linked working tree", top)),
-    );
+            .filter(|top| cwd.starts_with(top))
+            .max_by_key(|top| top.components().count())
+            .filter(|inner| *inner != place.top)
+        {
+            judged.push(("working tree the stop is in", inner));
+        }
+    }
     let inside = |at: &Path| {
         judged
             .iter()
@@ -3532,7 +3550,7 @@ fn advice_for(
         Subject::Unjudged(reason) => return Err(reason.text),
         Subject::Range { base, words } => (base, words),
     };
-    let scratch = Scratch::new(&work.place)?;
+    let scratch = Scratch::new(&work.place, None)?;
     let changed = change(
         &work.place.top,
         &base,
@@ -10823,7 +10841,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         frontier.passes_sealed_to(&sealed_to);
                     }
                     let second = accepted.second_half(&work.place, &base, &name, deadline);
-                    let scratch = Scratch::new(&work.place).map_err(scratch_failed)?;
+                    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd)))
+                        .map_err(scratch_failed)?;
                     let number = session.state.stops.saturating_add(1);
                     let (judging, look, more) = stop_deadlines(&work.place, deadline);
                     let stopping = Stopping {
@@ -11297,7 +11316,7 @@ fn stateless_stop(
     let commits = frontier.baseline.is_some() && why.class != ReasonClass::StateLockBusy;
     let two = matches!(second, Some(SecondHalf::Policy { .. }));
     let head = stateless_head(why, (accepted, two, &name), commits);
-    let scratch = Scratch::new(&work.place).map_err(scratch_failed)?;
+    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd))).map_err(scratch_failed)?;
     let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
     let no_commits = crate::ledger::Frontier::default();
@@ -12395,7 +12414,7 @@ pub(crate) fn policy_accept_plan(
     let same = name == bound
         && projected.derived.reached.is_none()
         && from.as_ref().is_some_and(|(digest, _)| *digest == to);
-    let scratch = Scratch::new(&place).map_err(|why| (IO, why))?;
+    let scratch = Scratch::new(&place, None).map_err(|why| (IO, why))?;
     // a fixed name in a directory of its own: a policy name is a repository path, whose length
     // as one file name can pass the system's limit (review A2-L1)
     let file = scratch
@@ -12561,7 +12580,7 @@ pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usi
     let Some(baseline) = &frontier.baseline else {
         return 0;
     };
-    let Ok(scratch) = Scratch::new(&place) else {
+    let Ok(scratch) = Scratch::new(&place, None) else {
         return 0;
     };
     let git = deadline.git();
@@ -12662,7 +12681,7 @@ pub(crate) fn check_units(
     own_directory(&place.own)?;
     // Where the hooks' scratch directory cannot be had (inside the project: lane C2.4), the
     // check refuses: it is not a check that judged nothing (answer (a) of C2.4-Q1).
-    let scratch = match Scratch::new(&place) {
+    let scratch = match Scratch::new(&place, None) {
         Ok(scratch) => scratch,
         Err(why) => {
             if made_own {
@@ -12965,7 +12984,7 @@ pub(crate) fn branch_commits(dir: &Path, range: &str) -> Result<(PathBuf, Vec<St
     );
     let made_own = place.own.symlink_metadata().is_err();
     let ends = (std::slice::from_ref(&to), std::slice::from_ref(&from));
-    let commits = Scratch::new(&place)
+    let commits = Scratch::new(&place, None)
         .and_then(|scratch| listed(&place, deadline, &scratch, ends, "branch.list"));
     if made_own {
         let _ = std::fs::remove_dir(&place.own);
@@ -13497,7 +13516,7 @@ fn gate_in(
         },
     ));
     let program = program.ok();
-    let scratch = place.map(Scratch::new);
+    let scratch = place.map(|place| Scratch::new(place, None));
     // (the start's probe runs on the project's accepted policy where it has one: `probed`)
     let probed = probed.map(<[u8]>::to_vec).or_else(|| policy.clone());
     let verdict = match (&scratch, &probed, &program) {

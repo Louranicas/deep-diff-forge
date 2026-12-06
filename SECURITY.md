@@ -1022,9 +1022,11 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   under the Git common directory before, where whatever could write the Git directory could add
   a filter to the scratch repository's configuration between its `git init` and the staging,
   and a filter the tree's `.gitattributes` names then ran: measured on 0.11.1 in 12 to 20 of 20
-  tries per hook), removed when the hook ends. It must lie outside the project's working tree,
-  Git directory, common directory and every linked working tree the repository records, as it
-  resolves and as it reads with `..` taken out; a state directory set inside one, or reached
+  tries per hook), removed when the hook ends. It must lie outside every working tree the hook
+  judges (the project's, and for a stop the tree of the repository its directory is in), the Git
+  directory and the common directory, as it resolves and as it reads with `..` taken out (another
+  tree of the repository that the hook does not judge, or a tree of another repository, may hold
+  it: neither the judged tree nor the common directory leads there); a state directory set inside one, or reached
   through a link into one, makes the hook UNJUDGED and `agent check` refuse (exit 3), with the
   remedy, and no scratch is made in the repository instead
   (`a_state_directory_inside_the_repository_makes_no_scratch_there`,
@@ -1084,9 +1086,9 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   directory lies inside a working tree of any repository (a home directory that is a dotfiles
   repository, or another working tree of the session's own project), Git leaves the hooks'
   files out of `git status` and `git add --all`, and a stop that judges that tree does not
-  judge them as the agent's change (since 0.11.2 a stop or a check whose scratch directory, beside
-  the state, would lie in a working tree of the session's own project judges nothing there and
-  says so: "The hooks' Git work stages nothing in the repository", above). None is made where the state directory is itself the top
+  judge them as the agent's change (since 0.11.2 a stop whose scratch directory, beside the state,
+  would lie in the working tree of the session's own project that it judges, the one it is in,
+  judges nothing there and says so; from another tree of the project it judges as before: "The hooks' Git work stages nothing in the repository", above). None is made where the state directory is itself the top
   of a working tree (a `.git` stands in it): there the `*` would hide every untracked file of
   that tree. An agent that removes or replaces the file, or puts a `.git` entry in the
   directory before the first state is kept, gets the hooks' files judged as before 0.11.1

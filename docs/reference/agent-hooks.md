@@ -494,8 +494,9 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   hook", below.)
   Making the patch stages nothing in the repository: the index and the objects are in a
   scratch directory in the user's state directory (its cleanup as above), which must lie
-  outside the project's working tree, Git directory, common directory and linked working
-  trees: where the state directory lies inside one (a home directory that is the working
+  outside every working tree the hook judges (the project's, and for a stop the tree of the
+  repository its directory is in), the Git directory and the common directory: where the state
+  directory lies inside one (a home directory that is the working
   tree), a stop is UNJUDGED and `agent check` refuses, each saying "the hooks' scratch
   directory … lies inside the project's working tree …: point XDG_STATE_HOME (or HOME) outside
   it", and nothing is made in the repository instead. A process of the same user can still
@@ -1522,9 +1523,11 @@ Stated limits, which the judge on the pull request covers:
   them. For the state, only a state directory inside the working tree of the session's project is
   refused: no stop of that session is judged, and the hooks say so. Since 0.11.2 a stop, `agent
   check` and `agent doctor --gate` also judge nothing where the hooks' scratch directory
-  (`deep-diff-forge/scratch`, beside the state) would lie inside any working tree, the Git
-  directory or the common directory of the project (a home directory that is another working tree
-  of the project, which 0.11.1 judged), and say so with the remedy; with no state directory at all
+  (`deep-diff-forge/scratch`, beside the state) would lie inside a working tree they judge (the
+  project's, and for a stop the tree its directory is in), the Git directory or the common
+  directory of the project, and say so with the remedy (a stop made from a home directory that
+  is another working tree of the project, which 0.11.1 judged, is such a stop; from the
+  project's own tree the same layout is judged as before); with no state directory at all
   a stop judges nothing either (0.11.1 judged the working tree without the state). Hooks for Codex are not designed.
 - **The state's schema** (from 0.11.0; the hook-state version policy):
   - Names. The files are `session-<the first 32 hex digits of the SHA-256 of the session's

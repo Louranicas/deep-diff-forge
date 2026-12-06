@@ -1171,9 +1171,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   (mode 0700, beside the sessions' state in `deep-diff-forge/hooks`), for every hook, `agent check`,
   `agent doctor --gate`, `agent policy-accept` and `agent verify-branch`; the same writer ran its
   filter in none of 20 tries of each (a writer watching the user's state directory instead, a
-  process of the same user, ran it in 7 to 9 of 10: the stated limit below). It must lie outside the project's working tree, Git directory, common
-  directory and every linked working tree the repository records, as it resolves and as it reads
-  with `..` taken out, or nothing is made and the hook refuses with words; it is never made in the
+  process of the same user, ran it in 7 to 9 of 10: the stated limit below). It must lie outside every working tree the hook judges (the project's, and
+  for a stop the tree of the repository its directory is in), the Git directory and the common
+  directory, as it resolves and as it reads with `..` taken out, or nothing is made and the hook refuses with words; it is never made in the
   repository instead. A scratch directory a killed hook left is removed by a later hook of any
   repository under that directory's lock, never a live one; what a build before 0.11.2 left under
   the Git common directory is cleared as before, never through a link. A process of the same user
@@ -1186,13 +1186,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `a_scratch_left_under_the_common_directory_is_cleared_without_following_a_link`).
 - **Changed behaviour, refused where 0.11.1 answered** (lane C2.4, the security fix itself): where
   the user's state directory (`$XDG_STATE_HOME`, else `$HOME/.local/state`) lies inside the
-  project's working tree, Git directory, common directory, main working tree or a linked working
-  tree, or reaches into one through a link, or cannot be made, or is not named at all (no absolute
+  project's working tree, Git directory or common directory, or the tree a stop is in, or reaches
+  into one through a link, or cannot be made, or is not named at all (no absolute
   `XDG_STATE_HOME` or `HOME`), 0.11.1 made its scratch in the Git common directory and judged.
-  Among them: a home directory that is another working tree of the session's project (0.11.1's
-  P5d layouts: the home directory the main tree and the project a linked one, the other way
-  round, and a dotfiles repository whose linked tree is the project), where 0.11.1 kept the
-  hooks' files out with the state directory's `.gitignore` and judged the agent's change; and no
+  Among them: a stop made from a home directory that is another working tree of the session's
+  project (0.11.1's P5d layouts: the home directory the main tree and the project a linked one,
+  the other way round, and a dotfiles repository whose linked tree is the project), where 0.11.1
+  kept the hooks' files out with the state directory's `.gitignore` and judged the agent's change
+  ("a project that is the home directory's own repository: point XDG_STATE_HOME outside it"); the
+  hooks of such a session run from the project's own tree are judged as before; and no
   state directory at all, where 0.11.1's stop judged the working tree without the state (F12.d).
   Now `agent check` with a judge judges nothing and exits 3 with "error: the check judged nothing:
   the hooks' scratch directory … lies inside the project's working tree …: point XDG_STATE_HOME

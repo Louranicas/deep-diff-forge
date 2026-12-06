@@ -18629,9 +18629,19 @@ fn hooks_files_shown(log: &Path) -> Vec<String> {
 /// (0.11.0 blocked on the key's random bytes, or held, with no change of the agent's); 0.11.1
 /// kept them out with the directory's `.gitignore`. Since lane C2.4 of 0.11.2 (register KI-011)
 /// the hooks' scratch repository is in the state directory too, and must lie outside every
-/// working tree of the project: a stop from that tree judges nothing and says why with the
-/// remedy (UNJUDGED, never a pass, never a block), the judge is not run, and so no patch names a
-/// file of the hooks. The start still keeps the session's state there (the control).
+/// working tree a hook judges (ruling 0 of the lane, case (i)): these stops are made from the
+/// home directory's tree, which a stop judges as the tree it is in, so each judges nothing and
+/// says why with the remedy (UNJUDGED, never a pass, never a block), the judge is not run, and
+/// no patch names a file of the hooks. The start still keeps the session's state there (the
+/// control). Per layout, where the state directory lies (judged tree / Git or common directory /
+/// another tree of the repository / a tree of another repository):
+/// - `HomeMain`: in the main tree, which is the tree the stop is in: (i), refused;
+/// - `HomeLinked`: in the linked tree, which is the tree the stop is in: (i), refused;
+/// - `Dotfiles`: in the dotfiles repository's main tree, of which the project is a linked tree,
+///   and the stop is in it: (i), refused.
+///
+/// From the project's own tree the same layouts are case (iii) and are judged
+/// (`a_state_directory_in_a_tree_the_hook_does_not_judge_is_used`).
 /// **Changed behaviour:** 0.11.1 judged the agent's change in that tree (a secret blocked).
 #[test]
 fn the_hooks_files_in_another_working_tree_of_the_project_are_not_the_agents_change() {
@@ -18672,6 +18682,46 @@ fn the_hooks_files_in_another_working_tree_of_the_project_are_not_the_agents_cha
                 shown(&log)
             );
         }
+    }
+}
+
+/// Ruling 0 of lane C2.4 (Q1), case (iii): in the layouts of P5d, a session whose hooks all run
+/// from the project's own tree does not judge the home directory's tree, which holds the state:
+/// its scratch is made in the state directory there, a secret in the project blocks as in
+/// 0.11.1, and no patch names a file of the hooks.
+#[test]
+fn a_state_directory_in_a_tree_the_hook_does_not_judge_is_used() {
+    for case in [
+        OtherTree::HomeMain,
+        OtherTree::HomeLinked,
+        OtherTree::Dotfiles,
+    ] {
+        let scratch = Scratch::new(&format!("hook-other-tree-unjudged-{case:?}"));
+        let laid = lay_other_tree(&scratch, case);
+        let (script, log) = reading_judge(&scratch);
+        hook_of(&laid, "session-start", &laid.project, "s", &script);
+        secret(&laid.project, "leak.rs");
+        hook_of(&laid, "post-tool", &laid.project, "s", &script);
+        let stop = hook_of(&laid, "stop", &laid.project, "s", &script);
+        blocked(&stop);
+        assert!(
+            runs(&log) > 0
+                && shown(&log)
+                    .iter()
+                    .any(|names| names.split(',').any(|name| name == "leak.rs")),
+            "{case:?}: the secret in the project was not judged: {:?}",
+            shown(&log)
+        );
+        assert_eq!(
+            hooks_files_shown(&log),
+            Vec::<String>::new(),
+            "{case:?}: a judged patch named the hooks' files: {:?}",
+            shown(&log)
+        );
+        assert!(
+            sessions().parent().unwrap().join("scratch").is_dir(),
+            "{case:?}: (control) the scratch directory is not in the home directory's state directory"
+        );
     }
 }
 
@@ -18753,7 +18803,7 @@ fn a_file_put_into_the_hooks_directory_is_judged_once_staged() {
         assert!(
             stop.get("decision").is_none()
                 && said.starts_with("deep-diff-forge: UNJUDGED.")
-                && said.contains("lies inside the project's main working tree"),
+                && said.contains("lies inside the project's working tree the stop is in"),
             "{what}: {stop}"
         );
     };
@@ -18801,9 +18851,9 @@ fn another_sessions_files_in_the_tree_are_not_judged_after_a_kept_state() {
     hook_of(&laid, "post-tool", &laid.home, "s", &script);
     let stop = hook_of(&laid, "stop", &laid.home, "s", &script);
     assert!(
-        stop["systemMessage"]
-            .as_str()
-            .is_some_and(|said| said.contains("lies inside the project's main working tree")),
+        stop["systemMessage"].as_str().is_some_and(
+            |said| said.contains("lies inside the project's working tree the stop is in")
+        ),
         "{stop}"
     );
     assert_eq!(runs(&log), 0, "the judge was run");
