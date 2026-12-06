@@ -594,11 +594,11 @@ fn a_root_replaced_while_the_server_runs_is_no_root() {
     // The root renamed away and made again at its path, with a repository `R` in it; then the
     // root replaced by a link to a directory outside it that holds a repository `R`. Every
     // surface is judged in both, and every surface that serves is named at the end.
-    const SURFACES: [&str; 4] = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
+    let surfaces = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
     let mut served_where_refused = Vec::new();
     std::fs::rename(&root, base.join("root.away")).unwrap();
     staged_repo_at(&r, "replacement.rs");
-    for (surface, answer) in SURFACES.iter().zip(ask("root made again")) {
+    for (surface, answer) in surfaces.iter().zip(ask("root made again")) {
         if !answer.contains("is no longer the directory the server was started with")
             || !answer.contains("restart the server")
             || answer.contains("replacement.rs")
@@ -608,7 +608,7 @@ fn a_root_replaced_while_the_server_runs_is_no_root() {
     }
     std::fs::remove_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(&outside, &root).unwrap();
-    for (surface, answer) in SURFACES.iter().zip(ask("root replaced by a link")) {
+    for (surface, answer) in surfaces.iter().zip(ask("root replaced by a link")) {
         if !answer.contains("does not resolve to a path under the roots")
             || answer.contains("elsewhere")
         {

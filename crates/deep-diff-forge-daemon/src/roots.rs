@@ -162,6 +162,41 @@ mod tests {
         assert_eq!(held.holding(&root.join("repo")), Ok(()));
     }
 
+    /// A root given as a symbolic link is held as the directory the link named at start: its
+    /// canonical path and that directory's identity. The link pointed elsewhere later is no way
+    /// in (the path asked for resolves outside); the directory itself stays the root.
+    #[test]
+    fn a_root_given_as_a_link_holds_the_directory_it_named() {
+        let (_scratch, root) = scratch_root("roots-given-link");
+        let link = root.with_file_name("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let held = AllowedRoots::hold(std::slice::from_ref(&link)).unwrap();
+        assert_eq!(held.paths(), std::slice::from_ref(&root));
+        let through = std::fs::canonicalize(link.join("repo")).unwrap();
+        assert_eq!(held.holding(&through), Ok(()));
+        let other = root.with_file_name("other");
+        std::fs::create_dir_all(other.join("repo")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let through = std::fs::canonicalize(link.join("repo")).unwrap();
+        assert_eq!(held.holding(&through), Err(NotHeld::Outside));
+        assert_eq!(held.holding(&root.join("repo")), Ok(()));
+    }
+
+    /// One root named by two spellings is one directory, held twice: it is served while it is
+    /// that directory, and refused under both spellings once it is made again.
+    #[test]
+    fn one_root_by_two_spellings_is_one_directory() {
+        let (_scratch, root) = scratch_root("roots-two-spellings");
+        let spelled = root.join("repo").join("..").join(".");
+        let held = AllowedRoots::hold(&[root.clone(), spelled]).unwrap();
+        assert_eq!(held.paths(), [root.clone(), root.clone()]);
+        assert_eq!(held.holding(&root.join("repo")), Ok(()));
+        std::fs::rename(&root, root.with_file_name("root.away")).unwrap();
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        assert_eq!(held.holding(&root.join("repo")), Err(NotHeld::Replaced));
+    }
+
     /// Two roots, one inside the other: the inner one replaced, the outer one still holds it.
     #[test]
     fn a_path_is_served_while_any_root_over_it_still_holds() {

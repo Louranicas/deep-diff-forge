@@ -166,7 +166,9 @@ server on an owner-private Unix domain socket.
   directory (removed and made again, renamed, or replaced by a link) is refused with "the root
   this server may read (--allow-repo) that holds it is no longer the directory the server was
   started with (it was removed, renamed or replaced since); restart the server to read what is
-  there now". The look is one `stat` per root over the path asked for, before Git runs; a root
+  there now". A root given as a symbolic link is held as the directory the link named at
+  start (its canonical path and that directory's identity); the same directory named twice is
+  one root. The look is one `stat` per root over the path asked for, before Git runs; a root
   replaced after it, while the call runs, is not seen. 0.11.1 compared roots by path at every
   call, and its `mcp` resolved its roots again at every call, so a root replaced by a link read
   the directory the link names.
