@@ -5319,14 +5319,27 @@ mod tests {
                 line.push_str(&atom.repeat(1 + next(3) * next(20)));
             }
             let (now, old) = (looks_like_secret(&line), released_0_11_1(&line));
-            assert!(now || !old, "0.11.1 implies now: {line:?}");
+            // Each assertion prints the line's length only: a generated line can hold a token's
+            // shape, and CI logs are public (KI-364).
+            assert!(
+                now || !old,
+                "0.11.1 implies now (a generated line of {} bytes)",
+                line.len()
+            );
             let new: Vec<bool> = six.iter().map(|f| walked(&line, *f)).collect();
-            assert_eq!(now, old || new.contains(&true), "{line:?}");
+            assert_eq!(
+                now,
+                old || new.contains(&true),
+                "now is 0.11.1 or a form of 0.11.2 (a generated line of {} bytes)",
+                line.len()
+            );
             if at % 8 == 0 {
                 let labelled = signals(&added("notes.txt", &[&line])).contains(&S::SecretLike);
                 assert_eq!(
-                    labelled, now,
-                    "the patch's label is not the rule's: {line:?}"
+                    labelled,
+                    now,
+                    "the patch's label is not the rule's (a generated line of {} bytes)",
+                    line.len()
                 );
                 patches += 1;
             }
@@ -6063,15 +6076,26 @@ mod tests {
         let listed: Vec<Found> = ranked.evidence.iter().map(found).collect();
         let by_0_8_3 = listed_by_0_8_3(file);
         for item in &by_0_8_3 {
-            assert!(listed.contains(item), "0.8.3 lists {item:?}:\n{text}");
+            // The patch's length only: a generated patch can hold a token's shape (KI-364).
+            assert!(
+                listed.contains(item),
+                "0.8.3 lists {item:?} (a generated patch of {} bytes)",
+                text.len()
+            );
         }
-        assert_eq!(listed.len(), all.len().min(MAX_EVIDENCE_PER_FILE), "{text}");
+        assert_eq!(
+            listed.len(),
+            all.len().min(MAX_EVIDENCE_PER_FILE),
+            "a generated patch of {} bytes",
+            text.len()
+        );
         assert_eq!(ranked.evidence_truncated, all.len() > MAX_EVIDENCE_PER_FILE);
         let mut rest = all.iter();
         for item in &ranked.evidence {
             assert!(
                 rest.any(|e| e == item),
-                "not in the order of the file:\n{text}"
+                "not in the order of the file (a generated patch of {} bytes)",
+                text.len()
             );
         }
         let first: Vec<Found> = all.iter().take(MAX_EVIDENCE_PER_FILE).map(found).collect();
@@ -6182,7 +6206,9 @@ mod tests {
                 assert_eq!(
                     *released,
                     alone.contains(&(item.side, item.signal, item.line)),
-                    "{item:?}:\n{text}"
+                    "{item:?} is marked released exactly when 0.8.3 alone finds it (a generated \
+                     patch of {} bytes)",
+                    text.len()
                 );
             }
             // Would the eighteen forms of 0.11.1's table, as the attribution, have pushed out
@@ -13607,7 +13633,8 @@ mod tests {
     /// release listed.) Its generator holds no credential line, so the secret filter of its
     /// reference ([`listed_by_release_0_8_3`]) is never exercised here and this test cannot
     /// catch KI-337; for Rust its reference is `legacy_hits`, the product's own reading of
-    /// 0.8.3, so it shares KI-360 (`r#unsafeunsafe`).
+    /// 0.8.3, so it holds the property only as far as that reading is 0.8.3's (KI-360,
+    /// `r#unsafeunsafe`, was such a fault until package RAW-UNSAFE).
     #[test]
     fn what_release_0_8_3_listed_is_in_the_bounded_list() {
         let mut seed = 0x2026_1115_0032_u64;
