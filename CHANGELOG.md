@@ -1208,7 +1208,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   a writer that watched the directory (inotify), the filter ran in 15, 15, 17, 13, 20 and 17 of 20
   tries (a stop, `agent check` and `agent doctor --gate`, each from the main tree and from a
   linked tree). It is `tmp-r…` in `deep-diff-forge/scratch` in the user's state directory now
-  (mode 0700, beside the sessions' state in `deep-diff-forge/hooks`), for every hook, `agent check`,
+  (mode 0700, beside the sessions' state in `deep-diff-forge/hooks`, with the sessions' `.gitignore`, so that a working tree it lies in lists none of it: `the_scratch_is_no_untracked_file_of_the_tree_it_lies_in`), for every hook, `agent check`,
   `agent doctor --gate`, `agent policy-accept` and `agent verify-branch`; the same writer ran its
   filter in none of 20 tries of each (a writer watching the user's state directory instead, a
   process of the same user, ran it in 7 to 9 of 10: the stated limit below). It must lie outside every working tree the hook judges (the project's, and

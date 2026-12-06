@@ -19359,3 +19359,83 @@ fn the_judge_is_started_without_the_git_variables_that_widen_its_arguments() {
         }
     }
 }
+
+/// A stand-in judge that writes `git status --porcelain --untracked-files=all` of `tree` to
+/// `out` (appending, one block a run) while it runs, and gives no verdict.
+fn status_judge(scratch: &Scratch, tree: &Path, out: &Path) -> PathBuf {
+    let judge = scratch.join("status-judge");
+    write_program(
+        &judge,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nGIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C '{}' status --porcelain --untracked-files=all >> '{}' 2>&1\necho RAN >> '{}'\nexit 3\n",
+            tree.display(),
+            out.display(),
+            out.display()
+        ),
+    );
+    judge
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 1 (the Claude reviewer's C-M1): the hooks' scratch directory
+/// gets the sessions' `.gitignore`, so where the state directory lies in a working tree no hook
+/// of this session judges, that tree's `git status` lists none of the scratch while the judge
+/// runs (before, the agent's change as `change.patch`, the policy and a Git object store were
+/// untracked files of it). A dotfiles home with the project outside it, and the three P5d
+/// layouts with every hook run from the project's tree.
+#[test]
+fn the_scratch_is_no_untracked_file_of_the_tree_it_lies_in() {
+    // a dotfiles home, the project outside it
+    let scratch = Scratch::new("hook-scratch-ignored-dotfiles");
+    let root = repository(&scratch);
+    let home = home();
+    git(&home, &["init", "--quiet"]);
+    std::fs::write(home.join(".bashrc"), "# dotfiles\n").unwrap();
+    git(&home, &["add", ".bashrc"]);
+    git(&home, &["commit", "--quiet", "-m", "dotfiles"]);
+    let seen = scratch.join("seen-status");
+    let judge = status_judge(&scratch, &home, &seen);
+    start(&root, "s");
+    secret(&root, "k.rs");
+    let _ = stop_from(&root, "s", &judge);
+    let listed = std::fs::read_to_string(&seen).unwrap_or_default();
+    assert!(
+        listed.contains("RAN"),
+        "(control) the judge did not run: {listed}"
+    );
+    assert_eq!(
+        listed
+            .lines()
+            .filter(|line| *line != "RAN")
+            .collect::<Vec<_>>(),
+        Vec::<&str>::new(),
+        "the home repository lists the hooks' scratch while the judge runs"
+    );
+    // the three P5d layouts, every hook from the project's tree
+    for case in [
+        OtherTree::HomeMain,
+        OtherTree::HomeLinked,
+        OtherTree::Dotfiles,
+    ] {
+        let scratch = Scratch::new(&format!("hook-scratch-ignored-{case:?}"));
+        let laid = lay_other_tree(&scratch, case);
+        let seen = scratch.join("seen-status");
+        let judge = status_judge(&scratch, &laid.home, &seen);
+        hook_of(&laid, "session-start", &laid.project, "s", &judge);
+        secret(&laid.project, "leak.rs");
+        let _ = hook_of(&laid, "stop", &laid.project, "s", &judge);
+        let listed = std::fs::read_to_string(&seen).unwrap_or_default();
+        assert!(
+            listed.contains("RAN"),
+            "{case:?}: (control) the judge did not run: {listed}"
+        );
+        let scratch_lines: Vec<&str> = listed
+            .lines()
+            .filter(|line| line.contains(".local/state/deep-diff-forge/"))
+            .collect();
+        assert_eq!(
+            scratch_lines,
+            Vec::<&str>::new(),
+            "{case:?}: the home tree lists the hooks' scratch while the judge runs"
+        );
+    }
+}

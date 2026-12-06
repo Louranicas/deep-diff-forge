@@ -900,10 +900,18 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
         StateDir::None(why) => return Err(why.kept_words()),
     };
     // And as it resolves once it is there (a link put on the way in the meantime).
-    match inside(&resolved(&base)) {
-        Some(words) => Err(words),
-        None => Ok(base),
+    if let Some(words) = inside(&resolved(&base)) {
+        return Err(words);
     }
+    // The sessions' `.gitignore`, made the same way (ruling 1 of the lane, C-M1): where the state
+    // directory lies in a working tree that no hook of this session judges (a home directory that
+    // is a dotfiles repository, or another tree of the project: [`ignore_everything_at`]), Git
+    // leaves the scratch repositories, the patches given to the judge and the policies out of
+    // `git status` and `git add --all` of that tree. A directory that holds a `.git` gets none.
+    if let Ok(at) = At::open(&base, false) {
+        ignore_everything_at(&at);
+    }
+    Ok(base)
 }
 
 /// What is said where the hooks' scratch directory `base` lies inside the project's `what` at
@@ -1587,8 +1595,9 @@ const IGNORE_TEXT: &[u8] =
 /// `git add --all`, and a stop that judges that tree no longer judges them as the agent's
 /// change: before, it gave the judge the key and blocked on its random bytes with no change of
 /// the agent's. Files the tree's index lists are judged whatever it says
-/// ([`judge_patch_probed`]). Only [`Session::keep`] calls it, through the directory the
-/// session's lock was taken in, before it writes the key and the state ([`publish_ignore`]).
+/// ([`judge_patch_probed`]). [`Session::keep`] calls it, through the directory the session's
+/// lock was taken in, before it writes the key and the state ([`publish_ignore`]); and
+/// [`scratch_base`] for the hooks' scratch directory beside it (lane C2.4 of 0.11.2).
 fn ignore_everything_at(at: &At) {
     use std::io::Write as _;
     let _ = publish_ignore(
