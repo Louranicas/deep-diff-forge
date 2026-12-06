@@ -2115,8 +2115,9 @@ fn texts_found(
                         && hit.from_code
                         && hit.signal.in_release_0_8_3()
                         && had(hit.signal)
-                        // a secret only by the release's own reading (KI-321, ruling 1 row 1)
-                        && (hit.signal != S::SecretLike || released_secret(&lines[hit.at].text)),
+                        // a secret only by the release's own reading: its eleven forms, not
+                        // the seven of 0.10.0 or the six of 0.11.2 (KI-337, KI-321)
+                        && (hit.signal != S::SecretLike || secret_of_0_8_3(&lines[hit.at].text)),
                     ..hit
                 });
             }
@@ -2248,9 +2249,9 @@ fn legacy_hits(hunk: &PatchHunk, rules: &[&Rule], views: &Views) -> Vec<Hit> {
             match rule.matches {
                 Match::Tokens(tokens) => tokens_hit(rule, text, tokens),
                 Match::AnyCode => !text.trim().is_empty(),
-                // 0.8.3's own reading of a secret: an item it finds is marked as the
-                // release's (KI-321, ruling 1 row 1); the forms of 0.11.2 are found by the
-                // current reading only.
+                // What this reading finds is as it was (the eighteen forms read since 0.10.0);
+                // which of it is the release's is marked below, by 0.8.3's own eleven forms
+                // (KI-337). The forms of 0.11.2 are found by the current reading only.
                 Match::Secret => released_secret(text),
                 // The release had no other kind of rule for Rust.
                 Match::Imports(_)
@@ -2274,7 +2275,9 @@ fn legacy_hits(hunk: &PatchHunk, rules: &[&Rule], views: &Views) -> Vec<Hit> {
                     basis: Basis::Lexical,
                     likely: false,
                     from_code: false,
-                    released: true,
+                    // A secret is the release's only by its own forms (every secret rule
+                    // reads the line as it is: [`floor_view`] is `View::Raw` for them).
+                    released: signal != S::SecretLike || secret_of_0_8_3(&line.text),
                     read_now: false,
                     forms: rust_tokens::BY_CALL,
                 });
@@ -3915,15 +3918,15 @@ impl Asking<'_> {
     }
 
     /// The bits of `first` (what [`Self::first`] found) that are the release's own: a secret
-    /// only where the release's own reading of the line finds one ([`released_secret`]; every
-    /// secret rule reads the line as it is). A form added in 0.11.2 is found, never the
-    /// release's.
+    /// only where the release's own reading of the line finds one ([`secret_of_0_8_3`]; every
+    /// secret rule reads the line as it is). A form added in 0.10.0 or 0.11.2 is found, never
+    /// the release's (KI-337, KI-321).
     fn theirs(&self, first: u16) -> u16 {
         let secret = EvidenceSignal::ALL
             .iter()
             .position(|signal| *signal == S::SecretLike)
             .map_or(0, |at| 1u16 << at);
-        if first & secret != 0 && !released_secret(self.raw) {
+        if first & secret != 0 && !secret_of_0_8_3(self.raw) {
             first & !secret
         } else {
             first
@@ -4070,12 +4073,30 @@ fn looks_like_secret(text: &str) -> bool {
 }
 
 /// The secret reading as release 0.11.1 shipped it (a private key header, or one of
-/// [`SECRET_PREFIXES`]), unchanged. The readers that mark an item as one release 0.8.3 found
-/// ask this, never [`looks_like_secret`]: a form added in 0.11.2 is found by the current
-/// reading alone and never takes a place the bounded list keeps for what 0.8.3 listed
-/// (KI-321, ruling 1 row 1).
+/// [`SECRET_PREFIXES`]), unchanged. It finds; it does not attribute: the readers that mark an
+/// item as one release 0.8.3 found ask [`secret_of_0_8_3`] (KI-337).
 #[must_use]
 fn released_secret(text: &str) -> bool {
+    secret_by_rows(text, &SECRET_PREFIXES)
+}
+
+/// The secret reading of release 0.8.3 itself: a private key header, or one of the first
+/// [`SECRET_ROWS_OF_0_8_3`] rows of [`SECRET_PREFIXES`], the eleven forms that release had
+/// (`looks_like_secret` at tag `v0.8.3`, `crates/deep-diff-forge-graph/src/evidence.rs`; the
+/// seven rows after them were added in 0.10.0). Only the mark "release 0.8.3 listed this"
+/// asks it ([`Evidence::released`], which gives an item its place in a capped list): a form
+/// added in 0.10.0 or 0.11.2 is found by [`looks_like_secret`] and never takes a place the
+/// bounded list keeps for what 0.8.3 listed (KI-337; KI-321, ruling 1 row 1).
+#[must_use]
+fn secret_of_0_8_3(text: &str) -> bool {
+    secret_by_rows(text, &SECRET_PREFIXES[..SECRET_ROWS_OF_0_8_3])
+}
+
+/// How many of the first rows of [`SECRET_PREFIXES`] release 0.8.3 had ([`secret_of_0_8_3`]).
+const SECRET_ROWS_OF_0_8_3: usize = 11;
+
+/// A private key header, or one of `rows` with its least run.
+fn secret_by_rows(text: &str, rows: &[SecretPrefix]) -> bool {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
         return true;
     }
@@ -4094,7 +4115,7 @@ fn released_secret(text: &str) -> bool {
             boundary && run >= min
         })
     };
-    SECRET_PREFIXES.iter().any(tail)
+    rows.iter().any(tail)
 }
 
 /// One of the forms 0.11.2 adds ([`SECRET_FORMS_0_11_2`], KI-321), read beside the eighteen of
@@ -4950,41 +4971,49 @@ mod tests {
         })
     }
 
+    /// `looks_like_secret` as release 0.8.3 had it, written out from its source (tag `v0.8.3`,
+    /// commit `a74bf91f`, `crates/deep-diff-forge-graph/src/evidence.rs`, the function of that
+    /// name): a private key header, or one of eleven forms (`AKIA` and 16; `ghp_`, `gho_`,
+    /// `ghs_`, `ghu_`, `ghr_` and 36; `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-` and 10; `sk_live_` and
+    /// 16), the byte before the prefix not an ASCII letter or digit, the run walked to its end.
+    /// The reference of every test that asks what 0.8.3 attributes, never the product's table
+    /// ([`SECRET_PREFIXES`], whose seven later rows came in 0.10.0: KI-337).
+    fn secret_as_0_8_3_read_it(text: &str) -> bool {
+        if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
+            return true;
+        }
+        let tail = |prefix: &str, min: usize, ok: fn(u8) -> bool| {
+            text.match_indices(prefix).any(|(i, _)| {
+                let before = i.checked_sub(1).map(|j| text.as_bytes()[j]);
+                let boundary = before.is_none_or(|b| !b.is_ascii_alphanumeric());
+                let run = text.as_bytes()[i + prefix.len()..]
+                    .iter()
+                    .take_while(|b| ok(**b))
+                    .count();
+                boundary && run >= min
+            })
+        };
+        let upper_digit = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+        let alnum = |b: u8| b.is_ascii_alphanumeric();
+        let slack = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        tail("AKIA", 16, upper_digit)
+            || ["ghp_", "gho_", "ghs_", "ghu_", "ghr_"]
+                .iter()
+                .any(|p| tail(p, 36, alnum))
+            || ["xoxb-", "xoxp-", "xoxa-", "xoxr-"]
+                .iter()
+                .any(|p| tail(p, 10, slack))
+            || tail("sk_live_", 16, alnum)
+    }
+
     /// The secret rule keeps the released reading whole and reads at most the bytes of a run
     /// its length test needs: 20,000 generated lines of credential prefixes, runs of their bytes
     /// and breaks between them. Every line the rule of release 0.8.3 calls a secret is still one
     /// (released implies now), and the rule answers as that rule or the forms added in 0.10.0
-    /// (DDF-2026-007), each walked to its run's end.
+    /// (DDF-2026-007), each walked to its run's end. And the reading that attributes an item to
+    /// 0.8.3 ([`secret_of_0_8_3`]) answers as 0.8.3's own rule on every line (KI-337).
     #[test]
     fn the_released_secret_reading_is_kept() {
-        /// [`looks_like_secret`] as release 0.8.3 had it.
-        fn released(text: &str) -> bool {
-            if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
-                return true;
-            }
-            let tail = |prefix: &str, min: usize, ok: fn(u8) -> bool| {
-                text.match_indices(prefix).any(|(i, _)| {
-                    let before = i.checked_sub(1).map(|j| text.as_bytes()[j]);
-                    let boundary = before.is_none_or(|b| !b.is_ascii_alphanumeric());
-                    let run = text.as_bytes()[i + prefix.len()..]
-                        .iter()
-                        .take_while(|b| ok(**b))
-                        .count();
-                    boundary && run >= min
-                })
-            };
-            let upper_digit = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
-            let alnum = |b: u8| b.is_ascii_alphanumeric();
-            let slack = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-            tail("AKIA", 16, upper_digit)
-                || ["ghp_", "gho_", "ghs_", "ghu_", "ghr_"]
-                    .iter()
-                    .any(|p| tail(p, 36, alnum))
-                || ["xoxb-", "xoxp-", "xoxa-", "xoxr-"]
-                    .iter()
-                    .any(|p| tail(p, 10, slack))
-                || tail("sk_live_", 16, alnum)
-        }
         const ATOMS: [&str; 25] = [
             "AKIA",
             "ghp_",
@@ -5026,13 +5055,31 @@ mod tests {
                 let atom = ATOMS[next(ATOMS.len())];
                 line.push_str(&atom.repeat(1 + next(3) * next(20)));
             }
-            let (now, old) = (looks_like_secret(&line), released(&line));
-            assert!(now || !old, "released implies now: {line:?}");
+            let (now, old) = (looks_like_secret(&line), secret_as_0_8_3_read_it(&line));
+            // Each assertion prints the line's length only: a generated line can hold a token's
+            // shape, and CI logs are public.
+            assert!(
+                now || !old,
+                "released implies now (a generated line of {} bytes)",
+                line.len()
+            );
+            assert_eq!(
+                secret_of_0_8_3(&line),
+                old,
+                // the line's length only: a generated line can hold a token's shape
+                "the attribution to 0.8.3 is not 0.8.3's own reading (a generated line of {} bytes)",
+                line.len()
+            );
             let new: Vec<bool> = ADDED_SECRETS
                 .iter()
                 .map(|f| added_secret(&line, *f))
                 .collect();
-            assert_eq!(now, old || new.contains(&true), "{line:?}");
+            assert_eq!(
+                now,
+                old || new.contains(&true),
+                "now is 0.8.3's reading or a form of 0.10.0 (a generated line of {} bytes)",
+                line.len()
+            );
             yes += usize::from(old);
             for (count, hit) in gained.iter_mut().zip(new) {
                 *count += usize::from(hit && !old);
@@ -5939,18 +5986,39 @@ mod tests {
     /// An item as the tests of the two readings compare it.
     type Found = (S, Side, u32);
 
-    /// The list 0.8.3 would print for `file`: what its reading alone finds in each hunk, in the
-    /// order of the file, cut at the bound.
-    fn listed_by_0_8_3(file: &ReviewFile) -> Vec<Found> {
-        let kind = FileKind::of(file);
+    /// What the reading of 0.8.3 alone finds in `hunk` of a file of `kind`: the release's rules
+    /// asked of its reading, a `secret_like` item kept only where 0.8.3's own forms
+    /// ([`secret_as_0_8_3_read_it`], written out in this module) find one on the line as it is
+    /// (every secret rule reads it so). `hunk_matches_in` asks the product's reading of a
+    /// secret, [`looks_like_secret`], whose later forms 0.8.3 did not have: with it alone as
+    /// the reference, a test agrees with whatever the product attributes (KI-337).
+    fn found_by_0_8_3(hunk: &PatchHunk, kind: &FileKind) -> Vec<(Side, S, u32)> {
         let rules: Vec<&Rule> = RELEASED_RULES
             .iter()
             .filter(|r| kind.admits(r.scope))
             .collect();
+        hunk_matches_in(hunk, kind.language, &rules, Asked::Released)
+            .into_iter()
+            .filter(|&(side, signal, number)| {
+                signal != S::SecretLike
+                    || hunk.lines.iter().any(|line| {
+                        side == Side::New
+                            && line.kind == PatchLineKind::Added
+                            && line.new_line == Some(number)
+                            && secret_as_0_8_3_read_it(&line.text)
+                    })
+            })
+            .collect()
+    }
+
+    /// The list 0.8.3 would print for `file`: what its reading alone finds in each hunk
+    /// ([`found_by_0_8_3`]), in the order of the file, cut at the bound.
+    fn listed_by_0_8_3(file: &ReviewFile) -> Vec<Found> {
+        let kind = FileKind::of(file);
         file.patch_twin
             .hunks
             .iter()
-            .flat_map(|hunk| hunk_matches_in(hunk, kind.language, &rules, Asked::Released))
+            .flat_map(|hunk| found_by_0_8_3(hunk, &kind))
             .map(|(side, signal, line)| (signal, side, line))
             .take(MAX_EVIDENCE_PER_FILE)
             .collect()
@@ -5991,6 +6059,24 @@ mod tests {
     /// marked released exactly when the reading of 0.8.3 alone finds it. Many of these lists
     /// are cut, and in many a cut after the first 32 items of all readings would have dropped
     /// an item 0.8.3 listed.
+    ///
+    /// Half of the lines hold a token form: 0.8.3's own (`AKIA`), two of the seven 0.10.0
+    /// added and one of the six of 0.11.2, each built here at run time. What 0.8.3 lists and
+    /// finds is read with its own eleven forms ([`found_by_0_8_3`]), not the product's table.
+    /// Until KI-337 the lines held no token and the reference asked the product's own secret
+    /// reading, so this test agreed with the eighteen-form attribution that let 31 or 32
+    /// earlier 0.10.0 tokens push out what 0.8.3 listed; in many of these files that
+    /// attribution would push one out (`contested`, a guard that the generator makes such
+    /// files: it is counted from the product's marks, so it is not the property check, which
+    /// is `bounded_list_holds`).
+    ///
+    /// The reference is written out from the v0.8.3 source for `secret_like` only; for every
+    /// other signal it asks the product's own reading (`hunk_matches_in`), so it does not hold
+    /// the property against a fault in that reading. KI-360 is one: a raw identifier that
+    /// begins `r#unsafe` and goes on with `unsafe` is a false `unsafe_added` marked as
+    /// 0.8.3's (held as stated by
+    /// `a_raw_identifier_that_begins_r_unsafe_takes_0_8_3_s_place_as_stated`); the generator
+    /// has no such piece, since this test would fail with one until package RAW-UNSAFE.
     #[test]
     fn the_bounded_list_holds_every_item_0_8_3_listed() {
         use std::fmt::Write as _;
@@ -6017,7 +6103,15 @@ mod tests {
             seed ^= seed << 17;
             usize::try_from(seed % (below as u64)).unwrap()
         };
-        let (mut cut, mut would_drop) = (0, 0);
+        // A rule token, or a token form: 0.8.3's, two of 0.10.0's, one of 0.11.2's.
+        let mut tokens: Vec<String> = ATOMS[..4].iter().map(|t| (*t).to_owned()).collect();
+        tokens.extend([
+            format!("k = \"{}{}{}\";", "AK", "IA", "Q".repeat(16)),
+            format!("k = \"{}{}{}\";", "glp", "at-", "q".repeat(20)),
+            format!("k = \"{}{}{}\";", "github", "_pat_", "q".repeat(82)),
+            format!("k = \"{}{}{}\";", "np", "m_", "q".repeat(36)),
+        ]);
+        let (mut cut, mut would_drop, mut contested) = (0, 0, 0);
         for case in 0..400 {
             let count = 40 + next(81);
             let sign = if case % 3 == 2 { '-' } else { '+' };
@@ -6031,7 +6125,7 @@ mod tests {
                     2..=11 => ATOMS[4],
                     _ => "",
                 };
-                let _ = writeln!(body, "{sign}{before}{}", ATOMS[next(4)]);
+                let _ = writeln!(body, "{sign}{before}{}", tokens[next(tokens.len())]);
             }
             let text = match case % 3 {
                 0 => format!("--- /dev/null\n+++ b/src/x.rs\n@@ -0,0 +1,{count} @@\n{body}"),
@@ -6050,25 +6144,44 @@ mod tests {
             would_drop += usize::from(dropped > 0);
             // An item is released exactly when the reading of 0.8.3 alone finds it.
             let kind = FileKind::of(&file);
-            let rules: Vec<&Rule> = RELEASED_RULES
-                .iter()
-                .filter(|r| kind.admits(r.scope))
-                .collect();
             let hunk = &file.patch_twin.hunks[0];
-            let alone = hunk_matches_in(hunk, kind.language, &rules, Asked::Released);
+            let alone = found_by_0_8_3(hunk, &kind);
             let (items, marks) = file_evidence_marked(&file, Share::Own);
             assert_eq!(marks, file_evidence_released(&file));
-            for (item, released) in items.iter().zip(marks) {
+            for (item, released) in items.iter().zip(&marks) {
                 assert_eq!(
-                    released,
+                    *released,
                     alone.contains(&(item.side, item.signal, item.line)),
                     "{item:?}:\n{text}"
                 );
             }
+            // Would the eighteen forms of 0.11.1's table, as the attribution, have pushed out
+            // an item 0.8.3 listed? (32 or more items before it that 0.8.3 found or that hold
+            // a form of 0.10.0.)
+            let listed = listed_by_0_8_3(&file);
+            let of_0_10_0 = |item: &Evidence| {
+                item.signal == S::SecretLike
+                    && hunk.lines.iter().any(|line| {
+                        line.new_line == Some(item.line)
+                            && line.kind == PatchLineKind::Added
+                            && ADDED_SECRETS.iter().any(|f| added_secret(&line.text, *f))
+                    })
+            };
+            let mut before = 0;
+            for (item, released) in items.iter().zip(&marks) {
+                if before >= MAX_EVIDENCE_PER_FILE
+                    && listed.contains(&(item.signal, item.side, item.line))
+                {
+                    contested += 1;
+                    break;
+                }
+                before += usize::from(*released || of_0_10_0(item));
+            }
         }
         assert!(
-            cut > 100 && would_drop > 30,
-            "{cut} lists cut, {would_drop} where a plain cut would have dropped an item of 0.8.3"
+            cut > 100 && would_drop > 30 && contested > 20,
+            "{cut} lists cut, {would_drop} where a plain cut would have dropped an item of 0.8.3, \
+             {contested} where the attribution by 0.11.1's eighteen forms would have"
         );
     }
 
@@ -8731,6 +8844,228 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The seven forms 0.10.0 added (DDF-2026-007), each a prefix and a run, built at run time.
+    fn forms_of_0_10_0() -> [String; 7] {
+        [
+            format!("{}{}{}", "glp", "at-", "q".repeat(20)),
+            format!("{}{}{}", "gld", "t-", "q".repeat(20)),
+            format!("{}{}{}", "glr", "t-", "q".repeat(20)),
+            format!("{}{}{}", "glc", "bt-", "q".repeat(20)),
+            format!("{}{}{}", "glp", "tt-", "q".repeat(40)),
+            format!("{}{}{}", "glo", "as-", "q".repeat(64)),
+            format!("{}{}{}", "github", "_pat_", "q".repeat(82)),
+        ]
+    }
+
+    /// KI-337 (Astra AGY1-A-R2-M2 and R3-M2, measured on the real 0.8.3, on 0.10.0, 0.11.1 and
+    /// the 0.11.2 branch): the seven forms 0.10.0 added are not release 0.8.3's, so they never
+    /// take the places of the bounded list that items 0.8.3 listed keep. Per reader path, a
+    /// Python file (the reading of a hunk alone, and the first reading that the reading of
+    /// release 0.8.4 marks by) and a Rust file (the reading of 0.8.3 for Rust, and the same
+    /// mark): 32 or 31 lines each holding one form of 0.10.0, then a line 0.8.3 found (`eval(`,
+    /// `unsafe`) and a line holding an `AKIA` form. 0.8.3 lists both; 0.10.0 to the 0.11.2
+    /// branch listed neither at 32 and only the first at 31. Both are listed now, the forms'
+    /// locations fill the other places, and with five such lines every one is listed. What is
+    /// found is unchanged: every line holding a form is a `secret_like` item of the file.
+    #[test]
+    fn the_seven_forms_of_0_10_0_never_take_the_places_kept_for_what_0_8_3_listed() {
+        let old = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
+        for token in forms_of_0_10_0() {
+            for (path, comment, found, signal) in [
+                ("src/a.py", "#", "y = eval(x)", S::DynamicEval),
+                ("src/a.rs", "//", "unsafe { f() }", S::UnsafeAdded),
+            ] {
+                for new_lines in [32, 31, 5] {
+                    let mut lines: Vec<String> = (0..new_lines)
+                        .map(|n| format!("{comment} key{n} = \"{token}\""))
+                        .collect();
+                    lines.push(found.to_owned());
+                    lines.push(format!("{comment} old = \"{old}\""));
+                    let text: Vec<&str> = lines.iter().map(String::as_str).collect();
+                    let file = added(path, &text);
+                    let row = format!("{} in {path}, {new_lines} lines", &token[..6]);
+                    // Found as before: every line of a form is an item of the file.
+                    let all = file_evidence(&file);
+                    for line in 2..2 + new_lines {
+                        assert!(
+                            all.iter().any(|e| e.line == u32::try_from(line).unwrap()
+                                && e.signal == S::SecretLike),
+                            "{row}: line {line} is no longer found"
+                        );
+                    }
+                    let listed = &crate::rank(std::slice::from_ref(&file))[0].evidence;
+                    // `added` puts one context line first: the lines above are 2, 3, ...
+                    let (at_found, at_old) = (new_lines + 2, new_lines + 3);
+                    let at = |line: usize, signal: S| {
+                        listed
+                            .iter()
+                            .any(|e| e.line == u32::try_from(line).unwrap() && e.signal == signal)
+                    };
+                    assert!(
+                        at(at_found, signal) && at(at_old, S::SecretLike),
+                        "{row}: a location release 0.8.3 listed was pushed out of the bounded list by a form of 0.10.0: {:?}",
+                        listed
+                            .iter()
+                            .map(|e| (e.line, e.signal))
+                            .collect::<Vec<_>>()
+                    );
+                    let new_listed = (2..2 + new_lines)
+                        .filter(|line| at(*line, S::SecretLike))
+                        .count();
+                    let room = new_lines.min(MAX_EVIDENCE_PER_FILE - 2);
+                    assert_eq!(
+                        new_listed, room,
+                        "{row}: the forms' locations are not listed where there is room"
+                    );
+                }
+            }
+        }
+    }
+
+    /// KI-337, one member per reader that marks an item as release 0.8.3's: a line holding a
+    /// form of 0.10.0 (line 2) and a line holding an `AKIA` form (line 3). Each reader finds
+    /// both, and marks only the `AKIA` line as the release's: the reading of a hunk alone
+    /// outside Rust ([`texts_found`]); the reading of 0.8.3 for Rust ([`legacy_hits`]); and the
+    /// first reading of a line ([`scan_hunk`], `Asking::theirs`), whose mark the reading of
+    /// release 0.8.4 carries.
+    #[test]
+    fn each_reader_attributes_a_secret_to_0_8_3_only_by_its_own_forms() {
+        let old = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
+        for token in forms_of_0_10_0() {
+            for (path, comment) in [("src/a.py", "#"), ("src/a.rs", "//")] {
+                let lines = [
+                    format!("{comment} new = \"{token}\""),
+                    format!("{comment} old = \"{old}\""),
+                ];
+                let file = added(path, &[lines[0].as_str(), lines[1].as_str()]);
+                let kind = FileKind::of(&file);
+                let hunk = &file.patch_twin.hunks[0];
+                let row = format!("{} in {path}", &token[..6]);
+                let secrets = |hits: &[Hit]| -> Vec<(u32, bool)> {
+                    hits.iter()
+                        .filter(|h| h.signal == S::SecretLike)
+                        .map(|h| (h.number, h.released))
+                        .collect()
+                };
+                if kind.language == Some(Language::Rust) {
+                    let legacy = released_hits(hunk, &kind.legacy_rules());
+                    assert_eq!(
+                        secrets(&legacy),
+                        [(2, false), (3, true)],
+                        "{row}: the reading of 0.8.3 for Rust (legacy_hits)"
+                    );
+                } else {
+                    let found = file_found(&file, &joined_texts(&file), None);
+                    assert_eq!(
+                        secrets(&found[0]),
+                        [(2, false), (3, true)],
+                        "{row}: the reading of a hunk alone (texts_found)"
+                    );
+                }
+                let rules: Vec<&Rule> = RELEASED_RULES
+                    .iter()
+                    .filter(|r| kind.admits(r.scope))
+                    .collect();
+                let first: Vec<(u32, bool)> = scan_hunk(
+                    hunk,
+                    kind.language,
+                    &rules,
+                    Asked::All,
+                    None,
+                    &Work::default(),
+                )
+                .into_iter()
+                .filter(|item| item.1 == S::SecretLike)
+                .map(|(_, _, number, released)| (number, released))
+                .collect();
+                assert_eq!(
+                    first,
+                    [(2, false), (3, true)],
+                    "{row}: the first reading (scan_hunk, Asking::theirs)"
+                );
+            }
+        }
+    }
+
+    /// KI-360 as stated in `docs/reference/risk-ranking.md` and
+    /// `docs/ALGORITHMS_AND_HEURISTICS.md` (lane RANK-ATTR's review, the Claude reviewer's M1):
+    /// since 0.11.0 the reading of the floor exception `r#unsafe` ([`without_raw_prefixes`])
+    /// blanks the eight bytes of a raw identifier that begins `r#unsafe` and goes on with
+    /// `unsafe` (`r#unsafeunsafe`), so a false `unsafe_added` is found there and marked as
+    /// release 0.8.3's by `legacy_hits` and `Asking`; 32 such lines push out an item 0.8.3
+    /// listed. The reviewer's input: a Rust file changed by 32 hunks each adding
+    /// `r#unsafeunsafe`, then a hunk adding `unsafe { f() }` (line 354), which 0.8.3 and 0.10.0
+    /// list. This test holds the limit AS STATED: it turns red when package RAW-UNSAFE (KI-360)
+    /// lands, and is then replaced by the property (line 354 listed, no item on one such line).
+    #[test]
+    fn a_raw_identifier_that_begins_r_unsafe_takes_0_8_3_s_place_as_stated() {
+        use std::fmt::Write as _;
+        let mut patch = "--- a/src/a.rs\n+++ b/src/a.rs\n".to_owned();
+        for i in 0..32_u32 {
+            let (old, new) = (10 * i + 1, 11 * i + 1);
+            let _ = write!(patch, "@@ -{old},2 +{new},3 @@\n z\n+r#unsafeunsafe\n z\n");
+        }
+        patch.push_str("@@ -321,2 +353,3 @@\n z\n+unsafe { f() }\n z\n");
+        let file = parse(&patch).unwrap().remove(0);
+        let ranked = crate::rank::RankedFile::scored(&file);
+        let listed: Vec<(S, u32)> = ranked.evidence.iter().map(|e| (e.signal, e.line)).collect();
+        let stated = "KI-360 as stated (package RAW-UNSAFE has landed? then replace this test)";
+        assert!(ranked.evidence_truncated, "{stated}: {listed:?}");
+        assert!(
+            !listed.contains(&(S::UnsafeAdded, 354)),
+            "{stated}: the item 0.8.3 listed is listed: {listed:?}"
+        );
+        assert_eq!(
+            listed,
+            (0..32)
+                .map(|i| (S::UnsafeAdded, 11 * i + 2))
+                .collect::<Vec<_>>(),
+            "{stated}"
+        );
+        assert_eq!(
+            signals(&added("src/a.rs", &["r#unsafeunsafe"])),
+            [S::UnsafeAdded],
+            "{stated}: one such line alone raises unsafe_added (0.8.3 and 0.10.0 raise nothing)"
+        );
+    }
+
+    /// The rows [`secret_of_0_8_3`] reads are release 0.8.3's eleven forms, row for row, as its
+    /// source has them (written out here, not taken from [`SECRET_PREFIXES`]): prefix, least
+    /// run, and a byte class that agrees on all 256 bytes.
+    #[test]
+    fn the_rows_attributed_to_0_8_3_are_its_eleven_forms() {
+        let upper_digit: fn(u8) -> bool = |b| b.is_ascii_uppercase() || b.is_ascii_digit();
+        let alnum: fn(u8) -> bool = |b| b.is_ascii_alphanumeric();
+        let slack: fn(u8) -> bool = |b| b.is_ascii_alphanumeric() || b == b'-';
+        // `looks_like_secret` at tag v0.8.3 (commit a74bf91f).
+        let of_0_8_3: [SecretPrefix; 11] = [
+            ("AKIA", 16, upper_digit),
+            ("ghp_", 36, alnum),
+            ("gho_", 36, alnum),
+            ("ghs_", 36, alnum),
+            ("ghu_", 36, alnum),
+            ("ghr_", 36, alnum),
+            ("xoxb-", 10, slack),
+            ("xoxp-", 10, slack),
+            ("xoxa-", 10, slack),
+            ("xoxr-", 10, slack),
+            ("sk_live_", 16, alnum),
+        ];
+        let rows = &SECRET_PREFIXES[..SECRET_ROWS_OF_0_8_3];
+        assert_eq!(rows.len(), of_0_8_3.len());
+        for (now, then) in rows.iter().zip(&of_0_8_3) {
+            assert_eq!((now.0, now.1), (then.0, then.1));
+            for byte in 0..=u8::MAX {
+                assert_eq!((now.2)(byte), (then.2)(byte), "{} at byte {byte}", then.0);
+            }
+        }
+        for token in forms_of_0_10_0() {
+            let line = format!("k = \"{token}\"");
+            assert!(looks_like_secret(&line), "{}: found", &token[..6]);
+            assert!(!secret_of_0_8_3(&line), "{}: not 0.8.3's", &token[..6]);
         }
     }
 
@@ -12973,8 +13308,13 @@ mod tests {
                 let lines: Vec<&PatchLine> = hunk.lines.iter().collect();
                 text_hits(&lines, false, kind.language, &rules)
             };
+            // a secret by that release's own forms, not the product's table (KI-337)
             listed.extend(
                 hits.iter()
+                    .filter(|hit| {
+                        hit.signal != S::SecretLike
+                            || secret_as_0_8_3_read_it(&hunk.lines[hit.at].text)
+                    })
                     .map(|hit| (hunk.id, hit.side, hit.signal, hit.number)),
             );
         }
@@ -13097,7 +13437,10 @@ mod tests {
     /// as the bound allows; and where there is room, every signal of the file has an item
     /// in the list. (Review of the released line's fix, VLF3-L-1: the list was the first 32
     /// of all items, and one item of a new reading on line 1 pushed out the last of 32 that
-    /// release listed.)
+    /// release listed.) Its generator holds no credential line, so the secret filter of its
+    /// reference ([`listed_by_release_0_8_3`]) is never exercised here and this test cannot
+    /// catch KI-337; for Rust its reference is `legacy_hits`, the product's own reading of
+    /// 0.8.3, so it shares KI-360 (`r#unsafeunsafe`).
     #[test]
     fn what_release_0_8_3_listed_is_in_the_bounded_list() {
         let mut seed = 0x2026_1115_0032_u64;
