@@ -3916,38 +3916,47 @@ fn every_entry_git_reads_as_a_submodule_is_looked_at_by_its_type_bits() {
 /// on a Linux casefold directory). On a case-sensitive file system (Linux) `M` is gone, Git reads
 /// it as deleted and resolves nothing: answered, with no outside id, as the base answers. The
 /// test asks the file system which it is (`lstat` of `M` once `m` exists), so it holds on both.
+/// The same with Unicode normalization: the index's `é` (NFC) and a directory `é` in NFD, which
+/// macOS's file system also finds by the other form (both forms measured by the lane on a Linux
+/// casefold directory, which normalizes too: the frozen round-2 binary refuses, the round-1
+/// binary, the base and 0.11.1 put the outside HEAD's commit id in the answer).
 #[test]
 fn a_tracked_name_that_differs_in_case_from_the_directory_is_looked_at_as_lstat_finds_it() {
     let outside = outside_with("stream-case-outside", "STREAM_CASE_OUTSIDE");
     let outside_head = head_of(&outside.0);
-    let sup = two_commits("stream-case");
-    std::fs::write(sup.0.join("M"), "m\n").unwrap();
-    git(&sup.0, &["add", "M"]);
-    git(&sup.0, &["commit", "-qm", "M"]);
-    std::fs::remove_file(sup.0.join("M")).unwrap();
-    std::fs::create_dir(sup.0.join("m")).unwrap();
-    std::fs::write(
-        sup.0.join("m/.git"),
-        format!("gitdir: {}\n", outside.0.join(".git").display()),
-    )
-    .unwrap();
-    let case_insensitive = std::fs::symlink_metadata(sup.0.join("M")).is_ok();
-    let engine = allowing(&[&sup.0]);
-    let read = call(
-        &engine,
-        &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
-    );
-    if case_insensitive {
-        let refused = read
-            .err()
-            .unwrap_or_else(|| panic!("case-insensitive: answered"));
-        assert_eq!(refused.message, submodule_refusal(&sup.0));
-    } else {
-        let answer = read.unwrap_or_else(|e| panic!("case-sensitive: refused: {}", e.message));
-        assert!(
-            !answer.to_string().contains(&outside_head),
-            "case-sensitive: the outside HEAD is in the answer"
+    // the index's name and the directory's: case; and Unicode normalization (NFC in the index,
+    // NFD on disk: macOS's file system finds one by the other)
+    for (tag, tracked, directory) in [("case", "M", "m"), ("nfd", "\u{e9}", "e\u{301}")] {
+        let sup = two_commits(&format!("stream-{tag}"));
+        std::fs::write(sup.0.join(tracked), "m\n").unwrap();
+        git(&sup.0, &["add", tracked]);
+        git(&sup.0, &["commit", "-qm", "tracked"]);
+        std::fs::remove_file(sup.0.join(tracked)).unwrap();
+        std::fs::create_dir(sup.0.join(directory)).unwrap();
+        std::fs::write(
+            sup.0.join(directory).join(".git"),
+            format!("gitdir: {}\n", outside.0.join(".git").display()),
+        )
+        .unwrap();
+        let found_by_lstat = std::fs::symlink_metadata(sup.0.join(tracked)).is_ok();
+        let engine = allowing(&[&sup.0]);
+        let read = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
         );
+        if found_by_lstat {
+            let refused = read
+                .err()
+                .unwrap_or_else(|| panic!("{tag}, found by lstat: answered"));
+            assert_eq!(refused.message, submodule_refusal(&sup.0), "{tag}");
+        } else {
+            let answer =
+                read.unwrap_or_else(|e| panic!("{tag}, not found: refused: {}", e.message));
+            assert!(
+                !answer.to_string().contains(&outside_head),
+                "{tag}, not found: the outside HEAD is in the answer"
+            );
+        }
     }
 }
 
