@@ -42,9 +42,12 @@ deep-diff-forge review --findings found.jsonl < change.patch              # the 
   every finding is `ungrounded`, with at least one `evidence` string or none (before 0.11.2 a
   finding with evidence was `partially_grounded`, the word every engine note had). The command
   line admits a finding into the cockpit only through this check, which names it `agent:<name>`,
-  so no findings file reaches the engine's label; a program that builds notes itself vouches for
-  their source and must pass outside notes through `AnnotationStore::add_untrusted`. Nothing in
-  the note's type proves who wrote it.
+  so no findings file reaches the engine's label. Since 0.11.2 (register KI-253) the cockpit
+  builds the engine's notes itself and shows every note a program passes it as an agent's (a
+  claimed engine id is cleared, as `AnnotationStore::add_untrusted` and now `AnnotationStore::add`
+  clear it), so no note a caller builds reads as the engine's there. Nothing in the note's type
+  proves who wrote it: `grounding_of` called by a program on a value it built itself still reads
+  that value's recorded source (closed by a change of the type, at its next change).
 - **The same verdict everywhere.** The daemon's `findings.verify` (protocol 2), `rpc`, MCP
   `verify_findings` and the Python SDK's `verify_findings` take the findings as an array and give
   the same document as the CLI. `findings_sha256` covers the CLI's file bytes, or for an array

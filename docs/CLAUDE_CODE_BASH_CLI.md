@@ -225,7 +225,7 @@ patch text (`without_input_in_errors()`):
 | `review_patch` | Full `review.v0` up to 256 KiB (else `review-summary.v0`), optionally filtered by `paths` or `detail: "summary"`. |
 | `rank_patch` | Sealed `rank.v0` (canonical bytes escaped in text copy, value in `structuredContent`) up to 256 KiB, else `rank-summary.v0`. |
 | `verify_findings` | Ground-truth anchor/line/freshness verification of `finding.v0` items -> `findings.v0` (`claim_verified: false`). |
-| `explain_exit_code` | Explain one CLI exit code (`engine` or `council`); code `7` includes all 11 exit-7 refusal classes. |
+| `explain_exit_code` | Explain one CLI exit code (`engine` or `council`); code `7` includes all 12 exit-7 refusal classes. |
 | `exit_code_registry` | Full exit-code and exit-7 refusal registry. |
 
 `deep-diff-forge agent doctor` checks live in-process parity across CLI, daemon
@@ -244,7 +244,7 @@ From `crates/deep-diff-forge-core/src/exit.rs` (`schema exit-codes`,
 | `3` | `io` | I/O or encoding failure: reading input (stdin, a file, Git, learning store), non-UTF-8 input, or writing output. | `check_environment` |
 | `4` | `invalid_input` | Parse/validation error, `--stdin-patch` input with no patch (`no_patch_in_input`, unless `--allow-empty`), over 64 MiB budget, invalid receipt, non-regular file path, or refused Git acquisition / file pair. | `change_input` |
 | `6` | `daemon_or_terminal` | Daemon / interactive-terminal failure (`review` without TTY, `daemon status` with no daemon, `deploy doctor` failure). | `check_environment` |
-| `7` | `input_contract_refused` | Contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the 11 registered classes (`require_files`, `require_hunks`, `require_findings`, `require_all`, `eval_failed`, `chain_not_ready`, `fail_on_label`, `fail_on_truncated`, `require_pass_no_unit`, `require_pass_not_pass`, `branch_unverified`). Input refusals leave `stdout` empty; verdict refusals print their document first and preserve exit `7` even if stdout closes. | `change_input` (refined per class) |
+| `7` | `input_contract_refused` | Contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the 12 registered classes (`require_files`, `require_hunks`, `require_findings`, `require_all`, `eval_failed`, `chain_not_ready`, `fail_on_label`, `fail_on_truncated`, `fail_on_unread`, `require_pass_no_unit`, `require_pass_not_pass`, `branch_unverified`). Input refusals leave `stdout` empty; verdict refusals print their document first and preserve exit `7` even if stdout closes. | `change_input` (refined per class) |
 | `101` | `panic` | Internal error (a panic). | `report_bug` |
 
 `council` subcommands use their own family (`0` completed, `3` recorded

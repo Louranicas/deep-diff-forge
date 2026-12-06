@@ -15,9 +15,9 @@ use deep_diff_forge_core::exit::{EXIT_CODES, ExitCode, REFUSALS, Refusal, lookup
 use deep_diff_forge_daemon::pages::{self, MIN_PAGE_BYTES, PageError, escape_hidden};
 use deep_diff_forge_daemon::views::{MAX_MAX_BYTES, Page};
 use deep_diff_forge_daemon::{
-    Engine, INPUT_CONTRACT_REFUSED, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-    PATCH_PARSE_FAILED, RESOURCE_EXHAUSTED, Request, RpcError, bounded_message, dispatch,
-    whole_number,
+    AllowedRoots, Engine, INPUT_CONTRACT_REFUSED, INVALID_PARAMS, INVALID_REQUEST,
+    METHOD_NOT_FOUND, PARSE_ERROR, PATCH_PARSE_FAILED, RESOURCE_EXHAUSTED, Request, RpcError,
+    bounded_message, dispatch, whole_number,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -64,14 +64,16 @@ enum Era {
 #[derive(Debug, Default)]
 pub struct Server {
     legacy: Option<String>,
-    /// Repository roots `review_change` may read; empty means none (`--allow-repo`).
-    allowed_repos: Vec<std::path::PathBuf>,
+    /// Repository roots `review_change` may read, held once when the server starts (KI-027);
+    /// empty means none (`--allow-repo`).
+    allowed_repos: AllowedRoots,
 }
 
 impl Server {
-    /// A server whose `review_change` tool may read repositories at or under `roots`.
+    /// A server whose `review_change` tool may read repositories at or under `roots`, held now:
+    /// a root removed, renamed or replaced after this is refused (KI-027).
     #[must_use]
-    pub fn allowing_repos(roots: Vec<std::path::PathBuf>) -> Self {
+    pub fn allowing_repos(roots: AllowedRoots) -> Self {
         Self {
             legacy: None,
             allowed_repos: roots,
@@ -185,7 +187,7 @@ impl Server {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => call_tool(params, &self.allowed_repos),
+            "tools/call" => call_tool_held(params, &self.allowed_repos),
             _ => Err((
                 METHOD_NOT_FOUND,
                 format!(
@@ -581,7 +583,7 @@ fn exit_tools() -> Vec<Value> {
 /// `tools/call`. An unknown tool or malformed call is a protocol error; a domain refusal (a parse
 /// failure, a broken input contract, an undocumented code) is a tool execution error the model
 /// can act on.
-fn call_tool(mut params: Value, allowed: &[std::path::PathBuf]) -> Result<Value, (i64, String)> {
+fn call_tool_held(mut params: Value, allowed: &AllowedRoots) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -637,8 +639,8 @@ fn call_tool(mut params: Value, allowed: &[std::path::PathBuf]) -> Result<Value,
     Ok(match name.as_str() {
         "review_patch" => review_tool(arguments),
         "rank_patch" => rank_tool_with(arguments, REVIEW_FULL_CAP),
-        "review_outline" => view_tool("review.outline", &arguments, &[]),
-        "review_hunks" => view_tool("review.hunks", &arguments, &[]),
+        "review_outline" => view_tool("review.outline", &arguments, &AllowedRoots::default()),
+        "review_hunks" => view_tool("review.hunks", &arguments, &AllowedRoots::default()),
         "diagnose_patch" => contained(|| diagnose_tool(&arguments)),
         "review_change" if arguments.get("view") == Some(&json!("diagnostics")) => {
             contained(|| diagnostics_view(&arguments, allowed))
@@ -658,37 +660,22 @@ fn call_tool(mut params: Value, allowed: &[std::path::PathBuf]) -> Result<Value,
 /// (`process_line`), a panic inside it is contained and reported, never fatal to the server.
 /// Returns the method's value, or the tool error to return.
 fn daemon_value(method: &str, arguments: Map<String, Value>) -> Result<Value, Value> {
-    daemon_value_in(method, arguments, &[])
+    daemon_value_with(Engine::new(), method, arguments, &AllowedRoots::default())
 }
 
-/// [`daemon_value`] with an engine allowed to read repositories at or under `allowed`.
-fn daemon_value_in(
-    method: &str,
-    arguments: Map<String, Value>,
-    allowed: &[std::path::PathBuf],
-) -> Result<Value, Value> {
-    daemon_value_with(Engine::new(), method, arguments, allowed)
-}
-
-/// [`daemon_value_in`] on `engine` (a view tool's pages by whole steps,
-/// [`Engine::paging_by_steps`]).
+/// [`daemon_value`] on `engine` (a view tool's pages by whole steps,
+/// [`Engine::paging_by_steps`]) with the roots `allowed`, held when the server started.
 fn daemon_value_with(
     engine: Engine,
     method: &str,
     arguments: Map<String, Value>,
-    allowed: &[std::path::PathBuf],
+    allowed: &AllowedRoots,
 ) -> Result<Value, Value> {
     // A model reads every answer of this server: a parse failure names where the patch failed
-    // and none of its text (`PatchParseError::without_input`), on every tool.
-    let engine = match engine.without_input_in_errors().allowing_repos(allowed) {
-        Ok(engine) => engine,
-        Err((root, e)) => {
-            return Err(tool_error(&format!(
-                "an allowed repository root is gone ({}): {e}",
-                deep_diff_forge_core::display_safe(&root.to_string_lossy())
-            )));
-        }
-    };
+    // and none of its text (`PatchParseError::without_input`), on every tool. The roots were held
+    // when the server started and are not resolved again here (KI-027: resolved at each call, a
+    // root replaced by a link read the directory the link names).
+    let engine = engine.without_input_in_errors().allowing_held(allowed);
     let request = Request {
         jsonrpc: "2.0".into(),
         id: json!(1),
@@ -824,7 +811,7 @@ fn diagnose_tool(arguments: &Map<String, Value>) -> Result<Value, Value> {
 /// `acquisition` member. `review.change` itself has no such view (engine protocol 3).
 fn diagnostics_view(
     arguments: &Map<String, Value>,
-    allowed: &[std::path::PathBuf],
+    allowed: &AllowedRoots,
 ) -> Result<Value, Value> {
     let (max_bytes, cursor) = page_arguments(arguments, "review_change view diagnostics")?;
     if arguments.contains_key("addresses") || arguments.contains_key("paths") {
@@ -832,17 +819,8 @@ fn diagnostics_view(
             "addresses and paths choose hunks for view hunks; view diagnostics takes neither",
         ));
     }
-    let mut roots = Vec::with_capacity(allowed.len());
-    for root in allowed {
-        roots.push(std::fs::canonicalize(root).map_err(|e| {
-            tool_error(&format!(
-                "an allowed repository root is gone ({}): {e}",
-                deep_diff_forge_core::display_safe(&root.to_string_lossy())
-            ))
-        })?);
-    }
     let params = Value::Object(arguments.clone());
-    let (review, acquisition) = deep_diff_forge_daemon::change_review(&params, &roots)
+    let (review, acquisition) = deep_diff_forge_daemon::change_review_held(&params, allowed)
         .map_err(|RpcError { code, message }| tool_error(&rpc_message(code, message)))?;
     Ok(fit_page(
         &review,
@@ -927,11 +905,7 @@ const MCP_MAX_BYTES: usize = 2 * deep_diff_forge_daemon::views::MAX_MAX_BYTES;
 /// `review_outline` and `review_hunks`: the daemon's `review.outline` / `review.hunks`. An MCP
 /// answer carries its document twice (`structuredContent`, and the text copy the specification
 /// asks for), so the view gets half of `max_bytes` and the whole answer stays within it.
-fn view_tool(
-    method: &str,
-    arguments: &Map<String, Value>,
-    allowed: &[std::path::PathBuf],
-) -> Value {
+fn view_tool(method: &str, arguments: &Map<String, Value>, allowed: &AllowedRoots) -> Value {
     let max_bytes = match arguments.get("max_bytes").filter(|value| !value.is_null()) {
         None => MCP_DEFAULT_BYTES,
         Some(value) => match integer_bytes(value) {
@@ -1369,7 +1343,7 @@ pub(crate) fn serve_with(
 pub fn serve_allowing(
     input: &mut impl BufRead,
     output: &mut impl Write,
-    allowed_repos: Vec<std::path::PathBuf>,
+    allowed_repos: AllowedRoots,
 ) -> std::io::Result<()> {
     serve_server(
         input,
@@ -1437,6 +1411,24 @@ fn bounded_line(response: &Value, line: String, cap: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// [`call_tool_held`] under `allowed` held at this call (the tests that replace a root hold
+    /// theirs first, as the server does when it starts).
+    fn call_tool(params: Value, allowed: &[std::path::PathBuf]) -> Result<Value, (i64, String)> {
+        call_tool_held(params, &held(allowed))
+    }
+
+    fn held(allowed: &[std::path::PathBuf]) -> AllowedRoots {
+        AllowedRoots::hold(allowed).expect("the test's roots exist")
+    }
+
+    fn daemon_value_in(
+        method: &str,
+        arguments: Map<String, Value>,
+        allowed: &[std::path::PathBuf],
+    ) -> Result<Value, Value> {
+        daemon_value_with(Engine::new(), method, arguments, &held(allowed))
+    }
+
     use super::*;
 
     fn modern(method: &str, extra: &Value) -> String {
@@ -2875,7 +2867,7 @@ mod tests {
     }
 
     /// The lines the server writes for `tools/call`s of `calls`, one per call, in order.
-    fn served(calls: &[(&str, Value)], allowed: Vec<std::path::PathBuf>) -> Vec<String> {
+    fn served(calls: &[(&str, Value)], allowed: &[std::path::PathBuf]) -> Vec<String> {
         let input: Vec<String> = calls
             .iter()
             .enumerate()
@@ -2886,7 +2878,7 @@ mod tests {
             })
             .collect();
         let mut out = Vec::new();
-        serve_allowing(&mut input.join("\n").as_bytes(), &mut out, allowed).unwrap();
+        serve_allowing(&mut input.join("\n").as_bytes(), &mut out, held(allowed)).unwrap();
         let lines: Vec<String> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -2945,7 +2937,7 @@ mod tests {
             ("explain_exit_code", json!({"code": 7})),
             ("exit_code_registry", json!({})),
         ];
-        let lines = served(&calls, Vec::new());
+        let lines = served(&calls, &[]);
         let params = json!({"patch": patch});
         for ((name, _), line) in calls.iter().zip(&lines) {
             let result = holds_its_value(name, line);
@@ -3016,7 +3008,7 @@ mod tests {
                 )
             })
             .collect();
-        for line in served(&calls, vec![root.clone()]) {
+        for line in served(&calls, std::slice::from_ref(&root)) {
             let result = holds_its_value("review_change", &line);
             assert!(result["structuredContent"].to_string().contains('\u{202e}'));
         }
@@ -3036,11 +3028,12 @@ mod tests {
                 "--- a/f{i}.rs\n+++ b/f{i}.rs\n@@ -1 +1 @@\n-{heavy}{i}\n+{heavy}x{i}\n"
             );
         }
-        // The measure of 0.10.0: the text copy unescaped, the line only `json_line_safe`.
+        // The measure of 0.10.0: the text copy unescaped, the line as serde writes it (bidi raw;
+        // `json_line_safe` escapes them since 0.11.2, KI-028, and no C1, DEL or separator is here).
         let before = |value: &Value| {
             let text = value.to_string();
             let result = json!({"content": [{"type": "text", "text": text}], "isError": false, "structuredContent": value});
-            deep_diff_forge_core::json_line_safe(&result.to_string()).len()
+            result.to_string().len()
         };
         let mut earlier = 0;
         for max in [MCP_MIN_BYTES, 8192, 32_768] {
@@ -3060,7 +3053,7 @@ mod tests {
             .unwrap();
             let lines = served(
                 &[("review_hunks", json!({"patch": patch, "max_bytes": max}))],
-                Vec::new(),
+                &[],
             );
             let response: Value = serde_json::from_str(&lines[0]).unwrap();
             let result = &response["result"];
@@ -3124,7 +3117,7 @@ mod tests {
                 ("diagnose_patch", json!({"patch": patch})),
                 ("verify_findings", json!({"patch": patch, "findings": []})),
             ];
-            for ((name, _), line) in calls.iter().zip(served(&calls, Vec::new())) {
+            for ((name, _), line) in calls.iter().zip(served(&calls, &[])) {
                 assert!(!line.contains(marker), "{name}: patch text in {line}");
                 let response: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(response["result"]["isError"], true, "{name}: {line}");
@@ -3136,7 +3129,7 @@ mod tests {
                 "review_patch",
                 json!({"patch": hidden_patch(), "paths": [format!("no{HIDDEN}such")]}),
             )],
-            Vec::new(),
+            &[],
         );
         assert!(!lines[0].contains(deep_diff_forge_core::is_unsafe_in_untrusted_text));
         let response: Value = serde_json::from_str(&lines[0]).unwrap();
@@ -3357,32 +3350,40 @@ mod tests {
                 "{name}: the text copy says it too"
             );
         }
-        // A page the daemon holds within its budget whose result, with the escapes of both
-        // copies (a bidi character is three bytes in the page and thirteen in the result), is
-        // over: only this server can mark it.
-        let hidden = format!(
-            "--- /dev/null\n+++ b/h.rs\n@@ -0,0 +1 @@\n+{}\n",
-            "\u{202e}".repeat(80)
-        );
-        let page = daemon_value(
-            "review.hunks",
-            json!({"patch": hidden, "max_bytes": deep_diff_forge_daemon::views::MIN_MAX_BYTES})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
+        // A page the daemon holds within its budget whose result, with both copies (a bidi
+        // character is six bytes in the page since 0.11.2, KI-028, and thirteen in the result),
+        // is over: only this server can mark it. Every such length is marked, and there is one.
+        let mut marked = 0;
+        for count in 1..=160 {
+            let hidden = format!(
+                "--- /dev/null\n+++ b/h.rs\n@@ -0,0 +1 @@\n+{}\n",
+                "\u{202e}".repeat(count)
+            );
+            let page = daemon_value(
+                "review.hunks",
+                json!({"patch": hidden, "max_bytes": deep_diff_forge_daemon::views::MIN_MAX_BYTES})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+            if page.get("over_budget").is_some() {
+                continue;
+            }
+            let over = call_tool(
+                json!({"name": "review_hunks", "arguments": {"patch": hidden, "max_bytes": MCP_MIN_BYTES}}),
+                &[],
+            )
+            .unwrap();
+            if emitted(&over) > MCP_MIN_BYTES {
+                assert_eq!(over["structuredContent"]["over_budget"], true, "{count}");
+                marked += 1;
+            }
+        }
         assert!(
-            page.get("over_budget").is_none(),
-            "the daemon's page fits: {page}"
+            marked > 0,
+            "no length had a page the daemon holds and this server marks"
         );
-        let over = call_tool(
-            json!({"name": "review_hunks", "arguments": {"patch": hidden, "max_bytes": MCP_MIN_BYTES}}),
-            &[],
-        )
-        .unwrap();
-        assert!(emitted(&over) > MCP_MIN_BYTES, "{}", emitted(&over));
-        assert_eq!(over["structuredContent"]["over_budget"], true);
     }
 
     /// Register KI-276, round 2 (VIEWS-CL-1): over MCP `over_budget` is present if and only if

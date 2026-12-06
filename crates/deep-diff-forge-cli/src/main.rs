@@ -262,7 +262,7 @@ const REVIEW_FLAGS: [&str; 9] = [
 ];
 /// The valued options of `--stdin-patch` and `<old> <new>` (the structured Git selections list
 /// theirs in `git_input`, `--repo` and these).
-const REVIEW_VALUED: [&str; 7] = [
+const REVIEW_VALUED: [&str; 8] = [
     "--layout",
     "--parallel",
     "--address",
@@ -270,6 +270,7 @@ const REVIEW_VALUED: [&str; 7] = [
     "--max-bytes",
     "--cursor",
     "--fail-on",
+    "--accept-unread",
 ];
 /// `--stdin-patch`'s flags: the shared ones and Git's `--allow-empty`, admitted nowhere else.
 const STDIN_PATCH_FLAGS: [&str; 10] = [
@@ -289,7 +290,7 @@ const STDIN_PATCH: args::Spec = args::Spec {
     valued: &REVIEW_VALUED,
     positionals: 0,
 };
-const STDIN_PATCH_USAGE: &str = "deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]";
+const STDIN_PATCH_USAGE: &str = "deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]";
 const SCHEMA: args::Spec = args::Spec {
     flags: &[],
     valued: &[],
@@ -506,6 +507,13 @@ pub(crate) fn validate_review_options_or_exit(opts: &[String]) {
         }
         let _ = fail_on::FailOn::parse_or_exit(&list);
     }
+    if let Some(kinds) = flag_value(opts, "--accept-unread") {
+        if !has("--fail-on") {
+            eprintln!("error: --accept-unread needs --fail-on");
+            std::process::exit(exit::USAGE);
+        }
+        let _ = fail_on::accepted_kinds_or_exit(&kinds);
+    }
 }
 
 /// The one parse → guard → seal path ([`deep_diff_forge_patch::SealedReview`], anchor C-05), with
@@ -553,7 +561,10 @@ fn emit_review(review: &deep_diff_forge_patch::SealedReview, opts: &[String]) {
         let ranked = deep_diff_forge_graph::rank(files);
         // The gate's verdict is decided before the document, which it does not change (F7.i).
         if let Some(list) = flag_value(opts, "--fail-on") {
-            fail_on::FailOn::parse_or_exit(&list).decide(&ranked);
+            let accepted = flag_value(opts, "--accept-unread")
+                .map(|kinds| fail_on::accepted_kinds_or_exit(&kinds))
+                .unwrap_or_default();
+            fail_on::FailOn::parse_or_exit(&list).decide(&ranked, files, &accepted);
         }
         let json = opts.iter().any(|a| a == "--json");
         if mode == "--rank" {
@@ -1172,11 +1183,9 @@ fn review_cmd(opts: &[String]) {
         );
         std::process::exit(exit::INVALID_INPUT);
     }
-    // Surface the engine's own findings (risk signals, semantic changes) as
-    // grounded, anchored inline notes so the review explains *why* a file
-    // matters in-place.
-    let ranked = deep_diff_forge_graph::rank(&files);
-    let mut notes = deep_diff_forge_tui::engine_annotations(&files, &ranked);
+    // The cockpit builds the engine's own notes (risk signals, semantic changes) itself, as
+    // grounded, anchored inline notes; every note passed here is an agent's (KI-253).
+    let mut notes = Vec::new();
     // `--findings`: what agents found, checked against this patch first; only accepted findings
     // become notes, as agent notes that are never grounded.
     if let Some(findings) = findings {
@@ -2478,24 +2487,20 @@ fn run_rpc(args: &[String]) {
 /// `mcp`: serve the read-only MCP tools over stdio until stdin closes.
 fn run_mcp(args: &[String]) {
     let roots = allowed_repos_or_exit(args, "deep-diff-forge mcp [--allow-repo PATH]...");
-    // Resolve every root now, so a typo fails at start rather than at the first call.
-    let canonical: Vec<std::path::PathBuf> = roots
-        .iter()
-        .map(|root| {
-            std::fs::canonicalize(root).unwrap_or_else(|e| {
-                eprintln!(
-                    "error: --allow-repo {}: {e}",
-                    display_safe(&root.to_string_lossy())
-                );
-                std::process::exit(exit::USAGE);
-            })
-        })
-        .collect();
+    // Hold every root now, so a typo fails at start rather than at the first call, and a root
+    // removed, renamed or replaced while the server runs is refused, not read again (KI-027).
+    let held = deep_diff_forge_daemon::AllowedRoots::hold(&roots).unwrap_or_else(|(root, e)| {
+        eprintln!(
+            "error: --allow-repo {}: {e}",
+            display_safe(&root.to_string_lossy())
+        );
+        std::process::exit(exit::USAGE);
+    });
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
-    let served = if canonical.is_empty() {
+    let served = if held.is_empty() {
         mcp::serve(&mut input, &mut output)
     } else {
-        mcp::serve_allowing(&mut input, &mut output, canonical)
+        mcp::serve_allowing(&mut input, &mut output, held)
     };
     match served {
         Ok(()) => {}

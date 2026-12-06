@@ -85,10 +85,12 @@ impl AnnotationSource {
 /// The function reads the note's recorded source; it does not prove who built the value, and no
 /// field of [`AgentAnnotation`] does. The command line admits an agent's note only through
 /// [`findings::annotations`], which names every finding `agent:<name>`, so no findings file reaches
-/// the engine's label. A program that builds [`AgentAnnotation`] values itself vouches for their
-/// source, and passes outside input through [`AnnotationStore::add_untrusted`], which clears a
-/// claimed [`SYSTEM_AGENT_ID`]. Use `evidence::EvidenceRegistry` for checked artifact support and
-/// freshness.
+/// the engine's label. The product's readers do not take the value's word (since 0.11.2, register
+/// KI-253): the cockpit builds the engine's notes itself and shows every note a caller passes as
+/// an agent's, and [`AnnotationStore`] clears a claimed [`SYSTEM_AGENT_ID`] at both its doors. A
+/// program that calls this function on a value it built itself still gets that value's word:
+/// closing that is a change of the public type, for its next change (KI-253's remainder). Use
+/// `evidence::EvidenceRegistry` for checked artifact support and freshness.
 ///
 /// Before 0.11.2 any note with evidence strings was `PartiallyGrounded`, so an agent's
 /// self-claimed evidence earned the word every engine note had.

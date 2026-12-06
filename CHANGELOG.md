@@ -1303,6 +1303,113 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     the last line may be incomplete and to remove it if the store cannot be read.
   - Nothing removes records from a store: it is its user's data.
 
+### Security (lane GATE-IN: a gate does not pass a file whose content was not read)
+
+- **Changed behaviour: refuses where 0.11.1 passed.** `--rank` and `--diagnostics` with `--fail-on`
+  naming a class (`security`, `integrity`, `shape`) or a label of class security or integrity now
+  exit 7 when a file's content was not read (register KI-029, KI-350): a binary section no text of
+  which was read (on stdin every binary section; from Git one whose binary block still stands,
+  such as an image, an image under a `binary` attribute, or a script drowned in bytes that are
+  not text, under a `diff` attribute or not), a submodule pointer, and a
+  rename or copy at 100 % (or with no hunks and no similarity line). 0.11.1 had no unread refusal; a selected label could already refuse the file. **Remedy first:** for a binary, give the change as a Git selection (it reads a
+  binary again as text when it is text). For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review. Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate. To accept a kind, add `--accept-unread KINDS`
+  (`binary`, `submodule`, `renamed`; any subset, no bare form). An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The refusal is the new
+  registered class `fail_on_unread` (`refused: N files were not read, so LIST cannot say what they
+  hold (--fail-on unread)`), then the files with their kind (`binary: not read`, `submodule: not
+  read`, `renamed whole: not read`), up to 32 paths per reason or acceptance note, followed by the omitted count, then one line of remedies. A deleted file adds nothing and is not counted; a list of shape labels alone
+  (`new_file`, `binary_change`) does not refuse an unread file. `rank.v0`, the diagnostics document
+  and the daemon's and MCP's answers do not change (a mark on those answers is register KI-351).
+  The default (refuse) is one constant (`UNREAD_REFUSES` in `crates/deep-diff-forge-cli/src/fail_on.rs`).
+  Tests: `a_binary_on_stdin_is_refused_as_not_read`,
+  `the_git_selections_refuse_each_kind_of_unread_file`,
+  `staged_and_working_tree_refuse_an_unread_binary`, `accept_unread_takes_kinds_only`,
+  `fail_on::tests::the_kinds_of_unread_files`.
+
+### Security (lane GATE-IN: a caller's note never reads as the engine's)
+
+- **The cockpit builds the engine's notes itself, and every note a caller passes is an agent's**
+  (register KI-253). A program that links the library could build a note with the engine's
+  reserved id and evidence and pass it to `ReviewApp::from_review_with_annotations`: the cockpit
+  showed it as `system note · grounded` (on 0.11.1: `system note · … · partially_grounded`),
+  without the agent's lead-in, and `AnnotationStore::add` counted it as the engine's and grounded.
+  Measured with an external crate that links the published 0.11.1 and the tip.
+- **Changed behaviour (library).** `ReviewApp::from_review_with_annotations(files, notes)` now
+  builds the engine's notes (`engine_annotations`) and shows them first; each note in `notes`
+  that claims the engine's id has it cleared, as `AnnotationStore::add_untrusted` does, and is
+  shown as `agent note · ungrounded` with the agent's lead-in. Passing `engine_annotations`
+  yourself now shows each of them twice, once as an agent's: pass only your own notes.
+  `ReviewApp::from_review` shows no notes, as before. `AnnotationStore::add` clears a claimed
+  engine id too (no product code stored the engine's notes there), so `by_source(System)` and
+  `by_grounding(Grounded)` count no stored note. The command line's `review` is unchanged in
+  what it shows. Not changed: `grounding_of` and `source_of` still read a value's recorded
+  source; a program that calls them on a value it built gets that value's word (the type change
+  that closes it is KI-253's remainder, at the next change of `AgentAnnotation`). Tests:
+  `a_callers_note_that_claims_the_engine_is_an_agents`, `no_door_of_the_store_keeps_the_engines_id`.
+
+### Output (lane GATE-IN: one rule for hidden characters on every JSON surface)
+
+- **Reports differently: escaped paths and lines retain their characters.** (register KI-028). Every JSON the product
+  writes now holds each control character (C0, DEL, C1), line or paragraph separator, bidi control
+  and invisible character JSON-escaped; the five standard short control escapes may occur; other
+  covered characters use lowercase Unicode escapes, a surrogate pair above U+FFFF. It decodes to
+  the input's characters exactly. Before, the command line's `--json`, `--jsonl`, `--rank --json`,
+  `--outline`, `--hunks`, `--cluster --json`, `--acquisition-json`, `agent setup --json` and the
+  daemon's and `rpc`'s `diff.compute`, `diff.rank`, `review.outline`, `review.hunks` and
+  `review.change` wrote bidi and invisible characters raw (measured on 0.11.1: U+202E, U+2066,
+  U+200B), and `envelope` (`ddf.result.v1`) also DEL, C1 and U+2028/9; MCP and every diagnostics
+  document already escaped them. The daemon's `canonical_json` stays the bytes `--rank --json`
+  prints, so MCP's `rank_patch` text now equals them too. The rule is written once
+  (`docs/reference/output-and-exit-codes.md`). Escaped paths and lines decode to their original
+  characters. The canonical rank string and a digest over its bytes can change for the same input
+  and scorer. Retain the original rank bytes or the exact producing binary when verifying a
+  previous digest. Not covered: hooks' answers to an agent's client (not measured), and the stop
+  hook's internal ranker-listing line (`agent hook seal-rankers`).
+- **Reports differently: the canonical rank string.** For a ranking containing a newly escaped
+  character, the CLI rank bytes, the Python client's canonical_json string and Forge Warden's
+  digest over those bytes can change. On the pre-escape base and the first GATE-IN build, the
+  input seal, tool version and scorer matched, and the bytes decoded to the same rank document.
+  Published 0.11.1 and this build also have different scorer fingerprints. Tests: `every_json_surface_escapes_hidden_characters_and_keeps_the_value`,
+  `a_git_selection_escapes_hidden_characters_in_a_name`.
+
+### Security (lane GATE-IN: a root is the directory the server was started with)
+
+- **A root removed, renamed or replaced while a server runs is no root** (register KI-027). The
+  daemon, `rpc` and `mcp` held each `--allow-repo` root as a path and compared it at every call: a
+  root renamed away and made again at its path, with another repository in it, was read (measured
+  on 0.11.1 on all three). `mcp` also resolved its roots again at every call of `review_change`, so
+  a root replaced by a symbolic link to a directory outside every root read the repository there
+  (measured on 0.11.1, the outline and the diagnostics view; the daemon and `rpc` refused it). Each
+  root is now resolved, opened and held open when the server starts, with the identity (device
+  and inode) of the directory taken from that handle, and a request is served under a root only
+  while its path still names that directory: one `stat` per root over the path asked for, before
+  Git runs (`a_root_replaced_while_the_server_runs_is_no_root`, `a_root_deleted_and_made_again_is_no_root`,
+  `a_root_made_again_at_its_path_is_not_the_root_that_was_held`). Held open, a deleted root's
+  inode is not freed, so a directory made again at its path has another (without the handle,
+  ext4 gave it the freed number and it was served: found in review). Every directory a request
+  checks under the roots (the Git directory, the common directory, a submodule's, the ceiling and
+  the directories on the way) is checked against the roots whose path still names the held
+  directory at that request (`a_git_directory_under_a_replaced_second_root_is_refused`).
+  A root replaced while a call runs is not seen (SECURITY.md, L3b).
+- **Library.** `deep-diff-forge-daemon` gains `AllowedRoots` (`hold`, `extend`, `paths`,
+  `is_empty`, `holding`), `NotHeld`, `Engine::allowing_held` and `change_review_held`;
+  `Engine::allowing_repos` holds the roots it is given; `change_review` holds its roots at each
+  call, as before (a program that serves many calls holds them once and calls
+  `change_review_held`).
+- **Changed behaviour.** Refused where 0.11.1 served: a `review.change` or `review_change` request
+  under a root that was removed and made again, renamed, or replaced since the server started,
+  with "repo <path as sent>: the root this server may read (--allow-repo) that holds it is no
+  longer the directory the server was started with (it was removed, renamed or replaced since);
+  restart the server to read what is there now" (error -32602 on `rpc` and the daemon; MCP returns
+  a tool result with `isError` true, which a client must inspect). Each request checks current
+  identity. An absent path can fail resolution; the original directory is accepted if restored.
+  Restart to authorize a different directory at that path. A repository moved or made
+  again inside a root that is still the same directory is served as before. `mcp` refuses a root
+  replaced by a link with the words of a path outside the roots. Refused at start where 0.11.1
+  started: `--allow-repo` naming something that is not a directory (exit 2). The same directory
+  named by two spellings grants the same authority; each spelling currently holds its own handle
+  and incurs its own identity check. While the server runs, a deleted held root's directory stays
+  allocated until the last handle closes, and an ordinary unmount of its file system can be
+  refused as busy; lazy or forced unmounts were not measured.
 ### Clients (lane SDK: the Python and Rust clients say and do what the documents promise)
 
 Both clients were run against this release's server (`rpc` and `daemon`, over both Python

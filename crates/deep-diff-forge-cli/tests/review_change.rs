@@ -475,6 +475,395 @@ fn the_servers_grant_the_roots_they_are_given() {
     );
 }
 
+/// A repository with one commit and a staged change of `name`, at `dir` (made here).
+fn staged_repo_at(dir: &Path, name: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    std::fs::write(dir.join(name), "a\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "base"]);
+    std::fs::write(dir.join(name), "b\n").unwrap();
+    git(dir, &["add", name]);
+}
+
+/// A server of the binary, asked one line at a time.
+struct Served {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Served {
+    fn start(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            input,
+            output,
+        }
+    }
+
+    fn ask(&mut self, line: &Value) -> Value {
+        use std::io::{BufRead as _, Write as _};
+        writeln!(self.input, "{line}").unwrap();
+        self.input.flush().unwrap();
+        let mut answer = String::new();
+        self.output.read_line(&mut answer).unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        // Closing stdin ends the server; its own pid is waited for.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Register KI-027: a root is the directory its path named when the server started. On `rpc`,
+/// `mcp` (the outline and the diagnostics view of `review_change`) and the daemon's engine: a
+/// repository moved inside the root is still served; the root renamed away and made again at its
+/// path is refused with a fixed sentence; the root replaced by a link to a directory outside it
+/// is refused (before 0.11.2 MCP resolved its roots at every call and served the link's target).
+#[test]
+fn a_root_replaced_while_the_server_runs_is_no_root() {
+    let scratch = Scratch::new("review-change-root-replaced");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let root = base.join("root");
+    let r = root.join("R");
+    staged_repo_at(&r, "original.rs");
+    let outside = base.join("elsewhere");
+    staged_repo_at(&outside.join("R"), "elsewhere.rs");
+    let root_arg = root.to_str().unwrap();
+    let mut rpc = Served::start(&["rpc", "--allow-repo", root_arg]);
+    let mut mcp = Served::start(&["mcp", "--allow-repo", root_arg]);
+    mcp.ask(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+    let engine = allowing(&[&root]);
+    // What each surface answers for `R`: the changed paths, or the refusal's words.
+    let mut ask = |when: &str| -> Vec<String> {
+        let params = json!({"repo": r, "selection": "staged"});
+        let rpc = rpc
+            .ask(&json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": params}));
+        let rpc = rpc["result"]["files"][0]["path"]
+            .as_str()
+            .map_or_else(|| rpc["error"]["message"].to_string(), str::to_owned);
+        let daemon = call(&engine, &params).map_or_else(
+            |e| e.message,
+            |v| v["files"][0]["path"].as_str().unwrap().to_owned(),
+        );
+        let mut answers = vec![rpc, daemon];
+        for view in ["outline", "diagnostics"] {
+            let mut arguments = params.clone();
+            arguments["view"] = json!(view);
+            let answer = mcp.ask(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": arguments}}));
+            let result = &answer["result"];
+            answers.push(if result["isError"] == true {
+                result["content"][0]["text"].to_string()
+            } else {
+                // Served: which repository the answer is about.
+                let repo = result["structuredContent"]["acquisition"]["repo"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                format!("served {repo}")
+            });
+        }
+        eprintln!("{when}: {answers:?}");
+        answers
+    };
+    // Control: as started, every surface serves `R`.
+    let served = ask("as started");
+    assert_eq!(&served[..2], ["original.rs", "original.rs"], "{served:?}");
+    for answer in &served[2..] {
+        assert_eq!(answer, &format!("served {}", r.display()));
+    }
+    // A repository moved inside the root and a new one made at `R`: the root is the same
+    // directory, so the new `R` is served (nothing here is refused that 0.11.1 served).
+    std::fs::rename(&r, root.join("R.moved")).unwrap();
+    staged_repo_at(&r, "moved.rs");
+    let moved = ask("moved inside the root");
+    assert_eq!(&moved[..2], ["moved.rs", "moved.rs"], "{moved:?}");
+    // The root renamed away and made again at its path, with a repository `R` in it; then the
+    // root replaced by a link to a directory outside it that holds a repository `R`. Every
+    // surface is judged in both, and every surface that serves is named at the end.
+    let surfaces = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
+    let mut served_where_refused = Vec::new();
+    std::fs::rename(&root, base.join("root.away")).unwrap();
+    staged_repo_at(&r, "replacement.rs");
+    for (surface, answer) in surfaces.iter().zip(ask("root made again")) {
+        if !answer.contains("is no longer the directory the server was started with")
+            || !answer.contains("restart the server")
+            || answer.contains("replacement.rs")
+        {
+            served_where_refused.push(format!("{surface}, root made again: {answer}"));
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+    for (surface, answer) in surfaces.iter().zip(ask("root replaced by a link")) {
+        if !answer.contains("does not resolve to a path under the roots")
+            || answer.contains("elsewhere")
+        {
+            served_where_refused.push(format!("{surface}, root replaced by a link: {answer}"));
+        }
+    }
+    assert!(
+        served_where_refused.is_empty(),
+        "a replaced root was not refused on: {served_where_refused:#?}"
+    );
+}
+
+/// `rpc`, `mcp` and the daemon's engine, each allowed `roots`, asked one question at a time for
+/// the staged change of `repo`: per surface (rpc, daemon, MCP outline, MCP diagnostics) the
+/// changed path or `served <repo>`, or the refusal's words.
+fn root_surfaces(roots: &[&Path]) -> impl FnMut(&Path) -> Vec<String> + use<> {
+    let mut args = Vec::new();
+    for root in roots {
+        args.push("--allow-repo".to_owned());
+        args.push(root.to_str().unwrap().to_owned());
+    }
+    let with = |what: &str| -> Vec<String> {
+        let mut all = vec![what.to_owned()];
+        all.extend(args.iter().cloned());
+        all
+    };
+    let rpc_args = with("rpc");
+    let mcp_args = with("mcp");
+    let mut rpc = Served::start(&rpc_args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut mcp = Served::start(&mcp_args.iter().map(String::as_str).collect::<Vec<_>>());
+    mcp.ask(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+    let engine = allowing(roots);
+    move |repo: &Path| {
+        let params = json!({"repo": repo, "selection": "staged"});
+        let answer = rpc
+            .ask(&json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": params}));
+        let rpc_said = answer["result"]["files"][0]["path"]
+            .as_str()
+            .map_or_else(|| answer["error"]["message"].to_string(), str::to_owned);
+        let daemon = call(&engine, &params).map_or_else(
+            |e| e.message,
+            |v| v["files"][0]["path"].as_str().unwrap().to_owned(),
+        );
+        let mut answers = vec![rpc_said, daemon];
+        for view in ["outline", "diagnostics"] {
+            let mut arguments = params.clone();
+            arguments["view"] = json!(view);
+            let answer = mcp.ask(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": arguments}}));
+            let result = &answer["result"];
+            answers.push(if result["isError"] == true {
+                result["content"][0]["text"].to_string()
+            } else {
+                let served = result["structuredContent"]["acquisition"]["repo"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                format!("served {served}")
+            });
+        }
+        answers
+    }
+}
+
+/// Round 1 of review, F1 (KI-027): a root deleted (not renamed) and made again at its path, with
+/// another repository in it. On ext4 the new directory was given the freed inode number and was
+/// served on every surface; the root is now held open, so its inode is not freed and the new
+/// directory is refused on rpc, MCP (outline and diagnostics) and the daemon.
+#[test]
+fn a_root_deleted_and_made_again_is_no_root() {
+    let scratch = Scratch::new("review-change-root-deleted");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let root = base.join("root");
+    let r = root.join("R");
+    staged_repo_at(&r, "original.rs");
+    let mut ask = root_surfaces(&[root.as_path()]);
+    let served = ask(r.as_path());
+    assert_eq!(&served[..2], ["original.rs", "original.rs"], "{served:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+    staged_repo_at(&r, "recreated.rs");
+    let surfaces = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
+    let mut served_where_refused = Vec::new();
+    for (surface, answer) in surfaces.iter().zip(ask(r.as_path())) {
+        if !answer.contains("is no longer the directory the server was started with")
+            || answer.contains("recreated.rs")
+        {
+            served_where_refused.push(format!("{surface}: {answer}"));
+        }
+    }
+    assert!(
+        served_where_refused.is_empty(),
+        "a deleted root made again was not refused on: {served_where_refused:#?}"
+    );
+}
+
+/// Round 1 of review, F2 (KI-027): a repository under one root whose Git directory lies under a
+/// second root (`git init --separate-git-dir`, and a linked worktree whose main repository is
+/// under the second root). The second root replaced after the first answer (by a copy of itself,
+/// so the content is the same): before, only the repository's own path was checked by identity
+/// and the copy's Git directory was read; now every directory is checked against the roots that
+/// still name their held directory, and each surface refuses.
+#[test]
+fn a_git_directory_under_a_replaced_second_root_is_refused() {
+    let scratch = Scratch::new("review-change-second-root");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let (r1, r2) = (base.join("r1"), base.join("r2"));
+    std::fs::create_dir_all(&r1).unwrap();
+    std::fs::create_dir_all(&r2).unwrap();
+    // A repository at r1/sep whose Git directory is r2/g.git.
+    let sep = r1.join("sep");
+    let gitdir = r2.join("g.git");
+    git(
+        &base,
+        &[
+            "init",
+            "-q",
+            &format!("--separate-git-dir={}", gitdir.display()),
+            sep.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(sep.join("a.rs"), "a\n").unwrap();
+    git(&sep, &["add", "."]);
+    git(&sep, &["commit", "-qm", "base"]);
+    std::fs::write(sep.join("a.rs"), "b\n").unwrap();
+    git(&sep, &["add", "a.rs"]);
+    // A linked worktree at r1/wt whose main repository is r2/main.
+    let main = r2.join("main");
+    staged_repo_at(&main, "main.rs");
+    git(&main, &["commit", "-qm", "staged"]);
+    let wt = r1.join("wt");
+    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    std::fs::write(wt.join("main.rs"), "c\n").unwrap();
+    git(&wt, &["add", "main.rs"]);
+    let mut ask = root_surfaces(&[r1.as_path(), r2.as_path()]);
+    for repo in [&sep, &wt] {
+        let served = ask(repo.as_path());
+        assert!(
+            served[..2].iter().all(|a| a == "a.rs" || a == "main.rs"),
+            "the control serves {}: {served:?}",
+            repo.display()
+        );
+    }
+    let copied = std::process::Command::new("cp")
+        .args([
+            "-a",
+            r2.to_str().unwrap(),
+            base.join("r2.copy").to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    std::fs::rename(&r2, base.join("r2.away")).unwrap();
+    std::fs::rename(base.join("r2.copy"), &r2).unwrap();
+    let surfaces = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
+    let mut served_where_refused = Vec::new();
+    for repo in [&sep, &wt] {
+        for (surface, answer) in surfaces.iter().zip(ask(repo.as_path())) {
+            if answer == "a.rs" || answer == "main.rs" || answer.starts_with("served ") {
+                served_where_refused.push(format!("{} on {surface}: {answer}", repo.display()));
+            }
+        }
+    }
+    assert!(
+        served_where_refused.is_empty(),
+        "a Git directory under a replaced second root was read on: {served_where_refused:#?}"
+    );
+}
+
+/// The stated limit L3b (SECURITY.md; `docs/reference/mcp-sdk-daemon.md`): a root replaced
+/// while a call runs is not seen. A stand-in `git` first on `rpc`'s `PATH` swaps the root for
+/// another directory holding a repository at the same place just before the call's third Git
+/// command (after the roots were checked and the repository's directories looked at): the
+/// replacement's staged change is served. This pins the limit as stated, so that no sentence
+/// broadens "since the server started" to cover a call already running (Vesper, round 1, L1).
+#[test]
+fn a_root_replaced_during_a_call_is_read_as_stated() {
+    let scratch = Scratch::new("review-change-root-in-call");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let root = base.join("root");
+    staged_repo_at(&root.join("R"), "original.rs");
+    let swap = base.join("swap");
+    staged_repo_at(&swap.join("R"), "replacement.rs");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    assert!(!real.is_empty(), "no git on PATH");
+    let stand_in = base.join("bin");
+    std::fs::create_dir_all(&stand_in).unwrap();
+    let count = base.join("count");
+    let script = format!(
+        "#!/bin/sh\necho x >> '{count}'\nn=$(wc -l < '{count}')\nif [ $((n)) -eq 3 ]; then mv '{root}' '{away}' && mv '{swap}' '{root}'; fi\nexec '{real}' \"$@\"\n",
+        count = count.display(),
+        root = root.display(),
+        away = base.join("root.away").display(),
+        swap = swap.display(),
+    );
+    std::fs::write(stand_in.join("git"), script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(stand_in.join("git"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        stand_in.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["rpc", "--allow-repo", root.to_str().unwrap()])
+        .env("PATH", path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut input = child.stdin.take().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": {"repo": root.join("R"), "selection": "staged"}})
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        base.join("root.away").exists(),
+        "the stand-in did not swap the root: {answer}"
+    );
+    assert_eq!(
+        answer["result"]["files"][0]["path"], "replacement.rs",
+        "the stated limit: a root replaced during a call is read: {answer}"
+    );
+    let words = |file: &str| -> String {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(file),
+        )
+        .unwrap();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert!(
+        words("SECURITY.md").contains("a root replaced while a call runs is not seen (L3b)"),
+        "SECURITY.md no longer states the limit this member pins"
+    );
+    assert!(
+        words("docs/reference/mcp-sdk-daemon.md")
+            .contains("a root replaced after it, while the call runs, is not seen"),
+        "mcp-sdk-daemon.md no longer states the limit this member pins"
+    );
+}
+
 /// Bug hunt 2026-10-28, H5-03: an untracked nested repository is not captured, and the sealed
 /// answer's `acquisition` names it, so an agent knows the review is not the whole change.
 #[test]

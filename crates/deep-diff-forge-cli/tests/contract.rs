@@ -726,6 +726,17 @@ fn patch_option_rows<'a>(
             "--fail-on",
             vec!["--stdin-patch", "--rank", "--fail-on", "security,shape"],
         ),
+        (
+            "--accept-unread",
+            vec![
+                "--stdin-patch",
+                "--rank",
+                "--fail-on",
+                "security",
+                "--accept-unread",
+                "binary",
+            ],
+        ),
         ("--jsonl", vec!["--stdin-patch", "--jsonl"]),
         ("--rank", vec!["--stdin-patch", "--rank"]),
         ("--diagnostics", vec!["--stdin-patch", "--diagnostics"]),
@@ -1882,6 +1893,7 @@ fn action_texts_reachable_from_exit_7_are_pinned() {
             ("chain_not_ready", "check_environment"),
             ("fail_on_label", "review_evidence"),
             ("fail_on_truncated", "review_evidence"),
+            ("fail_on_unread", "review_evidence"),
             ("require_pass_no_unit", "review_evidence"),
             ("require_pass_not_pass", "review_evidence"),
             ("branch_unverified", "review_evidence"),
@@ -2210,6 +2222,14 @@ fn refusal_driver(
             ),
             here,
             "refused: the evidence of 1 files was cut at 32 rows (--fail-on evidence_truncated)"
+                .into(),
+        ),
+        // KI-029: a binary on stdin is not read, and a class reads content
+        "fail_on_unread" => (
+            owned(&["--stdin-patch", "--rank", "--json", "--fail-on", "security"]),
+            "diff --git a/i.png b/i.png\nindex 1111111..2222222 100644\nBinary files a/i.png and b/i.png differ\n".into(),
+            here,
+            "refused: 1 files were not read, so security cannot say what they hold (--fail-on unread)"
                 .into(),
         ),
         // F3.e: outside any repository there is no unit to judge

@@ -1632,7 +1632,12 @@ says when it closed:
   naming only the path as sent, and a repository refused for a directory Git resolved outside the
   roots is named by that path and the kind of directory, not by the path Git resolved (0.11.1
   gave the errno and the resolved path); a `repo` with a `..` component gets the one answer
-  before anything is resolved. Since 0.11.2 Git looks for the repository no higher than the
+  before anything is resolved. Since 0.11.2 a root is the directory its path named when the
+  server started: a request under a root that was removed and made again, renamed or replaced
+  by a link since is refused (register KI-027; 0.11.1 compared roots by path at every call, and
+  its `mcp` resolved them again at every call, so a root replaced by a link to a directory
+  outside every root read that directory, measured); a root replaced while a call runs is not
+  seen (L3b). Since 0.11.2 Git looks for the repository no higher than the
   widest root that holds the path asked for (`GIT_CEILING_DIRECTORIES` set to the directory
   above that root, the server's own ceiling kept after it), and it is found once: every Git
   command of the acquisition is given the Git directory and the top level that were checked

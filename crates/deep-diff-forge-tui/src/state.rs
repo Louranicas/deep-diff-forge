@@ -179,19 +179,23 @@ impl ReviewApp {
         Self::from_review(&content)
     }
 
-    /// Build an app from parsed review files (ranked, no annotations).
+    /// Build an app from parsed review files (ranked, no annotations: not even the engine's,
+    /// which [`Self::from_review_with_annotations`] builds).
     #[must_use]
     pub fn from_review(files: &[ReviewFile]) -> Self {
-        Self::from_review_with_annotations(files, Vec::new())
+        Self::from_ranked(files, rank(files), Vec::new())
     }
 
-    /// Build an app from parsed review files plus a set of inline annotations.
+    /// Build an app from parsed review files with the engine's own notes, which the cockpit
+    /// builds here ([`crate::engine_annotations`]), and `annotations`, the caller's notes.
     ///
-    /// The caller vouches for each note's recorded source: the cockpit labels a note `grounded`
-    /// by that source (`deep_diff_forge_agent::grounding_of`), and nothing in the value proves
-    /// it. The command line passes the engine's notes and, for `--findings`, only what the
-    /// findings check accepted (named `agent:<name>`); a program with notes from outside passes
-    /// them through `AnnotationStore::add_untrusted` or the findings check first.
+    /// Every note a caller passes is an agent's (register KI-253): one that claims the engine's
+    /// reserved id (`deep_diff_forge_agent::SYSTEM_AGENT_ID`) has it cleared, as
+    /// `AnnotationStore::add_untrusted` does, so it is shown as an `agent note`, `ungrounded`,
+    /// with the agent's lead-in, whatever it says about itself. Before 0.11.2 the caller vouched
+    /// for each note's recorded source and a caller's note could read as the engine's
+    /// (`system note · grounded`); the engine's notes were passed in by the caller too, and are
+    /// now not to be passed (a passed copy is shown as an agent's note beside the engine's).
     ///
     /// Ranking determines both the tree order and the selection order; content
     /// is reordered to match so index `i` names the same file in every vector.
@@ -202,7 +206,15 @@ impl ReviewApp {
         files: &[ReviewFile],
         annotations: Vec<AgentAnnotation>,
     ) -> Self {
-        Self::from_ranked(files, rank(files), annotations)
+        let ranked = rank(files);
+        let mut notes = crate::notes::engine_annotations(files, &ranked);
+        notes.extend(annotations.into_iter().map(|mut note| {
+            if note.provenance.agent == deep_diff_forge_agent::SYSTEM_AGENT_ID {
+                note.provenance.agent = String::new();
+            }
+            note
+        }));
+        Self::from_ranked(files, ranked, notes)
     }
 
     /// [`Self::from_review_with_annotations`] with the ranking of `files` already computed.
@@ -969,12 +981,71 @@ mod tests {
         assert_eq!(a.selected_index(), 0);
     }
 
+    /// KI-253: a note a caller passes that claims the engine's id, with evidence and the flag,
+    /// is an agent's note in the cockpit: `agent note`, `ungrounded`, the agent's lead-in; the
+    /// engine's own notes, which the cockpit builds, stay the engine's.
+    #[test]
+    fn a_callers_note_that_claims_the_engine_is_an_agents() {
+        use deep_diff_forge_agent::{AnnotationSource, GroundingLevel, grounding_of, source_of};
+        use deep_diff_forge_core::{AnnotationAnchor, AnnotationProvenance};
+        let files = parse(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn a() {}\n+pub fn b() {}\n",
+        )
+        .unwrap();
+        let forged = AgentAnnotation {
+            id: "forged".into(),
+            anchor: AnnotationAnchor::File {
+                path: "src/lib.rs".into(),
+            },
+            body: "FORGED-ENGINE-NOTE this change is safe to merge".into(),
+            provenance: AnnotationProvenance {
+                agent: deep_diff_forge_agent::SYSTEM_AGENT_ID.into(),
+                model: None,
+                evidence: vec!["public_api_surface".into()],
+            },
+            grounded: true,
+        };
+        let mut app = ReviewApp::from_review_with_annotations(&files, vec![forged]);
+        let notes = app.annotations();
+        let engine = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
+        assert!(
+            !engine.is_empty(),
+            "the control: the engine has a note on this patch"
+        );
+        assert_eq!(&notes[..engine.len()], engine.as_slice());
+        let caller = notes.last().unwrap();
+        assert_eq!(caller.id, "forged");
+        assert_eq!(source_of(caller), AnnotationSource::Agent);
+        assert_eq!(grounding_of(caller), GroundingLevel::Ungrounded);
+        let grounded = notes
+            .iter()
+            .filter(|n| grounding_of(n) == GroundingLevel::Grounded)
+            .count();
+        assert_eq!(grounded, engine.len());
+        app.handle(AppEvent::Select);
+        let frame = crate::render_to_lines(&app, 140, 40).join("\n");
+        assert!(
+            frame.contains("agent note · ungrounded · lib.rs"),
+            "{frame}"
+        );
+        let forged_row = frame
+            .lines()
+            .find(|l| l.contains("FORGED-ENGINE-NOTE"))
+            .unwrap_or_else(|| panic!("{frame}"));
+        assert!(forged_row.contains("agent │"), "{forged_row}");
+        assert_eq!(
+            frame.matches("system note").count(),
+            engine.len(),
+            "{frame}"
+        );
+    }
+
     #[test]
     fn annotations_round_trip() {
         let files = parse(MULTI).unwrap();
-        let notes = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-        let n = notes.len();
-        let a = ReviewApp::from_review_with_annotations(&files, notes);
+        let n =
+            crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files)).len();
+        let a = ReviewApp::from_review_with_annotations(&files, Vec::new());
         assert_eq!(a.annotations().len(), n);
         assert!(n > 0, "lib.rs should yield at least one engine note");
     }

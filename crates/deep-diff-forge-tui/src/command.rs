@@ -418,8 +418,8 @@ mod tests {
 
     fn app() -> ReviewApp {
         let files = parse(DIFF).unwrap();
-        let notes = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-        ReviewApp::from_review_with_annotations(&files, notes)
+        // (the cockpit builds the engine's notes itself: KI-253)
+        ReviewApp::from_review_with_annotations(&files, Vec::new())
     }
 
     fn body(out: &CommandOutput) -> String {
@@ -502,7 +502,8 @@ mod tests {
     #[test]
     fn notes_never_list_an_agent_as_the_engine() {
         let (files, notes, engine) = crate::notes::adversary::notes();
-        let app = ReviewApp::from_review_with_annotations(&files, notes);
+        // The members as a caller passes them; the cockpit builds the engine's note itself.
+        let app = ReviewApp::from_review_with_annotations(&files, notes[engine..].to_vec());
         let out = run(Command::Notes, &app);
         let heads: Vec<&String> = out.lines.iter().step_by(2).collect();
         assert_eq!(heads.len(), engine + crate::notes::adversary::MEMBERS.len());

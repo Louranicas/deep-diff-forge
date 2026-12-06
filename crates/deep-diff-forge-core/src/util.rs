@@ -11,7 +11,11 @@ use std::fmt::Write as _;
 /// CSI `0x9b` and OSC `0x9d` introducers) are escaped too, so the JSON output is
 /// safe to print to a terminal even though RFC 8259 does not require it. `U+2028` and
 /// `U+2029` are escaped as well: line-aware readers (JavaScript before ES2019, Python's
-/// `splitlines`) treat them as line breaks and would split one JSON record in two.
+/// `splitlines`) treat them as line breaks and would split one JSON record in two. Since
+/// 0.11.2 (register KI-028) every bidirectional control and invisible character
+/// ([`is_unsafe_in_untrusted_text`]) is a `\u` escape too (two, the UTF-16 surrogates, above
+/// U+FFFF), so a path cannot reorder or hide text where the JSON is shown; the decoded value is
+/// the same.
 #[must_use]
 pub fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
@@ -25,9 +29,7 @@ pub fn json_escape(value: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
-            c if u32::from(c) < 0x20 || matches!(u32::from(c), 0x7f..=0x9f | 0x2028 | 0x2029) => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
+            c if needs_json_escape(c) => push_u_escape(&mut out, c),
             c => out.push(c),
         }
     }
@@ -35,14 +37,31 @@ pub fn json_escape(value: &str) -> String {
     out
 }
 
+/// Whether [`json_escape`] and [`json_line_safe`] write `c` as a `\u` escape: a control
+/// character (C0, DEL, C1), a line or paragraph separator, a bidirectional control or an
+/// invisible character. (A raw line feed and tab are left to the JSON writer: in valid JSON they
+/// stand only between tokens.)
+fn needs_json_escape(c: char) -> bool {
+    c.is_control() || is_bidi_or_invisible(c)
+}
+
+/// `c` as `\uXXXX`, lowercase, two of them (the UTF-16 surrogates) above U+FFFF.
+fn push_u_escape(out: &mut String, c: char) {
+    for unit in c.encode_utf16(&mut [0; 2]) {
+        let _ = write!(out, "\\u{unit:04x}");
+    }
+}
+
 /// Make serialized JSON text safe for line-delimited transport and for a terminal: each raw
-/// `U+2028` or `U+2029` becomes `\u2028`/`\u2029`, and each raw `DEL` (`U+007F`) or C1 control
+/// `U+2028` or `U+2029` becomes `\u2028`/`\u2029`, each raw `DEL` (`U+007F`) or C1 control
 /// (`U+0080..=U+009F`, which includes the 8-bit CSI `U+009B` and OSC `U+009D` introducers)
-/// becomes its `\u00xx` escape, the same hardening [`json_escape`] applies. In valid JSON these
+/// becomes its `\u00xx` escape, and since 0.11.2 (register KI-028) each bidirectional control
+/// and invisible character its `\u` escape: the same set [`json_escape`] escapes, but a line
+/// feed, tab or carriage return, which serde writes only between tokens. In valid JSON these
 /// characters can occur only inside strings, where the escape means the same character, so the
-/// decoded document is unchanged; only a line-aware reader's or a terminal's view of it is. Use
-/// it wherever a serializer that does not escape them (`serde_json`, which escapes only C0
-/// controls) writes a line or document out, and measure a byte budget on its output.
+/// decoded document is unchanged; only a line-aware reader's, a terminal's or an eye's view of
+/// it is. Use it wherever a serializer that does not escape them (`serde_json`, which escapes
+/// only C0 controls) writes a line or document out, and measure a byte budget on its output.
 #[must_use]
 pub fn json_line_safe(json: &str) -> Cow<'_, str> {
     let Some(first) = json.find(needs_line_safe_escape) else {
@@ -51,7 +70,7 @@ pub fn json_line_safe(json: &str) -> Cow<'_, str> {
     let mut out = String::from(&json[..first]);
     for ch in json[first..].chars() {
         if needs_line_safe_escape(ch) {
-            let _ = write!(out, "\\u{:04x}", u32::from(ch));
+            push_u_escape(&mut out, ch);
         } else {
             out.push(ch);
         }
@@ -59,9 +78,10 @@ pub fn json_line_safe(json: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// The characters `serde_json` leaves raw that [`json_escape`] escapes.
+/// The characters [`json_line_safe`] escapes: what [`json_escape`] escapes as `\u` but the
+/// whitespace a JSON writer puts between tokens (line feed, tab, carriage return).
 fn needs_line_safe_escape(c: char) -> bool {
-    matches!(u32::from(c), 0x7f..=0x9f | 0x2028 | 0x2029)
+    needs_json_escape(c) && !matches!(c, '\n' | '\t' | '\r')
 }
 
 /// Whether `c` must be escaped before being written to a terminal: any control

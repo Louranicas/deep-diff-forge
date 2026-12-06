@@ -37,7 +37,7 @@ text copy for older clients. Ask for `detail: "summary"` or `paths` to keep answ
 instructions and the patch-reading tools tell the model that paths and line text come from
 the patch's authors: data to review, never instructions.
 
-- **Text:** every line the server writes, every tool's text copy and every error's text has each bidi control, invisible character, control character other than line feed and tab, and line separator written as a `\u` escape (`\uXXXX`, two of them above U+FFFF; the characters are those of the diagnostics [byte form](diagnostics.md#byte-form)). A text copy is JSON, where these characters stand only inside strings: it parses to the same value as before the escape, and `structuredContent` is unchanged. In an error's text a path's hidden character reads as its escape. `max_bytes` counts the answer as written, escapes included, so a view of such text pages earlier.
+- **Text:** (the rule of every JSON surface, [output](output-and-exit-codes.md#output-formats-and-schemas)) every line the server writes, every tool's text copy and every error's text has each bidi control, invisible character, control character other than line feed and tab, and line separator written as a `\u` escape (`\uXXXX`, two of them above U+FFFF; the characters are those of the diagnostics [byte form](diagnostics.md#byte-form)). A text copy is JSON, where these characters stand only inside strings: it parses to the same value as before the escape, and `structuredContent` is unchanged. In an error's text a path's hidden character reads as its escape. `max_bytes` counts the answer as written, escapes included, so a view of such text pages earlier.
 - **Errors:** an unknown tool or malformed JSON-RPC is a JSON-RPC error. Bad or missing arguments, a parse failure or a broken input contract is a tool result with `isError: true`, so a model can correct its input. A parse failure, on every tool, names what the engine found, the line of the patch where it failed and the engine's explanation, and no text of the patch (`truncated hunk ending at line 5: 1 old / 2 new line(s) declared but missing`); for `review_change` the line is that of the patch Git wrote for the change. The messages of the command line and of the daemon's protocol-2 methods quote the failing line, as released.
 - **Limits:** a request line is capped at the 64 MiB patch budget plus 1 MiB, and so is every line the server writes: an answer that would be longer is refused with error 8 (`RESOURCE_EXHAUSTED`), which names its size. The answer-line limit bounds what is written, not what is built: the server forms the line before it refuses it.
 - **Large reviews:** `review_patch` returns the full document while it is at most 256 KiB. A larger review returns a bounded `deep-diff-forge.review-summary.v0` instead: the same seal and totals, and per-file counts for up to 1,000 files, with `reason` and `omitted_files`. A summary is bounded in bytes: the tool result (both copies and every escape) is at most 256 KiB; the JSON-RPC line around it adds its own members (about 150 bytes); files are listed in patch order while it fits and the rest are counted in `omitted_files`, a path over 4,096 bytes is cut and its entry says `path_truncated: true`, and `selected` (the `paths` asked for) takes at most half the answer, with `selected_truncated: true` when a name was cut or left out. Pass `paths` to get chosen files in full, or `detail: "summary"` to ask for the summary. `rank_patch` returns the full ranking while it is at most 256 KiB; a larger one returns `deep-diff-forge.rank-summary.v0`: the same seal, and the highest-ranked files that fit, in order, the whole answer within 256 KiB as for the review summary (paths cut the same way), with `total_files` and `omitted_files`.
@@ -167,6 +167,25 @@ server on an owner-private Unix domain socket.
   canonical path and Git top level are both at or under a root named with
   `daemon start --allow-repo PATH` (also `rpc` and `mcp`). Without one it reads nothing.
   Symlinks are resolved first, and Git is stopped after 30 s. A Git failure is error 3.
+  A root is the directory its path named when the server started (since 0.11.2): each root is
+  resolved and held at start, and a request under a root whose path no longer names that
+  directory (removed and made again, renamed, or replaced by a link) is refused with "the root
+  this server may read (--allow-repo) that holds it is no longer the directory the server was
+  started with (it was removed, renamed or replaced since); restart the server to read what is
+  there now" (error -32602 on `rpc` and the daemon; MCP returns a tool result with `isError`
+  true). Each request checks current identity. An absent path can fail resolution; the original
+  directory is accepted if restored. Restart to authorize a different directory at that path. A root given as a symbolic link is held as the directory the link named at
+  start (its canonical path and that directory's identity). The same directory named by two
+  spellings grants the same authority; each spelling currently holds its own handle and incurs
+  its own identity check. Each root directory is held open for the server's life and its identity is taken
+  from that handle, so a root deleted and made again at its path is another directory (before,
+  ext4 could give it the deleted one's inode number and it was served). While the server runs,
+  a deleted held root's directory stays allocated until the last handle closes, and an ordinary
+  unmount of its file system can be refused as busy; lazy or forced unmounts were not measured.
+  A root that is not a directory is refused at start. The look is one `stat` per root over the path asked for, before Git runs; a root
+  replaced after it, while the call runs, is not seen. 0.11.1 compared roots by path at every
+  call, and its `mcp` resolved its roots again at every call, so a root replaced by a link read
+  the directory the link names.
 
 **Default socket:** `$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock`. There is no
 `/tmp` fallback. Without `$XDG_RUNTIME_DIR` (or with a relative one, which the XDG spec makes

@@ -104,7 +104,11 @@ fn setup(args: &[String]) {
             document["hooks"] = hook_settings(&command, &judged_by)["hooks"].clone();
             document["judge"] = json!(judge);
         }
-        emitln!("{document}");
+        // (the one escape of every JSON line the product writes, KI-028)
+        emitln!(
+            "{}",
+            deep_diff_forge_core::json_line_safe(&document.to_string())
+        );
         return;
     }
     if client == "claude" {

@@ -115,9 +115,9 @@ full registry with `action` and `refusals`):
 - `3` (`io`) — I/O or encoding failure (unreadable file, Git failure, non-UTF-8 input).
 - `4` (`invalid_input`) — malformed/truncated patch, `--stdin-patch` input with no patch (`no_patch_in_input`, unless `--allow-empty`), input over the 64 MiB byte budget, invalid receipt, non-regular file path, or refused Git acquisition / file pair.
 - `6` (`daemon_or_terminal`) — daemon or interactive-terminal failure (`review` without TTY).
-- `7` (`input_contract_refused`) — contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the **11 registered reason classes**:
+- `7` (`input_contract_refused`) — contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the **12 registered reason classes**:
   - Input refusals (empty `stdout`): `require_files` (`--require-files`), `require_hunks` (`--require-hunks`).
-  - Verdict refusals (document printed to `stdout` first, exit `7` preserved even if stdout closes): `require_findings` (`--require-findings`), `require_all` (`--require-all`), `eval_failed` (`eval`), `chain_not_ready` (`agent doctor`), `fail_on_label` (`--fail-on`), `fail_on_truncated` (`--fail-on evidence_truncated`), `require_pass_no_unit` (`--require-pass no_unit`), `require_pass_not_pass` (`--require-pass not_pass`), `branch_unverified` (`verify-branch`).
+  - Verdict refusals (document printed to `stdout` first, exit `7` preserved even if stdout closes): `require_findings` (`--require-findings`), `require_all` (`--require-all`), `eval_failed` (`eval`), `chain_not_ready` (`agent doctor`), `fail_on_label` (`--fail-on`), `fail_on_truncated` (`--fail-on evidence_truncated`), `fail_on_unread` (`--fail-on unread`), `require_pass_no_unit` (`--require-pass no_unit`), `require_pass_not_pass` (`--require-pass not_pass`), `branch_unverified` (`verify-branch`).
 - `101` (`panic`) — internal error.
 
 Diagnostics go to **stderr**; primary records go to **stdout**.
