@@ -663,8 +663,8 @@ fn daemon_value(method: &str, arguments: Map<String, Value>) -> Result<Value, Va
     daemon_value_with(Engine::new(), method, arguments, &AllowedRoots::default())
 }
 
-/// [`daemon_value_in`] on `engine` (a view tool's pages by whole steps,
-/// [`Engine::paging_by_steps`]).
+/// [`daemon_value`] on `engine` (a view tool's pages by whole steps,
+/// [`Engine::paging_by_steps`]) with the roots `allowed`, held when the server started.
 fn daemon_value_with(
     engine: Engine,
     method: &str,
