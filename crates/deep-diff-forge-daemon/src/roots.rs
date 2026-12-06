@@ -186,9 +186,12 @@ mod tests {
         }
     }
 
-    /// The held handle keeps the deleted root's inode allocated (no link to it is left, and its
+    /// The held handle keeps the deleted root's inode allocated (its path names nothing, and its
     /// identity is the one recorded), so no directory made later can be given that inode number.
     /// The member above cannot force ext4 to reuse a number; this one holds the property itself.
+    /// The link count of a deleted directory still held open is the platform's: on Linux 0; on
+    /// macOS (APFS) the handle reports 2 (measured in CI run 47658141318), so there the root's
+    /// absence is shown by its path, which every platform asserts.
     #[test]
     fn a_held_root_keeps_its_inode_after_it_is_deleted() {
         let (_scratch, root) = scratch_root("roots-kept");
@@ -197,7 +200,14 @@ mod tests {
         let handle = held.handles.first().expect("the root is held open");
         let meta = handle.metadata().unwrap();
         assert_eq!((meta.dev(), meta.ino()), held.ids[0]);
-        assert_eq!(meta.nlink(), 0, "the deleted root has no name left");
+        assert_eq!(
+            std::fs::symlink_metadata(&root).map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::NotFound),
+            "the deleted root's path names nothing"
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(meta.nlink(), 0, "the deleted root has no name left");
+        }
     }
 
     /// The original directory moved away and back is the root again: the handle names it.
