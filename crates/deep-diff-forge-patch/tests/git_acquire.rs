@@ -3043,3 +3043,95 @@ fn the_submodule_look_lists_nothing_through_a_link() {
     );
     assert!(matches!(looked, Ok(Ok(()))), "{looked:?}");
 }
+
+/// Write `.git/index` of `r` by hand, version 2 with a zero checksum (Git takes it as not written),
+/// one regular-file entry per name, each naming the object `id`: what a writer under the root can
+/// do, and the only way to an index path Git's own `verify_path` refuses.
+fn write_index_by_hand(r: &Path, names: &[&[u8]], id: &str) {
+    let mut names: Vec<&[u8]> = names.to_vec();
+    names.sort_unstable();
+    let mut out = b"DIRC".to_vec();
+    out.extend_from_slice(&2_u32.to_be_bytes());
+    out.extend_from_slice(&u32::try_from(names.len()).unwrap().to_be_bytes());
+    let oid: Vec<u8> = (0..20)
+        .map(|at| u8::from_str_radix(&id[2 * at..2 * at + 2], 16).unwrap())
+        .collect();
+    for name in names {
+        let mut entry = Vec::new();
+        for field in [0_u32, 0, 0, 0, 0, 0, 0o100_644, 0, 0, 0] {
+            entry.extend_from_slice(&field.to_be_bytes());
+        }
+        entry.extend_from_slice(&oid);
+        entry.extend_from_slice(&u16::try_from(name.len().min(0xfff)).unwrap().to_be_bytes());
+        entry.extend_from_slice(name);
+        let padded = (62 + name.len() + 8) / 8 * 8;
+        entry.resize(padded, 0);
+        out.extend_from_slice(&entry);
+    }
+    out.extend_from_slice(&[0; 20]);
+    std::fs::write(r.join(".git/index"), out).unwrap();
+}
+
+/// Review of STREAM round 2, R2-M1: an index written by hand with a regular-file entry whose path
+/// leaves the work tree, `x/../../outside-dd/m` or an absolute path, the outside `m` a directory
+/// whose `.git` names an outside repository. Git's `verify_path` writes no such path; the round-2
+/// look joined it to the top and listed the outside directory (its access time moved). Now the
+/// record is refused as not understood before any file-system call: the submodule look refuses
+/// and the outside directory's access time does not move. Control: a listing of it by this test
+/// moves it (where the file system records access times; where not, nothing is concluded).
+#[test]
+fn an_index_path_that_leaves_the_work_tree_is_refused_before_any_look() {
+    use deep_diff_forge_patch::look_at_submodules;
+    let scratch = Scratch::new("stream-dotdot");
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    let watched = top.join("outside-dd");
+    std::fs::create_dir_all(watched.join("m")).unwrap();
+    std::fs::write(watched.join("m/.git"), "gitdir: /nonexistent/.git\n").unwrap();
+    let back = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+    let set_back = || {
+        std::fs::File::open(&watched)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_accessed(back))
+            .unwrap();
+    };
+    let accessed = || std::fs::metadata(&watched).unwrap().accessed().unwrap();
+    let absolute = watched.join("m");
+    for (form, leaving) in [
+        ("dotdot", &b"x/../../../outside-dd/m"[..]),
+        ("absolute", absolute.as_os_str().as_encoded_bytes()),
+    ] {
+        let r = top.join("root").join(form);
+        std::fs::create_dir_all(r.join("x")).unwrap();
+        git_out(&r, &["init", "-q"]);
+        std::fs::write(r.join("a.txt"), "a\n").unwrap();
+        std::fs::write(r.join("x/f"), "f\n").unwrap();
+        git_out(&r, &["add", "-A"]);
+        git_out(&r, &["commit", "-q", "-m", "one"]);
+        let empty = git_text(&r, &["hash-object", "-w", "--stdin"]);
+        write_index_by_hand(&r, &[b"a.txt", b"x/f", leaving], &empty);
+        assert!(
+            git_text(&r, &["ls-files"]).contains("outside-dd/m"),
+            "{form}: (control) Git lists the entry"
+        );
+        set_back();
+        let dirs = repository_dirs(&r, &options(false)).unwrap();
+        let root = top.join("root");
+        let within = |dir: &Path| dir.starts_with(&root);
+        let looked = look_at_submodules(&dirs, &options(false), &within);
+        let after_look = accessed();
+        set_back();
+        assert_eq!(std::fs::read_dir(&watched).unwrap().count(), 1);
+        if accessed() == back {
+            eprintln!("the file system records no access time here: nothing concluded");
+            return;
+        }
+        assert_eq!(
+            after_look, back,
+            "{form}: the look listed the outside directory"
+        );
+        assert!(
+            matches!(looked, Ok(Err(Indirection::Submodule))),
+            "{form}: {looked:?}"
+        );
+    }
+}

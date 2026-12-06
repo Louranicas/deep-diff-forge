@@ -1103,6 +1103,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   - a read whose compared path's directory prefix is 4,096 bytes or more by its absolute name
     (Git names it relative to the top and read it): refused as not looked at;
   - (lane STREAM) A working-tree review can refuse with the submodule message even when the only change is elsewhere. A tracked entry’s absolute path can be too long to inspect, with or without untracked files. Shorten the checkout root or the tracked path. Staged and range reviews remain available when the paths they compare can be inspected.
+  - (lane STREAM) an index holding an entry whose path is absolute or holds an empty, `.` or `..` component (Git writes no such path) is refused (0.11.1 answered where the path was absolute, and put an outside repository's commit id in the answer where it held `..`);
   - with untracked files, a read whose untracked, not ignored directory holds a `.git` leading
     outside the roots or not resolving, also where 0.11.1 read nothing visible there (an outside
     `objects` or `refs` link, a `commondir` naming outside: Git only tests that they exist), or a

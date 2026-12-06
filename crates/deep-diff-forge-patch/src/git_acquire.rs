@@ -883,12 +883,13 @@ trait KeepRecords {
 /// writes it in (`builtin/ls-files.c` `show_ce`: `"%06o %s %d\t"`, then the name): the mode, six
 /// to eleven octal digits with no leading zero beyond six (a 32-bit value); one space; the object
 /// id, 40 or 64 lowercase hexadecimal digits; one space; the stage, one digit `0` to `3`; one
-/// tab; the path, not empty (a tab, a line feed or any other byte but NUL may be in it). The mode
+/// tab; the path, not empty (a tab, a line feed or any other byte but NUL may be in it), not
+/// beginning with `/` and holding no empty, `.` or `..` component ([`path_git_writes`]). The mode
 /// and the path, or `None` for anything else. A linear reader, no grammar.
 pub(crate) fn index_record(record: &[u8]) -> Option<(u32, &[u8])> {
     let tab = record.iter().position(|&byte| byte == b'\t')?;
     let (head, path) = (&record[..tab], &record[tab + 1..]);
-    if path.is_empty() {
+    if !path_git_writes(path) {
         return None;
     }
     let mut fields = head.split(|&byte| byte == b' ');
@@ -912,6 +913,22 @@ pub(crate) fn index_record(record: &[u8]) -> Option<(u32, &[u8])> {
         value.checked_mul(8)?.checked_add(u32::from(byte - b'0'))
     })?;
     Some((value, path))
+}
+
+/// Whether `path` is one Git itself writes into an index: not empty, not beginning with `/`, and no
+/// component empty (`a//b`, a final `/`), `.` or `..`. Git 2.56.1's `verify_path` refuses every
+/// other form (`read-cache.c` `verify_path_internal`, lines 1011 to 1076: from the path's start and
+/// after each `/`, another `/` or a `.` or `..` component (`verify_dotfile`, lines 967 to 1005) is
+/// `PATH_INVALID`, lines 1053 to 1056; a final `/` only for a sparse directory, which `ls-files`
+/// without `--sparse` does not list). Such a path comes only from an index written by hand, and the
+/// looks would join it to the top and leave it (review of STREAM round 2, R2-M1: `x/../../m` and an
+/// absolute path had the look `lstat` and list a directory outside the roots), so it is refused
+/// as not understood ([`ListingStop::Form`]) before any look makes a file-system call.
+fn path_git_writes(path: &[u8]) -> bool {
+    !path.is_empty()
+        && path
+            .split(|&byte| byte == b'/')
+            .all(|part| !matches!(part, b"" | b"." | b".."))
 }
 
 /// Read NUL-ended records from `pipe` as they come, each at most `most` bytes, and give each to
@@ -4560,8 +4577,8 @@ mod index_listing_tests {
             Some((0o100_644, b"x".to_vec()))
         );
         assert_eq!(
-            ok(&line("040000", ID, "0", b"d/")),
-            Some((0o40_000, b"d/".to_vec()))
+            ok(&line("040000", ID, "0", b"d")),
+            Some((0o40_000, b"d".to_vec()))
         );
         assert_eq!(
             ok(&line("37777777777", ID, "0", b"x")),
@@ -4584,6 +4601,55 @@ mod index_listing_tests {
             Vec::new(),
         ] {
             assert_eq!(ok(&bad), None, "{:?}", String::from_utf8_lossy(&bad));
+        }
+    }
+
+    /// Review of STREAM round 2, R2-M1: a path Git's `verify_path` never writes (absolute, or holding
+    /// an empty, `.` or `..` component, at its start, in its middle or at its end) is no record;
+    /// its neighbours that Git does write are read.
+    #[test]
+    fn a_path_git_never_writes_is_no_record() {
+        let ok = |path: &[u8]| {
+            let mut out = format!("100644 {ID} 0\t").into_bytes();
+            out.extend_from_slice(path);
+            index_record(&out).map(|(_, path)| path.to_vec())
+        };
+        for bad in [
+            &b"/a"[..],
+            b"/",
+            b"/a/b",
+            b"a//b",
+            b"a/",
+            b"//a",
+            b"./a",
+            b"a/./b",
+            b"a/.",
+            b".",
+            b"../a",
+            b"a/../b",
+            b"a/..",
+            b"..",
+            b"x/../../../outside/m",
+        ] {
+            assert_eq!(ok(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        for good in [
+            &b"a..b"[..],
+            b"...",
+            b".a",
+            b"a.",
+            b"a\\b",
+            b"a/...b/c",
+            b"..a/b",
+            b"a/b..",
+            b"a\\..\\b",
+        ] {
+            assert_eq!(
+                ok(good),
+                Some(good.to_vec()),
+                "{}",
+                String::from_utf8_lossy(good)
+            );
         }
     }
 
