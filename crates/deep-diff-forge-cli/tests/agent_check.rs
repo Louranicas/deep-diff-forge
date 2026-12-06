@@ -2032,9 +2032,11 @@ fn a_bare_program_word_is_never_resolved_against_the_check_s_directory() {
 
 /// Lane C2.4 of 0.11.2 (register KI-011), answer (a) of C2.4-Q1: where the hooks' scratch
 /// directory (`deep-diff-forge/scratch` in the user's state directory) would lie inside the
-/// project, `agent check` refuses: its reason on stderr with the remedy, exit 3, nothing on
-/// stdout; never "there is no unit to judge" and never exit 0, with `--require-pass`, `--json`
-/// and `--session` too. 0.11.1 made its scratch under the Git common directory and judged (a CI
+/// project, a check that reaches its scratch refuses: its reason on stderr with the remedy, exit
+/// 3, nothing on stdout; never "there is no unit to judge", with `--require-pass`, `--json` and
+/// (where the session resolves) `--session` too (a session that does not resolve ends earlier:
+/// `a_check_whose_session_cannot_be_resolved_answers_before_the_scratch`). 0.11.1 made its
+/// scratch under the Git common directory and judged (a CI
 /// agent whose home is the workspace). With no judge nothing is staged, and the check is
 /// UNJUDGED for that reason as before. The control: the same change with the home outside is
 /// judged.
@@ -2057,7 +2059,9 @@ fn a_check_whose_state_directory_lies_inside_the_project_refuses() {
         assert!(
             stderr.starts_with("error: the check judged nothing: the hooks' scratch directory ")
                 && stderr.contains("lies inside the project's")
-                && stderr.contains("point XDG_STATE_HOME (or HOME) outside it"),
+                && stderr.contains(
+                    "Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it"
+                ),
             "{what}: the reason on stderr: {stderr}"
         );
         assert!(!stderr.contains("no unit to judge"), "{what}: {stderr}");
@@ -2371,15 +2375,15 @@ fn a_dot_dot_after_a_link_makes_nothing_in_the_working_tree() {
         fail.to_str().unwrap(),
     ]);
     let (code, stdout, stderr) = finish(command, "");
-    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
-    assert!(
-        stderr.contains("names a directory that does not exist yet before a `..`"),
-        "{stderr}"
-    );
     assert_eq!(
         listing(&root),
         before,
         "directories were made in the working tree before the refusal"
+    );
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(
+        stderr.contains("names a directory that does not exist yet before a `..`"),
+        "{stderr}"
     );
 }
 
@@ -2423,14 +2427,71 @@ fn a_scratch_directory_others_can_write_is_refused() {
     std::fs::create_dir_all(&base).unwrap();
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
     let (code, stdout, stderr) = check(&home, &root, &["--judge", fail.to_str().unwrap()], None);
-    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
-    assert!(stderr.contains("is not the user's alone"), "{stderr}");
     assert_eq!(
         std::fs::read_dir(&base).unwrap().count(),
         0,
         "something was made in a scratch directory others can write"
     );
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(stderr.contains("is not the user's alone"), "{stderr}");
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
     let doc = check_json(&home, &root, &["--judge", fail.to_str().unwrap()], None);
     assert_eq!(doc["units"][0]["outcome"], "fail", "(control) {doc}");
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 10 (Astra's A-M1): with HOME the project's working tree, a
+/// configured judge and a session started there (whose state the hooks refuse: it would lie in
+/// the tree), the three outputs differ. A check that reaches scratch allocation exits 3 with the
+/// refusal on stderr and nothing on stdout; with `--session`, the session cannot be resolved first
+/// and the check emits an UNJUDGED document with no units, exit 0; with `--require-pass` too,
+/// that document and exit 7 with "no unit to judge" on stderr. No judge runs in any of them.
+#[test]
+fn a_check_whose_session_cannot_be_resolved_answers_before_the_scratch() {
+    let scratch = Scratch::new("agent-check-session-before-scratch");
+    let (_, root) = repository(&scratch);
+    let log = scratch.join("judge-runs");
+    let judge_path = scratch.join("judge");
+    std::fs::write(
+        &judge_path,
+        format!("#!/bin/sh\necho run >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&judge_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    install_with(&root, &judge_path, None);
+    silence_a_lint(&root);
+    let (code, _, _) = hook(
+        &root,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "audit"),
+    );
+    assert_eq!(code, 0);
+    // reaches its scratch: exit 3, the refusal on stderr, stdout empty
+    let (code, stdout, stderr) = check(&root, &root, &["--json"], None);
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(
+        stderr.starts_with("error: the check judged nothing: the hooks' scratch directory "),
+        "{stderr}"
+    );
+    // the session cannot be resolved first: an UNJUDGED document with no units, exit 0
+    let (code, stdout, stderr) = check(&root, &root, &["--json", "--session", "audit"], None);
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(doc["units"], json!([]), "{doc}");
+    assert_eq!(doc["stop"]["whole_answer"], json!(false), "{doc}");
+    // with --require-pass: the same document, exit 7, "no unit to judge" on stderr
+    let (code, stdout, stderr) = check(
+        &root,
+        &root,
+        &["--json", "--session", "audit", "--require-pass"],
+        None,
+    );
+    assert_eq!(code, 7, "{stdout} {stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(doc["units"], json!([]), "{doc}");
+    assert!(stderr.contains("there is no unit to judge"), "{stderr}");
+    assert!(!log.exists(), "a judge ran");
 }

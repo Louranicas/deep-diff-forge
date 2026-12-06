@@ -18671,7 +18671,7 @@ fn the_hooks_files_in_another_working_tree_of_the_project_are_not_the_agents_cha
                     && said.starts_with("deep-diff-forge: UNJUDGED.")
                     && said.contains("the hooks' scratch directory")
                     && said.contains("working tree")
-                    && said.contains("point XDG_STATE_HOME (or HOME) outside it"),
+                    && said.contains("If XDG_STATE_HOME is unset, move HOME outside it."),
                 "{case:?} {change:?}: {stop}"
             );
             assert_eq!(runs(&log), 0, "{case:?} {change:?}: the judge was run");
@@ -19520,13 +19520,17 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
         },
     );
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        runs(&log),
+        0,
+        "the judge was run with its scratch in the tree the stop judges: {stdout}"
+    );
     assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
     assert!(
         stdout.contains("could not all be read")
             && stdout.contains("lies in the tree this stop is in cannot be told"),
         "{stdout}"
     );
-    assert_eq!(runs(&log), 0, "the judge was run");
     let made = laid.home.join(".local/state/deep-diff-forge/scratch");
     assert!(
         std::fs::read_dir(&made).map_or(true, |entries| entries

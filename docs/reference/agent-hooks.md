@@ -500,7 +500,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file). The
   patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
   `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before
-  0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock. ("One deadline for each
+  0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. ("One deadline for each
   hook", below.)
   Making the patch stages nothing in the repository: the index and the objects are in a
   scratch directory in the user's state directory (its cleanup as above), which must lie
@@ -508,8 +508,11 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   repository its directory is in), the Git directory and the common directory: where the state
   directory lies inside one (a home directory that is the working
   tree), a stop is UNJUDGED and `agent check` refuses, each saying "the hooks' scratch
-  directory … lies inside the project's working tree …: point XDG_STATE_HOME (or HOME) outside
-  it", and nothing is made in the repository instead. A process of the same user can still
+  directory … lies inside the project's working tree …. Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it.", and nothing is made in the
+  repository instead. An earlier session-state refusal keeps its own message. Advice warns once
+  when its own operation encounters the relevant failure. For stop automation, an UNJUDGED
+  refusal has `systemMessage` alone; the normal first policy failure has `decision:"block"` and
+  `reason`. Both exit 0. A process of the same user can still
   write the scratch directory, and the scratch repository borrows the repository's object
   store through its alternates file. Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
@@ -853,10 +856,12 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `tmp-r<16 hex digits>` in the hooks' scratch directory (`deep-diff-forge/scratch` in the
   user's state directory, made when it is missing; under the repository's Git common directory
   before 0.11.2), holding the scratch indexes and objects of what it stages, the lists of
-  commits Git is given, the policy and the patches it gives the judge. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock. Where
+  commits Git is given, the policy and the patches it gives the judge. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. Where
   that directory would lie inside the project (above), the check judges nothing and refuses:
-  "error: the check judged nothing: …" on stderr, exit 3, nothing on stdout, with
-  `--require-pass` and `--session` too (0.11.1 judged there). It
+  "error: the check judged nothing: …" on stderr, exit 3, nothing on stdout (0.11.1 judged
+  there). A check that reaches scratch allocation exits 3 on allocation refusal, including with
+  these flags. If the session or base cannot be resolved first, it emits an UNJUDGED document;
+  with no units the exit is 0 normally or 7 with --require-pass. It
   stages nothing and changes neither the working tree nor anything in the sessions' state
   (`deep-diff-forge/hooks`); where it makes a judge's patch, Git can refresh cached stat data in the index (the
   listing of intent-to-add entries, as at a stop). A check with `--session` that ran a judge
@@ -1040,7 +1045,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left, never a limit of
-  its own on top. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock, of any repository's hooks (they share the hooks' scratch directory since 0.11.2), and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
+  its own on top. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
   live stop's scratch.)
@@ -1535,9 +1540,11 @@ Stated limits, which the judge on the pull request covers:
   check` and `agent doctor --gate` also judge nothing where the hooks' scratch directory
   (`deep-diff-forge/scratch`, beside the state) would lie inside a working tree they judge (the
   project's, and for a stop the tree its directory is in), the Git directory or the common
-  directory of the project, and say so with the remedy (a stop made from a home directory that
-  is another working tree of the project, which 0.11.1 judged, is such a stop; from the
-  project's own tree the same layout is judged as before); with no state directory at all
+  directory of the project, and say so with the remedy. In 0.11.1's P5d layouts (a home
+  directory that is another working tree of the project) a stop made from the home tree is
+  refused whole: the project's own tree is not judged at that stop either (0.11.1 blocked on the
+  failing change from there); a stop made from the project's own tree is judged as before. Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it.
+  With no state directory at all
   a stop judges nothing either (0.11.1 judged the working tree without the state). Hooks for Codex are not designed.
 - **The state's schema** (from 0.11.0; the hook-state version policy):
   - Names. The files are `session-<the first 32 hex digits of the SHA-256 of the session's

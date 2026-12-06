@@ -263,8 +263,8 @@ Stated limits by row:
   the stop's scratch directory while the stop runs: in the user's state directory since 0.11.2
   (`deep-diff-forge/scratch`), under the Git common directory before. At normal exit the hook
   attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch
-  there. A later hook that allocates scratch examines up to 4,096
-  entries and attempts to remove eligible stale directories it can lock. ("One deadline for each
+  there. A later scratch allocation examines up to 4,096 entries in each applicable directory
+  and attempts to remove eligible stale scratch. ("One deadline for each
   hook" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and
   this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)
 - **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can
@@ -1060,16 +1060,19 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   (`deep-diff-forge/scratch`, mode 0700, beside the sessions' state; since 0.11.2, lane C2.4:
   under the Git common directory before, where whatever could write the Git directory could add
   a filter to the scratch repository's configuration between its `git init` and the staging,
-  and a filter the tree's `.gitattributes` names then ran: measured on 0.11.1 in 12 to 20 of 20
-  tries per hook), removed when the hook ends. It must lie outside every working tree the hook
+  and a filter the tree's `.gitattributes` names then ran: measured in 13 to 20 of 20 tries per
+  command on 0.11.1, and in 12 to 19 on the base of 0.11.2), removed when the hook ends. It must lie outside every working tree the hook
   judges (the project's, and for a stop the tree of the repository its directory is in), the Git
-  directory and the common directory, as it resolves and as it reads with `..` taken out (another
+  directory and the common directory, as it resolves, as it reads with `..` taken out and as the
+  system takes `..` out (a part before a `..` that does not exist yet is refused) (another
   tree of the repository that the hook does not judge, or a tree of another repository, may hold
   it: neither the judged tree nor the common directory leads there); a state directory set inside one, or reached
   through a link into one, makes the hook UNJUDGED and `agent check` refuse (exit 3), with the
   remedy, and no scratch is made in the repository instead
   (`a_state_directory_inside_the_repository_makes_no_scratch_there`,
-  `a_check_whose_state_directory_lies_inside_the_project_refuses`). A process of the same user
+  `a_check_whose_state_directory_lies_inside_the_project_refuses`). The containment check
+  compares resolved paths; a case-folding directory or a bind mount that names an inside
+  directory another way was not measured. A process of the same user
   can still write it (threat table, row 8), and the scratch repository still borrows the
   repository's object store through its alternates file. The repository's object store and
   configuration are only read, and no command of DDF's stages content in its index. Stated: the
@@ -1078,12 +1081,13 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   the repository's index when a tracked file's time changed and its content did not, as a
   plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
   moment, so a Git command of the user's at the same instant can fail on the lock; threat table,
-  row 6). A scratch directory a killed hook left (`tmp-r…`, mode 0700) is removed by a later
-  hook of any repository, under that directory's lock: a hook holds a lock (`flock`) on its own
+  row 6). For a scratch directory a killed hook left (`tmp-r…`, mode 0700), a later scratch
+  allocation of any repository examines up to 4,096 entries in each applicable directory and
+  attempts to remove eligible stale scratch, under that directory's lock: a hook holds a lock (`flock`) on its own
   while it works, so a live hook's is never taken, also from another repository
   (`a_check_of_another_repository_leaves_a_live_stop_s_scratch`). What a build before 0.11.2
-  left under `deep-diff-forge/` in the Git common directory is removed the same way by the next
-  hook of that repository. For scratch names created before 0.11.0: a scratch directory that a
+  left under `deep-diff-forge/` in the Git common directory is treated the same way by the next
+  scratch allocation of that repository. For scratch names created before 0.11.0: a scratch directory that a
   killed hook left (`tmp-<pid>`) is removed once `/proc` says its process is gone. Only a
   directory directly under the scratch directory is removed, never what a link of that name
   points at. Two hooks in different process-id namespaces that share one repository can take
@@ -1597,8 +1601,9 @@ says when it closed:
   same-account boundary above, and Git's own model in git-config(1), "Protected
   configuration"); the same holds for `GIT_EXEC_PATH`, where the user's Git finds its own programs,
   as `PATH` finds Git itself: it is inherited and trusted (measured in lane C2.4 of 0.11.2: set to a
-  directory of logging wrappers of every program of `git --exec-path`, no read of `review_change`
-  or of the hooks ran one, and no answer changed); and a filter there such as Git LFS defines what the repository stores:
+  directory of logging wrappers of every program of `git --exec-path`, in a repository without
+  submodules no program of it ran; with a checked-out submodule Git starts `git` from it, as it
+  would from PATH); and a filter there such as Git LFS defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
   `git add` would never record. A hostile repository can still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it

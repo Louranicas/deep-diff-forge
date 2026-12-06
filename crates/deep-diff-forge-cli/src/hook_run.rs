@@ -985,7 +985,7 @@ fn scratch_not_alone(base: &Path) -> String {
 /// `dir`, with the remedy [`inside_tree`] gives for the sessions' state.
 fn scratch_inside_words(base: &Path, what: &str, dir: &Path) -> String {
     format!(
-        "the hooks' scratch directory {} lies inside the project's {what} {}: point XDG_STATE_HOME (or HOME) outside it",
+        "the hooks' scratch directory {} lies inside the project's {what} {}. Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it",
         shown(base),
         shown(dir)
     )

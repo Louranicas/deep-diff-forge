@@ -1204,49 +1204,79 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   KI-011; limit L6d removed). It was made under the judged repository's Git common directory
   (`deep-diff-forge/tmp-r…`), where whatever could write the Git directory (an agent confined to
   its workspace) could add a filter to its configuration between its `git init` and the staging,
-  and a filter the tree's `.gitattributes` names then ran: measured on 0.11.1 and on the base with
-  a writer that watched the directory (inotify), the filter ran in 15, 15, 17, 13, 20 and 17 of 20
-  tries (a stop, `agent check` and `agent doctor --gate`, each from the main tree and from a
-  linked tree). It is `tmp-r…` in `deep-diff-forge/scratch` in the user's state directory now
-  (mode 0700, beside the sessions' state in `deep-diff-forge/hooks`, with the sessions' `.gitignore`, so that a working tree it lies in lists none of it: `the_scratch_is_no_untracked_file_of_the_tree_it_lies_in`), for every hook, `agent check`,
-  `agent doctor --gate`, `agent policy-accept` and `agent verify-branch`; the same writer ran its
-  filter in none of 20 tries of each (a writer watching the user's state directory instead, a
-  process of the same user, ran it in 7 to 9 of 10: the stated limit below). It must lie outside every working tree the hook judges (the project's, and
-  for a stop the tree of the repository its directory is in), the Git directory and the common
-  directory, as it resolves and as it reads with `..` taken out, or nothing is made and the hook refuses with words; it is never made in the
-  repository instead. A scratch directory a killed hook left is removed by a later hook of any
-  repository under that directory's lock, never a live one; what a build before 0.11.2 left under
-  the Git common directory is cleared as before, never through a link. A process of the same user
-  can still write the scratch directory (threat table, row 8), and the scratch repository still
-  borrows the judged repository's object store through its alternates file
-  (`the_hooks_scratch_repository_is_outside_the_repository`,
+  and a filter the tree's `.gitattributes` names then ran: measured with a writer that watched the
+  directory (inotify), the filter ran on 0.11.1 in 15, 15, 17, 13, 20 and 17 of 20 tries, and on
+  the base of this release in 17, 12, 18, 14, 18 and 19 of 20 (a stop, `agent check` and `agent
+  doctor --gate`, each from the main tree and from a linked tree). It is `tmp-r…` in
+  `deep-diff-forge/scratch` in the user's state directory now (mode 0700, beside the sessions'
+  state in `deep-diff-forge/hooks`, with the sessions' `.gitignore`, so that a working tree it lies
+  in lists none of it: `the_scratch_is_no_untracked_file_of_the_tree_it_lies_in`), for every hook,
+  `agent check`, `agent doctor --gate`, `agent policy-accept` and `agent verify-branch` (one
+  implementation). The same writer, watching the repository's common directory, ran its filter in
+  none of 20 tries for a stop, `agent check` and `agent doctor --gate` from the main tree and from a
+  linked tree, and for a stop and `agent check` from the project's tree in 0.11.1's P5d layout
+  HomeMain; no count is claimed for `agent policy-accept` or `agent verify-branch`, which share the
+  implementation. A writer watching the user's state directory instead, a process of the same
+  user, ran it in 7 to 9 of 10 (the stated limit below). It must lie outside every working tree
+  the hook judges (the project's, and for a stop the tree of the repository its directory is in),
+  the Git directory and the common directory, as it resolves, as it reads with `..` taken out and
+  as the system takes `..` out, or no scratch repository is made there and the hook refuses with
+  words; nothing is made in a judged tree, the Git directory or the common directory before such a
+  refusal (`a_dot_dot_after_a_link_makes_nothing_in_the_working_tree`), and it is never made in the
+  repository instead. An existing scratch directory is used only when it is the user's alone. A
+  later scratch allocation examines up to 4,096 entries in each applicable directory and attempts
+  to remove eligible stale scratch, under each directory's lock, never a live one; what a build
+  before 0.11.2 left under the Git common directory is cleared the same way, never through a link.
+  A process of the same user can still write the scratch directory (threat table, row 8), and the
+  scratch repository still borrows the judged repository's object store through its alternates
+  file (`the_hooks_scratch_repository_is_outside_the_repository`,
   `a_state_directory_inside_the_repository_makes_no_scratch_there`,
   `a_check_whose_state_directory_lies_inside_the_project_refuses`,
   `a_check_of_another_repository_leaves_a_live_stop_s_scratch`,
-  `a_scratch_left_under_the_common_directory_is_cleared_without_following_a_link`).
-- **Changed behaviour, refused where 0.11.1 answered** (lane C2.4, the security fix itself): where
-  the user's state directory (`$XDG_STATE_HOME`, else `$HOME/.local/state`) lies inside the
-  project's working tree, Git directory or common directory, or the tree a stop is in, or reaches
-  into one through a link, or cannot be made, or is not named at all (no absolute
-  `XDG_STATE_HOME` or `HOME`), 0.11.1 made its scratch in the Git common directory and judged.
-  Among them: a stop made from a home directory that is another working tree of the session's
-  project (0.11.1's P5d layouts: the home directory the main tree and the project a linked one,
-  the other way round, and a dotfiles repository whose linked tree is the project), where 0.11.1
-  kept the hooks' files out with the state directory's `.gitignore` and judged the agent's change
-  ("a project that is the home directory's own repository: point XDG_STATE_HOME outside it"); the
-  hooks of such a session run from the project's own tree are judged as before; and no
-  state directory at all, where 0.11.1's stop judged the working tree without the state (F12.d).
-  Now `agent check` with a judge judges nothing and exits 3 with "error: the check judged nothing:
-  the hooks' scratch directory … lies inside the project's working tree …: point XDG_STATE_HOME
-  (or HOME) outside it" on stderr and nothing on stdout (also with `--require-pass`, `--json` and
-  `--session`; never "there is no unit to judge", never exit 0); a stop is UNJUDGED with those
-  words ("The stop hook did not run: …"), and the advice after a tool call says once that it did
-  not run; `agent doctor --gate` fails its `chain` and `patch` links with them; `agent policy-accept`
-  exits 3 with them where it reaches its scratch (read from the code, not measured: the probe met
-  an earlier refusal); `agent verify-branch` refuses (exit 7, `branch_unverified`, the words in `unverified`). A
-  CI agent whose home directory is the workspace is the usual case: set `XDG_STATE_HOME` (or
-  `HOME`) to a directory outside the checkout. A check with no judge stages nothing and is
-  UNJUDGED for that reason, as before.
+  `a_scratch_left_under_the_common_directory_is_cleared_without_following_a_link`,
+  `a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them`,
+  `a_scratch_directory_others_can_write_is_refused`).
+- **Changed behaviour, refused where 0.11.1 answered** (lane C2.4, the security fix itself). Where
+  the hooks' scratch directory (`deep-diff-forge/scratch` in the user's state directory,
+  `$XDG_STATE_HOME`, else `$HOME/.local/state`) would lie inside the judged working tree, the Git
+  directory or the common directory (set there or reached through a link), or names a directory
+  that does not exist yet before a `..`, or cannot be made, or is not named at all (no absolute
+  `XDG_STATE_HOME` or `HOME`), or exists and is not the user's alone (another account owns it, or
+  its group or others can write it), or, for a stop made from outside the project's tree, the
+  repository's working trees cannot all be read, 0.11.1 made its scratch in the Git common
+  directory. Per operation, in the layouts of Astra's three-binary table of the lane's review
+  (the published 0.11.1, the base and this build):
+  - `agent check` with a judge: with HOME the working tree, 0.11.1 judged; now it exits 3 with the
+    reason on stderr and nothing on stdout. A check that reaches scratch allocation exits 3 on
+    allocation refusal, including with these flags. If the session or base cannot be resolved
+    first, it emits an UNJUDGED document; with no units the exit is 0 normally or 7 with
+    --require-pass. (`a_check_whose_session_cannot_be_resolved_answers_before_the_scratch`.) A
+    check with no judge stages nothing and is UNJUDGED for that reason, as before.
+  - A stop: with HOME the working tree, or the state directory under the project's `.git`, 0.11.1
+    was UNJUDGED already for its state directory, and still is. An earlier session-state refusal
+    keeps its own message. From a linked tree whose state directory lies in the common directory
+    or in its own administrative directory, and with no state directory at all, a state parent that
+    is a file or one that cannot be written, 0.11.1 blocked on a failing change; now the stop is
+    UNJUDGED with the scratch's words. In 0.11.1's P5d layouts (the home directory the main tree and
+    the project a linked one, the other way round, a dotfiles-style linked project, a linked
+    project under the main tree), a stop made from the home tree is UNJUDGED as a whole: the
+    project's own tree is not judged at that stop either, where 0.11.1 blocked on the failing change
+    from there; a stop made from the project's tree blocks as before. The remedy below is what lets
+    a stop from the home tree make its scratch (read from the code, not measured in these layouts).
+  - The advice after a tool call: Advice warns once when its own operation encounters the relevant
+    failure.
+  - `agent doctor --gate` fails its `chain` and `patch` links with the reason.
+  - `agent verify-branch` exits 7 as before, with the cause in `unverified` and no commits (on
+    ordinary input its commits carry their outcome and `unverified` is null).
+  - `agent policy-accept`: 0.11.1 accepted a bound policy with its matching digest; now it exits 3
+    with the cause on stderr and nothing on stdout, before the judge's lint.
+  For stop automation, an UNJUDGED refusal has `systemMessage` alone; the normal first policy
+  failure has `decision:"block"` and `reason`. Both exit 0. The remedy: Set XDG_STATE_HOME to a
+  writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset,
+  move HOME outside it. A CI agent whose home directory is the workspace is the usual case. (Round
+  1 of the lane's review added the `..`, the existing scratch directory and the unread working
+  trees to this list; each is a refusal where 0.11.1 answered, read from the code and held by the
+  member named in the item above, not in Astra's table.)
 - **The repository's `info/exclude` is read only as a regular file** (lane C2.4, Vesper's
   missing finding 2; limit L6b removed). The hooks copy it into their scratch repository; they
   opened it with no look first and no deadline covers that read: measured on 0.11.1 and on the
@@ -1255,14 +1285,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `info/exclude` whole, Git names the path the link resolves to). It is read now through one door
   (`deep_diff_forge_core::file::read_regular`): `lstat` first, a regular file only, opened without
   following a link at its name and without waiting on a FIFO, the file opened the one looked at, at
-  most 1 MiB; the path is `info` as Git places it with `exclude` in it by name. A FIFO there is
+  most 1 MiB; the path is `info/exclude` by name in the common directory Git names. A FIFO there is
   refused in 0.2 s now (`the_repositorys_info_exclude_is_read_only_as_a_regular_file`, in the hooks'
-  and in the patch crate's tests). A 1 GiB sparse file is refused as over 1 MiB, as before, having
+  and in the patch crate's tests). The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. A 1 GiB sparse file is refused as over 1 MiB, as before, having
   read 1 MiB and a byte.
 - **Changed behaviour, refused where 0.11.1 answered:** a symbolic link at `.git/info/exclude`
   (also one to a regular file, and one to `/dev/null`) makes the uncommitted change UNJUDGED with
   "the repository's info/exclude is not a regular file (a symbolic link, a FIFO, a socket, a device
-  or a directory)"; 0.11.1 followed it. Replace the link by the file it points at. A directory there
+  or a directory)"; 0.11.1 followed it. Create a regular info/exclude containing the wanted
+  patterns; an empty regular file serves for a link to /dev/null. A link at `.git/info` itself is
+  refused the same way, with "the repository's info directory is a symbolic link, which this hook
+  does not follow" (`a_link_at_the_info_directory_is_refused`); 0.11.1 read the `exclude` it led to.
+  A directory there
   was refused before too, with other words ("cannot read the repository's info/exclude: Is a
   directory").
 - **Six more inherited Git variables are removed from every Git call the product makes**
@@ -1313,8 +1347,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `GIT_QUARANTINE_PATH` among them (measured with a judge's own Git: the first narrows discovery,
   the second chooses the ref format of a repository it makes, the third makes its ref updates
   fail; none reads elsewhere); an operator who runs the hooks from an environment an agent can set
-  trusts those variables as `PATH` is trusted. An operator whose judge relied on one of
-  them must now give it by the judge's own configuration. Everything else of the environment
+  trusts those variables as `PATH` is trusted. The judge loses an operator's hardening with them
+  too: replace refs come back on for a judge whose operator set `GIT_NO_REPLACE_OBJECTS=1`, and
+  settings given by `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` no longer reach it; an operator
+  gives such settings by the judge's own configuration. Everything else of the environment
   (`PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a key, `GIT_CONFIG_GLOBAL`,
   `GIT_CONFIG_SYSTEM`) is passed as before
   (`the_judge_is_started_without_the_git_variables_that_widen_its_arguments`,
