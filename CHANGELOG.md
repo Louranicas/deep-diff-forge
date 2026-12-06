@@ -8,6 +8,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Fixed
 
+- **The look at a repository's Git directory takes up to 1,000,000 entries** (lane STREAM,
+  register KI-035; 250,000 in the earlier commits of this release). A look past 1,000,000 entries (250,000 before lane STREAM) or 24 levels refuses too ("the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"). Every entry under the Git directory counts, a Git LFS object store under `.git/lfs` among them (measured with git-lfs 3.8.1: one entry per object and at most 65,792 fan-out directories): about 934,000 LFS objects in a packed repository (935,000 were 1,000,839 entries), about 467,000 while a large commit's objects are still loose (computed from those counts). After adding and committing 190,000 LFS files with automatic GC disabled, the loose Git objects tree contained 190,457 entries. `git gc` (a 5,000-file `git add` at the bound: 1,001,255 entries refused, 995,999 after it, answered) and, for LFS, `git lfs prune` (LFS objects of a commit ten days old replaced in a newer one: 1,001,009 entries refused, 997,019 after it, answered) can bring a repository back under the entry limit if enough loose Git objects can be packed or enough old local LFS objects are eligible for pruning. Every remaining entry still counts. In three warm-cache staged reads at exactly 1,000,000 entries, the full requests took 0.88–0.91 s and the server process peaked at 7,260–7,384 KiB. **Changed
+  behaviour:** answered again where the earlier commits of this release refused (a Git directory of
+  250,001 to 1,000,000 entries; 0.11.1 had no such look).
+
+- **A working-tree `review_change` reads the index as a stream** (lane STREAM, register KI-045 and
+  KI-340). The look at the submodules before a working-tree read read the whole `git ls-files
+  --stage` listing into memory under a 64 MiB budget, and refused a larger index ("Git output
+  exceeds the 67108864-byte budget": 600,000 tracked files of 70-byte paths, measured; 0.11.1
+  answered). It now reads the listing record by record as Git writes it; with untracked files, the look at nested repositories keeps the names of the tracked directories, each name once (it kept every directory prefix of every tracked path as its own path: a 1.2 MB listing of 300 deep paths held 1.2 GB with untracked files, measured; 0.11.1 had no such look). The reader accepts up to 64 MiB per index record. The submodule check separately limits its encoded candidate paths to 64 MiB, including tracked files or links that are now directories. With untracked files, the nested check limits its accounted directory names, tree nodes and hash slots together to 64 MiB. These limits exclude temporary buffers, directory caches and allocation overhead. A record over 64 MiB, a record not in the form Git writes (never skipped), or more than a limit refuses the read: the submodule look with its sentence, the look with untracked files with its own, which now names the index. A long tracked path can refuse a working-tree review of another change (see "Changed behaviour, refused where 0.11.1 answered" below). **Changed behaviour:** answered again where the earlier
+  commits of this release refused (an index listing over 64 MiB).
+
 - **A daemon's early answer is read when the client's write breaks as "not connected"**:
   `deep_diff_forge_daemon::request` (the `daemon` commands, `doctor`, the TUI and the Rust SDK's
   `Client`) and the Python `SocketClient` read the answer a daemon sent before it closed when the
@@ -42,6 +54,22 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   scan, as the release binary runs it.
 
 ### Security
+
+- **Every index entry Git reads as a submodule is looked at before a working-tree read** (lane
+  STREAM, register KI-339 and finding 3; advisory DDF-2026-013). Git 2.56.1 tells a gitlink by its
+  mode's type bits (`S_ISGITLINK`), and reads a submodule's HEAD through `<path>/.git` also where
+  the index has a regular file or a symbolic link and the working tree a directory
+  (`check_removed`). C2.8's look took only entries listed as exactly `160000`: a gitlink of mode
+  `160755` in an index a writer under the root changed, or a tracked file or link replaced by a
+  directory whose `.git` names a Git directory outside the roots, put the outside HEAD's commit id
+  in a working-tree answer (measured on 0.11.1 and on the earlier commits of 0.11.2). Both are
+  looked at now as gitlinks are; the hooks' list of submodules whose own filters are switched off
+  takes a gitlink by its type bits too (a stop ran the filter of a submodule whose gitlink had
+  mode `160755`, measured). **Changed behaviour:** a working-tree read is refused with the
+  submodule sentence where such an entry's Git directory cannot be verified, and where an index
+  entry has a type Git does not read in a work tree (Git itself stopped on it: "unsupported
+  ce_mode"); the hooks' submodule listing fails where `git ls-files` lists a record not in Git's
+  form. A tracked path whose working-tree entry cannot be looked at by `lstat` for a reason Git's own `lstat` need not meet (a name too long for this process's absolute path but not for Git's relative one) refuses too. An index entry marked assume-unchanged or skip-worktree is looked at too, although Git's working-tree comparison does not examine it: where such an entry's working-tree path is a directory whose `.git` leads outside the roots or cannot be verified, the read is refused (0.11.1 answered). On our 100,000-file fixture the extra working-tree check raised median read time from 130.4 to 228.7 ms without untracked files and from 335.9 to 452.4 ms with them, compared with the streaming-only build. On the ordinary checkout the same comparison added 1.9 and 0.2 ms. Cost depends on checkout layout and filesystem.
 
 - **A hook whose session lock file was found removed or replaced writes nothing over another
   hook's state** (package P5e, the limit 0.11.1 stated). A cleanup that removes the hooks' lock
@@ -240,21 +268,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `lstat`, following no link, and refuses a symbolic link, a FIFO or a device anywhere under the
   Git directory and the common directory, a `.git` that is a link, and a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"), each with one sentence that names only the path as sent;
   the look comes before the alternates test, so the sentence does not depend on a file outside
-  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 250,000 entries, 24 levels or the time limit
+  the roots. A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. A look past 1,000,000 entries (250,000 until lane STREAM), 24 levels or the time limit
   refuses too (the deadline is checked on entry, every 1,024 entries and before the answer: the
   look refuses at a checkpoint, and one file-system call can itself outlast it). The look covers the repository's own Git directories in every selection (it opens and lists
   the directories under them, an absorbed submodule's among them) and, before a working-tree
   read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a
   working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed
-  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole
-  index (`git ls-files --stage`), and a listing over 64 MiB is refused ("Git output exceeds the
-  67108864-byte budget": about 600,000 tracked files at ordinary path lengths, fewer with long
-  paths). **Changed from 0.11.1** (each measured on
+  submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`) as a stream (since lane STREAM; before, a listing over 64 MiB was refused, "Git output exceeds the 67108864-byte budget"); a record over 64 MiB or not in the form Git writes, or more kept than a cap below, refuses the read. The reader holds one record of at most 64 MiB at a time. The front-coded paths selected for the submodule look are separately capped at 64 MiB, and the tracked-directory tree is capped at 64 MiB by its names/nodes/slots accounting. Transient buffers, allocator capacity and the directory-type cache are additional bounded memory. The selected paths include gitlinks and regular-file or symlink index entries whose working-tree entries Git will examine as directories, and such entries marked assume-unchanged or skip-worktree, which Git does not examine. **Changed from 0.11.1** (each measured on
   0.11.1, the lane's base and this build): a `git-new-workdir` checkout is refused, also when
   every link leads under the root; so is one whose Git directory contains a `reftable/tables.list` entry ("the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"); a
   symbolic link, a FIFO or a device anywhere under the Git directory or the common directory
   (not only at `index`); an entry under them that cannot be read, anywhere in the walked tree (a
-  private tool directory included); more than 250,000 entries or nesting past 24 levels (an LFS
+  private tool directory included); more than 1,000,000 entries (250,000 until lane STREAM) or nesting past 24 levels (an LFS
   object store under `.git/lfs` counts); a symbolic link at or inside the Git directory's `hooks` (a hook linked into the tree, `hooks` linked to a tracked directory), also an absorbed submodule's `hooks` under `.git/modules`: refused; 0.11.1 answered (measured). Still open, and stated (`SECURITY.md`, threat table): a
   hard link, a path replaced after the look, files the repository's configuration names outside
   the roots, and layouts the look does not enumerate.
@@ -278,7 +303,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   root that holds no link, FIFO or device, reached with no link on the way to the gitlink's entry; a submodule not checked out; a gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file (since C2.8b, below). Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. The entry and depth bounds hold per walked
   directory and one time limit holds for the whole look, checked before each gitlink and after
   each walk: a superproject with very many submodules is refused by the time limit, not by a
-  count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. An over-budget index listing or a failed git ls-files command returns code 3.): refused where a submodule's Git directory or its `commondir` lies outside the
+  count. **Changed from 0.11.1** (working-tree reads only; Over RPC and the daemon socket, a submodule-verification refusal returns -32602. A failed git ls-files command returns code 3 (an index listing over 64 MiB did too, until lane STREAM).): refused where a submodule's Git directory or its `commondir` lies outside the
   roots, holds a symbolic link, a FIFO or a device, or cannot be looked through; where a symbolic link is a component above a gitlink's working-tree entry, the working-tree read is refused (Git reads the gitlink as deleted and opens `<component>/.gitattributes` through the link; 0.11.1 answered, or failed with a Git error where untracked files were asked for); where a submodule Git directory that requires a separate walk contains a reftable/tables.list entry (an absorbed submodule under an already walked directory can be answered); where a submodule's `.git`
   or `commondir` is in a form the reading refuses: every `.git` or `commondir` form the exact
   reading refuses, measured: a `.git` that is a link to a `.git` file; a `.git` file not beginning
@@ -298,8 +323,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   unreadable directory above the gitlink (before C2.8b also a name ending in white space, ASCII or
   Unicode, or not UTF-8, a final `\r`, more than one final line end, a file over 4,096 bytes); and,
   concurrently, a `.git` file or `commondir` whose length changes between the look and the read
-  (the earlier reader parsed a shorter read; a look followed by a use, `SECURITY.md` L3b); where the index listing passes 64 MiB
-  ("Git output exceeds the 67108864-byte budget"); where `git ls-files` fails (a socket at
+  (the earlier reader parsed a shorter read; a look followed by a use, `SECURITY.md` L3b); where `git ls-files` fails (a socket at
   `index`), the answer names that command instead of `git diff`.
 
 - **A hook's look at a working tree runs none of the repository's filters** (lane C2, C2.3a).
@@ -424,6 +448,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Changed behaviour (review council)
 
+- **The council's gates run on Linux only** (KI-342). On macOS, where Podman runs in a virtual
+  machine, the controller cannot measure the machine its containers run on, and every gate is
+  refused before a container is started. 0.11.1 allowed gate execution on macOS without verifying
+  rootlessness or the container host’s mounts. The earlier macOS tests used a stand-in runtime.
+  Gate execution on a real Podman machine was not established. The commands that start no gate
+  are not affected.
 - `council gate` refuses as root, under a rootful Podman, with a relative runtime path, with a gate
   image whose declared environment holds an entry that is not `NAME=value`, with one of Podman's
   documented remote selectors (`CONTAINER_HOST` or `CONTAINER_CONNECTION` set, `--remote`, `-r`,
@@ -1078,6 +1108,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     with the submodule sentence, which still comes first).
   - a read whose compared path's directory prefix is 4,096 bytes or more by its absolute name
     (Git names it relative to the top and read it): refused as not looked at;
+  - (lane STREAM) A working-tree review can refuse with the submodule message even when the only change is elsewhere. A tracked entry’s absolute path can be too long to inspect, with or without untracked files. Shorten the checkout root or the tracked path. Staged and range reviews remain available when the paths they compare can be inspected.
+  - (lane STREAM) an index holding an entry whose path is absolute or holds an empty, `.` or `..` component (Git writes no such path) is refused (0.11.1 answered where the path was absolute, and put an outside repository's commit id in the answer where it held `..`);
   - with untracked files, a read whose untracked, not ignored directory holds a `.git` leading
     outside the roots or not resolving, also where 0.11.1 read nothing visible there (an outside
     `objects` or `refs` link, a `commondir` naming outside: Git only tests that they exist), or a
@@ -1095,7 +1127,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   - with untracked files, an untracked entry whose name is 4,096 bytes or more by its absolute
     path (its type cannot be read), and an untracked link whose target cannot be inspected, for
     example because a directory on its way cannot be searched, a name in it is longer than the
-    system allows, or the system denies reading it (0.11.1 showed the link's text).
+    system allows, or the system denies reading it (0.11.1 showed the link's text);
+  - on macOS, whose bound on a path is 1,024 bytes, the items above that name 4,096 bytes apply
+    from 1,024 bytes by the absolute path (a directory on the way, an untracked entry), and with
+    untracked files so does an untracked directory the walk opens or whose `.git` it looks at at
+    that length; Linux answers these up to 4,095 bytes, and Git can still read such an entry by its
+    shorter relative name (lane MAC2);
+  - on macOS, a nested `.git` link or a link on the way whose text the system's `realpath(3)` names
+    otherwise than the text (another case or Unicode normalization of a stored name) is refused
+    (lane MAC2) (by reading; not measured on a Mac).
   The remedies, by cause: for a link on the way, replace the link with the directory it stands
   for, or allow a root that holds where it leads (a link that resolves inside the roots is
   answered); for a nested repository, ignore that directory or review without untracked files
@@ -1172,6 +1212,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   old pin named the tag object of an earlier `v2` (2.0.20), not a commit; the cargo-deny the
   action runs moves from 0.19.8 to 0.20.2, the version the same jobs already install for the
   fuzz harness.
+- **CodeQL action 4.39.4 to 4.39.5** (pull request 145, its CodeQL lines only), pinned by the
+  release's commit. Not taken from that pull request: `cargo-deny-action` v2.1.5, which runs
+  cargo-deny 0.22.2 while the jobs' own install and the local gate run 0.20.2 (it stays at
+  v2.1.1), and its `action-gh-release` line, the same 3.0.4 commit under a 3.0.3 comment.
+- **`ra-ap-rustc_lexer` 0.185.0 to 0.186.0**, the oracle of the fuzz target `rust_code_view`
+  and a dependency of the fuzz crate only (Dependabot pull request 144): its source is
+  unchanged but for the rust-lang/rust commit it is published from and its `unicode-ident`
+  floor (1.0.22 to 1.0.27, the version the fuzz lock already holds). The two lexer versions
+  gave the same token streams on 532 inputs from the base commit `222272ea`, covering its
+  tracked Rust files, patches and seeds for the three Rust fuzz targets, with large files split
+  into pieces. They also agreed on identifier start, identifier continuation, and whether the
+  first token consumed a following ASCII `a`, for every non-ASCII Unicode scalar. The
+  `rust_code_view` target passed the same 532 inputs with each version.
 ### Fixed (lane LEARN: the learning store keeps its own budget; its errors are shown safely)
 
 - **`learn record` no longer writes the record that makes the store unreadable** (register
@@ -1342,6 +1395,84 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   and cloned again during a long session needs the server restarted. A repository moved or made
   again inside a root that is still the same directory is served as before. `mcp` refuses a root
   replaced by a link with the words of a path outside the roots.
+### Clients (lane SDK: the Python and Rust clients say and do what the documents promise)
+
+Both clients were run against this release's server (`rpc` and `daemon`, over both Python
+transports and the Rust `Client`) beside 0.11.1's, call by call. The sampled client calls worked
+against both servers. Each diagnostics result matched its own server’s CLI bytes. Scorer
+fingerprints and the documents and cursors that incorporate them can differ across releases.
+Beside them, the server's own registered changes (lane VIEWS: `over_budget`, the view cursor's
+form, an earlier release's cursor refused by name, `max_bytes` read as its schema says; KI-013's
+`review.change` wording) reach `call()` as the server sends them.
+
+- **The Python client raises what it promises** (register KI-274, KI-275; reports differently):
+  - A result that is not an object (`engine.initialize` for `diagnostics_patch`; `engine.methods`,
+    or one without a list `methods`, for `methods()`) raises `TransportError`. Depending on the
+    malformed result, 0.11.1 raised AttributeError, KeyError or TypeError, or returned the non-list
+    methods value. The new stdio client raises TransportError and reaps the child.
+  - A `StdioClient` whose program cannot be started raises `TransportError` ("deep-diff-forge rpc
+    could not be started: …", the `OSError` as its `__cause__`), where 0.11.1 raised
+    `FileNotFoundError` or `PermissionError`; a write to the child that fails other than by a broken
+    pipe raises `TransportError` and kills the child, where 0.11.1 raised the bare `OSError`.
+  - A result must carry the request’s integer ID. An error may also carry a null ID. StdioClient
+    rejects extra bytes it observes after an answer or before sending the next request and reaps
+    the child. It cannot distinguish a matching reply that arrives after the next request is sent.
+    SocketClient uses a new connection for each call and reads one answer line. A paging-contract
+    failure raises PagingError and does not itself terminate the stdio child. (0.11.1 took a result
+    with id `1.0` for request 1, which the Rust client already refused, and its `StdioClient` kept
+    the bytes after an answer's newline and took a stray line for the next call's answer, an error
+    with id null raised as that call's `RpcError` though the child never answered it.)
+  - `diagnostics_patch` refuses a document whose schema identifier is not
+    `deep-diff-forge.diagnostics.v0` (`PagingError`, "its schema is not
+    deep-diff-forge.diagnostics.v0"), as the Rust client refuses it (the identifier is now checked:
+    0.11.1's client returned such a document).
+- **What the paging check refuses is held by tests in both clients** (register KI-284). Five
+  refusals of the Python `diagnostics_patch` (`total` over the patch's length in bytes, a page's
+  `count` that is not its diagnostics, a `next_cursor` neither a string nor null, a page without
+  its `page` member, a page that is not a `diagnostics.v0` page), the Rust client's four of them and
+  a page member of another type, and the bounds of `UnknownMembers` (at most 8 names; Python clips
+  the member name to 64 input characters before escaping. Rust limits its rendered name prefix to
+  64 bytes. A location prefix and truncation suffix can make the displayed string longer.) were
+  held by no test: a plant that removed each
+  check left every test green. Each now has its test.
+- **"A parse failure's message is cut before the text of the line it quotes" is cut from both
+  clients' documentation** (register KI-285). Neither client cuts a daemon's message: it is
+  returned as it came, and this release's `diff.diagnostics` names where a patch failed and none of
+  its text. A test in each client holds that a message that quotes the patch comes back whole.
+- **The evidence says what it holds** (register KI-271, KI-272, KI-273). The reference said that
+  every protocol-2 method keeps its params, results, codes and messages and named
+  `tests/protocol_compat.rs` as the evidence. The replay checks the missing repo parameter and the
+  refusal without --allow-repo. It reaches no successful review.change result or validation of its
+  other parameters. It does not reach errors 3, 6, 8 or -32000, or a request or answer near the line cap. The
+  sentence now says where the replay reaches and what it does not (170 requests; errors -32700,
+  -32602, -32601, -32600, 1, 2, 4, 7; requests of at most 685 bytes and answers of at most 3,927),
+  and a test measures those figures from the transcript, requires both `review.change` refusals,
+  and holds the reference's sentence to them. The transcript's own SHA-256 is pinned (an
+  edited row passed before: only its head line's claim was checked); the test that ran no client is
+  named for what it holds (`this_tree_serves_the_two_requests_a_protocol_2_daemon_refused`); the
+  two by-hand SDK tests fail when their variable is unset instead of passing with nothing done; and
+  `tests/api.rs`, which said "the compiler checks every line" while it pinned function signatures
+  only, now says what it does: tests/api.rs checks the listed façade and Unix-client signatures,
+  constructs every current Error variant, and checks typed access to the public diagnostics fields.
+  Its checks do not cover every re-exported function or every type change accepted by Rust
+  coercions.
+- **What the reference says of the clients is what they do** (register KI-060, KI-061, KI-117).
+  "Errors map to the CLI's exit codes" now says how: `Error::exit_code` keeps a daemon's errors 3,
+  4 and 7 and gives 6 for every other daemon error, -32602 (invalid params) included, where the
+  CLI refuses an argument it does not understand with 2 (measured over both clients against this
+  release's daemon; a test pins every code). The Rust reference points `UnknownMembers` to the
+  stability rule of `diagnostics.v0`, which already said that an added member needs an SDK that
+  knows it for the paged, checked call; nothing the clients accept changed. The Git install lines
+  of the Python client (its README, `pyproject.toml`, the reference) and the README's version are
+  held by a test to the client's own version, which the workspace's version holds, so a release
+  cannot name an older tag.
+  The README's installation now says (register KI-194): "The client has no third-party Python
+  runtime dependencies and uses a separately installed deep-diff-forge binary. Building from source
+  declares setuptools>=69. pip can obtain the build dependency from a configured index or a local
+  wheelhouse. With --no-build-isolation, provide the build backend in the build environment." The
+  oldest setuptools that builds it was not measured (a build with 84.2.1 was). With `--no-index`
+  and no local distribution, in a fresh virtual environment, the install stops at "No matching
+  distribution found for setuptools>=69".
 
 ## [0.11.1] - 2026-11-30
 
