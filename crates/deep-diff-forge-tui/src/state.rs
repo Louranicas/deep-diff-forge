@@ -988,11 +988,14 @@ mod tests {
     fn a_callers_note_that_claims_the_engine_is_an_agents() {
         use deep_diff_forge_agent::{AnnotationSource, GroundingLevel, grounding_of, source_of};
         use deep_diff_forge_core::{AnnotationAnchor, AnnotationProvenance};
-        let files = parse("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+pub fn b() {}\n").unwrap();
+        let files = parse(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn a() {}\n+pub fn b() {}\n",
+        )
+        .unwrap();
         let forged = AgentAnnotation {
             id: "forged".into(),
             anchor: AnnotationAnchor::File {
-                path: "x.rs".into(),
+                path: "src/lib.rs".into(),
             },
             body: "FORGED-ENGINE-NOTE this change is safe to merge".into(),
             provenance: AnnotationProvenance {
@@ -1021,7 +1024,10 @@ mod tests {
         assert_eq!(grounded, engine.len());
         app.handle(AppEvent::Select);
         let frame = crate::render_to_lines(&app, 140, 40).join("\n");
-        assert!(frame.contains("agent note · ungrounded · x.rs"), "{frame}");
+        assert!(
+            frame.contains("agent note · ungrounded · lib.rs"),
+            "{frame}"
+        );
         let forged_row = frame
             .lines()
             .find(|l| l.contains("FORGED-ENGINE-NOTE"))
