@@ -1223,6 +1223,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   or a directory)"; 0.11.1 followed it. Replace the link by the file it points at. A directory there
   was refused before too, with other words ("cannot read the repository's info/exclude: Is a
   directory").
+- **Three more inherited Git variables are removed from every Git call the product makes**
+  (lane C2.4, register KI-019): `GIT_SHALLOW_FILE`, `GIT_REPLACE_REF_BASE` and
+  `GIT_IMPLICIT_WORK_TREE`, which Git itself clears for a Git process it starts in another
+  repository (`local_repo_env`, Git 2.56.1). Measured on the base `d4b4de4a` over `mcp` (0.11.1 not
+  measured): a
+  shallow file outside the allowed root naming `HEAD` made a range read answer "`HEAD~1` does not
+  name a commit", and a FIFO there was opened by every read; the other two changed no answer
+  (replace refs are off; the acquisition names its Git directory and top level)
+  (`the_variables_git_clears_for_another_repository_never_reach_review_changes_git`). Every other
+  `GIT_*` variable of Git's `environment.h` is either removed, set, trusted by decision (the
+  command-scope configuration) or, by reading, harmless, except `GIT_EXEC_PATH`,
+  `GIT_ATTR_SOURCE` and the four pathspec-magic variables (`GIT_LITERAL_PATHSPECS`,
+  `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS`), which the server's and the
+  hooks' Git still inherit (not measured; recorded for a later package). **Changed behaviour:** an
+  operator who set one of the three for DDF's Git no longer has it applied.
 ### Dependencies
 
 - **`nix` 0.31.3 to 0.32.0** (Dependabot pull request 125, with the fuzz harness's
