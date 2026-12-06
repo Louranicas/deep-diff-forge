@@ -164,6 +164,18 @@ fn hook_in(
     input: &Value,
     shape: impl FnOnce(&mut Command),
 ) -> (i32, String, String) {
+    hook_in_seen(event, extra, input, shape, |_| {})
+}
+
+/// [`hook_in`] that gives `seen` the hook's process id once it is started (a test that must end
+/// a hook it started, by its exact pid: [`two_first_stops`]).
+fn hook_in_seen(
+    event: &str,
+    extra: &[&str],
+    input: &Value,
+    shape: impl FnOnce(&mut Command),
+    seen: impl FnOnce(u32),
+) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
     command
         .envs(ISOLATE)
@@ -196,6 +208,7 @@ fn hook_in(
         (dir, above)
     });
     let mut child = command.spawn().unwrap();
+    seen(child.id());
     child
         .stdin
         .take()
@@ -2498,10 +2511,17 @@ fn start(root: &Path, session: &str) -> String {
 
 /// What a stop of `session` decides when the session's directory is `cwd`.
 fn stop_from(cwd: &Path, session: &str, judge: &Path) -> Value {
-    let (code, stdout, stderr) = hook(
+    stop_from_seen(cwd, session, judge, |_| {})
+}
+
+/// [`stop_from`] that gives `seen` the stop's process id once it is started ([`hook_in_seen`]).
+fn stop_from_seen(cwd: &Path, session: &str, judge: &Path, seen: impl FnOnce(u32)) -> Value {
+    let (code, stdout, stderr) = hook_in_seen(
         "stop",
         &["--judge", judge.to_str().unwrap()],
         &input("Stop", cwd, session, false),
+        |_| {},
+        seen,
     );
     assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
     if stdout.is_empty() {
@@ -13636,8 +13656,12 @@ fn a_stashed_change_blocks_as_a_commit_and_again_when_it_is_back() {
 /// after the first had ended and rightly took it (review of P5c round 3, M1). Then the first
 /// run waited until one of the stops had ended, which held it also for all of the other stop's
 /// own judging: where that took more than the 30 s one run of the judge has, the held run was
-/// stopped and its stop was UNJUDGED (KI-348, macOS, run 47627629380). The wait also ends when
-/// a stop has ended, so a stop that never runs the judge does not hold the other's run.
+/// stopped and its stop was UNJUDGED (KI-348, macOS, run 47627629380). When a stop has ended,
+/// `judge.hold` is removed and then `judge.held`, so a run that comes to the hold after that is
+/// not held, and a stop that never runs the judge does not hold the other's run. Every wait is
+/// bounded by one deadline ([`TWO_STOPS_LIMIT`]): a stop's thread that ends without its answer,
+/// or a stop past the deadline, fails the test with the answers it has, the judge's new runs
+/// and the markers, after the stops still running are ended and reaped by their exact pids.
 fn two_first_stops(
     scratch: &Scratch,
     root: &Path,
@@ -13645,37 +13669,103 @@ fn two_first_stops(
     session: &str,
     home: impl Fn() + Sync,
 ) -> Vec<Value> {
-    let (log, held) = (scratch.join("judge.log"), scratch.join("judge.held"));
+    let (log, hold_marker, held) = (
+        scratch.join("judge.log"),
+        scratch.join("judge.hold"),
+        scratch.join("judge.held"),
+    );
     // (the runs of the judge before these two stops: a test may have made stops before)
     let before = runs(&log);
-    std::fs::write(scratch.join("judge.hold"), "").unwrap();
+    std::fs::write(&hold_marker, "").unwrap();
+    let deadline = std::time::Instant::now() + TWO_STOPS_LIMIT;
+    // the stops' process ids while they run (a thread takes its own out once its stop has
+    // ended and been waited for)
+    let running = std::sync::Mutex::new(Vec::<u32>::new());
     let both = std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel();
         for _ in 0..2 {
-            let (done, home) = (done.clone(), &home);
+            let (done, home, running) = (done.clone(), &home, &running);
             scope.spawn(move || {
                 home();
-                done.send(stop_from(root, session, script)).unwrap();
+                // taken out when the thread leaves this block, also by a panic: the stop's
+                // process has then been waited for
+                let mine = Running(running, std::cell::Cell::new(None));
+                let said = stop_from_seen(root, session, script, |id| {
+                    mine.1.set(Some(id));
+                    running
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(id);
+                });
+                drop(mine);
+                done.send(said).unwrap();
             });
         }
-        // `judge.held` is made after the holding run's line in the log, so with it there a
-        // second new line is the other run's
-        let first = loop {
-            if held.exists() && runs(&log) >= before + 2 {
+        // (only the threads hold a sender now: a thread that ends without its answer is seen)
+        drop(done);
+        let mut said = Vec::new();
+        while said.len() < 2 {
+            // `judge.held` is made after the holding run's line in the log, so with it there a
+            // second new line is the other run's
+            if said.is_empty() && held.exists() && runs(&log) >= before + 2 {
                 let _ = std::fs::remove_file(&held);
             }
             match ended.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok(said) => break said,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(gone) => panic!("a stop's thread ended without its answer: {gone}"),
+                Ok(one) => {
+                    if said.is_empty() {
+                        let _ = std::fs::remove_file(&hold_marker);
+                        let _ = std::fs::remove_file(&held);
+                    }
+                    said.push(one);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if std::time::Instant::now() < deadline => {}
+                Err(failure) => {
+                    let markers = (hold_marker.exists(), held.exists());
+                    let _ = std::fs::remove_file(&hold_marker);
+                    let _ = std::fs::remove_file(&held);
+                    let ended_here: Vec<u32> = running
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    for pid in &ended_here {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &pid.to_string()])
+                            .status();
+                    }
+                    panic!(
+                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}, stops still running ended by pid: {ended_here:?}",
+                        TWO_STOPS_LIMIT.as_secs(),
+                        said.len(),
+                        runs(&log) - before
+                    );
+                }
             }
-        };
-        let _ = std::fs::remove_file(&held);
-        vec![first, ended.recv().unwrap()]
+        }
+        said
     });
-    let _ = std::fs::remove_file(scratch.join("judge.hold"));
+    let _ = std::fs::remove_file(&hold_marker);
     both
 }
+
+/// A stop's process id in [`two_first_stops`]'s list while its thread waits for it; taken out
+/// when the thread leaves, also by a panic.
+struct Running<'a>(&'a std::sync::Mutex<Vec<u32>>, std::cell::Cell<Option<u32>>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.1.get() {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|pid| *pid != id);
+        }
+    }
+}
+
+/// How long [`two_first_stops`] waits for both stops: each has 45 s, and the held judge run at
+/// most the 30 s of one run; past this a stop is taken to hang.
+const TWO_STOPS_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Review V4 round 15, VD4R15-M-3. Two stops that were both their session's first hook took
 /// no lock, because there was no state yet: both judged, both blocked for the same failure,
