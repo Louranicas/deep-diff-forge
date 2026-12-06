@@ -351,7 +351,7 @@ moved from this page. The release archive ships this README alone: read them in 
 
 ## Project status
 
-- **Release 0.11.2** (2026-12-07). The owner's release run signs the tag; the steps that follow it publish the release on GitLab, Gitea and Forgejo, mirror the GitLab release page on GitHub and publish the crates on crates.io (0.9.0's since
+- **Release 0.11.2** (2026-12-07). The owner's release run signs and pushes the tag to GitLab, Gitea and Forgejo. Subsequent steps attach the release files on GitLab, mirror the release page on GitHub and publish the crates on crates.io (0.9.0's since
   2026-11-23). From 0.8.4 a release is built only for `x86_64-unknown-linux-gnu`
   ([supported platforms](#supported-platforms)). With forge-warden as the judge, upgrade in the
   [cutover order](docs/release-notes/0.11.0.md#cutover-with-forge-warden).

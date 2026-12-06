@@ -2178,9 +2178,8 @@ branch as `a3e8aa42` (its landing record `ENV2.md`): its integration gate `gate-
 Claude reviewer GO, Astra NO-GO (four wordings), one fix round of words and members, then three GO on
 `f88858ea`.
 
-**Plants.** Twenty-five of the thirty-two landing records name the plants their lane ran (a
-property removed from the product code, each test that holds it seen red by its own message); the
-counts are in the records. The orchestrator did not rerun the lanes' plants and tables (C2.10;
+**Plants.** Twenty-five of the thirty-two landing records mention mutation checks ('plants'). Some
+give individual checks and outcomes, while others give a lane total or a per-row result. The orchestrator did not rerun the lanes' plants and tables (C2.10;
 CN, 32 plants; DS, 17; ESC, 18; TUI, 45; QA2d), as the records say.
 
 **The tree review, pass 1** (on `3f894857`, 2026-12-06): the reference documents (a fresh Claude

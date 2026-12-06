@@ -26,7 +26,7 @@ Release and publication:
 - **0.11.2** (2026-12-07) is a security release covering the fixes in [DDF-2026-013](advisories/DDF-2026-013.md).
   See the [release notes](release-notes/0.11.2.md) for repository reads, the hooks' scratch and
   environment, server roots, unread files at the gate and the council's sandbox. The owner's release
-  run signs tag `v0.11.2`; its publication follows that run.
+  run signs and verifies tag `v0.11.2` and pushes it to GitLab, Gitea and Forgejo.
 - **0.11.1 is released** (the signed tag `v0.11.1`, 2026-11-30): two policies a stop and
   `agent policy-accept`, the fix of [DDF-2026-012](advisories/DDF-2026-012.md); the session's lock wherever
   its state is kept; the state directory that ignores itself; messages under long paths; the
