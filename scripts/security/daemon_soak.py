@@ -41,6 +41,9 @@ HEALTH = b'{"jsonrpc":"2.0","id":7,"method":"daemon.health"}'
 CONTROL_CONNECTIONS = 2
 RESOURCE_EXHAUSTED = 8
 WORK = b'{"jsonrpc":"2.0","id":8,"method":"diff.plan","params":{"patch":""}}'
+# A method there is none of: a data slot answers it with its error and stays open; a control slot
+# refuses it as busy and closes.
+NO_METHOD = b'{"jsonrpc":"2.0","id":9,"method":"daemon.nonesuch"}'
 BIN = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", str(REPO / "target"))) / "debug" / "deep-diff-forge"
 
 
@@ -129,22 +132,53 @@ def oversize_probe(socket_path: pathlib.Path) -> dict[str, Any]:
     return {"kind": "oversize", "at_cap": "served", "over_cap": message}
 
 
+def open_at(socks: list[socket.socket], at: float) -> bool:
+    """Whether the daemon has closed none of `socks` (which send nothing) by `at` (a monotonic
+    time): waits until then and reads each without blocking. An end of stream stays readable, so
+    a connection closed before `at` is seen as closed."""
+    time.sleep(max(0.0, at - time.monotonic()))
+    for sock in socks:
+        sock.setblocking(False)
+        try:
+            if sock.recv(1) == b"":
+                return False
+            raise RuntimeError("the daemon wrote to a connection that sent nothing")
+        except BlockingIOError:
+            continue
+        except ConnectionResetError:
+            return False
+    return True
+
+
 def flood_probe(socket_path: pathlib.Path) -> dict[str, Any]:
     """With every data slot held, a control slot still answers health and refuses work as busy
     (DDF-HUNT-DAEMON-7); with the control slots held too, a connection is closed unanswered; the
     slots free when the holders leave."""
     holders = []
     try:
-        for _ in range(MAX_CONNECTIONS):
+        # Each holder proves it holds a data slot: a control slot answers health too (and closes
+        # after it), so a holder sends a line a control slot refuses as busy and a data slot
+        # answers with its error, staying open. A connection the daemon is still letting go of
+        # (an earlier probe's: its worker ends when it reads the end of the stream) can hold a
+        # data slot when a holder comes; that holder is refused busy and comes again. Before, a
+        # holder answered on a control slot counted as one on a data slot, a data slot came free,
+        # and the work below was answered there under a second build's load (KI-324).
+        deadline = time.monotonic() + 30
+        while len(holders) < MAX_CONNECTIONS:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(5)
             sock.connect(str(socket_path))
+            sock.sendall(NO_METHOD + b"\n")
+            answer = read_line(sock)
+            if b"connection limit" in answer:
+                sock.close()
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"a data slot was not given back in 30 s: holder {len(holders) + 1} was refused busy")
+                time.sleep(0.01)
+                continue
             holders.append(sock)
-        # Each holder proves its worker is running, so all data slots are taken.
-        for sock in holders:
-            sock.sendall(HEALTH + b"\n")
-            if b'"ok"' not in read_line(sock):
-                raise RuntimeError("a connection under the limit was not served")
+            if b"method not found" not in answer:
+                raise RuntimeError(f"a connection under the limit was not served: {answer[:200]!r}")
         control = answer_or_closed(socket_path, HEALTH + b"\n")
         if b'"ok"' not in control:
             raise RuntimeError(f"health was not answered on a control slot at the limit: {control[:200]!r}")
@@ -152,17 +186,33 @@ def flood_probe(socket_path: pathlib.Path) -> dict[str, Any]:
         refused = json.loads(work).get("error", {}) if work else {}
         if refused.get("code") != RESOURCE_EXHAUSTED or "connection limit" not in refused.get("message", ""):
             raise RuntimeError(f"work on a control slot was not refused as busy: {work[:200]!r}")
-        # Silent connections take both control slots; the next is closed unanswered.
-        for _ in range(CONTROL_CONNECTIONS):
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(5)
-            sock.connect(str(socket_path))
-            holders.append(sock)
-        extra = answer_or_closed(socket_path, HEALTH + b"\n")
-        if extra:
-            raise RuntimeError(
-                f"connection {MAX_CONNECTIONS + CONTROL_CONNECTIONS + 1} was served past every slot: {extra[:200]!r}"
-            )
+        # Silent connections take both control slots (each for 5 s from its admission); the next
+        # is closed unanswered. One that comes while the health or the work above still holds its
+        # control slot (its worker gives it back after its answer) is given no slot and closed
+        # unanswered at once; the next then finds a control slot free, which says nothing of a
+        # daemon past every slot, and the silent ones are made again. Silent ones that held both
+        # slots are open still, 4 s after they were made.
+        for attempt in range(10):
+            made = time.monotonic()
+            silent = []
+            for _ in range(CONTROL_CONNECTIONS):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(5)
+                sock.connect(str(socket_path))
+                silent.append(sock)
+            holders.extend(silent)
+            extra = answer_or_closed(socket_path, HEALTH + b"\n")
+            if not extra:
+                break
+            check = made + 4
+            if time.monotonic() < check and open_at(silent, check):
+                raise RuntimeError(
+                    f"connection {MAX_CONNECTIONS + CONTROL_CONNECTIONS + 1} was served past every slot: {extra[:200]!r}"
+                )
+            for sock in silent:
+                sock.close()
+        else:
+            raise RuntimeError("ten pairs of silent connections did not both hold a control slot until the next was answered")
     finally:
         for sock in holders:
             sock.close()
