@@ -427,21 +427,27 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   (`GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS`, `GIT_LITERAL_PATHSPECS`,
   `GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE`, `GIT_REFERENCE_BACKEND`, `GIT_QUARANTINE_PATH` beside
   the ones named).
-  Every other variable is left in the judge command's environment if that command is reached. Those
-  variables also reach the hook's earlier Git calls: measured on an ordinary existing repository (lane
-  ENV-2 of 0.11.2), `GIT_CONFIG_COUNT=1` with no `GIT_CONFIG_KEY_0`, a malformed
-  `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, and `GIT_ALLOC_LIMIT=1`
-  each made a Git call of the hook fail, so no judge started; `GIT_TRACE` or `GIT_TRACE2_EVENT` naming a
-  file made the hook's Git write its arguments and the paths of its scratch repositories into that file;
-  `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. An operator who runs the hooks
-  from an environment an agent can set trusts these variables as `PATH` is trusted (register KI-365: the
-  hooks' Git started from a named environment is the open repair). `GIT_CONFIG`, `GIT_REFERENCE_BACKEND`
-  and `GIT_QUARANTINE_PATH` reach neither the hook's Git nor the judge: since lane ENV-2 they are among
-  the variables the product removes from its own Git calls (before, `GIT_REFERENCE_BACKEND=reftable`
-  made the hook report that `HEAD` names no commit and `GIT_QUARANTINE_PATH` made preparation of its
-  scratch repository fail on the measured stop and `agent check`). Measured on thirteen commit
-  shapes (a text change, a rename, a mode change,
-  a deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
+  Every other variable is left in the judge command's environment if that command is reached;
+  `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. The hook's own Git calls start
+  from a cleared environment (since lane HOOKS-ENV, register KI-365) and get, as inherited, only `PATH`,
+  `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+  `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_CEILING_DIRECTORIES` (replaced on the calls made for a found
+  project, as below), `TMPDIR`, `GIT_EXEC_PATH`, every name beginning `LD_` or `DYLD_`, and the caller's
+  `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` when that set is well
+  formed; then what the product sets, `LC_ALL=C` on every call among it. A set that is not well formed
+  (the count not a decimal number, a pair below it not set, or another name beginning `GIT_CONFIG_KEY_`
+  or `GIT_CONFIG_VALUE_` set) is refused: the hook starts no Git and says which variable and what is
+  wrong, never a value. Measured with `agent check` on an ordinary repository
+  (`each_measured_form_alone_leaves_the_judge_its_patch`,
+  `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
+  `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed
+  `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`, or
+  every `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep, set at once, the judge received the patch it
+  receives without them, and `GIT_TRACE` and `GIT_TRACE2_EVENT` wrote no trace; in 0.11.2 the first
+  three stopped the hook before its judge and the trace variables made its Git write its arguments and
+  the paths of its scratch repositories into the file they named. An operator who runs the hooks from an
+  environment an agent can set trusts the kept names as `PATH` is trusted. Measured on thirteen
+  commit shapes (a text change, a rename, a mode change, a deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
   path with a space, a path that is not UTF-8, a symlink, CRLF, a 3.6 MiB file): the hook's
   patch is byte-equal to forge-warden's `scripts/make_patch.sh` for each, and forge-warden at
   `005a1959` and `db4c580e` accepts each in bound mode. Measured cost (forge-warden `005a1959`,
@@ -1455,7 +1461,8 @@ Stated limits, which the judge on the pull request covers:
   writes no mark, and no byte of the file is said; a stop says the reason every time, as it
   always does.
 - "No repository here" is read from Git's own English message, with `LC_ALL=C` set for that
-  call. A Git that words it otherwise is read as a failure, which is said, not as silence.
+  call (since lane HOOKS-ENV, for every Git call of the hooks). A Git that words it otherwise is
+  read as a failure, which is said, not as silence.
 - The scratch directory of a hook that was killed is removed only where the file system has
   locks: on one without locks (some network and FUSE file systems) it is removed by no one and
   stays, with its copy of the patch, until a person removes it. A directory left by a build

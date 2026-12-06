@@ -6,6 +6,51 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Security (lane HOOKS-ENV: the hooks' own Git starts from a named environment)
+
+- **The hooks' own Git calls start from a cleared environment with a named list** (lane HOOKS-ENV,
+  register KI-365; ruling 0 of the lane). Every Git process a hook starts (a session's start, the
+  advice after a tool call, a stop, `agent check`, `agent doctor --gate`, `agent verify-branch`,
+  `agent policy-accept`) gets, as inherited, only `PATH`, `HOME`, `XDG_CONFIG_HOME`,
+  `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`,
+  `GIT_CEILING_DIRECTORIES`, `TMPDIR`, `GIT_EXEC_PATH`, every name beginning `LD_` or `DYLD_`, and the
+  caller's `GIT_CONFIG_COUNT` with its pairs when that set is well formed
+  (`deep_diff_forge_core::git::hooks_environment`); then what the product sets, `LC_ALL=C` on every
+  call among it (before, only the repository's discovery set it). Before, the hooks' Git inherited
+  the hook's whole environment less a list of names, and a variable outside the list could stop the
+  hook before its judge (measured on 0.11.2's tip: a malformed `GIT_CONFIG_PARAMETERS`,
+  `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`) or make its Git write its
+  arguments and the scratch's paths into a file the variable named (`GIT_TRACE`,
+  `GIT_TRACE2_EVENT`). Now the judge receives the patch it receives without them, also with every
+  `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep set at once, and no trace
+  is written (`every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
+  `each_measured_form_alone_leaves_the_judge_its_patch`,
+  `every_entry_point_starts_its_git_from_the_named_environment`). Measured without each kept name
+  on the lane's fixtures: without `PATH`, `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL` or
+  `GIT_CONFIG_SYSTEM` (where the user's filter was defined there) a stop named an untouched linked
+  tree as having changes that are not committed, and without `HOME` and `XDG_CONFIG_HOME` the user's
+  ignore file was not read and an ignored file entered the judge's patch. The judge's own
+  environment is unchanged. `review_change`'s Git (the command line, `rpc`, MCP, the daemon) keeps
+  its inheritance.
+- **Refuses or reports less than 0.11.2:**
+  - A `GIT_CONFIG_COUNT` set that is not well formed is refused by name before any Git starts: the
+    count not a decimal number, a `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>` below it not set, or
+    another name beginning `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_` set (a pair at or above the count,
+    a number Git does not read such as `01`, or a pair with no count at all, which Git ignored and the
+    hooks ran with before). The hook says which variable and what is wrong, never a value
+    (`a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`). Remedy: set
+    `GIT_CONFIG_COUNT` with exactly the pairs below it, or unset them all.
+  - `GIT_CONFIG_PARAMETERS` no longer reaches the hooks' Git. Remedy: give such settings by
+    `GIT_CONFIG_COUNT` with its pairs, or in the user's or the system's configuration file.
+  - Tracing of the hooks' Git (`GIT_TRACE`, `GIT_TRACE2*` and the other trace variables) no longer
+    happens. Remedy: run the Git command a hook names in its answer by hand with the variable set.
+  - Every other inherited variable no longer reaches the hooks' Git: the locale (Git's own words are
+    the English ones; no answer of a hook shows them), Git's test switches such as
+    `GIT_TEST_ASSUME_DIFFERENT_OWNER`, transports' variables (the hooks' Git uses no transport), and
+    every `GIT_*` name not kept. Remedy: configuration goes into the user's or the system's
+    configuration file or `GIT_CONFIG_COUNT`; a Git that needs another variable to start is not
+    supported for the hooks.
+
 ### Fixed
 
 - **The look at a repository's Git directory takes up to 1,000,000 entries** (lane STREAM,

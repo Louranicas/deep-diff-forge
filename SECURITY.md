@@ -1607,7 +1607,14 @@ says when it closed:
   as `PATH` finds Git itself: it is inherited and trusted (measured in lane C2.4 of 0.11.2: set to a
   directory of logging wrappers of every program of `git --exec-path`, in a repository without
   submodules no program of it ran; with a checked-out submodule Git starts `git` from it, as it
-  would from PATH); and a filter there such as Git LFS defines what the repository stores:
+  would from PATH); the hooks' own Git (since lane HOOKS-ENV, register KI-365) starts from a
+  cleared environment with a named list (`deep_diff_forge_core::git::HOOKS_KEPT`, the loader's
+  `LD_` and `DYLD_` names, and the caller's `GIT_CONFIG_COUNT` set when well formed: a set that is
+  not is refused by name and no Git is started) and keeps `GIT_EXEC_PATH` and the loader's
+  variables as inherited and trusted as `PATH` is: the hook's own process was started under the
+  loader's variables before it could clear anything, so leaving them out of its Git would protect
+  nothing; `GIT_CONFIG_PARAMETERS` does not reach the hooks' Git; and a filter there such as Git LFS
+  defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
   `git add` would never record. A hostile repository can still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it
