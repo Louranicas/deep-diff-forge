@@ -228,17 +228,24 @@ class FloodProbe(unittest.TestCase):
         closed: Any = None,
         refused: frozenset[int] = frozenset(),
         close_fails: frozenset[int] = frozenset(),
+        control: bytes = ANSWER,
     ) -> dict[str, object]:
         """Run flood_probe: every holder on a data slot; the control slot answers health and
         refuses work; the connection past each silent pair answered by `extras` in turn (by
         default the first pair's second connection closed by the daemon, `closed` otherwise);
         then `recovery` (a function) for each health after the flood. `refused` and
-        `close_fails` as Connection's."""
+        `close_fails` as Connection's; `control` the control slot's answer to health; an extra
+        that is an exception is raised where that answer would be read."""
         clock = Clock(100.0)
-        answers = [ANSWER, BUSY] + extras
+        answers: list[Any] = [control, BUSY] + extras
 
         def answer_or_closed(path: object, payload: bytes) -> bytes:
-            return answers.pop(0) if answers else recovery()  # type: ignore[operator]
+            if not answers:
+                return recovery()  # type: ignore[operator,no-any-return]
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer  # type: ignore[no-any-return]
 
         def read_line(connection: Connection) -> bytes:
             return ANSWER if b"daemon.health" in connection.sent else NONESUCH
@@ -332,6 +339,37 @@ class FloodProbe(unittest.TestCase):
         cause = failed.exception.__cause__
         self.assertIsInstance(cause, RuntimeError)
         self.assertIn("the silent pair or the connection past it failed", str(cause))
+
+    def test_a_connection_whose_partner_cannot_connect_is_closed_and_said(self) -> None:
+        # (Astra's confirming read of lane GATE-2, row 3: the second pair's first connection is
+        # made, the second is refused, and the first cannot be closed: before, neither got a close
+        # attempt and the close error was not said)
+        first, second = daemon_soak.MAX_CONNECTIONS + 2, daemon_soak.MAX_CONNECTIONS + 3
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], lambda: ANSWER, refused=frozenset({second}), close_fails=frozenset({first}))
+        self.assertIn(first, Connection.closes)
+        self.assertIn(second, Connection.closes)
+        said = str(failed.exception)
+        self.assertIn("the silent pair or the connection past it failed: ConnectionRefusedError", said)
+        self.assertIn("closing the holders also failed: [\"OSError(5, 'fixture-close')\"]", said)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+
+    def test_an_interrupt_is_kept_with_the_close_errors_and_the_attempts(self) -> None:
+        # an interrupt while the second attempt is answered, and a holder that cannot be closed
+        with self.assertRaises(KeyboardInterrupt) as failed:
+            self.flood([ANSWER, KeyboardInterrupt()], lambda: ANSWER, close_fails=frozenset({0}))
+        notes = " ".join(getattr(failed.exception, "__notes__", []))
+        self.assertIn("closing the holders also failed: [\"OSError(5, 'fixture-close')\"]", notes)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", notes)
+        self.assertTrue(set(range(daemon_soak.MAX_CONNECTIONS)) <= set(Connection.closes), Connection.closes)
+
+    def test_an_error_from_the_control_slot_is_not_health(self) -> None:
+        # (Astra's register item of lane GATE-2: the control slot's health was read by a byte
+        # search, and an error whose message was "ok" passed, with a genuine recovery after)
+        error = b'{"id":7,"jsonrpc":"2.0","error":{"code":-32603,"message":"ok"}}\n'
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], lambda: ANSWER, control=error)
+        self.assertIn("health was not answered on a control slot at the limit", str(failed.exception))
 
 
 if __name__ == "__main__":

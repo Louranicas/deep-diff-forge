@@ -233,11 +233,30 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
     (DDF-HUNT-DAEMON-7); with the control slots held too, a connection is closed unanswered; the
     slots free when the holders leave. `clock` and `sleep` are the probe's monotonic clock and
     its wait (a regression test gives its own). Every failure from the silent pairs on carries the
-    inconclusive attempts made before it, the failure to serve again after the flood too; every
-    holder is closed whatever fails, and a holder that cannot be closed is said, with the attempts,
-    beside the failure that was already under way (kept as the cause), or as the failure."""
-    holders: list[socket.socket] = []
+    inconclusive attempts made before it, the failure to serve again after the flood too. Every
+    connection the probe creates is closed whatever fails: it is put on the cleanup list as soon as
+    it is created, before anything that can fail is done with it, and leaves that list only by an
+    early close that succeeded. A connection that cannot be closed is said, with the attempts,
+    beside the failure that was already under way (kept as the cause), as a note on an interrupt
+    (which is kept as it is), or as the failure (lane GATE-2, Astra's confirming read, row 3)."""
+    holders: list[socket.socket] = []  # the connections that hold a data slot (they are counted)
+    cleanup: list[socket.socket] = []  # every connection made and not yet closed
     retried: list[dict[str, Any]] = []
+
+    def connection() -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cleanup.append(sock)
+        return sock
+
+    def close_early(sock: socket.socket) -> None:
+        """Close `sock` now; it leaves the cleanup list only when that succeeded (a close that
+        failed is tried again, and said, at the end)."""
+        try:
+            sock.close()
+        except OSError:
+            return
+        cleanup.remove(sock)
+
     try:
         # Each holder proves it holds a data slot: a control slot answers health too (and closes
         # after it), so a holder sends a method there is none of, which a data slot answers with
@@ -252,7 +271,7 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
         first_answered: float | None = None
         while len(holders) < MAX_CONNECTIONS:
             number = len(holders) + 1
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock = connection()
             sock.settimeout(5)
             sock.connect(str(socket_path))
             try:
@@ -263,7 +282,7 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
             except (ConnectionResetError, BrokenPipeError):
                 answer = b""
             if holder_answer(answer, number) == "busy":
-                sock.close()
+                close_early(sock)
                 if clock() - (first_answered or began) >= SETTLE:
                     raise RuntimeError(f"a data slot was not given back in {SETTLE:.0f} s: holder {number} read {answer[:200]!r}")
                 sleep(0.01)
@@ -279,7 +298,7 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
             if served.get("id") != 7 or served.get("result", {}).get("status") != "ok":
                 raise RuntimeError(f"holder {number}: its data slot did not serve health after: {again[:200]!r}")
         control = answer_or_closed(socket_path, HEALTH + b"\n")
-        if b'"ok"' not in control:
+        if not health_ok(control):
             raise RuntimeError(f"health was not answered on a control slot at the limit: {control[:200]!r}")
         work = answer_or_closed(socket_path, WORK + b"\n")
         refused = json.loads(work).get("error", {}) if work else {}
@@ -306,11 +325,10 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
                 made = clock()
                 silent = []
                 for _ in range(CONTROL_CONNECTIONS):
-                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock = connection()
+                    silent.append(sock)
                     sock.settimeout(5)
                     sock.connect(str(socket_path))
-                    silent.append(sock)
-                holders.extend(silent)
                 extra = answer_or_closed(socket_path, HEALTH + b"\n")
                 seen = clock() - made
                 try:
@@ -321,18 +339,20 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
                     break
                 retried.append({"attempt": len(retried) + 1, "answered_after_s": round(seen, 3), "answer": extra[:200].decode(errors="replace")})
                 for sock in silent:
-                    sock.close()
+                    close_early(sock)
         except OSError as exc:
             raise RuntimeError(f"the silent pair or the connection past it failed: {exc!r}; earlier inconclusive attempts: {retried}") from exc
     except Exception as primary:
-        errors = close_all(holders)
+        errors = close_all(cleanup)
         if errors:
             raise RuntimeError(f"{primary}; closing the holders also failed: {errors}; earlier inconclusive attempts: {retried}") from primary
         raise
-    except BaseException:
-        close_all(holders)
+    except BaseException as interrupt:
+        errors = close_all(cleanup)
+        if errors:
+            interrupt.add_note(f"closing the holders also failed: {errors}; earlier inconclusive attempts: {retried}")
         raise
-    errors = close_all(holders)
+    errors = close_all(cleanup)
     if errors:
         raise RuntimeError(f"closing the holders failed: {errors}; earlier inconclusive attempts: {retried}")
     deadline = clock() + 10
