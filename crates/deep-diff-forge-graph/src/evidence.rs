@@ -6122,11 +6122,10 @@ mod tests {
     /// files: it is counted from the product's marks, so it is not the property check, which
     /// is `bounded_list_holds`).
     ///
-    /// The reference is independent of the product's reading for `secret_like` (0.8.3's own
-    /// forms, written out from the v0.8.3 source) and for `unsafe_added` (the token in 0.8.3's
-    /// own view of the line, without this version's blanking of raw identifiers); for every
-    /// other signal it asks the product's own reading (`hunk_matches_in`), so it does not hold
-    /// the property against a fault in that reading. One line in nine is `r#unsafeunsafe`, a
+    /// The reference cannot mark as 0.8.3's a `secret_like` or `unsafe_added` item that 0.8.3's
+    /// own forms, or the token `unsafe` in 0.8.3's own view, do not find; it filters the
+    /// product's reading of 0.8.3 and cannot add an item that reading loses, so for no signal
+    /// does it hold the property against such a loss. One line in nine is `r#unsafeunsafe`, a
     /// raw identifier that only begins `r#unsafe` (KI-360): until package RAW-UNSAFE it was a
     /// false `unsafe_added` marked as 0.8.3's, and 32 of them pushed out an item 0.8.3 listed.
     #[test]
@@ -8450,8 +8449,14 @@ mod tests {
             (pkg, "    \"\\u0069nstall\": \"node x.js\",".into(), &[]),
             (pkg, "    'install': 'node x.js',".into(), &[]),
         ];
-        for (path, line, expected) in cases {
-            assert_eq!(signals(&added(path, &[line])), *expected, "{path}: {line}");
+        // The case and the line's length only: two lines hold a token's shape (KI-364).
+        for (case, (path, line, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                signals(&added(path, &[line])),
+                *expected,
+                "{path}, case {case} (a line of {} bytes)",
+                line.len()
+            );
         }
     }
 
@@ -8633,20 +8638,30 @@ mod tests {
         let chat = format!("# xoxb-{}", "12345-abcde");
         let stripe = format!("sk_live_{}", "Z".repeat(16));
         let header = format!("-----BEGIN {} PRIVATE KEY-----", "RSA");
-        for line in [&aws, &forge, &chat, &stripe, &header] {
+        // The case and the line's length only: the lines hold a token's shape (KI-364).
+        for (case, line) in [&aws, &forge, &chat, &stripe, &header].iter().enumerate() {
             assert_eq!(
                 signals(&added("notes.txt", &[line])),
                 [S::SecretLike],
-                "{line}"
+                "case {case} (a line of {} bytes)",
+                line.len()
             );
         }
-        for line in [
+        for (case, line) in [
             format!("AKIA{}", "Q".repeat(15)),
             format!("XAKIA{}", "Q".repeat(16)),
             format!("ghp_{}", "a".repeat(35)),
             "-----BEGIN CERTIFICATE-----".to_owned(),
-        ] {
-            assert_eq!(signals(&added("notes.txt", &[&line])), [], "{line}");
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                signals(&added("notes.txt", &[line])),
+                [],
+                "near miss, case {case} (a line of {} bytes)",
+                line.len()
+            );
         }
         let found = file_evidence(&added("notes.txt", &[&aws]));
         assert!(
@@ -8694,12 +8709,14 @@ mod tests {
                 assert_eq!(
                     signals(&file),
                     [S::SecretLike],
-                    "{prefix} min {min}: {line}"
+                    "{prefix} min {min}: a line of {} bytes",
+                    line.len()
                 );
                 let found = format!("{:?}", file_evidence(&file));
                 assert!(
                     !found.contains(&prefix) && !found.contains(&body),
-                    "a {prefix} token was copied into evidence: {found}"
+                    "a {prefix} token was copied into evidence ({} bytes of evidence)",
+                    found.len()
                 );
             }
             let mut broken = body.clone();
@@ -8714,7 +8731,8 @@ mod tests {
                 assert_eq!(
                     signals(&added("notes.txt", &[&line])),
                     [],
-                    "near miss of {prefix} min {min}: {line}"
+                    "near miss of {prefix} min {min}: a line of {} bytes",
+                    line.len()
                 );
             }
         }
@@ -8773,12 +8791,14 @@ mod tests {
                 assert_eq!(
                     signals(&file),
                     [S::SecretLike],
-                    "{prefix} run {min}: {line}"
+                    "{prefix} run {min}: a line of {} bytes",
+                    line.len()
                 );
                 let found = format!("{:?}", file_evidence(&file));
                 assert!(
                     !found.contains(&prefix) && !found.contains(&body),
-                    "a {prefix} token was copied into evidence: {found}"
+                    "a {prefix} token was copied into evidence ({} bytes of evidence)",
+                    found.len()
                 );
             }
             let mut negatives = vec![
@@ -8801,7 +8821,8 @@ mod tests {
                 assert_eq!(
                     signals(&added("notes.txt", &[line])),
                     [],
-                    "near miss of {prefix} run {min}: {line}"
+                    "near miss of {prefix} run {min}: a line of {} bytes",
+                    line.len()
                 );
             }
         }
@@ -9174,6 +9195,36 @@ mod tests {
             "#[r#unsaferstest]",
         ] {
             assert_eq!(signals(&removed("src/a.rs", &[line])), [], "KI-360: {line}");
+        }
+    }
+
+    /// KI-360, the digit and `_` arm of the repair (the reviewer's L2 of round 1): a name that
+    /// goes on with `_` or a digit after `r#unsafe` is the plain name too. Its rest raises
+    /// nothing either way (a name byte blocks every boundary after it), so the members read the
+    /// name itself: an assertion of the raw and the plain spelling compares a name with itself.
+    #[test]
+    fn a_raw_identifier_that_goes_on_with_a_digit_or_underscore_is_the_plain_name() {
+        for (raw, plain) in [
+            (
+                "assert_eq!(r#unsafe_x, unsafe_x);",
+                "assert_eq!(unsafe_x, unsafe_x);",
+            ),
+            (
+                "assert_eq!(r#unsafe9, unsafe9);",
+                "assert_eq!(unsafe9, unsafe9);",
+            ),
+        ] {
+            let found = signals(&added("src/a.rs", &[raw]));
+            assert_eq!(
+                found,
+                signals(&added("src/a.rs", &[plain])),
+                "KI-360: {raw} reads otherwise than {plain}"
+            );
+            assert_eq!(
+                found,
+                [S::TrivialAssert],
+                "KI-360: {raw} is no assertion of a name with itself"
+            );
         }
     }
 
