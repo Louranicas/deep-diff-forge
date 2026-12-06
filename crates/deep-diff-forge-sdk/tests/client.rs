@@ -461,7 +461,7 @@ fn a_daemon_that_breaks_paging_ends_the_call_with_a_named_error() {
             .to_json(),
         diagnostics(&review(&patch, Guards::none()).unwrap()).to_json()
     );
-    let cases: [Case; 12] = [
+    let cases: [Case; 7] = [
         (
             |_, p| {
                 if p["page"]["next_cursor"].is_null() {
@@ -529,7 +529,26 @@ fn a_daemon_that_breaks_paging_ends_the_call_with_a_named_error() {
             usize::MAX,
             "the rebuilt document does not hash to document_sha256",
         ),
-        // Register KI-284: the refusals no test held.
+    ];
+    for (k, (tamper, at, problem)) in cases.into_iter().enumerate() {
+        let (_dir, client) = stub(&format!("sdk-pages-{k}"), serving(pages.clone(), tamper));
+        let error = client
+            .diagnostics(&patch, Guards::none(), None)
+            .unwrap_err();
+        let at = if at == usize::MAX { pages.len() } else { at };
+        assert_eq!(error, Error::Document { pages: at, problem }, "case {k}");
+    }
+}
+
+/// Register KI-284: the refusals of the paging check no test held (a plant that removed each left
+/// every test green): `total` over the patch's length in bytes, a page's `count` that is not its
+/// diagnostics, a `next_cursor` neither a string nor null, a page without its `page` member, and a
+/// page whose diagnostic has a member of another type.
+#[test]
+fn the_refusals_no_test_held_end_the_call_with_a_named_error() {
+    let patch = paging_patch();
+    let pages = real_pages(&patch);
+    let cases: [Case; 5] = [
         (
             |_, p| p["page"]["total"] = json!(1_000_000_000),
             1,
@@ -573,7 +592,7 @@ fn a_daemon_that_breaks_paging_ends_the_call_with_a_named_error() {
         ),
     ];
     for (k, (tamper, at, problem)) in cases.into_iter().enumerate() {
-        let (_dir, client) = stub(&format!("sdk-pages-{k}"), serving(pages.clone(), tamper));
+        let (_dir, client) = stub(&format!("sdk-refusals-{k}"), serving(pages.clone(), tamper));
         let error = client
             .diagnostics(&patch, Guards::none(), None)
             .unwrap_err();
