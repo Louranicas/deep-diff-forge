@@ -19484,12 +19484,13 @@ fn a_judges_own_git_init_reads_no_template_of_the_agents() {
 }
 
 /// Lane C2.4 of 0.11.2, ruling 1 row 8 (the Claude reviewer's C-L3): the trees a stop checks its
-/// scratch against were read from the common directory's records, which skip a tree whose records
-/// cannot be read, while the tree the stop judges is read from its own `.git`. Where the records
-/// are not whole and the stop's directory is outside the project's tree, the stop refuses with
-/// words. Member: the state directory in a linked tree the stop is made from, whose
-/// administrative `gitdir` record cannot be read. (Skipped where a mode 000 file can be read:
-/// root.)
+/// scratch against were read from the common directory's records (`worktrees/`, listed), which
+/// skip what cannot be read and stop at 1,024, while the tree the stop judges is read from its own
+/// `.git` file. Member: the stop made from a linked tree that holds the state directory, with the
+/// common directory's `worktrees` that can be entered and not listed (mode 0300: the stop's tree
+/// is still judged through its own `.git`, and it was missing from the refused set). The stop
+/// refuses with words now and runs no judge; the property: the judge never runs with its scratch
+/// in the tree the stop judges. (Skipped where a mode 0300 directory can be listed: root.)
 #[test]
 fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -19497,17 +19498,11 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
     let laid = lay_other_tree(&scratch, OtherTree::HomeLinked);
     let (script, log) = reading_judge(&scratch);
     hook_of(&laid, "session-start", &laid.project, "s", &script);
-    let admin = std::fs::read_dir(laid.project.join(".git/worktrees"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let record = admin.join("gitdir");
-    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::read(&record).is_ok() {
-        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
-        eprintln!("SKIPPED: a mode 000 file can be read here (root)");
+    let record = laid.project.join(".git/worktrees");
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&record).is_ok() {
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("SKIPPED: a mode 0300 directory can be listed here (root)");
         return;
     }
     secret(&laid.home, "leak.rs");
@@ -19519,7 +19514,7 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
             c.env("CLAUDE_PROJECT_DIR", &laid.project);
         },
     );
-    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
         runs(&log),
         0,
