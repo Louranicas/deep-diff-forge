@@ -71,6 +71,11 @@ const NAMES: [&str; 3] = [
 
 impl Probe {
     fn new(name: &str) -> Self {
+        Self::made_by(name, &["init", "-q"])
+    }
+
+    /// [`Probe::new`], its repository made by `git <init>`.
+    fn made_by(name: &str, init: &[&str]) -> Self {
         let scratch = Scratch::new(&format!("git-local-env-{name}"));
         let base = std::fs::canonicalize(scratch.path()).unwrap();
         let (allowed, outside, home, bin) = (
@@ -84,7 +89,7 @@ impl Probe {
         }
         let root = allowed.join("repo");
         std::fs::create_dir(&root).unwrap();
-        git(&root, &["init", "-q"]);
+        git(&root, init);
         std::fs::write(root.join("f.txt"), "one\n").unwrap();
         git(&root, &["add", "-A"]);
         git(&root, &["commit", "-q", "-m", "first"]);
@@ -508,6 +513,81 @@ fn git_config_never_hides_a_filter_the_repository_defines() {
             control,
             "GIT_CONFIG={} changed an answer",
             form.display()
+        );
+    }
+}
+
+/// Lane ENV-2 of 0.11.2 (register KI-373, and KI-365's second measured denial): with
+/// `GIT_REFERENCE_BACKEND=reftable` inherited, an ordinary repository's `HEAD` named no commit:
+/// a working-tree and a staged review compared against the empty tree (exit 0, a modified file
+/// shown as added), a range was refused, and `agent check` ran no judge; with
+/// `GIT_QUARANTINE_PATH` the hooks' scratch `git init` failed and no judge ran (the base and
+/// 0.11.1). Both are removed from every Git call now: every answer (the three selections over
+/// `mcp` and on the command line, the patch `agent check` gives its judge) is the control's.
+#[test]
+fn git_reference_backend_and_quarantine_path_never_reach_the_products_git() {
+    let p = Probe::with_policy("ref-backend");
+    let quarantine = p.outside.join("quarantine");
+    std::fs::create_dir(&quarantine).unwrap();
+    let read = |extra: &[(&str, &str)]| {
+        (
+            p.answers(extra),
+            p.cli_selections(extra),
+            p.check_patch(extra).0,
+        )
+    };
+    let control = read(&[]);
+    assert!(
+        control.2.contains("h.txt") && control.1.iter().all(|(code, _)| *code == Some(0)),
+        "(control) {control:?}"
+    );
+    for (name, value) in [
+        ("GIT_REFERENCE_BACKEND", "reftable"),
+        ("GIT_QUARANTINE_PATH", quarantine.to_str().unwrap()),
+    ] {
+        assert_eq!(
+            read(&[(name, value)]),
+            control,
+            "{name}={value} reached the product's Git: an answer changed"
+        );
+    }
+}
+
+/// Lane ENV-2 of 0.11.2: a repository that really uses reftable (`git init --ref-format=reftable`)
+/// names its format in its own configuration (`extensions.refStorage`), which Git reads without
+/// `GIT_REFERENCE_BACKEND`: every answer is the same with the variable set either way and without
+/// it. Where this machine's Git cannot make such a repository (before Git 2.45), the member says
+/// so and holds nothing.
+#[test]
+fn a_reftable_repository_answers_alike_with_the_variable_and_without() {
+    let scratch = Scratch::new("git-local-env-reftable-probe");
+    let made = Command::new("git")
+        .args(["init", "-q", "--ref-format=reftable"])
+        .arg(scratch.path().join("r"))
+        .envs(ISOLATE)
+        .output()
+        .unwrap();
+    if !made.status.success() {
+        eprintln!(
+            "this Git makes no reftable repository ({}): nothing to hold",
+            String::from_utf8_lossy(&made.stderr).trim()
+        );
+        return;
+    }
+    let p = Probe::made_by("reftable", &["init", "-q", "--ref-format=reftable"]);
+    let read = |extra: &[(&str, &str)]| {
+        (
+            p.answers(extra),
+            p.cli_selections(extra),
+            p.check_patch(extra).1,
+        )
+    };
+    let control = read(&[]);
+    for value in ["reftable", "files"] {
+        assert_eq!(
+            read(&[("GIT_REFERENCE_BACKEND", value)]),
+            control,
+            "GIT_REFERENCE_BACKEND={value} changed what a reftable repository answers"
         );
     }
 }

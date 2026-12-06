@@ -55,7 +55,14 @@ pub const ARGS: &[&str] = &[
 /// listing of the filters a repository's configuration defines read that file and not the
 /// repository's `.git/config`, while every other Git call read the repository's: a filter the
 /// repository defines was not switched off and ran (measured on the base and on 0.11.1, a canary
-/// filter over `--git-working-tree` and in the hooks).
+/// filter over `--git-working-tree` and in the hooks). And `GIT_REFERENCE_BACKEND` with
+/// `GIT_QUARANTINE_PATH` (lane ENV-2, registers KI-373 and KI-365): with
+/// `GIT_REFERENCE_BACKEND=reftable` an ordinary repository's `HEAD` named no commit, so a
+/// working-tree or staged review compared against the empty tree (exit 0, a modified file shown as
+/// added), a range was refused and the hooks ran no judge; with `GIT_QUARANTINE_PATH` the hooks'
+/// scratch `git init` failed and no judge ran (measured on the base and on 0.11.1). A repository
+/// that uses reftable names its format in its own configuration (`extensions.refStorage`), which
+/// Git reads without the variable.
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -74,6 +81,8 @@ pub const ENV_REMOVED: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
     "GIT_ATTR_SOURCE",
     "GIT_CONFIG",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_QUARANTINE_PATH",
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
@@ -118,6 +127,8 @@ mod tests {
             "GIT_ICASE_PATHSPECS",
             "GIT_ATTR_SOURCE",
             "GIT_CONFIG",
+            "GIT_REFERENCE_BACKEND",
+            "GIT_QUARANTINE_PATH",
         ] {
             assert!(ENV_REMOVED.contains(&name), "{name}");
         }
