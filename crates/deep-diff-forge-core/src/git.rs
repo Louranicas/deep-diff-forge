@@ -432,7 +432,10 @@ mod tests {
             ),
         ] {
             let words = hooks_environment(env(&set)).unwrap_err();
-            assert!(words.contains(said), "{set:?}: {words}");
+            assert!(
+                words.contains(said),
+                "{set:?}: the refusal does not say {said:?}: {words}"
+            );
             assert!(!words.contains("secret"), "a value was said: {words}");
         }
     }
