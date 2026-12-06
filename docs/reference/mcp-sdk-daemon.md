@@ -175,13 +175,14 @@ server on an owner-private Unix domain socket.
   there now" (error -32602 on `rpc` and the daemon; MCP returns a tool result with `isError`
   true). Each request checks current identity. An absent path can fail resolution; the original
   directory is accepted if restored. Restart to authorize a different directory at that path. A root given as a symbolic link is held as the directory the link named at
-  start (its canonical path and that directory's identity); the same directory named twice is
-  one root. Each root directory is held open for the server's life and its identity is taken
+  start (its canonical path and that directory's identity). The same directory named by two
+  spellings grants the same authority; each spelling currently holds its own handle and incurs
+  its own identity check. Each root directory is held open for the server's life and its identity is taken
   from that handle, so a root deleted and made again at its path is another directory (before,
-  ext4 could give it the deleted one's inode number and it was served). For an operator: a held
-  root's directory stays allocated after it is deleted, until the server stops, and its file
-  system cannot be unmounted while the server runs; a root that is not a directory is refused
-  at start. The look is one `stat` per root over the path asked for, before Git runs; a root
+  ext4 could give it the deleted one's inode number and it was served). While the server runs,
+  a deleted held root's directory stays allocated until the last handle closes, and an ordinary
+  unmount of its file system can be refused as busy; lazy or forced unmounts were not measured.
+  A root that is not a directory is refused at start. The look is one `stat` per root over the path asked for, before Git runs; a root
   replaced after it, while the call runs, is not seen. 0.11.1 compared roots by path at every
   call, and its `mcp` resolved its roots again at every call, so a root replaced by a link read
   the directory the link names.

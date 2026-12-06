@@ -335,8 +335,8 @@ not read`, `renamed whole: not read`), up to 32 paths per reason or acceptance n
 for a binary, a Git selection, which reads a binary again as text when it is text. For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review. Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate.
 `--accept-unread KINDS` (comma-separated: `binary`, `submodule`, `renamed`; no bare form) accepts
 the kinds it names. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. A list of shape
-labels alone (`new_file`, `binary_change`) does not refuse an unread file. 0.11.1 passed every
-such file under `--fail-on security`.
+labels alone (`new_file`, `binary_change`) does not refuse an unread file. 0.11.1 had no unread
+refusal; a selected label could already refuse the file.
 
 ## Stability
 
@@ -354,7 +354,8 @@ changing the key, the order, the completeness rule or a code's meaning, makes `v
 - `key` does not follow a finding across edits.
 - A substitute that no label raises passes every gate on this page; it is listed for people.
 - A `floor_only` reading still refuses under `--fail-on`, because the ranking keeps it.
-- A file whose content was not read has no label read from content; `--fail-on` refuses it
-  unless `--accept-unread` names its kind (see Gates). An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The daemon's and MCP's answers
+- An unread file has no label derived from its content. A class or a security/integrity label in
+  LIST enables the unread refusal unless its kind is accepted. A list containing only shape labels
+  gates on those labels. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The daemon's and MCP's answers
   carry no mark of it (register KI-351).
 - The hooks do not use this rule: a stop's judge receives an unread binary as a complete `GIT binary patch`; what happens next is the judge policy's answer.

@@ -1311,8 +1311,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   which was read (on stdin every binary section; from Git one whose binary block still stands,
   such as an image, an image under a `binary` attribute, or a script drowned in bytes that are
   not text, under a `diff` attribute or not), a submodule pointer, and a
-  rename or copy at 100 % (or with no hunks and no similarity line). 0.11.1 passed all of them, measured on stdin, the Git selections and
-  `<old> <new>`. **Remedy first:** for a binary, give the change as a Git selection (it reads a
+  rename or copy at 100 % (or with no hunks and no similarity line). 0.11.1 had no unread refusal; a selected label could already refuse the file. **Remedy first:** for a binary, give the change as a Git selection (it reads a
   binary again as text when it is text). For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review. Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate. To accept a kind, add `--accept-unread KINDS`
   (`binary`, `submodule`, `renamed`; any subset, no bare form). An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The refusal is the new
   registered class `fail_on_unread` (`refused: N files were not read, so LIST cannot say what they
@@ -1349,7 +1348,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Output (lane GATE-IN: one rule for hidden characters on every JSON surface)
 
-- **Reports differently: bytes differ, values do not** (register KI-028). Every JSON the product
+- **Reports differently: escaped paths and lines retain their characters.** (register KI-028). Every JSON the product
   writes now holds each control character (C0, DEL, C1), line or paragraph separator, bidi control
   and invisible character JSON-escaped; the five standard short control escapes may occur; other
   covered characters use lowercase Unicode escapes, a surrogate pair above U+FFFF. It decodes to
@@ -1365,10 +1364,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   and scorer. Retain the original rank bytes or the exact producing binary when verifying a
   previous digest. Not covered: hooks' answers to an agent's client (not measured), and the stop
   hook's internal ranker-listing line (`agent hook seal-rankers`).
-- **Reports differently: the canonical rank string.** For an input that holds a hidden character,
-  the bytes `--rank --json` prints, the daemon's `canonical_json` (the Python client's
-  `rank_patch` returns it) and a digest over them (forge-warden's `rank_sha256`) differ from
-  0.11.1's with the same input seal, version and scorer; parsed, the rank document is the same. Tests: `every_json_surface_escapes_hidden_characters_and_keeps_the_value`,
+- **Reports differently: the canonical rank string.** For a ranking containing a newly escaped
+  character, the CLI rank bytes, the Python client's canonical_json string and Forge Warden's
+  digest over those bytes can change. On the pre-escape base and the first GATE-IN build, the
+  input seal, tool version and scorer matched, and the bytes decoded to the same rank document.
+  Published 0.11.1 and this build also have different scorer fingerprints. Tests: `every_json_surface_escapes_hidden_characters_and_keeps_the_value`,
   `a_git_selection_escapes_hidden_characters_in_a_name`.
 
 ### Security (lane GATE-IN: a root is the directory the server was started with)
@@ -1405,9 +1405,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   Restart to authorize a different directory at that path. A repository moved or made
   again inside a root that is still the same directory is served as before. `mcp` refuses a root
   replaced by a link with the words of a path outside the roots. Refused at start where 0.11.1
-  started: `--allow-repo` naming something that is not a directory (exit 2). While a server
-  runs, a held root's directory stays allocated after it is deleted, until the server stops, and
-  its file system cannot be unmounted.
+  started: `--allow-repo` naming something that is not a directory (exit 2). The same directory
+  named by two spellings grants the same authority; each spelling currently holds its own handle
+  and incurs its own identity check. While the server runs, a deleted held root's directory stays
+  allocated until the last handle closes, and an ordinary unmount of its file system can be
+  refused as busy; lazy or forced unmounts were not measured.
 ### Clients (lane SDK: the Python and Rust clients say and do what the documents promise)
 
 Both clients were run against this release's server (`rpc` and `daemon`, over both Python

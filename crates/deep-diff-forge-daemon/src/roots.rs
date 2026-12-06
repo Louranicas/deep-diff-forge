@@ -27,8 +27,11 @@ use std::sync::Arc;
 /// [`AllowedRoots::live`] serve a path only under a root whose path still names that directory.
 /// Holding is done once, when a server starts. Each request checks current identity. An absent
 /// path can fail resolution; the original directory is accepted if restored. Restart to
-/// authorize a different directory at that path. While the server runs, a held root's directory
-/// stays allocated after it is deleted, and its file system cannot be unmounted.
+/// authorize a different directory at that path. The same directory named by two spellings
+/// grants the same authority; each spelling currently holds its own handle and incurs its own
+/// identity check. While the server runs, a deleted held root's directory stays allocated until
+/// the last handle closes, and an ordinary unmount of its file system can be refused as busy;
+/// lazy or forced unmounts were not measured.
 #[derive(Debug, Clone, Default)]
 pub struct AllowedRoots {
     paths: Vec<PathBuf>,
