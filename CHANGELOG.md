@@ -1293,7 +1293,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `.gitattributes` or `info/attributes`).
 - **The judge is started without the Git variables that widen its arguments** (lane C2.4,
   register KI-018). The judge a hook starts (a stop's and `agent check`'s run, the usage asked
-  for bound mode, `agent policy-accept`'s reading of a policy) inherited the hook's whole
+  for bound mode, `agent policy-accept`'s reading of a policy; and the ranker a policy admits, which
+  `agent check` runs itself for its advice: four starts) inherited the hook's whole
   environment: a stand-in judge on the base saw an agent's `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_INDEX_FILE`, `GIT_SHALLOW_FILE` and `GIT_CONFIG_COUNT` with its key and value, against
   the reference's "nothing of its environment that widens them" (agent-hooks.md; that sentence now

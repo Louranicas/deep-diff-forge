@@ -3978,8 +3978,10 @@ fn judge_env_removed(inherited: impl Iterator<Item = OsString>) -> Vec<OsString>
     names
 }
 
-/// `command`, a run of the judge, without the variables of [`judge_env_removed`] (the hook's
-/// environment less those).
+/// `command`, a program the hooks start that is not this product's Git, without the variables of
+/// [`judge_env_removed`] (the hook's environment less those). Four starts use it: the judge's run
+/// ([`run_judge`]), its usage ([`takes_bound_mode`]), its reading of a policy to accept
+/// ([`judge_reads`]) and the ranker a policy admits ([`advice_beyond`]).
 fn without_git_redirection(command: &mut std::process::Command) {
     for name in judge_env_removed(std::env::vars_os().map(|(name, _)| name)) {
         command.env_remove(name);
@@ -12880,6 +12882,9 @@ fn advice_beyond(
     deadline: Deadline,
 ) -> Result<Vec<(String, String)>, String> {
     let mut command = std::process::Command::new(ranker);
+    // (started as the judge is, without the Git variables of [`judge_env_removed`]: ruling 1 of
+    // lane C2.4, Vesper's V-L1 and the Claude reviewer's C-L5)
+    without_git_redirection(&mut command);
     command.args(["--stdin-patch", "--rank", "--json"]);
     let limits = Limits {
         time: deadline.left().min(JUDGE_TIME),

@@ -2275,3 +2275,63 @@ fn a_check_of_another_repository_leaves_a_live_stop_s_scratch() {
     );
     assert!(!stops.exists(), "the stop left its scratch directory");
 }
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 4 (Vesper's V-L1, the Claude reviewer's C-L5): the ranker a
+/// policy admits, which `agent check` runs itself for its advice, inherited the whole
+/// environment. It is started as the judge is now: without `GIT_DIR`, `GIT_CONFIG_COUNT` with its
+/// key and value, and the product's `ENV_REMOVED` (here `GIT_NAMESPACE`); with `PATH` and `HOME`.
+#[test]
+fn the_admitted_ranker_is_started_without_the_widening_variables() {
+    let scratch = Scratch::new("agent-check-ranker-environment");
+    let (home, root) = repository(&scratch);
+    let seen = scratch.join("ranker-environment");
+    let (judge_path, dir) = admitting(
+        &scratch,
+        &format!("/usr/bin/env > '{}'\n{NO_LABEL}", seen.display()),
+    );
+    install_with(&home, &judge_path, Some(&dir));
+    let (code, _, _) = hook(
+        &home,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s1"),
+    );
+    assert_eq!(code, 0);
+    silence_a_lint(&root);
+    let other = scratch.join("other");
+    let mut command = ddf(&home, &root);
+    command
+        .env("GIT_DIR", other.join(".git"))
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", other.join("hooks"))
+        .env("GIT_NAMESPACE", "elsewhere")
+        .args(["agent", "check", "--json", "--session", "s1"]);
+    let (_, stdout, _) = finish(command, "");
+    let text = std::fs::read_to_string(&seen)
+        .unwrap_or_else(|e| panic!("(control) the admitted ranker did not run ({e}): {stdout}"));
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    let inherited: Vec<&str> = [
+        "GIT_DIR",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_NAMESPACE",
+    ]
+    .into_iter()
+    .filter(|name| names.contains(name))
+    .collect();
+    assert!(
+        inherited.is_empty(),
+        "the admitted ranker inherited {inherited:?}"
+    );
+    for kept in ["PATH", "HOME"] {
+        assert!(
+            names.contains(&kept),
+            "(control) the ranker was started without {kept}"
+        );
+    }
+}
