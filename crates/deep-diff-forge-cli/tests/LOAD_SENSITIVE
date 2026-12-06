@@ -36,6 +36,20 @@
 # so many trees runs out of its time on that runner is a finding about the code, reported.
 session_start_states_the_contract_and_whether_a_stop_can_be_judged
 
+# Cause read from its failures: the test's premise (lane GATE of 0.11.2, register KI-331, logs
+# ~/.cache/ddf-t/w112GATE/). Its second half (`crowded_stop`) needs one stop to judge forty-five
+# failing commits, one run of the judge each, in the 41 s of a stop's judging; judged oldest
+# first, a stop that runs out of time leaves the newest, the session's own commit, to the next
+# stop. Two lanes' gates that ran at once (AGY-1 and LEARN, 2026-12-03 09:34, three build slots)
+# each failed it so: "the session's own commit is not named". Measured here: the stop took 25.0 s
+# for its 50 runs of the judge with the whole agent_hook suite beside it (1.6 times under its
+# 41 s); the test passed 7 of 7 alone, beside a second build and beside 12 busy loops on 4 CPUs,
+# and 1 of 2 beside the suite (in the other, a later stop of the test was UNJUDGED by the ranker
+# seal's 8 s limit: a finding about the code, reported apart). Fewer commits do not show the message's three forms (with
+# their rules, twenty by the names of their rules, the rest counted), and the time a stop takes
+# for each commit is the code's: no change to the test makes all forty-five fit at any speed.
+a_stops_message_is_bounded_and_what_blocks_keeps_its_rule
+
 # Cause measured (lane Q3 of 0.11.1, 2026-11-27, logs ~/.cache/ddf-t/w111Q3/): the test, not
 # the code. The graph crate's timing tests failed when the cost of a scan grew 3 or more times as
 # the input doubled (on macOS wall time, the least of 1 to 3 rounds): on GitHub's macos-26 runner
