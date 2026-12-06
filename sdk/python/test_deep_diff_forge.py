@@ -55,6 +55,7 @@ def cli_diagnostics(patch):
 # JSON file of real pages and argv[2] how to tamper with them; ``engine.initialize`` is protocol 3.
 STUB = r"""
 import json, sys
+QUOTING = 'malformed hunk header at line 3: "@@ -1,zq7MARKER\u202e +1 @@"'
 source, mode = sys.argv[1], sys.argv[2]
 if mode == "transcript":
     records = []
@@ -67,7 +68,7 @@ if mode == "transcript":
         params = asked.get("params") if isinstance(asked, dict) else None
         if isinstance(asked, dict) and isinstance(params, (dict, type(None))):
             records.append((asked.get("method"), (params or {}).get("protocol"), json.loads(record["response"])))
-elif mode not in ("speaks2", "claims3"):
+elif mode not in ("speaks2", "claims3", "quotes"):
     pages = json.load(open(source, encoding="utf-8"))
 for line in sys.stdin:
     request = json.loads(line)
@@ -81,6 +82,8 @@ for line in sys.stdin:
         answer = {"jsonrpc": "2.0", "result": {"protocol": 2 if mode == "speaks2" else 3}}
     elif mode == "claims3":
         answer = {"jsonrpc": "2.0", "error": {"code": -32601, "message": "method not found: diff.diagnostics"}}
+    elif mode == "quotes":
+        answer = {"jsonrpc": "2.0", "error": {"code": 4, "message": QUOTING}}
     else:
         cursor = params.get("cursor")
         index = 0 if cursor is None else next((i + 1 for i, p in enumerate(pages)
@@ -109,6 +112,17 @@ for line in sys.stdin:
                 page["page"]["count"] += 1
             if mode == "empty" and index == 2:
                 page["page"]["count"], page["diagnostics"] = 0, []
+            # Register KI-284: the five refusals no test held.
+            if mode == "over":
+                page["page"]["total"] = 10 ** 9
+            if mode == "count" and index == 1:
+                page["page"]["count"] += 1
+            if mode == "cursor" and index == 1:
+                page["page"]["next_cursor"] = 5
+            if mode == "nopage" and index == 1:
+                del page["page"]
+            if mode == "cutword" and index == 1:
+                page["cut"] = 5
             answer = {"jsonrpc": "2.0", "result": page}
     answer["id"] = request["id"]
     print(json.dumps(answer), flush=True)
@@ -238,6 +252,15 @@ class Diagnostics(unittest.TestCase):
                         client.rank_patch(broken)
                     self.assertIn("zq7MARKER", released.exception.message)
 
+    def test_a_daemons_message_is_raised_as_it_came(self):
+        # Register KI-285: the SDK cuts nothing from a daemon's message, even one that quotes the
+        # patch (this release's diff.diagnostics does not; a daemon that did would be shown whole).
+        with ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(TRANSCRIPT), "quotes"), timeout=10) as stub:
+            with self.assertRaises(ddf.RpcError) as caught:
+                stub.diagnostics_patch(PATCH)
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         (4, 'malformed hunk header at line 3: "@@ -1,zq7MARKER\u202e +1 @@"'))
+
     def test_an_old_daemon_raises_protocol_too_old(self):
         stub = ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(TRANSCRIPT), "transcript"), timeout=10)
         with stub:
@@ -275,7 +298,13 @@ class Diagnostics(unittest.TestCase):
                  ("repeat", 3, "a cursor came back"),
                  ("endless", last + 1, "the cursors did not end with the document"),
                  ("empty", 3, "a page holds no diagnostic"),
-                 ("past", len(pages), "a page goes past total")]
+                 ("past", len(pages), "a page goes past total"),
+                 # Register KI-284: the five refusals no test held (five plants stayed green).
+                 ("over", 1, "total is more diagnostics than the patch has bytes"),
+                 ("count", 2, "a page's count is not the diagnostics it holds"),
+                 ("cursor", 2, "next_cursor is neither a string nor null"),
+                 ("nopage", 2, "a page has no page member of the contract"),
+                 ("cutword", len(pages), "a page is not a deep-diff-forge.diagnostics.v0 page")]
         with tempfile.TemporaryDirectory() as directory:
             source = pathlib.Path(directory) / "pages.json"
             source.write_text(json.dumps(pages), encoding="utf-8")
@@ -327,6 +356,26 @@ class Diagnostics(unittest.TestCase):
             self.assertIn("upgrade the SDK", str(error))
             self.assertNotIn("\u202e", str(error))
             self.assertIsInstance(error, ddf.PagingError)
+
+    def test_unknown_members_are_named_at_most_eight_each_cut_to_64_characters(self):
+        # Register KI-284: the bounds of UnknownMembers.members. Nine unknown members of 70
+        # characters at the top of the first page: eight are named, each its first 64 characters
+        # and "...", in name order.
+        patch = PATCH
+        with ddf.StdioClient((BIN, "rpc")) as client:
+            page = client.call("diff.diagnostics", patch=patch)
+        self.assertIsNone(page["page"]["next_cursor"])
+        names = [f"m{i}" + "a" * 68 for i in range(9)]
+        for name in names:
+            page[name] = True
+        with tempfile.TemporaryDirectory() as directory:
+            source = pathlib.Path(directory) / "pages.json"
+            source.write_text(json.dumps([page]), encoding="utf-8")
+            with ddf.StdioClient((sys.executable, "-I", "-c", STUB, str(source), "ok"), timeout=10) as stub:
+                with self.assertRaises(ddf.UnknownMembers) as caught:
+                    stub.diagnostics_patch(patch)
+        self.assertEqual(caught.exception.members, [name[:64] + "..." for name in names[:8]])
+        self.assertTrue(all(len(name) == 67 for name in caught.exception.members))
 
     def test_a_daemon_that_claims_protocol_3_without_the_method_is_named(self):
         error = ddf.ProtocolTooOld(3, 3, "diff.diagnostics")

@@ -1274,6 +1274,17 @@ through as the server sends them.
     error with id null raised as that call's `RpcError` though the child never answered it.
   - An answer whose id is not the request's integer (`1.0` for request 1) is refused as another
     request's (`TransportError`), as the Rust client already refused it.
+- **What the paging check refuses is held by tests in both clients** (register KI-284). Five
+  refusals of the Python `diagnostics_patch` (`total` over the patch's length in bytes, a page's
+  `count` that is not its diagnostics, a `next_cursor` neither a string nor null, a page without
+  its `page` member, a page that is not a `diagnostics.v0` page), the Rust client's four of them and
+  a page member of another type, and the bounds of `UnknownMembers` (at most 8 names, each cut to
+  64 characters in Python and 64 bytes in Rust) were held by no test: a plant that removed each
+  check left every test green. Each now has its test; nothing the clients do changed.
+- **"A parse failure's message is cut before the text of the line it quotes" is cut from both
+  clients' documentation** (register KI-285). Neither client cuts a daemon's message: it is
+  returned as it came, and this release's `diff.diagnostics` names where a patch failed and none of
+  its text. A test in each client holds that a message that quotes the patch comes back whole.
 
 ## [0.11.1] - 2026-11-30
 

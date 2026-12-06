@@ -301,7 +301,9 @@ class _Client:
         end with the document: at most ``total`` pages (one for an empty document), ``total`` no
         more than the patch's length in bytes; otherwise ``PagingError``. The document is rebuilt
         in the documented byte form and returned only when its bytes hash to ``document_sha256``.
-        A parse failure's ``RpcError`` message is cut before the text of the line it quotes."""
+        A daemon's refusal raises ``RpcError`` with its message as it came: the SDK cuts nothing
+        from it, and ``diff.diagnostics`` words a parse failure with where the patch failed and
+        none of its text."""
         method, needed = "diff.diagnostics", 3
         try:
             daemon = self._object("engine.initialize", protocol=needed).get("protocol")

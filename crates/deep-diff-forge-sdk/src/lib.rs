@@ -299,8 +299,9 @@ mod client {
         ///
         /// [`Error::ProtocolTooOld`] for a daemon of protocol 2 or older, which is never worked
         /// around; [`Error::Document`] for pages that break the contract above; [`Error::Rpc`]
-        /// for the daemon's refusals, a parse failure's message cut before the text it quotes;
-        /// [`Error::Transport`] as for [`Client::call`].
+        /// for the daemon's refusals, each message as it came (the SDK cuts nothing from it;
+        /// `diff.diagnostics` words a parse failure with where the patch failed and none of its
+        /// text); [`Error::Transport`] as for [`Client::call`].
         pub fn diagnostics(
             &self,
             patch: &str,
