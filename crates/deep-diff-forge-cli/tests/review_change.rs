@@ -3698,7 +3698,7 @@ fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
     };
     mode(0o000);
     let sentence = format!(
-        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, more than 64 MiB of the index's directory names, an index listing this server does not read, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
+        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, more than 64 MiB for the index's directory names and lookup tables, an index listing this server does not read, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
         r.0.display()
     );
     let checked =

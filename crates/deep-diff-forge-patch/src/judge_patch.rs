@@ -1515,8 +1515,8 @@ pub fn dirty_submodules(
     Ok(dirty)
 }
 
-/// Whether the index of the working tree at `top` records any submodule (a gitlink, mode
-/// 160000, stage 0): what the hooks ask before they set time aside for the submodules, in place
+/// Whether the index of the working tree at `top` records any submodule (a gitlink: a mode with
+/// a gitlink's type bits, at any stage): what the hooks ask before they set time aside for the submodules, in place
 /// of the existence of `.gitmodules`, a file the repository's author controls (review of C2 part
 /// one, C2-CL-H1). `git ls-files` reads no working-tree content and runs no filter.
 ///
