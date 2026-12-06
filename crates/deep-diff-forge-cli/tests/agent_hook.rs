@@ -8745,10 +8745,13 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
     // asked is the one whose turn it is, the second `c`, what is written is what was asked, and
     // fewer than both is right only for a stop that ended with under three seconds of its
     // judging left. A stop outside the window, or one the machine took the time of, is made
-    // again, while `c` can still be asked about beside the commit whose turn it is: once `c`
-    // has had five attempts (`ATTEMPTS` in hook_run.rs) it is asked about in turn, one such
-    // commit a stop, and no stop asks about both. When no attempt came to its commits inside the
-    // window and asked about both, the case was not exercised and the test fails. (Lane GATE of
+    // again, four times at most and while `c` can still be asked about beside the commit whose
+    // turn it is: `c` comes here with one attempt, an attempt adds at most one, and once `c`
+    // has had five (`ATTEMPTS` in hook_run.rs) it is asked about in turn, one such commit a
+    // stop, and no stop asks about both (lane GATE-2 saw a fifth attempt ask about one commit
+    // so, 4 runs of 4 alone at its first commit). An ask that does not count adds nothing, so
+    // the four bound the attempts. When no attempt came to its commits inside the window and
+    // asked about both, the case was not exercised and the test fails. (Lane GATE of
     // 0.11.2 had made each stop come to its commits earlier than the one before, and a stop with
     // ten seconds could then stand in for this case: Astra's GATE-A-M3. Its closing credited an
     // attempt by the upper bound alone, which a stop with 6.75 s left could meet: her confirming
@@ -8762,7 +8765,7 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
             .unwrap_or_else(|| panic!("{line}"))
     };
     let mut outside = Vec::new();
-    while attempts_of_c(&judged_lines()) < 5 {
+    while outside.len() < 4 && attempts_of_c(&judged_lines()) < 5 {
         let late = late_stop(&root, &scratch, &script, &log, 33.5);
         let decision = &late.decision;
         written_is_what_was_asked(
@@ -8812,8 +8815,10 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         outside.push(seen);
     }
     panic!(
-        "the seven-second case was not exercised: no attempt asked about both commits with its remaining judging time at its commits measured greater than {:.2} s (lower bound) and at most {:.2} s (upper bound), before `c` had five attempts: {outside:?}",
-        window.0, window.1
+        "the seven-second case was not exercised: no attempt asked about both commits with its remaining judging time at its commits measured greater than {:.2} s (lower bound) and at most {:.2} s (upper bound), in {} attempts (four at most, and fewer once `c` has had five): {outside:?}",
+        window.0,
+        window.1,
+        outside.len()
     );
 }
 
