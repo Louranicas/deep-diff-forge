@@ -1179,10 +1179,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - **`ra-ap-rustc_lexer` 0.185.0 to 0.186.0**, the oracle of the fuzz target `rust_code_view`
   and a dependency of the fuzz crate only (Dependabot pull request 144): its source is
   unchanged but for the rust-lang/rust commit it is published from and its `unicode-ident`
-  floor (1.0.22 to 1.0.27, the version the fuzz lock already holds). The two versions give the
-  same tokens on 532 inputs (every Rust file, patch and Rust fuzz seed of the repository) and
-  the same answers for every character past ASCII; the target passes on the same inputs with
-  both.
+  floor (1.0.22 to 1.0.27, the version the fuzz lock already holds). The two lexer versions
+  gave the same token streams on 532 inputs from the base commit `222272ea`, covering its
+  tracked Rust files, patches and seeds for the three Rust fuzz targets, with large files split
+  into pieces. They also agreed on identifier start, identifier continuation, and whether the
+  first token consumed a following ASCII `a`, for every non-ASCII Unicode scalar. The
+  `rust_code_view` target passed the same 532 inputs with each version.
 ### Fixed (lane LEARN: the learning store keeps its own budget; its errors are shown safely)
 
 - **`learn record` no longer writes the record that makes the store unreadable** (register
