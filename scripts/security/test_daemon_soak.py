@@ -146,9 +146,11 @@ class FloodDecisions(unittest.TestCase):
 
     def test_a_holder_answer_is_read_by_its_id_and_error_code(self) -> None:
         nonesuch = b'{"id":9,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}'
-        busy = b'{"id":9,"jsonrpc":"2.0","error":{"code":8,"message":"the daemon is at its connection limit"}}'
+        # (a control slot's refusal has a null id, as serve.rs's `refusal` writes it)
+        busy = b'{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}'
         self.assertEqual(daemon_soak.holder_answer(nonesuch, 1), "data")
         self.assertEqual(daemon_soak.holder_answer(busy, 1), "busy")
+        self.assertEqual(daemon_soak.holder_answer(busy.replace(b'"id":null,', b""), 1), "busy")
         self.assertEqual(daemon_soak.holder_answer(b"", 1), "busy")
         for wrong in (
             b'{"id":9,"jsonrpc":"2.0","result":"method not found"}',

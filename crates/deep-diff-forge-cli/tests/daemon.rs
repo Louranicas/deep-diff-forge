@@ -327,20 +327,18 @@ fn pair_open(connections: &[std::os::unix::net::UnixStream], made: std::time::In
 }
 
 /// Whether a slot holder's answer to `daemon.nonesuch` (id 1) shows a data slot: its error
-/// -32601 (method not found) does; a control slot's refusal (code 8) or a connection closed
-/// unanswered past every slot (an empty line) does not. Anything else fails the test, by the
-/// holder's number.
+/// -32601 (method not found) with that id does; a control slot's refusal (code 8 with a null id,
+/// as `serve.rs`'s `refusal` writes it) or a connection closed unanswered past
+/// every slot (an empty line) does not. Anything else fails the test, by the holder's number.
 fn holder_on_a_data_slot(line: &str, holder: usize) -> bool {
     if line.is_empty() {
         return false;
     }
     let answer: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
-    if answer["id"] == 1 {
-        match answer["error"]["code"].as_i64() {
-            Some(-32_601) => return true,
-            Some(8) => return false,
-            _ => {}
-        }
+    match (answer["error"]["code"].as_i64(), &answer["id"]) {
+        (Some(-32_601), id) if *id == 1 => return true,
+        (Some(8), id) if id.is_null() || *id == 1 => return false,
+        _ => {}
     }
     panic!(
         "holder {holder}: daemon.nonesuch was answered with neither its error nor busy: {line:?}"
@@ -375,9 +373,10 @@ fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
     assert!(!pair_open(&silent, now().checked_sub(PAIR_LOOK).unwrap()));
     // a holder's answer
     let nonesuch = r#"{"id":1,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}"#;
-    let busy = r#"{"id":1,"jsonrpc":"2.0","error":{"code":8,"message":"the daemon is at its connection limit"}}"#;
+    let busy = r#"{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}"#;
     assert!(holder_on_a_data_slot(&format!("{nonesuch}\n"), 1));
     assert!(!holder_on_a_data_slot(busy, 1));
+    assert!(!holder_on_a_data_slot(&busy.replace(r#""id":null,"#, ""), 1));
     assert!(!holder_on_a_data_slot("", 1));
     for wrong in [
         r#"{"id":1,"jsonrpc":"2.0","result":"method not found"}"#.to_owned(),

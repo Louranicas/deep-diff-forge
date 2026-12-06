@@ -182,8 +182,9 @@ def excess_verdict(extra: bytes, socks: list[Any], made: float, *, clock: Any = 
 
 def holder_answer(answer: bytes, holder: int) -> str:
     """What a slot holder's answer to `daemon.nonesuch` (id NO_METHOD_ID) shows: "data" for the
-    data slot's error METHOD_NOT_FOUND; "busy" for a control slot's refusal (RESOURCE_EXHAUSTED) or
-    a connection closed unanswered (past every slot). Anything else is a RuntimeError naming it."""
+    data slot's error METHOD_NOT_FOUND with that id; "busy" for a control slot's refusal
+    (RESOURCE_EXHAUSTED with a null id, as serve.rs's `refusal` writes it) or a
+    connection closed unanswered (past every slot). Anything else is a RuntimeError naming it."""
     if not answer:
         return "busy"
     try:
@@ -191,10 +192,10 @@ def holder_answer(answer: bytes, holder: int) -> str:
     except ValueError:
         response = None
     error = response.get("error") if isinstance(response, dict) else None
-    if isinstance(response, dict) and response.get("id") == NO_METHOD_ID and isinstance(error, dict):
-        if error.get("code") == METHOD_NOT_FOUND:
+    if isinstance(response, dict) and isinstance(error, dict):
+        if error.get("code") == METHOD_NOT_FOUND and response.get("id") == NO_METHOD_ID:
             return "data"
-        if error.get("code") == RESOURCE_EXHAUSTED:
+        if error.get("code") == RESOURCE_EXHAUSTED and response.get("id") in (None, NO_METHOD_ID):
             return "busy"
     raise RuntimeError(f"holder {holder}: daemon.nonesuch was answered with neither its error nor busy: {answer[:200]!r}")
 
