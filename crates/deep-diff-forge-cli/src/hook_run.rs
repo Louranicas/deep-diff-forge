@@ -50,10 +50,10 @@ use crate::hook::{
 use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_core::process::{Limits, run_bounded};
 use deep_diff_forge_patch::{
-    CommitAndParent, GitAcquireError, GitAcquireOptions, HeadState, InputGuards, JudgePatchError,
-    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond, dirty_submodules,
-    file_at_commit, has_uncommitted_changes, head_contains, head_state, judge_patch_probed,
-    named_commits, repository_dirs, staged_patch, worktrees,
+    CommitAndParent, GitAcquireError, GitAcquireOptions, GitEnvironment, HeadState, InputGuards,
+    JudgePatchError, Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
+    dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains, head_state,
+    judge_patch_probed, named_commits, repository_dirs, staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -178,24 +178,48 @@ impl Deadline {
         }
     }
 
-    /// Git options whose time limit is the time that is left, and with this deadline's
-    /// ceiling ([`Deadline::with_project`]).
+    /// Git options whose time limit is the time that is left, with this deadline's ceiling
+    /// ([`Deadline::with_project`]), started from the hooks' named environment
+    /// ([`hooks_git_environment`]) and with `LC_ALL=C` (lane HOOKS-ENV: Git's own words, which two
+    /// readings of the hooks look for, are the English ones on every call; before, only the
+    /// repository's discovery set it).
     fn git(self) -> GitAcquireOptions {
+        let mut env: Vec<(OsString, OsString)> = self
+            .ceiling
+            .map(|ceiling| {
+                (
+                    OsString::from("GIT_CEILING_DIRECTORIES"),
+                    ceiling.to_os_string(),
+                )
+            })
+            .into_iter()
+            .collect();
+        env.push((OsString::from("LC_ALL"), OsString::from("C")));
         GitAcquireOptions {
             time_limit: self.left(),
-            env: self
-                .ceiling
-                .map(|ceiling| {
-                    (
-                        OsString::from("GIT_CEILING_DIRECTORIES"),
-                        ceiling.to_os_string(),
-                    )
-                })
-                .into_iter()
-                .collect(),
+            env,
+            environment: hooks_git_environment().clone(),
             ..GitAcquireOptions::default()
         }
     }
+}
+
+/// What the hooks' own Git starts with (lane HOOKS-ENV, register KI-365, ruling 0 of the lane): a
+/// cleared environment with the names of `deep_diff_forge_core::git::hooks_environment` taken from
+/// the hook's own, read once a process; or, where the caller's `GIT_CONFIG_COUNT` set is not well
+/// formed, no Git at all, every call refused with words that name the variable. Before, the hooks'
+/// Git inherited the hook's whole environment less `ENV_REMOVED`, and an inherited variable outside
+/// that list could stop it before the judge (`GIT_CONFIG_PARAMETERS`, `GIT_ALLOC_LIMIT`, the two
+/// glob pathspec flags together; measured) or make it write a trace of its arguments and the
+/// scratch's paths into a file the variable named (`GIT_TRACE`).
+fn hooks_git_environment() -> &'static GitEnvironment {
+    static ONCE: std::sync::OnceLock<GitEnvironment> = std::sync::OnceLock::new();
+    ONCE.get_or_init(
+        || match deep_diff_forge_core::git::hooks_environment(std::env::vars_os()) {
+            Ok(kept) => GitEnvironment::Named(kept),
+            Err(words) => GitEnvironment::Refused(words),
+        },
+    )
 }
 
 /// The `GIT_CEILING_DIRECTORIES` the hook was started with, when it has one.
@@ -582,11 +606,8 @@ fn find(dir: &Path, deadline: Deadline) -> Found {
     if !dir.is_dir() {
         return Found::Gone;
     }
-    let mut options = deadline.git();
-    // Git's words are read below, so they must be the ones it was written with.
-    options
-        .env
-        .push((OsString::from("LC_ALL"), OsString::from("C")));
+    // Git's words are read below: every hooks' Git call has `LC_ALL=C` ([`Deadline::git`]).
+    let options = deadline.git();
     match repository_dirs(dir, &options) {
         Ok(dirs) => placed(dir, dirs),
         Err(ref error @ GitAcquireError::CommandFailed { ref stderr, .. })
