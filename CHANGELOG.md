@@ -8,6 +8,30 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Fixed
 
+- **What lane GATE's cuts left open in its tests is closed** (lane GATE-2, register KI-371; tests
+  and the gate's soak script only, no product change). `two_first_stops`: the two stops' processes
+  have one owner from their start until they are reaped; every wait, kill and reap goes through the
+  process's handle under one lock, so a reaped process is never signalled (before, on a timeout the
+  parent signalled process ids it had copied while the threads reaped the processes), a stop
+  registered after the stops were ended is killed and reaped at once, and the failure says, per
+  process, the status its reap returned. Three members show these schedules on the owner itself.
+  `a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both`: an attempt is credited
+  only when the time its stop had left when it came to its commits (the return of the slow listing
+  of commits) is measured from both sides, a lower bound greater than 7.00 s (from just before the
+  hook was started to the moment the test saw the stop's next call of Git begin) and an upper bound
+  at most 7.55 s; before, the upper bound alone, which a stop with 6.75 s left could meet. The
+  attempts are four at most, and fewer once the third commit has had five attempts (after that a
+  stop asks about one commit with no verdict, and none could ask about both). Measured, sampled:
+  alone 0 red of 5, each credited at its first attempt with its two bounds 7 to 23 ms apart; beside
+  12 busy loops 2 red of 2, every attempt inside the window and asking about one commit; it stays on
+  `tests/LOAD_SENSITIVE` with these figures. A constructed schedule in which the stop's first call
+  of Git begins 0.75 s late fails it (lower bounds 6.69 to 6.73 s, upper bounds 7.45 to 7.49 s);
+  credited by the upper bound alone, the same schedule passed. The soak's flood probe: the failure
+  to serve again after the flood, and an error of a connection from the silent pairs on, now carry
+  the earlier inconclusive attempts (before, the recovery's failure said none), with regression
+  tests. A slot holder's busy answer is read only in the shape the daemon writes (code 8 with an id
+  that is there and null), in the soak and in the daemon test.
+
 - **The look at a repository's Git directory takes up to 1,000,000 entries** (lane STREAM,
   register KI-035; 250,000 in the earlier commits of this release). A look past 1,000,000 entries (250,000 before lane STREAM) or 24 levels refuses too ("the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"). Every entry under the Git directory counts, a Git LFS object store under `.git/lfs` among them (measured with git-lfs 3.8.1: one entry per object and at most 65,792 fan-out directories): about 934,000 LFS objects in a packed repository (935,000 were 1,000,839 entries), about 467,000 while a large commit's objects are still loose (computed from those counts). After adding and committing 190,000 LFS files with automatic GC disabled, the loose Git objects tree contained 190,457 entries. `git gc` (a 5,000-file `git add` at the bound: 1,001,255 entries refused, 995,999 after it, answered) and, for LFS, `git lfs prune` (LFS objects of a commit ten days old replaced in a newer one: 1,001,009 entries refused, 997,019 after it, answered) can bring a repository back under the entry limit if enough loose Git objects can be packed or enough old local LFS objects are eligible for pruning. Every remaining entry still counts. In three warm-cache staged reads at exactly 1,000,000 entries, the full requests took 0.88–0.91 s and the server process peaked at 7,260–7,384 KiB. **Changed
   behaviour:** answered again where the earlier commits of this release refused (a Git directory of

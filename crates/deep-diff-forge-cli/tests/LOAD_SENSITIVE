@@ -51,11 +51,18 @@ session_start_states_the_contract_and_whether_a_stop_can_be_judged
 # KI-367 and no part of this entry.)
 a_stops_message_is_bounded_and_what_blocks_keeps_its_rule
 
-# The seven-second case (lane GATE of 0.11.2, register KI-331, logs ~/.cache/ddf-t/w112GATE/r16.log).
-# This fixture needs one delayed attempt that asks about both commits. It passed 3/3 alone.
-# Beside 12 busy loops on four CPUs it failed 2/2: each of ten attempts asked about one commit.
-# Their upper bounds at the commits were 7.44–7.50 s; the largest reported lower bound at the end
-# was 1.37 s. The time spent in the first ask and in preparing the next patch was not measured.
+# The seven-second case (lane GATE of 0.11.2, register KI-331, logs ~/.cache/ddf-t/w112GATE/r16.log;
+# measured again by lane GATE-2, register KI-371, logs ~/.cache/ddf-t/w113GATE2/logs/m2.log, m3.log).
+# This fixture needs one delayed attempt that asks about both commits, with the time its stop had
+# left when it came to its commits (the return of the slow listing) measured from both sides:
+# a lower bound greater than 7.00 s and an upper bound at most 7.55 s; four attempts at most.
+# At 159380ce it passed 5/5 alone, each on its first attempt (lower bounds 7.461–7.482 s, upper
+# bounds 7.478–7.497 s). Beside 12 busy loops on four CPUs it failed 2/2: each of eight attempts
+# came to its commits inside that window (lower bounds 7.440–7.469 s, upper bounds 7.460–7.492 s)
+# and asked about one commit; their lower bounds at the end were −0.08 to 1.28 s. Alone, at the
+# lane's first commit, the bound at the listing's return and the bound at the start of the
+# first ask were 1.35 to 3.21 s apart (ten attempts); what the stop did in that time, and under
+# the load, was not measured.
 a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both
 
 # Cause measured (lane Q3 of 0.11.1, 2026-11-27, logs ~/.cache/ddf-t/w111Q3/): the test, not
