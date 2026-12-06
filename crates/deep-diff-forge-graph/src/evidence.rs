@@ -2162,7 +2162,8 @@ fn floor_view(rule: &Rule) -> View {
 /// Whether `text` holds one of a rule's `tokens`, with the second listed floor exception (OD-E):
 /// `r#unsafe` is an identifier named `unsafe`, not the keyword, so `unsafe_added` reads the text
 /// with each such name blanked ([`without_raw_prefixes`], which the views of this version are
-/// read through already; the readings of 0.8.3 and 0.8.4 have their own views).
+/// read through already; the readings of 0.8.3 and 0.8.4 have their own views). A raw
+/// identifier that only begins `r#unsafe` (`r#unsafeunsafe`) is not that name (KI-360).
 fn tokens_hit(rule: &Rule, text: &str, tokens: &[&str]) -> bool {
     let unraw = (rule.signal == S::UnsafeAdded)
         .then(|| without_raw_prefixes(text))
@@ -2879,8 +2880,15 @@ fn without_raw_prefixes(text: &str) -> Option<String> {
         if starts && names {
             let out = out.get_or_insert_with(|| bytes.to_vec());
             // `r#unsafe` is the identifier `unsafe`, never the keyword: blanked whole (a listed
-            // floor exception, [`tokens_hit`])
-            let name = if text[at + 2..].starts_with("unsafe") {
+            // floor exception, [`tokens_hit`]). A name that goes on with an ASCII letter, digit
+            // or `_` (`r#unsafe_x`, `r#unsafeunsafe`, `r#unsafereqwest`) is another name, and
+            // only its `r#` is blanked, as of any other: blanked whole, its rest stood alone and
+            // read as a word (KI-360: `r#unsafeunsafe` was unsafe code, `r#unsafereqwest::x` a
+            // fetch). After a byte past ASCII the eight stay blanked, as before: the readers take
+            // such a byte for a boundary, so `unsafe` before it would read as the keyword, and
+            // the compiler's white space past ASCII ends the name `unsafe` there.
+            let goes_on = bytes.get(at + 8).is_some_and(|b| is_ident(*b));
+            let name = if text[at + 2..].starts_with("unsafe") && !goes_on {
                 8
             } else {
                 2
@@ -5991,22 +5999,42 @@ mod tests {
     /// ([`secret_as_0_8_3_read_it`], written out in this module) find one on the line as it is
     /// (every secret rule reads it so). `hunk_matches_in` asks the product's reading of a
     /// secret, [`looks_like_secret`], whose later forms 0.8.3 did not have: with it alone as
-    /// the reference, a test agrees with whatever the product attributes (KI-337).
+    /// the reference, a test agrees with whatever the product attributes (KI-337). Likewise an
+    /// `unsafe_added` item is kept only where the token `unsafe` stands in that release's own
+    /// view of the line ([`legacy_views`]) as it is, without the blanking of raw identifiers
+    /// ([`without_raw_prefixes`]) that this version reads it through: OD-E's exception
+    /// `r#unsafe` only takes away from 0.8.3's `unsafe`, and with the product's blanking alone
+    /// as the reference, a test agreed with KI-360's `unsafe` in `r#unsafeunsafe`.
     fn found_by_0_8_3(hunk: &PatchHunk, kind: &FileKind) -> Vec<(Side, S, u32)> {
         let rules: Vec<&Rule> = RELEASED_RULES
             .iter()
             .filter(|r| kind.admits(r.scope))
             .collect();
+        let views = (kind.language == Some(Language::Rust)).then(|| legacy_views(hunk));
+        let added = |number: u32| {
+            hunk.lines
+                .iter()
+                .position(|line| line.kind == PatchLineKind::Added && line.new_line == Some(number))
+        };
         hunk_matches_in(hunk, kind.language, &rules, Asked::Released)
             .into_iter()
-            .filter(|&(side, signal, number)| {
-                signal != S::SecretLike
-                    || hunk.lines.iter().any(|line| {
-                        side == Side::New
-                            && line.kind == PatchLineKind::Added
-                            && line.new_line == Some(number)
-                            && secret_as_0_8_3_read_it(&line.text)
-                    })
+            .filter(|&(side, signal, number)| match signal {
+                S::SecretLike => hunk.lines.iter().any(|line| {
+                    side == Side::New
+                        && line.kind == PatchLineKind::Added
+                        && line.new_line == Some(number)
+                        && secret_as_0_8_3_read_it(&line.text)
+                }),
+                S::UnsafeAdded => {
+                    side == Side::New
+                        && added(number).is_some_and(|at| {
+                            views
+                                .as_ref()
+                                .and_then(|views| views.lines[at].1.as_deref())
+                                .is_some_and(|view| has_token(view, "unsafe"))
+                        })
+                }
+                _ => true,
             })
             .collect()
     }
@@ -6060,7 +6088,7 @@ mod tests {
     /// are cut, and in many a cut after the first 32 items of all readings would have dropped
     /// an item 0.8.3 listed.
     ///
-    /// Half of the lines hold a token form: 0.8.3's own (`AKIA`), two of the seven 0.10.0
+    /// Four lines in nine hold a token form: 0.8.3's own (`AKIA`), two of the seven 0.10.0
     /// added and one of the six of 0.11.2, each built here at run time. What 0.8.3 lists and
     /// finds is read with its own eleven forms ([`found_by_0_8_3`]), not the product's table.
     /// Until KI-337 the lines held no token and the reference asked the product's own secret
@@ -6070,13 +6098,13 @@ mod tests {
     /// files: it is counted from the product's marks, so it is not the property check, which
     /// is `bounded_list_holds`).
     ///
-    /// The reference is written out from the v0.8.3 source for `secret_like` only; for every
+    /// The reference is independent of the product's reading for `secret_like` (0.8.3's own
+    /// forms, written out from the v0.8.3 source) and for `unsafe_added` (the token in 0.8.3's
+    /// own view of the line, without this version's blanking of raw identifiers); for every
     /// other signal it asks the product's own reading (`hunk_matches_in`), so it does not hold
-    /// the property against a fault in that reading. KI-360 is one: a raw identifier that
-    /// begins `r#unsafe` and goes on with `unsafe` is a false `unsafe_added` marked as
-    /// 0.8.3's (held as stated by
-    /// `a_raw_identifier_that_begins_r_unsafe_takes_0_8_3_s_place_as_stated`); the generator
-    /// has no such piece, since this test would fail with one until package RAW-UNSAFE.
+    /// the property against a fault in that reading. One line in nine is `r#unsafeunsafe`, a
+    /// raw identifier that only begins `r#unsafe` (KI-360): until package RAW-UNSAFE it was a
+    /// false `unsafe_added` marked as 0.8.3's, and 32 of them pushed out an item 0.8.3 listed.
     #[test]
     fn the_bounded_list_holds_every_item_0_8_3_listed() {
         use std::fmt::Write as _;
@@ -6103,8 +6131,10 @@ mod tests {
             seed ^= seed << 17;
             usize::try_from(seed % (below as u64)).unwrap()
         };
-        // A rule token, or a token form: 0.8.3's, two of 0.10.0's, one of 0.11.2's.
+        // A rule token, a raw identifier that only begins `r#unsafe` (KI-360), or a token
+        // form: 0.8.3's, two of 0.10.0's, one of 0.11.2's.
         let mut tokens: Vec<String> = ATOMS[..4].iter().map(|t| (*t).to_owned()).collect();
+        tokens.push("r#unsafeunsafe".to_owned());
         tokens.extend([
             format!("k = \"{}{}{}\";", "AK", "IA", "Q".repeat(16)),
             format!("k = \"{}{}{}\";", "glp", "at-", "q".repeat(20)),
@@ -8990,18 +9020,17 @@ mod tests {
         }
     }
 
-    /// KI-360 as stated in `docs/reference/risk-ranking.md` and
-    /// `docs/ALGORITHMS_AND_HEURISTICS.md` (lane RANK-ATTR's review, the Claude reviewer's M1):
-    /// since 0.11.0 the reading of the floor exception `r#unsafe` ([`without_raw_prefixes`])
-    /// blanks the eight bytes of a raw identifier that begins `r#unsafe` and goes on with
-    /// `unsafe` (`r#unsafeunsafe`), so a false `unsafe_added` is found there and marked as
-    /// release 0.8.3's by `legacy_hits` and `Asking`; 32 such lines push out an item 0.8.3
-    /// listed. The reviewer's input: a Rust file changed by 32 hunks each adding
-    /// `r#unsafeunsafe`, then a hunk adding `unsafe { f() }` (line 354), which 0.8.3 and 0.10.0
-    /// list. This test holds the limit AS STATED: it turns red when package RAW-UNSAFE (KI-360)
-    /// lands, and is then replaced by the property (line 354 listed, no item on one such line).
+    /// KI-360 (lane RANK-ATTR's review, the Claude reviewer's M1; package RAW-UNSAFE): a raw
+    /// identifier that begins `r#unsafe` and goes on with an ASCII letter, digit or `_` is one
+    /// identifier, `unsafe…`, and raises nothing by its name. From 0.11.0 to 0.11.2 before this
+    /// package, the reading of the floor exception `r#unsafe` ([`without_raw_prefixes`]) blanked
+    /// its first eight bytes, so `r#unsafeunsafe` was unsafe code, and the item was marked as
+    /// release 0.8.3's (`legacy_hits`, `Asking`): the reviewer's input, a Rust file changed by 32
+    /// hunks each adding `r#unsafeunsafe`, then a hunk adding `unsafe { f() }` (line 354), left
+    /// out line 354, which 0.8.3 and 0.10.0 list. Now line 354 is listed and nothing is found on
+    /// the 32 lines, by any reading.
     #[test]
-    fn a_raw_identifier_that_begins_r_unsafe_takes_0_8_3_s_place_as_stated() {
+    fn a_raw_identifier_that_only_begins_r_unsafe_keeps_0_8_3_s_item_listed() {
         use std::fmt::Write as _;
         let mut patch = "--- a/src/a.rs\n+++ b/src/a.rs\n".to_owned();
         for i in 0..32_u32 {
@@ -9012,24 +9041,162 @@ mod tests {
         let file = parse(&patch).unwrap().remove(0);
         let ranked = crate::rank::RankedFile::scored(&file);
         let listed: Vec<(S, u32)> = ranked.evidence.iter().map(|e| (e.signal, e.line)).collect();
-        let stated = "KI-360 as stated (package RAW-UNSAFE has landed? then replace this test)";
-        assert!(ranked.evidence_truncated, "{stated}: {listed:?}");
-        assert!(
-            !listed.contains(&(S::UnsafeAdded, 354)),
-            "{stated}: the item 0.8.3 listed is listed: {listed:?}"
-        );
         assert_eq!(
             listed,
-            (0..32)
-                .map(|i| (S::UnsafeAdded, 11 * i + 2))
-                .collect::<Vec<_>>(),
-            "{stated}"
+            [(S::UnsafeAdded, 354)],
+            "KI-360: the item 0.8.3 lists (line 354) is listed, and no line r#unsafeunsafe holds an item"
         );
-        assert_eq!(
-            signals(&added("src/a.rs", &["r#unsafeunsafe"])),
-            [S::UnsafeAdded],
-            "{stated}: one such line alone raises unsafe_added (0.8.3 and 0.10.0 raise nothing)"
-        );
+        assert!(!ranked.evidence_truncated, "KI-360: {listed:?}");
+        let kind = FileKind::of(&file);
+        for hunk in &file.patch_twin.hunks[..32] {
+            assert_eq!(
+                released_hits(hunk, &kind.legacy_rules()),
+                [],
+                "KI-360: the reading of 0.8.3 for Rust (legacy_hits) finds unsafe code in r#unsafeunsafe"
+            );
+            let rules: Vec<&Rule> = RELEASED_RULES
+                .iter()
+                .filter(|r| kind.admits(r.scope))
+                .collect();
+            assert_eq!(
+                scan_hunk(
+                    hunk,
+                    kind.language,
+                    &rules,
+                    Asked::All,
+                    None,
+                    &Work::default()
+                ),
+                [],
+                "KI-360: the first reading (scan_hunk, Asking) finds unsafe code in r#unsafeunsafe"
+            );
+        }
+    }
+
+    /// KI-360, the name as the readers read it: `r#unsafe` followed by an ASCII letter, digit or
+    /// `_` and a rest reads as the plain identifier `unsafe` and that rest (both raise nothing
+    /// here), for the token of every signal the Rust readers have (the rules' tokens, and the
+    /// words of [`rust_tokens`]: panic paths, stubs, trivial assertions, skipped and removed
+    /// tests, suppressions, swallowed errors) and a credential form (built here at run time).
+    /// From 0.11.0 to 0.11.2 before package RAW-UNSAFE each raised its signal (the rest after
+    /// eight blanks read as a word). `r#unsafe` followed by anything else is the name `unsafe`
+    /// and stays blank whole (OD-E): punctuation, ASCII white space, the compiler's white space
+    /// past ASCII, and a byte past ASCII, which the readers take for a boundary.
+    #[test]
+    fn a_raw_identifier_that_only_begins_r_unsafe_is_read_as_the_name_it_is() {
+        let key = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
+        let added_rests: [&str; 24] = [
+            "unsafe",
+            "unsafe { f() }",
+            "_x",
+            "9",
+            "reqwest::x",
+            "reqwest::get(u)",
+            "ureq::get(u)",
+            "TcpStream::connect(a)",
+            "UdpSocket::bind(a)",
+            "Command::new(x)",
+            "todo!()",
+            "unimplemented!()",
+            "panic!(\"p\")",
+            "unreachable!()",
+            "assert!(true)",
+            "assert_eq!(1, 1)",
+            "debug_assert!(true)",
+            "x::r#unsafe",
+            "Err(_) => {}",
+            key.as_str(),
+            "_",
+            "Z",
+            "0",
+            "unsafe_code",
+        ];
+        for rest in added_rests {
+            for (head, tail) in [("", ""), ("let a = ", ";"), ("match r { ", " }")] {
+                let raw = format!("{head}r#unsafe{rest}{tail}");
+                let plain = format!("{head}unsafe{rest}{tail}");
+                let found = signals(&added("src/a.rs", &[raw.as_str()]));
+                assert_eq!(
+                    found,
+                    signals(&added("src/a.rs", &[plain.as_str()])),
+                    "KI-360: a raw identifier that begins r#unsafe ({} bytes) reads otherwise than \
+                     the plain name",
+                    raw.len()
+                );
+                assert_eq!(
+                    found,
+                    [],
+                    "KI-360: r#unsafe and a rest of {} bytes raises a signal",
+                    rest.len()
+                );
+            }
+        }
+        for line in [
+            "x.r#unsafeunwrap()",
+            "x.r#unsafeexpect(\"e\")",
+            "#[r#unsafeignore]",
+            "#[r#unsafeallow(dead_code)]",
+            "#![r#unsafeallow(dead_code)]",
+            "#[r#unsafeexpect(dead_code)]",
+            "#[r#unsafecfg_attr(test, ignore)]",
+            "#[cfg_attr(test, r#unsafeignore)]",
+        ] {
+            assert_eq!(signals(&added("src/a.rs", &[line])), [], "KI-360: {line}");
+        }
+        for line in [
+            "#[r#unsafetest]",
+            "#[r#unsafetokio::test]",
+            "#[r#unsaferstest]",
+        ] {
+            assert_eq!(signals(&removed("src/a.rs", &[line])), [], "KI-360: {line}");
+        }
+        // The name `unsafe` itself (OD-E): blank whole, whatever follows it.
+        for after in [
+            "",
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "}",
+            ".",
+            ",",
+            ";",
+            ":",
+            "::x",
+            "=",
+            "!",
+            "?",
+            "<",
+            ">",
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "&",
+            "|",
+            "^",
+            "@",
+            "#",
+            "'",
+            "\"\"",
+            "~",
+            "$",
+            " ",
+            "\t",
+            "\u{200e}{ f() }",
+            "\u{85}{ f() }",
+            "\u{2028}",
+            "\u{e9}",
+        ] {
+            let line = format!("r#unsafe{after}");
+            let found = signals(&added("src/a.rs", &[line.as_str()]));
+            assert!(
+                !found.contains(&S::UnsafeAdded),
+                "OD-E: the name unsafe is not unsafe code: {line:?}"
+            );
+        }
     }
 
     /// The rows [`secret_of_0_8_3`] reads are release 0.8.3's eleven forms, row for row, as its
