@@ -8673,15 +8673,21 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         );
         break;
     }
-    // Over seven seconds left: the commit whose turn it is, then `c`. A stop made again for
-    // lack of time comes to its commits 2.5 seconds earlier than the one before it (over seven
-    // seconds is also over ten): the time a loaded host takes of a stop before its first call
-    // of Git, and between two asks, is the host's, and with a fixed moment every stop made
-    // again on such a host lacked the same time (lane GATE of 0.11.2, KI-331).
-    let mut late_by = 33.5;
+    // Over seven seconds left: the commit whose turn it is, then `c`. Only a stop that came to
+    // its commits inside this case's window counts for it: with over seven seconds of its
+    // judging left and, by the test's own measure, at most 7.55 (`left_at_commits`: the most it
+    // can have had). Every stop is held to what the test asserts of any stop: the first asked
+    // is the one whose turn it is, the second `c`, what is written is what was asked, and fewer
+    // than both is right only for a stop that ended with under three seconds of its judging
+    // left. A stop outside the window, or one the machine took the time of, is made again; when
+    // none of five came to its commits inside the window and asked about both, the case was not
+    // exercised and the test fails. (Lane GATE of 0.11.2 had made each stop come to its commits
+    // earlier than the one before, and a stop with ten seconds could then stand in for this
+    // case: Astra's GATE-A-M3.)
+    let window = (7.0, JUDGING - 33.5 + 0.05);
+    let mut outside = Vec::new();
     loop {
-        let late = late_stop(&root, &scratch, &script, &log, late_by);
-        late_by -= 2.5;
+        let late = late_stop(&root, &scratch, &script, &log, 33.5);
         let decision = &late.decision;
         written_is_what_was_asked(
             &commits,
@@ -8695,25 +8701,37 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         }
         if late.submitted.len() >= 2 {
             assert_eq!(late.submitted[1], commits[2].1, "{decision}");
+        } else {
+            // Fewer than both were asked about. That is right only for a stop that ran out
+            // of its time: one that ended with three seconds of its judging left had the
+            // time for the next ask (the turn has moved on if one was asked; `c` is still the
+            // other).
+            assert!(
+                late.left_at_end < ASK_FLOOR + 0.05,
+                "{:?} only, and the stop ended with at least {:.2} seconds of its judging left: {decision}",
+                late.submitted,
+                late.left_at_end
+            );
+        }
+        let inside = window.0 < late.left_at_commits && late.left_at_commits <= window.1;
+        if inside && late.submitted.len() >= 2 {
             break;
         }
-        // Fewer than both were asked about. That is right only for a stop that ran out
-        // of its time: one that ended with three seconds of its judging left had the
-        // time for the next ask. Otherwise the machine took it, and the stop is made
-        // again (the turn has moved on if one was asked; `c` is still the other).
+        outside.push(format!(
+            "at most {:.2} s left at its commits, at least {:.2} s at its end, asked {:?}",
+            late.left_at_commits, late.left_at_end, late.submitted
+        ));
         assert!(
-            late.left_at_end < ASK_FLOOR + 0.05,
-            "{:?} only, and the stop ended with at least {:.2} seconds of its judging left: {decision}",
-            late.submitted,
-            late.left_at_end
-        );
-        again += 1;
-        assert!(
-            again <= 4,
-            "the stops came to their commits without the time the test needs: {decision}"
+            outside.len() < 5,
+            "the seven-second case was not exercised: none of five stops came to its commits with over {} and at most {:.2} seconds of its judging left and asked about both: {outside:?}",
+            window.0,
+            window.1
         );
     }
-    println!("stops made again for lack of time: {again}");
+    println!(
+        "stops made again for lack of time: {again}; stops of the seven-second case made again: {}",
+        outside.len()
+    );
 }
 
 /// Review V4 round 17, VD4R17-L-1, as reproduced. The session began in the project's main
