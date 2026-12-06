@@ -1172,6 +1172,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   old pin named the tag object of an earlier `v2` (2.0.20), not a commit; the cargo-deny the
   action runs moves from 0.19.8 to 0.20.2, the version the same jobs already install for the
   fuzz harness.
+- **CodeQL action 4.39.4 to 4.39.5** (pull request 145, its CodeQL lines only), pinned by the
+  release's commit. Not taken from that pull request: `cargo-deny-action` v2.1.5, which runs
+  cargo-deny 0.22.2 while the jobs' own install and the local gate run 0.20.2 (it stays at
+  v2.1.1), and its `action-gh-release` line, the same 3.0.4 commit under a 3.0.3 comment.
 ### Fixed (lane LEARN: the learning store keeps its own budget; its errors are shown safely)
 
 - **`learn record` no longer writes the record that makes the store unreadable** (register
