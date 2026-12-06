@@ -112,8 +112,9 @@ pub const ENV_SET: &[(&str, &str)] = &[
 /// when set. `PATH` (Git and the programs a filter of the user's configuration names), `HOME` and
 /// `XDG_CONFIG_HOME` (the user's configuration, ignore and attributes files), the three variables
 /// of Git's protected configuration, `GIT_DISCOVERY_ACROSS_FILESYSTEM` (the reference: "as the
-/// session has it"), `TMPDIR`, and `GIT_EXEC_PATH` (where the user's Git finds its own programs,
-/// trusted as `PATH` is). Measured without each on the lane's fixtures: without `PATH`, `HOME`,
+/// session has it"), `GIT_CEILING_DIRECTORIES` (the caller's ceiling finds the project as it is;
+/// the hooks' later calls replace it with the ceiling less the project's trees), `TMPDIR`, and
+/// `GIT_EXEC_PATH` (where the user's Git finds its own programs, trusted as `PATH` is). Measured without each on the lane's fixtures: without `PATH`, `HOME`,
 /// `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_SYSTEM` (where the user's filter was
 /// defined there) a stop named an untouched linked tree as having changes that are not committed;
 /// without `HOME` and `XDG_CONFIG_HOME` the user's ignore file was not read and an ignored file
@@ -130,6 +131,7 @@ pub const HOOKS_KEPT: &[&str] = &[
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_NOSYSTEM",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CEILING_DIRECTORIES",
     "TMPDIR",
     "GIT_EXEC_PATH",
 ];
