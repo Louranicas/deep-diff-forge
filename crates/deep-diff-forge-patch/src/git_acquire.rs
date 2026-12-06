@@ -1219,7 +1219,34 @@ fn system_reading(path: &Path) -> std::io::Result<PathBuf> {
     if let Some(given) = runner_tests::GIVEN_READING.with(|given| given.borrow().clone()) {
         return Ok(given);
     }
+    // (lane MAC2: a reading given for one path only, so that a test can give one look a
+    // disagreeing reading while the other looks of the same walk read the system's)
+    #[cfg(all(test, unix))]
+    if let Some(given) = runner_tests::GIVEN_FOR.with(|given| {
+        given
+            .borrow()
+            .iter()
+            .find(|(at, _)| at == path)
+            .map(|(_, reading)| reading.clone())
+    }) {
+        return Ok(given);
+    }
     std::fs::canonicalize(path)
+}
+
+/// `path` resolved where the system's reading ([`system_reading`]) and this server's walk
+/// ([`resolved_as_git_reads`]) name the same place, whatever that place is (a directory, a
+/// `.git` file, a file); `None` otherwise. Lane MAC2 of 0.11.2 (KI-343, found by reading before
+/// any release): lane C2.10's looks at a nested `.git` and at a link on the way resolved by the
+/// system's reading alone, and macOS's `realpath(3)` takes `<file>/..` inside a link's text by
+/// its text where the kernel, through which Git opens the same entry, refuses it (ENOTDIR): a
+/// nested `.git` link `f/..` named its own directory, which the walk took for a repository Git
+/// reads and did not enter, while Git, finding no repository there, entered it and read a `.git`
+/// below it that led outside. On Linux the two readings never differ where the system's
+/// succeeds (lane C2.8m), so nothing answered there before is refused.
+fn agreed_path(path: &Path) -> Option<PathBuf> {
+    let real = system_reading(path).ok()?;
+    (resolved_as_git_reads(path).as_deref() == Some(real.as_path())).then_some(real)
 }
 
 /// [`canonical_dir`] with the system's reading `system` given: the unit tests give one that
@@ -1730,7 +1757,8 @@ fn nested_git_dir(
         Err(_) => return Err(Indirection::NestedUnlooked),
         Ok(_) => {}
     }
-    let resolved = std::fs::canonicalize(&dotgit).map_err(|_| Indirection::Nested)?;
+    // (lane MAC2, KI-343: only where the system's reading and the walk agree)
+    let resolved = agreed_path(&dotgit).ok_or(Indirection::Nested)?;
     if !allowed(&resolved) {
         return Err(Indirection::Nested);
     }
@@ -1800,7 +1828,11 @@ fn nested_git_dir(
             }
             Err(_) => return Err(Indirection::NestedUnlooked),
             Ok(found) if found.file_type().is_symlink() => {
-                let to = std::fs::canonicalize(&at).map_err(|_| Indirection::Nested)?;
+                // (the system's reading alone: where it takes `<file>/..` by its text and the
+                // kernel refuses, `searchable` below asks the kernel, which refuses too, and the
+                // directory is entered; pinned by
+                // `a_link_the_kernel_cannot_follow_leaves_the_directory_entered`)
+                let to = system_reading(&at).map_err(|_| Indirection::Nested)?;
                 if !allowed(&to) {
                     return Err(Indirection::Nested);
                 }
@@ -2204,8 +2236,9 @@ impl<'a> OnTheWay<'a> {
                 Ok(false)
             }
             Err(_) => Err(Indirection::WayUnlooked),
-            Ok(found) if found.file_type().is_symlink() => match std::fs::canonicalize(&at) {
-                Ok(resolved) if (self.allowed)(&resolved) => Ok(true),
+            // (lane MAC2, KI-343: only where the system's reading and the walk agree)
+            Ok(found) if found.file_type().is_symlink() => match agreed_path(&at) {
+                Some(resolved) if (self.allowed)(&resolved) => Ok(true),
                 _ => Err(Indirection::LinkOnTheWay),
             },
             Ok(found) => Ok(found.is_dir()),
@@ -3050,6 +3083,145 @@ mod runner_tests {
         /// The reading [`system_reading`] gives in this thread instead of the system's, when set.
         pub(super) static GIVEN_READING: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// Readings [`system_reading`] gives in this thread for these paths only (lane MAC2).
+        pub(super) static GIVEN_FOR: std::cell::RefCell<Vec<(PathBuf, PathBuf)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Run `look` with `reading` given as the system's reading of `at` alone (lane MAC2).
+    fn with_reading_for<T>(at: &Path, reading: &Path, look: impl FnOnce() -> T) -> T {
+        GIVEN_FOR.with(|given| {
+            given
+                .borrow_mut()
+                .push((at.to_path_buf(), reading.to_path_buf()));
+        });
+        let out = look();
+        GIVEN_FOR.with(|given| given.borrow_mut().clear());
+        out
+    }
+
+    /// A Git directory's shape at `git`: `HEAD` naming a ref, `objects` and `refs` directories.
+    fn git_dir_shape(git: &Path) {
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    /// Lane MAC2 of 0.11.2 (KI-343, site B): a nested `.git` that is a link whose text holds
+    /// `<file>/..` (`D/.git -> f/..`, beside `D/HEAD`, `D/objects`, `D/refs`). macOS's
+    /// `realpath(3)` names `D` by the text; the kernel, through which Git opens `D/.git`, refuses
+    /// it, so Git takes `D` for no repository and enters it. Given macOS's reading, the look
+    /// refuses (`Nested`): it does not take `D` for a repository the walk may skip. The system's
+    /// own reading here (Linux: ENOTDIR) refuses too; the agreeing control, a `.git` link to a
+    /// Git directory, is a repository; its sibling `D/.git -> f/../gitfile` is refused the same way.
+    #[test]
+    fn a_nested_git_link_is_taken_only_where_the_systems_reading_agrees_with_the_walk() {
+        let dir = Scratch::new("mac2-nested-link");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let git_dir = top.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let allowed = |path: &Path| path.starts_with(&top);
+        let d = top.join("D");
+        git_dir_shape(&d);
+        std::fs::write(d.join("f"), "x\n").unwrap();
+        std::os::unix::fs::symlink("f/..", d.join(".git")).unwrap();
+        let given = with_reading_for(&d.join(".git"), &d, || {
+            nested_git_dir(&d, &git_dir, &allowed)
+        });
+        assert!(
+            matches!(given, Err(Indirection::Nested)),
+            "a reading of D/.git -> f/.. by its text was taken by the nested look"
+        );
+        assert!(
+            matches!(
+                nested_git_dir(&d, &git_dir, &allowed),
+                Err(Indirection::Nested)
+            ),
+            "(control) the system's own reading, nothing given"
+        );
+        // the sibling: `f/../gitfile`, the file naming a Git directory inside the roots
+        let s = top.join("S");
+        git_dir_shape(&s.join("G"));
+        std::fs::write(s.join("f"), "x\n").unwrap();
+        std::fs::write(s.join("gitfile"), "gitdir: G\n").unwrap();
+        std::os::unix::fs::symlink("f/../gitfile", s.join(".git")).unwrap();
+        let given = with_reading_for(&s.join(".git"), &s.join("gitfile"), || {
+            nested_git_dir(&s, &git_dir, &allowed)
+        });
+        assert!(
+            matches!(given, Err(Indirection::Nested)),
+            "a reading of S/.git -> f/../gitfile by its text was taken by the nested look"
+        );
+        // the control: a link the two readings agree on, to a Git directory
+        let c = top.join("C");
+        git_dir_shape(&top.join("CG"));
+        std::fs::create_dir_all(&c).unwrap();
+        std::os::unix::fs::symlink("../CG", c.join(".git")).unwrap();
+        assert!(
+            matches!(
+                nested_git_dir(&c, &git_dir, &allowed),
+                Ok(Nested::Repository)
+            ),
+            "(control) an agreeing link to a Git directory"
+        );
+    }
+
+    /// Lane MAC2 of 0.11.2 (KI-343, site D): a link on the way to a compared path whose text
+    /// holds `<file>/..` (`p -> f/..`): macOS's `realpath(3)` names the top by the text, and the
+    /// kernel refuses it. Given that reading, the look refuses (`LinkOnTheWay`) rather than going
+    /// on beneath; the system's own reading here refuses too; the control, a link to a directory
+    /// inside, goes on.
+    #[test]
+    fn a_link_on_the_way_is_followed_only_where_the_systems_reading_agrees_with_the_walk() {
+        let dir = Scratch::new("mac2-way-link");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(top.join("f"), "x\n").unwrap();
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::os::unix::fs::symlink("f/..", top.join("p")).unwrap();
+        std::os::unix::fs::symlink("sub", top.join("q")).unwrap();
+        let allowed = |path: &Path| path.starts_with(&top);
+        let look = |prefix: &[u8]| {
+            let deadline = deadline_after(std::time::Duration::from_secs(30));
+            OnTheWay::new(&top, &allowed, deadline).prefix(prefix)
+        };
+        assert_eq!(
+            with_reading_for(&top.join("p"), &top, || look(b"p")),
+            Err(Indirection::LinkOnTheWay),
+            "a reading of p -> f/.. by its text was followed"
+        );
+        assert_eq!(
+            look(b"p"),
+            Err(Indirection::LinkOnTheWay),
+            "(control) the system's own reading, nothing given"
+        );
+        assert_eq!(look(b"q"), Ok(true), "(control) an agreeing link inside");
+    }
+
+    /// Lane MAC2 of 0.11.2 (KI-343, site C, no change): a nested Git directory whose `objects` is
+    /// a link with `<file>/..` in its text. Given macOS's reading of it (the directory holding
+    /// `f`, inside the roots), the look still leaves the directory `Plain`, so the walk enters it,
+    /// as Git does: whether `objects` may be searched is asked of the kernel (`searchable`),
+    /// which refuses `f/..` as Git's `access` does.
+    #[test]
+    fn a_link_the_kernel_cannot_follow_leaves_the_directory_entered() {
+        let dir = Scratch::new("mac2-objects-link");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let git_dir = top.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let allowed = |path: &Path| path.starts_with(&top);
+        let d = top.join("D");
+        let git = d.join(".git");
+        std::fs::create_dir_all(git.join("refs")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git.join("f"), "x\n").unwrap();
+        std::os::unix::fs::symlink("f/..", git.join("objects")).unwrap();
+        let given = with_reading_for(&git.join("objects"), &git, || {
+            nested_git_dir(&d, &git_dir, &allowed)
+        });
+        assert!(
+            matches!(given, Ok(Nested::Plain)),
+            "a reading of objects -> f/.. by its text made D a repository the walk skips"
+        );
     }
 
     /// The closing of lane C2.8m, row 4: [`canonical_dir`] itself goes through the agreement.
