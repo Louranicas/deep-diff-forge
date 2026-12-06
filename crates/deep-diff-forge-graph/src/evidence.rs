@@ -9106,8 +9106,7 @@ mod tests {
     /// tests, suppressions, swallowed errors) and a credential form (built here at run time).
     /// From 0.11.0 to 0.11.2 before package RAW-UNSAFE each raised its signal (the rest after
     /// eight blanks read as a word). `r#unsafe` followed by anything else is the name `unsafe`
-    /// and stays blank whole (OD-E): punctuation, ASCII white space, the compiler's white space
-    /// past ASCII, and a byte past ASCII, which the readers take for a boundary.
+    /// and stays blank whole (OD-E: `the_name_r_unsafe_is_blank_whole_whatever_else_follows_it`).
     #[test]
     fn a_raw_identifier_that_only_begins_r_unsafe_is_read_as_the_name_it_is() {
         let key = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
@@ -9176,7 +9175,15 @@ mod tests {
         ] {
             assert_eq!(signals(&removed("src/a.rs", &[line])), [], "KI-360: {line}");
         }
-        // The name `unsafe` itself (OD-E): blank whole, whatever follows it.
+    }
+
+    /// OD-E with KI-360's repair: `r#unsafe` followed by anything but an ASCII letter, digit or
+    /// `_` is the name `unsafe` and is blanked whole, so it is no unsafe code: punctuation, ASCII
+    /// white space, the end of the line, the compiler's white space past ASCII (where the name
+    /// ends) and a character past ASCII (which the readers take for a boundary, so that
+    /// `unsafe` before it would read as the keyword).
+    #[test]
+    fn the_name_r_unsafe_is_blank_whole_whatever_else_follows_it() {
         for after in [
             "",
             "(",
