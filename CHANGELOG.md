@@ -28,10 +28,10 @@ it); 0.11.1's view cursors are refused; the scorer fingerprint moves; the counci
 Linux only. The hook state is still v13 and the ledger's form is unchanged. Known issues and stated
 limits are under [Known issues and stated limits](docs/release-notes/0.11.2.md#known-issues-and-stated-limits).
 
-To be published as the signed tag `v0.11.2` by the owner's release run, as 0.11.1 was: on GitLab,
-the place of release, with mirrors on Gitea and Forgejo, a Linux x86_64 binary built on the owner's
-machine and its `RELEASE-MANIFEST.json` signed beside `SHA256SUMS`, a release page mirrored on
-GitHub and the crates on crates.io from the tag.
+The owner's release run builds the Linux x86_64 binary on the owner's machine and signs tag
+`v0.11.2`, its `RELEASE-MANIFEST.json` and `SHA256SUMS`; the steps that follow it publish the
+release as 0.11.1's was: on GitLab, the place of release, with mirrors on Gitea and Forgejo, a
+release page mirrored on GitHub and the crates on crates.io from the tag.
 
 ### Security
 

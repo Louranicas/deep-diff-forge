@@ -13,9 +13,10 @@ for.
   what it was given, with an advisory: [DDF-2026-013](docs/advisories/DDF-2026-013.md) (nineteen sections, each
   with the releases it was measured in, what 0.11.2 does and what stays). The advisory is published
   with the release: as a file in `docs/advisories/` of the signed tag `v0.11.2`, which the owner's release
-  run publishes as 0.11.1's was: on GitLab (the place of release), Gitea and Forgejo with a binary
-  built locally for Linux x86_64 and its `RELEASE-MANIFEST.json` signed beside `SHA256SUMS`, mirrored
-  on GitHub with its release page, and with its crates on crates.io. Its changed behaviour, each change with its remedy, and its
+  run signs; the steps that follow it publish the release as 0.11.1's was: on GitLab (the place of
+  release), Gitea and Forgejo with a binary built locally for Linux x86_64 and its
+  `RELEASE-MANIFEST.json` signed beside `SHA256SUMS`, mirrored on GitHub with its release page, and
+  with its crates on crates.io. Its changed behaviour, each change with its remedy, and its
   known issues and stated limits are in its [release notes](docs/release-notes/0.11.2.md).
 - 0.11.1 fixes one miss of 0.11.0 and 0.10.0, with an advisory:
   [DDF-2026-012](docs/advisories/DDF-2026-012.md) (a commit that a session left without its stop could
@@ -130,7 +131,7 @@ Fixes land on `main` first and reach users in the next tagged release.
 | Version | State | Security fixes |
 | --- | --- | --- |
 | `main` | Unreleased work after the newest tag | Land here first. |
-| `v0.11.2` (2026-12-07) | Published by the owner's release run, as 0.11.1 was | While it is the newest released minor line. |
+| `v0.11.2` (2026-12-07) | Published by the steps that follow the owner's release run, as 0.11.1 was | While it is the newest released minor line. |
 | `v0.11.1` (2026-11-30) | Published, superseded | No. Reads, hooks and gates that reached or reported what lay outside what they were given ([DDF-2026-013](docs/advisories/DDF-2026-013.md)); 0.11.2 fixes them. |
 | `v0.11.0` (2026-11-25) | Published, superseded | No. A commit left without its stop could loosen the policy for itself and for the next session's own work ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. Sections 1, 2, 7 and 17 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 fixes them. |
 | `v0.10.0` (2026-11-23) | Published, superseded | No. `eval` and `agent doctor --gate` with the reader of their output gone ([DDF-2026-011](docs/advisories/DDF-2026-011.md)), and a source file a stray byte makes binary ([DDF-2026-006](docs/advisories/DDF-2026-006.md), the miss it declared); 0.11.0 fixes them. The next session's own work judged under a left commit's edit of the policy ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. Sections 1, 2, 7 and 17 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 fixes them. |

@@ -7,8 +7,8 @@ This document defines how Deep-Diff-Forge moves from commit to public artifact.
 - **0.11.2** is a security release: it repairs faults of 0.11.1 that let a read of a repository, a
   hook or a gate reach or report what lay outside what it was given
   ([DDF-2026-013](advisories/DDF-2026-013.md)). Its changed behaviour, each change with its remedy,
-  and its known issues and stated limits are in its [release notes](release-notes/0.11.2.md). It is
-  released as the signed tag `v0.11.2`, to be published by the owner's release run as 0.11.1 was (below).
+  and its known issues and stated limits are in its [release notes](release-notes/0.11.2.md). The owner's
+  release run signs tag `v0.11.2`; it is published as described below.
 - **0.11.1** closes the hole 0.11.0 stated too narrowly: a commit that a session left without
   its stop could loosen the policy for itself and for the next fresh session's own work
   ([DDF-2026-012](advisories/DDF-2026-012.md), 0.10.0 and 0.11.0). A stop judges each unit under the
@@ -98,7 +98,7 @@ This document defines how Deep-Diff-Forge moves from commit to public artifact.
 Semantic versioning. The plan below is the original 2026-06 sequence, kept as
 written; the releases did not follow it (`v0.2.0` already held 12 crates,
 including the TUI, daemon and learning crates; the review and SDK crates came
-later; 0.11.2 is the newest release):
+later; this tree prepares 0.11.2):
 
 ```text
 0.1.0: model and CLI bootstrap

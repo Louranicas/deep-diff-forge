@@ -23,7 +23,7 @@ The framework is designed for:
 
 ## Status 2026-10-28 (0.3.0), rechecked 2026-11-01
 
-- Workspace version 0.11.2, released as the signed tag `v0.11.2` (to be published by the owner's release run on GitLab, Gitea and Forgejo, as 0.11.1 was; binaries built locally for Linux x86_64, with `RELEASE-MANIFEST.json` signed beside `SHA256SUMS`; GitHub mirrors the release page); the tag before it is `v0.11.1` (2026-11-30). 14 crates under `crates/`
+- Workspace version 0.11.2. The owner's release run builds the Linux x86_64 binary locally and signs tag `v0.11.2`, `RELEASE-MANIFEST.json` and `SHA256SUMS`; the steps that follow it publish the release on GitLab, Gitea and Forgejo and mirror the release page on GitHub. The preceding tag is `v0.11.1` (2026-11-30). 14 crates under `crates/`
   (core, patch, projection, pipeline, syntax, graph, agent, tui, cluster,
   learning, daemon, review, sdk, cli); edition 2024, MSRV 1.88, toolchain
   1.99.1. Internal edges: [`crate-edges.txt`](crate-edges.txt).
