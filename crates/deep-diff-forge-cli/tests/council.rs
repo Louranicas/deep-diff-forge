@@ -294,51 +294,97 @@ impl Drop for Members {
     }
 }
 
-/// A gate member's output. On Linux: true, and the member goes on to its own expectations,
-/// unchanged. Off Linux (KI-342) the platform's true expectation is the refusal of every gate, so
-/// this checks the exit code (4), the sentence, that no gate or sandbox job was made and that the
-/// runtime was asked nothing but `image inspect`; a mismatch is recorded for the report at the end
-/// of the test, and false ends the member there.
-fn gate_ran(f: &Fixture, out: &Output, member: &str) -> bool {
-    if cfg!(target_os = "linux") {
-        return true;
+/// The stand-in runtime's call log so far (each call's first two words, one JSON line each); an
+/// absent log is no call yet.
+fn runtime_calls(f: &Fixture) -> std::io::Result<Vec<String>> {
+    match fs::read_to_string(f.bin.join("runtime-calls.log")) {
+        Ok(log) => Ok(log.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let jobs = fs::read_dir(f.run.join("jobs"))
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("gate-") || name.starts_with("sandbox-"))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let asked = fs::read_to_string(f.bin.join("runtime-calls.log"))
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| *line != r#"["image", "inspect"]"#)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+}
+
+/// The calls logged before a gate call, for [`gate_ran`]'s count (lane MAC2, ruling 2 row 4).
+fn calls_before(f: &Fixture) -> Vec<String> {
+    runtime_calls(f).unwrap_or_else(|error| panic!("the runtime's call log: {:?}", error.kind()))
+}
+
+/// What the refusal of every gate off Linux (KI-342) requires of one gate call whose fixture
+/// completed preparation and image lookup, each with its evidence read (ruling 2, row 4: an
+/// unreadable piece of evidence is a mismatch, never an empty one): exit 4; a line of stderr that
+/// is exactly `error: ` and the sentence; a jobs directory that can be read, every entry of it too,
+/// with no gate or sandbox job; and, since `before` (the log before the call), exactly one call of
+/// the runtime, `image inspect`. Returns the mismatches.
+fn refusal_mismatches(f: &Fixture, out: &Output, before: &[String]) -> Vec<String> {
     let mut wrong = Vec::new();
     if out.status.code() != Some(4) {
         wrong.push(format!("exit {:?}, expected Some(4)", out.status.code()));
     }
-    if !stderr.contains(&format!("error: {OFF_LINUX_REFUSAL}")) {
-        wrong.push("the sentence is missing".to_owned());
+    let line = format!("error: {OFF_LINUX_REFUSAL}");
+    if !String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .any(|seen| seen == line)
+    {
+        wrong.push("no stderr line is the complete diagnostic".to_owned());
     }
-    if !jobs.is_empty() {
-        wrong.push(format!("jobs were made: {jobs:?}"));
+    match fs::read_dir(f.run.join("jobs")) {
+        Err(error) => wrong.push(format!(
+            "the jobs directory could not be read: {:?}",
+            error.kind()
+        )),
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Err(error) => wrong.push(format!(
+                        "an entry of the jobs directory could not be read: {:?}",
+                        error.kind()
+                    )),
+                    Ok(entry) => {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with("gate-") || name.starts_with("sandbox-") {
+                            wrong.push(format!("a job was made: {name}"));
+                        }
+                    }
+                }
+            }
+        }
     }
-    if !asked.is_empty() {
-        wrong.push(format!("the runtime was asked: {asked:?}"));
+    match fs::read_to_string(f.bin.join("runtime-calls.log")) {
+        Err(error) => wrong.push(format!(
+            "the runtime's call log could not be read: {:?}",
+            error.kind()
+        )),
+        Ok(log) => {
+            let calls = log.lines().collect::<Vec<_>>();
+            if calls.len() < before.len() || calls[..before.len()] != *before {
+                wrong.push("the runtime's call log changed before this call".to_owned());
+            } else if calls[before.len()..] != [r#"["image", "inspect"]"#] {
+                wrong.push(format!(
+                    "the runtime was asked {:?}, expected one image inspect",
+                    &calls[before.len()..]
+                ));
+            }
+        }
     }
+    wrong
+}
+
+/// A gate member's output. On Linux: true, and the member goes on to its own expectations,
+/// unchanged. Off Linux (KI-342) the platform's true expectation is the refusal of every gate
+/// ([`refusal_mismatches`], `before` the runtime's call log before the call); a mismatch is
+/// recorded for the report at the end of the test, and false ends the member there.
+fn gate_ran(f: &Fixture, out: &Output, before: &[String], member: &str) -> bool {
+    if cfg!(target_os = "linux") {
+        return true;
+    }
+    let wrong = refusal_mismatches(f, out, before);
     if !wrong.is_empty() {
         OFF_LINUX_MISMATCHES.with_borrow_mut(|list| {
             list.push(format!(
                 "{} / {member}: {}; stderr: {}",
                 std::thread::current().name().unwrap_or("?"),
                 wrong.join("; "),
-                stderr.trim()
+                String::from_utf8_lossy(&out.stderr).trim()
             ));
         });
     }
@@ -346,16 +392,65 @@ fn gate_ran(f: &Fixture, out: &Output, member: &str) -> bool {
 }
 
 /// A gate member: `ran!(&f, f.gate("tests"), "member", return)` is the gate's output on Linux;
-/// off Linux it checks the refusal of every gate ([`gate_ran`]) and ends the member with the
-/// given words (`return`, `continue`, or `break 'label`).
+/// off Linux it checks the refusal of every gate ([`gate_ran`], against the runtime's call log
+/// read before the gate call) and ends the member with the given words (`return`, `continue`, or
+/// `break 'label`).
 macro_rules! ran {
     ($f:expr, $out:expr, $member:expr, $($end:tt)+) => {{
+        let before = calls_before($f);
         let out = $out;
-        if !gate_ran($f, &out, $member) {
+        if !gate_ran($f, &out, &before, $member) {
             $($end)+;
         }
         out
     }};
+}
+
+/// Lane MAC2 (ruling 2, row 4): the refusal check of every gate off Linux fails without its
+/// evidence, on every system (it is used off Linux only). Control: exit 4, the complete line,
+/// a readable empty jobs directory, one `image inspect` since `before`: no mismatch. Each member
+/// takes one piece away or changes it and must be named by its own words.
+#[test]
+fn the_refusal_check_needs_its_evidence() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let f = Fixture::new();
+    let jobs = f.run.join("jobs");
+    let log = f.bin.join("runtime-calls.log");
+    let inspect = "[\"image\", \"inspect\"]\n";
+    let refused = |code: i32, stderr: &str| Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    let line = format!("error: {OFF_LINUX_REFUSAL}\n");
+    let reset = || {
+        fs::create_dir_all(&jobs).unwrap();
+        fs::write(&log, inspect).unwrap();
+    };
+    reset();
+    assert_eq!(
+        refusal_mismatches(&f, &refused(4, &line), &[]),
+        Vec::<String>::new(),
+        "(control)"
+    );
+    let words = |out: &Output, before: &[String]| refusal_mismatches(&f, out, before).join("; ");
+    assert!(words(&refused(0, &line), &[]).contains("expected Some(4)"));
+    let appended = format!("error: {OFF_LINUX_REFUSAL} and more\n");
+    assert!(words(&refused(4, &appended), &[]).contains("complete diagnostic"));
+    fs::write(&log, format!("{inspect}{inspect}")).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("expected one image inspect"));
+    fs::write(&log, "[\"info\", \"--format\"]\n").unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("expected one image inspect"));
+    fs::remove_file(&log).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("call log could not be read"));
+    reset();
+    let other = vec!["[\"rm\", \"--force\"]".to_owned()];
+    assert!(words(&refused(4, &line), &other).contains("changed before this call"));
+    fs::create_dir(jobs.join("gate-tests")).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("a job was made: gate-tests"));
+    fs::remove_dir(jobs.join("gate-tests")).unwrap();
+    fs::remove_dir(&jobs).unwrap();
+    assert!(words(&refused(4, &line), &[]).contains("jobs directory could not be read"));
 }
 
 /// The stand-in provider. It records the descriptors it holds: from `/proc/self/fd` (Linux), or,
@@ -2488,10 +2583,11 @@ fn a_control_command_descendant_is_killed_when_the_runtime_exits() {
     f.prepare();
     f.install_gate("valid");
     let start = Instant::now();
+    let before = calls_before(&f);
     let result = f.gate_with("tests", "orphan_inspect");
     // Off Linux the gate is refused (KI-342) after the image lookup this member is about, so the
     // lookup's own bound is still checked there.
-    if gate_ran(&f, &result, "orphan_inspect") {
+    if gate_ran(&f, &result, &before, "orphan_inspect") {
         assert_eq!(
             result.status.code(),
             Some(0),
@@ -2627,8 +2723,9 @@ fn a_changed_workspace_or_held_lock_is_refused_before_any_job_slot() {
     f.install_gate("valid");
     fs::write(f.run.join("controller.lock"), "another controller\n").unwrap();
     // Off Linux the refusal of every gate comes first; the lock is still left alone.
+    let before = calls_before(&f);
     let result = f.gate("tests");
-    if gate_ran(&f, &result, "held lock") {
+    if gate_ran(&f, &result, &before, "held lock") {
         assert_eq!(result.status.code(), Some(4));
     }
     assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
@@ -2932,10 +3029,11 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
         let f = Fixture::new();
         f.prepare();
         f.install_gate("valid");
+        let before = calls_before(&f);
         let result = f.gate_with("tests", mode);
         // `bad_env_json` is refused at `image inspect`, before the platform is judged (KI-342):
         // its own words on every system.
-        if mode != "bad_env_json" && !gate_ran(&f, &result, mode) {
+        if mode != "bad_env_json" && !gate_ran(&f, &result, &before, mode) {
             continue;
         }
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -3096,6 +3194,117 @@ fn a_relative_path_entry_is_never_searched() {
     assert!(!marker.exists());
 }
 
+/// The names of a hand-over the macOS wrapper of `a_provider_gets_only_the_allow_listed_environment`
+/// recorded (lane MAC2, ruling 2 row 3): per start of the provider, a line `argc N LAST` (the
+/// wrapper's argument count and its last argument), then the wrapper's own `ps -E -ww -o command=`
+/// line: the command (`/bin/sh`, the wrapper's path, its N arguments: one token each, none holds a
+/// space), then the environment the product started it with, each `NAME=value`, separated by
+/// spaces. Per start: the sorted names of every token after the command (each must hold `=`; no
+/// identifier filter), and whether the test's own control token `DDF_CN_OPERATOR_NAME=operator-control`
+/// is among them. The framing is checked: the token before the environment is the last argument,
+/// and the first token of the environment holds `=`. A token after the command with no `=` (a value
+/// holding a space) is an error, so it fails loudly rather than passing. Errors name positions
+/// and names, never a value.
+fn hand_over_names(record: &str) -> Result<Vec<(Vec<String>, bool)>, String> {
+    let mut starts = Vec::new();
+    let mut lines = record.lines();
+    while let Some(head) = lines.next() {
+        let rest = head
+            .strip_prefix("argc ")
+            .ok_or_else(|| format!("record {}: no `argc` line", starts.len()))?;
+        let (argc, last) = rest.split_once(' ').unwrap_or((rest, ""));
+        let argc = argc
+            .parse::<usize>()
+            .map_err(|_| format!("record {}: the argument count does not parse", starts.len()))?;
+        let line = lines
+            .next()
+            .ok_or_else(|| format!("record {}: no `ps -E` line", starts.len()))?;
+        let tokens = line.split(' ').collect::<Vec<_>>();
+        let command = argc + 2;
+        if tokens.len() <= command {
+            return Err(format!(
+                "record {}: {} tokens, none after a command of {command}",
+                starts.len(),
+                tokens.len()
+            ));
+        }
+        if argc > 0 && tokens[command - 1] != last {
+            return Err(format!(
+                "record {}: the token before the environment (at {}) is not the last argument",
+                starts.len(),
+                command - 1
+            ));
+        }
+        let mut names = Vec::new();
+        let mut control = false;
+        for (at, token) in tokens.iter().enumerate().skip(command) {
+            let Some((name, _)) = token.split_once('=') else {
+                return Err(format!(
+                    "record {}: the token at {at} holds no `=` (a value holding a space?)",
+                    starts.len()
+                ));
+            };
+            control |= *token == "DDF_CN_OPERATOR_NAME=operator-control";
+            names.push(name.to_owned());
+        }
+        names.sort();
+        starts.push((names, control));
+    }
+    Ok(starts)
+}
+
+/// Lane MAC2 (ruling 2, row 3): how `hand_over_names` reads a record, on every system (the macOS
+/// branch that uses it runs on macOS only). Records written here, with values that stand for no
+/// real environment: an argument holding `=` stays in the command; every name after it is taken,
+/// a name that is no identifier too; the control is per record; a cut framing, a missing line or
+/// a token without `=` is an error that names no value.
+#[test]
+fn the_hand_over_record_is_read_by_names_and_its_framing_is_checked() {
+    let good = "argc 2 -\n/bin/sh /f/codex -c=x - ZED=1 A.B=2 DDF_CN_OPERATOR_NAME=operator-control\nargc 1 --version\n/bin/sh /f/codex --version ZED=1\n";
+    assert_eq!(
+        hand_over_names(good),
+        Ok(vec![
+            (
+                vec![
+                    "A.B".to_owned(),
+                    "DDF_CN_OPERATOR_NAME".to_owned(),
+                    "ZED".to_owned()
+                ],
+                true
+            ),
+            (vec!["ZED".to_owned()], false),
+        ])
+    );
+    assert_eq!(hand_over_names(""), Ok(Vec::new()));
+    for (case, record, words) in [
+        (
+            "a value holding a space",
+            "argc 0 \n/bin/sh /f/codex A=SECRET-VALUE more\n",
+            "holds no `=`",
+        ),
+        (
+            "the command longer than counted",
+            "argc 1 -\n/bin/sh /f/codex extra - A=SECRET-VALUE\n",
+            "not the last argument",
+        ),
+        ("no ps line", "argc 1 -\n", "no `ps -E` line"),
+        (
+            "no argc line",
+            "/bin/sh /f/codex A=SECRET-VALUE\n",
+            "no `argc` line",
+        ),
+        (
+            "nothing after the command",
+            "argc 1 -\n/bin/sh /f/codex -\n",
+            "none after a command",
+        ),
+    ] {
+        let why = hand_over_names(record).unwrap_err();
+        assert!(why.contains(words), "{case}: {why}");
+        assert!(!why.contains("SECRET-VALUE"), "{case}: a value was shown");
+    }
+}
+
 /// KI-022: a provider starts with the allow-listed environment only: the built-in exact names,
 /// the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
 /// secret-shaped variable of the controller. The job records the names (no value) and the CLI's
@@ -3133,7 +3342,7 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         fs::rename(f.bin.join("codex"), py.join("codex")).unwrap();
         fs::write(
             f.bin.join("codex"),
-            "#!/bin/sh\nprintf 'argc %s\\n' \"$#\" >> \"${0%/*}/env-start-codex.txt\"\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
+            "#!/bin/sh\nlast=\nfor last; do :; done\nprintf 'argc %s %s\\n' \"$#\" \"$last\" >> \"${0%/*}/env-start-codex.txt\"\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(f.bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -3213,43 +3422,29 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         .collect::<Vec<_>>();
     names.sort();
     if !cfg!(target_os = "linux") {
-        // The kernel's copy of what the product started the wrapper with, one `ps -E` line per
-        // run after a line `argc N` the wrapper writes: the command (`/bin/sh`, the wrapper's
-        // path and its N arguments, one token each: none holds a space), then the environment,
-        // each `NAME=value`, separated by spaces. Only names are taken from it and only names
-        // are ever printed (CI's logs are public: a value the product passed by mistake must not
-        // be shown by the test). A value holding a space makes extra tokens; one that does not
-        // look like `NAME=` is dropped. (Control, on the test's own value: a name and value the
-        // product passes is a token of it, so an empty or cut record cannot pass.)
+        // The kernel's copy of what the product started the wrapper with, one record per start
+        // of the provider (the review and `--version`), parsed by `hand_over_names`: names
+        // only, and only names are ever printed (CI's logs are public: a value the product
+        // passed by mistake must not be shown by the test).
         let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
-        let mut skip = None;
-        let mut control = false;
-        let mut start_names = Vec::new();
-        for line in start.lines() {
-            if let Some(argc) = line.strip_prefix("argc ") {
-                skip = argc.trim().parse::<usize>().ok().map(|argc| argc + 2);
-                continue;
-            }
-            let Some(command) = skip.take() else {
-                continue;
-            };
-            for token in line.split(' ').skip(command) {
-                control |= token == "DDF_CN_OPERATOR_NAME=operator-control";
-                if let Some((name, _)) = token.split_once('=')
-                    && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    start_names.push(name.to_owned());
-                }
-            }
+        let starts = hand_over_names(&start)
+            .unwrap_or_else(|why| panic!("the kernel's record of the hand-over: {why}"));
+        assert_eq!(starts.len(), 2, "one record per start of the provider");
+        for (at, (start_names, control)) in starts.iter().enumerate() {
+            // (control, on the test's own value: a name and value the product passes is a token
+            // of each record, so an empty or cut record cannot pass)
+            assert!(
+                control,
+                "(control) start {at}: the kernel's record of the hand-over, its names: {start_names:?}"
+            );
+            assert_eq!(
+                serde_json::json!(start_names),
+                record["environment_names"],
+                "start {at}: the names the product started the provider with, by the kernel's record, against the record"
+            );
         }
-        start_names.sort();
-        start_names.dedup();
-        assert!(
-            control,
-            "(control) the kernel's record of the hand-over, its names: {start_names:?}"
-        );
-        // What the shell hands on to its children.
+        // What the shell hands on to its children: beyond the record, the shell's own (the
+        // kernel's records equal the record).
         let mut handed = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
             .unwrap()
             .lines()
@@ -3257,45 +3452,19 @@ fn a_provider_gets_only_the_allow_listed_environment() {
             .collect::<Vec<_>>();
         handed.sort();
         handed.dedup();
-        // Each name the shell hands on beyond the record is one the shell sets for itself
-        // (`PWD`, `OLDPWD`, `SHLVL`, `_`) and is shown absent from what the product started it
-        // with; then what the product started the provider with is exactly the record.
-        let shell_own = ["PWD", "OLDPWD", "SHLVL", "_"];
-        let by_the_shell = handed
+        // Each name the stand-in saw beyond the record was added after the hand-over: by the
+        // shell (it hands the name on), or by the interpreter (one of the five, which the shell
+        // does not hand on). Exactly those are left out of the comparison below.
+        let extra = names
             .iter()
             .filter(|name| !recorded.iter().any(|r| r == *name))
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in &by_the_shell {
-            assert!(
-                shell_own.contains(&name.as_str()) && !start_names.contains(name),
-                "{name} reached the provider beyond the record, and not by the shell alone; the hand-over's names: {start_names:?}"
-            );
-        }
-        let started = handed
-            .iter()
-            .filter(|name| !by_the_shell.contains(name))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            record["environment_names"],
-            serde_json::json!(started),
-            "the provider was started with other names than the record"
-        );
-        // The interpreter added only the five, none of which the shell handed on; then the
-        // names left out of the comparison below are exactly those the shell and the
-        // interpreter were each shown to add.
-        let added = names
-            .iter()
-            .filter(|name| !handed.contains(name))
+            .filter(|name| !handed.contains(name) && !INTERPRETER_ADDS.contains(&name.as_str()))
             .collect::<Vec<_>>();
         assert!(
-            added
-                .iter()
-                .all(|name| INTERPRETER_ADDS.contains(&name.as_str())),
-            "the interpreter added {added:?}"
+            extra.is_empty(),
+            "names neither the shell nor the interpreter was shown to add: {extra:?}"
         );
-        names.retain(|name| started.contains(name));
+        names.retain(|name| recorded.iter().any(|r| r == name));
     }
     assert_eq!(record["environment_names"], serde_json::json!(names));
     assert!(
@@ -3432,10 +3601,11 @@ fn the_restart_marker_reaches_no_child_and_a_stray_one_is_named() {
             None => outer.env_remove(key),
         };
     }
+    let before = calls_before(&f);
     let gate = outer.output().unwrap();
     // Off Linux the re-started controller refuses the gate (KI-342) after asking the runtime for
     // the image, so the marker is still looked for in what the runtime saw.
-    if gate_ran(&f, &gate, "re-started controller") {
+    if gate_ran(&f, &gate, &before, "re-started controller") {
         assert_eq!(
             gate.status.code(),
             Some(0),
