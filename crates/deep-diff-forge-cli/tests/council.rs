@@ -3119,8 +3119,12 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         ("GITHUB_TOKEN", "ghp_cn022canaryNOTASECRET0000000000000"),
         ("AWS_SECRET_ACCESS_KEY", "cn022-aws-canary-not-a-secret"),
     ];
-    // So off Linux a `/bin/sh` wrapper records the environment the provider was started with
-    // before any interpreter runs, and the stand-in runs behind it from `fake-bin/py`.
+    // So off Linux a `/bin/sh` wrapper stands in front of the stand-in (which runs from
+    // `fake-bin/py`) and records two things before any interpreter runs: the kernel's copy of
+    // the environment the product started it with (`ps -E` of the wrapper's own process, which
+    // the shell's start-up does not change), and what the shell hands on to its children
+    // (`/usr/bin/env`), for both of the provider's runs (the review and `--version`, started with
+    // the same environment), appended. Run 47033031363 showed the shell adds `PWD` and `SHLVL`.
     let records = if cfg!(target_os = "linux") {
         f.bin.clone()
     } else {
@@ -3129,7 +3133,7 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         fs::rename(f.bin.join("codex"), py.join("codex")).unwrap();
         fs::write(
             f.bin.join("codex"),
-            "#!/bin/sh\n/usr/bin/env > \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
+            "#!/bin/sh\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(f.bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -3209,29 +3213,53 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         .collect::<Vec<_>>();
     names.sort();
     if !cfg!(target_os = "linux") {
-        // What the provider was started with, less what the shell itself sets and the product
-        // did not pass, is exactly the record: the product passed nothing else.
-        let shell_own = ["PWD", "OLDPWD", "SHLVL", "_"];
-        let mut started = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
+        // The kernel's copy of what the product started the wrapper with: the wrapper's command
+        // line, then its environment, each `NAME=value`, separated by spaces. (Control: a name
+        // and value the product passes is in it, so an empty or cut record cannot pass.)
+        let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
+        assert!(
+            start.contains(" DDF_CN_OPERATOR_NAME=operator-control"),
+            "(control) the kernel's record of the hand-over: {start}"
+        );
+        // What the shell hands on to its children.
+        let mut handed = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
             .unwrap()
             .lines()
             .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
-            .filter(|name| {
-                !shell_own.contains(&name.as_str()) || recorded.iter().any(|r| r == name)
-            })
             .collect::<Vec<_>>();
-        started.sort();
-        started.dedup();
+        handed.sort();
+        handed.dedup();
+        // Each name the shell hands on beyond the record is one the shell sets for itself
+        // (`PWD`, `OLDPWD`, `SHLVL`, `_`) and is shown absent from what the product started it
+        // with; then what the product started the provider with is exactly the record.
+        let shell_own = ["PWD", "OLDPWD", "SHLVL", "_"];
+        let by_the_shell = handed
+            .iter()
+            .filter(|name| !recorded.iter().any(|r| r == *name))
+            .cloned()
+            .collect::<Vec<_>>();
+        for name in &by_the_shell {
+            assert!(
+                shell_own.contains(&name.as_str()) && !start.contains(&format!(" {name}=")),
+                "{name} reached the provider beyond the record, and not by the shell alone: {start}"
+            );
+        }
+        let started = handed
+            .iter()
+            .filter(|name| !by_the_shell.contains(name))
+            .cloned()
+            .collect::<Vec<_>>();
         assert_eq!(
             record["environment_names"],
             serde_json::json!(started),
             "the provider was started with other names than the record"
         );
-        // The interpreter added only the five, none of which the provider was started with;
-        // exactly those are left out of the comparison below.
+        // The interpreter added only the five, none of which the shell handed on; then the
+        // names left out of the comparison below are exactly those the shell and the
+        // interpreter were each shown to add.
         let added = names
             .iter()
-            .filter(|name| !started.contains(name))
+            .filter(|name| !handed.contains(name))
             .collect::<Vec<_>>();
         assert!(
             added
