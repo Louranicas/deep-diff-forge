@@ -1308,6 +1308,10 @@ through as the server sends them.
   of the Python client (its README, `pyproject.toml`, the reference) and the README's version are
   held by a test to the client's own version, which the workspace's version holds, so a release
   cannot name an older tag.
+  The README says that pip builds the client with setuptools 69 or later and fetches it from the
+  package index unless `--no-build-isolation` finds it installed (register KI-194: measured with
+  `--no-index` in a fresh virtual environment, where the install stops at "No matching
+  distribution found for setuptools>=69").
 
 ## [0.11.1] - 2026-11-30
 

@@ -8,7 +8,9 @@ binary or build it with Cargo first.
 
 ## Installation
 
-Not on PyPI; install from a local checkout or directly from Git:
+Not on PyPI; install from a local checkout or directly from Git. The client
+depends on nothing, but pip builds it with setuptools 69 or later, which it
+fetches from the package index unless `--no-build-isolation` finds it installed:
 
 ```bash
 python3 -m pip install ./sdk/python
