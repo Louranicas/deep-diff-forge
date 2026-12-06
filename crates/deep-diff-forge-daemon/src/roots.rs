@@ -183,6 +183,20 @@ mod tests {
         }
     }
 
+    /// The held handle keeps the deleted root's inode allocated (no link to it is left, and its
+    /// identity is the one recorded), so no directory made later can be given that inode number.
+    /// The member above cannot force ext4 to reuse a number; this one holds the property itself.
+    #[test]
+    fn a_held_root_keeps_its_inode_after_it_is_deleted() {
+        let (_scratch, root) = scratch_root("roots-kept");
+        let held = AllowedRoots::hold(std::slice::from_ref(&root)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let handle = held.handles.first().expect("the root is held open");
+        let meta = handle.metadata().unwrap();
+        assert_eq!((meta.dev(), meta.ino()), held.ids[0]);
+        assert_eq!(meta.nlink(), 0, "the deleted root has no name left");
+    }
+
     /// The original directory moved away and back is the root again: the handle names it.
     #[test]
     fn the_original_directory_restored_is_the_root_again() {
