@@ -5,6 +5,16 @@
 //! requests in one process, and each answer is held to the recorded one under the replay rule
 //! (docs/reference/mcp-sdk-daemon.md): the shape (member names, types and order), the error
 //! codes and the error messages exactly, and every value exactly after the named normalisations.
+//!
+//! Provenance: the head line names the binary by its SHA-256 ([`PUBLISHED`]), which is the
+//! recorder's claim; the file's own SHA-256 is pinned ([`TRANSCRIPT_SHA256`]), so an edited row
+//! fails here. `scripts/record_protocol_transcript.sh --check BINARY` records the requests twice
+//! with that binary and fails unless the two recordings agree outside the run-dependent values; it
+//! does not compare them with this file, so that the rows are the published binary's answers
+//! remains the recorder's claim (the pin holds only that they have not changed since). What the
+//! replay reaches (and so what
+//! `docs/reference/mcp-sdk-daemon.md` may say it holds) is measured by
+//! `the_reference_says_what_the_replay_reaches`.
 #![expect(
     clippy::disallowed_methods,
     reason = "integration test: drives real processes, the environment and wall-clock time"
@@ -16,6 +26,9 @@ use std::process::{Command, Stdio};
 
 const TRANSCRIPT: &str = include_str!("../../../fixtures/protocol/v2-transcript.jsonl");
 const PUBLISHED: &str = "121503a8d292da951c31e33e8b59bf33b54dd316e3d6ec3055e5c4bfac18e9ff";
+/// The SHA-256 of `fixtures/protocol/v2-transcript.jsonl` as recorded (register KI-272: the head
+/// line's `binary_sha256` alone let an edited response row pass).
+const TRANSCRIPT_SHA256: &str = "2da00c0027dfe4d37d75256f73522e009eeb47fd30274bea6f577fe2d73a4fcb";
 
 /// Methods whose result's top-level `version` is the engine's version (the rule names them;
 /// `daemon.metrics` by ruling R-F1).
@@ -120,6 +133,11 @@ struct Record {
 }
 
 fn transcript() -> Vec<Record> {
+    assert_eq!(
+        deep_diff_forge_core::sha256_hex(TRANSCRIPT.as_bytes()),
+        TRANSCRIPT_SHA256,
+        "the transcript is not the one recorded"
+    );
     let mut lines = TRANSCRIPT.lines();
     let head: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(head["binary_sha256"], PUBLISHED, "{head}");
@@ -441,13 +459,15 @@ fn protocol_3(request: &str, recorded: &mut Value, tree: &Value) -> Option<Strin
     }
 }
 
-/// F5a.2: a client of protocol 3 and a daemon of release 0.10.0. The old daemon is a stub that
-/// answers from the transcript, so no old binary is needed: `engine.initialize` with
-/// `protocol: 3` is error 2 naming the versions it speaks, and `diff.diagnostics` is -32601,
-/// so a client knows the daemon is too old (F5b turns that into `ProtocolTooOld`). This tree's
-/// daemon serves both.
+/// F5a.2: the two requests a protocol-2 daemon refused, which this tree's `rpc` serves. The first
+/// two assertions check the fixture: the transcript's recorded answers of the published 0.10.0
+/// (`engine.initialize` with `protocol: 3` is error 2 naming the versions it speaks,
+/// `diff.diagnostics` is -32601), the answers both SDKs' old-daemon tests serve from it
+/// (`client.rs` `an_old_daemon_is_named_never_worked_around`, Python
+/// `test_an_old_daemon_raises_protocol_too_old`), which turn them into `ProtocolTooOld`. This test
+/// runs no client (register KI-272): it holds that this tree's `rpc` serves both requests.
 #[test]
-fn a_new_client_on_a_protocol_2_daemon_gets_a_named_refusal() {
+fn this_tree_serves_the_two_requests_a_protocol_2_daemon_refused() {
     let records = transcript();
     let old = |method: &str, protocol: Option<u64>| -> (&Record, Value) {
         let record = records
@@ -493,6 +513,91 @@ fn a_new_client_on_a_protocol_2_daemon_gets_a_named_refusal() {
         new[1]["result"]["schema"], "deep-diff-forge.diagnostics.v0",
         "{}",
         new[1]
+    );
+}
+
+/// Register KI-271: the replay holds every protocol-2 method's params, results, codes and messages
+/// only where its requests reach, and the reference says where that is. Measured here from the
+/// transcript: the methods with a result row (`review.change` has none: its rows are its missing
+/// `repo` and its refusal without `--allow-repo`, both required), the error codes answered, and the
+/// longest request and answer; the sentence of `docs/reference/mcp-sdk-daemon.md` that names them must be the
+/// one these figures give.
+#[test]
+fn the_reference_says_what_the_replay_reaches() {
+    let records = transcript();
+    let (mut codes, mut change, mut longest) = (std::collections::BTreeSet::new(), Vec::new(), 0);
+    let mut longest_answer = 0;
+    let mut answered = std::collections::BTreeSet::new();
+    for record in &records {
+        longest = longest.max(record.request.len());
+        longest_answer = longest_answer.max(record.response.len());
+        let answer: Value = serde_json::from_str(&record.response).unwrap();
+        if let Some(code) = answer["error"]["code"].as_i64() {
+            codes.insert(code);
+        }
+        if answer.get("result").is_some() {
+            answered.insert(method(&record.request));
+        }
+        if method(&record.request) == "review.change" {
+            change.push(answer["error"]["message"].as_str().map(str::to_owned));
+        }
+    }
+    // Both refusals are reached, and nothing else of `review.change` (review round 1: an `all`
+    // did not require both).
+    let change: std::collections::BTreeSet<Option<String>> = change.into_iter().collect();
+    assert_eq!(
+        change,
+        [
+            "missing string param 'repo'",
+            "this server reads no repositories; start it with --allow-repo <path>"
+        ]
+        .into_iter()
+        .map(|m| Some(m.to_owned()))
+        .collect(),
+        "the review.change rows"
+    );
+    let protocol_2: std::collections::BTreeSet<String> = deep_diff_forge_daemon::METHODS
+        .iter()
+        .filter(|m| m.since <= 2 && m.name != "review.change")
+        .map(|m| m.name.to_owned())
+        .collect();
+    assert_eq!(answered, protocol_2, "the methods with a result row");
+    for unreached in [3, 6, 8, -32000] {
+        assert!(
+            !codes.contains(&unreached),
+            "error {unreached} is reached now"
+        );
+    }
+    let codes: Vec<String> = codes.iter().map(i64::to_string).collect();
+    // The line cap is 80 MiB: an answer of a few KiB is not near it.
+    assert!(longest_answer < 1 << 20, "{longest_answer}");
+    let thousands = |n: usize| {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let sentence = format!(
+        "the replay reaches the {} requests a published 0.10.0 binary answered: the results of every protocol-2 method but `review.change`; errors {}; no request longer than {} bytes; and no answer longer than {} bytes. The replay checks the missing repo parameter and the refusal without --allow-repo. It reaches no successful review.change result or validation of its other parameters. It does not reach errors 3, 6, 8 or -32000, or a request or answer near the line cap.",
+        records.len(),
+        codes.join(", "),
+        thousands(longest),
+        thousands(longest_answer)
+    );
+    let reference = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/reference/mcp-sdk-daemon.md"
+    ))
+    .unwrap();
+    let reference = reference.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        reference.contains(&sentence),
+        "docs/reference/mcp-sdk-daemon.md does not say what the replay reaches: {sentence}"
     );
 }
 
