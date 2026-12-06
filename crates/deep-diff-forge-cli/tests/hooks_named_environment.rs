@@ -311,12 +311,11 @@ impl Probe {
                     "GIT_QUARANTINE_PATH" => format!("{o}/quarantine"),
                     "GIT_TEMPLATE_DIR" => format!("{o}/template"),
                     "GIT_CONFIG" | "GIT_GRAFT_FILE" | "GIT_SHALLOW_FILE" => format!("{o}/cfg"),
-                    "GIT_CONFIG_PARAMETERS" => "bogus".to_owned(),
+                    "GIT_CONFIG_PARAMETERS" | "GIT_NOTES_REWRITE_MODE" => "bogus".to_owned(),
                     "GIT_ATTR_SOURCE" => "HEAD".to_owned(),
                     "GIT_NO_LAZY_FETCH" | "GIT_NO_REPLACE_OBJECTS" | "GIT_IMPLICIT_WORK_TREE" => {
                         "0".to_owned()
                     }
-                    "GIT_NOTES_REWRITE_MODE" => "bogus".to_owned(),
                     "GIT_PREFIX" => "sub/".to_owned(),
                     "GIT_NAMESPACE" => "x".to_owned(),
                     "GIT_PROTOCOL" => "version=2".to_owned(),
@@ -493,6 +492,9 @@ fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
     }
 }
 
+/// One entry point of the hooks, run in a probe with an environment: what it said.
+type Entry = Box<dyn Fn(&Probe, &[(&str, &str)]) -> String>;
+
 /// One member per entry point of the hooks that starts Git: a session's start, advice and stop,
 /// `agent check`, `agent doctor --gate`, `agent verify-branch` and `agent policy-accept`, each run
 /// in two probes made alike (the same commits), one with the generated set of
@@ -502,7 +504,7 @@ fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
 #[test]
 fn every_entry_point_starts_its_git_from_the_named_environment() {
     let judge_arg = |p: &Probe| p.judge.to_str().unwrap().to_owned();
-    let entries: Vec<(&str, Box<dyn Fn(&Probe, &[(&str, &str)]) -> String>)> = vec![
+    let entries: Vec<(&str, Entry)> = vec![
         (
             "a session (start, advice, stop)",
             Box::new(move |p: &Probe, extra: &[(&str, &str)]| {

@@ -353,7 +353,10 @@ mod tests {
             ]
         );
         // an empty count is no set, as Git reads it
-        assert!(names(&hooks_environment(env(&[("GIT_CONFIG_COUNT", "")])).unwrap()).is_empty());
+        assert_eq!(
+            names(&hooks_environment(env(&[("GIT_CONFIG_COUNT", "")])).unwrap()),
+            Vec::<String>::new()
+        );
         assert!(
             names(&hooks_environment(env(&[("GIT_CONFIG_COUNT", "0")])).unwrap())
                 .contains(&"GIT_CONFIG_COUNT".to_owned())

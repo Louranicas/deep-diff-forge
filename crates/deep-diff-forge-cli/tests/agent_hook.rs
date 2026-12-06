@@ -3143,29 +3143,7 @@ fn a_failure_to_find_the_repository_is_said_and_never_silent() {
         .output()
         .unwrap();
     if !refused.status.success() {
-        // (since lane HOOKS-ENV the hooks' Git starts from a named environment, so the test
-        // switch reaches it through a `git` first on PATH that sets it, not by inheritance)
-        let real = String::from_utf8(
-            Command::new("sh")
-                .args(["-c", "command -v git"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
-        let owner_bin = scratch.join("owner-bin");
-        std::fs::create_dir(&owner_bin).unwrap();
-        write_program(
-            &owner_bin.join("git"),
-            &format!(
-                "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec '{}' \"$@\"\n",
-                real.trim()
-            ),
-        );
-        let path = std::env::join_paths(std::iter::once(owner_bin).chain(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        )))
-        .unwrap();
+        let path = git_assuming_another_owner(&scratch);
         let (_, stdout, _) = hook_in(
             "stop",
             &judge_arg,
@@ -3205,6 +3183,33 @@ fn a_failure_to_find_the_repository_is_said_and_never_silent() {
         !log.exists(),
         "the judge was run although nothing was found"
     );
+}
+
+/// A `PATH` whose first `git` runs the real one with Git's test switch that makes it refuse every
+/// repository for its owner (since lane HOOKS-ENV the hooks' Git starts from a named environment,
+/// so the switch reaches it through such a `git`, not by inheritance).
+fn git_assuming_another_owner(scratch: &Scratch) -> std::ffi::OsString {
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let owner_bin = scratch.join("owner-bin");
+    std::fs::create_dir(&owner_bin).unwrap();
+    write_program(
+        &owner_bin.join("git"),
+        &format!(
+            "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec '{}' \"$@\"\n",
+            real.trim()
+        ),
+    );
+    std::env::join_paths(std::iter::once(owner_bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap()
 }
 
 /// U1 rows S243, S252 and S282 (lane T3a of 0.11.1). A stop is silent only where no project
