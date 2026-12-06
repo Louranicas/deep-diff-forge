@@ -92,7 +92,7 @@ subcommands were withdrawn; each is refused with exit 2 and names its replacemen
 | 3 | I/O or encoding failure. |
 | 4 | Invalid input (for example a patch that does not parse, `--stdin-patch` input with no patch unless `--allow-empty`, input over the 64 MiB budget, or a refused Git acquisition or file pair). |
 | 6 | Daemon or interactive-terminal failure. |
-| 7 | Input contract refused (11 registered reason classes: `--require-files`, `--require-hunks`, `--fail-on`, `--require-findings`, `--require-all`, `eval`, `agent doctor`, `agent check --require-pass`, `agent verify-branch`; stderr names `refused: <text> (<tag>)`). |
+| 7 | Input contract refused (12 registered reason classes: `--require-files`, `--require-hunks`, `--fail-on`, `--require-findings`, `--require-all`, `eval`, `agent doctor`, `agent check --require-pass`, `agent verify-branch`; stderr names `refused: <text> (<tag>)`). |
 | 101 | Internal error (a panic). |
 
 `council` subcommands use their own family (0, 3, 4, 7; exit 3 is `recorded_incomplete`).

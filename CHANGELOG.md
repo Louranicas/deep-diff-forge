@@ -1312,15 +1312,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   such as an image, an image under a `binary` attribute, or a script drowned in bytes that are
   not text, under a `diff` attribute or not), a submodule pointer, and a
   rename or copy at 100 % (or with no hunks and no similarity line). 0.11.1 passed all of them, measured on stdin, the Git selections and
-  `<old> <new>`. **Remedy first:** to have the product read the file, give the change as a Git
-  selection (it reads a binary again as text when it is text), make the patch with
-  `git diff --no-renames`, or review a submodule's commit in its own repository; to accept a kind,
-  add `--accept-unread KINDS` (`binary`, `submodule`, `renamed`; any subset, no bare form): its
-  files are then listed in a `note:` on stderr and the exit is what it would be without them. The
-  refusal is the new registered class `fail_on_unread` (`refused: N files were not read, so LIST
-  cannot say what they hold (--fail-on unread)`), each file on its own line with its kind
-  (`binary: not read`, `submodule: not read`, `renamed whole: not read`), then one line of
-  remedies. A deleted file adds nothing and is not counted; a list of shape labels alone
+  `<old> <new>`. **Remedy first:** for a binary, give the change as a Git selection (it reads a
+  binary again as text when it is text). For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review. Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate. To accept a kind, add `--accept-unread KINDS`
+  (`binary`, `submodule`, `renamed`; any subset, no bare form). An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The refusal is the new
+  registered class `fail_on_unread` (`refused: N files were not read, so LIST cannot say what they
+  hold (--fail-on unread)`), then the files with their kind (`binary: not read`, `submodule: not
+  read`, `renamed whole: not read`), up to 32 paths per reason or acceptance note, followed by the omitted count, then one line of remedies. A deleted file adds nothing and is not counted; a list of shape labels alone
   (`new_file`, `binary_change`) does not refuse an unread file. `rank.v0`, the diagnostics document
   and the daemon's and MCP's answers do not change (a mark on those answers is register KI-351).
   The default (refuse) is one constant (`UNREAD_REFUSES` in `crates/deep-diff-forge-cli/src/fail_on.rs`).
@@ -1354,20 +1351,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 - **Reports differently: bytes differ, values do not** (register KI-028). Every JSON the product
   writes now holds each control character (C0, DEL, C1), line or paragraph separator, bidi control
-  and invisible character as a `\u` escape (lowercase, two above U+FFFF), and decodes to the input's
-  characters exactly. Before, the command line's `--json`, `--jsonl`, `--rank --json`,
+  and invisible character JSON-escaped; the five standard short control escapes may occur; other
+  covered characters use lowercase Unicode escapes, a surrogate pair above U+FFFF. It decodes to
+  the input's characters exactly. Before, the command line's `--json`, `--jsonl`, `--rank --json`,
   `--outline`, `--hunks`, `--cluster --json`, `--acquisition-json`, `agent setup --json` and the
   daemon's and `rpc`'s `diff.compute`, `diff.rank`, `review.outline`, `review.hunks` and
   `review.change` wrote bidi and invisible characters raw (measured on 0.11.1: U+202E, U+2066,
   U+200B), and `envelope` (`ddf.result.v1`) also DEL, C1 and U+2028/9; MCP and every diagnostics
   document already escaped them. The daemon's `canonical_json` stays the bytes `--rank --json`
   prints, so MCP's `rank_patch` text now equals them too. The rule is written once
-  (`docs/reference/output-and-exit-codes.md`). Nothing that is hashed or compared moves for an
-  existing value: the input seal is over the input, `scorer_sha256` over the scorer's sources, a
-  cursor over internal strings, a diagnostics `document_sha256` over bytes that already escaped
-  these; a judge's `rank_sha256` of a ranking is release-bound (the document carries
-  `tool.version` and `scorer_sha256`). Hooks' answers to an agent's client are not covered
-  (not measured). Tests: `every_json_surface_escapes_hidden_characters_and_keeps_the_value`,
+  (`docs/reference/output-and-exit-codes.md`). Escaped paths and lines decode to their original
+  characters. The canonical rank string and a digest over its bytes can change for the same input
+  and scorer. Retain the original rank bytes or the exact producing binary when verifying a
+  previous digest. Not covered: hooks' answers to an agent's client (not measured), and the stop
+  hook's internal ranker-listing line (`agent hook seal-rankers`).
+- **Reports differently: the canonical rank string.** For an input that holds a hidden character,
+  the bytes `--rank --json` prints, the daemon's `canonical_json` (the Python client's
+  `rank_patch` returns it) and a digest over them (forge-warden's `rank_sha256`) differ from
+  0.11.1's with the same input seal, version and scorer; parsed, the rank document is the same. Tests: `every_json_surface_escapes_hidden_characters_and_keeps_the_value`,
   `a_git_selection_escapes_hidden_characters_in_a_name`.
 
 ### Security (lane GATE-IN: a root is the directory the server was started with)
@@ -1398,8 +1399,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   under a root that was removed and made again, renamed, or replaced since the server started,
   with "repo <path as sent>: the root this server may read (--allow-repo) that holds it is no
   longer the directory the server was started with (it was removed, renamed or replaced since);
-  restart the server to read what is there now" (error -32602; an MCP tool error). A root deleted
-  and cloned again during a long session needs the server restarted. A repository moved or made
+  restart the server to read what is there now" (error -32602 on `rpc` and the daemon; MCP returns
+  a tool result with `isError` true, which a client must inspect). Each request checks current
+  identity. An absent path can fail resolution; the original directory is accepted if restored.
+  Restart to authorize a different directory at that path. A repository moved or made
   again inside a root that is still the same directory is served as before. `mcp` refuses a root
   replaced by a link with the words of a path outside the roots. Refused at start where 0.11.1
   started: `--allow-repo` naming something that is not a directory (exit 2). While a server

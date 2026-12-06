@@ -172,7 +172,9 @@ server on an owner-private Unix domain socket.
   directory (removed and made again, renamed, or replaced by a link) is refused with "the root
   this server may read (--allow-repo) that holds it is no longer the directory the server was
   started with (it was removed, renamed or replaced since); restart the server to read what is
-  there now". A root given as a symbolic link is held as the directory the link named at
+  there now" (error -32602 on `rpc` and the daemon; MCP returns a tool result with `isError`
+  true). Each request checks current identity. An absent path can fail resolution; the original
+  directory is accepted if restored. Restart to authorize a different directory at that path. A root given as a symbolic link is held as the directory the link named at
   start (its canonical path and that directory's identity); the same directory named twice is
   one root. Each root directory is held open for the server's life and its identity is taken
   from that handle, so a root deleted and made again at its path is another directory (before,

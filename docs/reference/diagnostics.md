@@ -330,12 +330,11 @@ bytes that are not text, such as an image, an image under a `binary` attribute, 
 drowned in bytes that are not text, under a `diff` attribute or not), a submodule pointer (the commit it names is not read), and a rename or copy at 100 %, or
 with no hunks and no similarity line (the patch holds none of the content it brings under the new
 path). A deleted file adds nothing
-and is not counted. The refusal names each file with its kind (`binary: not read`, `submodule:
-not read`, `renamed whole: not read`) and closes with what makes the product read it: a Git
-selection, which reads a binary again as text when it is text; a patch made with `git diff
---no-renames`; the submodule's own repository. `--accept-unread KINDS` (comma-separated:
-`binary`, `submodule`, `renamed`; no bare form) accepts the kinds it names: their files are then
-listed in a `note:` on stderr and the exit is what it would be without them. A list of shape
+and is not counted. The refusal names the files with their kind (`binary: not read`, `submodule:
+not read`, `renamed whole: not read`), up to 32 paths per reason or acceptance note, followed by the omitted count, and closes with what makes the product read them:
+for a binary, a Git selection, which reads a binary again as text when it is text. For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review. Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate.
+`--accept-unread KINDS` (comma-separated: `binary`, `submodule`, `renamed`; no bare form) accepts
+the kinds it names. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. A list of shape
 labels alone (`new_file`, `binary_change`) does not refuse an unread file. 0.11.1 passed every
 such file under `--fail-on security`.
 
@@ -356,5 +355,6 @@ changing the key, the order, the completeness rule or a code's meaning, makes `v
 - A substitute that no label raises passes every gate on this page; it is listed for people.
 - A `floor_only` reading still refuses under `--fail-on`, because the ranking keeps it.
 - A file whose content was not read has no label read from content; `--fail-on` refuses it
-  unless `--accept-unread` names its kind (see Gates). The daemon's and MCP's answers carry no
-  mark of it (register KI-351).
+  unless `--accept-unread` names its kind (see Gates). An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The daemon's and MCP's answers
+  carry no mark of it (register KI-351).
+- The hooks do not use this rule: a stop's judge receives an unread binary as a complete `GIT binary patch`; what happens next is the judge policy's answer.

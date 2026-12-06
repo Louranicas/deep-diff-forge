@@ -438,7 +438,7 @@ fn an_unread_binary_is_seen_by_the_gate() {
 }
 
 /// The closing line of a `fail_on_unread` refusal that names binaries only.
-const BINARY_REMEDY: &str = "to have them read: a binary: give the change as a Git selection (--git-range, --git-staged, --git-working-tree), where a binary is read again as text when it is text; one that is still not read is for a person to review; or accept them: --accept-unread binary";
+const BINARY_REMEDY: &str = "For a binary, give the change as a Git selection (--git-range, --git-staged, --git-working-tree), where a binary is read again as text when it is text; one that is still not read is for a person to review. Or accept them: --accept-unread binary";
 
 /// Git run in `root` with no user or system configuration; its stdout.
 fn git_in(root: &Path, args: &[&str]) -> String {
@@ -613,7 +613,7 @@ fn the_git_selections_refuse_each_kind_of_unread_file() {
         let (code, stderr) = range_run(root, list, &["--accept-unread", "binary,renamed"]);
         assert_eq!(code, Some(7), "{list}: {stderr}");
         assert!(
-            stderr.contains("  \"sub\": submodule: not read\n  to have them read: a submodule: review the change of its commit in its own repository; or accept them: --accept-unread submodule\n"),
+            stderr.contains("  \"sub\": submodule: not read\n  Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate. Or accept them: --accept-unread submodule\n"),
             "{list}: {stderr}"
         );
     }
@@ -624,7 +624,7 @@ fn the_git_selections_refuse_each_kind_of_unread_file() {
     git_in(root, &["commit", "-qm", "renamed"]);
     let (code, stderr) = range_run(root, "security", &[]);
     assert_eq!(code, Some(7), "{stderr}");
-    assert!(stderr.contains("  \"b.rs\": renamed whole: not read\n  to have them read: a rename or copy at 100 %: give a patch made with git diff --no-renames, which holds the content; or accept them: --accept-unread renamed\n"), "{stderr}");
+    assert!(stderr.contains("  \"b.rs\": renamed whole: not read\n  For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review. Or accept them: --accept-unread renamed\n"), "{stderr}");
     git_in(root, &["mv", "b.rs", "c.rs"]);
     std::fs::write(root.join("c.rs"), "fn a() { let v = 1; }\nfn c() {}\n").unwrap();
     git_in(root, &["commit", "-qam", "renamed and edited"]);

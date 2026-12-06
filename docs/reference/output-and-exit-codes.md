@@ -11,13 +11,12 @@ product writes (the command line's JSON forms, `--acquisition-json`, `envelope`,
 --json`, the daemon's and `rpc`'s answers, MCP's lines and text copies) decodes to the input's
 characters exactly, so a machine reader gets the true path and line; in its bytes each control
 character (C0, DEL, C1), line or paragraph separator, bidi control and invisible character
-(the set of the diagnostics [byte form](diagnostics.md#byte-form)) stands as a `\u` escape, lowercase,
-two of them above U+FFFF, so no character of a path can reorder, hide or split text where the
+(the set of the diagnostics [byte form](diagnostics.md#byte-form)) is JSON-escaped; the five standard short control escapes may occur; other covered characters use lowercase Unicode escapes, a surrogate pair above U+FFFF. So no character of a path can reorder, hide or split text where the
 JSON is shown. Every text a person reads (stderr, the text forms, the cockpit) shows them as
 visible escapes (`\x0d`, `\u{202e}`). Before 0.11.2 the command line's JSON forms,
 `--acquisition-json`, `envelope` and the daemon's and `rpc`'s protocol-2 methods wrote bidi and
 invisible characters raw, and `envelope` also DEL, C1 and the separators; the values were the
-same. Hooks' answers to an agent's client are not covered by this rule (not measured).
+same. Escaped paths and lines decode to their original characters. The canonical rank string and a digest over its bytes can change for the same input and scorer. Retain the original rank bytes or the exact producing binary when verifying a previous digest. Not covered by this rule: hooks' answers to an agent's client (not measured), and the line the stop hook's internal helper (`agent hook seal-rankers`) writes to the hook that started it (no byte of it changes).
 
 In the text forms that list files for a person (the summary of a change, `--rank` without
 `--json`), each control character other than the horizontal tab, and each bidi and invisible
@@ -110,7 +109,7 @@ text with one difference: each hidden character (a bidi control, an invisible ch
 control character other than line feed and tab, a line separator) is written there as a `\u`
 escape ([MCP server](mcp-sdk-daemon.md#mcp-server), *Text*); since 0.11.2 the bytes hold those
 escapes too (the rule above), so that text equals the bytes; the value is also given as
-`structuredContent`. Seal or compare the bytes, not a re-serialisation of the value; on MCP,
+`structuredContent`. Escaped paths and lines decode to their original characters. The canonical rank string and a digest over its bytes can change for the same input and scorer. Retain the original rank bytes or the exact producing binary when verifying a previous digest. Seal or compare the bytes, not a re-serialisation of the value; on MCP,
 compare the value, or the bytes after reading the escapes back. Before 0.10.0 the daemon, `rpc` and MCP gave only a compact form with sorted keys,
 equal in value but not in bytes. `diff.plan` and `session.snapshot` still answer with the bare
 `ranked` array, unsealed; `cluster.v0`'s `ranked` list uses the same entries without
@@ -209,7 +208,9 @@ patch with 0 hunks or 0 added and removed lines (header-only, rename-only, conte
 `  and N more files`): two spaces, the path quoted as a hook message quotes it (`\`, `"`, every
 control character, the tab included, and every bidi and invisible character escaped;
 `SECURITY.md`, "The change is attacker-controlled") and a long path cut in the middle, `: `, what the reason found in that file
-(the selected labels it carries, or `evidence_truncated`). No such line can match the reason
+(the selected labels it carries, `evidence_truncated`, or, for `fail_on_unread`, its unread kind:
+`binary: not read`, `submodule: not read`, `renamed whole: not read`); a `fail_on_unread`
+reason ends with one more line of remedies. No such line can match the reason
 grammar, because it starts with two spaces. `LIST` is the `--fail-on` value as given; every
 token in it is a class or a label, checked before the input is read.
 

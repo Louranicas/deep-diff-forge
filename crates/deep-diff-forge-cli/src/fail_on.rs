@@ -70,11 +70,13 @@ impl Unread {
     fn remedy(self) -> &'static str {
         match self {
             Self::Binary => {
-                "a binary: give the change as a Git selection (--git-range, --git-staged, --git-working-tree), where a binary is read again as text when it is text; one that is still not read is for a person to review"
+                "For a binary, give the change as a Git selection (--git-range, --git-staged, --git-working-tree), where a binary is read again as text when it is text; one that is still not read is for a person to review."
             }
-            Self::Submodule => "a submodule: review the change of its commit in its own repository",
+            Self::Submodule => {
+                "Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate."
+            }
             Self::Renamed => {
-                "a rename or copy at 100 %: give a patch made with git diff --no-renames, which holds the content"
+                "For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review."
             }
         }
     }
@@ -293,8 +295,8 @@ fn remedies(files: &[(&str, Unread)]) -> String {
     let read: Vec<&str> = kinds.iter().map(|kind| kind.remedy()).collect();
     let names: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
     format!(
-        "to have them read: {}; or accept them: --accept-unread {}",
-        read.join("; "),
+        "{} Or accept them: --accept-unread {}",
+        read.join(" "),
         names.join(",")
     )
 }
