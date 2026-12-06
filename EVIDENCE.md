@@ -1,13 +1,13 @@
 # Deployment Evidence — L0 → L9 (… + Daemon + Release + Learning)
 
-## Status 2026-12-02 (0.11.1 released; 0.11.2 being prepared)
+## Status 2026-12-07 (0.11.2 prepared for its tag)
 
 **Kind:** append-only evidence log. Each section is dated or session-tagged and records what was measured then. Sections are not rewritten. Later sections correct earlier ones. This status block is the one exception: it is replaced when it goes stale (it said "Status 2026-10-31 (0.5.0)" until 2026-12-02 and named `v0.5.0` as the newest release, eleven tags (six minor versions) late).
 
-**Current at 0.11.1:**
+**Current at 0.11.2 (prepared, not yet tagged):**
 
-- The newest evidence is at the end of this file: [0.11.1 release preparation (2026-11-28)](#0111-release-preparation-2026-11-28); before it, [0.11.0 binaries and commits by name (2026-11-25, after the tag)](#0110-binaries-and-commits-by-name-2026-11-25-after-the-tag) and [0.11.0 release commit (2026-11-25)](#0110-release-commit-2026-11-25). 0.11.1 has no section written after its tag (`v0.11.1`, 2026-11-29); what it shipped is in [its release notes](docs/release-notes/0.11.1.md).
-- Released versions are the tags `v0.1.0` to `v0.11.1` (`git tag`), each by owner decision; `v0.2.1` was never tagged. To v0.8.3 they were built and published by GitHub's release workflow; from 0.8.4 they are built on the owner's machine and published as [the release document](docs/RELEASE_AND_PUBLICATION.md) says.
+- The newest evidence is at the end of this file: [0.11.2 release preparation (2026-12-07)](#0112-release-preparation-2026-12-07) and, before it, [Council gate images measured on the owner's machine](#council-gate-images-measured-on-the-owners-machine) (moved there from `docs/REVIEW_COUNCIL.md`); before them, [0.11.1 release preparation (2026-11-28)](#0111-release-preparation-2026-11-28). 0.11.1 has no section written after its tag (`v0.11.1`, 2026-11-29); what it shipped is in [its release notes](docs/release-notes/0.11.1.md), and what 0.11.2 ships is in [its notes](docs/release-notes/0.11.2.md).
+- Released versions are the tags `v0.1.0` to `v0.11.1` (`git tag`; `v0.11.2` is the owner's at the tag), each by owner decision; `v0.2.1` was never tagged. To v0.8.3 they were built and published by GitHub's release workflow; from 0.8.4 they are built on the owner's machine and published as [the release document](docs/RELEASE_AND_PUBLICATION.md) says.
 - crates.io was on hold by owner decision until 2026-11-23, when the owner lifted the hold: 0.9.0's crates were published on 2026-11-23, and from 0.10.0 publishing is a step of the release ([release document](docs/RELEASE_AND_PUBLICATION.md)). That wording replaced the older "token-gated" wording in the L8 and L9 sections. A configured token alone publishes nothing: the publish job in `.github/workflows/release.yml` runs only on a `v*` tag **and** when the repository variable `DDF_CRATES_IO` is `open`. `deep-diff-forge deploy release` reported `crates.io blocked` up to 0.9.0 (measured with the binary); from 0.10.0 it reports every target `published`.
 - The 2026-10-26 section ends with "Nothing is tagged or published". That refers to the council stack only. The `v0.1.0` and `v0.2.0` GitHub releases already existed.
 - Test counts in older sections (568, 765, 794) are counts at that time and are not current.
@@ -2082,3 +2082,126 @@ strict build; `:20261025c` (`74a31d36…`) has neither. `:20261025b` (`d26503c7�
 image, `:20261025` (`bb89cf38…`), lacked `git` and a C++ compiler. Council r4's tests and fuzz
 gates failed closed on it: the Git-backed fixtures could not run, and `libfuzzer-sys` could not
 compile.
+
+## 0.11.2 release preparation (2026-12-07)
+
+Written by the release-preparation lane (REL) on the branch `release/0.11.2-prep`, based on the
+release branch's tip at the cut, `5960786e` (thirty-one packages on the published 0.11.1). Every
+figure names its command or its log; nothing is rounded up. Where this section quotes a record of
+the project's own plan (the known-issues register, a package's landing record), the record is the
+source and is named.
+
+**The local gate.** `scripts/ci_local.sh` has 37 steps from 0.11.2 (36 in 0.11.0 and 0.11.1; lane
+CN added "council sandbox planted breaches (real Podman)"). On the release branch's tip `5960786e`,
+the integration gate `gate-rawunsafe-merge-1` (2026-12-07, per commit, run alone): "steps passed:
+37, skipped: 0, failed: 0"; the test step 692.0 s ("skipped: 10 tests ignored; 56 of the generated
+differential's 64 seeds"), the council sandbox suite against real Podman 31.3 s, the release-script
+self-test 174.3 s, the contract matrix 164.9 s with 39 real rows run and 0 skipped. Its receipt
+(`ci-local.*.receipt.json`) names each step's status, time and what it skipped; it holds no test
+counts. The gate of the release-prepared commit is the lane's last step (its line is in the
+hand-back of the lane, not here), and the owner's release tool runs it again, in full mode, on the
+tag's commit.
+
+**The test counts.** `scripts/test_step.sh` run alone on `98c5d046` (this branch: the version, the
+corrections, the advisory, the notes and the documents; EVIDENCE.md, which no test reads, not yet),
+2026-12-06 18:24:41Z to 18:36:12Z (log `test-step-98c5d046.log` of the lane): pass 1, 3,359 tests
+passed, 0 failed, 10 ignored, in 104 test binaries and doc-test groups; pass 2, the 7 tests
+`crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE` names, alone on one thread, each once, 7 passed
+(the `test result:` lines of its log, summed). An earlier run on `26e16b51` counted 3,358 passed and
+1 failed in pass 1: the contract test read the changelog while it was being written (a link to the
+advisory before the advisory's file existed); the same test passes at every commit of the branch.
+
+**CI on the release branch's tips** (the register's rulings; each run read to the end of the
+macOS tests, Linux arm64 tests and deploy gate-feature jobs):
+
+| Tip | Packages on it | Run | Result |
+| --- | --- | --- | --- |
+| `1320b958` | MAC2 | 47635186858 | every non-mutation job green, macOS included (the first such run since lane CN landed on 2026-12-03) |
+| `3f894857` | STREAM | 47639021939 | every non-mutation job green |
+| `6a97e36b` | SDK | 47645728458 | every non-mutation job green |
+| `cc50c130` | DEPS-2 | 47651616206, on the CI-only commit `47ae9f3b` | the three test jobs green, 0 failing |
+| `7790620a` | RANK-ATTR | 47657894478, on the CI-only commit `25f2e786` | the three test jobs green, 0 failing |
+| `c8417fc0` | GATE-IN | 47670086455, on the CI-only commit `7c49b6ca` | the three test jobs green, 0 failing |
+| `07186db2` | C2.4 | 47678309403, through the CI-only branch | macOS, Linux arm64 and the deploy gate green |
+| `5960786e` | GATE, RAW-UNSAFE | the run was being read when this section was written | not in the records read |
+
+Seven tips in a row green. Since lane DEPS-2 landed (`cc50c130`), the release branch's draft pull
+request into GitHub's `main` conflicts (GitHub's `main` holds Dependabot's own bump of the fuzz
+oracle's lexer; register KI-363) and GitHub starts no run on it: each later tip ran as a CI-only
+commit with exactly the tip's tree and two parents (the tip, GitHub's `main`) on the branch
+`ci/release-tip-on-main`. The release's merge into GitHub's `main` conflicts in `fuzz/Cargo.toml`
+and `fuzz/Cargo.lock`; the release's side (the lexer 0.186.0) resolves it. The mutation shards do
+not finish in the workflow's time (the owner's queue).
+
+**The readers of each package** (the `rounds` line of each landing record, shortened; the
+records say who found what, and the register numbers what they found):
+
+| Package | Merge | Tier | Readers and rounds |
+| --- | --- | --- | --- |
+| S1 | `92ed34bf` | not recorded | one fix round on two rulings of the orchestrator; no reader round |
+| P5e | `f8bd6f33` | three readers | Astra, Vesper and a fresh Claude reviewer: three reads, two fix rounds, the claim then cut by a ruling |
+| C1 | `07b79313` | A | round 1: three NO-GO; one fix round; a confirming read, each reader its own findings |
+| T1 | `259fb843` | B | no reader round (the orchestrator's reruns; readers at the tree review) |
+| C3 | `608f15b0` | A | review 1: three NO-GO; one fix round (13 rows); confirming read: Vesper GO, Claude GO, Astra NO-GO on words; closing by exact cuts; C3b re-read by its finder: GO |
+| C2 part one | `03ea4d86` | A | review 1: three NO-GO; one fix round (14 rows); confirming read: three NO-GO (two highs by the Claude reviewer); closing by ruling 2; the two highs re-read by their finder: GO |
+| C2 part two | `bd85e59e` | A | review: three NO-GO, three highs; one fix round (10 rows); confirming read: three NO-GO on small points; closing (8 rows); the finders' re-reads: Vesper GO, the Claude reviewer: the code holds |
+| QA2a with QA2c | `8359a8fb` | B | no reader round (three merge gates; readers at the tree review) |
+| QA2b | `87a99648` | B | no reader round (a test; readers at the tree review) |
+| T1.4 with H1 | `1e9057b3` | A (sentences), B (tests) | review: three NO-GO (15 mediums, 15 lows); one fix round (15 rows); confirming read: the Claude reviewer GO, Astra ten of sixteen closed, Vesper one low; closing by ruling 2 |
+| DS | `1327e556` | A | review: three NO-GO (KI-259 to KI-261 found); one fix round; confirming read: Vesper GO, Astra and the Claude reviewer NO-GO on one MCP silence (KI-267) and words; closing; Astra's re-read |
+| TUI | `b414af5e` | A | review: three NO-GO (KI-254 to KI-258 found); one fix round (12 rows); confirming read: Vesper GO; closing; the landed tip shown frame-identical |
+| C2.8b | `9b1394a1` | A | review: three NO-GO (a refusal the base did not have); one fix round (13 rows); confirming read: three NO-GO on one exemption; closing |
+| QA2d | `416f02e8` | B | Astra NO-GO (four mediums in the tests); fix round; Astra GO after a closing; a fresh Claude reviewer NO-GO (two mediums); closing 2: the Claude reviewer GO |
+| ESC | `cfd52998` | A | round 1: three NO-GO, the quoted form not broken (12 rows); fix round: Vesper GO, Astra GO, the Claude reviewer NO-GO (a cut site); closings to the final readers' GO (Vesper and the Claude reviewer on c23dab81) |
+| DEPS | `711fa275` | B | one read: a fresh Claude reviewer GO, Vesper GO; no fix round |
+| CN | `0179f7f3` | A | round 1: three NO-GO, no container escape (16 rows); round 2: three NO-GO on the mount check and the waiver checker (13 rows); round 3 and a closing |
+| C2.10 | `b2f5f051` | A | round 1: Vesper, Astra and the Claude reviewer (F1 high: the FIFO leak open for a 4,096-byte name); one fix round; confirming reads; every row tight |
+| AGY-1 | `80c00dc4` | A | round 1: three NO-GO (two false sentences; places kept for 0.8.3's items); one fix round; Vesper GO, the Claude reviewer GO; the last documents commits read by no reader (the record says so) |
+| VIEWS | `bf97cf02` | A | three readers, a fix round, a confirming read and four closings (a quadratic cursor cost found by Vesper, 2.2 s to 0.066 s); landed on the convergence rule for its last words |
+| C2.8m | `d4b4de4a` | A | Vesper GO, the Claude reviewer GO, Astra NO-GO (two sentences); a closing: Vesper GO, the Claude reviewer GO; Astra's neighbouring phrases cut (the convergence rule) |
+| LEARN | `222272ea` | B | Astra and a fresh Claude reviewer: round 1 NO-GO; one fix round (6 rows); a confirming read; a closing (3 rows): the code right for both; the last document words landed on the convergence rule |
+| MAC2 | `1320b958` | A | round 1: Vesper GO, the Claude reviewer GO, Astra NO-GO (two claims, two test weaknesses); fix round: the Claude reviewer GO; closing: Astra GO |
+| STREAM | `3f894857` | A | round 1: three NO-GO (finding 3 open on a casefold file system); fix round (10 rows); round 2: three NO-GO (a hand-written index path); closing: Vesper GO, the Claude reviewer GO; the merge read by the Claude reviewer: GO |
+| SDK | `6a97e36b` | B | round 1: Astra NO-GO, the Claude reviewer NO-GO (sentences, one missing check); one fix round; the Claude reviewer GO; Astra's two wordings cut as she wrote them |
+| DEPS-2 | `cc50c130` | C | the Claude reviewer GO on the CodeQL half; Astra verified the checksum, the source, the differential and its plant; one wording replaced by hers |
+| RANK-ATTR | `7790620a` | A | round 1: Vesper GO; Astra NO-GO (three wordings); the Claude reviewer NO-GO (KI-360 found); fix round: Astra GO; the Claude reviewer GO with one cut |
+| GATE-IN | `c8417fc0` | A | round 1: Vesper GO; Astra NO-GO (three mediums); the Claude reviewer NO-GO (high: a root made again at its path was served); fix round (15 rows): the Claude reviewer GO, Vesper GO with a cut, Astra's cuts made |
+| C2.4 | `07186db2` | A | round 1: three NO-GO (KI-358 found by Vesper); fix round (20 rows); confirming read: three NO-GO, each on its own rows (KI-365 stated); a closing: Vesper GO and the Claude reviewer GO |
+| GATE | `b3b3d529` | B | round 1: the Claude reviewer GO, Astra NO-GO (a late reply could be forgotten); fix round (11 rows): the Claude reviewer GO; Astra's three cuts made |
+| RAW-UNSAFE | `5960786e` | A | round 1: the Claude reviewer GO, Vesper NO-GO (KI-368), Astra NO-GO (four sentences); fix round (9 rows): Vesper GO, the Claude reviewer GO with one cut, Astra's two cuts made |
+
+A thirty-second package, lane ENV-2 (KI-372, KI-373: found after the cut in the published 0.11.1 and
+on `5960786e`), lands before the tag; its record, readers and CI are not in this section (the
+branch merges it when it has landed).
+
+**Plants.** Twenty-four of the thirty-one landing records name the plants their lane ran (a
+property removed from the product code, each test that holds it seen red by its own message); the
+counts are in the records. The orchestrator did not rerun the lanes' plants and tables (C2.10;
+CN, 32 plants; DS, 17; ESC, 18; TUI, 45; QA2d), as the records say.
+
+**The tree review, pass 1** (on `3f894857`, 2026-12-06): the reference documents (a fresh Claude
+reader: ten false sentences in seven places, none a security claim) and `SECURITY.md` (Vesper: one
+false sentence, the learning-store reader's provenance; the threat table's rows 1 to 12 agree with
+their elaborations). Register KI-357. Each of the eleven sentences is corrected in this branch's
+commit `26e16b51`, the corrected wording checked on the 0.11.2 binary first (the findings limit:
+23,643 one-member findings answered over `rpc`, 23,671 refused; 65,521 of 68 bytes answered,
+65,569 refused). Four stated limits that no kept test holds are register KI-359 (open).
+
+**The first-run rehearsal** (the frozen binary of `3f894857`, a private home, 2026-12-06): about
+ninety commands behaved as documented; twelve findings, one blocking (a judged stop could not be
+reached from the documents alone). Register KI-361 and KI-362. The documents' findings are
+corrected in `26e16b51`; the product's words (KI-362) are open. **This lane walked the first judged
+stop** in a new repository with a private home, the 0.11.2 binary and forge-warden 0.2.2 (a build
+of its repository's `main`; `~/.local/bin/forge-warden`, SHA-256 `4858017884eee91e…`):
+`forge-warden init > warden.toml` (exit 0); a `[producer]` table with this binary's SHA-256;
+`forge-warden lint warden.toml` (exit 0, 15 rules); `agent setup --client claude --hooks` (exit
+0, the judge named by its path); the block merged into `.claude/settings.json`; both files
+committed; `agent doctor --gate` exit 7 with one link not ready, `claims_verified`; a session's
+start (exit 0, "One link is weak: claims_verified"); a commit, then a stop: exit 0, silent, a
+`pass` in the ledger; an uncommitted credential, then a stop: `decision: block`. Without the
+`[producer]` table `agent doctor --gate` failed `chain` ("the policy has no [producer] sha256
+allowlist"). Not walked: installing forge-warden (no release of that version exists).
+
+**Not measured for 0.11.2:** an independent rescore; the fuzz campaign at the release tip; a real
+client session of Claude Code or Codex on the release candidate; a release build by the owner's
+tool (the lane froze a build of its tip for the tree review).
