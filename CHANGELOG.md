@@ -1176,6 +1176,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   release's commit. Not taken from that pull request: `cargo-deny-action` v2.1.5, which runs
   cargo-deny 0.22.2 while the jobs' own install and the local gate run 0.20.2 (it stays at
   v2.1.1), and its `action-gh-release` line, the same 3.0.4 commit under a 3.0.3 comment.
+- **`ra-ap-rustc_lexer` 0.185.0 to 0.186.0**, the oracle of the fuzz target `rust_code_view`
+  and a dependency of the fuzz crate only (Dependabot pull request 144): its source is
+  unchanged but for the rust-lang/rust commit it is published from and its `unicode-ident`
+  floor (1.0.22 to 1.0.27, the version the fuzz lock already holds). The two versions give the
+  same tokens on 532 inputs (every Rust file, patch and Rust fuzz seed of the repository) and
+  the same answers for every character past ASCII; the target passes on the same inputs with
+  both.
 ### Fixed (lane LEARN: the learning store keeps its own budget; its errors are shown safely)
 
 - **`learn record` no longer writes the record that makes the store unreadable** (register
