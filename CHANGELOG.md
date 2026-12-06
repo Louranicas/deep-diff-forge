@@ -1289,7 +1289,7 @@ form, an earlier release's cursor refused by name, `max_bytes` read as its schem
   the member name to 64 input characters before escaping. Rust limits its rendered name prefix to
   64 bytes. A location prefix and truncation suffix can make the displayed string longer.) were
   held by no test: a plant that removed each
-  check left every test green. Each now has its test; nothing the clients do changed.
+  check left every test green. Each now has its test.
 - **"A parse failure's message is cut before the text of the line it quotes" is cut from both
   clients' documentation** (register KI-285). Neither client cuts a daemon's message: it is
   returned as it came, and this release's `diff.diagnostics` names where a patch failed and none of
@@ -1298,7 +1298,7 @@ form, an earlier release's cursor refused by name, `max_bytes` read as its schem
   every protocol-2 method keeps its params, results, codes and messages and named
   `tests/protocol_compat.rs` as the evidence. The replay checks the missing repo parameter and the
   refusal without --allow-repo. It reaches no successful review.change result or validation of its
-  other parameters, no error 3, 6, 8 or -32000, and no request or answer near the line cap. The
+  other parameters. It does not reach errors 3, 6, 8 or -32000, or a request or answer near the line cap. The
   sentence now says where the replay reaches and what it does not (170 requests; errors -32700,
   -32602, -32601, -32600, 1, 2, 4, 7; requests of at most 685 bytes and answers of at most 3,927),
   and a test measures those figures from the transcript, requires both `review.change` refusals,
