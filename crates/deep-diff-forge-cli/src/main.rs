@@ -262,7 +262,7 @@ const REVIEW_FLAGS: [&str; 9] = [
 ];
 /// The valued options of `--stdin-patch` and `<old> <new>` (the structured Git selections list
 /// theirs in `git_input`, `--repo` and these).
-const REVIEW_VALUED: [&str; 7] = [
+const REVIEW_VALUED: [&str; 8] = [
     "--layout",
     "--parallel",
     "--address",
@@ -270,6 +270,7 @@ const REVIEW_VALUED: [&str; 7] = [
     "--max-bytes",
     "--cursor",
     "--fail-on",
+    "--accept-unread",
 ];
 /// `--stdin-patch`'s flags: the shared ones and Git's `--allow-empty`, admitted nowhere else.
 const STDIN_PATCH_FLAGS: [&str; 10] = [
@@ -289,7 +290,7 @@ const STDIN_PATCH: args::Spec = args::Spec {
     valued: &REVIEW_VALUED,
     positionals: 0,
 };
-const STDIN_PATCH_USAGE: &str = "deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]";
+const STDIN_PATCH_USAGE: &str = "deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]";
 const SCHEMA: args::Spec = args::Spec {
     flags: &[],
     valued: &[],
@@ -506,6 +507,13 @@ pub(crate) fn validate_review_options_or_exit(opts: &[String]) {
         }
         let _ = fail_on::FailOn::parse_or_exit(&list);
     }
+    if let Some(kinds) = flag_value(opts, "--accept-unread") {
+        if !has("--fail-on") {
+            eprintln!("error: --accept-unread needs --fail-on");
+            std::process::exit(exit::USAGE);
+        }
+        let _ = fail_on::accepted_kinds_or_exit(&kinds);
+    }
 }
 
 /// The one parse → guard → seal path ([`deep_diff_forge_patch::SealedReview`], anchor C-05), with
@@ -553,7 +561,10 @@ fn emit_review(review: &deep_diff_forge_patch::SealedReview, opts: &[String]) {
         let ranked = deep_diff_forge_graph::rank(files);
         // The gate's verdict is decided before the document, which it does not change (F7.i).
         if let Some(list) = flag_value(opts, "--fail-on") {
-            fail_on::FailOn::parse_or_exit(&list).decide(&ranked);
+            let accepted = flag_value(opts, "--accept-unread")
+                .map(|kinds| fail_on::accepted_kinds_or_exit(&kinds))
+                .unwrap_or_default();
+            fail_on::FailOn::parse_or_exit(&list).decide(&ranked, files, &accepted);
         }
         let json = opts.iter().any(|a| a == "--json");
         if mode == "--rank" {

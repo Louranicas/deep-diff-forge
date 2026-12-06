@@ -91,7 +91,7 @@ deep-diff-forge explain signal unsafe_added --audience agent --json
 Every engine exit `7` leaves through `refusal.rs` and prints one `stderr` line
 per active refusal in registry order: `refused: <text> (<tag>)`. The text
 carries counts, flags, labels and class names only, never untrusted patch text.
-The same 11 classes are exposed by `schema exit-codes` (`refusals[]`),
+The same 12 classes are exposed by `schema exit-codes` (`refusals[]`),
 `explain 7 [--json]`, and the MCP tools `explain_exit_code` (code `7`) and
 `exit_code_registry`.
 
@@ -105,6 +105,7 @@ The same 11 classes are exposed by `schema exit-codes` (`refusals[]`),
 | `chain_not_ready` | `agent doctor` | `agent doctor` | `document` | `check_environment` | 0.9.0 |
 | `fail_on_label` | `--fail-on` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 |
 | `fail_on_truncated` | `--fail-on evidence_truncated` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 |
+| `fail_on_unread` | `--fail-on unread` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.2 |
 | `require_pass_no_unit` | `--require-pass no_unit` | `agent check` | `document` | `review_evidence` | 0.11.0 |
 | `require_pass_not_pass` | `--require-pass not_pass` | `agent check` | `document` | `review_evidence` | 0.11.0 |
 | `branch_unverified` | `verify-branch` | `agent verify-branch` | `document` | `review_evidence` | 0.11.0 |
@@ -169,8 +170,12 @@ The `--require-files` and `--require-hunks` guards apply equally to `--git-*`,
 - Evaluates each ranked file's `signals[]` (never truncated evidence rows) and
   its `evidence_truncated` bit (always checked, regardless of `LIST`).
 - Prints the full ranking or diagnostics document to `stdout`, then exits `7`
-  with `fail_on_label` and/or `fail_on_truncated` on `stderr`, followed by up to
-  32 indented (`"  "`) escaped file lines (plus `  and N more files`).
+  with `fail_on_label`, `fail_on_truncated` and/or `fail_on_unread` on `stderr`,
+  each followed by up to 32 indented (`"  "`) escaped file lines (plus
+  `  and N more files`); `fail_on_unread` (a class or a security or integrity label
+  in `LIST`, and a file whose content was not read: a binary, a submodule pointer,
+  a rename or copy at 100 %) ends with a line of remedies; `--accept-unread KINDS`
+  turns the named kinds into a `note:`.
 
 ```bash
 deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity

@@ -37,7 +37,7 @@ pub(crate) fn reject_with_stdin(opts: &[String]) {
 fn usage(message: &str) -> ! {
     eprintln!("error: {message}");
     eprintln!(
-        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
+        "usage: deep-diff-forge {{--git-working-tree [--include-untracked] | --git-staged | --git-range A..B}} [--repo PATH] [--acquisition-json | --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster | --layout inline|side-by-side] [--require-files] [--require-hunks]"
     );
     std::process::exit(exit::USAGE);
 }
@@ -119,6 +119,7 @@ pub(crate) fn run(selector: &str, opts: &[String]) {
             "--max-bytes",
             "--cursor",
             "--fail-on",
+            "--accept-unread",
         ],
         positionals: 0,
     };

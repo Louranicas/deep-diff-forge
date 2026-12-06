@@ -1250,6 +1250,31 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     the last line may be incomplete and to remove it if the store cannot be read.
   - Nothing removes records from a store: it is its user's data.
 
+### Security (lane GATE-IN: a gate does not pass a file whose content was not read)
+
+- **Changed behaviour: refuses where 0.11.1 passed.** `--rank` and `--diagnostics` with `--fail-on`
+  naming a class (`security`, `integrity`, `shape`) or a label of class security or integrity now
+  exit 7 when a file's content was not read (register KI-029, KI-350): a binary section no text of
+  which was read (on stdin every binary section; from Git one that could not be read again as text,
+  such as an image, or a script drowned in bytes that are not text), a submodule pointer, and a
+  rename or copy at 100 %. 0.11.1 passed all of them, measured on stdin, the Git selections and
+  `<old> <new>`. **Remedy first:** to have the product read the file, give the change as a Git
+  selection (it reads a binary again as text when it is text), make the patch with
+  `git diff --no-renames`, or review a submodule's commit in its own repository; to accept a kind,
+  add `--accept-unread KINDS` (`binary`, `submodule`, `renamed`; any subset, no bare form): its
+  files are then listed in a `note:` on stderr and the exit is what it would be without them. The
+  refusal is the new registered class `fail_on_unread` (`refused: N files were not read, so LIST
+  cannot say what they hold (--fail-on unread)`), each file on its own line with its kind
+  (`binary: not read`, `submodule: not read`, `renamed whole: not read`), then one line of
+  remedies. A deleted file adds nothing and is not counted; a list of shape labels alone
+  (`new_file`, `binary_change`) does not refuse an unread file. `rank.v0`, the diagnostics document
+  and the daemon's and MCP's answers do not change (a mark on those answers is register KI-351).
+  The default (refuse) is one constant (`UNREAD_REFUSES` in `crates/deep-diff-forge-cli/src/fail_on.rs`).
+  Tests: `a_binary_on_stdin_is_refused_as_not_read`,
+  `the_git_selections_refuse_each_kind_of_unread_file`,
+  `staged_and_working_tree_refuse_an_unread_binary`, `accept_unread_takes_kinds_only`,
+  `fail_on::tests::the_kinds_of_unread_files`.
+
 ### Security (lane GATE-IN: a root is the directory the server was started with)
 
 - **A root removed, renamed or replaced while a server runs is no root** (register KI-027). The

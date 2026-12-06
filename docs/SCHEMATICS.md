@@ -228,7 +228,7 @@ flowchart TB
     subgraph Outputs["Canonical ranking, diagnostics and gates"]
         Rank["rank.rs: deterministic score + tie-breakers -> deep-diff-forge.rank.v0 + build-time tool.scorer_sha256"]
         Diag["diagnostics.rs + vocabulary.rs -> deep-diff-forge.diagnostics.v0 (label@line, label@file, case repairs, agent/person audience)"]
-        Gate["fail_on.rs: --fail-on LIST -> exit 7 (fail_on_label, fail_on_truncated)"]
+        Gate["fail_on.rs: --fail-on LIST -> exit 7 (fail_on_label, fail_on_truncated, fail_on_unread)"]
         Page["daemon/pages.rs: byte-exact whole-diagnostic paging + document_sha256"]
     end
 

@@ -320,11 +320,21 @@ stderr (see [Exit codes](output-and-exit-codes.md#exit-codes)). A reader that cl
 `signals[]`, not the rows, so a label with no row, such as `hazardous_text`, or one whose rows
 were pushed out of the list, still refuses.
 
-On a patch read from stdin, a file given as binary is judged by its shape only, even when the
-same patch adds the `.gitattributes` line that made Git print it so: it ranks `binary_change` and
-no code label, and `--fail-on security` passes it. Use `--git-*`, which reads Git's attributes,
-raises `diff_suppressed` (class security) and reads the file as text, or add `binary_change` to
-the list.
+A file whose content the product did not read carries no label read from content, so since
+0.11.2 a list that names a class, or a label of class security or integrity, also refuses it
+(`fail_on_unread`): a binary section no text of which was read (on stdin every binary section,
+even when the same patch adds the `.gitattributes` line that made Git print it so; from Git one
+that could not be read again as text, such as an image, or a script drowned in bytes that are
+not text), a submodule pointer (the commit it names is not read), and a rename or copy at 100 %
+(the patch holds none of the content it brings under the new path). A deleted file adds nothing
+and is not counted. The refusal names each file with its kind (`binary: not read`, `submodule:
+not read`, `renamed whole: not read`) and closes with what makes the product read it: a Git
+selection, which reads a binary again as text when it is text; a patch made with `git diff
+--no-renames`; the submodule's own repository. `--accept-unread KINDS` (comma-separated:
+`binary`, `submodule`, `renamed`; no bare form) accepts the kinds it names: their files are then
+listed in a `note:` on stderr and the exit is what it would be without them. A list of shape
+labels alone (`new_file`, `binary_change`) does not refuse an unread file. 0.11.1 passed every
+such file under `--fail-on security`.
 
 ## Stability
 
@@ -342,4 +352,6 @@ changing the key, the order, the completeness rule or a code's meaning, makes `v
 - `key` does not follow a finding across edits.
 - A substitute that no label raises passes every gate on this page; it is listed for people.
 - A `floor_only` reading still refuses under `--fail-on`, because the ranking keeps it.
-- On stdin, a file given as binary has no code labels (see Gates).
+- A file whose content was not read has no label read from content; `--fail-on` refuses it
+  unless `--accept-unread` names its kind (see Gates). The daemon's and MCP's answers carry no
+  mark of it (register KI-351).
