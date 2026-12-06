@@ -52,6 +52,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   The graph crate is optimized in debug builds (`opt-level = 2`, overflow checks on): its tests
   as the gate runs them took 221 s and take 29 s; its scan-cost tests now judge the optimized
   scan, as the release binary runs it.
+- **Tests and a gate step that went red beside another build establish what they assert about**
+  (lane GATE, register KI-324, KI-331, KI-348; tests and the gate's soak script only, no product
+  change). The gate step "hostile daemon soak smoke" and the daemon test
+  `a_daemon_at_its_connection_limit_is_not_reported_absent` took a connection whose health was
+  answered for one that holds a data slot; a control slot answers health too and then closes,
+  so while an earlier connection's worker still held a data slot, the work or health asked next
+  was answered (the soak's flood probe under a second build: 11 failures in 30 before, 0 in 30
+  after). Each holder now proves its data slot with a line a control slot refuses as busy, and
+  the two silent connections that take the control slots are checked still open before an
+  answer counts against the daemon. `two_first_stops_of_a_session_do_not_run_at_once` held the
+  first stop's judge until a stop had ended, longer than the 30 s one run of the judge has on a
+  slow host (macOS, one run in sixteen); the hold ends when the other stop runs its judge. A
+  killed stop's test waits for its judge or its end instead of twenty seconds, a stop made again
+  for lack of time comes to its commits earlier each time, and a new key's test prints the advice
+  it read.
 
 ### Security
 
