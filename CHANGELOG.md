@@ -1172,6 +1172,83 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   old pin named the tag object of an earlier `v2` (2.0.20), not a commit; the cargo-deny the
   action runs moves from 0.19.8 to 0.20.2, the version the same jobs already install for the
   fuzz harness.
+### Fixed (lane LEARN: the learning store keeps its own budget; its errors are shown safely)
+
+- **`learn record` no longer writes the record that makes the store unreadable** (register
+  KI-279, READ-B-4 of the reading of 2026-12-02). The reader refuses a store of more than
+  100,000 records, and the writer checked only the 64 MiB size: record 100,001 was written,
+  `learn record` said "recorded", and from then on `learn status` (and the cockpit's learning
+  panel) failed for the whole store. Two writers at once could also pass the size budget
+  (measured on 0.11.1: two of eight writers 300 bytes under it appended), and a store whose last
+  line had no final newline and was exactly 1 MiB was made unreadable by the newline put after it.
+  The writer now takes an exclusive `flock` of the store, checks that the store's path still
+  names the file it locked, counts the store's lines as its readers count them (their lengths,
+  the size, UTF-8 and the number of records), and appends only when the store then stays within
+  every budget; otherwise it writes nothing. Budget refusals leave the file unchanged. After a
+  write error the writer tries to restore the original length while holding the lock. If
+  restoration succeeds, nothing was recorded. If it fails, the CLI reports both errors and part
+  of the append may remain. If a writer stops
+  before it restores the file, check the store before retrying. A partial JSON receipt can make
+  it unreadable. A complete receipt missing only its newline already counts, and retrying can
+  duplicate it.
+- **A store replaced while `learn record` waits takes no record.** A copy renamed over the store
+  while a writer waited for the lock (an editor's save) got the record in the unlinked file, and
+  "recorded" was said; the writer now refuses
+  (`learn_record_refuses_a_store_replaced_while_it_waits`).
+- **`learn` shows a refused receipt's and a stored line's error safely** (register KI-280,
+  READ-B-5). The parser's words quote the input (`unknown variant` with the input's text), and
+  `learn record --stdin` and `learn status` printed them with the input's escape sequences,
+  bells, carriage returns and bidi controls raw and whole. They now pass through
+  `display_safe_bounded_ends`: every such character shown as an escape, up to 1,024 rendered
+  bytes of the quoted error text (about its first and its last 512), with the count of bytes left
+  out between them when it is cut, so the parser's "expected …" stays. The store's place on
+  `learn status`'s `store:` line passes through `display_safe`, without that cap; `--json` is
+  unchanged (`a_refused_receipt_reaches_the_terminal_safe_and_cut_between_whole_escapes`,
+  `a_stored_line_reaches_the_terminal_safe_and_cut`,
+  `the_store_s_place_is_shown_safe_and_kept_exact_in_json`).
+- **Changed behaviour.** Every refusal of the store's budgets exits 3 with a sentence that names
+  the file, the cause and what to do (`every_budget_refusal_names_the_file_the_cause_and_the_remedy`):
+  - `learn record` on a store of 100,000 records: "error: could not record receipt: the learning
+    store "PATH" holds 100000 receipts, its record budget: one more would make it unreadable;
+    nothing was recorded. Deep-Diff-Forge never trims it: to record more, the store needs fewer
+    than 100000 receipts and room for the record; remove complete receipts from it, or move the
+    file aside to start an empty store." where 0.11.1 wrote and exited 0.
+  - `learn record` with too few bytes left: "… has N bytes left of its 64 MiB size budget and this
+    receipt needs M; nothing was recorded. Deep-Diff-Forge never trims it: to record more, the
+    store needs room for the record; remove lines from it (complete receipts, or blank lines), or
+    move the file aside to start an empty store.", where 0.11.1 said "io error: receipt store
+    exceeds the on-disk size budget". A last line without its newline at 1 MiB:
+    "… ends in a line without a final newline that is at the 1 MiB per-record budget …".
+  - On a store over the record budget or over 64 MiB (one 0.11.1 could write), `learn status` and
+    `learn record` exit 3 with "the learning store "PATH" holds more than 100000 receipts, its
+    record budget, and cannot be read …" or "… is larger than its 64 MiB size budget and cannot be
+    read …" and "remove complete receipts until the store is within its budgets (100000 receipts,
+    64 MiB), or move the file aside to start an empty store" (over 64 MiB: "remove lines from it
+    (complete receipts, or blank lines) until it is within 64 MiB, or move the file aside"), where 0.11.1 said "io error: receipt
+    store exceeds the record-count budget" or "… the on-disk size budget" and its `learn record`
+    appended to the first. Both commands name the same first cause where a store crosses two
+    budgets.
+  - `learn record` on a store its readers refuse for a line over 1 MiB or for invalid UTF-8
+    refuses (exit 3) instead of appending to it. On a store replaced while it waited it refuses
+    with "… was replaced or moved while this write waited for its lock; nothing was recorded. Run
+    the command again …". After 10 s of another writer's lock it refuses with "io error: another
+    writer held the receipt store's lock; nothing was appended"; on a filesystem that refuses file
+    locks every `learn record` refuses with "io error: the receipt store's lock (flock) could not
+    be taken: …". All exit 3: a script tells them apart by those first words
+    (`docs/LEARNING_LOOP.md`, exit codes).
+  - A refused receipt's and a stored line's error words are shown with `\x1b`, `\x07`, `\x0d`,
+    `\u{202e}` and the like for the characters a terminal would act on, and cut in the middle past
+    1,024 rendered bytes; a `store:` path holding such a character is shown the same way.
+  - A store holding a line over the 1 MiB per-record budget: `learn status` and `learn record`
+    exit 3 with "… holds a line longer than the 1 MiB per-record budget and cannot be read …
+    remove that line yourself, or move the file aside to start an empty store.", where 0.11.1
+    said "io error: receipt record exceeds the per-record budget" (and its `learn record`
+    appended to the store).
+  - A write the system refuses part-way: "… could not take this receipt: the write failed (<the
+    system's words>) and the store was restored: nothing was recorded.", exit 3, where 0.11.1
+    left part of the record in the store; if setting the length back fails too, the sentence says
+    the last line may be incomplete and to remove it if the store cannot be read.
+  - Nothing removes records from a store: it is its user's data.
 
 ## [0.11.1] - 2026-11-30
 

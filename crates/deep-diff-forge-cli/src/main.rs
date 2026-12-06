@@ -892,7 +892,10 @@ fn learn_status(json: bool) {
     let report = match LearningReport::from_dir(&dir) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("error: could not read learning store: {err}");
+            eprintln!(
+                "error: could not read learning store: {}",
+                learn_store_error(&err, "")
+            );
             std::process::exit(exit::IO);
         }
     };
@@ -933,7 +936,7 @@ fn learn_status(json: bool) {
         ));
     } else {
         emitln!("deep-diff-forge learning (L9)");
-        emitln!("store:    {dir_str}");
+        emitln!("store:    {}", display_safe(&dir_str));
         emitln!("receipts: {}", report.total_receipts);
         emitln!(
             "trusted:  {}",
@@ -973,12 +976,20 @@ fn learn_record(opts: &[String]) {
     let receipt = match StrategyReceipt::from_json(input.trim()) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("error: invalid receipt: {err}");
+            // The parser's words quote the input (an unknown variant, a string where a number
+            // goes): shown safe and cut, never raw (register KI-280).
+            eprintln!(
+                "error: invalid receipt: {}",
+                deep_diff_forge_core::display_safe_bounded_ends(&err.to_string(), LEARN_ECHO_BYTES)
+            );
             std::process::exit(exit::INVALID_INPUT);
         }
     };
     if let Err(err) = record_receipt(&receipt) {
-        eprintln!("error: could not record receipt: {err}");
+        eprintln!(
+            "error: could not record receipt: {}",
+            learn_store_error(&err, "; nothing was recorded")
+        );
         // A refused receipt is the input's fault and repeats on retry; only the store is I/O.
         // Exhaustive, so a new error kind has to choose its exit code.
         let code = match err {
@@ -993,6 +1004,99 @@ fn learn_record(opts: &[String]) {
         receipt.language,
         receipt.outcome.label()
     );
+}
+
+/// The most rendered bytes of an error's own words a `learn` command prints (about its first and
+/// its last half, the count of bytes left out between them): the parser's words quote the receipt,
+/// and a stored line's error quotes the store (register KI-280); their end says what was expected
+/// and where (review 1 of lane LEARN, row 4).
+const LEARN_ECHO_BYTES: usize = 1024;
+
+/// What a `learn` command says of a store error. When the store refused the call by one of its
+/// budgets or by its replacement, a fixed sentence that names the store's file (a shown path),
+/// the cause and what its user can do; nothing trims the store but its user (KI-279, review 1 of
+/// lane LEARN). Any other error in its own words through `display_safe_bounded_ends`, so a stored
+/// line's text (an error quotes it) reaches the terminal safe and cut (KI-280). `nothing` is
+/// "; nothing was recorded" when the call was a write, else empty.
+fn learn_store_error(err: &deep_diff_forge_learning::LearningError, nothing: &str) -> String {
+    use deep_diff_forge_learning::store::{
+        MAX_RECEIPTS, StoreRefusal, learning_dir, receipts_path, store_refusal,
+    };
+    let Some(why) = store_refusal(err) else {
+        return deep_diff_forge_core::display_safe_bounded_ends(&err.to_string(), LEARN_ECHO_BYTES);
+    };
+    let file = learning_dir()
+        .map(|dir| {
+            format!(
+                " {}",
+                hook::shown_path(&receipts_path(&dir).to_string_lossy())
+            )
+        })
+        .unwrap_or_default();
+    let to_read = format!(
+        "Deep-Diff-Forge never trims it: remove complete receipts until the store is within its \
+         budgets ({MAX_RECEIPTS} receipts, 64 MiB), or move the file aside to start an empty store."
+    );
+    let to_write = format!(
+        "Deep-Diff-Forge never trims it: to record more, the store needs fewer than \
+         {MAX_RECEIPTS} receipts and room for the record; remove complete receipts from it, or \
+         move the file aside to start an empty store."
+    );
+    let said = match why {
+        StoreRefusal::RecordsFull => format!(
+            "holds {MAX_RECEIPTS} receipts, its record budget: one more would make it \
+             unreadable{nothing}. {to_write}"
+        ),
+        StoreRefusal::NoRoom { free, needed } => format!(
+            "has {free} bytes left of its 64 MiB size budget and this receipt needs \
+             {needed}{nothing}. Deep-Diff-Forge never trims it: to record more, the store needs \
+             room for the record; remove lines from it (complete receipts, or blank lines), or \
+             move the file aside to start an empty store."
+        ),
+        StoreRefusal::LastLineFull => format!(
+            "ends in a line without a final newline that is at the 1 MiB per-record budget: the \
+             newline this receipt needs would take that line over{nothing}. Deep-Diff-Forge never \
+             trims it: remove that line yourself, or move the file aside to start an empty store."
+        ),
+        StoreRefusal::RecordsOver => format!(
+            "holds more than {MAX_RECEIPTS} receipts, its record budget, and cannot be read \
+             (0.11.1 and earlier could write past the budget){nothing}. {to_read}"
+        ),
+        StoreRefusal::BytesOver => format!(
+            "is larger than its 64 MiB size budget and cannot be read (two writers of 0.11.1 or \
+             earlier at once could write past it){nothing}. Deep-Diff-Forge never trims it: \
+             remove lines from it (complete receipts, or blank lines) until it is within 64 MiB, \
+             or move the file aside to start an empty store."
+        ),
+        StoreRefusal::LineOver => format!(
+            "holds a line longer than the 1 MiB per-record budget and cannot be read{nothing}. \
+             Deep-Diff-Forge never trims it: remove that line yourself, or move the file aside to \
+             start an empty store."
+        ),
+        StoreRefusal::WriteFailed {
+            write,
+            restore: None,
+        } => format!(
+            "could not take this receipt: the write failed ({}) and the store was restored: \
+             nothing was recorded.",
+            display_safe_bounded(&write, 200)
+        ),
+        StoreRefusal::WriteFailed {
+            write,
+            restore: Some(restore),
+        } => format!(
+            "could not take this receipt: the write failed ({}) and restoring the store failed \
+             ({}): its last line may be incomplete; if the store cannot be read, remove that \
+             line yourself.",
+            display_safe_bounded(&write, 200),
+            display_safe_bounded(&restore, 200)
+        ),
+        StoreRefusal::Replaced => format!(
+            "was replaced or moved while this write waited for its lock{nothing}. Run the command \
+             again to record into the store that is there now."
+        ),
+    };
+    format!("the learning store{file} {said}")
 }
 
 /// `review [--probe] [--side] [--palette | --cmd NAME]`: read a patch from stdin
