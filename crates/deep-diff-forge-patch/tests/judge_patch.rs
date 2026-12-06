@@ -1161,6 +1161,441 @@ fn submodules_with_changes_that_are_not_committed_are_found() {
     );
 }
 
+/// Lane C2 of 0.11.2, C2.3b: the look at the submodules runs no filter a submodule's own
+/// configuration defines, under a name the outer repository does not define, for a submodule and
+/// for a submodule of it, over a stat-dirty, content-clean tracked file; the user's own filter
+/// still runs where a submodule's attributes choose it (the positive control); and the outer
+/// repository's plain `git status --ignore-submodules=none` runs the submodule's filter (the
+/// control that it is live, and the way the look ran it before). Changes are still found: one
+/// staged in a submodule, and one in the submodule of a submodule.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture of a submodule and a nested one, with their controls"
+)]
+fn the_submodule_look_runs_no_filter_of_a_submodule() {
+    use deep_diff_forge_patch::dirty_submodules;
+    let scratch = Scratch::new("judge-patch-submodule-filter");
+    let repo = |name: &str, attributes: &str| {
+        let dir = scratch.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "--quiet"]);
+        std::fs::write(dir.join("t.txt"), "t\n").unwrap();
+        std::fs::write(dir.join("o.own"), "o\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"), attributes).unwrap();
+        git(&dir, &["add", "--all"]);
+        git(&dir, &["commit", "--quiet", "-m", name]);
+        dir
+    };
+    let add = |into: &Path, from: &Path, path: &str| {
+        git(
+            into,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                from.to_str().unwrap(),
+                path,
+            ],
+        );
+        git(into, &["commit", "--quiet", "-m", path]);
+    };
+    let nested = repo("nested-src", "*.txt filter=nestevil\n*.own filter=owned\n");
+    let sub = repo("sub-src", "*.txt filter=subevil\n*.own filter=owned\n");
+    add(&sub, &nested, "n");
+    let root = repo("repo", "");
+    add(&root, &sub, "s");
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    let ran = |name: &str| scratch.join(format!("ran-{name}"));
+    let filter = |name: &str| format!("sh -c 'touch {}; cat'", ran(name).display());
+    git(
+        &root.join("s"),
+        &["config", "filter.subevil.clean", &filter("sub")],
+    );
+    git(
+        &root.join("s/n"),
+        &["config", "filter.nestevil.clean", &filter("nested")],
+    );
+    let global = scratch.join("global.gitconfig");
+    std::fs::write(
+        &global,
+        format!("[filter \"owned\"]\n\tclean = \"{}\"\n", filter("owned")),
+    )
+    .unwrap();
+    let with_global = GitAcquireOptions {
+        env: vec![
+            (OsString::from("GIT_CONFIG_GLOBAL"), global.into_os_string()),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        ],
+        ..GitAcquireOptions::default()
+    };
+    let mut seconds = 978_307_200;
+    let mut touch = || {
+        seconds += 86_400;
+        for file in ["s/t.txt", "s/o.own", "s/n/t.txt", "s/n/o.own"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(file))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        }
+    };
+    touch();
+    assert_eq!(
+        dirty_submodules(&root, &with_global).unwrap(),
+        Vec::<String>::new()
+    );
+    for name in ["sub", "nested"] {
+        assert!(
+            !ran(name).exists(),
+            "the submodule look ran a filter the {name} submodule's configuration defines"
+        );
+    }
+    assert!(
+        ran("owned").exists(),
+        "(positive control) the user's own filter did not run"
+    );
+    touch();
+    git(
+        &root,
+        &["status", "--porcelain=v2", "--ignore-submodules=none"],
+    );
+    assert!(
+        ran("sub").exists() && ran("nested").exists(),
+        "(control) plain Git did not run the submodules' filters"
+    );
+    // still found: a change staged in the submodule, and one in the submodule of it
+    std::fs::write(root.join("s/new.rs"), "fn new() {}\n").unwrap();
+    git(&root.join("s"), &["add", "new.rs"]);
+    assert_eq!(dirty_submodules(&root, &with_global).unwrap(), ["s"]);
+    git(&root.join("s"), &["commit", "--quiet", "-m", "new"]);
+    std::fs::write(root.join("s/n/t.txt"), "t\nchanged\n").unwrap();
+    assert_eq!(dirty_submodules(&root, &with_global).unwrap(), ["s"]);
+}
+
+/// Lane C2 of 0.11.2, C2.3c: the hooks' other looks at a working tree, `has_uncommitted_changes`
+/// and the listing of intent-to-add entries in `staged_patch`, and the staging of the tree for the
+/// judge (`judge_patch`'s `git add --all`), run no filter a submodule's own
+/// configuration defines (Git ran `git status` inside the submodule to see whether it is dirty:
+/// measured, the C2.3b build ran the submodule's canary four times at a start and a stop), and a
+/// change inside the submodule is still a change of the tree. Control: plain `git status` runs it.
+#[test]
+fn the_other_looks_at_a_tree_run_no_filter_of_a_submodule() {
+    use deep_diff_forge_patch::{has_uncommitted_changes, staged_patch};
+    let scratch = Scratch::new("judge-patch-submodule-looks");
+    let inner = scratch.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("t.txt"), "t\n").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "*.txt filter=subevil\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "inner"]);
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            inner.to_str().unwrap(),
+            "s",
+        ],
+    );
+    git(&root, &["commit", "--quiet", "-m", "s"]);
+    let ran = scratch.join("ran-sub");
+    git(
+        &root.join("s"),
+        &[
+            "config",
+            "filter.subevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    let mut seconds = 978_307_200;
+    let mut touch = || {
+        seconds += 86_400;
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("s/t.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    touch();
+    assert!(
+        !has_uncommitted_changes(&root, &options()).unwrap(),
+        "a stat-dirty submodule file is a change"
+    );
+    staged_patch(&root, "HEAD", &fresh(&scratch, "staged"), &options()).unwrap();
+    assert!(
+        !ran.exists(),
+        "a look at the tree ran a filter the submodule's configuration defines"
+    );
+    // (and the patch a judge is given: `git add --all` in the scratch repository)
+    touch();
+    judge_patch(&root, "HEAD", &fresh(&scratch, "tree"), &options()).unwrap();
+    assert!(
+        !ran.exists(),
+        "staging the tree ran a filter the submodule's configuration defines"
+    );
+    std::fs::write(root.join("s/t.txt"), "t\nchanged\n").unwrap();
+    assert!(
+        has_uncommitted_changes(&root, &options()).unwrap(),
+        "a change inside the submodule was not a change of the tree"
+    );
+    std::fs::write(root.join("s/t.txt"), "t\n").unwrap();
+    touch();
+    git(&root, &["status", "--porcelain"]);
+    assert!(
+        ran.exists(),
+        "(control) plain Git did not run the submodule's filter"
+    );
+}
+
+/// A repository at `dir` with one commit of `t.txt`, whose `.gitattributes` gives `*.txt` the
+/// filter `name` and whose own configuration defines it: a program that touches `ran`.
+fn filtered_repository(dir: &Path, name: &str, ran: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "--quiet"]);
+    std::fs::write(dir.join("t.txt"), "t\n").unwrap();
+    std::fs::write(dir.join(".gitattributes"), format!("*.txt filter={name}\n")).unwrap();
+    git(dir, &["add", "--all"]);
+    git(dir, &["commit", "--quiet", "-m", name]);
+    git(
+        dir,
+        &[
+            "config",
+            &format!("filter.{name}.clean"),
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+}
+
+/// Give `file` a modification time no index has recorded, so that Git hashes it again.
+fn touch_at(file: &Path, seconds: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        .unwrap();
+}
+
+/// Review of C2 part one, C2-CL-H1 (high), ruling 1 row 1: which submodules there are is read
+/// from the index's gitlinks, not from `.gitmodules`. A repository added with `git add` (a gitlink
+/// with no `.gitmodules`), one nested inside a declared submodule, and one beside a `.gitmodules`
+/// that does not name it: the look at the tree, the staged change, the patch for the judge and
+/// the look at the submodules run no filter its own configuration defines, and a change in it is
+/// still a change of the tree. Control: plain `git status` runs each.
+#[test]
+fn a_gitlink_runs_no_filter_with_or_without_gitmodules() {
+    use deep_diff_forge_patch::{dirty_submodules, has_uncommitted_changes, staged_patch};
+    let scratch = Scratch::new("judge-patch-gitlinks");
+    let mut seconds = 978_307_200;
+    for member in ["embedded", "nested", "unnamed"] {
+        let root = scratch.join(member);
+        let ran = scratch.join(format!("ran-{member}"));
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "--quiet"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        let inner = match member {
+            "embedded" | "unnamed" => {
+                if member == "unnamed" {
+                    std::fs::write(
+                        root.join(".gitmodules"),
+                        "[submodule \"other\"]\n\tpath = other\n",
+                    )
+                    .unwrap();
+                }
+                filtered_repository(&root.join("e"), "embedevil", &ran);
+                root.join("e/t.txt")
+            }
+            _ => {
+                let declared = scratch.join("declared-src");
+                std::fs::create_dir(&declared).unwrap();
+                git(&declared, &["init", "--quiet"]);
+                std::fs::write(declared.join("d.txt"), "d\n").unwrap();
+                git(&declared, &["add", "--all"]);
+                git(&declared, &["commit", "--quiet", "-m", "d"]);
+                git(
+                    &root,
+                    &[
+                        "-c",
+                        "protocol.file.allow=always",
+                        "submodule",
+                        "--quiet",
+                        "add",
+                        declared.to_str().unwrap(),
+                        "s",
+                    ],
+                );
+                filtered_repository(&root.join("s/n"), "nestevil", &ran);
+                git(&root.join("s"), &["add", "n"]);
+                git(&root.join("s"), &["commit", "--quiet", "-m", "n"]);
+                root.join("s/n/t.txt")
+            }
+        };
+        git(&root, &["add", "--all"]);
+        git(&root, &["commit", "--quiet", "-m", "base"]);
+        seconds += 86_400;
+        touch_at(&inner, seconds);
+        assert!(
+            !has_uncommitted_changes(&root, &options()).unwrap(),
+            "{member}"
+        );
+        staged_patch(
+            &root,
+            "HEAD",
+            &fresh(&scratch, &format!("{member}-staged")),
+            &options(),
+        )
+        .unwrap();
+        judge_patch(
+            &root,
+            "HEAD",
+            &fresh(&scratch, &format!("{member}-tree")),
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(
+            dirty_submodules(&root, &options()).unwrap(),
+            Vec::<String>::new(),
+            "{member}"
+        );
+        assert!(
+            !ran.exists(),
+            "{member}: a look ran a filter the configuration of a gitlink's repository defines"
+        );
+        std::fs::write(&inner, "t\nchanged\n").unwrap();
+        assert!(
+            has_uncommitted_changes(&root, &options()).unwrap(),
+            "{member}: a change in the gitlink's repository was not a change of the tree"
+        );
+        std::fs::write(&inner, "t\n").unwrap();
+        seconds += 86_400;
+        touch_at(&inner, seconds);
+        git(&root, &["status", "--porcelain"]);
+        assert!(
+            ran.exists(),
+            "{member}: (control) plain Git did not run the filter"
+        );
+    }
+}
+
+/// Package C2b (review of C2 round 2, C2-CL-R2-H2; closing ruling row 2): an embedded
+/// repository whose gitlink is unmerged in the superproject's index (stages 1 to 3, after a
+/// merge that conflicts on it), its own configuration defining the clean filter its
+/// `.gitattributes` names, a file in it stat-dirty. The looks of the tree, the staging and the
+/// submodule look run no filter it defines (each may refuse an unmerged index; none may run it).
+/// 0.11.1, the base and both rounds of part one ran it once at each hook (`git add --all` had Git
+/// run a status in it). Control: plain `git status` in it runs it.
+#[test]
+fn an_unmerged_gitlink_runs_no_filter() {
+    use deep_diff_forge_patch::{dirty_submodules, has_uncommitted_changes, staged_patch};
+    let scratch = Scratch::new("judge-patch-unmerged-gitlink");
+    let root = scratch.join("top");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    let ran = scratch.join("ran-unmerged");
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "--quiet"]);
+    std::fs::write(sub.join("s.txt"), "s\n").unwrap();
+    std::fs::write(sub.join(".gitattributes"), "*.txt filter=subevil\n").unwrap();
+    git(&sub, &["add", "--all"]);
+    git(&sub, &["commit", "--quiet", "-m", "a"]);
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "s"]);
+    let head = |dir: &Path| text(git(dir, &["rev-parse", "HEAD"]));
+    let a = head(&sub);
+    std::fs::write(sub.join("s.txt"), "s\nB\n").unwrap();
+    git(&sub, &["commit", "--quiet", "-am", "B"]);
+    let b = head(&sub);
+    git(&sub, &["checkout", "--quiet", &a]);
+    std::fs::write(sub.join("s.txt"), "s\nC\n").unwrap();
+    git(&sub, &["commit", "--quiet", "-am", "C"]);
+    let c = head(&sub);
+    git(&root, &["checkout", "--quiet", "-b", "side"]);
+    git(&sub, &["checkout", "--quiet", &b]);
+    git(&root, &["add", "sub"]);
+    git(&root, &["commit", "--quiet", "-m", "toB"]);
+    git(&root, &["checkout", "--quiet", "main"]);
+    git(&sub, &["checkout", "--quiet", &c]);
+    git(&root, &["add", "sub"]);
+    git(&root, &["commit", "--quiet", "-m", "toC"]);
+    // (the merge conflicts on the gitlink and exits 1)
+    let merged = Command::new("git")
+        .current_dir(&root)
+        .envs(ISOLATE)
+        .args([
+            "-c",
+            "user.name=ddf",
+            "-c",
+            "user.email=ddf@example.invalid",
+        ])
+        .args(["merge", "--quiet", "side"])
+        .output()
+        .unwrap();
+    assert!(
+        !merged.status.success(),
+        "(fixture) the merge did not conflict"
+    );
+    assert!(
+        String::from_utf8_lossy(&git(&root, &["ls-files", "--stage", "sub"])).contains(" 2\tsub"),
+        "(fixture) the gitlink is not unmerged"
+    );
+    git(
+        &sub,
+        &[
+            "config",
+            "filter.subevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    touch_at(&sub.join("s.txt"), 1_000_000_000);
+    let _ = has_uncommitted_changes(&root, &options());
+    touch_at(&sub.join("s.txt"), 1_000_086_400);
+    let _ = staged_patch(
+        &root,
+        "HEAD",
+        &fresh(&scratch, "unmerged-staged"),
+        &options(),
+    );
+    touch_at(&sub.join("s.txt"), 1_000_172_800);
+    let _ = judge_patch(&root, "HEAD", &fresh(&scratch, "unmerged-tree"), &options());
+    touch_at(&sub.join("s.txt"), 1_000_259_200);
+    let _ = dirty_submodules(&root, &options());
+    assert!(
+        !ran.exists(),
+        "a look ran a filter the configuration of an unmerged gitlink's repository defines"
+    );
+    touch_at(&sub.join("s.txt"), 1_000_345_600);
+    git(&sub, &["status", "--porcelain"]);
+    assert!(ran.exists(), "(control) plain Git did not run the filter");
+}
+
 /// A repository in which commits are named in every way a session's commits can be, with
 /// the id of each.
 struct NamedCommits {
@@ -1476,6 +1911,177 @@ fn a_missing_ignore_file_is_no_rule_and_an_unreadable_one_is_refused() {
         over.is_err() && format!("{over:?}").contains("info/exclude is over 1 MiB"),
         "{over:?}"
     );
+}
+
+/// Lane C1, round 2: the listing of intent-to-add entries in `staged_patch` (the index against
+/// the working tree, in the repository) ran the repository's own clean filter on a tracked file
+/// whose time had changed and whose content had not (a session-start hook and a stop ran it on
+/// 0.11.1). The repository's filters are off for it, as for everything else read from the
+/// repository; a plain `git diff` in the same repository runs it (the control).
+#[test]
+fn the_staged_change_runs_no_filter_of_the_repository() {
+    use deep_diff_forge_patch::staged_patch;
+    let scratch = Scratch::new("judge-patch-staged-filter");
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("t.txt"), "a\n").unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let marker = scratch.join("filter-ran");
+    git(
+        &root,
+        &[
+            "config",
+            "--local",
+            "filter.evil.clean",
+            &format!("sh -c 'touch {}; cat'", marker.display()),
+        ],
+    );
+    std::fs::write(root.join(".git/info/attributes"), "*.txt filter=evil\n").unwrap();
+    // (a time the index did not record, so Git compares the content: before each run)
+    let touch = |seconds: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("t.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    touch(978_307_200);
+    staged_patch(&root, "HEAD", &fresh(&scratch, "staged"), &options()).unwrap();
+    assert!(
+        !marker.exists(),
+        "the staged change ran a filter the repository's configuration defines"
+    );
+    touch(1_009_843_200);
+    git(&root, &["diff", "--name-only"]);
+    assert!(
+        marker.exists(),
+        "(control) plain Git did not run the filter"
+    );
+}
+
+/// Lane C2 of 0.11.2, C2.3a: the look at whether a tree has changes that are not committed runs
+/// no filter the repository's configuration defines (local, `config.worktree`, or included from
+/// local), over a stat-dirty, content-clean tracked file; the user's own filter (global) still
+/// runs where the repository's attributes choose it (the positive control), and so does plain
+/// `git status` with the repository's filter (the control that the filter is live).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "three scopes of the repository configuration, each with its controls"
+)]
+fn the_uncommitted_look_runs_no_filter_of_the_repository() {
+    use deep_diff_forge_patch::has_uncommitted_changes;
+    let scratch = Scratch::new("judge-patch-status-filter");
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("t.txt"), "a\n").unwrap();
+    std::fs::write(root.join("o.own"), "o\n").unwrap();
+    std::fs::write(
+        root.join(".gitattributes"),
+        "*.txt filter=evil\n*.own filter=owned\n",
+    )
+    .unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    let ran = |name: &str| scratch.join(format!("ran-{name}"));
+    let filter = |name: &str| format!("sh -c 'touch {}; cat'", ran(name).display());
+    let mut seconds = 978_307_200;
+    let mut touch = || {
+        seconds += 86_400;
+        for file in ["t.txt", "o.own"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(file))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        }
+    };
+    let global = scratch.join("global.gitconfig");
+    std::fs::write(
+        &global,
+        format!("[filter \"owned\"]\n\tclean = \"{}\"\n", filter("owned")),
+    )
+    .unwrap();
+    let with_global = GitAcquireOptions {
+        env: vec![
+            (OsString::from("GIT_CONFIG_GLOBAL"), global.into_os_string()),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        ],
+        ..GitAcquireOptions::default()
+    };
+    let included = scratch.join("included.gitconfig");
+    for (scope, setup) in [
+        (
+            "local",
+            vec![vec![
+                "config",
+                "--local",
+                "filter.evil.clean",
+                &filter("local"),
+            ]],
+        ),
+        (
+            "worktree",
+            vec![
+                vec!["config", "--local", "--unset", "filter.evil.clean"],
+                vec!["config", "--local", "extensions.worktreeConfig", "true"],
+                vec![
+                    "config",
+                    "--worktree",
+                    "filter.evil.clean",
+                    &filter("worktree"),
+                ],
+            ],
+        ),
+        (
+            "include",
+            vec![
+                vec!["config", "--worktree", "--unset", "filter.evil.clean"],
+                vec![
+                    "config",
+                    "--local",
+                    "include.path",
+                    included.to_str().unwrap(),
+                ],
+            ],
+        ),
+    ] {
+        if scope == "include" {
+            std::fs::write(
+                &included,
+                format!("[filter \"evil\"]\n\tclean = \"{}\"\n", filter("include")),
+            )
+            .unwrap();
+        }
+        for args in setup {
+            git(&root, &args);
+        }
+        touch();
+        assert!(
+            !has_uncommitted_changes(&root, &with_global).unwrap(),
+            "{scope}"
+        );
+        assert!(
+            !ran(scope).exists(),
+            "the uncommitted look ran a filter the repository's {scope} configuration defines"
+        );
+        assert!(
+            ran("owned").exists(),
+            "{scope}: (positive control) the user's own filter did not run"
+        );
+        std::fs::remove_file(ran("owned")).unwrap();
+        touch();
+        git(&root, &["status", "--porcelain"]);
+        assert!(
+            ran(scope).exists(),
+            "(control) plain Git did not run the {scope} filter"
+        );
+    }
 }
 
 /// Fourth independent review of the hooks, HR4-H-1. `staged_patch` is the change the index

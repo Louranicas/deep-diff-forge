@@ -13,8 +13,9 @@ pub use deploy::{DeploymentStatus, GateResult, GateState, MaturityLevel};
 pub use release::{ReleasePlan, ReleaseTarget, TargetState};
 pub use seal::{InputSeal, Sha256, hmac_sha256, hmac_sha256_hex, sha256, sha256_hex};
 pub use util::{
-    display_safe, display_safe_bounded, display_safe_bounded_ends, is_unsafe_in_untrusted_text,
-    json_escape, json_line_safe, path_hazards, text_hazards,
+    PATH_SHOWN, cut_escaped, display_safe, display_safe_bounded, display_safe_bounded_ends,
+    escape_len, is_unsafe_in_untrusted_text, json_escape, json_line_safe, path_hazards,
+    quoted_escape, shown_name, text_hazards,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +364,38 @@ impl PatchHunk {
         crate::sha256_hex(bytes.as_bytes())
     }
 
+    /// The hashed start every hunk of `path` shares in its address ([`Self::address`]):
+    /// `ddf-hunk-v1`, NUL, the path, NUL. A caller that addresses many hunks of one file clones it
+    /// for each ([`Self::address_after`]), so the path is hashed once for the file rather than once
+    /// a hunk (lane VIEWS of 0.11.2: a page's listing over a 32,768-byte path and 4,000 hunks
+    /// took 2 s when every address hashed the path again).
+    #[must_use]
+    pub fn address_prefix(path: &str) -> crate::Sha256 {
+        let mut hasher = crate::Sha256::new();
+        hasher.update(b"ddf-hunk-v1\0");
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher
+    }
+
+    /// [`Self::address`], from the [`Self::address_prefix`] of the hunk's path: the same digest,
+    /// bit for bit, with the path not hashed again.
+    #[must_use]
+    pub fn address_after(&self, prefix: &crate::Sha256) -> String {
+        let (old_count, new_count) = self.counts();
+        let header = format!(
+            "{},{}\0{},{}\0",
+            self.old_start.unwrap_or(0),
+            old_count,
+            self.new_start.unwrap_or(0),
+            new_count
+        );
+        let mut hasher = prefix.clone();
+        hasher.update(header.as_bytes());
+        hasher.update(self.body_bytes().as_bytes());
+        hasher.finish_hex()
+    }
+
     fn body_bytes(&self) -> String {
         let mut body = String::new();
         for line in &self.lines {
@@ -476,6 +509,42 @@ mod hunk_tests {
             "fc17192b5bb10221803e8adbb35c2bb322e0b37c664e1f7855c5584ffd983edf"
         );
         assert_ne!(hunk().address("src/y.rs"), hunk().address("src/x.rs"));
+    }
+
+    /// The address from a file's prefix is the address, bit for bit: every path form (empty,
+    /// long, with a NUL-free multibyte name) and every hunk form (no ranges, a missing newline).
+    #[test]
+    fn an_address_after_its_prefix_is_the_address() {
+        let hunk = |old: Option<u32>, new: Option<u32>, no_newline: bool| PatchHunk {
+            old_start: old,
+            new_start: new,
+            lines: vec![
+                line(PatchLineKind::Context, "a", false),
+                line(PatchLineKind::Removed, "b", false),
+                line(PatchLineKind::Added, "c", no_newline),
+            ],
+            ..hunk()
+        };
+        for path in [
+            String::new(),
+            "src/a.rs".to_owned(),
+            "é/".repeat(5000),
+            "p".repeat(40_000),
+        ] {
+            let prefix = PatchHunk::address_prefix(&path);
+            for h in [
+                hunk(Some(1), Some(1), false),
+                hunk(None, None, true),
+                hunk(Some(0), Some(7), true),
+            ] {
+                assert_eq!(
+                    h.address_after(&prefix),
+                    h.address(&path),
+                    "{} bytes",
+                    path.len()
+                );
+            }
+        }
     }
 }
 

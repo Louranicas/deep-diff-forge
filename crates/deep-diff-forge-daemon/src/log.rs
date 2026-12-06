@@ -62,6 +62,43 @@ pub fn write(format: LogFormat, event: &str, message: &str) {
     eprintln!("{}", line(format, event, message));
 }
 
+/// With `--log-format json`, a panic is written as one JSON log line (event `panic`, level
+/// `warn`) instead of Rust's text, so a supervisor that parses the daemon's lines can read it; with
+/// text lines Rust's own message stays. A request's panic is still caught and answered
+/// `INTERNAL_ERROR`; this is only how it is logged. Installed once per process (lane DS, DS-7:
+/// before, a JSON log carried Rust's text for a panic).
+pub fn install_panic_hook(format: LogFormat) {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    if format == LogFormat::Json {
+        INSTALLED.call_once(|| {
+            std::panic::set_hook(Box::new(|info| {
+                write(LogFormat::Json, "panic", &panic_message(info));
+            }));
+        });
+    }
+}
+
+/// The text of a panic: where, in which thread, and its message cut to 4 KiB, as Rust's own hook
+/// gives them.
+fn panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a panic whose payload is not text");
+    let thread = std::thread::current();
+    let at = info
+        .location()
+        .map(|l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_default();
+    format!(
+        "thread '{}' panicked{at}: {}",
+        thread.name().unwrap_or("<unnamed>"),
+        crate::protocol::bounded_message(text)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

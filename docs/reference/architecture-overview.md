@@ -1,9 +1,10 @@
 # Architecture
 
 The workspace has **15 narrow crates** (**14 published** plus the dev-only, unpublished
-`testkit` crate) with one-way dependencies. `core` is pure vocabulary, with no I/O and no
-parsing. Every published crate except `learning` depends on `core`, and patch truth is upstream
-of everything.
+`testkit` crate) with one-way dependencies. `core` is the vocabulary (the model, the seal, the
+exit-code registry, Git's hardening set as data) plus one bounded child-process door
+(`process::run_bounded`); it parses no patch. Every published crate except `learning` depends on
+`core`, and patch truth is upstream of everything.
 
 ```mermaid
 flowchart LR
