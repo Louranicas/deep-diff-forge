@@ -2884,9 +2884,13 @@ fn without_raw_prefixes(text: &str) -> Option<String> {
             // or `_` (`r#unsafe_x`, `r#unsafeunsafe`, `r#unsafereqwest`) is another name, and
             // only its `r#` is blanked, as of any other: blanked whole, its rest stood alone and
             // read as a word (KI-360: `r#unsafeunsafe` was unsafe code, `r#unsafereqwest::x` a
-            // fetch). After a byte past ASCII the eight stay blanked, as before: the readers take
-            // such a byte for a boundary, so `unsafe` before it would read as the keyword, and
-            // the compiler's white space past ASCII ends the name `unsafe` there.
+            // fetch). After a byte past ASCII the eight stay blanked, as before: the token rules
+            // (`has_token`), the secret rows and `spaced` take such a byte for a boundary, so
+            // `unsafe` before it would read as the keyword (the token reader counts it as a name
+            // byte), and the compiler's white space past ASCII ends the name `unsafe` there.
+            // A limit retained (KI-368): Non-ASCII Rust identifier continuations after
+            // `r#unsafe` are treated as boundaries by signal matchers. Suffixes can become false
+            // findings, inflate score, and fill the 32-item evidence list.
             let goes_on = bytes.get(at + 8).is_some_and(|b| is_ident(*b));
             let name = if text[at + 2..].starts_with("unsafe") && !goes_on {
                 8
@@ -2896,7 +2900,7 @@ fn without_raw_prefixes(text: &str) -> Option<String> {
             out[at..at + name].fill(b' ');
         }
     }
-    // Only two ASCII bytes were replaced by two ASCII bytes: still UTF-8.
+    // Only ASCII bytes (two or eight) were replaced by ASCII blanks: still UTF-8.
     out.and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
@@ -9067,15 +9071,16 @@ mod tests {
         }
     }
 
-    /// KI-360 (lane RANK-ATTR's review, the Claude reviewer's M1; package RAW-UNSAFE): a raw
-    /// identifier that begins `r#unsafe` and goes on with an ASCII letter, digit or `_` is one
-    /// identifier, `unsafe…`, and raises nothing by its name. From 0.11.0 to 0.11.2 before this
-    /// package, the reading of the floor exception `r#unsafe` ([`without_raw_prefixes`]) blanked
-    /// its first eight bytes, so `r#unsafeunsafe` was unsafe code, and the item was marked as
-    /// release 0.8.3's (`legacy_hits`, `Asking`): the reviewer's input, a Rust file changed by 32
-    /// hunks each adding `r#unsafeunsafe`, then a hunk adding `unsafe { f() }` (line 354), left
-    /// out line 354, which 0.8.3 and 0.10.0 list. Now line 354 is listed and nothing is found on
-    /// the 32 lines, by any reading.
+    /// KI-360 (lane RANK-ATTR's review, the Claude reviewer's M1; package RAW-UNSAFE): when an
+    /// ASCII letter, digit or underscore follows `r#unsafe`, the reader drops the raw marker and
+    /// reads the plain name. It no longer creates a word boundary immediately after `unsafe`.
+    /// Matches that the plain spelling already produces remain possible. From 0.11.0 to 0.11.2
+    /// before this package, the reading of the floor exception `r#unsafe`
+    /// ([`without_raw_prefixes`]) blanked its first eight bytes, so `r#unsafeunsafe` was unsafe
+    /// code, and the item was marked as release 0.8.3's (`legacy_hits`, `Asking`): the
+    /// reviewer's input, a Rust file changed by 32 hunks each adding `r#unsafeunsafe`, then a
+    /// hunk adding `unsafe { f() }` (line 354), left out line 354, which 0.8.3 and 0.10.0 list.
+    /// Now line 354 is listed and nothing is found on the 32 lines, by any reading.
     #[test]
     fn a_raw_identifier_that_only_begins_r_unsafe_keeps_0_8_3_s_item_listed() {
         use std::fmt::Write as _;
@@ -9126,8 +9131,10 @@ mod tests {
     /// words of [`rust_tokens`]: panic paths, stubs, trivial assertions, skipped and removed
     /// tests, suppressions, swallowed errors) and a credential form (built here at run time).
     /// From 0.11.0 to 0.11.2 before package RAW-UNSAFE each raised its signal (the rest after
-    /// eight blanks read as a word). `r#unsafe` followed by anything else is the name `unsafe`
-    /// and stays blank whole (OD-E: `the_name_r_unsafe_is_blank_whole_whatever_else_follows_it`).
+    /// eight blanks read as a word). `r#unsafe` followed by anything else (punctuation, white
+    /// space, the end of the line) is the name `unsafe` and is still blanked whole; so is
+    /// `r#unsafe` followed by a character past ASCII, also where that character continues the
+    /// name (`the_name_r_unsafe_is_blank_whole_whatever_else_follows_it`).
     #[test]
     fn a_raw_identifier_that_only_begins_r_unsafe_is_read_as_the_name_it_is() {
         let key = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
@@ -9228,11 +9235,13 @@ mod tests {
         }
     }
 
-    /// OD-E with KI-360's repair: `r#unsafe` followed by anything but an ASCII letter, digit or
-    /// `_` is the name `unsafe` and is blanked whole, so it is no unsafe code: punctuation, ASCII
-    /// white space, the end of the line, the compiler's white space past ASCII (where the name
-    /// ends) and a character past ASCII (which the readers take for a boundary, so that
-    /// `unsafe` before it would read as the keyword).
+    /// OD-E with KI-360's repair: `r#unsafe` followed by anything else (punctuation, white space,
+    /// the end of the line) is the name `unsafe` and is still blanked whole; so is `r#unsafe`
+    /// followed by a character past ASCII, also where that character continues the name
+    /// (`r#unsafeé`, the identifier `unsafeé`), which raises no `unsafe_added` as since 0.11.0
+    /// (0.8.3 and 0.10.0 raise one). The compiler's white space past ASCII (U+200E, U+0085,
+    /// U+2028) ends the name there; a letter past ASCII (U+00E9) continues it, and
+    /// `has_token` takes it for a boundary (KI-368).
     #[test]
     fn the_name_r_unsafe_is_blank_whole_whatever_else_follows_it() {
         for after in [
