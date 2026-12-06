@@ -36,13 +36,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   cannot be closed now carry the earlier inconclusive attempts (before, the recovery's failure said
   none, and retries exhausted named the first); the recovery is credited only by a parsed response
   to the health request (id 7, no error, `result.status` "ok"), where a byte search for "ok"
-  credited an error; every connection the probe creates, not only the registered holders, is closed
-  whatever fails (each is on the cleanup list from its creation, before any setup step that can
-  fail), and a failure already under way stays the failure, an interrupt with the close errors and
-  attempts attached to it; each with a regression test. A slot holder's busy answer is read only in
-  the shape a control slot's refusal has (code 8, an integer, with an id that is there and null), in
-  the soak and in the daemon test; the daemon test's failures after its silent pairs also print the
-  earlier inconclusive attempts.
+  credited an error. The probe registers each data-slot candidate and silent-pair socket for cleanup
+  before setup. It attempts to close every socket still registered when that phase ends. If cleanup
+  also fails, the diagnostic retains the original failure, the close errors and earlier inconclusive
+  attempts. On interruption, those details are attached to the original interrupt when cleanup
+  fails. Each has a regression test. A slot holder's busy answer is read only in the shape a control
+  slot's refusal has (code 8, an integer, with an id that is there and null), in the soak and in the
+  daemon test; the daemon test's failures after its silent pairs also print the earlier inconclusive
+  attempts.
 
 - **The look at a repository's Git directory takes up to 1,000,000 entries** (lane STREAM,
   register KI-035; 250,000 in the earlier commits of this release). A look past 1,000,000 entries (250,000 before lane STREAM) or 24 levels refuses too ("the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"). Every entry under the Git directory counts, a Git LFS object store under `.git/lfs` among them (measured with git-lfs 3.8.1: one entry per object and at most 65,792 fan-out directories): about 934,000 LFS objects in a packed repository (935,000 were 1,000,839 entries), about 467,000 while a large commit's objects are still loose (computed from those counts). After adding and committing 190,000 LFS files with automatic GC disabled, the loose Git objects tree contained 190,457 entries. `git gc` (a 5,000-file `git add` at the bound: 1,001,255 entries refused, 995,999 after it, answered) and, for LFS, `git lfs prune` (LFS objects of a commit ten days old replaced in a newer one: 1,001,009 entries refused, 997,019 after it, answered) can bring a repository back under the entry limit if enough loose Git objects can be packed or enough old local LFS objects are eligible for pruning. Every remaining entry still counts. In three warm-cache staged reads at exactly 1,000,000 entries, the full requests took 0.88–0.91 s and the server process peaked at 7,260–7,384 KiB. **Changed

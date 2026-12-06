@@ -2,6 +2,7 @@
 # DDF integration: R39, R40, R41, R42, R43, R44, R45, R46, R57, R58, R59. Make checks fail closed, preserve fuzz crash evidence, use the actual build output path and gate tag publication on the quality workflow.
 # Design/status: docs/RECOMMENDATION_INTEGRATION.md#quality-gates
 # Module index: docs/RECOMMENDATION_INTEGRATION.md#quality-gates
+# Needs Python 3.11 or later (an interrupt during cleanup is annotated with BaseException.add_note).
 """Hostile-client soak for the Deep-Diff-Forge UDS daemon.
 
 The soak uses an explicit socket path under a freshly-created 0700 temp dir,
@@ -233,9 +234,9 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
     (DDF-HUNT-DAEMON-7); with the control slots held too, a connection is closed unanswered; the
     slots free when the holders leave. `clock` and `sleep` are the probe's monotonic clock and
     its wait (a regression test gives its own). Every failure from the silent pairs on carries the
-    inconclusive attempts made before it, the failure to serve again after the flood too. Every
-    connection the probe creates is closed whatever fails: it is put on the cleanup list as soon as
-    it is created, before anything that can fail is done with it, and leaves that list only by an
+    inconclusive attempts made before it, the failure to serve again after the flood too. The probe
+    attempts to close every connection it creates: each is put on the cleanup list as soon as it
+    is created, before anything that can fail is done with it, and leaves that list only by an
     early close that succeeded. A connection that cannot be closed is said, with the attempts,
     beside the failure that was already under way (kept as the cause), as a note on an interrupt
     (which is kept as it is), or as the failure (lane GATE-2, Astra's confirming read, row 3)."""
@@ -249,12 +250,10 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
         return sock
 
     def close_early(sock: socket.socket) -> None:
-        """Close `sock` now; it leaves the cleanup list only when that succeeded (a close that
-        failed is tried again, and said, at the end)."""
-        try:
-            sock.close()
-        except OSError:
-            return
+        """Close `sock` now; it leaves the cleanup list only when that succeeded. A close that
+        raises is the failure (the socket stays registered, and the final cleanup attempts it
+        again): a close error is never consumed (lane GATE-2, Astra's closing read)."""
+        sock.close()
         cleanup.remove(sock)
 
     try:

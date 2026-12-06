@@ -184,6 +184,7 @@ class Connection:
     closed: Any = staticmethod(lambda number: False)
     refused: set[int] = set()
     close_fails: set[int] = set()
+    close_fails_once: set[int] = set()
     closes: list[int] = []
 
     def __init__(self, *args: object) -> None:
@@ -211,6 +212,9 @@ class Connection:
 
     def close(self) -> None:
         Connection.closes.append(self.number)
+        if self.number in Connection.close_fails_once:
+            Connection.close_fails_once.discard(self.number)
+            raise OSError(5, "fixture-first-close")
         if self.number in Connection.close_fails:
             raise OSError(5, "fixture-close")
 
@@ -228,6 +232,7 @@ class FloodProbe(unittest.TestCase):
         closed: Any = None,
         refused: frozenset[int] = frozenset(),
         close_fails: frozenset[int] = frozenset(),
+        close_fails_once: frozenset[int] = frozenset(),
         control: bytes = ANSWER,
     ) -> dict[str, object]:
         """Run flood_probe: every holder on a data slot; the control slot answers health and
@@ -253,6 +258,7 @@ class FloodProbe(unittest.TestCase):
         Connection.made, Connection.closes = [], []
         Connection.closed = staticmethod(closed or (lambda number: number == daemon_soak.MAX_CONNECTIONS + 1))
         Connection.refused, Connection.close_fails = set(refused), set(close_fails)
+        Connection.close_fails_once = set(close_fails_once)
         with (
             mock.patch.object(daemon_soak.socket, "socket", Connection),
             mock.patch.object(daemon_soak, "answer_or_closed", answer_or_closed),
@@ -362,6 +368,18 @@ class FloodProbe(unittest.TestCase):
         self.assertIn("closing the holders also failed: [\"OSError(5, 'fixture-close')\"]", notes)
         self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", notes)
         self.assertTrue(set(range(daemon_soak.MAX_CONNECTIONS)) <= set(Connection.closes), Connection.closes)
+
+    def test_an_early_close_that_fails_once_is_a_failure(self) -> None:
+        # (Astra's closing read of lane GATE-2: the first silent connection's early close after
+        # attempt 1 raises once and its final close succeeds; the early close consumed the error
+        # and the soak returned a recovered receipt)
+        first = daemon_soak.MAX_CONNECTIONS
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], lambda: ANSWER, close_fails_once=frozenset({first}))
+        said = str(failed.exception)
+        self.assertIn("OSError(5, 'fixture-first-close')", said)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+        self.assertEqual(Connection.closes.count(first), 2, Connection.closes)
 
     def test_an_error_from_the_control_slot_is_not_health(self) -> None:
         # (Astra's register item of lane GATE-2: the control slot's health was read by a byte
