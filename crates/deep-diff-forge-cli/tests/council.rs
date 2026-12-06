@@ -3133,7 +3133,7 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         fs::rename(f.bin.join("codex"), py.join("codex")).unwrap();
         fs::write(
             f.bin.join("codex"),
-            "#!/bin/sh\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
+            "#!/bin/sh\nprintf 'argc %s\\n' \"$#\" >> \"${0%/*}/env-start-codex.txt\"\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(f.bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -3213,13 +3213,41 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         .collect::<Vec<_>>();
     names.sort();
     if !cfg!(target_os = "linux") {
-        // The kernel's copy of what the product started the wrapper with: the wrapper's command
-        // line, then its environment, each `NAME=value`, separated by spaces. (Control: a name
-        // and value the product passes is in it, so an empty or cut record cannot pass.)
+        // The kernel's copy of what the product started the wrapper with, one `ps -E` line per
+        // run after a line `argc N` the wrapper writes: the command (`/bin/sh`, the wrapper's
+        // path and its N arguments, one token each: none holds a space), then the environment,
+        // each `NAME=value`, separated by spaces. Only names are taken from it and only names
+        // are ever printed (CI's logs are public: a value the product passed by mistake must not
+        // be shown by the test). A value holding a space makes extra tokens; one that does not
+        // look like `NAME=` is dropped. (Control, on the test's own value: a name and value the
+        // product passes is a token of it, so an empty or cut record cannot pass.)
         let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
+        let mut skip = None;
+        let mut control = false;
+        let mut start_names = Vec::new();
+        for line in start.lines() {
+            if let Some(argc) = line.strip_prefix("argc ") {
+                skip = argc.trim().parse::<usize>().ok().map(|argc| argc + 2);
+                continue;
+            }
+            let Some(command) = skip.take() else {
+                continue;
+            };
+            for token in line.split(' ').skip(command) {
+                control |= token == "DDF_CN_OPERATOR_NAME=operator-control";
+                if let Some((name, _)) = token.split_once('=')
+                    && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    start_names.push(name.to_owned());
+                }
+            }
+        }
+        start_names.sort();
+        start_names.dedup();
         assert!(
-            start.contains(" DDF_CN_OPERATOR_NAME=operator-control"),
-            "(control) the kernel's record of the hand-over: {start}"
+            control,
+            "(control) the kernel's record of the hand-over, its names: {start_names:?}"
         );
         // What the shell hands on to its children.
         let mut handed = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
@@ -3240,8 +3268,8 @@ fn a_provider_gets_only_the_allow_listed_environment() {
             .collect::<Vec<_>>();
         for name in &by_the_shell {
             assert!(
-                shell_own.contains(&name.as_str()) && !start.contains(&format!(" {name}=")),
-                "{name} reached the provider beyond the record, and not by the shell alone: {start}"
+                shell_own.contains(&name.as_str()) && !start_names.contains(name),
+                "{name} reached the provider beyond the record, and not by the shell alone; the hand-over's names: {start_names:?}"
             );
         }
         let started = handed
