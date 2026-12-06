@@ -131,13 +131,18 @@ Exported exceptions (`__all__`):
 - **`ProtocolTooOld(daemon, needed, method)`** — raised by `diagnostics_patch`
   against a daemon older than engine protocol 3 (or one that claims protocol ≥ 3
   yet answers `-32601`). Nothing is synthesized from older methods.
-- **`TransportError`** — the daemon or `rpc` child could not be reached,
-  exceeded `timeout` seconds (covering both write and read as one deadline),
-  returned malformed/non-UTF-8/deeply-nested JSON or a mismatched response ID,
-  sent an answer line over `MAX_REQUEST_BYTES` (80 MiB counting its newline), or
-  was called after `close()`. A misbehaving `StdioClient` child (or one that
-  answers before consuming the full request) is killed; an early refusal sent by
-  the daemon is still read and raised as `RpcError`.
+- **`TransportError`** — the daemon or `rpc` child could not be reached (a
+  `StdioClient` whose program cannot be started raises it from the constructor,
+  the `OSError` as its `__cause__`), exceeded `timeout` seconds (covering both
+  write and read as one deadline), returned malformed/non-UTF-8/deeply-nested
+  JSON, a response ID that is not the request's integer (`1.0` is not `1`), or a
+  result of another shape than its method's (`methods()` and `diagnostics_patch`
+  check theirs), sent an answer line over `MAX_REQUEST_BYTES` (80 MiB counting
+  its newline), wrote a line no request asked for (more than one line for one
+  request, or a line between two calls), or was called after `close()`. A
+  misbehaving `StdioClient` child (or one that answers before consuming the full
+  request) is killed; an early refusal sent by the daemon is still read and
+  raised as `RpcError`.
 - **`PagingError(pages, problem)`** (subclass of `TransportError`) — pages
   violated the `diff.diagnostics` paging contract or failed `document_sha256`
   verification.

@@ -365,6 +365,10 @@ class Responses(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "error": {"code": "4", "message": "m"}},
             {"jsonrpc": "2.0", "id": 1, "error": {"code": 4}},
             [],
+            # Register KI-275: an id of another type is another request's, though Python finds
+            # 1.0 == 1 (the Rust client reads the id as an integer and refuses these too).
+            {"jsonrpc": "2.0", "id": 1.0, "result": {}},
+            {"jsonrpc": "2.0", "id": 1.0, "error": {"code": 4, "message": "m"}},
         ]:
             with self.subTest(bad=bad), self.assertRaises(ddf.TransportError):
                 ddf._result(bad, 1)
@@ -533,6 +537,144 @@ class Bounds(unittest.TestCase):
                         self.assertEqual(client.call("daemon.health"), {})
                 finally:
                     _reap(client)
+
+
+# A stand-in for `deep-diff-forge rpc` that answers each request by its method and its `protocol`
+# param: argv[1] is a JSON object from "<method>/<protocol>" (the protocol None when absent) to the
+# answer's `result` or `error` member; any other request gets an empty result.
+SHAPED = ("import json, sys\nanswers = json.loads(sys.argv[1])\nfor line in sys.stdin:\n"
+          "    request = json.loads(line)\n"
+          "    key = request['method'] + '/' + str((request.get('params') or {}).get('protocol'))\n"
+          "    answer = dict(answers.get(key, {'result': {}}), jsonrpc='2.0', id=request['id'])\n"
+          "    print(json.dumps(answer), flush=True)")
+
+
+class Shapes(unittest.TestCase):
+    """Register KI-274: an answer whose result has another shape than its method's, a program that
+    cannot be started and a failed write are each a TransportError, never a bare AttributeError,
+    KeyError, TypeError or OSError, and a child that sent such an answer is killed and reaped."""
+
+    def test_a_result_of_another_shape_is_a_transport_error_and_kills_the_child(self):
+        refused = {"error": {"code": 2, "message": "protocol 3 is not supported"}}
+        for answers, run, reason in [
+            ({"engine.initialize/3": {"result": []}}, lambda c: c.diagnostics_patch(PATCH),
+             "^the result of engine.initialize is not an object$"),
+            ({"engine.initialize/3": {"result": None}}, lambda c: c.diagnostics_patch(PATCH),
+             "^the result of engine.initialize is not an object$"),
+            ({"engine.initialize/3": refused, "engine.initialize/None": {"result": "two"}},
+             lambda c: c.diagnostics_patch(PATCH), "^the result of engine.initialize is not an object$"),
+            ({"engine.methods/None": {"result": {}}}, lambda c: c.methods(),
+             "^the result of engine.methods has no list of methods$"),
+            ({"engine.methods/None": {"result": {"methods": 5}}}, lambda c: c.methods(),
+             "^the result of engine.methods has no list of methods$"),
+            ({"engine.methods/None": {"result": None}}, lambda c: c.methods(),
+             "^the result of engine.methods is not an object$"),
+        ]:
+            with self.subTest(answers=answers):
+                client = ddf.StdioClient((sys.executable, "-c", SHAPED, json.dumps(answers)), timeout=10)
+                try:
+                    with self.assertRaisesRegex(ddf.TransportError, reason):
+                        run(client)
+                    self.assertIsNotNone(client._process.poll(), "the child is killed")
+                    with self.assertRaisesRegex(ddf.TransportError, "has ended: it was killed after a failed call"):
+                        client.call("daemon.health")
+                finally:
+                    _reap(client)
+
+    def test_the_shapes_a_method_has_are_still_taken(self):
+        # The control: the same stand-in answering in the methods' shapes is believed.
+        answers = {"engine.methods/None": {"result": {"methods": [{"name": "x"}]}},
+                   "engine.initialize/3": {"result": {"protocol": 2}}}
+        client = ddf.StdioClient((sys.executable, "-c", SHAPED, json.dumps(answers)), timeout=10)
+        try:
+            self.assertEqual(client.methods(), [{"name": "x"}])
+            with self.assertRaises(ddf.ProtocolTooOld):
+                client.diagnostics_patch(PATCH)
+            self.assertIsNone(client._process.poll(), "a well-formed answer leaves the child running")
+        finally:
+            client.close()
+            _reap(client)
+
+    def test_a_program_that_cannot_be_started_is_a_transport_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for program, cause in [(os.path.join(directory, "no-such-binary"), FileNotFoundError),
+                                   (directory, PermissionError)]:
+                with self.subTest(cause=cause.__name__):
+                    with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc could not be started: ") as caught:
+                        ddf.StdioClient((program, "rpc"))
+                    self.assertIsInstance(caught.exception.__cause__, cause)
+
+    def test_a_failed_write_of_the_request_is_a_transport_error_and_kills_the_child(self):
+        client = ddf.StdioClient((sys.executable, "-c", ECHO), timeout=10)
+        real = ddf.os.write
+
+        def failing(fd, data, _client=client):
+            if fd == _client._process.stdin.fileno():
+                raise OSError(errno.EIO, "Input/output error")
+            return real(fd, data)
+
+        ddf.os.write = failing
+        try:
+            with self.assertRaisesRegex(ddf.TransportError, "^writing the request to deep-diff-forge rpc failed: .*Input/output"):
+                client.call("daemon.health")
+            self.assertIsNotNone(client._process.poll(), "the child is killed")
+        finally:
+            ddf.os.write = real
+            _reap(client)
+
+
+class OutOfStep(unittest.TestCase):
+    """Register KI-275: a line the child wrote that no request asked for (a second line for one
+    request, or a line between two calls) is never taken as the next call's answer: the call
+    raises TransportError and the out-of-step child is killed. Before, the stale line, an error
+    with id null, was raised as the next call's RpcError."""
+
+    STALE = '{"jsonrpc":"2.0","id":null,"error":{"code":4,"message":"stale line"}}'
+
+    def _child(self, after_first):
+        # Answers each request with an empty result; after the first answer it does `after_first`.
+        code = ("import json, sys, time\nfirst = True\nfor line in sys.stdin:\n"
+                "    request = json.loads(line)\n"
+                "    answer = json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {}})\n"
+                f"    if first:\n{after_first}\n"
+                "    else:\n        sys.stdout.write(answer + '\\n'); sys.stdout.flush()\n"
+                "    first = False\n")
+        return ddf.StdioClient((sys.executable, "-c", code), timeout=10)
+
+    def test_a_second_line_for_one_request_is_a_transport_error_and_kills_the_child(self):
+        # Both lines in one write of fewer than PIPE_BUF bytes, so they arrive in one read.
+        client = self._child(f"        sys.stdout.write(answer + '\\n' + {self.STALE!r} + '\\n'); sys.stdout.flush()")
+        try:
+            with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc wrote more than one line for one request$"):
+                client.call("daemon.health")
+            self.assertIsNotNone(client._process.poll(), "the child is killed")
+            with self.assertRaisesRegex(ddf.TransportError, "has ended"):
+                client.call("daemon.health")
+        finally:
+            _reap(client)
+
+    def test_a_line_between_two_calls_is_a_transport_error_and_kills_the_child(self):
+        client = self._child("        sys.stdout.write(answer + '\\n'); sys.stdout.flush(); time.sleep(0.2)\n"
+                             f"        sys.stdout.write({self.STALE!r} + '\\n'); sys.stdout.flush()")
+        try:
+            self.assertEqual(client.call("daemon.health"), {})
+            time.sleep(1)
+            with self.assertRaisesRegex(ddf.TransportError, "^deep-diff-forge rpc wrote a line no request asked for$"):
+                client.call("daemon.health")
+            self.assertIsNotNone(client._process.poll(), "the child is killed")
+        finally:
+            _reap(client)
+
+    def test_a_child_in_step_answers_every_call(self):
+        # The control: the same child without the stray line answers call after call.
+        client = self._child("        sys.stdout.write(answer + '\\n'); sys.stdout.flush()")
+        try:
+            for _ in range(3):
+                self.assertEqual(client.call("daemon.health"), {})
+            self.assertIsNone(client._process.poll())
+        finally:
+            client.close()
+            _reap(client)
 
 
 class Socket(unittest.TestCase):

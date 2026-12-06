@@ -1250,6 +1250,31 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     the last line may be incomplete and to remove it if the store cannot be read.
   - Nothing removes records from a store: it is its user's data.
 
+### Clients (lane SDK: the Python and Rust clients say and do what the documents promise)
+
+Both clients were run against this release's server (`rpc` and `daemon`, over both Python
+transports and the Rust `Client`) beside 0.11.1's, call by call: no call of either client that
+worked against 0.11.1 breaks against it; what differs is the server's own registered changes
+(lane VIEWS: `over_budget`, the view cursor's form, an earlier release's cursor refused by name,
+`max_bytes` read as its schema says; KI-013's `review.change` wording), which `call()` passes
+through as the server sends them.
+
+- **The Python client raises what it promises** (register KI-274, KI-275; reports differently):
+  - A result of another shape than its method's (`engine.initialize` that is not an object, for
+    `diagnostics_patch`; `engine.methods` that is not an object or has no list `methods`, for
+    `methods()`) raises `TransportError` and kills the `StdioClient` child, where 0.11.1 raised
+    `AttributeError`, `KeyError` or `TypeError` and left the child running.
+  - A `StdioClient` whose program cannot be started raises `TransportError` ("deep-diff-forge rpc
+    could not be started: …", the `OSError` as its `__cause__`), where 0.11.1 raised
+    `FileNotFoundError` or `PermissionError`; a write to the child that fails other than by a broken
+    pipe raises `TransportError` and kills the child, where 0.11.1 raised the bare `OSError`.
+  - A `StdioClient` child that writes more than one line for one request, or a line between two
+    calls, is out of step: the call raises `TransportError` and the child is killed. 0.11.1 kept
+    the bytes after an answer's newline and took the stray line for the next call's answer, an
+    error with id null raised as that call's `RpcError` though the child never answered it.
+  - An answer whose id is not the request's integer (`1.0` for request 1) is refused as another
+    request's (`TransportError`), as the Rust client already refused it.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

@@ -195,8 +195,11 @@ def _result(response, request_id):
     # An invalid request is answered with id null (JSON-RPC 2.0 §5); one request per exchange makes
     # that error this call's, so only an error may carry it.
     null_error = "id" in response and response["id"] is None and "result" not in response
-    if (response.get("id") != request_id or isinstance(response.get("id"), bool)) and not null_error:
-        raise TransportError(f"response id {response.get('id')!r} does not match {request_id}")
+    # The id is this request's integer: Python finds True == 1 and 1.0 == 1, so the type is checked
+    # too (register KI-275; the Rust client reads it as an integer).
+    answered = response.get("id")
+    if not (type(answered) is int and answered == request_id) and not null_error:
+        raise TransportError(f"response id {answered!r} does not match {request_id}")
     if ("result" in response) == ("error" in response):
         raise TransportError("a response must have exactly one of result and error")
     if "error" in response:
@@ -242,6 +245,15 @@ class _Client:
         """Raise ``error``, the transport failure for an answer that is not a valid response."""
         raise error
 
+    def _object(self, method, **params):
+        """``call`` of a method whose result is a JSON object; any other result is an answer that
+        is not a valid response to it: ``TransportError`` (register KI-274; before, the caller's
+        ``.get`` or ``[...]`` raised AttributeError, KeyError or TypeError and the child lived on)."""
+        result = self.call(method, **params)
+        if not isinstance(result, dict):
+            self._invalid(TransportError(f"the result of {method} is not an object"))
+        return result
+
     def review_patch(self, patch, require_files=False, require_hunks=False):
         """The ``deep-diff-forge.review.v0`` document for ``patch``."""
         return self.call("diff.compute", patch=patch, require_files=require_files, require_hunks=require_hunks)
@@ -272,7 +284,10 @@ class _Client:
 
     def methods(self):
         """Every daemon method with its params, result and protocol version."""
-        return self.call("engine.methods")["methods"]
+        methods = self._object("engine.methods").get("methods")
+        if not isinstance(methods, list):
+            self._invalid(TransportError("the result of engine.methods has no list of methods"))
+        return methods
 
     def diagnostics_patch(self, patch, require_files=False, require_hunks=False, max_bytes=None):
         """The ``deep-diff-forge.diagnostics.v0`` document of ``patch`` (``diff.diagnostics``,
@@ -289,11 +304,11 @@ class _Client:
         A parse failure's ``RpcError`` message is cut before the text of the line it quotes."""
         method, needed = "diff.diagnostics", 3
         try:
-            daemon = self.call("engine.initialize", protocol=needed).get("protocol")
+            daemon = self._object("engine.initialize", protocol=needed).get("protocol")
         except RpcError as error:
             if error.code != 2:
                 raise
-            raise ProtocolTooOld(self.call("engine.initialize").get("protocol"), needed, method) from None
+            raise ProtocolTooOld(self._object("engine.initialize").get("protocol"), needed, method) from None
         if not isinstance(daemon, int) or isinstance(daemon, bool) or daemon < needed:
             raise ProtocolTooOld(daemon, needed, method)
         params = {"patch": patch, "require_files": require_files, "require_hunks": require_hunks}
@@ -377,16 +392,25 @@ class StdioClient(_Client):
     killed and ``TransportError`` raised, so a stuck, runaway or misbehaving child cannot hang or
     exhaust the caller. The deadline covers the write too: a child that stops reading cannot block
     a large request. An answer that arrives before the whole request is taken is returned, and the
-    child, now out of step with the stream, is killed, also when it broke the pipe. Once the client
-    is closed or its child killed, both pipes are closed and every call raises ``TransportError``."""
+    child, now out of step with the stream, is killed, also when it broke the pipe. A child that
+    writes more than one line for one request, or a line between two calls, is out of step too:
+    that call raises ``TransportError`` and the child is killed (a stray line that arrives after the
+    next request was sent is still read as that request's answer if its id is the request's or it
+    is an error with id null). A program that cannot be started raises ``TransportError`` from the
+    constructor. Once the client is closed or its child killed, both pipes are closed and every
+    call raises ``TransportError``."""
 
     def __init__(self, command=("deep-diff-forge", "rpc"), timeout=30.0):
         super().__init__()
         self._timeout = timeout
         self._buffer = bytearray()
         self._ended = None
-        self._process = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL)
+        try:
+            self._process = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL)
+        except OSError as error:
+            # A missing or unrunnable program: the child could not be reached (register KI-274).
+            raise TransportError(f"deep-diff-forge rpc could not be started: {error}") from error
         # Both pipes are non-blocking and driven by one selector under one deadline: a blocking
         # write of a request larger than the pipe buffer would hang on a child that stops reading,
         # before any deadline was armed.
@@ -399,6 +423,10 @@ class StdioClient(_Client):
         deadline = time.monotonic() + self._timeout
         pending = memoryview(request)
         stdin, stdout = self._process.stdin.fileno(), self._process.stdout.fileno()
+        # A line written before this request is no answer to it (register KI-275): before, it was
+        # taken as this call's, and an error with id null was raised as this call's RpcError.
+        if self._buffer or self._waiting(stdout):
+            self._fail("deep-diff-forge rpc wrote a line no request asked for")
         # The buffer grows in place and only new bytes are searched, so a long answer is read in
         # time linear in its size (before, each chunk copied and rescanned the whole buffer).
         newline = self._buffer.find(b"\n")
@@ -434,11 +462,31 @@ class StdioClient(_Client):
             self._fail("the answer exceeds the daemon's maximum size")
         line = bytes(self._buffer[:newline])
         del self._buffer[:newline + 1]
+        if self._buffer:
+            # One request, one line: bytes after the answer's newline mean the child is out of
+            # step, and which line answers this request cannot be told (register KI-275).
+            self._fail("deep-diff-forge rpc wrote more than one line for one request")
         if pending is None or pending:
             # It answered before taking the whole request: the unsent tail would garble the next
             # one, so the out-of-step child is killed and the next call is a TransportError.
             self._end("it answered before taking the whole request and was killed")
         return line
+
+    def _waiting(self, stdout):
+        """Whether the child has written bytes that no request has asked for yet. End of file is
+        not such bytes: the exchange then reports the closed child as before."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(stdout, selectors.EVENT_READ)
+            if not selector.select(0):
+                return False
+        try:
+            chunk = os.read(stdout, 1 << 16)
+        except BlockingIOError:
+            return False
+        except OSError as error:
+            self._fail(f"reading the answer of deep-diff-forge rpc failed: {error}")
+        self._buffer += chunk
+        return bool(chunk)
 
     def _write(self, selector, pending):
         """Write what the pipe takes of ``pending`` and return the rest: empty once it is all
@@ -450,6 +498,8 @@ class StdioClient(_Client):
         except BrokenPipeError:
             # The child stopped reading: it may still answer (a refusal), or close without one.
             pending = None
+        except OSError as error:
+            self._fail(f"writing the request to deep-diff-forge rpc failed: {error}")
         if not pending:
             selector.unregister(self._process.stdin.fileno())
         return pending
