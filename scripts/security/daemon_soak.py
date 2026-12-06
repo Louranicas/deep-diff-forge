@@ -185,7 +185,8 @@ def holder_answer(answer: bytes, holder: int) -> str:
     data slot's error METHOD_NOT_FOUND with that id; "busy" for a control slot's refusal
     (RESOURCE_EXHAUSTED with an id that is there and null, as serve.rs's `refusal` writes it, and
     no other shape) or a connection closed unanswered (past every slot). Anything else is a
-    RuntimeError naming it."""
+    RuntimeError naming it. A code is an integer, as the daemon writes it: 8.0 is not 8 (as Rust's
+    `as_i64` reads it in the daemon test; lane GATE-2, Astra's finding 6)."""
     if not answer:
         return "busy"
     try:
@@ -193,12 +194,38 @@ def holder_answer(answer: bytes, holder: int) -> str:
     except ValueError:
         response = None
     error = response.get("error") if isinstance(response, dict) else None
-    if isinstance(response, dict) and isinstance(error, dict):
-        if error.get("code") == METHOD_NOT_FOUND and response.get("id") == NO_METHOD_ID:
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(response, dict) and type(code) is int:
+        if code == METHOD_NOT_FOUND and response.get("id") == NO_METHOD_ID:
             return "data"
-        if error.get("code") == RESOURCE_EXHAUSTED and "id" in response and response["id"] is None:
+        if code == RESOURCE_EXHAUSTED and "id" in response and response["id"] is None:
             return "busy"
     raise RuntimeError(f"holder {holder}: daemon.nonesuch was answered with neither its error nor busy: {answer[:200]!r}")
+
+
+def health_ok(answer: bytes) -> bool:
+    """Whether `answer` is the response to HEALTH: id 7, no error, and result.status "ok"; never
+    a byte search, which an error whose message is "ok", or another request's reply, would pass
+    (lane GATE-2, Astra's finding 1)."""
+    try:
+        response = json.loads(answer)
+    except ValueError:
+        return False
+    if not isinstance(response, dict) or "error" in response or response.get("id") != 7:
+        return False
+    result = response.get("result")
+    return isinstance(result, dict) and result.get("status") == "ok"
+
+
+def close_all(socks: list[Any]) -> list[str]:
+    """Close every connection in `socks`, also after one fails to close: the errors, in order."""
+    errors = []
+    for sock in socks:
+        try:
+            sock.close()
+        except OSError as exc:
+            errors.append(repr(exc))
+    return errors
 
 
 def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep: Any = time.sleep) -> dict[str, Any]:
@@ -206,7 +233,9 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
     (DDF-HUNT-DAEMON-7); with the control slots held too, a connection is closed unanswered; the
     slots free when the holders leave. `clock` and `sleep` are the probe's monotonic clock and
     its wait (a regression test gives its own). Every failure from the silent pairs on carries the
-    inconclusive attempts made before it, the failure to serve again after the flood too."""
+    inconclusive attempts made before it, the failure to serve again after the flood too; every
+    holder is closed whatever fails, and a holder that cannot be closed is said, with the attempts,
+    beside the failure that was already under way (kept as the cause), or as the failure."""
     holders: list[socket.socket] = []
     retried: list[dict[str, Any]] = []
     try:
@@ -295,13 +324,23 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
                     sock.close()
         except OSError as exc:
             raise RuntimeError(f"the silent pair or the connection past it failed: {exc!r}; earlier inconclusive attempts: {retried}") from exc
-    finally:
-        for sock in holders:
-            sock.close()
+    except Exception as primary:
+        errors = close_all(holders)
+        if errors:
+            raise RuntimeError(f"{primary}; closing the holders also failed: {errors}; earlier inconclusive attempts: {retried}") from primary
+        raise
+    except BaseException:
+        close_all(holders)
+        raise
+    errors = close_all(holders)
+    if errors:
+        raise RuntimeError(f"closing the holders failed: {errors}; earlier inconclusive attempts: {retried}")
     deadline = clock() + 10
+    last = b""
     try:
         while clock() < deadline:
-            if b'"ok"' in answer_or_closed(socket_path, HEALTH + b"\n"):
+            last = answer_or_closed(socket_path, HEALTH + b"\n")
+            if health_ok(last):
                 return {
                     "kind": "flood",
                     "held": MAX_CONNECTIONS,
@@ -313,7 +352,7 @@ def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep
             sleep(0.05)
     except OSError as exc:
         raise RuntimeError(f"the daemon did not serve again after the flood ended: {exc!r}; earlier inconclusive attempts: {retried}") from exc
-    raise RuntimeError(f"the daemon did not serve again after the flood ended; earlier inconclusive attempts: {retried}")
+    raise RuntimeError(f"the daemon did not serve again after the flood ended (its last answer: {last[:200]!r}); earlier inconclusive attempts: {retried}")
 
 
 def concurrent_probe(socket_path: pathlib.Path, *, clients: int = 4 * MAX_CONNECTIONS, rounds: int = 25) -> dict[str, Any]:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import unittest
+from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -152,14 +153,17 @@ class FloodDecisions(unittest.TestCase):
         self.assertEqual(daemon_soak.holder_answer(nonesuch, 1), "data")
         self.assertEqual(daemon_soak.holder_answer(busy, 1), "busy")
         self.assertEqual(daemon_soak.holder_answer(b"", 1), "busy")
-        # (busy is the shape the daemon writes, its id there and null: one with no id, or with
-        # the request's id, is no answer the daemon gives; lane GATE-2)
+        # (busy is the shape a control slot's refusal has, its id there and null: one with no id,
+        # or with the request's id, is no answer a control slot gives; and a code is an integer:
+        # 8.0 is not 8; lane GATE-2)
         for wrong in (
             b'{"id":9,"jsonrpc":"2.0","result":"method not found"}',
             nonesuch.replace(b'"id":9', b'"id":8'),
             b"not json",
             busy.replace(b'"id":null,', b""),
             busy.replace(b'"id":null', b'"id":9'),
+            busy.replace(b'"code":8', b'"code":8.0'),
+            nonesuch.replace(b'"code":-32601', b'"code":-32601.0'),
         ):
             with self.assertRaisesRegex(RuntimeError, "holder 3: daemon.nonesuch was answered with neither", msg=repr(wrong)):
                 daemon_soak.holder_answer(wrong, 3)
@@ -170,12 +174,17 @@ BUSY = b'{"error":{"code":8,"message":"the daemon is at its connection limit"},"
 
 
 class Connection:
-    """A connection the flood probe makes, as a test double: what it sent last decides what
-    read_line gives it; a silent one is read without blocking as open, or closed when its number
-    is in `closed`."""
+    """A connection the flood probe makes, as a test double, by the order it was made (holders
+    0 to 7, then the silent pairs): what it sent last decides what read_line gives it; a silent
+    one is read without blocking as open, or closed when `closed` says so of its number; its
+    connect is refused when its number is in `refused`; its close fails when its number is in
+    `close_fails`."""
 
     made: list["Connection"] = []
-    closed: set[int] = set()
+    closed: Any = staticmethod(lambda number: False)
+    refused: set[int] = set()
+    close_fails: set[int] = set()
+    closes: list[int] = []
 
     def __init__(self, *args: object) -> None:
         self.number = len(Connection.made)
@@ -189,18 +198,21 @@ class Connection:
         pass
 
     def connect(self, path: str) -> None:
-        pass
+        if self.number in Connection.refused:
+            raise ConnectionRefusedError(111, "Connection refused")
 
     def sendall(self, payload: bytes) -> None:
         self.sent = payload
 
     def recv(self, size: int) -> bytes:
-        if self.number in Connection.closed:
+        if Connection.closed(self.number):
             return b""
         raise BlockingIOError
 
     def close(self) -> None:
-        pass
+        Connection.closes.append(self.number)
+        if self.number in Connection.close_fails:
+            raise OSError(5, "fixture-close")
 
 
 class FloodProbe(unittest.TestCase):
@@ -208,11 +220,20 @@ class FloodProbe(unittest.TestCase):
     after an inconclusive attempt (lane GATE-2, register KI-371, from Astra's confirming read of
     lane GATE, row 1)."""
 
-    def flood(self, extras: list[bytes], recovery: object) -> dict[str, object]:
+    def flood(
+        self,
+        extras: list[bytes],
+        recovery: object,
+        *,
+        closed: Any = None,
+        refused: frozenset[int] = frozenset(),
+        close_fails: frozenset[int] = frozenset(),
+    ) -> dict[str, object]:
         """Run flood_probe: every holder on a data slot; the control slot answers health and
-        refuses work; the connection past each silent pair answered by `extras` in turn (the
-        first pair's second connection closed by the daemon); then `recovery` (a function) for
-        each health after the flood."""
+        refuses work; the connection past each silent pair answered by `extras` in turn (by
+        default the first pair's second connection closed by the daemon, `closed` otherwise);
+        then `recovery` (a function) for each health after the flood. `refused` and
+        `close_fails` as Connection's."""
         clock = Clock(100.0)
         answers = [ANSWER, BUSY] + extras
 
@@ -222,7 +243,9 @@ class FloodProbe(unittest.TestCase):
         def read_line(connection: Connection) -> bytes:
             return ANSWER if b"daemon.health" in connection.sent else NONESUCH
 
-        Connection.made, Connection.closed = [], {daemon_soak.MAX_CONNECTIONS + 1}
+        Connection.made, Connection.closes = [], []
+        Connection.closed = staticmethod(closed or (lambda number: number == daemon_soak.MAX_CONNECTIONS + 1))
+        Connection.refused, Connection.close_fails = set(refused), set(close_fails)
         with (
             mock.patch.object(daemon_soak.socket, "socket", Connection),
             mock.patch.object(daemon_soak, "answer_or_closed", answer_or_closed),
@@ -257,6 +280,58 @@ class FloodProbe(unittest.TestCase):
         attempts = receipt["inconclusive_attempts"]
         assert isinstance(attempts, list)
         self.assertEqual([attempt["attempt"] for attempt in attempts], [1])
+
+    def test_an_error_or_another_reply_after_the_flood_is_not_health(self) -> None:
+        # (Astra's finding 1 of lane GATE-2: a byte search for "ok" credited both)
+        for reply in (
+            b'{"id":7,"jsonrpc":"2.0","error":{"code":-32603,"message":"ok"}}\n',
+            b'{"id":8,"jsonrpc":"2.0","result":{"status":"ok"}}\n',
+        ):
+            with self.assertRaises(Exception, msg=repr(reply)) as failed:
+                self.flood([ANSWER, b""], lambda reply=reply: reply)
+            said = str(failed.exception)
+            self.assertIn("the daemon did not serve again after the flood ended", said)
+            self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+
+    def test_a_silent_pair_that_cannot_connect_keeps_the_inconclusive_attempt(self) -> None:
+        # the second pair's first connection is refused (the reviewer's plant r1 of lane GATE-2)
+        second_pair = frozenset({daemon_soak.MAX_CONNECTIONS + 2})
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], lambda: ANSWER, refused=second_pair)
+        said = str(failed.exception)
+        self.assertIn("the silent pair or the connection past it failed: ConnectionRefusedError", said)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+
+    def test_retries_exhausted_lists_every_attempt(self) -> None:
+        # every pair has its second connection closed by the daemon, so every attempt is
+        # inconclusive, 4 s each, until SETTLE (the reviewer's plant r2 of lane GATE-2)
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER] * 10, lambda: ANSWER, closed=lambda number: number > daemon_soak.MAX_CONNECTIONS and number % 2 == 1)
+        said = str(failed.exception)
+        self.assertIn("inconclusive: no pair of silent connections held both control slots", said)
+        self.assertIn("in 5 attempts: [{'attempt': 1, ", said)
+        self.assertIn("{'attempt': 5, ", said)
+
+    def test_a_holder_that_cannot_be_closed_is_said_with_the_attempts(self) -> None:
+        # (Astra's finding 3 of lane GATE-2: the close's bare OSError was the only failure)
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], lambda: ANSWER, close_fails=frozenset({0}))
+        said = str(failed.exception)
+        self.assertIn("closing the holders failed: [\"OSError(5, 'fixture-close')\"]", said)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+        # every holder was still closed after the first close failed
+        self.assertTrue(set(range(daemon_soak.MAX_CONNECTIONS)) <= set(Connection.closes), Connection.closes)
+        # a failure under way stays the failure (and the cause), with the close said beside it
+        second_pair = frozenset({daemon_soak.MAX_CONNECTIONS + 2})
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], lambda: ANSWER, refused=second_pair, close_fails=frozenset({0}))
+        said = str(failed.exception)
+        self.assertIn("the silent pair or the connection past it failed: ConnectionRefusedError", said)
+        self.assertIn("closing the holders also failed: [\"OSError(5, 'fixture-close')\"]", said)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+        cause = failed.exception.__cause__
+        self.assertIsInstance(cause, RuntimeError)
+        self.assertIn("the silent pair or the connection past it failed", str(cause))
 
 
 if __name__ == "__main__":
