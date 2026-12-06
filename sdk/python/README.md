@@ -8,12 +8,17 @@ binary or build it with Cargo first.
 
 ## Installation
 
-Not on PyPI; install from a local checkout or directly from Git:
+Not on PyPI; install from a local checkout or directly from Git. The client has
+no third-party Python runtime dependencies and uses a separately installed
+deep-diff-forge binary. Building from source declares setuptools>=69. pip can
+obtain the build dependency from a configured index or a local wheelhouse. With
+--no-build-isolation, provide the build backend in the build environment. The
+oldest setuptools that builds it was not measured (a build with 84.2.1 was).
 
 ```bash
 python3 -m pip install ./sdk/python
 # or from Git:
-python3 -m pip install "deep-diff-forge @ git+https://github.com/Louranicas/deep-diff-forge@v0.11.0#subdirectory=sdk/python"
+python3 -m pip install "deep-diff-forge @ git+https://github.com/Louranicas/deep-diff-forge@v0.11.1#subdirectory=sdk/python"
 ```
 
 ## Transports
@@ -112,7 +117,7 @@ from deep_diff_forge import SocketClient
 socket_path = subprocess.check_output(["deep-diff-forge", "daemon", "path"], text=True).strip()
 client = SocketClient(socket_path, timeout=30.0)
 health = client.call("daemon.health")
-print(health["version"], health["protocol"])  # e.g. 0.11.0 3
+print(health["version"], health["protocol"])  # e.g. 0.11.1 3
 ```
 
 ## Protocol 3 Diagnostics & Error Handling
@@ -131,16 +136,26 @@ Exported exceptions (`__all__`):
 - **`ProtocolTooOld(daemon, needed, method)`** — raised by `diagnostics_patch`
   against a daemon older than engine protocol 3 (or one that claims protocol ≥ 3
   yet answers `-32601`). Nothing is synthesized from older methods.
-- **`TransportError`** — the daemon or `rpc` child could not be reached,
-  exceeded `timeout` seconds (covering both write and read as one deadline),
-  returned malformed/non-UTF-8/deeply-nested JSON or a mismatched response ID,
-  sent an answer line over `MAX_REQUEST_BYTES` (80 MiB counting its newline), or
-  was called after `close()`. A misbehaving `StdioClient` child (or one that
-  answers before consuming the full request) is killed; an early refusal sent by
-  the daemon is still read and raised as `RpcError`.
+- **`TransportError`** — the daemon or `rpc` child could not be reached (a
+  `StdioClient` whose program cannot be started raises it from the constructor,
+  the `OSError` as its `__cause__`), exceeded `timeout` seconds (covering both
+  write and read as one deadline), returned malformed/non-UTF-8/deeply-nested
+  JSON, a mismatched response ID, or a result that is not an object
+  (`engine.initialize` for `diagnostics_patch`; `engine.methods`, or one without
+  a list `methods`, for `methods()`), sent an answer line over
+  `MAX_REQUEST_BYTES` (80 MiB counting its newline), or was called after
+  `close()`. A result must carry the request’s integer ID. An error may also
+  carry a null ID. StdioClient rejects extra bytes it observes after an answer or
+  before sending the next request and reaps the child. It cannot distinguish a
+  matching reply that arrives after the next request is sent. SocketClient uses a
+  new connection for each call and reads one answer line. A paging-contract
+  failure raises PagingError and does not itself terminate the stdio child. A
+  misbehaving `StdioClient` child (or one that answers before consuming the full
+  request) is killed; an early refusal sent by the daemon is still read and
+  raised as `RpcError`.
 - **`PagingError(pages, problem)`** (subclass of `TransportError`) — pages
-  violated the `diff.diagnostics` paging contract or failed `document_sha256`
-  verification.
+  violated the `diff.diagnostics` paging contract, named a schema other than
+  `deep-diff-forge.diagnostics.v0`, or failed `document_sha256` verification.
 - **`UnknownMembers(pages, members)`** (subclass of `PagingError`) — pages carry
   additive `v0` members unknown to this SDK version (at most 8 names, escaped
   and truncated to 64 characters), so canonical bytes cannot be rebuilt and

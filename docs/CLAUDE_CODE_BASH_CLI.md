@@ -15,7 +15,8 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   tools**, `deep-diff-forge rpc` (protocol 3), `findings verify`, `eval`,
   `bench`, and the complete Claude Code agent integration
   (`agent setup --hooks`, `agent doctor --gate`, `agent check`,
-  `agent verify-branch`, `agent hook`, hook state `deep-diff-forge.hook-state.v13`
+  `agent verify-branch`, `agent hook`, from 0.11.1 `agent policy-accept`, hook state
+  `deep-diff-forge.hook-state.v13`
   and the project outcome ledger under `.git/deep-diff-forge/ledger.jsonl`).
 - **Withdrawn** (exit `2` with replacement): `chain`, `cluster`, `loom`.
 - **Not built:** commands listed under [Not built](#not-built-planned-unless-marked-withdrawn).
@@ -70,7 +71,7 @@ git diff | deep-diff-forge --stdin-patch --rank --json --allow-empty
 # structured Git input (runs git itself; sees untracked files and C-quoted paths)
 deep-diff-forge --git-working-tree --include-untracked --json
 deep-diff-forge --git-staged --rank --fail-on security,integrity
-deep-diff-forge --git-range main..HEAD --repo ../other --diagnostics --json
+deep-diff-forge --git-range "$(git -C ../other merge-base main HEAD)..HEAD" --repo ../other --diagnostics --json
 deep-diff-forge --git-working-tree --acquisition-json
 
 # two regular files through hardened `git diff --no-index`, sealed (`--` if a path is a command name)
@@ -79,14 +80,14 @@ deep-diff-forge -- doctor notes.txt --rank
 
 # gates: input guards (exit 7) and signal/label gates (exit 7 after printing document)
 git diff | deep-diff-forge --stdin-patch --rank --json --require-files --require-hunks
-deep-diff-forge --git-range main..HEAD --diagnostics --json --fail-on security,integrity
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity
 deep-diff-forge findings verify --findings found.jsonl --require-findings --require-all < change.patch
 
 # Claude Code / coding-agent setup, parity checks, on-demand judging and branch verification
 deep-diff-forge agent setup --client claude --allow-repo "$PWD" --hooks
 deep-diff-forge agent setup --client codex --allow-repo "$PWD"
 deep-diff-forge agent doctor --gate --json
-deep-diff-forge agent check --require-pass --json
+deep-diff-forge agent check --session "$SESSION_ID" --require-pass --json
 deep-diff-forge agent check --session <SESSION_ID> --json
 deep-diff-forge agent verify-branch main..HEAD --json
 
@@ -328,7 +329,7 @@ CARGO_TARGET_DIR=target cargo test --workspace --locked
 deep-diff-forge --self-test
 deep-diff-forge doctor
 deep-diff-forge agent doctor --json
-deep-diff-forge --git-range "origin/main..HEAD" --diagnostics --json \
+deep-diff-forge --git-range "$(git merge-base origin/main HEAD)..HEAD" --diagnostics --json \
   --require-files --require-hunks --fail-on security,integrity > review-diagnostics.json
 ```
 
@@ -346,8 +347,8 @@ deep-diff-forge --git-working-tree --include-untracked --diagnostics --json > "$
 - Never require shell aliases for correctness.
 - Never write outside explicit XDG state/runtime paths or the repository's
   `<git-common-dir>/deep-diff-forge/` ledger directory.
-- Never mutate Git state (`--git-*` runs `git` with a fixed argv and never
-  touches the index).
+- Never stage content or update refs (`--git-*` runs `git` with a fixed argv; Git
+  can refresh cached stat data in the index for a working-tree read).
 - Never start the daemon implicitly from read-only commands.
 - Never emit secrets in diagnostics or ledger records.
 - Bound memory: input caps at 64 MiB (exit `4` above).
