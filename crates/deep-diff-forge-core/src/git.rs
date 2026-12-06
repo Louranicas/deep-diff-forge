@@ -46,8 +46,11 @@ pub const ARGS: &[&str] = &[
 /// variables (lane C2.4, ruling 0, Q2): measured on the build of row 4, `GIT_LITERAL_PATHSPECS=1`
 /// made the hooks read "the base commit has no policy file" where it has one, and
 /// `GIT_ICASE_PATHSPECS=1` made their `git ls-tree` of the policy fail (status 128); neither
-/// changed an answer of `review_change`, nor did `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS` and
-/// `GIT_ATTR_SOURCE`, which stay (measured harmless).
+/// changed an answer of `review_change`, nor did `GIT_GLOB_PATHSPECS` and `GIT_NOGLOB_PATHSPECS`,
+/// which stay (measured harmless). And `GIT_ATTR_SOURCE` (ruling 1 of the lane, Vesper's V-M1:
+/// measured with the value `HEAD`, the hooks' staging in their scratch repository, which has no
+/// `HEAD`, failed with `git add` exiting 128 and no judge ran; a resolvable commit had changed
+/// nothing in round 1's measurement).
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -64,6 +67,7 @@ pub const ENV_REMOVED: &[&str] = &[
     "GIT_IMPLICIT_WORK_TREE",
     "GIT_LITERAL_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
+    "GIT_ATTR_SOURCE",
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
@@ -106,6 +110,7 @@ mod tests {
             "GIT_IMPLICIT_WORK_TREE",
             "GIT_LITERAL_PATHSPECS",
             "GIT_ICASE_PATHSPECS",
+            "GIT_ATTR_SOURCE",
         ] {
             assert!(ENV_REMOVED.contains(&name), "{name}");
         }

@@ -307,3 +307,57 @@ fn the_pathspec_variables_never_reach_the_hooks_git() {
         );
     }
 }
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 2 (Vesper's V-M1): `GIT_ATTR_SOURCE=HEAD` in the hooks'
+/// environment made the staging in their scratch repository (which has no `HEAD`) fail: `git
+/// add` exited 128 and no judge ran (0.11.1 too). It is removed from every Git call now: with it
+/// set, the judge of `agent check` receives the same patch as without it (the control).
+#[test]
+fn git_attr_source_never_reaches_the_hooks_git() {
+    let p = Probe::new("attr-source");
+    std::fs::write(p.root.join("warden.toml"), "# policy\n").unwrap();
+    git(&p.root, &["add", "warden.toml"]);
+    git(&p.root, &["commit", "-q", "-m", "policy"]);
+    std::fs::write(p.root.join("h.rs"), "fn h() {}\n").unwrap();
+    let judge = p.home.join("judge");
+    let copy = p.home.join("patch-copy");
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --patch ]; then cat \"$2\" >> %s; fi; shift; done\\nexit 3\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+            "sh",
+            judge.to_str().unwrap(),
+            copy.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let patch = |extra: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&copy);
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .current_dir(&p.root)
+            .envs(ISOLATE)
+            .env("HOME", &p.home)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .envs(extra.iter().copied())
+            .args(["agent", "check", "--judge", judge.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            std::fs::read_to_string(&copy).unwrap_or_default(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (control, said) = patch(&[]);
+    assert!(
+        control.contains("h.rs"),
+        "(control) no patch reached the judge: {said}"
+    );
+    let (with, said) = patch(&[("GIT_ATTR_SOURCE", "HEAD")]);
+    assert_eq!(
+        with, control,
+        "GIT_ATTR_SOURCE reached the hooks' Git: the judge did not receive the normal patch: {said}"
+    );
+}
