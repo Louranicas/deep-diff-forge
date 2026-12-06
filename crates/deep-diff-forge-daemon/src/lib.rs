@@ -39,6 +39,7 @@ pub mod metrics;
 pub mod pages;
 mod protocol;
 mod retained;
+mod roots;
 mod security;
 mod serve;
 #[cfg(test)]
@@ -50,8 +51,8 @@ pub use admission::{
     ReadBudget, ReadReservation,
 };
 pub use handler::{
-    Engine, METHODS, MethodSpec, Work, change_review, dispatch, optional_param, request_weight,
-    whole_number,
+    Engine, METHODS, MethodSpec, Work, change_review, change_review_held, dispatch, optional_param,
+    request_weight, whole_number,
 };
 pub use inspect::{DirState, Inspection, LockState, SocketState, Trouble, inspect};
 pub use log::LogFormat;
@@ -61,6 +62,7 @@ pub use protocol::{
     PROTOCOL_UNSUPPORTED, PROTOCOL_VERSION, RESOURCE_EXHAUSTED, Request, RpcError,
     SESSION_NOT_FOUND, bounded_message, error_response, parse_request, success_response,
 };
+pub use roots::{AllowedRoots, NotHeld};
 pub use security::{
     SECURE_DIR_MODE, SECURE_SOCKET_MODE, SocketError, default_socket_path, ensure_runtime_dir,
     peer_euid, require_peer_user, runtime_base, runtime_base_from, runtime_dir,

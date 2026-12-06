@@ -213,8 +213,9 @@ pub struct Engine {
     running: AtomicBool,
     pid: u32,
     started: Instant,
-    /// Repository roots `review.change` may read (canonical paths). Empty: it reads none.
-    allowed_repos: Vec<std::path::PathBuf>,
+    /// Repository roots `review.change` may read, each held as the directory it named when it
+    /// was allowed (KI-027). Empty: it reads none.
+    allowed_repos: crate::roots::AllowedRoots,
     admission: Admission,
     read_budget: crate::admission::ReadBudget,
     answering: Answering,
@@ -276,7 +277,7 @@ impl Engine {
             running: AtomicBool::new(true),
             pid: std::process::id(),
             started: Instant::now(),
-            allowed_repos: Vec::new(),
+            allowed_repos: crate::roots::AllowedRoots::default(),
             admission: Admission::default(),
             read_budget: crate::admission::ReadBudget::default(),
             answering: Answering::default(),
@@ -319,8 +320,10 @@ impl Engine {
     }
 
     /// Let `review.change` read repositories at or under these roots, which the operator names
-    /// (`--allow-repo`). Each root is resolved to its canonical path now; one that does not
-    /// exist is an error, so a typo cannot silently allow nothing or something else.
+    /// (`--allow-repo`). Each root is resolved to its canonical path now and held as the
+    /// directory that path names now ([`crate::AllowedRoots`]); one that does not exist is an
+    /// error, so a typo cannot silently allow nothing or something else. A root
+    /// removed, renamed or replaced after this is refused (KI-027): restart the server.
     ///
     /// # Errors
     /// The root and the I/O error when a root cannot be resolved.
@@ -328,11 +331,17 @@ impl Engine {
         mut self,
         roots: &[std::path::PathBuf],
     ) -> Result<Self, (std::path::PathBuf, std::io::Error)> {
-        for root in roots {
-            let canonical = std::fs::canonicalize(root).map_err(|e| (root.clone(), e))?;
-            self.allowed_repos.push(canonical);
-        }
+        self.allowed_repos.extend(roots)?;
         Ok(self)
+    }
+
+    /// Let `review.change` read repositories under `roots`, already held (MCP holds its roots
+    /// once, when it starts, and builds an engine per call: before 0.11.2 each call resolved the
+    /// roots again, so a root replaced by a link read the directory the link names).
+    #[must_use]
+    pub fn allowing_held(mut self, roots: &crate::roots::AllowedRoots) -> Self {
+        self.allowed_repos = roots.clone();
+        self
     }
 
     /// The session table, for bookkeeping only: never hold it across parsing, ranking or Git.
@@ -980,7 +989,9 @@ fn review_change(
     allowed: &[std::path::PathBuf],
     wording: Wording,
 ) -> Result<Value, RpcError> {
-    review_change_within(params, allowed, wording, crate::views::MIN_MAX_BYTES)
+    let held = crate::roots::AllowedRoots::hold(allowed)
+        .map_err(|(root, e)| RpcError::invalid_params(format!("{}: {e}", root.display())))?;
+    review_change_within(params, &held, wording, crate::views::MIN_MAX_BYTES)
 }
 
 /// [`review_change`] on an engine whose views accept `max_bytes` from `least`. A view's page
@@ -989,7 +1000,7 @@ fn review_change(
 /// without it, and an answer one byte over `max_bytes` went unmarked).
 fn review_change_within(
     params: &Value,
-    allowed: &[std::path::PathBuf],
+    allowed: &crate::roots::AllowedRoots,
     wording: Wording,
     least: usize,
 ) -> Result<Value, RpcError> {
@@ -1053,12 +1064,38 @@ fn review_change_within(
 /// As `review.change`: an invalid param, a repository outside the allowed roots, a Git failure,
 /// a passed deadline or a refused input contract. A parse failure of the patch Git wrote names
 /// where it failed and none of its text ([`Engine::without_input_in_errors`]).
+///
+/// The roots are held at this call ([`crate::AllowedRoots::hold`]): a caller that serves many
+/// calls holds its roots once and calls [`change_review_held`], so that a root replaced between
+/// calls is refused (KI-027).
 pub fn change_review(
     params: &Value,
     allowed: &[std::path::PathBuf],
 ) -> Result<(deep_diff_forge_patch::SealedReview, Value), RpcError> {
+    let held = crate::roots::AllowedRoots::hold(allowed).map_err(|(root, e)| {
+        RpcError::invalid_params(format!(
+            "an allowed repository root is gone ({}): {e}",
+            deep_diff_forge_core::display_safe(&root.to_string_lossy())
+        ))
+    })?;
+    acquire_change(params, &held, Wording::WithoutInput)
+}
+
+/// [`change_review`] under roots held earlier: a repository under a root whose path no longer
+/// names the directory it named when held is refused (KI-027).
+///
+/// # Errors
+/// As [`change_review`].
+pub fn change_review_held(
+    params: &Value,
+    allowed: &crate::roots::AllowedRoots,
+) -> Result<(deep_diff_forge_patch::SealedReview, Value), RpcError> {
     acquire_change(params, allowed, Wording::WithoutInput)
 }
+
+/// The refusal of `review.change` under a root that no longer names the directory it named
+/// when the server started (KI-027).
+pub(crate) const ROOT_REPLACED: &str = "the root this server may read (--allow-repo) that holds it is no longer the directory the server was started with (it was removed, renamed or replaced since); restart the server to read what is there now";
 
 /// The refusal of `review.change` on a server started with no `--allow-repo` root.
 fn no_repositories() -> RpcError {
@@ -1068,14 +1105,15 @@ fn no_repositories() -> RpcError {
 /// [`change_review`] with the parse failure worded as `wording` says.
 fn acquire_change(
     params: &Value,
-    allowed: &[std::path::PathBuf],
+    held: &crate::roots::AllowedRoots,
     wording: Wording,
 ) -> Result<(deep_diff_forge_patch::SealedReview, Value), RpcError> {
     use deep_diff_forge_patch::GitSelection;
     let repo = std::path::PathBuf::from(str_param(params, "repo")?);
-    if allowed.is_empty() {
+    if held.is_empty() {
         return Err(no_repositories());
     }
+    let allowed = held.paths();
     // A repo that does not resolve to a path under a root gets one answer whatever the cause, and
     // it names only the path as the client sent it: the errno and the resolved path told a client
     // of an allowed root whether any path exists, whether it may be read and where a link points
@@ -1096,6 +1134,13 @@ fn acquire_change(
         .flatten()
         .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
         .ok_or_else(|| refused(" does not resolve to a path under"))?;
+    // A root is the directory its path named when the server started (KI-027): one removed,
+    // renamed or replaced since is no root, whatever is at its path now.
+    if held.holding(&canonical).is_err() {
+        return Err(RpcError::invalid_params(format!(
+            "repo {sent}: {ROOT_REPLACED}"
+        )));
+    }
     let mut options = change_options(bool_param(params, "include_untracked")?);
     // Git looks for the repository no higher than the widest root that holds the path (lane C2
     // of 0.11.2, C2.2): a repository above the roots was found, and refused with words that told
@@ -1784,7 +1829,7 @@ mod tests {
             .allowing_repos(&[root.join("sub").join("..")])
             .unwrap();
         assert_eq!(
-            engine.allowed_repos,
+            engine.allowed_repos.paths(),
             [std::fs::canonicalize(&root).unwrap()]
         );
         let missing = root.join("missing");

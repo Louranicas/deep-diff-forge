@@ -1250,6 +1250,33 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     the last line may be incomplete and to remove it if the store cannot be read.
   - Nothing removes records from a store: it is its user's data.
 
+### Security (lane GATE-IN: a root is the directory the server was started with)
+
+- **A root removed, renamed or replaced while a server runs is no root** (register KI-027). The
+  daemon, `rpc` and `mcp` held each `--allow-repo` root as a path and compared it at every call: a
+  root renamed away and made again at its path, with another repository in it, was read (measured
+  on 0.11.1 on all three). `mcp` also resolved its roots again at every call of `review_change`, so
+  a root replaced by a symbolic link to a directory outside every root read the repository there
+  (measured on 0.11.1, the outline and the diagnostics view; the daemon and `rpc` refused it). Each
+  root is now resolved and held when the server starts, with the identity (device and inode) of
+  the directory it names, and a request is served under a root only while its path still names
+  that directory: one `stat` per root over the path asked for, before Git runs
+  (`a_root_replaced_while_the_server_runs_is_no_root`, `a_root_made_again_at_its_path_is_not_the_root_that_was_held`).
+  A root replaced while a call runs is not seen (SECURITY.md, L3b).
+- **Library.** `deep-diff-forge-daemon` gains `AllowedRoots` (`hold`, `extend`, `paths`,
+  `is_empty`, `holding`), `NotHeld`, `Engine::allowing_held` and `change_review_held`;
+  `Engine::allowing_repos` holds the roots it is given; `change_review` holds its roots at each
+  call, as before (a program that serves many calls holds them once and calls
+  `change_review_held`).
+- **Changed behaviour.** Refused where 0.11.1 served: a `review.change` or `review_change` request
+  under a root that was removed and made again, renamed, or replaced since the server started,
+  with "repo <path as sent>: the root this server may read (--allow-repo) that holds it is no
+  longer the directory the server was started with (it was removed, renamed or replaced since);
+  restart the server to read what is there now" (error -32602; an MCP tool error). A root deleted
+  and cloned again during a long session needs the server restarted. A repository moved or made
+  again inside a root that is still the same directory is served as before. `mcp` refuses a root
+  replaced by a link with the words of a path outside the roots.
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

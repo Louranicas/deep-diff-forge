@@ -475,6 +475,145 @@ fn the_servers_grant_the_roots_they_are_given() {
     );
 }
 
+/// A repository with one commit and a staged change of `name`, at `dir` (made here).
+fn staged_repo_at(dir: &Path, name: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    std::fs::write(dir.join(name), "a\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "base"]);
+    std::fs::write(dir.join(name), "b\n").unwrap();
+    git(dir, &["add", name]);
+}
+
+/// A server of the binary, asked one line at a time.
+struct Served {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Served {
+    fn start(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            input,
+            output,
+        }
+    }
+
+    fn ask(&mut self, line: &Value) -> Value {
+        use std::io::{BufRead as _, Write as _};
+        writeln!(self.input, "{line}").unwrap();
+        self.input.flush().unwrap();
+        let mut answer = String::new();
+        self.output.read_line(&mut answer).unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        // Closing stdin ends the server; its own pid is waited for.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Register KI-027: a root is the directory its path named when the server started. On `rpc`,
+/// `mcp` (the outline and the diagnostics view of `review_change`) and the daemon's engine: a
+/// repository moved inside the root is still served; the root renamed away and made again at its
+/// path is refused with a fixed sentence; the root replaced by a link to a directory outside it
+/// is refused (before 0.11.2 MCP resolved its roots at every call and served the link's target).
+#[test]
+fn a_root_replaced_while_the_server_runs_is_no_root() {
+    let scratch = Scratch::new("review-change-root-replaced");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let root = base.join("root");
+    let r = root.join("R");
+    staged_repo_at(&r, "original.rs");
+    let outside = base.join("elsewhere");
+    staged_repo_at(&outside.join("R"), "elsewhere.rs");
+    let root_arg = root.to_str().unwrap();
+    let mut rpc = Served::start(&["rpc", "--allow-repo", root_arg]);
+    let mut mcp = Served::start(&["mcp", "--allow-repo", root_arg]);
+    mcp.ask(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+    let engine = allowing(&[&root]);
+    // What each surface answers for `R`: the changed paths, or the refusal's words.
+    let mut ask = |when: &str| -> Vec<String> {
+        let params = json!({"repo": r, "selection": "staged"});
+        let rpc = rpc
+            .ask(&json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": params}));
+        let rpc = rpc["result"]["files"][0]["path"]
+            .as_str()
+            .map_or_else(|| rpc["error"]["message"].to_string(), str::to_owned);
+        let daemon = call(&engine, &params).map_or_else(
+            |e| e.message,
+            |v| v["files"][0]["path"].as_str().unwrap().to_owned(),
+        );
+        let mut answers = vec![rpc, daemon];
+        for view in ["outline", "diagnostics"] {
+            let mut arguments = params.clone();
+            arguments["view"] = json!(view);
+            let answer = mcp.ask(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": arguments}}));
+            let result = &answer["result"];
+            answers.push(if result["isError"] == true {
+                result["content"][0]["text"].to_string()
+            } else {
+                // Served: which repository the answer is about.
+                let repo = result["structuredContent"]["acquisition"]["repo"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                format!("served {repo}")
+            });
+        }
+        eprintln!("{when}: {answers:?}");
+        answers
+    };
+    // Control: as started, every surface serves `R`.
+    let served = ask("as started");
+    assert_eq!(&served[..2], ["original.rs", "original.rs"], "{served:?}");
+    for answer in &served[2..] {
+        assert_eq!(answer, &format!("served {}", r.display()));
+    }
+    // A repository moved inside the root and a new one made at `R`: the root is the same
+    // directory, so the new `R` is served (nothing here is refused that 0.11.1 served).
+    std::fs::rename(&r, root.join("R.moved")).unwrap();
+    staged_repo_at(&r, "moved.rs");
+    let moved = ask("moved inside the root");
+    assert_eq!(&moved[..2], ["moved.rs", "moved.rs"], "{moved:?}");
+    // The root renamed away and made again at its path, with a repository `R` in it.
+    std::fs::rename(&root, base.join("root.away")).unwrap();
+    staged_repo_at(&r, "replacement.rs");
+    for answer in ask("root made again") {
+        assert!(
+            answer.contains("is no longer the directory the server was started with")
+                && answer.contains("restart the server"),
+            "{answer}"
+        );
+        assert!(!answer.contains("replacement.rs"), "{answer}");
+    }
+    // The root replaced by a link to a directory outside it that holds a repository `R`.
+    std::fs::remove_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+    for answer in ask("root replaced by a link") {
+        assert!(
+            answer.contains("does not resolve to a path under the roots"),
+            "{answer}"
+        );
+        assert!(!answer.contains("elsewhere"), "{answer}");
+    }
+}
+
 /// Bug hunt 2026-10-28, H5-03: an untracked nested repository is not captured, and the sealed
 /// answer's `acquisition` names it, so an agent knows the review is not the whole change.
 #[test]

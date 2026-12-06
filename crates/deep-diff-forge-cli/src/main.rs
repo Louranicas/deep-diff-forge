@@ -2478,24 +2478,20 @@ fn run_rpc(args: &[String]) {
 /// `mcp`: serve the read-only MCP tools over stdio until stdin closes.
 fn run_mcp(args: &[String]) {
     let roots = allowed_repos_or_exit(args, "deep-diff-forge mcp [--allow-repo PATH]...");
-    // Resolve every root now, so a typo fails at start rather than at the first call.
-    let canonical: Vec<std::path::PathBuf> = roots
-        .iter()
-        .map(|root| {
-            std::fs::canonicalize(root).unwrap_or_else(|e| {
-                eprintln!(
-                    "error: --allow-repo {}: {e}",
-                    display_safe(&root.to_string_lossy())
-                );
-                std::process::exit(exit::USAGE);
-            })
-        })
-        .collect();
+    // Hold every root now, so a typo fails at start rather than at the first call, and a root
+    // removed, renamed or replaced while the server runs is refused, not read again (KI-027).
+    let held = deep_diff_forge_daemon::AllowedRoots::hold(&roots).unwrap_or_else(|(root, e)| {
+        eprintln!(
+            "error: --allow-repo {}: {e}",
+            display_safe(&root.to_string_lossy())
+        );
+        std::process::exit(exit::USAGE);
+    });
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
-    let served = if canonical.is_empty() {
+    let served = if held.is_empty() {
         mcp::serve(&mut input, &mut output)
     } else {
-        mcp::serve_allowing(&mut input, &mut output, canonical)
+        mcp::serve_allowing(&mut input, &mut output, held)
     };
     match served {
         Ok(()) => {}

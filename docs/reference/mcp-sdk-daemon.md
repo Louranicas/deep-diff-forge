@@ -161,6 +161,15 @@ server on an owner-private Unix domain socket.
   canonical path and Git top level are both at or under a root named with
   `daemon start --allow-repo PATH` (also `rpc` and `mcp`). Without one it reads nothing.
   Symlinks are resolved first, and Git is stopped after 30 s. A Git failure is error 3.
+  A root is the directory its path named when the server started (since 0.11.2): each root is
+  resolved and held at start, and a request under a root whose path no longer names that
+  directory (removed and made again, renamed, or replaced by a link) is refused with "the root
+  this server may read (--allow-repo) that holds it is no longer the directory the server was
+  started with (it was removed, renamed or replaced since); restart the server to read what is
+  there now". The look is one `stat` per root over the path asked for, before Git runs; a root
+  replaced after it, while the call runs, is not seen. 0.11.1 compared roots by path at every
+  call, and its `mcp` resolved its roots again at every call, so a root replaced by a link read
+  the directory the link names.
 
 **Default socket:** `$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock`. There is no
 `/tmp` fallback. Without `$XDG_RUNTIME_DIR` (or with a relative one, which the XDG spec makes
