@@ -1715,11 +1715,10 @@ form, an earlier release's cursor refused by name, `max_bytes` read as its schem
   `the_bounded_list_holds_every_item_0_8_3_listed` had passed throughout: its generated lines held
   no token and its reference asked the product's own secret reading; it now holds token lines of
   0.8.3, 0.10.0 and 0.11.2 and reads 0.8.3 with that release's forms written out in the test.
-  **A limit stated, not fixed:** since 0.11.0, earlier lines holding a raw identifier that begins
-  `r#unsafe` and goes on with `unsafe` (`r#unsafeunsafe`) are a false `unsafe_added` that is given
-  release 0.8.3's place, so 32 such lines push out an item 0.8.3 listed (KI-360, its own package
-  RAW-UNSAFE; held as stated by
-  `a_raw_identifier_that_begins_r_unsafe_takes_0_8_3_s_place_as_stated`).
+  **A limit closed by lane RAW-UNSAFE below:** from 0.11.0 to this lane, earlier lines holding a
+  raw identifier that begins `r#unsafe` and goes on with `unsafe` (`r#unsafeunsafe`) were a false
+  `unsafe_added` that was given release 0.8.3's place, so 32 such lines pushed out an item 0.8.3
+  listed (KI-360; `a_raw_identifier_that_only_begins_r_unsafe_keeps_0_8_3_s_item_listed`).
 - **Reports differently.** The seven later forms have lower selection priority than 0.8.3 items.
   Selected locations are emitted in file order. A displaced early location loses its line
   diagnostic. A restored location gains a line diagnostic; if its signal previously had only a
@@ -1731,6 +1730,60 @@ form, an earlier release's cursor refused by name, `max_bytes` read as its schem
   Python file). On the comparison corpus
   (7,715 patches) no list changes: `rank.v0` and `diagnostics.v0` are byte-identical to the
   branch's apart from `scorer_sha256`, which moves as for every ranking source change.
+
+### Fixed (lane RAW-UNSAFE: a raw identifier that only begins `r#unsafe` is not `unsafe`)
+
+- **A raw identifier that begins `r#unsafe` and goes on with an ASCII letter, digit or `_` reads
+  as the plain name** (register KI-360; lane RANK-ATTR's Claude reviewer, M1). From 0.11.0 the
+  reading of the floor exception `r#unsafe` (OD-E) blanked the first eight bytes of every raw
+  identifier that begins `r#unsafe`, also when the name goes on, and the rest of the name then read
+  as a word of its own: `r#unsafeunsafe` was unsafe code (marked as release 0.8.3's),
+  `r#unsafereqwest::x` a network fetch, `x.r#unsafeunwrap()` a panic path. When an ASCII letter,
+  digit or underscore follows `r#unsafe`, the reader drops the raw marker and reads the plain name.
+  It no longer creates a word boundary immediately after `unsafe`. Matches that the plain spelling
+  already produces remain possible. `r#unsafe` followed by anything else (punctuation, white space,
+  the end of the line) is the name `unsafe` and is still blanked whole; so is `r#unsafe` followed by
+  a character past ASCII, also where that character continues the name (`r#unsafeé`, the identifier
+  `unsafeé`), which raises no `unsafe_added` as since 0.11.0 (0.8.3 and 0.10.0 raise one): OD-E is
+  unchanged (`a_raw_identifier_that_only_begins_r_unsafe_keeps_0_8_3_s_item_listed`,
+  `a_raw_identifier_that_only_begins_r_unsafe_is_read_as_the_name_it_is`,
+  `a_raw_identifier_that_goes_on_with_a_digit_or_underscore_is_the_plain_name`; the bounded-list
+  property test now generates `r#unsafeunsafe` lines and reads 0.8.3's own `unsafe` without this
+  version's blanking). **A limit retained** (register KI-368): Non-ASCII Rust identifier
+  continuations after `r#unsafe` are treated as boundaries by signal matchers. Suffixes can become
+  false findings, inflate score, and fill the 32-item evidence list (in every release since 0.8.3;
+  not changed here).
+- **Reports less than 0.11.1.** In the following eleven cases, the matching suffix began
+  immediately after `r#unsafe`. Reading the plain name removes the false finding at that position.
+  On added lines `unsafe_added`, `network_fetch`, `process_spawn`,
+  `panic_path_added`, `stub_added`, `trivial_assert`, `test_skipped`, `check_suppressed`,
+  `error_swallowed`, and `secret_like` for a credential form written straight after `r#unsafe`, in
+  code, in a string or in a comment (the secret rule reads the whole line); on removed lines
+  `test_removed`. For those forms 0.11.0 and 0.11.1 raise each of these; releases 0.8.3 and 0.10.0
+  raise none. Removing a false location can leave the file score unchanged. If the signal
+  disappears entirely, its contribution drops out at the weight applicable to that path. In a file
+  with more than 32 items, 32 such lines no longer push out an item release 0.8.3 listed: the
+  bounded list keeps 0.8.3's item.
+- **Reports more**, where the raw identifier is read as the name it is: one that names a `cfg`
+  predicate (`#[cfg(r#unsafeunix)] mod tests {}`): The ranker treats this custom predicate as unset
+  under its default-build assumptions and emits `test_skipped`. A build that sets the predicate can
+  include the test. Release 0.11.1 already emits `test_skipped` for a test module guarded by
+  `#[cfg(unsafeunix)]` or `#[cfg(r#foo)]`. And
+  `assert_eq!(unsafex, r#unsafex)` compares a name with itself (`trivial_assert`; also after `_`
+  or a digit). An affected hunk can gain or lose a diagnostic on another changed line of the
+  construct. Restoring a listed location replaces a file-only diagnostic for that signal with its
+  line diagnostic. On 24,000 generated files the build reads every such line exactly as this branch
+  before the lane reads the line with the plain name. On the comparison corpus (7,715 patches, none
+  of which holds such an identifier) `rank.v0` and `diagnostics.v0` are byte-identical to the
+  branch's apart from `scorer_sha256`, which moves as for every ranking source change.
+- **Tests** (KI-364): assertions over generated lines and patches, and over token lines built at
+  run time, print their length (and a case number or the token's prefix), never the text, which
+  can hold a token's shape (`the_0_11_1_secret_reading_is_kept_and_six_forms_are_added`,
+  `the_bounded_list_holds_every_item_0_8_3_listed`, `secrets_are_found_by_shape_and_never_copied`,
+  `forge_tokens_are_secrets_and_near_misses_are_not`,
+  `cloud_ai_and_registry_tokens_are_secrets_and_near_misses_are_not`,
+  `every_rule_that_reads_yaml_or_json_reads_its_forms`,
+  `the_canary_and_the_secret_are_never_copied`).
 
 ## [0.11.1] - 2026-11-30
 
