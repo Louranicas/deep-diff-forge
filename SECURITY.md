@@ -566,14 +566,8 @@ path to mount that is not UTF-8 or holds `:` or `,` is refused before the sandbo
   `an_unterminated_last_line_at_the_per_record_budget_takes_no_append`). Budget
   refusals leave the file unchanged. After a write error the writer tries to restore the
   original length while holding the lock. If restoration succeeds, nothing was recorded.
-  If it fails, the CLI reports both errors and part of the append may remain. A write
-  the system refuses part-way (a full disk, or a file-size limit when the process
-  ignores SIGXFSZ) is taken back: the writer, still holding the lock, sets the file back
-  to its length before the append and says the store was restored
-  (`a_write_cut_short_leaves_the_store_as_it_was`; if that fails too it says the last
-  line may be incomplete). This holds unless the writing process is killed during the
-  write (a signal, including the SIGXFSZ that a file-size limit sends by default, a
-  crash, power). If a writer stops before it restores the file, check the store before
+  If it fails, the CLI reports both errors and part of the append may remain. If a
+  writer stops before it restores the file, check the store before
   retrying. A partial JSON receipt can make it unreadable. A complete receipt missing
   only its newline already counts, and retrying can duplicate it. A store
   replaced while a writer waits for the lock takes no record (the writer refuses;

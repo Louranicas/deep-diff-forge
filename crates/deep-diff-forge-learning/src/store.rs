@@ -72,7 +72,6 @@ pub enum StoreRefusal {
     Replaced,
     /// The system refused the append part-way (a full disk, or a file-size limit when the
     /// process ignores SIGXFSZ; by default that signal ends the process): `write` is its error.
-    /// The writer, still holding the lock, set the file back to its length before the append;
     /// `restore` is `None` when that worked (nothing was recorded), else its error: the store's
     /// last line may then be incomplete (review 2 of lane LEARN, row 1).
     WriteFailed {
@@ -207,8 +206,7 @@ pub fn receipts_path(dir: &Path) -> PathBuf {
 /// the store, taken before the store is read and held until the write, it reads the store's
 /// lines as [`load_receipts`] does (one function, `scan_lines`) and appends only when the store
 /// then holds at most [`MAX_RECEIPTS`] records and 64 MiB. Two writers at once are counted one
-/// after the other. A write the system refuses part-way (a full disk, or a file-size limit when
-/// the process ignores SIGXFSZ) is taken back ([`StoreRefusal::WriteFailed`]). After a write
+/// after the other. After a write
 /// error the writer tries to restore the original length while holding the lock. If restoration
 /// succeeds, nothing was recorded. If it fails, the CLI reports both errors and part of the
 /// append may remain. A writer killed during the write (a signal, including the SIGXFSZ that a
@@ -998,7 +996,7 @@ mod tests {
         body
     }
 
-    /// Register KI-279: `append_receipt` never makes a readable store unreadable. A store one
+    /// Register KI-279. A store one
     /// record under the budget takes one more and is still read whole; a store at the budget
     /// refuses the next by [`StoreRefusal::RecordsFull`] and is left byte for byte as it was, and still
     /// read. (0.11.1 appended record 100,001, said "recorded", and from then on every read
