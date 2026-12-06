@@ -19,17 +19,18 @@ its own quotes: [DDF-2026-013](docs/advisories/DDF-2026-013.md). Thirty-one pack
 read by two or three reviewers.
 
 Know before installing: many refusals are the security fix itself, each with its remedy in the
-notes' Changed behaviour; `--fail-on` refuses a file it did not read until `--accept-unread` names
-its kind; the hooks' scratch repository is in the user's state directory, and a state directory
+notes' Changed behaviour; `--fail-on` with a class or a security or integrity label refuses a file it
+did not read until `--accept-unread` names its kind (shape labels alone pass a pure rename; a
+deletion alone passes); the hooks' scratch repository is in the user's state directory, and a state directory
 inside the judged tree stops the hooks; a server refuses a root replaced since it started (restart
 it); 0.11.1's view cursors are refused; the scorer fingerprint moves; the council's gates run on
 Linux only. The hook state is still v13 and the ledger's form is unchanged. Known issues and stated
 limits are under [Known issues and stated limits](docs/release-notes/0.11.2.md#known-issues-and-stated-limits).
 
-Published as the signed tag `v0.11.2` on GitLab, the place of release, with mirrors on Gitea and
-Forgejo and a Linux x86_64 binary built on the owner's machine, with its `RELEASE-MANIFEST.json`
-signed beside `SHA256SUMS`; GitHub mirrors the release page and crates.io carries the crates from
-the tag, as for 0.11.1.
+To be published as the signed tag `v0.11.2` by the owner's release run, as 0.11.1 was: on GitLab,
+the place of release, with mirrors on Gitea and Forgejo, a Linux x86_64 binary built on the owner's
+machine and its `RELEASE-MANIFEST.json` signed beside `SHA256SUMS`, a release page mirrored on
+GitHub and the crates on crates.io from the tag.
 
 ### Security
 
