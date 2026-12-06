@@ -1488,8 +1488,18 @@ fn state_dir_at(named: Result<PathBuf, String>, make: bool) -> StateDir {
         Err(_) if !make => return StateDir::Own(dir),
         Err(_) => {}
     }
+    // The directories above are made with mode 0700 too (lane HOOKS-ENV, register KI-366): the
+    // hooks' `deep-diff-forge/` above the state and the scratch directory is checked to be
+    // writable by neither its group nor others once it is there, so it is not made by the umask
+    // (a umask of 002 made it 0775, and every later hook would refuse it).
     if let Some(parent) = dir.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
+        && let Err(error) = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+        }
     {
         return StateDir::None(Unmade::Above(error.to_string()));
     }
