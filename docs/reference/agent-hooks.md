@@ -28,14 +28,15 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
 
 <a id="first-run"></a>
 
-**First run: a judged stop, step by step.** With what is released today a new user reaches no
-judged stop: every stop is **UNJUDGED**, said plainly, and never a pass (register KI-374). Without a
-judge, `agent doctor --gate` names the judge it did not find (`judge`) and the policy file `HEAD`
-does not have (`policy`). The judge is
+**First run: a judged stop, step by step.** Without a judge every stop is **UNJUDGED**, said
+plainly, and never a pass; `agent doctor --gate` then names the judge it did not find (`judge`) and
+the policy file `HEAD` does not have (`policy`). The judge is
 [forge-warden](https://gitlab.com/lukeomahoney/forge-warden), a separate program this release does
-not ship: the steps need a build of forge-warden's `main` that writes `require_verified` and takes
-bound mode (no forge-warden release does yet; the released 0.2.1 writes a v0 starter policy, and
-its stops under this block's steps are not measured). The steps below were walked for 0.11.2 on
+not ship, built from source (forge-warden publishes no binary). The steps below are those of a build
+of forge-warden's `main` that writes `require_verified` and takes bound mode (no forge-warden
+release does yet). With a build of the released 0.2.1 the same steps give a v0 starter policy that
+requires no verified claims: `agent doctor --gate` exits 0 and stops are judged without bound mode
+(measured on 2026-12-07: a commit passed, a credential blocked). The steps were walked for 0.11.2 on
 2026-12-07 on a machine whose owner had enrolled its Git, in a new repository with a private home,
 the 0.11.2 binary and forge-warden 0.2.2, a build of its repository's `main` (installing
 forge-warden was not part of the walk):

@@ -326,7 +326,7 @@ still working, and asks a judge before it stops.
 (`--judge PATH`, `--policy NAME` and `--ranker-dir DIR` go into the commands it prints). The
 hooks guard against an agent's honest mistakes and shortcuts; they are not a boundary against an
 agent that sets out to evade them (that boundary is the judge on the pull request). The events,
-the rule of the stop hook and the stated limits are in [the agent hooks reference](docs/reference/agent-hooks.md); a first judged stop is walked step by step under [First run](docs/reference/agent-hooks.md#first-run) (it needs a build of [forge-warden](https://gitlab.com/lukeomahoney/forge-warden)'s `main` and a Git the machine's owner has enrolled: no forge-warden release does yet, so with released software every stop is UNJUDGED, never a pass).
+the rule of the stop hook and the stated limits are in [the agent hooks reference](docs/reference/agent-hooks.md); a first judged stop is walked step by step under [First run](docs/reference/agent-hooks.md#first-run) (it needs [forge-warden](https://gitlab.com/lukeomahoney/forge-warden), built from source, and a Git the machine's owner has enrolled; without a judge every stop is UNJUDGED, never a pass).
 
 ## Reference
 

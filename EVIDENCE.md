@@ -2202,7 +2202,10 @@ committed; `agent doctor --gate` exit 7 with one link not ready, `claims_verifie
 start (exit 0, "One link is weak: claims_verified"); a commit, then a stop: exit 0, silent, a
 `pass` in the ledger; an uncommitted credential, then a stop: `decision: block`. Without the
 `[producer]` table `agent doctor --gate` failed `chain` ("the policy has no [producer] sha256
-allowlist"). Not walked: installing forge-warden (no release of that version exists).
+allowlist"). Not walked: installing forge-warden (no release of that version exists). The same steps
+with a build of forge-warden's released 0.2.1 (the `0.2.1-build` of `scripts/contract-matrix/binaries.tsv`)
+gave a v0 starter policy, `agent doctor --gate` exit 0, a commit passed and a credential blocked
+(measured by the tree review's Claude reader on 2026-12-07, `rel0112-review/claude-tree-3.md`).
 
 **Not measured for 0.11.2:** an independent rescore; the fuzz campaign at the release tip; a real
 client session of Claude Code or Codex on the release candidate; a release build by the owner's

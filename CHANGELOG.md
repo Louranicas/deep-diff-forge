@@ -20,8 +20,9 @@ read by two or three reviewers.
 
 Know before installing: many refusals are the security fix itself, each with its remedy in the
 notes' Changed behaviour; `--fail-on` with a class or a security or integrity label refuses a file it
-did not read until `--accept-unread` names its kind (shape labels alone pass a pure rename; a
-deletion alone passes); the hooks' scratch repository is in the user's state directory, and a state directory
+did not read until `--accept-unread` names its kind (a list of shape labels alone does not
+trigger the unread-file refusal; a deletion does not count as unread; a matching selected label can
+still cause exit 7 in either case); the hooks' scratch repository is in the user's state directory, and a state directory
 inside the judged tree stops the hooks; a server refuses a root replaced since it started (restart
 it); 0.11.1's view cursors are refused; the scorer fingerprint moves; the council's gates run on
 Linux only. The hook state is still v13 and the ledger's form is unchanged. Known issues and stated
