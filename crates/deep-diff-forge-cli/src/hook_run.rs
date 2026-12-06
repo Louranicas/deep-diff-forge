@@ -3954,7 +3954,9 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
 
 /// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of
-/// [`LOCAL_REPO_ENV`], every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` among `inherited`,
+/// [`LOCAL_REPO_ENV`], every name among `inherited` beginning with either prefix `GIT_CONFIG_KEY_` or
+/// `GIT_CONFIG_VALUE_` (compared as the name's bytes, so a name that is not UTF-8 is matched too:
+/// ruling 1 of the lane, Astra's A-M3),
 /// [`JUDGE_ALSO_REMOVED`] and the rest of the product's own `deep_diff_forge_core::git::ENV_REMOVED`.
 /// Nothing else is removed and nothing is set: `PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a model's key and
 /// the protected scopes' `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` pass as before. A judge
@@ -3969,9 +3971,9 @@ fn judge_env_removed(inherited: impl Iterator<Item = OsString>) -> Vec<OsString>
         .map(OsString::from)
         .collect();
     names.extend(inherited.filter(|name| {
-        name.to_str().is_some_and(|name| {
-            name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
-        })
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = name.as_bytes();
+        bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_")
     }));
     names.sort();
     names.dedup();
@@ -20057,24 +20059,32 @@ mod tests {
 
     /// Lane C2.4 of 0.11.2 (KI-018, ruling 0): the judge is started without every name of Git
     /// 2.56.1's `local_repo_env[]` (`environment.c` lines 84 to 101, written out here so that a
-    /// later Git's addition is a visible diff), without every `GIT_CONFIG_KEY_<n>` and
-    /// `GIT_CONFIG_VALUE_<n>` it inherits, and without the product's `ENV_REMOVED`; and with
-    /// everything else (a proxy, a key, `PATH`, `HOME`, `TMPDIR`, `GIT_CONFIG_GLOBAL`).
+    /// later Git's addition is a visible diff), without every name it inherits that begins with
+    /// `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_` (numbered, not numbered, or not UTF-8: ruling 1,
+    /// A-M3), without `GIT_TEMPLATE_DIR` and the product's `ENV_REMOVED`; and with everything else
+    /// (a proxy, a key, `PATH`, `HOME`, `TMPDIR`, `GIT_CONFIG_GLOBAL`, a name such as
+    /// `GIT_CONFIG_KEYS` that only shares letters with the prefixes).
     #[test]
     fn the_judge_is_started_without_what_git_clears_for_another_repository() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let not_utf8 = OsString::from_vec(b"GIT_CONFIG_KEY_\xff".to_vec());
         let inherited = [
-            "GIT_CONFIG_KEY_0",
-            "GIT_CONFIG_VALUE_0",
-            "GIT_CONFIG_KEY_17",
-            "GIT_CONFIG_VALUE_17",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_SYSTEM",
-            "HTTPS_PROXY",
-            "PATH",
-            "HOME",
-            "TMPDIR",
+            OsString::from("GIT_CONFIG_KEY_0"),
+            OsString::from("GIT_CONFIG_VALUE_0"),
+            OsString::from("GIT_CONFIG_KEY_17"),
+            OsString::from("GIT_CONFIG_VALUE_17"),
+            OsString::from("GIT_CONFIG_KEY_LABEL"),
+            OsString::from("GIT_CONFIG_VALUE_LABEL"),
+            not_utf8.clone(),
+            OsString::from("GIT_CONFIG_GLOBAL"),
+            OsString::from("GIT_CONFIG_SYSTEM"),
+            OsString::from("GIT_CONFIG_KEYS"),
+            OsString::from("HTTPS_PROXY"),
+            OsString::from("PATH"),
+            OsString::from("HOME"),
+            OsString::from("TMPDIR"),
         ];
-        let removed = judge_env_removed(inherited.iter().map(OsString::from));
+        let removed = judge_env_removed(inherited.into_iter());
         let has = |name: &str| removed.iter().any(|n| n == name);
         for name in [
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -20096,16 +20106,23 @@ mod tests {
             "GIT_CONFIG_VALUE_0",
             "GIT_CONFIG_KEY_17",
             "GIT_CONFIG_VALUE_17",
+            "GIT_CONFIG_KEY_LABEL",
+            "GIT_CONFIG_VALUE_LABEL",
             "GIT_TEMPLATE_DIR",
         ] {
             assert!(has(name), "the judge inherits {name}");
         }
+        assert!(
+            removed.contains(&not_utf8),
+            "the judge inherits a name beginning with GIT_CONFIG_KEY_ that is not UTF-8"
+        );
         for name in deep_diff_forge_core::git::ENV_REMOVED {
             assert!(has(name), "the judge inherits {name}");
         }
         for name in [
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_KEYS",
             "HTTPS_PROXY",
             "PATH",
             "HOME",

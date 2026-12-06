@@ -422,7 +422,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CONFIG`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`,
   `GIT_OBJECT_DIRECTORY`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_IMPLICIT_WORK_TREE`, `GIT_GRAFT_FILE`,
   `GIT_INDEX_FILE`, `GIT_NO_REPLACE_OBJECTS`, `GIT_REPLACE_REF_BASE`, `GIT_PREFIX`,
-  `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR`); every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`;
+  `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR`); every name beginning with either prefix `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_`;
   `GIT_TEMPLATE_DIR`; and the variables this product removes from its own Git calls
   (`GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS`, `GIT_LITERAL_PATHSPECS`,
   `GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE` beside the ones named). Every other variable of the

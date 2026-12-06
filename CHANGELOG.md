@@ -1302,8 +1302,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   children's environment itself: its verdicts are the same under four environments of the hook,
   before and after (measured with `005a1959`).
   **Changed behaviour:** a judge no longer inherits `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
-  `GIT_CONFIG`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, every `GIT_CONFIG_KEY_<n>` and
-  `GIT_CONFIG_VALUE_<n>`, `GIT_OBJECT_DIRECTORY`, `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_CONFIG`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, every name beginning with either
+  prefix `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_` (compared as bytes), `GIT_OBJECT_DIRECTORY`, `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_IMPLICIT_WORK_TREE`, `GIT_GRAFT_FILE`, `GIT_INDEX_FILE`, `GIT_NO_REPLACE_OBJECTS`,
   `GIT_REPLACE_REF_BASE`, `GIT_PREFIX`, `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR` (Git 2.56.1's
   `local_repo_env[]`), nor `GIT_TEMPLATE_DIR` (with it a judge's own `git init` copied an outside
