@@ -1296,7 +1296,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   for bound mode, `agent policy-accept`'s reading of a policy) inherited the hook's whole
   environment: a stand-in judge on the base saw an agent's `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_INDEX_FILE`, `GIT_SHALLOW_FILE` and `GIT_CONFIG_COUNT` with its key and value, against
-  "nothing of its environment that widens them" (agent-hooks.md). forge-warden clears its
+  the reference's "nothing of its environment that widens them" (agent-hooks.md; that sentence now
+  names the variables removed and says that every other one reaches the judge). forge-warden clears its
   children's environment itself: its verdicts are the same under four environments of the hook,
   before and after (measured with `005a1959`).
   **Changed behaviour:** a judge no longer inherits `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
@@ -1304,8 +1305,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `GIT_CONFIG_VALUE_<n>`, `GIT_OBJECT_DIRECTORY`, `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_IMPLICIT_WORK_TREE`, `GIT_GRAFT_FILE`, `GIT_INDEX_FILE`, `GIT_NO_REPLACE_OBJECTS`,
   `GIT_REPLACE_REF_BASE`, `GIT_PREFIX`, `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR` (Git 2.56.1's
-  `local_repo_env[]`), nor `GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS` and the other
-  variables the product removes from its own Git calls. An operator whose judge relied on one of
+  `local_repo_env[]`), nor `GIT_TEMPLATE_DIR` (with it a judge's own `git init` copied an outside
+  template: measured, ruling 1 of the lane), nor `GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`,
+  `GIT_DIFF_OPTS` and the other variables the product removes from its own Git calls. Every other
+  variable reaches the judge, `GIT_CEILING_DIRECTORIES`, `GIT_REFERENCE_BACKEND` and
+  `GIT_QUARANTINE_PATH` among them (measured with a judge's own Git: the first narrows discovery,
+  the second chooses the ref format of a repository it makes, the third makes its ref updates
+  fail; none reads elsewhere); an operator who runs the hooks from an environment an agent can set
+  trusts those variables as `PATH` is trusted. An operator whose judge relied on one of
   them must now give it by the judge's own configuration. Everything else of the environment
   (`PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a key, `GIT_CONFIG_GLOBAL`,
   `GIT_CONFIG_SYSTEM`) is passed as before

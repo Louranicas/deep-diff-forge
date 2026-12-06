@@ -19439,3 +19439,46 @@ fn the_scratch_is_no_untracked_file_of_the_tree_it_lies_in() {
         );
     }
 }
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 3 (Vesper's V-M2): `GIT_TEMPLATE_DIR` reached the judge, and
+/// a judge's own `git init` copied an outside template. The judge is started without it now: a
+/// stand-in judge that runs a real `git init` beside an outside template holding a canary makes a
+/// repository without the canary; without the variable set, the same (the control that the
+/// judge's `git init` ran).
+#[test]
+fn a_judges_own_git_init_reads_no_template_of_the_agents() {
+    let scratch = Scratch::new("hook-judge-template");
+    let root = repository(&scratch);
+    let template = scratch.join("outside-template");
+    std::fs::create_dir_all(&template).unwrap();
+    std::fs::write(template.join("CANARY"), "an outside template\n").unwrap();
+    let made = scratch.join("made-by-judge");
+    let judge = scratch.join("init-judge");
+    write_program(
+        &judge,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nn=0; while [ -e '{made}'.$n ]; do n=$((n+1)); done\nGIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q '{made}'.$n\nexit 3\n",
+            made = made.display()
+        ),
+    );
+    start(&root, "s");
+    silence_a_lint(&root);
+    let (code, stdout, _) = hook_in(
+        "stop",
+        &["--judge", judge.to_str().unwrap()],
+        &input("Stop", &root, "s", false),
+        |command| {
+            command.env("GIT_TEMPLATE_DIR", &template);
+        },
+    );
+    assert_eq!(code, 0, "{stdout}");
+    let first = PathBuf::from(format!("{}.0", made.display()));
+    assert!(
+        first.join(".git").is_dir(),
+        "(control) the judge's git init made no repository: {stdout}"
+    );
+    assert!(
+        !first.join(".git/CANARY").exists(),
+        "the judge's git init copied the agent's template: GIT_TEMPLATE_DIR reached the judge"
+    );
+}

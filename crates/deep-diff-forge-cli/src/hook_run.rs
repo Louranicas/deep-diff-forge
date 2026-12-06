@@ -3945,10 +3945,18 @@ const LOCAL_REPO_ENV: [&str; 15] = [
     "GIT_COMMON_DIR",
 ];
 
+/// Removed from a judge's start besides [`LOCAL_REPO_ENV`] and the product's `ENV_REMOVED` (ruling
+/// 1 of lane C2.4, Vesper's V-M2): `GIT_TEMPLATE_DIR`, with which a judge's own `git init` copied
+/// an outside template (measured). Measured and kept, a judge's own Git with each
+/// (`out/r3b-judge-git-vars.txt`): `GIT_REFERENCE_BACKEND` chooses the ref format of a repository
+/// it makes and reads nothing elsewhere; `GIT_QUARANTINE_PATH` makes its ref updates fail and
+/// reads or writes nothing there; `GIT_CEILING_DIRECTORIES` only narrows discovery.
+const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
+
 /// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of
 /// [`LOCAL_REPO_ENV`], every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` among `inherited`,
-/// and the rest of the product's own `deep_diff_forge_core::git::ENV_REMOVED`. Nothing else is
-/// removed and nothing is set: `PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a model's key and
+/// [`JUDGE_ALSO_REMOVED`] and the rest of the product's own `deep_diff_forge_core::git::ENV_REMOVED`.
+/// Nothing else is removed and nothing is set: `PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a model's key and
 /// the protected scopes' `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` pass as before. A judge
 /// inherited the hook's whole environment, so an agent's `GIT_DIR` or `GIT_CONFIG_COUNT` reached
 /// a Git the judge starts (measured with a stand-in judge on the base of 0.11.2; forge-warden
@@ -3956,6 +3964,7 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 fn judge_env_removed(inherited: impl Iterator<Item = OsString>) -> Vec<OsString> {
     let mut names: Vec<OsString> = LOCAL_REPO_ENV
         .iter()
+        .chain(&JUDGE_ALSO_REMOVED)
         .chain(deep_diff_forge_core::git::ENV_REMOVED)
         .map(OsString::from)
         .collect();
@@ -20082,6 +20091,7 @@ mod tests {
             "GIT_CONFIG_VALUE_0",
             "GIT_CONFIG_KEY_17",
             "GIT_CONFIG_VALUE_17",
+            "GIT_TEMPLATE_DIR",
         ] {
             assert!(has(name), "the judge inherits {name}");
         }
