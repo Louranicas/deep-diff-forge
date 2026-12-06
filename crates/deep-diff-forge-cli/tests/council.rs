@@ -3203,8 +3203,10 @@ fn a_relative_path_entry_is_never_searched() {
 /// identifier filter), and whether the test's own control token `DDF_CN_OPERATOR_NAME=operator-control`
 /// is among them. The framing is checked: the token before the environment is the last argument,
 /// and the first token of the environment holds `=`. A token after the command with no `=` (a value
-/// holding a space) is an error, so it fails loudly rather than passing. Errors name positions
-/// and names, never a value.
+/// holding a space) is an error, so it fails loudly rather than passing. An error names the
+/// record's index, positions and counts; nothing read from the record is printed. (A value holding a
+/// space and an `=`, `A=one label=two`, gives a "name" `label`: such a record does not equal the
+/// declared names, and [`hand_over_verdict`] says so by counts alone.)
 fn hand_over_names(record: &str) -> Result<Vec<(Vec<String>, bool)>, String> {
     let mut starts = Vec::new();
     let mut lines = record.lines();
@@ -3253,11 +3255,38 @@ fn hand_over_names(record: &str) -> Result<Vec<(Vec<String>, bool)>, String> {
     Ok(starts)
 }
 
+/// One start of a hand-over ([`hand_over_names`]) against the declared names (lane MAC2, ruling 3):
+/// the control token is required and the names must equal `declared`. A failure names the start and
+/// a fixed reason, with counts; nothing read from the record is printed (CI's logs are public).
+fn hand_over_verdict(
+    at: usize,
+    start: &(Vec<String>, bool),
+    declared: &[String],
+) -> Result<(), String> {
+    let (names, control) = start;
+    if !control {
+        return Err(format!(
+            "start {at}: the control token is missing from the kernel's record ({} names)",
+            names.len()
+        ));
+    }
+    if names.as_slice() != declared {
+        return Err(format!(
+            "start {at}: the kernel's record holds {} names, {} declared, and they differ",
+            names.len(),
+            declared.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Lane MAC2 (ruling 2, row 3): how `hand_over_names` reads a record, on every system (the macOS
 /// branch that uses it runs on macOS only). Records written here, with values that stand for no
 /// real environment: an argument holding `=` stays in the command; every name after it is taken,
 /// a name that is no identifier too; the control is per record; a cut framing, a missing line or
-/// a token without `=` is an error that names no value.
+/// a token without `=` is an error that names no value. Ruling 3: a value holding a space and an
+/// `=` (Astra's case, `A=one label=two`) makes the record differ from the declared names, and the
+/// rendered failure holds nothing of the value; a missing control and a matching record likewise.
 #[test]
 fn the_hand_over_record_is_read_by_names_and_its_framing_is_checked() {
     let good = "argc 2 -\n/bin/sh /f/codex -c=x - ZED=1 A.B=2 DDF_CN_OPERATOR_NAME=operator-control\nargc 1 --version\n/bin/sh /f/codex --version ZED=1\n";
@@ -3276,6 +3305,33 @@ fn the_hand_over_record_is_read_by_names_and_its_framing_is_checked() {
         ])
     );
     assert_eq!(hand_over_names(""), Ok(Vec::new()));
+    let declared = ["A".to_owned(), "DDF_CN_OPERATOR_NAME".to_owned()];
+    let fragment = hand_over_names(
+        "argc 0 \n/bin/sh /f/codex A=one label=two DDF_CN_OPERATOR_NAME=operator-control\n",
+    )
+    .unwrap();
+    let why = hand_over_verdict(0, &fragment[0], &declared).unwrap_err();
+    assert!(
+        why.contains("they differ"),
+        "the value's fragment was taken as declared"
+    );
+    for part in ["label", "one", "two"] {
+        assert!(!why.contains(part), "a part of the value was shown: {part}");
+    }
+    let without = hand_over_names("argc 0 \n/bin/sh /f/codex A=one label=two\n").unwrap();
+    let why = hand_over_verdict(1, &without[0], &declared).unwrap_err();
+    assert!(why.contains("control token is missing"));
+    for part in ["label", "one", "two"] {
+        assert!(!why.contains(part), "a part of the value was shown: {part}");
+    }
+    let matching =
+        hand_over_names("argc 0 \n/bin/sh /f/codex A=one DDF_CN_OPERATOR_NAME=operator-control\n")
+            .unwrap();
+    assert_eq!(
+        hand_over_verdict(2, &matching[0], &declared),
+        Ok(()),
+        "(control)"
+    );
     for (case, record, words) in [
         (
             "a value holding a space",
@@ -3423,25 +3479,27 @@ fn a_provider_gets_only_the_allow_listed_environment() {
     names.sort();
     if !cfg!(target_os = "linux") {
         // The kernel's copy of what the product started the wrapper with, one record per start
-        // of the provider (the review and `--version`), parsed by `hand_over_names`: names
-        // only, and only names are ever printed (CI's logs are public: a value the product
-        // passed by mistake must not be shown by the test).
+        // of the provider (the review and `--version`), parsed by `hand_over_names` and judged
+        // by `hand_over_verdict`: a failure names the start and a fixed reason; nothing read
+        // from the record is printed (CI's logs are public: a value the product passed by
+        // mistake must not be shown by the test). The control, on the test's own value, is
+        // required in each record, so an empty or cut record cannot pass.
         let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
         let starts = hand_over_names(&start)
             .unwrap_or_else(|why| panic!("the kernel's record of the hand-over: {why}"));
-        assert_eq!(starts.len(), 2, "one record per start of the provider");
-        for (at, (start_names, control)) in starts.iter().enumerate() {
-            // (control, on the test's own value: a name and value the product passes is a token
-            // of each record, so an empty or cut record cannot pass)
-            assert!(
-                control,
-                "(control) start {at}: the kernel's record of the hand-over, its names: {start_names:?}"
-            );
-            assert_eq!(
-                serde_json::json!(start_names),
-                record["environment_names"],
-                "start {at}: the names the product started the provider with, by the kernel's record, against the record"
-            );
+        assert!(
+            starts.len() == 2,
+            "{} records, expected one per start of the provider (2)",
+            starts.len()
+        );
+        let declared = recorded
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        for (at, start) in starts.iter().enumerate() {
+            if let Err(why) = hand_over_verdict(at, start, &declared) {
+                panic!("{why}");
+            }
         }
         // What the shell hands on to its children: beyond the record, the shell's own (the
         // kernel's records equal the record).
@@ -3462,7 +3520,8 @@ fn a_provider_gets_only_the_allow_listed_environment() {
             .collect::<Vec<_>>();
         assert!(
             extra.is_empty(),
-            "names neither the shell nor the interpreter was shown to add: {extra:?}"
+            "{} names neither the shell nor the interpreter was shown to add",
+            extra.len()
         );
         names.retain(|name| recorded.iter().any(|r| r == name));
     }
