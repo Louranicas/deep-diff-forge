@@ -15,7 +15,8 @@
 //! path can fail resolution; the original directory is accepted if restored. Restart to authorize
 //! a different directory at that path.
 
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use rustix::fs::{Mode, OFlags};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -68,11 +69,10 @@ impl AllowedRoots {
     pub fn extend(&mut self, roots: &[PathBuf]) -> Result<(), (PathBuf, std::io::Error)> {
         for root in roots {
             let canonical = std::fs::canonicalize(root).map_err(|e| (root.clone(), e))?;
-            let handle = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-                .open(&canonical)
-                .map_err(|e| (root.clone(), e))?;
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let handle = rustix::fs::open(&canonical, flags, Mode::empty())
+                .map(std::fs::File::from)
+                .map_err(|e| (root.clone(), std::io::Error::from(e)))?;
             let meta = handle.metadata().map_err(|e| (root.clone(), e))?;
             self.paths.push(canonical);
             self.ids.push((meta.dev(), meta.ino()));
@@ -179,7 +179,7 @@ mod tests {
             std::fs::remove_dir_all(&root).unwrap();
             std::fs::create_dir_all(root.join("repo")).unwrap();
             assert_eq!(held.holding(&root.join("repo")), Err(NotHeld::Replaced));
-            assert!(held.live().is_empty());
+            assert_eq!(held.live().len(), 0);
         }
     }
 
@@ -193,7 +193,7 @@ mod tests {
         assert_eq!(held.holding(&root.join("repo")), Err(NotHeld::Replaced));
         std::fs::rename(&away, &root).unwrap();
         assert_eq!(held.holding(&root.join("repo")), Ok(()));
-        assert_eq!(held.live(), [root.clone()]);
+        assert_eq!(held.live(), std::slice::from_ref(&root));
     }
 
     /// KI-027: the root renamed away and made again at its path is no longer the root; the

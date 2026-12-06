@@ -624,7 +624,7 @@ fn a_root_replaced_while_the_server_runs_is_no_root() {
 /// `rpc`, `mcp` and the daemon's engine, each allowed `roots`, asked one question at a time for
 /// the staged change of `repo`: per surface (rpc, daemon, MCP outline, MCP diagnostics) the
 /// changed path or `served <repo>`, or the refusal's words.
-fn root_surfaces(roots: &[&Path]) -> impl FnMut(&Path) -> Vec<String> {
+fn root_surfaces(roots: &[&Path]) -> impl FnMut(&Path) -> Vec<String> + use<> {
     let mut args = Vec::new();
     for root in roots {
         args.push("--allow-repo".to_owned());
@@ -719,7 +719,15 @@ fn a_git_directory_under_a_replaced_second_root_is_refused() {
     // A repository at r1/sep whose Git directory is r2/g.git.
     let sep = r1.join("sep");
     let gitdir = r2.join("g.git");
-    git(&base, &["init", "-q", &format!("--separate-git-dir={}", gitdir.display()), sep.to_str().unwrap()]);
+    git(
+        &base,
+        &[
+            "init",
+            "-q",
+            &format!("--separate-git-dir={}", gitdir.display()),
+            sep.to_str().unwrap(),
+        ],
+    );
     std::fs::write(sep.join("a.rs"), "a\n").unwrap();
     git(&sep, &["add", "."]);
     git(&sep, &["commit", "-qm", "base"]);
@@ -737,13 +745,17 @@ fn a_git_directory_under_a_replaced_second_root_is_refused() {
     for repo in [&sep, &wt] {
         let served = ask(repo.as_path());
         assert!(
-            served[..2].iter().all(|a| a.ends_with(".rs")),
+            served[..2].iter().all(|a| a == "a.rs" || a == "main.rs"),
             "the control serves {}: {served:?}",
             repo.display()
         );
     }
     let copied = std::process::Command::new("cp")
-        .args(["-a", r2.to_str().unwrap(), base.join("r2.copy").to_str().unwrap()])
+        .args([
+            "-a",
+            r2.to_str().unwrap(),
+            base.join("r2.copy").to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(copied.success());
@@ -753,7 +765,7 @@ fn a_git_directory_under_a_replaced_second_root_is_refused() {
     let mut served_where_refused = Vec::new();
     for repo in [&sep, &wt] {
         for (surface, answer) in surfaces.iter().zip(ask(repo.as_path())) {
-            if answer.ends_with(".rs") || answer.starts_with("served ") {
+            if answer == "a.rs" || answer == "main.rs" || answer.starts_with("served ") {
                 served_where_refused.push(format!("{} on {surface}: {answer}", repo.display()));
             }
         }
