@@ -979,19 +979,23 @@ fn entry_is_a_directory(top: &Path, path: &[u8]) -> Result<bool, ListingStop> {
     }
 }
 
-/// Which names of one directory at a time are directories, for [`Gitlinks`]: one `read_dir` of a
+/// The type of each entry of one directory at a time, for [`Gitlinks`]: one `read_dir` of a
 /// tracked path's parent (each entry's own type, the entry never followed: what `lstat` of that
 /// path gives) in place of an `lstat` per tracked path, which tripled a working-tree read of
-/// 100,000 files (lane STREAM, F1's cost). Where the listing cannot stand for the `lstat` (the
-/// parent cannot be read, an entry's type cannot be read, its subdirectories' names pass
-/// [`INDEX_KEPT_MOST`] bytes, a name `""`, `.` or `..`, or a parent listed before, which is not
-/// listed again), the path is looked at by [`entry_is_a_directory`] itself. A parent that does not
-/// exist, is not a directory or is a loop of links has no directory beneath it, as `lstat` finds.
+/// 100,000 files (lane STREAM, F1's cost). The read answers only for a name it listed byte for
+/// byte; a name it did not list is looked at by [`entry_is_a_directory`] itself, since on a case-
+/// or normalization-insensitive file system Git's `lstat` of `M` finds the directory `m` that the
+/// read lists only as `m` (review of STREAM, C-H1: macOS's default; reproduced on a Linux
+/// casefold directory, an outside HEAD's commit id in the answer). Where the listing cannot stand
+/// for the `lstat` (the parent cannot be read, an entry's type cannot be read, its entries pass
+/// [`INDEX_KEPT_MOST`] counted, a name `""`, `.` or `..`, or a parent listed before, which is not
+/// listed again), the path is looked at by [`entry_is_a_directory`] too. A parent that does not
+/// exist, is not a directory or is a loop of links has nothing beneath it, as `lstat` finds.
 struct DirectoryTypes {
-    /// The parent listed last, relative to the top, and the names of its subdirectories (`None`:
-    /// not listed; each path under it is looked at by `lstat`).
+    /// The parent listed last, relative to the top, and each name it holds with whether that
+    /// entry is a directory (`None`: not listed; each path under it is looked at by `lstat`).
     parent: Option<Vec<u8>>,
-    dirs: Option<std::collections::HashSet<Vec<u8>>>,
+    entries: Option<std::collections::HashMap<Vec<u8>, bool>>,
     /// Hashes of the parents listed so far (a collision only sends a path to `lstat`), at most
     /// [`LISTED_MOST`].
     listed: std::collections::HashSet<u64>,
@@ -1006,7 +1010,7 @@ impl DirectoryTypes {
     fn new() -> Self {
         Self {
             parent: None,
-            dirs: None,
+            entries: None,
             listed: std::collections::HashSet::new(),
             hasher: std::collections::hash_map::RandomState::new(),
         }
@@ -1030,19 +1034,27 @@ impl DirectoryTypes {
             }
             self.listed.insert(key);
             self.parent = Some(parent.to_vec());
-            self.dirs = subdirectories(&top.join(path_from_bytes(parent.to_vec())));
+            self.entries =
+                entry_types(&top.join(path_from_bytes(parent.to_vec())), INDEX_KEPT_MOST);
         }
-        match &self.dirs {
-            Some(dirs) => Ok(dirs.contains(name)),
+        // (only a name the read listed byte for byte is answered from it: review of STREAM, C-H1)
+        match self.entries.as_ref().and_then(|entries| entries.get(name)) {
+            Some(&is_dir) => Ok(is_dir),
             None => entry_is_a_directory(top, path),
         }
     }
 }
 
-/// The names of the subdirectories of `dir` by one `read_dir` ([`DirectoryTypes`]): empty where
-/// `dir` does not exist, is not a directory, or is a loop of links; `None` where it cannot stand
-/// for an `lstat` of each path under it.
-fn subdirectories(dir: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
+/// The bytes [`entry_types`] counts for an entry beyond its name: about what the map holds for it
+/// (the name's vector header, its allocation's least size, the table's slot; review of STREAM,
+/// C-L2: the name bytes alone undercounted a directory of many short names about tenfold).
+const ENTRY_COUNTED: usize = 64;
+
+/// Each entry of `dir` by one `read_dir`, with whether it is a directory ([`DirectoryTypes`]):
+/// empty where `dir` does not exist, is not a directory, or is a loop of links; `None` where it
+/// cannot stand for an `lstat` of each path under it (its names and [`ENTRY_COUNTED`] bytes each
+/// passing `most`, [`INDEX_KEPT_MOST`] for a read).
+fn entry_types(dir: &Path, most: usize) -> Option<std::collections::HashMap<Vec<u8>, bool>> {
     /// `ELOOP`: Linux's number, else the BSDs' and macOS's.
     const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
     let entries = match std::fs::read_dir(dir) {
@@ -1053,25 +1065,24 @@ fn subdirectories(dir: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) || error.raw_os_error() == Some(ELOOP) =>
         {
-            return Some(std::collections::HashSet::new());
+            return Some(std::collections::HashMap::new());
         }
         Err(_) => return None,
     };
-    let mut dirs = std::collections::HashSet::new();
+    let mut types = std::collections::HashMap::new();
     let mut bytes = 0_usize;
     for entry in entries {
         let entry = entry.ok()?;
         // (`DirEntry::file_type` is the entry's own type, never followed)
-        if entry.file_type().ok()?.is_dir() {
-            let name = entry.file_name().into_encoded_bytes();
-            bytes += name.len();
-            if bytes > INDEX_KEPT_MOST {
-                return None;
-            }
-            dirs.insert(name);
+        let is_dir = entry.file_type().ok()?.is_dir();
+        let name = entry.file_name().into_encoded_bytes();
+        bytes += name.len() + ENTRY_COUNTED;
+        if bytes > most {
+            return None;
         }
+        types.insert(name, is_dir);
     }
-    Some(dirs)
+    Some(types)
 }
 
 /// The gitlinks of a streamed index listing, in the listing's order, for [`look_at_submodules`]:
@@ -4556,6 +4567,53 @@ mod index_listing_tests {
         // agree that `s/d` is a directory)
         assert_eq!(types.is_directory(&top, b"s/d"), Ok(true), "(control)");
         std::fs::set_permissions(top.join("s"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Review of STREAM, C-H1: the directory read answers only for a name it listed byte for
+    /// byte; a name it did not list is looked at by `lstat`. On a case- or normalization-
+    /// insensitive file system Git's `lstat` of the index's `M` finds the directory `m`, which the
+    /// read lists only as `m`: here a read that lacks the name stands in for that listing, and the
+    /// entry is still found to be a directory (before: "not a directory", and an outside HEAD's
+    /// commit id reached the answer on a casefold directory, measured by the reviewer).
+    #[test]
+    fn a_name_the_directory_read_did_not_list_is_looked_at_by_lstat() {
+        use std::hash::BuildHasher as _;
+        let dir = Scratch::new("listing-unlisted-name");
+        let top = dir.path().to_path_buf();
+        std::fs::create_dir(top.join("m")).unwrap();
+        let mut types = DirectoryTypes::new();
+        // (the top listed already, and `m` not among its names)
+        let key = types.hasher.hash_one(&b""[..]);
+        types.listed.insert(key);
+        types.parent = Some(Vec::new());
+        types.entries = Some(std::collections::HashMap::from([(
+            b"other".to_vec(),
+            false,
+        )]));
+        assert_eq!(
+            types.is_directory(&top, b"m"),
+            Ok(true),
+            "a name the read did not list was answered from the read"
+        );
+        // (control) a name the read listed is answered from it
+        types.entries = Some(std::collections::HashMap::from([(b"m".to_vec(), false)]));
+        assert_eq!(types.is_directory(&top, b"m"), Ok(false), "(control)");
+    }
+
+    /// Review of STREAM, C-L2: the directory read counts each entry's name and 64 bytes beside
+    /// it, and stops standing for the `lstat`s past its bound, at the exact edge.
+    #[test]
+    fn the_directory_read_counts_each_entry_at_its_edge() {
+        let dir = Scratch::new("listing-entry-count");
+        let top = dir.path().to_path_buf();
+        std::fs::create_dir(top.join("a")).unwrap();
+        std::fs::write(top.join("bb"), "b").unwrap();
+        std::fs::write(top.join("ccc"), "c").unwrap();
+        let counted = 1 + 2 + 3 + 3 * ENTRY_COUNTED;
+        let read = entry_types(&top, counted).expect("at the bound");
+        assert_eq!(read.get(&b"a"[..]), Some(&true));
+        assert_eq!(read.get(&b"bb"[..]), Some(&false));
+        assert_eq!(entry_types(&top, counted - 1), None, "past the bound");
     }
 
     /// A stand-in Git running `script` (its arguments ignored).
