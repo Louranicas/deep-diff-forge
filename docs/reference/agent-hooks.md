@@ -532,7 +532,17 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   refusal has `systemMessage` alone; the normal first policy failure has `decision:"block"` and
   `reason`. Both exit 0. A process of the same user can still
   write the scratch directory, and the scratch repository borrows the repository's object
-  store through its alternates file. Stated: the listing of
+  store through its alternates file. Since lane HOOKS-ENV (register KI-366) the scratch directory
+  and its parent `deep-diff-forge/` are each opened once, no link followed at either name, and
+  checked from that handle: owned by the user, and writable by neither its group nor others (the
+  parent where the hook did not just make it; the hooks make it with mode 0700, not by the umask); the scratch directory's `.gitignore`, the clearing
+  of stale entries and the making of the hook's own directory are done through the scratch
+  directory's handle, and where its name no longer names that directory once the hook's own is
+  made, the hook removes what it made and refuses ("… was replaced while it was being made
+  ready"). A `.gitignore` that cannot be made there is said: the hook refuses ("… could not be
+  given its .gitignore"); its words name the scratch directory. The hook's own directory is then
+  used by its path (Git is given paths): a later replacement by a process of the same user is not
+  looked for. Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
   the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have
   Git refresh the timestamp cache in the

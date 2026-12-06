@@ -32,6 +32,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   ignore file was not read and an ignored file entered the judge's patch. The judge's own
   environment is unchanged. `review_change`'s Git (the command line, `rpc`, MCP, the daemon) keeps
   its inheritance.
+- **The hooks' scratch directory is held by one handle** (lane HOOKS-ENV, register KI-366). The
+  scratch directory (`deep-diff-forge/scratch` in the user's state directory) and its parent
+  `deep-diff-forge/` are each opened once, no link followed at either name, and checked from that
+  handle: owned by the effective user, and writable by neither its group nor others (the parent
+  where the hook did not just make it). The `.gitignore`, the clearing of stale entries and the
+  making of the hook's own directory go through the scratch directory's handle, and the hook's
+  own directory is removed through it at the end; where the scratch directory's name no longer
+  names the directory checked once the hook's own is made, the hook removes what it made and
+  refuses. Before, owner and mode were read by the name, the directory was then opened and
+  written by the name again, and the parent was not checked
+  (`a_scratch_directory_replaced_after_its_check_gets_nothing_and_is_refused`,
+  `a_state_directory_another_account_could_write_is_refused`). The scratch directory's
+  `.gitignore` names the scratch directory (it named the sessions' state); one that cannot be
+  made is said (`a_scratch_gitignore_is_said_when_it_cannot_be_made_and_names_the_scratch`). The
+  CLI crate enables `nix`'s `dir` feature (the same pinned version; `Cargo.lock` unchanged) to
+  list and remove through a directory's handle. The hooks make `deep-diff-forge/` (and what is
+  missing above it) with mode 0700, not by the umask: under a umask of 002 it was made 0775
+  (measured), which the parent's check would refuse at every later hook
+  (`the_hooks_state_directory_is_made_the_users_alone_whatever_the_umask`).
 - **Refuses or reports less than 0.11.2:**
   - A `GIT_CONFIG_COUNT` set that is not well formed is refused by name before any Git starts: the
     count not a decimal number, a `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>` below it not set, or
@@ -50,6 +69,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     every `GIT_*` name not kept. Remedy: configuration goes into the user's or the system's
     configuration file or `GIT_CONFIG_COUNT`; a Git that needs another variable to start is not
     supported for the hooks.
+  - A hooks' state directory `deep-diff-forge/` that the hook did not just make and that its group
+    or others can write, or that another account owns, or a symbolic link at that name, is refused
+    by every hook command that makes a scratch directory, with words that name it; before, it was not checked and a link
+    there was followed. Remedy: `chmod go-w` on it, make it the user's own directory, or set
+    `XDG_STATE_HOME` to a writable absolute directory of the user's.
+  - A scratch directory replaced at its name while a hook makes it ready, and a scratch
+    `.gitignore` that cannot be made, are refused with words (before: the replaced directory was
+    used; the failed `.gitignore` was silent). Remedy: retry; make the scratch directory writable.
 
 ### Fixed
 

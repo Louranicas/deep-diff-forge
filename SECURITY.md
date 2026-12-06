@@ -1074,7 +1074,20 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   compares resolved paths; a case-folding directory or a bind mount that names an inside
   directory another way was not measured. A process of the same user
   can still write it (threat table, row 8), and the scratch repository still borrows the
-  repository's object store through its alternates file. The repository's object store and
+  repository's object store through its alternates file. Since lane HOOKS-ENV (register KI-366)
+  the scratch directory and its parent `deep-diff-forge/` are each opened once, no link followed
+  at either name, and checked from that handle (owned by the effective user; writable by neither
+  its group nor others, the parent where the hook did not just make it), and the `.gitignore`,
+  the clearing of stale entries and the making of the hook's own directory go through the scratch
+  directory's handle (the hooks make `deep-diff-forge/` and what is missing above it with mode
+  0700, not by the umask); a scratch directory replaced at its name while it is made ready is refused
+  (`a_scratch_directory_replaced_after_its_check_gets_nothing_and_is_refused`,
+  `a_state_directory_another_account_could_write_is_refused`). Before, owner and mode were read
+  by the name and the directory was then opened and written by the name again, and the parent was
+  not checked: another account that could write the parent could put another scratch directory at
+  the name between the check and the writes. The hook's own directory is used by its path once
+  made (Git is given paths); a later replacement by a process of the same user is not looked
+  for. The repository's object store and
   configuration are only read, and no command of DDF's stages content in its index. Stated: the
   listing of intent-to-add entries (`git diff --name-only`, the index against the working
   tree), run by the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have Git refresh the timestamp cache in
