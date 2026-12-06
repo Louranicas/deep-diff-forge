@@ -376,7 +376,10 @@ fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
     let busy = r#"{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}"#;
     assert!(holder_on_a_data_slot(&format!("{nonesuch}\n"), 1));
     assert!(!holder_on_a_data_slot(busy, 1));
-    assert!(!holder_on_a_data_slot(&busy.replace(r#""id":null,"#, ""), 1));
+    assert!(!holder_on_a_data_slot(
+        &busy.replace(r#""id":null,"#, ""),
+        1
+    ));
     assert!(!holder_on_a_data_slot("", 1));
     for wrong in [
         r#"{"id":1,"jsonrpc":"2.0","result":"method not found"}"#.to_owned(),
