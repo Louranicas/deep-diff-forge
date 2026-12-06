@@ -2225,3 +2225,138 @@ fn the_working_trees_are_listed_and_one_that_is_gone_is_passed_over() {
     assert!(has_uncommitted_changes(&clean, &options()).unwrap());
     assert!(has_uncommitted_changes(&plain, &options()).is_err());
 }
+
+/// A writer for a FIFO a test makes, bounded: once `after` has passed (or `done` is set, when the
+/// call under test has returned), it opens the FIFO for reading and writing (which does not
+/// wait), writes one line and closes, releasing a reader that opened it and waits; then it ends.
+fn bounded_feeder(
+    fifo: PathBuf,
+    after: std::time::Duration,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let until = std::time::Instant::now() + after;
+        while std::time::Instant::now() < until && !done.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Ok(mut held) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+        {
+            let _ = std::io::Write::write_all(&mut held, b"*.log\n");
+        }
+    })
+}
+
+/// Lane C2.4 of 0.11.2 (Vesper's missing finding 2): the repository's `info/exclude` is read
+/// only when a regular file stands at that name, through the door of
+/// `deep_diff_forge_core::file::read_regular` (`lstat` first, no link followed at its name, no
+/// wait on a FIFO, at most 1 MiB). Measured on 0.11.1: a FIFO there held a stop until a writer
+/// came (70 s in the probe, past the 45 s of a stop), and a link there was followed, to a file
+/// outside the repository too (Git names the path the link resolves to when asked for
+/// `info/exclude` whole). Each is refused at once with words; a plain file is read (the control:
+/// what it ignores stays out of the patch); a file over 1 MiB, a 1 GiB sparse one among them, is
+/// refused as before, having read at most 1 MiB and a byte.
+#[test]
+fn the_repositorys_info_exclude_is_read_only_as_a_regular_file() {
+    let scratch = Scratch::new("judge-patch-exclude-door");
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("file.txt"), "base\n").unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    std::fs::write(root.join("file.txt"), "changed\n").unwrap();
+    std::fs::write(root.join("local.txt"), "kept out by info/exclude\n").unwrap();
+    let exclude = root.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    let outside = scratch.join("outside-exclude");
+    std::fs::write(&outside, "local.txt\n").unwrap();
+    let clear = |path: &Path| {
+        if path.is_dir() && !path.is_symlink() {
+            std::fs::remove_dir(path).unwrap();
+        } else if path.symlink_metadata().is_ok() {
+            std::fs::remove_file(path).unwrap();
+        }
+    };
+    let made = |name: &str| judge_patch(&root, "HEAD", &fresh(&scratch, name), &options());
+    for (n, what) in [
+        "a link to a file outside",
+        "a link to a device",
+        "a FIFO",
+        "a directory",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        clear(&exclude);
+        let mut feeder = None;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match n {
+            0 => std::os::unix::fs::symlink(&outside, &exclude).unwrap(),
+            1 => std::os::unix::fs::symlink("/dev/null", &exclude).unwrap(),
+            2 => {
+                let ok = Command::new("mkfifo").arg(&exclude).status().unwrap();
+                assert!(ok.success());
+                feeder = Some(bounded_feeder(
+                    exclude.clone(),
+                    std::time::Duration::from_secs(10),
+                    done.clone(),
+                ));
+            }
+            _ => std::fs::create_dir(&exclude).unwrap(),
+        }
+        let began = std::time::Instant::now();
+        let refused = made(&format!("case-{n}"));
+        let took = began.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(feeder) = feeder {
+            feeder.join().unwrap();
+        }
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{what}: making the patch took {took:?}"
+        );
+        match refused {
+            Err(JudgePatchError::Failed(GitAcquireError::InvalidSelection { detail })) => assert!(
+                detail.starts_with("the repository's info/exclude is not a regular file"),
+                "{what}: {detail}"
+            ),
+            other => panic!("{what}: the repository's info/exclude was read: {other:?}"),
+        }
+    }
+    // over the cap: a sparse file of 1 GiB (made and removed here, by its path)
+    clear(&exclude);
+    std::fs::File::create(&exclude)
+        .unwrap()
+        .set_len(1024 * 1024 * 1024)
+        .unwrap();
+    let over = made("over");
+    std::fs::remove_file(&exclude).unwrap();
+    assert!(
+        matches!(&over, Err(JudgePatchError::Failed(GitAcquireError::InvalidSelection { detail })) if detail == "the repository's info/exclude is over 1 MiB"),
+        "{over:?}"
+    );
+    // (control) a plain file is read: what it ignores stays out
+    std::fs::write(&exclude, "local.txt\n").unwrap();
+    let plain = made("plain").unwrap();
+    let shown = String::from_utf8_lossy(&plain.bytes);
+    assert!(
+        shown.contains("+changed") && !shown.contains("local.txt"),
+        "(control) {shown}"
+    );
+}
+
+/// Lane C2.4 of 0.11.2: the door itself at its bound: a file of exactly the bound is read, one
+/// byte more is refused, nothing at the name is no file.
+#[test]
+fn the_regular_file_door_reads_up_to_its_bound() {
+    use deep_diff_forge_core::file::{NotRead, read_regular};
+    let scratch = Scratch::new("judge-patch-regular-door");
+    let file = scratch.join("exclude");
+    assert!(read_regular(&file, 8).unwrap().is_none(), "nothing there");
+    std::fs::write(&file, "*.log\n").unwrap();
+    assert_eq!(read_regular(&file, 6).unwrap().unwrap(), b"*.log\n");
+    assert!(matches!(read_regular(&file, 5), Err(NotRead::OverCap(5))));
+}

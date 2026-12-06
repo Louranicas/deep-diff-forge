@@ -1205,6 +1205,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   CI agent whose home directory is the workspace is the usual case: set `XDG_STATE_HOME` (or
   `HOME`) to a directory outside the checkout. A check with no judge stages nothing and is
   UNJUDGED for that reason, as before.
+- **The repository's `info/exclude` is read only as a regular file** (lane C2.4, Vesper's
+  missing finding 2; limit L6b removed). The hooks copy it into their scratch repository; they
+  opened it with no look first and no deadline covers that read: measured on 0.11.1 and on the
+  base, a FIFO there held a stop and `agent check` until a writer came (70 s in the probe, past the
+  45 s a stop has), and a link there was read, to a file outside the repository too (asked for
+  `info/exclude` whole, Git names the path the link resolves to). It is read now through one door
+  (`deep_diff_forge_core::file::read_regular`): `lstat` first, a regular file only, opened without
+  following a link at its name and without waiting on a FIFO, the file opened the one looked at, at
+  most 1 MiB; the path is `info` as Git places it with `exclude` in it by name. A FIFO there is
+  refused in 0.2 s now (`the_repositorys_info_exclude_is_read_only_as_a_regular_file`, in the hooks'
+  and in the patch crate's tests). A 1 GiB sparse file is refused as over 1 MiB, as before, having
+  read 1 MiB and a byte.
+- **Changed behaviour, refused where 0.11.1 answered:** a symbolic link at `.git/info/exclude`
+  (also one to a regular file, and one to `/dev/null`) makes the uncommitted change UNJUDGED with
+  "the repository's info/exclude is not a regular file (a symbolic link, a FIFO, a socket, a device
+  or a directory)"; 0.11.1 followed it. Replace the link by the file it points at. A directory there
+  was refused before too, with other words ("cannot read the repository's info/exclude: Is a
+  directory").
 ### Dependencies
 
 - **`nix` 0.31.3 to 0.32.0** (Dependabot pull request 125, with the fuzz harness's

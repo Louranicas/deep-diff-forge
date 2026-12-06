@@ -19076,3 +19076,87 @@ fn a_scratch_left_under_the_common_directory_is_cleared_without_following_a_link
         "a link of a scratch directory's name was followed"
     );
 }
+
+/// Lane C2.4 of 0.11.2 (Vesper's missing finding 2, measured on 0.11.1: a FIFO there held a stop
+/// until a writer came, 70 s in the probe, past the 45 s a stop has): what stands at the
+/// repository's `info/exclude` is read only when it is a regular file. A FIFO, a link to a
+/// device and a link to a file outside the repository each make the change not judged, at once
+/// and with words; a plain file is read (the control). Each FIFO has a bounded writer, so a
+/// regression is a slow red, never a hang.
+#[test]
+fn the_repositorys_info_exclude_is_read_only_as_a_regular_file() {
+    let scratch = Scratch::new("hook-exclude-door");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let exclude = root.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    let outside = scratch.join("outside-exclude");
+    std::fs::write(&outside, "*.log\n").unwrap();
+    for (n, what) in ["a FIFO", "a link to a device", "a link to a file outside"]
+        .into_iter()
+        .enumerate()
+    {
+        let _ = std::fs::remove_file(&exclude);
+        // (a session of its own for each: a cause that made a stop UNJUDGED is said once in a
+        // session, and a change of this session, after its start)
+        let session = format!("s{n}");
+        start(&root, &session);
+        std::fs::write(root.join(format!("c{n}.rs")), "fn c() {}\n").unwrap();
+        let mut feeder = None;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match n {
+            0 => {
+                let made = Command::new("mkfifo").arg(&exclude).status().unwrap();
+                assert!(made.success());
+                let (fifo, done) = (exclude.clone(), done.clone());
+                feeder = Some(std::thread::spawn(move || {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while std::time::Instant::now() < until
+                        && !done.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    if let Ok(mut held) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&fifo)
+                    {
+                        let _ = held.write_all(b"*.log\n");
+                    }
+                }));
+            }
+            1 => std::os::unix::fs::symlink("/dev/null", &exclude).unwrap(),
+            _ => std::os::unix::fs::symlink(&outside, &exclude).unwrap(),
+        }
+        let began = std::time::Instant::now();
+        let decision = stop_from(&root, &session, &script);
+        let took = began.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(feeder) = feeder {
+            feeder.join().unwrap();
+        }
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "{what}: the stop took {took:?}"
+        );
+        let said = stop_words(&decision);
+        assert!(
+            said.contains("the repository's info/exclude is not a regular file"),
+            "{what}: the repository's info/exclude was read: {said}"
+        );
+    }
+    let _ = std::fs::remove_file(&exclude);
+    std::fs::write(&exclude, "*.log\n").unwrap();
+    start(&root, "plain");
+    std::fs::write(root.join("p.rs"), "fn p() {}\n").unwrap();
+    let decision = stop_from(&root, "plain", &script);
+    let said = if decision.is_null() {
+        String::new()
+    } else {
+        stop_words(&decision).to_owned()
+    };
+    assert!(
+        !said.contains("info/exclude"),
+        "(control) a plain file was refused: {said}"
+    );
+}

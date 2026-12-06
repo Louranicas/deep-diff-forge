@@ -213,7 +213,10 @@ struct Store {
 fn store(inside: &Runner) -> Result<Store, GitAcquireError> {
     Ok(Store {
         objects: git_path(inside, "objects")?,
-        exclude: git_path(inside, "info/exclude")?,
+        // `info` as Git places it, and `exclude` in it by name: asked whole, Git answers with the
+        // path a link at `info/exclude` resolves to, and the read then followed it (lane C2.4 of
+        // 0.11.2, measured); the read refuses a link at that name ([`empty_repository`]).
+        exclude: git_path(inside, "info")?.join("exclude"),
         object_format: line(inside.run(
             "git rev-parse",
             &[OsStr::new("rev-parse"), OsStr::new("--show-object-format")],
@@ -378,7 +381,6 @@ fn empty_repository(
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
 ) -> Result<std::path::PathBuf, GitAcquireError> {
-    use std::io::Read as _;
     let repository = scratch.join("judge.git");
     let outside = Runner {
         options,
@@ -406,27 +408,24 @@ fn empty_repository(
     )
     .map_err(|e| refused(format!("cannot write the alternates file: {e}")))?;
     // What the repository ignores without a `.gitignore` saying so stays ignored. A missing
-    // file is no rule; one that cannot be read, or is over the cap, is refused rather than
-    // dropped, since dropping it would put files in the patch that a commit leaves out.
-    match std::fs::File::open(&from.exclude) {
-        Ok(file) => {
-            let mut rules = Vec::new();
-            file.take(EXCLUDE_CAP + 1)
-                .read_to_end(&mut rules)
-                .map_err(|e| refused(format!("cannot read the repository's info/exclude: {e}")))?;
-            if rules.len() as u64 > EXCLUDE_CAP {
-                return Err(refused("the repository's info/exclude is over 1 MiB"));
-            }
-            std::fs::create_dir_all(repository.join("info"))
-                .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
-                .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+    // file is no rule; one that cannot be read, is not a regular file, or is over the cap, is
+    // refused rather than dropped, since dropping it would put files in the patch that a commit
+    // leaves out. It is read through the door the hooks' other reads use
+    // (`deep_diff_forge_core::file::read_regular`: `lstat` first, no link followed at its name,
+    // no wait on a FIFO, the file opened the one looked at, at most the cap): a FIFO here held a
+    // stop past its time, since no deadline covers this read (lane C2.4 of 0.11.2; measured on
+    // 0.11.1: until a writer came, 70 s in the probe), and a link here was followed.
+    let rules = match deep_diff_forge_core::file::read_regular(&from.exclude, EXCLUDE_CAP) {
+        Ok(rules) => rules,
+        Err(deep_diff_forge_core::file::NotRead::OverCap(_)) => {
+            return Err(refused("the repository's info/exclude is over 1 MiB"));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(refused(format!(
-                "cannot read the repository's info/exclude: {error}"
-            )));
-        }
+        Err(why) => return Err(refused(format!("the repository's info/exclude {why}"))),
+    };
+    if let Some(rules) = rules {
+        std::fs::create_dir_all(repository.join("info"))
+            .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
     }
     Ok(repository)
 }
