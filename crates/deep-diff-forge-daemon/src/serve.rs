@@ -3246,13 +3246,28 @@ mod tests {
             .unwrap();
         let connection = thread::spawn(move || handle_control_connection(server, &engine()));
         let mut writer = client.try_clone().unwrap();
-        writeln!(writer, "{}", "x".repeat(CONTROL_REQUEST_BYTES + 1)).unwrap();
-        writer.flush().unwrap();
+        // A health request one byte over the control slot's limit, in one write. The slot may
+        // refuse it and close as soon as it has read past the limit, before the rest is written:
+        // a closed pipe here is that refusal, not a failure (the line was written in two writes,
+        // and the newline's found the slot closed: CI run 47664519094, lane GATE of 0.11.2).
+        let line = format!("{}\n", padded_health(1, CONTROL_REQUEST_BYTES + 1));
+        match writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush())
+        {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => panic!("writing the oversized line: {error}"),
+        }
         let mut response = String::new();
         BufReader::new(client).read_line(&mut response).unwrap();
         assert!(
             response.contains(&format!("\"code\":{RESOURCE_EXHAUSTED}")),
-            "{response}"
+            "a control request over the limit was not refused: {response}"
         );
         assert!(joined(connection).is_ok_and(|served| served.is_ok()));
     }
@@ -4701,6 +4716,10 @@ mod tests {
 
     /// A socket a daemon still listens on is never removed; one nothing listens on is.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: waits, bounded, until nothing listens"
+    )]
     fn only_a_socket_nothing_listens_on_is_removed() {
         let (parent, _) = explicit_scratch("stale-live", 0o700);
         let sock = parent.join("d.sock");
@@ -4715,7 +4734,20 @@ mod tests {
         );
         // Legitimate nearby case: the daemon is gone and its socket file is left behind.
         drop(live);
-        remove_stale_socket(&sock).expect("a stale socket is removed");
+        // Until nothing listens: a process another test thread forked a moment before can hold a
+        // copy of the listener until it executes its program, and a connect then is accepted
+        // (red once beside two builds, lane GATE of 0.11.2's gate-1; 20 of 20 alone). Each look
+        // is a removal that is refused while something listens; five seconds is a guard.
+        let looked = std::time::Instant::now();
+        while let Err(err) = remove_stale_socket(&sock) {
+            assert!(
+                err.kind() == std::io::ErrorKind::AddrInUse
+                    && looked.elapsed() < Duration::from_secs(5),
+                "a stale socket is removed: {err:?} ({:?} after the listener was dropped)",
+                looked.elapsed()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(std::fs::symlink_metadata(&sock).is_err());
     }
 

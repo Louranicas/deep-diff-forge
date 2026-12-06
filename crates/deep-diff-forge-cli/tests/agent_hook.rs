@@ -164,6 +164,18 @@ fn hook_in(
     input: &Value,
     shape: impl FnOnce(&mut Command),
 ) -> (i32, String, String) {
+    hook_in_seen(event, extra, input, shape, |_| {})
+}
+
+/// [`hook_in`] that gives `seen` the hook's process id once it is started (a test that must end
+/// a hook it started, by its exact pid: [`two_first_stops`]).
+fn hook_in_seen(
+    event: &str,
+    extra: &[&str],
+    input: &Value,
+    shape: impl FnOnce(&mut Command),
+    seen: impl FnOnce(u32),
+) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
     command
         .envs(ISOLATE)
@@ -196,6 +208,7 @@ fn hook_in(
         (dir, above)
     });
     let mut child = command.spawn().unwrap();
+    seen(child.id());
     child
         .stdin
         .take()
@@ -2498,10 +2511,17 @@ fn start(root: &Path, session: &str) -> String {
 
 /// What a stop of `session` decides when the session's directory is `cwd`.
 fn stop_from(cwd: &Path, session: &str, judge: &Path) -> Value {
-    let (code, stdout, stderr) = hook(
+    stop_from_seen(cwd, session, judge, |_| {})
+}
+
+/// [`stop_from`] that gives `seen` the stop's process id once it is started ([`hook_in_seen`]).
+fn stop_from_seen(cwd: &Path, session: &str, judge: &Path, seen: impl FnOnce(u32)) -> Value {
+    let (code, stdout, stderr) = hook_in_seen(
         "stop",
         &["--judge", judge.to_str().unwrap()],
         &input("Stop", cwd, session, false),
+        |_| {},
+        seen,
     );
     assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
     if stdout.is_empty() {
@@ -8632,7 +8652,9 @@ fn an_ask_is_written_down_when_it_was_made_and_only_then() {
 /// of the hooks, the table under HR9-L-2). With under three seconds left no commit is
 /// asked about and nothing is written: each is said not to have been asked. With over
 /// seven seconds the commit whose turn it is and the one with fewer attempts are both
-/// asked about, and both are written down.
+/// asked about, and both are written down. Only an attempt that asks about both commits and
+/// whose measured upper bound on remaining judging time is greater than 7.00 s and at most
+/// 7.55 s counts.
 #[test]
 fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
     let scratch = Scratch::new("hook-ask-edges");
@@ -8674,7 +8696,18 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         );
         break;
     }
-    // Over seven seconds left: the commit whose turn it is, then `c`.
+    // Over seven seconds left: the commit whose turn it is, then `c`. Only an attempt that asks
+    // about both commits and whose measured upper bound on remaining judging time is greater than
+    // 7.00 s and at most 7.55 s counts (`left_at_commits`: the most it can have had). Every stop is held to what the test asserts of any stop: the first asked
+    // is the one whose turn it is, the second `c`, what is written is what was asked, and fewer
+    // than both is right only for a stop that ended with under three seconds of its judging
+    // left. A stop outside the window, or one the machine took the time of, is made again; when
+    // none of five came to its commits inside the window and asked about both, the case was not
+    // exercised and the test fails. (Lane GATE of 0.11.2 had made each stop come to its commits
+    // earlier than the one before, and a stop with ten seconds could then stand in for this
+    // case: Astra's GATE-A-M3.)
+    let window = (7.0, JUDGING - 33.5 + 0.05);
+    let mut outside = Vec::new();
     loop {
         let late = late_stop(&root, &scratch, &script, &log, 33.5);
         let decision = &late.decision;
@@ -8690,25 +8723,37 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         }
         if late.submitted.len() >= 2 {
             assert_eq!(late.submitted[1], commits[2].1, "{decision}");
+        } else {
+            // Fewer than both were asked about. That is right only for a stop that ran out
+            // of its time: one that ended with three seconds of its judging left had the
+            // time for the next ask (the turn has moved on if one was asked; `c` is still the
+            // other).
+            assert!(
+                late.left_at_end < ASK_FLOOR + 0.05,
+                "{:?} only, and the stop ended with at least {:.2} seconds of its judging left: {decision}",
+                late.submitted,
+                late.left_at_end
+            );
+        }
+        let inside = window.0 < late.left_at_commits && late.left_at_commits <= window.1;
+        if inside && late.submitted.len() >= 2 {
             break;
         }
-        // Fewer than both were asked about. That is right only for a stop that ran out
-        // of its time: one that ended with three seconds of its judging left had the
-        // time for the next ask. Otherwise the machine took it, and the stop is made
-        // again (the turn has moved on if one was asked; `c` is still the other).
+        outside.push(format!(
+            "at most {:.2} s left at its commits, at least {:.2} s at its end, asked {:?}",
+            late.left_at_commits, late.left_at_end, late.submitted
+        ));
         assert!(
-            late.left_at_end < ASK_FLOOR + 0.05,
-            "{:?} only, and the stop ended with at least {:.2} seconds of its judging left: {decision}",
-            late.submitted,
-            late.left_at_end
-        );
-        again += 1;
-        assert!(
-            again <= 4,
-            "the stops came to their commits without the time the test needs: {decision}"
+            outside.len() < 5,
+            "the seven-second case was not exercised: none of five attempts asked about both commits with a measured upper bound on remaining judging time greater than {:.2} s and at most {:.2} s: {outside:?}",
+            window.0,
+            window.1
         );
     }
-    println!("stops made again for lack of time: {again}");
+    println!(
+        "stops made again for lack of time: {again}; stops of the seven-second case made again: {}",
+        outside.len()
+    );
 }
 
 /// Review V4 round 17, VD4R17-L-1, as reproduced. The session began in the project's main
@@ -13642,12 +13687,21 @@ fn a_stashed_change_blocks_as_a_commit_and_again_when_it_is_back() {
 }
 
 /// Two first stops of `session` from `root` at once, each with `home` the home of its hooks,
-/// judged by the reading judge of `scratch` (`script`): what each said, in the order they
-/// ended. The judge's first call waits until one of the stops has ended (`judge.hold`), so the
-/// stop that holds the session's lock still holds it for all of the other's wait, however slow
-/// the host: before, the first judge slept 5 s against the other's 3 s wait, and on a loaded
-/// runner (macOS, `cargo test --workspace`) the other came to the lock after the first had
-/// ended and rightly took it (review of P5c round 3, M1).
+/// judged by the reading judge of `scratch` (`script`, its log `judge.log`): what each said, in
+/// the order they ended. The judge's first run waits (`judge.hold`) until the judge has been
+/// run a second time, which the stop that does not hold the session's lock does only after its
+/// wait for the lock has ended; so the stop that holds the lock still holds it for all of the
+/// other's wait, however slow the host. Before, the first judge slept 5 s against the other's
+/// 3 s wait, and on a loaded runner (macOS, `cargo test --workspace`) the other came to the lock
+/// after the first had ended and rightly took it (review of P5c round 3, M1). Then the first
+/// run waited until one of the stops had ended, which held it also for all of the other stop's
+/// own judging: where that took more than the 30 s one run of the judge has, the held run was
+/// stopped and its stop was UNJUDGED (KI-348, macOS, run 47627629380). When a stop has ended,
+/// `judge.hold` is removed and then `judge.held`, so a run that comes to the hold after that is
+/// not held, and a stop that never runs the judge does not hold the other's run. The parent drops
+/// its sender and uses one 120-second deadline while receiving the two answers. On failure it
+/// releases the markers and attempts to signal the PIDs registered at that instant
+/// ([`TWO_STOPS_LIMIT`]; that the children are owned until they are reaped is register KI-371).
 fn two_first_stops(
     scratch: &Scratch,
     root: &Path,
@@ -13655,23 +13709,103 @@ fn two_first_stops(
     session: &str,
     home: impl Fn() + Sync,
 ) -> Vec<Value> {
-    std::fs::write(scratch.join("judge.hold"), "").unwrap();
+    let (log, hold_marker, held) = (
+        scratch.join("judge.log"),
+        scratch.join("judge.hold"),
+        scratch.join("judge.held"),
+    );
+    // (the runs of the judge before these two stops: a test may have made stops before)
+    let before = runs(&log);
+    std::fs::write(&hold_marker, "").unwrap();
+    let deadline = std::time::Instant::now() + TWO_STOPS_LIMIT;
+    // the stops' process ids while they run (a thread takes its own out once its stop has
+    // ended and been waited for)
+    let running = std::sync::Mutex::new(Vec::<u32>::new());
     let both = std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel();
         for _ in 0..2 {
-            let (done, home) = (done.clone(), &home);
+            let (done, home, running) = (done.clone(), &home, &running);
             scope.spawn(move || {
                 home();
-                done.send(stop_from(root, session, script)).unwrap();
+                // taken out when the thread leaves this block, also by a panic: the stop's
+                // process has then been waited for
+                let mine = Running(running, std::cell::Cell::new(None));
+                let said = stop_from_seen(root, session, script, |id| {
+                    mine.1.set(Some(id));
+                    running
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(id);
+                });
+                drop(mine);
+                done.send(said).unwrap();
             });
         }
-        let first = ended.recv().unwrap();
-        let _ = std::fs::remove_file(scratch.join("judge.held"));
-        vec![first, ended.recv().unwrap()]
+        // (only the threads hold a sender now: a thread that ends without its answer is seen)
+        drop(done);
+        let mut said = Vec::new();
+        while said.len() < 2 {
+            // `judge.held` is made after the holding run's line in the log, so with it there a
+            // second new line is the other run's
+            if said.is_empty() && held.exists() && runs(&log) >= before + 2 {
+                let _ = std::fs::remove_file(&held);
+            }
+            match ended.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(one) => {
+                    if said.is_empty() {
+                        let _ = std::fs::remove_file(&hold_marker);
+                        let _ = std::fs::remove_file(&held);
+                    }
+                    said.push(one);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if std::time::Instant::now() < deadline => {}
+                Err(failure) => {
+                    let markers = (hold_marker.exists(), held.exists());
+                    let _ = std::fs::remove_file(&hold_marker);
+                    let _ = std::fs::remove_file(&held);
+                    let ended_here: Vec<u32> = running
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    for pid in &ended_here {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &pid.to_string()])
+                            .status();
+                    }
+                    panic!(
+                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}, PIDs registered at that instant, signalled: {ended_here:?}",
+                        TWO_STOPS_LIMIT.as_secs(),
+                        said.len(),
+                        runs(&log) - before
+                    );
+                }
+            }
+        }
+        said
     });
-    let _ = std::fs::remove_file(scratch.join("judge.hold"));
+    let _ = std::fs::remove_file(&hold_marker);
     both
 }
+
+/// A stop's process id in [`two_first_stops`]'s list while its thread waits for it; taken out
+/// when the thread leaves, also by a panic.
+struct Running<'a>(&'a std::sync::Mutex<Vec<u32>>, std::cell::Cell<Option<u32>>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.1.get() {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|pid| *pid != id);
+        }
+    }
+}
+
+/// How long [`two_first_stops`] waits for both stops: each has 45 s, and the held judge run at
+/// most the 30 s of one run; past this a stop is taken to hang.
+const TWO_STOPS_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Review V4 round 15, VD4R15-M-3. Two stops that were both their session's first hook took
 /// no lock, because there was no state yet: both judged, both blocked for the same failure,
@@ -13725,7 +13859,7 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
         .args(["agent", "hook", "stop", "--client", "claude", "--judge"])
         .arg(&script)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut stop = command.spawn().unwrap();
     stop.stdin
@@ -13733,12 +13867,23 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
         .unwrap()
         .write_all(input("Stop", &root, "s", false).to_string().as_bytes())
         .unwrap();
+    // Until the stop has come to its judge, or has ended without it (its own limit is 45 s;
+    // sixty is a guard against a hang, not a margin). The earlier test reached its 20 s guard
+    // without a judge entry; its log did not distinguish a late judge from an already-ended stop
+    // (lane GATE of 0.11.2, KI-331).
     let asked = std::time::Instant::now();
     while runs(&log) == 0 {
-        assert!(
-            asked.elapsed() < std::time::Duration::from_secs(20),
-            "the stop did not reach its judge in twenty seconds"
-        );
+        if stop.try_wait().unwrap().is_some() && runs(&log) == 0 {
+            let mut said = String::new();
+            std::io::Read::read_to_string(&mut stop.stdout.take().unwrap(), &mut said).unwrap();
+            panic!("the stop ended before it came to its judge: {said}");
+        }
+        if asked.elapsed() >= std::time::Duration::from_secs(60) {
+            // (the stop this test started is ended and waited for before it fails)
+            stop.kill().unwrap();
+            stop.wait().unwrap();
+            panic!("the stop neither came to its judge nor ended in sixty seconds");
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     stop.kill().unwrap();
@@ -17613,7 +17758,8 @@ fn a_new_key_says_and_blocks_again_and_never_less() {
     silence_a_lint(&root);
     let advice = || hook("post-tool", &[], &input("PostToolUse", &root, "s", false)).1;
     let replace_key = |byte: u8| std::fs::write(sessions().join("key"), [byte; 32]).unwrap();
-    assert!(advice().contains("check_suppressed"));
+    let said = advice();
+    assert!(said.contains("check_suppressed"), "{said:?}");
     assert_eq!(advice(), "");
     blocked(&stop_as(&root, "s", &script, false));
     assert!(
@@ -17621,9 +17767,10 @@ fn a_new_key_says_and_blocks_again_and_never_less() {
     );
     replace_key(1);
     // the finding is said once more, and then not
+    let said = advice();
     assert!(
-        advice().contains("check_suppressed"),
-        "a new key forgot nothing"
+        said.contains("check_suppressed"),
+        "a new key forgot nothing: the advice was {said:?}"
     );
     assert_eq!(advice(), "");
     // the failure blocks once more, and then stands
