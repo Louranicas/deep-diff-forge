@@ -28,15 +28,22 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
 
 <a id="first-run"></a>
 
-**First run: a judged stop, step by step.** Without a judge every stop is **UNJUDGED**, said
-plainly, and never a pass; `agent doctor --gate` then names the judge it did not find (`judge`) and
-the policy file `HEAD` does not have (`policy`). The judge is
-[forge-warden](https://github.com/Louranicas/forge-warden), a separate program this release does not
-ship; which build to install, and how, is forge-warden's to say. The steps below were walked for
-0.11.2 on 2026-12-07 in a new repository with a private home, the 0.11.2 binary and forge-warden
-0.2.2, a build of its repository's `main` (no forge-warden release of that version exists;
-installing forge-warden was not part of the walk):
+**First run: a judged stop, step by step.** With what is released today a new user reaches no
+judged stop: every stop is **UNJUDGED**, said plainly, and never a pass (register KI-374). Without a
+judge, `agent doctor --gate` names the judge it did not find (`judge`) and the policy file `HEAD`
+does not have (`policy`). The judge is
+[forge-warden](https://gitlab.com/lukeomahoney/forge-warden), a separate program this release does
+not ship: the steps need a build of forge-warden's `main` that writes `require_verified` and takes
+bound mode (no forge-warden release does yet; the released 0.2.1 writes a v0 starter policy, and
+its stops under this block's steps are not measured). The steps below were walked for 0.11.2 on
+2026-12-07 on a machine whose owner had enrolled its Git, in a new repository with a private home,
+the 0.11.2 binary and forge-warden 0.2.2, a build of its repository's `main` (installing
+forge-warden was not part of the walk):
 
+0. forge-warden judges only with a Git the machine's owner has enrolled: a root-owned
+   `/etc/forge-warden/git-allowlist.toml` listing that Git's SHA-256 (forge-warden's
+   `docs/GIT_RUNTIME.md`, the owner's step, with sudo). Without it `agent doctor --gate` fails
+   `chain` ("Git admission: no Git allowlist enrolled") and every stop is UNJUDGED.
 1. `forge-warden init > warden.toml` writes a starter policy. It requires verified claims, so only
    a commit can pass.
 2. The policy admits this binary as its ranker by its SHA-256, in a `[producer]` table:
@@ -415,7 +422,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   verdict, and the reason names it.
 - **Under a policy that requires verified claims, only a commit can pass** (0.11.0, S3.25.b).
   forge-warden holds a change whose claims it cannot verify (`[claims] require_verified`; its
-  `init` writes that from 0.3.0), with the note `claims_unverified`. A commit with one parent is
+  `init` writes that from its unreleased 0.3.0 line (builds of forge-warden's `main` from 6387a3d, which report 0.2.1 or 0.2.2; the released 0.2.1 does not: tell them apart by `forge-warden init | grep require_verified` and `forge-warden check --help | grep -- --repo`)), with the note `claims_unverified`. A commit with one parent is
   judged in bound mode: the judge is started with `--repo <the repository's Git common
   directory> --base <the parent> --head <the commit>` beside the hook's patch, makes `git diff
   merge-base..head` itself from a verified copy of the repository's objects, refuses a patch
@@ -425,7 +432,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   name) and a commit in a repository bound mode does not admit as it is (a shallow clone, object
   alternates, a path with `:` or a control character) can at best hold, so commit first. Which
   judge takes bound mode is read once a stop from the judge's own usage: `check --help` that
-  names `--repo` (forge-warden from its 0.3.0 line; the released 0.2.1 does not, and is started
+  names `--repo` (forge-warden from its unreleased 0.3.0 line (builds of forge-warden's `main` from 6387a3d, which report 0.2.1 or 0.2.2; the released 0.2.1 does not: tell them apart by `forge-warden init | grep require_verified` and `forge-warden check --help | grep -- --repo`); the released 0.2.1 is started
   as before; it also refuses a `forge-warden.policy.v1` policy, so under `require_verified` its
   stops are UNJUDGED as they were). A judge that refuses bound mode for a commit (exit 3: a
   repository it does not admit; exit 4: a patch that is not its diff, or a ranker it does not

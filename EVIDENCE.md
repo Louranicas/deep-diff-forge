@@ -2191,7 +2191,9 @@ commit `26e16b51`, the corrected wording checked on the 0.11.2 binary first (the
 ninety commands behaved as documented; twelve findings, one blocking (a judged stop could not be
 reached from the documents alone). Register KI-361 and KI-362. The documents' findings are
 corrected in `26e16b51`; the product's words (KI-362) are open. **This lane walked the first judged
-stop** in a new repository with a private home, the 0.11.2 binary and forge-warden 0.2.2 (a build
+stop** on a machine whose owner had enrolled its Git (a root-owned
+`/etc/forge-warden/git-allowlist.toml`; without it every stop is UNJUDGED), in a new repository with
+a private home, the 0.11.2 binary and forge-warden 0.2.2 (a build
 of its repository's `main`; `~/.local/bin/forge-warden`, SHA-256 `4858017884eee91e…`):
 `forge-warden init > warden.toml` (exit 0); a `[producer]` table with this binary's SHA-256;
 `forge-warden lint warden.toml` (exit 0, 15 rules); `agent setup --client claude --hooks` (exit
