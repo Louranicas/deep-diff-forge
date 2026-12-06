@@ -417,7 +417,10 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   --no-textconv …`", the hook's own options for its patch. ADR 0010: "Clear the child
   environment. … never inherit GIT_CONFIG_COUNT/PARAMETERS, GIT_DIR/WORK_TREE/INDEX_FILE,
   object alternates". The hook passes the three arguments and nothing of its environment that
-  widens them. Measured on thirteen commit shapes (a text change, a rename, a mode change, a
+  widens them: since 0.11.2 the judge is started without every variable Git 2.56.1 itself clears
+  before it starts a Git process in another repository (its `local_repo_env[]`), without every
+  `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, and without the variables this product removes
+  from its own Git calls; everything else of the hook's environment is passed as before. Measured on thirteen commit shapes (a text change, a rename, a mode change, a
   deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
   path with a space, a path that is not UTF-8, a symlink, CRLF, a 3.6 MiB file): the hook's
   patch is byte-equal to forge-warden's `scripts/make_patch.sh` for each, and forge-warden at

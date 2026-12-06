@@ -3897,6 +3897,59 @@ fn first_by_name(
 /// The most characters of the judge's own error message a reason repeats.
 const JUDGE_WORDS: usize = 300;
 
+/// Git 2.56.1's `local_repo_env[]` (`environment.c` lines 84 to 101): the variables Git itself
+/// clears before it starts a Git process in another repository, because each points a Git at a
+/// repository, index, object store or command-scope configuration of the caller's.
+const LOCAL_REPO_ENV: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of
+/// [`LOCAL_REPO_ENV`], every `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` among `inherited`,
+/// and the rest of the product's own `deep_diff_forge_core::git::ENV_REMOVED`. Nothing else is
+/// removed and nothing is set: `PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a model's key and
+/// the protected scopes' `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` pass as before. A judge
+/// inherited the hook's whole environment, so an agent's `GIT_DIR` or `GIT_CONFIG_COUNT` reached
+/// a Git the judge starts (measured with a stand-in judge on the base of 0.11.2; forge-warden
+/// clears its children's environment itself, and its verdicts are the same either way).
+fn judge_env_removed(inherited: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let mut names: Vec<OsString> = LOCAL_REPO_ENV
+        .iter()
+        .chain(deep_diff_forge_core::git::ENV_REMOVED)
+        .map(OsString::from)
+        .collect();
+    names.extend(inherited.filter(|name| {
+        name.to_str().is_some_and(|name| {
+            name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
+        })
+    }));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// `command`, a run of the judge, without the variables of [`judge_env_removed`] (the hook's
+/// environment less those).
+fn without_git_redirection(command: &mut std::process::Command) {
+    for name in judge_env_removed(std::env::vars_os().map(|(name, _)| name)) {
+        command.env_remove(name);
+    }
+}
+
 /// What the judge said when it gave no verdict: the `name` and `message` of the last JSON line
 /// on its error stream (`forge-warden.error.v1`), or that line as text.
 fn judge_words(stderr: &[u8]) -> Option<String> {
@@ -3942,6 +3995,7 @@ fn run_judge(
     time: Duration,
 ) -> Run {
     let mut command = std::process::Command::new(judge);
+    without_git_redirection(&mut command);
     command
         .arg("check")
         .arg("--policy")
@@ -4042,6 +4096,7 @@ fn bound_of(
 )]
 fn takes_bound_mode(program: &Path, deadline: Deadline) -> bool {
     let mut command = std::process::Command::new(program);
+    without_git_redirection(&mut command);
     command.arg("check").arg("--help");
     let limits = Limits {
         time: deadline.left().min(Duration::from_secs(2)),
@@ -12228,6 +12283,7 @@ fn policy_diff(
 fn judge_reads(program: &Path, path: &Path, deadline: Deadline) -> Result<(), AcceptRefused> {
     use deep_diff_forge_core::exit::{INVALID_INPUT, IO};
     let mut command = std::process::Command::new(program);
+    without_git_redirection(&mut command);
     command.arg("lint").arg(path).arg("--json");
     let limits = Limits {
         time: JUDGE_TIME.min(deadline.left()),
@@ -19955,6 +20011,65 @@ mod tests {
             Some(BLOCKED_CAP)
         );
         assert_eq!(trees_from(&trees(BLOCKED_CAP + 1)), None);
+    }
+
+    /// Lane C2.4 of 0.11.2 (KI-018, ruling 0): the judge is started without every name of Git
+    /// 2.56.1's `local_repo_env[]` (`environment.c` lines 84 to 101, written out here so that a
+    /// later Git's addition is a visible diff), without every `GIT_CONFIG_KEY_<n>` and
+    /// `GIT_CONFIG_VALUE_<n>` it inherits, and without the product's `ENV_REMOVED`; and with
+    /// everything else (a proxy, a key, `PATH`, `HOME`, `TMPDIR`, `GIT_CONFIG_GLOBAL`).
+    #[test]
+    fn the_judge_is_started_without_what_git_clears_for_another_repository() {
+        let inherited = [
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_17",
+            "GIT_CONFIG_VALUE_17",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "HTTPS_PROXY",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+        ];
+        let removed = judge_env_removed(inherited.iter().map(OsString::from));
+        let has = |name: &str| removed.iter().any(|n| n == name);
+        for name in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_GRAFT_FILE",
+            "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_17",
+            "GIT_CONFIG_VALUE_17",
+        ] {
+            assert!(has(name), "the judge inherits {name}");
+        }
+        for name in deep_diff_forge_core::git::ENV_REMOVED {
+            assert!(has(name), "the judge inherits {name}");
+        }
+        for name in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "HTTPS_PROXY",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+        ] {
+            assert!(!has(name), "the judge is started without {name}");
+        }
     }
 
     /// Release 0.11.1, R1 and R7 (T-11): the answer of a unit judged under two policies. The

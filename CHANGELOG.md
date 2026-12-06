@@ -1238,6 +1238,27 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS`), which the server's and the
   hooks' Git still inherit (not measured; recorded for a later package). **Changed behaviour:** an
   operator who set one of the three for DDF's Git no longer has it applied.
+- **The judge is started without the Git variables that widen its arguments** (lane C2.4,
+  register KI-018). The judge a hook starts (a stop's and `agent check`'s run, the usage asked
+  for bound mode, `agent policy-accept`'s reading of a policy) inherited the hook's whole
+  environment: a stand-in judge on the base saw an agent's `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_SHALLOW_FILE` and `GIT_CONFIG_COUNT` with its key and value, against
+  "nothing of its environment that widens them" (agent-hooks.md). forge-warden clears its
+  children's environment itself: its verdicts are the same under four environments of the hook,
+  before and after (measured with `005a1959`).
+  **Changed behaviour:** a judge no longer inherits `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_CONFIG`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, every `GIT_CONFIG_KEY_<n>` and
+  `GIT_CONFIG_VALUE_<n>`, `GIT_OBJECT_DIRECTORY`, `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_IMPLICIT_WORK_TREE`, `GIT_GRAFT_FILE`, `GIT_INDEX_FILE`, `GIT_NO_REPLACE_OBJECTS`,
+  `GIT_REPLACE_REF_BASE`, `GIT_PREFIX`, `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR` (Git 2.56.1's
+  `local_repo_env[]`), nor `GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS` and the other
+  variables the product removes from its own Git calls. An operator whose judge relied on one of
+  them must now give it by the judge's own configuration. Everything else of the environment
+  (`PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a key, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM`) is passed as before
+  (`the_judge_is_started_without_the_git_variables_that_widen_its_arguments`,
+  `the_judge_reading_a_policy_to_accept_is_started_without_the_widening_variables`,
+  `the_judge_is_started_without_what_git_clears_for_another_repository`).
 ### Dependencies
 
 - **`nix` 0.31.3 to 0.32.0** (Dependabot pull request 125, with the fuzz harness's

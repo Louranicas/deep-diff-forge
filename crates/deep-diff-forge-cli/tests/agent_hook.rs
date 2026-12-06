@@ -19170,3 +19170,142 @@ fn the_repositorys_info_exclude_is_read_only_as_a_regular_file() {
         "(control) a plain file was refused: {said}"
     );
 }
+
+/// The names the judge must not inherit (lane C2.4 of 0.11.2, KI-018), as an agent sets them,
+/// and the ones it keeps; every value of a removed name points at another repository, index or
+/// configuration. A model's key is made at run time from a prefix and a repeated letter.
+fn widening_environment(scratch: &Scratch) -> (Vec<(&'static str, String)>, Vec<&'static str>) {
+    let other = scratch.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let at = |name: &str| other.join(name).display().to_string();
+    let set = vec![
+        ("GIT_DIR", at(".git")),
+        ("GIT_WORK_TREE", at("")),
+        ("GIT_INDEX_FILE", at("index")),
+        ("GIT_OBJECT_DIRECTORY", at("objects")),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", at("objects")),
+        ("GIT_COMMON_DIR", at(".git")),
+        ("GIT_SHALLOW_FILE", at("shallow")),
+        ("GIT_CONFIG_COUNT", "1".to_owned()),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath".to_owned()),
+        ("GIT_CONFIG_VALUE_0", at("hooks")),
+        ("GIT_CONFIG_PARAMETERS", "'color.ui'='never'".to_owned()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("MODEL_API_KEY", format!("t-{}", "a".repeat(24))),
+    ];
+    let removed = vec![
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_SHALLOW_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_PARAMETERS",
+    ];
+    (set, removed)
+}
+
+/// The names in an environment file `env` wrote (`NAME=value` lines; a value of several lines
+/// adds lines without `=` at a name's place, which no name of these tests has).
+fn names_in_env(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+        .collect()
+}
+
+/// Lane C2.4 of 0.11.2 (register KI-018, ruling 0): the judge a hook starts inherited the hook's
+/// whole environment, an agent's `GIT_DIR`, `GIT_INDEX_FILE` and `GIT_CONFIG_COUNT` among it
+/// (measured on the base with a stand-in judge). The judge's run (`check`, at a stop and at
+/// `agent check`) and its usage asked for bound mode (`check --help`) are started now without
+/// every name Git itself clears for another repository and the product's own `ENV_REMOVED`, and
+/// with everything else: the proxy, the key, `GIT_CONFIG_GLOBAL`, `PATH` and `HOME` reach it.
+#[test]
+fn the_judge_is_started_without_the_git_variables_that_widen_its_arguments() {
+    let scratch = Scratch::new("hook-judge-environment");
+    let root = repository(&scratch);
+    let seen = scratch.join("seen");
+    std::fs::create_dir(&seen).unwrap();
+    let judge = scratch.join("judge");
+    write_program(
+        &judge,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then /usr/bin/env > '{seen}/help'; echo 'usage: forge-warden check --policy P --patch F --ranker R --json'; exit 0; fi\n/usr/bin/env > '{seen}/check'\nexit 3\n",
+            seen = seen.display()
+        ),
+    );
+    let (set, removed) = widening_environment(&scratch);
+    let shape = |command: &mut Command| {
+        for (name, value) in &set {
+            command.env(name, value);
+        }
+    };
+    hook_in(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s", false),
+        shape,
+    );
+    // a commit of the session (a unit the stop asks the judge about bound mode for) and an
+    // uncommitted change
+    std::fs::write(root.join("c.rs"), "fn c() {}\n").unwrap();
+    git(&root, &["add", "c.rs"]);
+    git(
+        &root,
+        &["commit", "--quiet", "-m", "a commit of the session"],
+    );
+    silence_a_lint(&root);
+    let (code, stdout, _) = hook_in(
+        "stop",
+        &["--judge", judge.to_str().unwrap()],
+        &input("Stop", &root, "s", false),
+        shape,
+    );
+    assert_eq!(code, 0, "{stdout}");
+    let mut checked = vec![
+        ("a stop's run", seen.join("check")),
+        ("its usage", seen.join("help")),
+    ];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
+    command
+        .current_dir(&root)
+        .envs(ISOLATE)
+        .env("HOME", home())
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .args(["agent", "check", "--judge", judge.to_str().unwrap()]);
+    shape(&mut command);
+    std::fs::rename(seen.join("check"), seen.join("stop-check")).unwrap();
+    checked[0].1 = seen.join("stop-check");
+    let out = command.output().unwrap();
+    assert!(out.status.code().is_some(), "agent check ended by a signal");
+    checked.push(("agent check's run", seen.join("check")));
+    for (what, file) in &checked {
+        let names = names_in_env(file);
+        let inherited: Vec<_> = removed
+            .iter()
+            .filter(|name| names.iter().any(|n| n == *name))
+            .collect();
+        assert!(
+            inherited.is_empty(),
+            "{what}: the judge inherited {inherited:?}"
+        );
+        for kept in [
+            "HTTPS_PROXY",
+            "MODEL_API_KEY",
+            "GIT_CONFIG_GLOBAL",
+            "PATH",
+            "HOME",
+        ] {
+            assert!(
+                names.iter().any(|n| n == kept),
+                "{what}: (control) the judge was started without {kept}: {names:?}"
+            );
+        }
+    }
+}
