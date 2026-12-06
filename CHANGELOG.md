@@ -1442,9 +1442,9 @@ form, an earlier release's cursor refused by name, `max_bytes` read as its schem
   continuations after `r#unsafe` are treated as boundaries by signal matchers. Suffixes can become
   false findings, inflate score, and fill the 32-item evidence list (in every release since 0.8.3;
   not changed here).
-- **Reports less than 0.11.1.** Where the token of a signal follows `r#unsafe` and an ASCII
-  letter, digit or `_` straight away, as in the eleven forms of the lane's table, the build no
-  longer raises it: on added lines `unsafe_added`, `network_fetch`, `process_spawn`,
+- **Reports less than 0.11.1.** In the following eleven cases, the matching suffix began
+  immediately after `r#unsafe`. Reading the plain name removes the false finding at that position.
+  On added lines `unsafe_added`, `network_fetch`, `process_spawn`,
   `panic_path_added`, `stub_added`, `trivial_assert`, `test_skipped`, `check_suppressed`,
   `error_swallowed`, and `secret_like` for a credential form written straight after `r#unsafe`, in
   code, in a string or in a comment (the secret rule reads the whole line); on removed lines
@@ -1456,7 +1456,8 @@ form, an earlier release's cursor refused by name, `max_bytes` read as its schem
 - **Reports more**, where the raw identifier is read as the name it is: one that names a `cfg`
   predicate (`#[cfg(r#unsafeunix)] mod tests {}`): The ranker treats this custom predicate as unset
   under its default-build assumptions and emits `test_skipped`. A build that sets the predicate can
-  include the test. 0.11.1 already does so for `#[cfg(unsafeunix)]` and `#[cfg(r#foo)]`. And
+  include the test. Release 0.11.1 already emits `test_skipped` for a test module guarded by
+  `#[cfg(unsafeunix)]` or `#[cfg(r#foo)]`. And
   `assert_eq!(unsafex, r#unsafex)` compares a name with itself (`trivial_assert`; also after `_`
   or a digit). An affected hunk can gain or lose a diagnostic on another changed line of the
   construct. Restoring a listed location replaces a file-only diagnostic for that signal with its
