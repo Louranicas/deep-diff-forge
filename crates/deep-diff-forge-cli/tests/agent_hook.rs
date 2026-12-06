@@ -8653,9 +8653,15 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         );
         break;
     }
-    // Over seven seconds left: the commit whose turn it is, then `c`.
+    // Over seven seconds left: the commit whose turn it is, then `c`. A stop made again for
+    // lack of time comes to its commits 2.5 seconds earlier than the one before it (over seven
+    // seconds is also over ten): the time a loaded host takes of a stop before its first call
+    // of Git, and between two asks, is the host's, and with a fixed moment every stop made
+    // again on such a host lacked the same time (lane GATE of 0.11.2, KI-331).
+    let mut late_by = 33.5;
     loop {
-        let late = late_stop(&root, &scratch, &script, &log, 33.5);
+        let late = late_stop(&root, &scratch, &script, &log, late_by);
+        late_by -= 2.5;
         let decision = &late.decision;
         written_is_what_was_asked(
             &commits,
