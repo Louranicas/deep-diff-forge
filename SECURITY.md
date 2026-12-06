@@ -10,7 +10,7 @@ for.
 
 - 0.11.2 is a security release: it repairs faults of 0.11.1, and of earlier releases where they were
   measured there, that let a read of a repository, a hook or a gate reach or report what lay outside
-  what it was given, with an advisory: [DDF-2026-013](docs/advisories/DDF-2026-013.md) (eighteen sections, each
+  what it was given, with an advisory: [DDF-2026-013](docs/advisories/DDF-2026-013.md) (nineteen sections, each
   with the releases it was measured in, what 0.11.2 does and what stays). The advisory is published
   with the release: as a file in `docs/advisories/` of the signed tag `v0.11.2`, which is published
   on GitLab (the place of release), Gitea and Forgejo with a binary built locally for Linux x86_64
