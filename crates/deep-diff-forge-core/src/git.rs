@@ -36,7 +36,21 @@ pub const ARGS: &[&str] = &[
 ];
 
 /// Variables that would point Git at another repository, index or object store, or change how it
-/// diffs; they are removed from the child's environment.
+/// diffs; they are removed from the child's environment. Since lane C2.4 of 0.11.2 (register
+/// KI-019) also three more of the variables Git itself clears for a Git process it starts in
+/// another repository (`local_repo_env` in Git 2.56.1's `environment.c`): `GIT_SHALLOW_FILE`
+/// (measured on the base: a shallow file outside the allowed root naming `HEAD` made a range read
+/// answer that `HEAD~1` names no commit, and a FIFO there was opened by every read),
+/// `GIT_REPLACE_REF_BASE` and `GIT_IMPLICIT_WORK_TREE` (each changed no answer: replace refs are
+/// off, and the acquisition names its Git directory and top level). And two of the pathspec
+/// variables (lane C2.4, ruling 0, Q2): measured on the build of row 4, `GIT_LITERAL_PATHSPECS=1`
+/// made the hooks read "the base commit has no policy file" where it has one, and
+/// `GIT_ICASE_PATHSPECS=1` made their `git ls-tree` of the policy fail (status 128); neither
+/// changed an answer of `review_change`, nor did `GIT_GLOB_PATHSPECS` and `GIT_NOGLOB_PATHSPECS`,
+/// which stay (measured harmless). And `GIT_ATTR_SOURCE` (ruling 1 of the lane, Vesper's V-M1:
+/// measured with the value `HEAD`, the hooks' staging in their scratch repository, which has no
+/// `HEAD`, failed with `git add` exiting 128 and no judge ran; a resolvable commit had changed
+/// nothing in round 1's measurement).
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -48,6 +62,12 @@ pub const ENV_REMOVED: &[&str] = &[
     "GIT_PREFIX",
     "GIT_EXTERNAL_DIFF",
     "GIT_DIFF_OPTS",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_ATTR_SOURCE",
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
@@ -85,6 +105,12 @@ mod tests {
             "GIT_WORK_TREE",
             "GIT_INDEX_FILE",
             "GIT_OBJECT_DIRECTORY",
+            "GIT_SHALLOW_FILE",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_ATTR_SOURCE",
         ] {
             assert!(ENV_REMOVED.contains(&name), "{name}");
         }

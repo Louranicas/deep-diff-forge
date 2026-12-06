@@ -744,27 +744,44 @@ pub(crate) fn random_hex() -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// A directory of this process, removed when the hook is done, and locked while it is used
-/// (the lock, where the file system has locks). A hook that was killed leaves its directory
-/// behind, unlocked; the next hook of the repository removes it ([`clear_stale`]).
+/// A directory of this process, of mode 0700, removed when the hook is done, and locked while it
+/// is used (the lock, where the file system has locks), in the hooks' scratch directory
+/// ([`scratch_base`]). A hook that was killed leaves its directory behind, unlocked; the next
+/// hook removes it ([`clear_stale`]), whichever repository it judges.
 struct Scratch(
     PathBuf,
     #[expect(dead_code, reason = "held for its lock")] Option<nix::fcntl::Flock<std::fs::File>>,
 );
 
 impl Scratch {
-    fn new(own: &Path) -> Result<Self, String> {
+    /// A scratch directory of this process for a hook of the project at `place` (a stop's
+    /// directory `cwd`), in the hooks' scratch directory ([`scratch_base`]). The hooks' own directory under the project's Git
+    /// common directory is looked at (and made) as before, though no scratch is made there now:
+    /// a symbolic link or a file there still makes the hook refuse with its words, as it did
+    /// (nothing that refused before 0.11.2 is let through by the move); and what a build before
+    /// 0.11.2 left there (`tmp-…`) is cleared as before, never through a link.
+    fn new(place: &Place, cwd: Option<&Path>) -> Result<Self, String> {
+        own_directory(&place.own)?;
+        clear_stale(&place.own);
+        // (an existing scratch directory that is not the user's alone is refused in
+        // [`scratch_base`], before anything is written into it: [`existing_scratch_alone`])
+        let base = scratch_base(place, cwd)?;
+        Self::new_in(&base)
+    }
+
+    /// A scratch directory of this process directly in `own`, a directory of the hooks' own.
+    fn new_in(own: &Path) -> Result<Self, String> {
         use nix::errno::Errno;
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
         own_directory(own)?;
         clear_stale(own);
         let made =
             |e: &dyn std::fmt::Display| format!("its scratch directory could not be made: {e}");
         for _ in 0..8 {
             let dir = own.join(format!("{SCRATCH_PREFIX}{}", random_hex()));
-            // `create_dir`, not `create_dir_all`: a name that is taken is never used again, and
-            // a link standing there is not followed.
-            match std::fs::create_dir(&dir) {
+            // `create`, not `create_dir_all`: a name that is taken is never used again, and a
+            // link standing there is not followed. Mode 0700: the user's alone.
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(made(&e)),
@@ -803,6 +820,189 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The name of the hooks' scratch directory beside their state directory
+/// (`deep-diff-forge/scratch` in the user's state directory).
+const SCRATCH_DIR: &str = "scratch";
+
+/// Where the hooks make their scratch repositories (lane C2.4 of 0.11.2, register KI-011):
+/// `deep-diff-forge/scratch` in the user's state directory, beside the sessions' state
+/// (`deep-diff-forge/hooks`, whose entries `agent check` leaves as they are), a directory of its
+/// own of mode 0700, made as the state directory is ([`state_dir_at`]). It was
+/// `deep-diff-forge/` under the judged repository's Git common directory, where whatever could
+/// write the Git directory could add a filter to a scratch repository's configuration between
+/// its `git init` and the staging, and a filter the tree's `.gitattributes` names then ran
+/// (measured on 0.11.1: in 12 to 20 of 20 tries per hook, a watcher on the directory).
+///
+/// It must lie outside every working tree the hook judges (the project's, and for a stop the
+/// tree of the repository its directory `cwd` is in: [`trees_to_judge`]), the project's Git
+/// directory and its common directory, as it resolves (ruling 0 of the lane: what the property
+/// needs). A state directory set inside one, or reached through a link into one, is refused with
+/// words, and no scratch is made in the repository instead. A state directory in another working
+/// tree of the same repository, which this hook does not judge, or in a working tree of another
+/// repository, is used as 0.11.1 used it (release 0.11.1, P5d's layouts, where the sessions'
+/// state is kept with a `.gitignore`): neither the judged tree nor the common directory leads to
+/// it. A process of the same user can still write it: it is out of an
+/// agent's reach only where the agent cannot write the user's state directory. The scratch
+/// repository still borrows the judged repository's object store (its alternates file).
+fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
+    scratch_base_at(place, cwd, &named, nix::unistd::geteuid().as_raw())
+}
+
+/// [`scratch_base`] for the scratch directory `named` (in the user's state directory) and the
+/// effective user `euid`: the whole of it but where those two come from, so that a test can give
+/// it a directory of its own that looks like another account's (ruling 2 of lane C2.4: the order,
+/// the owner asked before anything is written into the directory).
+fn scratch_base_at(
+    place: &Place,
+    cwd: Option<&Path>,
+    named: &Path,
+    euid: u32,
+) -> Result<PathBuf, String> {
+    let named = named.to_path_buf();
+    // (the project's directories are as Git named them, resolved: `repository_dirs`; the linked
+    // trees as the repository records them, resolved as far as they exist: `linked_instances`)
+    let mut judged = vec![
+        ("working tree", place.top.clone()),
+        ("Git directory", place.git_dir.clone()),
+        ("common Git directory", place.common.clone()),
+    ];
+    // For a stop, the other tree of the repository its directory is in, which it judges too
+    // ([`trees_to_judge`]): the main working tree, where the common directory is its `.git` (as
+    // [`pair_of`] and `git worktree list` take it), or a linked one.
+    if let Some(cwd) = cwd.map(resolved) {
+        let mut others = Vec::new();
+        if place.common.file_name() == Some(OsStr::new(".git"))
+            && let Some(main) = place.common.parent()
+        {
+            others.push(main.to_path_buf());
+        }
+        let linked = linked_instances(&place.common);
+        // Every tree the stop judges must be in the refused set (ruling 1 of the lane, the Claude
+        // reviewer's C-L3): `trees_to_judge` reads the tree the stop is in from that tree's own
+        // records, while this list skips a tree whose records cannot be read and stops at
+        // [`TREES_READ`]. Where the list is not whole and the stop's directory is outside the
+        // project's tree (inside it, the tree it is in lies in the project's, which is refused
+        // already), whether the scratch would lie in the tree the stop judges cannot be told:
+        // refused.
+        let whole = linked.whole
+            && linked
+                .trees
+                .iter()
+                .all(|(top, _)| !top.as_os_str().is_empty());
+        if !whole && !cwd.starts_with(&place.top) {
+            return Err(format!(
+                "the working trees of the repository could not all be read (one whose records cannot be read, or more than {TREES_READ}), so whether the hooks' scratch directory {} lies in the tree this stop is in cannot be told. Make the repository's working-tree list complete and readable, then retry the stop",
+                shown(&named)
+            ));
+        }
+        others.extend(
+            linked
+                .trees
+                .into_iter()
+                .map(|(top, _)| top)
+                .filter(|top| !top.as_os_str().is_empty()),
+        );
+        // (the tree the directory is in is the innermost that holds it: a linked tree made
+        // inside the main tree's directory holds it before the main tree does)
+        others.push(place.top.clone());
+        if let Some(inner) = others
+            .into_iter()
+            .filter(|top| cwd.starts_with(top))
+            .max_by_key(|top| top.components().count())
+            .filter(|inner| *inner != place.top)
+        {
+            judged.push(("working tree the stop is in", inner));
+        }
+    }
+    let inside = |at: &Path| {
+        judged
+            .iter()
+            .find(|(_, dir)| at.starts_with(dir))
+            .map(|(what, dir)| scratch_inside_words(&named, what, dir))
+    };
+    // Before anything is made: as the path resolves as far as it exists, as it reads with its
+    // `.` and `..` taken out by name, and as the system takes them out, each `..` from where the
+    // part before it leads ([`through_links`]); refused where any lies inside. Where a part
+    // before a `..` does not exist yet, the system's reading is not known before it is made
+    // (ruling 1 of the lane, the Claude reviewer's C-L1: `<o>/link/../missing/..`, the link into
+    // the working tree, made `missing/` and the scratch directory in the tree before the check
+    // after the making refused): refused before anything is made. So nothing on the way to the
+    // scratch directory is made in a judged tree, the Git directory or the common directory before
+    // such a refusal (the hooks' own `deep-diff-forge/` under the common directory is made as
+    // before: `agent doctor --gate` leaves it, empty, as 0.11.1 does).
+    let Some(by_system) = through_links(&named) else {
+        return Err(format!(
+            "the hooks' scratch directory {} names a directory that does not exist yet before a `..`, so where it would be made cannot be told before it is made: set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory, without such a `..`",
+            shown(&named)
+        ));
+    };
+    if let Some(words) = inside(&resolved(&named))
+        .or_else(|| inside(&same_form(&named)))
+        .or_else(|| inside(&by_system))
+    {
+        return Err(words);
+    }
+    let base = match state_dir_at(Ok(named.clone()), true) {
+        StateDir::Own(dir) => dir,
+        StateDir::NotOwn { dir, .. } => return Err(not_own_words(&dir)),
+        StateDir::None(why) => return Err(why.kept_words()),
+    };
+    // And as it resolves once it is there (a link put on the way in the meantime).
+    if let Some(words) = inside(&resolved(&base)) {
+        return Err(words);
+    }
+    // An existing scratch directory that is not the user's alone is refused before anything is
+    // written into it, its `.gitignore` and the clearing of stale entries included.
+    existing_scratch_alone(&base, euid)?;
+    // The sessions' `.gitignore`, made the same way (ruling 1 of the lane, C-M1): where the state
+    // directory lies in a working tree that no hook of this session judges (a home directory that
+    // is a dotfiles repository, or another tree of the project: [`ignore_everything_at`]), Git
+    // leaves the scratch repositories, the patches given to the judge and the policies out of
+    // `git status` and `git add --all` of that tree. A directory that holds a `.git` gets none.
+    if let Ok(at) = At::open(&base, false) {
+        ignore_everything_at(&at);
+    }
+    Ok(base)
+}
+
+/// Whether the hooks' scratch directory `base`, which exists, is the user's alone: owned by `euid`
+/// (the effective user) and writable by neither its group nor others; `Err` with the words where
+/// it is not. Asked in [`scratch_base`] before anything is written into it (ruling 1 of lane C2.4
+/// for the mode; ruling 2, the Claude reviewer measured in a user namespace that a directory
+/// another account owns was refused only after its `.gitignore` was written and that account's
+/// stale entry cleared, when the owner was asked after the making).
+fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = std::fs::symlink_metadata(base)
+        .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+    if found.mode() & 0o022 != 0 {
+        return Err(scratch_not_alone(base));
+    }
+    if found.uid() != euid {
+        return Err(scratch_not_alone(base));
+    }
+    Ok(())
+}
+
+/// What is said where the hooks' scratch directory `base` exists and is not the user's alone.
+fn scratch_not_alone(base: &Path) -> String {
+    format!(
+        "the hooks' scratch directory {} is not the user's alone (another account owns it, or its group or others can write it): make it the user's alone (chmod 0700) or set XDG_STATE_HOME to a writable absolute directory of the user's",
+        shown(base)
+    )
+}
+
+/// What is said where the hooks' scratch directory `base` lies inside the project's `what` at
+/// `dir`, with the remedy [`inside_tree`] gives for the sessions' state.
+fn scratch_inside_words(base: &Path, what: &str, dir: &Path) -> String {
+    format!(
+        "the hooks' scratch directory {} lies inside the project's {what} {}. Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it",
+        shown(base),
+        shown(dir)
+    )
 }
 
 /// The commit a session's changes are measured from, as its first hook found it.
@@ -1476,8 +1676,9 @@ const IGNORE_TEXT: &[u8] =
 /// `git add --all`, and a stop that judges that tree no longer judges them as the agent's
 /// change: before, it gave the judge the key and blocked on its random bytes with no change of
 /// the agent's. Files the tree's index lists are judged whatever it says
-/// ([`judge_patch_probed`]). Only [`Session::keep`] calls it, through the directory the
-/// session's lock was taken in, before it writes the key and the state ([`publish_ignore`]).
+/// ([`judge_patch_probed`]). [`Session::keep`] calls it, through the directory the session's
+/// lock was taken in, before it writes the key and the state ([`publish_ignore`]); and
+/// [`scratch_base`] for the hooks' scratch directory beside it (lane C2.4 of 0.11.2).
 fn ignore_everything_at(at: &At) {
     use std::io::Write as _;
     let _ = publish_ignore(
@@ -3439,7 +3640,7 @@ fn advice_for(
         Subject::Unjudged(reason) => return Err(reason.text),
         Subject::Range { base, words } => (base, words),
     };
-    let scratch = Scratch::new(&work.place.own)?;
+    let scratch = Scratch::new(&work.place, None)?;
     let changed = change(
         &work.place.top,
         &base,
@@ -3804,6 +4005,79 @@ fn first_by_name(
 /// The most characters of the judge's own error message a reason repeats.
 const JUDGE_WORDS: usize = 300;
 
+/// Git 2.56.1's `local_repo_env[]` (`environment.c` lines 84 to 101): the variables Git itself
+/// clears before it starts a Git process in another repository, because each points a Git at a
+/// repository, index, object store or command-scope configuration of the caller's.
+const LOCAL_REPO_ENV: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// Removed from a judge's start besides [`LOCAL_REPO_ENV`] and the product's `ENV_REMOVED` (ruling
+/// 1 of lane C2.4, Vesper's V-M2): `GIT_TEMPLATE_DIR`, with which a judge's own `git init` copied
+/// an outside template (measured).
+///
+/// Every other variable is left in the judge command's environment if that command is reached.
+/// Those variables also reach the hook's earlier Git calls: measured on an ordinary existing
+/// repository, `GIT_REFERENCE_BACKEND=reftable` made the hook report that `HEAD` names no commit
+/// and `GIT_QUARANTINE_PATH` made preparation of its scratch repository fail, so no judge started;
+/// `GIT_CEILING_DIRECTORIES` reached the judge and only narrowed its Git discovery. An operator who
+/// runs the hooks from an environment an agent can set trusts these variables as `PATH` is trusted.
+/// When a judge starts, its own Git with `GIT_REFERENCE_BACKEND` chooses the ref format of a
+/// repository it makes, and `GIT_QUARANTINE_PATH` makes its ref updates fail; neither measured
+/// member read elsewhere.
+const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
+
+/// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of
+/// [`LOCAL_REPO_ENV`], every name among `inherited` beginning with either prefix `GIT_CONFIG_KEY_` or
+/// `GIT_CONFIG_VALUE_` (compared as the name's bytes, so a name that is not UTF-8 is matched too:
+/// ruling 1 of the lane, Astra's A-M3),
+/// [`JUDGE_ALSO_REMOVED`] and the rest of the product's own `deep_diff_forge_core::git::ENV_REMOVED`.
+/// Nothing else is removed and nothing is set: `PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a model's key and
+/// the protected scopes' `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` pass as before. A judge
+/// inherited the hook's whole environment, so an agent's `GIT_DIR` or `GIT_CONFIG_COUNT` reached
+/// a Git the judge starts (measured with a stand-in judge on the base of 0.11.2; forge-warden
+/// clears its children's environment itself, and its verdicts are the same either way).
+fn judge_env_removed(inherited: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let mut names: Vec<OsString> = LOCAL_REPO_ENV
+        .iter()
+        .chain(&JUDGE_ALSO_REMOVED)
+        .chain(deep_diff_forge_core::git::ENV_REMOVED)
+        .map(OsString::from)
+        .collect();
+    names.extend(inherited.filter(|name| {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = name.as_bytes();
+        bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_")
+    }));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// `command`, a program the hooks start that is not this product's Git, without the variables of
+/// [`judge_env_removed`] (the hook's environment less those). Four starts use it: the judge's run
+/// ([`run_judge`]), its usage ([`takes_bound_mode`]), its reading of a policy to accept
+/// ([`judge_reads`]) and the ranker a policy admits ([`advice_beyond`]).
+fn without_git_redirection(command: &mut std::process::Command) {
+    for name in judge_env_removed(std::env::vars_os().map(|(name, _)| name)) {
+        command.env_remove(name);
+    }
+}
+
 /// What the judge said when it gave no verdict: the `name` and `message` of the last JSON line
 /// on its error stream (`forge-warden.error.v1`), or that line as text.
 fn judge_words(stderr: &[u8]) -> Option<String> {
@@ -3849,6 +4123,7 @@ fn run_judge(
     time: Duration,
 ) -> Run {
     let mut command = std::process::Command::new(judge);
+    without_git_redirection(&mut command);
     command
         .arg("check")
         .arg("--policy")
@@ -3949,6 +4224,7 @@ fn bound_of(
 )]
 fn takes_bound_mode(program: &Path, deadline: Deadline) -> bool {
     let mut command = std::process::Command::new(program);
+    without_git_redirection(&mut command);
     command.arg("check").arg("--help");
     let limits = Limits {
         time: deadline.left().min(Duration::from_secs(2)),
@@ -10675,7 +10951,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         frontier.passes_sealed_to(&sealed_to);
                     }
                     let second = accepted.second_half(&work.place, &base, &name, deadline);
-                    let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
+                    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd)))
+                        .map_err(scratch_failed)?;
                     let number = session.state.stops.saturating_add(1);
                     let (judging, look, more) = stop_deadlines(&work.place, deadline);
                     let stopping = Stopping {
@@ -11149,7 +11426,7 @@ fn stateless_stop(
     let commits = frontier.baseline.is_some() && why.class != ReasonClass::StateLockBusy;
     let two = matches!(second, Some(SecondHalf::Policy { .. }));
     let head = stateless_head(why, (accepted, two, &name), commits);
-    let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
+    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd))).map_err(scratch_failed)?;
     let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
     let no_commits = crate::ledger::Frontier::default();
@@ -12135,6 +12412,7 @@ fn policy_diff(
 fn judge_reads(program: &Path, path: &Path, deadline: Deadline) -> Result<(), AcceptRefused> {
     use deep_diff_forge_core::exit::{INVALID_INPUT, IO};
     let mut command = std::process::Command::new(program);
+    without_git_redirection(&mut command);
     command.arg("lint").arg(path).arg("--json");
     let limits = Limits {
         time: JUDGE_TIME.min(deadline.left()),
@@ -12246,7 +12524,7 @@ pub(crate) fn policy_accept_plan(
     let same = name == bound
         && projected.derived.reached.is_none()
         && from.as_ref().is_some_and(|(digest, _)| *digest == to);
-    let scratch = Scratch::new(&place.own).map_err(|why| (IO, why))?;
+    let scratch = Scratch::new(&place, None).map_err(|why| (IO, why))?;
     // a fixed name in a directory of its own: a policy name is a repository path, whose length
     // as one file name can pass the system's limit (review A2-L1)
     let file = scratch
@@ -12412,7 +12690,7 @@ pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usi
     let Some(baseline) = &frontier.baseline else {
         return 0;
     };
-    let Ok(scratch) = own_directory(&place.own).and_then(|()| Scratch::new(&place.own)) else {
+    let Ok(scratch) = Scratch::new(&place, None) else {
         return 0;
     };
     let git = deadline.git();
@@ -12489,7 +12767,7 @@ pub(crate) fn check_units(
     no_judge: Option<&str>,
     range: Option<&str>,
     (tips, by): (Option<&[String]>, Option<&str>),
-) -> Result<Checked, String> {
+) -> Result<Checked, CheckFailed> {
     let deadline = Deadline::after(STOP_LIMIT);
     let place = place_of(top, deadline)?;
     let deadline = deadline.with_project(&place);
@@ -12498,21 +12776,32 @@ pub(crate) fn check_units(
         Ok(HeadState::Commit(id)) => id,
         Ok(HeadState::Unborn { .. }) => base.clone(),
         Err(e) => {
-            return Err(format!(
-                "the commit HEAD names could not be read: {}",
-                git_words(&e)
-            ));
+            return Err(
+                format!("the commit HEAD names could not be read: {}", git_words(&e)).into(),
+            );
         }
     };
     // A check that cannot judge makes nothing: with no judge nothing is staged.
     if let Some(why) = no_judge {
-        return Err(why.to_owned());
+        return Err(why.to_owned().into());
     }
-    let linked = worktrees(&place.top, &deadline.git()).is_ok_and(|trees| trees.len() > 1);
     // The hooks' own directory is removed again when this check made it and left it empty.
     let made_own = place.own.symlink_metadata().is_err();
+    // (a link or a file at it is the check's reason, as before: [`Scratch::new`] asks it first)
+    own_directory(&place.own)?;
+    // Where the hooks' scratch directory cannot be had (inside the project: lane C2.4), the
+    // check refuses: it is not a check that judged nothing (answer (a) of C2.4-Q1).
+    let scratch = match Scratch::new(&place, None) {
+        Ok(scratch) => scratch,
+        Err(why) => {
+            if made_own {
+                let _ = std::fs::remove_dir(&place.own);
+            }
+            return Err(CheckFailed::Scratch(why));
+        }
+    };
+    let linked = worktrees(&place.top, &deadline.git()).is_ok_and(|trees| trees.len() > 1);
     let checked = (|| {
-        let scratch = Scratch::new(&place.own)?;
         let session = match tips {
             Some(tips) => {
                 let own = named_commits(&place.top, Named::Own, &deadline.git())
@@ -12651,7 +12940,22 @@ pub(crate) fn check_units(
     if made_own {
         let _ = std::fs::remove_dir(&place.own);
     }
-    checked
+    checked.map_err(CheckFailed::Unjudged)
+}
+
+/// Why [`check_units`] judged nothing.
+pub(crate) enum CheckFailed {
+    /// A reason the check's document reports (`unjudged`).
+    Unjudged(String),
+    /// The hooks' scratch directory cannot be had ([`scratch_base`]): `agent check` refuses with
+    /// it, on stderr and with exit 3 (lane C2.4 of 0.11.2), never as a check that judged nothing.
+    Scratch(String),
+}
+
+impl From<String> for CheckFailed {
+    fn from(why: String) -> Self {
+        Self::Unjudged(why)
+    }
 }
 
 /// The labels this binary raises on `patch` that the ranker `ranker` does not, by path: what
@@ -12668,6 +12972,9 @@ fn advice_beyond(
     deadline: Deadline,
 ) -> Result<Vec<(String, String)>, String> {
     let mut command = std::process::Command::new(ranker);
+    // (started as the judge is, without the Git variables of [`judge_env_removed`]: ruling 1 of
+    // lane C2.4, Vesper's V-L1 and the Claude reviewer's C-L5)
+    without_git_redirection(&mut command);
     command.args(["--stdin-patch", "--rank", "--json"]);
     let limits = Limits {
         time: deadline.left().min(JUDGE_TIME),
@@ -12790,7 +13097,7 @@ pub(crate) fn branch_commits(dir: &Path, range: &str) -> Result<(PathBuf, Vec<St
     );
     let made_own = place.own.symlink_metadata().is_err();
     let ends = (std::slice::from_ref(&to), std::slice::from_ref(&from));
-    let commits = Scratch::new(&place.own)
+    let commits = Scratch::new(&place, None)
         .and_then(|scratch| listed(&place, deadline, &scratch, ends, "branch.list"));
     if made_own {
         let _ = std::fs::remove_dir(&place.own);
@@ -13322,7 +13629,7 @@ fn gate_in(
         },
     ));
     let program = program.ok();
-    let scratch = place.map(|place| Scratch::new(&place.own));
+    let scratch = place.map(|place| Scratch::new(place, None));
     // (the start's probe runs on the project's accepted policy where it has one: `probed`)
     let probed = probed.map(<[u8]>::to_vec).or_else(|| policy.clone());
     let verdict = match (&scratch, &probed, &program) {
@@ -19741,7 +20048,7 @@ mod tests {
             std::fs::create_dir(own.join(other)).unwrap();
         }
 
-        let made = Scratch::new(&own).unwrap();
+        let made = Scratch::new_in(&own).unwrap();
         // a new directory of its own under `own`, named `tmp-…` (the rest of the name is the
         // build's: a process id before 0.11.0, drawn at random since, F3.a)
         let mine = made.0.clone();
@@ -19777,10 +20084,10 @@ mod tests {
         let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-lock");
         let own = scratch.join("own");
         std::fs::create_dir(&own).unwrap();
-        let held = Scratch::new(&own).unwrap();
+        let held = Scratch::new_in(&own).unwrap();
         let left = own.join(format!("{SCRATCH_PREFIX}0123456789abcdef"));
         std::fs::create_dir_all(left.join("work")).unwrap();
-        let other = Scratch::new(&own).unwrap();
+        let other = Scratch::new_in(&own).unwrap();
         assert!(
             held.0.is_dir(),
             "a scratch directory whose lock is held was removed"
@@ -19802,6 +20109,106 @@ mod tests {
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
     }
 
+    /// Lane C2.4 of 0.11.2: a scratch directory is made with mode 0700 (the user's alone), now
+    /// that the scratch directories of every repository's hooks share one directory; a killed
+    /// hook's leftovers are so too.
+    #[test]
+    fn a_scratch_directory_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-mode");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        let made = Scratch::new_in(&own).unwrap();
+        assert_eq!(
+            std::fs::metadata(&made.0).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "a scratch directory is not the user's alone"
+        );
+    }
+
+    /// Lane C2.4 of 0.11.2, ruling 2 row 1: an existing scratch directory owned by another account
+    /// (here: an owner other than the uid asked about) is refused with the words, and the check
+    /// writes and removes nothing in it (its listing and another account's stale entry stay); the
+    /// user's own is accepted. The order (this check before anything is written) is held by
+    /// [`another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written`].
+    #[test]
+    fn an_existing_scratch_directory_of_another_account_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-other-owner");
+        let base = scratch.join("scratch");
+        std::fs::create_dir_all(base.join("tmp-r0123456789abcdef/work")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let me = std::fs::metadata(&base).unwrap().uid();
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&base)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        let refused = existing_scratch_alone(&base, me.wrapping_add(1));
+        assert_eq!(
+            listing(),
+            before,
+            "the other account's scratch directory was written into"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("is not the user's alone")),
+            "a scratch directory another account owns was taken: {refused:?}"
+        );
+        assert_eq!(existing_scratch_alone(&base, me), Ok(()), "(control)");
+    }
+
+    /// Lane C2.4 of 0.11.2, ruling 2 (the order, on any platform): the real [`scratch_base_at`]
+    /// with an effective user that is not the owner of the existing scratch directory (the test's
+    /// own directory then looks like another account's) refuses with the words before anything
+    /// is written into it: no `.gitignore`, the stale entry kept. The control, the owner as the
+    /// effective user, is accepted and gets its `.gitignore` (so the refused run reached the
+    /// directory the write would be made in).
+    #[test]
+    fn another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-other-owner-order");
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let place = Place {
+            top: repo.clone(),
+            own: repo.join(".git/deep-diff-forge"),
+            common: repo.join(".git"),
+            git_dir: repo.join(".git"),
+            id: "1".to_owned(),
+        };
+        let named = scratch.join("state/deep-diff-forge/scratch");
+        std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = std::fs::metadata(&named).unwrap().uid();
+        let refused = scratch_base_at(&place, None, &named, owner.wrapping_add(1));
+        assert!(
+            !named.join(".gitignore").exists(),
+            "the scratch directory's .gitignore was written before its owner was asked"
+        );
+        assert!(
+            named.join("tmp-r0123456789abcdef/work").is_dir(),
+            "the other account's stale entry was removed"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("is not the user's alone")),
+            "a scratch directory another account owns was taken: {refused:?}"
+        );
+        let taken = scratch_base_at(&place, None, &named, owner);
+        assert!(taken.is_ok(), "(control) {taken:?}");
+        assert!(
+            named.join(".gitignore").exists(),
+            "(control) the owner's scratch directory got no .gitignore"
+        );
+    }
+
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with
     /// [`BLOCKED_CAP`] trees is read, and one with more is not (`>=` and `==` for `>` moved
     /// the bound by one).
@@ -19819,6 +20226,81 @@ mod tests {
             Some(BLOCKED_CAP)
         );
         assert_eq!(trees_from(&trees(BLOCKED_CAP + 1)), None);
+    }
+
+    /// Lane C2.4 of 0.11.2 (KI-018, ruling 0): the judge is started without every name of Git
+    /// 2.56.1's `local_repo_env[]` (`environment.c` lines 84 to 101, written out here so that a
+    /// later Git's addition is a visible diff), without every name it inherits that begins with
+    /// `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_` (numbered, not numbered, or not UTF-8: ruling 1,
+    /// A-M3), without `GIT_TEMPLATE_DIR` and the product's `ENV_REMOVED`; and with everything else
+    /// (a proxy, a key, `PATH`, `HOME`, `TMPDIR`, `GIT_CONFIG_GLOBAL`, a name such as
+    /// `GIT_CONFIG_KEYS` that only shares letters with the prefixes).
+    #[test]
+    fn the_judge_is_started_without_what_git_clears_for_another_repository() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let not_utf8 = OsString::from_vec(b"GIT_CONFIG_KEY_\xff".to_vec());
+        let inherited = [
+            OsString::from("GIT_CONFIG_KEY_0"),
+            OsString::from("GIT_CONFIG_VALUE_0"),
+            OsString::from("GIT_CONFIG_KEY_17"),
+            OsString::from("GIT_CONFIG_VALUE_17"),
+            OsString::from("GIT_CONFIG_KEY_LABEL"),
+            OsString::from("GIT_CONFIG_VALUE_LABEL"),
+            not_utf8.clone(),
+            OsString::from("GIT_CONFIG_GLOBAL"),
+            OsString::from("GIT_CONFIG_SYSTEM"),
+            OsString::from("GIT_CONFIG_KEYS"),
+            OsString::from("HTTPS_PROXY"),
+            OsString::from("PATH"),
+            OsString::from("HOME"),
+            OsString::from("TMPDIR"),
+        ];
+        let removed = judge_env_removed(inherited.into_iter());
+        let has = |name: &str| removed.iter().any(|n| n == name);
+        for name in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_GRAFT_FILE",
+            "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_17",
+            "GIT_CONFIG_VALUE_17",
+            "GIT_CONFIG_KEY_LABEL",
+            "GIT_CONFIG_VALUE_LABEL",
+            "GIT_TEMPLATE_DIR",
+        ] {
+            assert!(has(name), "the judge inherits {name}");
+        }
+        assert!(
+            removed.contains(&not_utf8),
+            "the judge inherits a name beginning with GIT_CONFIG_KEY_ that is not UTF-8"
+        );
+        for name in deep_diff_forge_core::git::ENV_REMOVED {
+            assert!(has(name), "the judge inherits {name}");
+        }
+        for name in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_KEYS",
+            "HTTPS_PROXY",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+        ] {
+            assert!(!has(name), "the judge is started without {name}");
+        }
     }
 
     /// Release 0.11.1, R1 and R7 (T-11): the answer of a unit judged under two policies. The

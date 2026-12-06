@@ -3,6 +3,7 @@
 // Module index: docs/RECOMMENDATION_INTEGRATION.md#patch-truth
 mod deploy;
 pub mod exit;
+pub mod file;
 pub mod git;
 pub mod process;
 mod release;

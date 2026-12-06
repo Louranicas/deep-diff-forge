@@ -2029,3 +2029,565 @@ fn a_bare_program_word_is_never_resolved_against_the_check_s_directory() {
         "an absolute link to this binary was taken for another program: {stdout}"
     );
 }
+
+/// Lane C2.4 of 0.11.2 (register KI-011), answer (a) of C2.4-Q1: where the hooks' scratch
+/// directory (`deep-diff-forge/scratch` in the user's state directory) would lie inside the
+/// project, a check that reaches its scratch refuses: its reason on stderr with the remedy, exit
+/// 3, nothing on stdout; never "there is no unit to judge", with `--require-pass`, `--json` and
+/// (where the session resolves) `--session` too (a session that does not resolve ends earlier:
+/// `a_check_whose_session_cannot_be_resolved_answers_before_the_scratch`). 0.11.1 made its
+/// scratch under the Git common directory and judged (a CI
+/// agent whose home is the workspace). With no judge nothing is staged, and the check is
+/// UNJUDGED for that reason as before. The control: the same change with the home outside is
+/// judged.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the members in turn: the working tree, the common directory from a linked tree and through a link, the linked tree, then the controls"
+)]
+fn a_check_whose_state_directory_lies_inside_the_project_refuses() {
+    let scratch = Scratch::new("agent-check-scratch-inside");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    let judge_arg = fail.to_str().unwrap();
+    let own = root.join(".git/deep-diff-forge");
+    let refused = |code: i32, stdout: &str, stderr: &str, what: &str| {
+        assert_eq!(code, 3, "{what}: exit {code}: {stdout} {stderr}");
+        assert!(stdout.is_empty(), "{what}: stdout {stdout:?}");
+        assert!(
+            stderr.starts_with("error: the check judged nothing: the hooks' scratch directory ")
+                && stderr.contains("lies inside the project's")
+                && stderr.contains(
+                    "Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it"
+                ),
+            "{what}: the reason on stderr: {stderr}"
+        );
+        assert!(!stderr.contains("no unit to judge"), "{what}: {stderr}");
+    };
+    // HOME = the working tree
+    for args in [
+        vec!["--judge", judge_arg],
+        vec!["--json", "--judge", judge_arg],
+        vec!["--require-pass", "--judge", judge_arg],
+    ] {
+        let (code, stdout, stderr) = check(&root, &root, &args, None);
+        refused(
+            code,
+            &stdout,
+            &stderr,
+            &format!("HOME = the tree, {args:?}"),
+        );
+        assert!(
+            stderr.contains("lies inside the project's working tree"),
+            "{stderr}"
+        );
+    }
+    // from a linked tree, the state directory in the common Git directory (not in that tree, so
+    // its hooks keep a session there), and the same through a link: with `--session` too
+    let linked = scratch.join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    );
+    silence_a_lint(&linked);
+    let in_git = root.join(".git/state");
+    let link = scratch.join("state-link");
+    std::os::unix::fs::symlink(&in_git, &link).unwrap();
+    for (what, state) in [("in .git", &in_git), ("a link into .git", &link)] {
+        let mut start = ddf(&home, &home);
+        start.env("XDG_STATE_HOME", state).args([
+            "agent",
+            "hook",
+            "session-start",
+            "--client",
+            "claude",
+        ]);
+        let (code, _, _) = finish(start, &input("SessionStart", &linked, "s1").to_string());
+        assert_eq!(code, 0, "{what}");
+        for args in [
+            vec!["--judge", judge_arg],
+            vec!["--session", "s1", "--judge", judge_arg],
+            vec!["--session", "s1", "--require-pass", "--judge", judge_arg],
+        ] {
+            let mut command = ddf(&home, &linked);
+            command
+                .env("XDG_STATE_HOME", state)
+                .args(["agent", "check"])
+                .args(&args);
+            let (code, stdout, stderr) = finish(command, "");
+            refused(code, &stdout, &stderr, &format!("{what}, {args:?}"));
+            assert!(
+                stderr.contains("lies inside the project's common Git directory"),
+                "{what}: {stderr}"
+            );
+        }
+    }
+    // from the main tree, the state directory in the linked tree, which a check from the main
+    // tree does not judge: judged as 0.11.1 judged (ruling 0 of the lane, Q1: case (iii)), the
+    // scratch made there
+    let mut command = ddf(&home, &root);
+    command
+        .env("XDG_STATE_HOME", linked.join("state"))
+        .args(["agent", "check", "--json", "--judge", judge_arg]);
+    let (code, stdout, stderr) = finish(command, "");
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "in the linked tree: {stdout}"
+    );
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["units"][0]["outcome"], "fail",
+        "in the linked tree: {doc}"
+    );
+    assert!(linked.join("state/deep-diff-forge/scratch").is_dir());
+    // nothing of a scratch was made in the repository
+    let made: Vec<String> = [
+        own,
+        in_git.join("deep-diff-forge"),
+        root.join(".local/state/deep-diff-forge"),
+    ]
+    .iter()
+    .filter_map(|dir| std::fs::read_dir(dir).ok())
+    .flatten()
+    .filter_map(Result::ok)
+    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+    .filter(|name| name.starts_with("tmp-") || name == "scratch")
+    .collect();
+    assert_eq!(
+        made,
+        Vec::<String>::new(),
+        "a scratch was made in the repository"
+    );
+    // no judge: UNJUDGED for that reason, as before (exit 0, a document)
+    let doc = check_json(&root, &root, &[], None);
+    assert!(
+        doc["unjudged"]
+            .as_str()
+            .is_some_and(|why| why.starts_with("no judge")),
+        "{doc}"
+    );
+    // (control) the home outside the project: judged
+    let doc = check_json(&home, &root, &["--judge", judge_arg], None);
+    assert_eq!(doc["units"][0]["outcome"], "fail", "{doc}");
+}
+
+/// Lane C2.4 of 0.11.2: a state directory that cannot be made is refused with words, as the one
+/// inside the project is (exit 3), and nothing is made in the repository instead; the stand-in
+/// for a full disk, which this test cannot make (the same branch: the directory cannot be
+/// created). Skipped where the process can write a directory of mode 0500 (root).
+#[test]
+fn a_check_whose_scratch_directory_cannot_be_made_refuses() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("agent-check-scratch-unmade");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    let locked = scratch.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::create_dir(locked.join("probe")).is_ok() {
+        eprintln!("SKIPPED: a directory of mode 0500 can be written here (root)");
+        return;
+    }
+    let mut command = ddf(&home, &root);
+    command.env("XDG_STATE_HOME", locked.join("state")).args([
+        "agent",
+        "check",
+        "--judge",
+        fail.to_str().unwrap(),
+    ]);
+    let (code, stdout, stderr) = finish(command, "");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(
+        stderr.starts_with(
+            "error: the check judged nothing: its state directory could not be made: "
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !root.join(".git/deep-diff-forge").exists(),
+        "a scratch was made in the repository instead"
+    );
+}
+
+/// Lane C2.4 of 0.11.2: the scratch directories of every repository's hooks share the hooks'
+/// scratch directory now, so a check of another repository clears what killed hooks left there
+/// while a stop of this one judges: the stop's scratch directory, locked, stays (and lies in the
+/// user's state directory, not in the repository), and the stop's outcome does not change.
+#[test]
+fn a_check_of_another_repository_leaves_a_live_stop_s_scratch() {
+    let scratch = Scratch::new("agent-check-two-repositories");
+    let (home, root) = repository(&scratch);
+    let other = scratch.join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "--quiet"]);
+    std::fs::write(other.join("warden.toml"), "# strict\n").unwrap();
+    git(&other, &["add", "--all"]);
+    git(&other, &["commit", "--quiet", "-m", "base"]);
+    std::fs::write(other.join("o.rs"), "fn o() {}\n").unwrap();
+    let (slow, fast, wait) = (
+        scratch.join("slow-judge"),
+        scratch.join("judge"),
+        scratch.join("wait"),
+    );
+    std::fs::create_dir(&wait).unwrap();
+    judge(&slow, "fail", Some(&wait));
+    judge(&fast, "pass", None);
+    let (code, _, _) = hook(
+        &home,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s1"),
+    );
+    assert_eq!(code, 0);
+    silence_a_lint(&root);
+    let (mut stop, stops) = a_stop_that_waits(&home, &root, &slow, &wait);
+    let base = home.join(".local/state/deep-diff-forge/scratch");
+    assert!(
+        stops.starts_with(std::fs::canonicalize(&base).unwrap()) || stops.starts_with(&base),
+        "the stop's scratch directory {} is not in {}",
+        stops.display(),
+        base.display()
+    );
+    // a directory a killed hook left beside it, unlocked: cleared by the check
+    let left = base.join("tmp-r0123456789abcdef");
+    std::fs::create_dir_all(left.join("work")).unwrap();
+    let doc = check_json(&home, &other, &["--judge", fast.to_str().unwrap()], None);
+    assert_eq!(doc["units"][0]["outcome"], "pass", "{doc}");
+    assert!(
+        stops.is_dir(),
+        "a check of another repository removed the live stop's scratch directory {}",
+        stops.display()
+    );
+    assert!(!left.exists(), "what a killed hook left was not cleared");
+    let out = released(&mut stop, &wait);
+    assert!(
+        out.contains("\"decision\":\"block\""),
+        "the stop's outcome changed: {out}"
+    );
+    assert!(!stops.exists(), "the stop left its scratch directory");
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 4 (Vesper's V-L1, the Claude reviewer's C-L5): the ranker a
+/// policy admits, which `agent check` runs itself for its advice, inherited the whole
+/// environment. It is started as the judge is now: without `GIT_DIR`, `GIT_CONFIG_COUNT` with its
+/// key and value, and the product's `ENV_REMOVED` (here `GIT_NAMESPACE`); with `PATH` and `HOME`.
+#[test]
+fn the_admitted_ranker_is_started_without_the_widening_variables() {
+    let scratch = Scratch::new("agent-check-ranker-environment");
+    let (home, root) = repository(&scratch);
+    let seen = scratch.join("ranker-environment");
+    let (judge_path, dir) = admitting(
+        &scratch,
+        &format!("/usr/bin/env > '{}'\n{NO_LABEL}", seen.display()),
+    );
+    install_with(&home, &judge_path, Some(&dir));
+    let (code, _, _) = hook(
+        &home,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s1"),
+    );
+    assert_eq!(code, 0);
+    silence_a_lint(&root);
+    let other = scratch.join("other");
+    let mut command = ddf(&home, &root);
+    command
+        .env("GIT_DIR", other.join(".git"))
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", other.join("hooks"))
+        .env("GIT_NAMESPACE", "elsewhere")
+        .args(["agent", "check", "--json", "--session", "s1"]);
+    let (_, stdout, _) = finish(command, "");
+    let text = std::fs::read_to_string(&seen)
+        .unwrap_or_else(|e| panic!("(control) the admitted ranker did not run ({e}): {stdout}"));
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    let inherited: Vec<&str> = [
+        "GIT_DIR",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_NAMESPACE",
+    ]
+    .into_iter()
+    .filter(|name| names.contains(name))
+    .collect();
+    assert!(
+        inherited.is_empty(),
+        "the admitted ranker inherited {inherited:?}"
+    );
+    for kept in ["PATH", "HOME"] {
+        assert!(
+            names.contains(&kept),
+            "(control) the ranker was started without {kept}"
+        );
+    }
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 6 (the Claude reviewer's C-L1): `XDG_STATE_HOME=<o>/lnk/../
+/// missing/..` with `<o>/lnk` a link into the working tree passed the check made before anything
+/// is made (read by name it lies outside), and `missing/` and `deep-diff-forge/scratch/` were made
+/// in the working tree before the check after the making refused. A part before a `..` that does
+/// not exist yet is refused before anything is made now: the check exits 3 with words, and the
+/// working tree's listing is unchanged.
+#[test]
+fn a_dot_dot_after_a_link_makes_nothing_in_the_working_tree() {
+    let scratch = Scratch::new("agent-check-dotdot-link");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/kept.rs"), "fn k() {}\n").unwrap();
+    git(&root, &["add", "sub/kept.rs"]);
+    git(&root, &["commit", "--quiet", "-m", "sub"]);
+    let outside = scratch.join("o");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(root.join("sub"), outside.join("lnk")).unwrap();
+    let listing = |root: &Path| {
+        let mut all: Vec<String> = walk_names(root);
+        all.sort();
+        all
+    };
+    let before = listing(&root);
+    let state = format!("{}/lnk/../missing/..", outside.display());
+    let mut command = ddf(&home, &root);
+    command.env("XDG_STATE_HOME", &state).args([
+        "agent",
+        "check",
+        "--judge",
+        fail.to_str().unwrap(),
+    ]);
+    let (code, stdout, stderr) = finish(command, "");
+    assert_eq!(
+        listing(&root),
+        before,
+        "directories were made in the working tree before the refusal"
+    );
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(
+        stderr.contains("names a directory that does not exist yet before a `..`"),
+        "{stderr}"
+    );
+}
+
+/// Every path under `dir`, relative, without what is under `.git`.
+fn walk_names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).unwrap().flatten() {
+            let path = entry.path();
+            let name = path
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if name == ".git" {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 9 (the Claude reviewer's register item 2): an existing
+/// `deep-diff-forge/scratch` was used whatever its mode or owner. One that group or others can
+/// write is refused now with words (exit 3), and nothing is made in it; the same directory made
+/// the user's alone again is used (the control).
+#[test]
+fn a_scratch_directory_others_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("agent-check-scratch-shared");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    let base = home.join(".local/state/deep-diff-forge/scratch");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (code, stdout, stderr) = check(&home, &root, &["--judge", fail.to_str().unwrap()], None);
+    assert_eq!(
+        std::fs::read_dir(&base).unwrap().count(),
+        0,
+        "something was made in a scratch directory others can write"
+    );
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(stderr.contains("is not the user's alone"), "{stderr}");
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let doc = check_json(&home, &root, &["--judge", fail.to_str().unwrap()], None);
+    assert_eq!(doc["units"][0]["outcome"], "fail", "(control) {doc}");
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 10 (Astra's A-M1): with HOME the project's working tree, a
+/// configured judge and a session started there (whose state the hooks refuse: it would lie in
+/// the tree), the three outputs differ. A check that reaches scratch allocation exits 3 with the
+/// refusal on stderr and nothing on stdout; with `--session`, the session cannot be resolved first
+/// and the check emits an UNJUDGED document with no units, exit 0; with `--require-pass` too,
+/// that document and exit 7 with "no unit to judge" on stderr. No judge runs in any of them.
+#[test]
+fn a_check_whose_session_cannot_be_resolved_answers_before_the_scratch() {
+    let scratch = Scratch::new("agent-check-session-before-scratch");
+    let (_, root) = repository(&scratch);
+    let log = scratch.join("judge-runs");
+    let judge_path = scratch.join("judge");
+    std::fs::write(
+        &judge_path,
+        format!("#!/bin/sh\necho run >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&judge_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    install_with(&root, &judge_path, None);
+    silence_a_lint(&root);
+    let (code, _, _) = hook(
+        &root,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "audit"),
+    );
+    assert_eq!(code, 0);
+    // reaches its scratch: exit 3, the refusal on stderr, stdout empty
+    let (code, stdout, stderr) = check(&root, &root, &["--json"], None);
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(
+        stderr.starts_with("error: the check judged nothing: the hooks' scratch directory "),
+        "{stderr}"
+    );
+    // the session cannot be resolved first: an UNJUDGED document with no units, exit 0
+    let (code, stdout, stderr) = check(&root, &root, &["--json", "--session", "audit"], None);
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(doc["units"], json!([]), "{doc}");
+    assert_eq!(doc["stop"]["whole_answer"], json!(false), "{doc}");
+    // with --require-pass: the same document, exit 7, "no unit to judge" on stderr
+    let (code, stdout, stderr) = check(
+        &root,
+        &root,
+        &["--json", "--session", "audit", "--require-pass"],
+        None,
+    );
+    assert_eq!(code, 7, "{stdout} {stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(doc["units"], json!([]), "{doc}");
+    assert!(stderr.contains("there is no unit to judge"), "{stderr}");
+    assert!(!log.exists(), "a judge ran");
+}
+
+/// Lane C2.4 of 0.11.2, ruling 2 row 1 (the Claude reviewer, measured in a user namespace): an
+/// existing scratch directory another account owns (mode 0700) was refused only after the check
+/// wrote its `.gitignore` into it and cleared that account's stale `tmp-r…`. In a user namespace
+/// (`unshare --map-root-user --map-auto`: uid 0 there is this account, uid 1000 there a
+/// subordinate id, another account) the check is refused with the words and the other account's
+/// directory is as it was: its listing and its stale entry. Skipped, with the cause, where the
+/// setup itself cannot be done: no such namespace can be made, or the directory cannot be given to
+/// another account inside it (a runner that restricts unprivileged namespaces). The order holds
+/// on every platform by the unit member
+/// `another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written`.
+#[test]
+fn a_scratch_directory_another_account_owns_is_left_as_it_was() {
+    let scratch = Scratch::new("agent-check-scratch-other-account");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    let base = home.join(".local/state/deep-diff-forge/scratch");
+    std::fs::create_dir_all(base.join("tmp-r0123456789abcdef/work")).unwrap();
+    let out = scratch.join("seen");
+    std::fs::create_dir(&out).unwrap();
+    // in the namespace: the directory given to uid 1000 there (the setup), the check run, what is
+    // there after read, and the directory given back to this account (uid 0 there) for the cleanup
+    let inner = r#"set -u
+B=$1; S=$2; J=$3; O=$4
+if chown -R 1000:1000 "$S" && chmod 0700 "$S"; then
+  "$B" agent check --judge "$J" </dev/null >"$O/stdout" 2>"$O/stderr"; echo $? >"$O/rc"
+  ls -A "$S" >"$O/after"; ls -A "$S/tmp-r0123456789abcdef" >"$O/after-stale"
+  stat -c %u "$S" >"$O/owner"
+else
+  echo setup >"$O/rc"
+fi
+chown -R 0:0 "$S"
+exit 0
+"#;
+    let done = Command::new("unshare")
+        .args(["--map-root-user", "--map-auto", "sh", "-c", inner, "sh"])
+        .arg(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .arg(&base)
+        .arg(&fail)
+        .arg(&out)
+        .current_dir(&root)
+        .envs(ISOLATE)
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+    // The skip is decided by the setup itself, never by a separate probe.
+    let said =
+        |done: &std::process::Output| String::from_utf8_lossy(&done.stderr).trim().to_owned();
+    match &done {
+        Err(e) => {
+            eprintln!("SKIPPED: unshare could not be started: {e}");
+            return;
+        }
+        Ok(done) if !done.status.success() || read("rc").is_empty() => {
+            eprintln!(
+                "SKIPPED: no user namespace with subordinate ids could be made here ({}): {}",
+                done.status,
+                said(done)
+            );
+            return;
+        }
+        Ok(done) if read("rc").trim() == "setup" => {
+            eprintln!(
+                "SKIPPED: the directory could not be given to another account in the user namespace: {}",
+                said(done)
+            );
+            return;
+        }
+        Ok(_) => {}
+    }
+    assert_eq!(
+        read("owner").trim(),
+        "1000",
+        "(control) the directory was not another account's"
+    );
+    assert_eq!(
+        (read("after").trim(), read("after-stale").trim()),
+        ("tmp-r0123456789abcdef", "work"),
+        "the other account's scratch directory was written into or cleared before the refusal"
+    );
+    assert_eq!(read("rc").trim(), "3", "{}", read("stderr"));
+    assert!(read("stdout").is_empty(), "{}", read("stdout"));
+    assert!(
+        read("stderr").contains("is not the user's alone"),
+        "{}",
+        read("stderr")
+    );
+}

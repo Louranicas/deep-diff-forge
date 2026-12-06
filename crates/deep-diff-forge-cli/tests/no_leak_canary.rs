@@ -618,9 +618,10 @@ fn force_times(objects: &Path, when: std::time::SystemTime) {
 /// refreshes the modification times of existing objects in the outside object store. A
 /// checked-out submodule whose `.git` names an outside Git directory puts that directory's `HEAD`
 /// into the judge's patch and into no hook message (register KI-252). Each patch lies in the
-/// stop's scratch directory (`.git/deep-diff-forge/tmp-r…`) while the stop runs and is gone after
-/// a stop that ends normally (measured on 0.11.1 and 0.11.2). This test fails when the limit
-/// stops holding: then L6a, row 6 and this test are changed together.
+/// stop's scratch directory while the stop runs and is gone after a stop that ends normally
+/// (measured on 0.11.1 and 0.11.2): `deep-diff-forge/scratch/tmp-r…` in the user's state
+/// directory since lane C2.4 of 0.11.2, `.git/deep-diff-forge/tmp-r…` before. This test fails
+/// when the limit stops holding: then L6a, row 6 and this test are changed together.
 #[test]
 fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
     let scratch = Scratch::new("h1-l6a");
@@ -687,7 +688,7 @@ fn links_inside_the_git_directory_are_followed_by_the_hooks_as_stated() {
         "the hooks wrote a new object into the outside store"
     );
     assert!(
-        at.starts_with(member.root.join(".git/deep-diff-forge"))
+        at.starts_with(home.join(".local/state/deep-diff-forge/scratch"))
             && at
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with("tmp-r")),

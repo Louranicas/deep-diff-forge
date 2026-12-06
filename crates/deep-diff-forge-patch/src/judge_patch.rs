@@ -203,6 +203,8 @@ fn pair(name: &str, value: impl Into<OsString>) -> (OsString, OsString) {
 struct Store {
     /// The repository's object directory.
     objects: std::path::PathBuf,
+    /// The repository's `info` directory, by name in its common directory.
+    info: std::path::PathBuf,
     /// The repository's `info/exclude`: paths it ignores without a `.gitignore` saying so.
     exclude: std::path::PathBuf,
     /// `sha1` or `sha256`.
@@ -211,9 +213,25 @@ struct Store {
 
 /// The [`Store`] of the repository `inside` runs in.
 fn store(inside: &Runner) -> Result<Store, GitAcquireError> {
+    // `info` by name in the common directory, and `exclude` in it by name: asked for either, Git
+    // answers with the path a link there resolves to, and the read then followed it (lane C2.4 of
+    // 0.11.2: a link at `info/exclude`, measured; ruling 1, the Claude reviewer's C-L2: a link at
+    // `info`, measured); [`empty_repository`] refuses a link at either name.
+    let common = path_answer(
+        inside,
+        "git rev-parse",
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+        &[0],
+    )?;
+    let info = common.join("info");
     Ok(Store {
         objects: git_path(inside, "objects")?,
-        exclude: git_path(inside, "info/exclude")?,
+        exclude: info.join("exclude"),
+        info,
         object_format: line(inside.run(
             "git rev-parse",
             &[OsStr::new("rev-parse"), OsStr::new("--show-object-format")],
@@ -378,7 +396,6 @@ fn empty_repository(
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
 ) -> Result<std::path::PathBuf, GitAcquireError> {
-    use std::io::Read as _;
     let repository = scratch.join("judge.git");
     let outside = Runner {
         options,
@@ -406,27 +423,31 @@ fn empty_repository(
     )
     .map_err(|e| refused(format!("cannot write the alternates file: {e}")))?;
     // What the repository ignores without a `.gitignore` saying so stays ignored. A missing
-    // file is no rule; one that cannot be read, or is over the cap, is refused rather than
-    // dropped, since dropping it would put files in the patch that a commit leaves out.
-    match std::fs::File::open(&from.exclude) {
-        Ok(file) => {
-            let mut rules = Vec::new();
-            file.take(EXCLUDE_CAP + 1)
-                .read_to_end(&mut rules)
-                .map_err(|e| refused(format!("cannot read the repository's info/exclude: {e}")))?;
-            if rules.len() as u64 > EXCLUDE_CAP {
-                return Err(refused("the repository's info/exclude is over 1 MiB"));
-            }
-            std::fs::create_dir_all(repository.join("info"))
-                .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
-                .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+    // file is no rule; one that cannot be read, is not a regular file, or is over the cap, is
+    // refused rather than dropped, since dropping it would put files in the patch that a commit
+    // leaves out. It is read through the door the hooks' other reads use
+    // (`deep_diff_forge_core::file::read_regular`: `lstat` first, no link followed at its name,
+    // no wait on a FIFO, the file opened the one looked at, at most the cap): a FIFO here held a
+    // stop past its time, since no deadline covers this read (lane C2.4 of 0.11.2; measured on
+    // 0.11.1: until a writer came, 70 s in the probe), and a link here was followed.
+    // A link at the `info` directory is refused as a link at `info/exclude` is: the hook does not
+    // follow it (ruling 1 of lane C2.4: an `exclude` outside the repository was applied).
+    if std::fs::symlink_metadata(&from.info).is_ok_and(|found| found.file_type().is_symlink()) {
+        return Err(refused(
+            "the repository's info directory is a symbolic link, which this hook does not follow",
+        ));
+    }
+    let rules = match deep_diff_forge_core::file::read_regular(&from.exclude, EXCLUDE_CAP) {
+        Ok(rules) => rules,
+        Err(deep_diff_forge_core::file::NotRead::OverCap(_)) => {
+            return Err(refused("the repository's info/exclude is over 1 MiB"));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(refused(format!(
-                "cannot read the repository's info/exclude: {error}"
-            )));
-        }
+        Err(why) => return Err(refused(format!("the repository's info/exclude {why}"))),
+    };
+    if let Some(rules) = rules {
+        std::fs::create_dir_all(repository.join("info"))
+            .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
     }
     Ok(repository)
 }

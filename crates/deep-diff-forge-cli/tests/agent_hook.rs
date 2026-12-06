@@ -4022,11 +4022,12 @@ fn the_state_of_a_session_is_in_the_users_state_directory_or_the_hook_says_it_ha
             "PostToolUse",
             "deep-diff-forge: the hook did not run: ",
         ),
-        // (F12.d: a stop judges the tree without the state; here no judge is named)
+        // (F12.d: a stop judged the tree without the state; since lane C2.4 of 0.11.2 its
+        // scratch repository is in the state directory too, and with none it judges nothing)
         (
             "stop",
             "Stop",
-            "deep-diff-forge: this session's state could not be used (state.no_directory): ",
+            "deep-diff-forge: UNJUDGED. The stop hook did not run: ",
         ),
     ] {
         let (code, stdout, _) = hook_in(word, &[], &input(name, &root, "s", false), |command| {
@@ -4928,24 +4929,42 @@ fn doctor_gate_checks_the_state_directory() {
     std::fs::create_dir(root.join(".claude")).unwrap();
     let local = root.join(".claude/settings.local.json");
     std::fs::write(&local, registered.to_string()).unwrap();
+    // (lane C2.4 of 0.11.2: the hooks' scratch directory is in the state directory too, so the
+    // links that make a patch, the chain's probe and the patch, fail with the same words, and
+    // the policy's link, which needs the chain's verdict, is not checked)
+    let scratch_links = [
+        "chain",
+        "policy_protects_itself",
+        "patch",
+        "state_directory",
+    ];
     let (found, doc) = gate(&|command| {
         command.env_remove("HOME");
     });
-    assert_eq!(found, (7, gate_but(&["state_directory"])), "{doc:#}");
-    assert!(
-        detail(&doc, "state_directory").contains("there is no state directory"),
-        "{doc:#}"
-    );
+    assert_eq!(found, (7, gate_but(&scratch_links)), "{doc:#}");
+    for name in ["state_directory", "chain", "patch"] {
+        assert!(
+            detail(&doc, name).contains("there is no state directory"),
+            "{name}: {doc:#}"
+        );
+    }
     // a state directory inside the project's working tree, one that is a link, and one that
     // cannot be written
     let (found, doc) = gate(&|command| {
         command.env("XDG_STATE_HOME", root.join(".state"));
     });
-    assert_eq!(found, (7, gate_but(&["state_directory"])), "{doc:#}");
+    assert_eq!(found, (7, gate_but(&scratch_links)), "{doc:#}");
     assert!(
         detail(&doc, "state_directory").contains("lies inside the project's working tree"),
         "{doc:#}"
     );
+    for name in ["chain", "patch"] {
+        assert!(
+            detail(&doc, name).contains("the hooks' scratch directory")
+                && detail(&doc, name).contains("lies inside the project's working tree"),
+            "{name}: {doc:#}"
+        );
+    }
     assert!(!root.join(".state").exists(), "the gate made the directory");
     let linked = scratch.join("linked-state");
     std::fs::create_dir_all(linked.join("deep-diff-forge")).unwrap();
@@ -5101,14 +5120,16 @@ fn a_state_that_cannot_be_kept_is_said_once_by_advice_and_always_by_a_stop() {
         assert_eq!(run("post-tool", "PostToolUse", "6a", &no_home), "");
     }
     assert_eq!(marks(), 1);
-    // a stop says it every time
+    // a stop says it every time (since lane C2.4 of 0.11.2 a stop with no state directory has
+    // no place for its scratch repository either, so it judges nothing: 0.11.1 judged the
+    // working tree without the state, F12.d)
     for _ in 0..2 {
+        let said = system_message(&run("stop", "Stop", "6a", &no_home));
         assert!(
-            system_message(&run("stop", "Stop", "6a", &no_home)).starts_with(&format!(
-                "{}{}",
-                stateless("state.no_directory"),
-                "no commit was judged: the project's ledger has no baseline"
-            ))
+            said.starts_with(
+                "deep-diff-forge: UNJUDGED. The stop hook did not run: there is no state directory"
+            ),
+            "{said}"
         );
     }
     // another session is told once of its own
@@ -16512,14 +16533,16 @@ fn a_ledger_that_cannot_be_written_changes_no_decision() {
     }
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
 
-    // a ledger directory that cannot be written: the stop cannot make its scratch there and is
-    // unjudged as before; nothing is made
+    // a ledger directory that cannot be written: nothing is made there. (Until lane C2.4 of
+    // 0.11.2 the stop's scratch was made there too, so it could not judge and was UNJUDGED; its
+    // scratch is in the state directory now, and it blocks as the stop beside it does.)
     let own = root.join(".git/deep-diff-forge");
-    std::fs::remove_file(file(&own)).unwrap();
-    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let decision = stop_from(&root, "read-only", &judge);
+    let beside = stop_beside(&root, &judge, "read-only", |own| {
+        std::fs::remove_file(file(own)).unwrap();
+        std::fs::set_permissions(own, std::fs::Permissions::from_mode(0o500)).unwrap();
+    });
     std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(decision.get("decision").is_none(), "{decision}");
+    same_block(beside, "Permission denied");
     assert!(
         !file(&own).exists(),
         "a ledger was made in a directory that cannot be written"
@@ -18603,10 +18626,23 @@ fn hooks_files_shown(log: &Path) -> Vec<String> {
 /// Release 0.11.1, P5d (rows R2, R4; test T1). Where the home directory, which holds the hooks'
 /// state, is another working tree of the session's project, a stop made from that tree gave the
 /// judge the hooks' key, the session's state, its lock file and its tips as the agent's change
-/// (0.11.0 blocked on the key's random bytes, or held, with no change of the agent's). With
-/// the directory's `.gitignore` no patch the judge is given names a file of the hooks; a secret
-/// the agent then writes into that tree is judged and blocks, as anywhere. (Asserted on the
-/// patches' files, not on a real judge's verdict, which depends on the key's bytes.)
+/// (0.11.0 blocked on the key's random bytes, or held, with no change of the agent's); 0.11.1
+/// kept them out with the directory's `.gitignore`. Since lane C2.4 of 0.11.2 (register KI-011)
+/// the hooks' scratch repository is in the state directory too, and must lie outside every
+/// working tree a hook judges (ruling 0 of the lane, case (i)): these stops are made from the
+/// home directory's tree, which a stop judges as the tree it is in, so each judges nothing and
+/// says why with the remedy (UNJUDGED, never a pass, never a block), the judge is not run, and
+/// no patch names a file of the hooks. The start still keeps the session's state there (the
+/// control). Per layout, where the state directory lies (judged tree / Git or common directory /
+/// another tree of the repository / a tree of another repository):
+/// - `HomeMain`: in the main tree, which is the tree the stop is in: (i), refused;
+/// - `HomeLinked`: in the linked tree, which is the tree the stop is in: (i), refused;
+/// - `Dotfiles`: in the dotfiles repository's main tree, of which the project is a linked tree,
+///   and the stop is in it: (i), refused.
+///
+/// From the project's own tree the same layouts are case (iii) and are judged
+/// (`a_state_directory_in_a_tree_the_hook_does_not_judge_is_used`).
+/// **Changed behaviour:** 0.11.1 judged the agent's change in that tree (a secret blocked).
 #[test]
 fn the_hooks_files_in_another_working_tree_of_the_project_are_not_the_agents_change() {
     for case in [
@@ -18623,32 +18659,68 @@ fn the_hooks_files_in_another_working_tree_of_the_project_are_not_the_agents_cha
             sessions().join("key").is_file() && laid.home.join(".git").symlink_metadata().is_ok(),
             "{case:?}: (control) the hooks did not keep their state in the home directory's working tree"
         );
-        let first = hook_of(&laid, "stop", &laid.home, "s", &script);
-        assert_ne!(first["decision"], "block", "{case:?}: {first}");
-        assert_eq!(
-            hooks_files_shown(&log),
-            Vec::<String>::new(),
-            "{case:?}: a judged patch named the hooks' files (no change of the agent's): {:?}",
-            shown(&log)
-        );
-        // the agent's own change in that tree is judged as before
-        secret(&laid.home, "leak.rs");
-        hook_of(&laid, "post-tool", &laid.home, "s", &script);
-        let after = runs(&log);
-        blocked(&hook_of(&laid, "stop", &laid.home, "s", &script));
+        for change in [None, Some("leak.rs")] {
+            if let Some(name) = change {
+                secret(&laid.home, name);
+                hook_of(&laid, "post-tool", &laid.home, "s", &script);
+            }
+            let stop = hook_of(&laid, "stop", &laid.home, "s", &script);
+            let said = stop["systemMessage"].as_str().unwrap_or_default();
+            assert!(
+                stop.get("decision").is_none()
+                    && said.starts_with("deep-diff-forge: UNJUDGED.")
+                    && said.contains("the hooks' scratch directory")
+                    && said.contains("working tree")
+                    && said.contains("If XDG_STATE_HOME is unset, move HOME outside it."),
+                "{case:?} {change:?}: {stop}"
+            );
+            assert_eq!(runs(&log), 0, "{case:?} {change:?}: the judge was run");
+            assert_eq!(
+                hooks_files_shown(&log),
+                Vec::<String>::new(),
+                "{case:?}: a judged patch named the hooks' files: {:?}",
+                shown(&log)
+            );
+        }
+    }
+}
+
+/// Ruling 0 of lane C2.4 (Q1), case (iii): in the layouts of P5d, a session whose hooks all run
+/// from the project's own tree does not judge the home directory's tree, which holds the state:
+/// its scratch is made in the state directory there, a secret in the project blocks as in
+/// 0.11.1, and no patch names a file of the hooks.
+#[test]
+fn a_state_directory_in_a_tree_the_hook_does_not_judge_is_used() {
+    for case in [
+        OtherTree::HomeMain,
+        OtherTree::HomeLinked,
+        OtherTree::Dotfiles,
+    ] {
+        let scratch = Scratch::new(&format!("hook-other-tree-unjudged-{case:?}"));
+        let laid = lay_other_tree(&scratch, case);
+        let (script, log) = reading_judge(&scratch);
+        hook_of(&laid, "session-start", &laid.project, "s", &script);
+        secret(&laid.project, "leak.rs");
+        hook_of(&laid, "post-tool", &laid.project, "s", &script);
+        let stop = hook_of(&laid, "stop", &laid.project, "s", &script);
+        blocked(&stop);
         assert!(
-            runs(&log) > after
+            runs(&log) > 0
                 && shown(&log)
                     .iter()
                     .any(|names| names.split(',').any(|name| name == "leak.rs")),
-            "{case:?}: the secret in the home directory's tree was not judged: {:?}",
+            "{case:?}: the secret in the project was not judged: {:?}",
             shown(&log)
         );
         assert_eq!(
             hooks_files_shown(&log),
             Vec::<String>::new(),
-            "{case:?}: a judged patch named the hooks' files beside the agent's change: {:?}",
+            "{case:?}: a judged patch named the hooks' files: {:?}",
             shown(&log)
+        );
+        assert!(
+            sessions().parent().unwrap().join("scratch").is_dir(),
+            "{case:?}: (control) the scratch directory is not in the home directory's state directory"
         );
     }
 }
@@ -18712,13 +18784,11 @@ fn a_home_repository_does_not_list_the_hooks_files() {
 
 /// Release 0.11.1, P5d (row R5; test T5), the stated limit asserted so that a change of it is
 /// seen: in the layout of T1 (the home directory the main working tree of the project), a file
-/// the agent puts into the hooks' state directory there is ignored as the hooks' files are,
-/// and is not judged while it is not staged (as a file under any `.gitignore` that ignores
-/// itself, a limit SECURITY.md states). Once the repository's index lists it (`git add -f`) it
-/// is in the next commit, and the working tree's patch holds it as the working tree has it
-/// (HR-M-2): staged harmless and then given a secret in the working tree only, a stop blocks.
-/// (A stop also judges the index by itself, HR4-H-1: the staged version here is harmless so
-/// that only the working tree's patch can block.)
+/// the agent put into the hooks' state directory there was ignored as the hooks' files are, and
+/// not judged while it was not staged; once staged it was judged. Since lane C2.4 of 0.11.2 a
+/// stop from that tree judges nothing (the hooks' scratch repository would lie in a working tree
+/// of the project), so neither the unstaged nor the staged file reaches the judge: each stop is
+/// UNJUDGED with the remedy, never a pass.
 #[test]
 fn a_file_put_into_the_hooks_directory_is_judged_once_staged() {
     let scratch = Scratch::new("hook-other-tree-planted");
@@ -18728,32 +18798,33 @@ fn a_file_put_into_the_hooks_directory_is_judged_once_staged() {
     hook_of(&laid, "post-tool", &laid.home, "s", &script);
     let planted = ".local/state/deep-diff-forge/hooks/leak.rs";
     secret(&laid.home, planted);
-    let unstaged = hook_of(&laid, "stop", &laid.home, "s", &script);
-    assert_ne!(
-        unstaged["decision"],
-        "block",
-        "the stated limit changed: an unstaged file in the hooks' directory was judged: {unstaged} {:?}",
-        shown(&log)
+    let unjudged = |stop: &Value, what: &str| {
+        let said = stop["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            stop.get("decision").is_none()
+                && said.starts_with("deep-diff-forge: UNJUDGED.")
+                && said.contains("lies inside the project's working tree the stop is in"),
+            "{what}: {stop}"
+        );
+    };
+    unjudged(
+        &hook_of(&laid, "stop", &laid.home, "s", &script),
+        "unstaged",
     );
     std::fs::write(laid.home.join(planted), "fn harmless() {}\n").unwrap();
     git(&laid.home, &["add", "-f", planted]);
     secret(&laid.home, planted);
-    let staged = hook_of(&laid, "stop", &laid.home, "s", &script);
-    assert!(
-        staged["decision"] == "block"
-            && shown(&log)
-                .iter()
-                .any(|names| names.split(',').any(|name| name == planted)),
-        "a file the index lists in the hooks' directory was not judged as the working tree has it: {staged} {:?}",
-        shown(&log)
-    );
+    unjudged(&hook_of(&laid, "stop", &laid.home, "s", &script), "staged");
+    assert_eq!(runs(&log), 0, "the judge was run");
 }
 
 /// Release 0.11.1, P5d (rows R2, R4; test T6; N109): a state directory in the home directory's
 /// tree as an earlier build leaves it (the key and another session's state and lists, no
 /// `.gitignore`: the tree's `git status` lists them) gets the file at the first state this
-/// build keeps there; a stop from that tree then judges the agent's change and none of the
-/// directory's files, another session's included.
+/// build keeps there. A stop from that tree judged the agent's change and none of the
+/// directory's files; since lane C2.4 of 0.11.2 it judges nothing there (the hooks' scratch
+/// repository would lie in a working tree of the project), so no patch names a file of the
+/// hooks, another session's included, and the judge is not run.
 #[test]
 fn another_sessions_files_in_the_tree_are_not_judged_after_a_kept_state() {
     let scratch = Scratch::new("hook-other-tree-earlier");
@@ -18772,16 +18843,20 @@ fn another_sessions_files_in_the_tree_are_not_judged_after_a_kept_state() {
         "(control) the directory is not as an earlier build leaves it: {listed}"
     );
     hook_of(&laid, "session-start", &laid.project, "s", &script);
+    assert!(
+        sessions().join(".gitignore").is_file(),
+        "(control) the first state kept made no .gitignore"
+    );
     std::fs::write(laid.home.join("note.txt"), "a harmless change\n").unwrap();
     hook_of(&laid, "post-tool", &laid.home, "s", &script);
-    hook_of(&laid, "stop", &laid.home, "s", &script);
+    let stop = hook_of(&laid, "stop", &laid.home, "s", &script);
     assert!(
-        shown(&log)
-            .iter()
-            .any(|names| names.split(',').any(|name| name == "note.txt")),
-        "(control) the agent's change was not judged: {:?}",
-        shown(&log)
+        stop["systemMessage"].as_str().is_some_and(
+            |said| said.contains("lies inside the project's working tree the stop is in")
+        ),
+        "{stop}"
     );
+    assert_eq!(runs(&log), 0, "the judge was run");
     assert_eq!(
         hooks_files_shown(&log),
         Vec::<String>::new(),
@@ -18851,5 +18926,611 @@ fn no_git_call_of_a_hook_reads_the_system_attributes_file() {
     assert!(
         on.is_empty(),
         "a hook's Git call ran without GIT_ATTR_NOSYSTEM=1 (an inherited 0 or none), so it read the system attributes file: {on:?}"
+    );
+}
+
+/// The scratch repositories the `git` stand-in saw made (`git init … judge.git`), each as the
+/// directory that holds `judge.git`.
+fn scratch_repositories(log: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|call| call.contains(" init ") && call.ends_with("judge.git"))
+        .filter_map(|call| call.rsplit(' ').next())
+        .map(|judge| PathBuf::from(judge).parent().unwrap().to_path_buf())
+        .collect()
+}
+
+/// The entries `tmp-…` directly in `dir` (none where it is not there).
+fn scratch_entries(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("tmp-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Lane C2.4 of 0.11.2 (register KI-011): the hooks' scratch repository is made in the hooks'
+/// scratch directory (`deep-diff-forge/scratch` in the user's state directory), outside the
+/// judged working trees, Git directory and common directory, from the main tree and from a
+/// linked tree: no entry `deep-diff-forge/tmp-…` is under the repository's common directory
+/// after a stop, every `judge.git` the stand-in `git` saw made lies in the scratch directory,
+/// and that directory is of mode 0700. (Before, it was `<common>/deep-diff-forge/tmp-r…`, where
+/// a writer of the Git directory could add a filter to its configuration between `git init` and
+/// the staging: measured on 0.11.1, the filter ran in 12 to 20 of 20 tries per hook.)
+#[test]
+fn the_hooks_scratch_repository_is_outside_the_repository() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("hook-scratch-outside");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let linked = scratch.join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let log = scratch.join("git-calls.log");
+    let logging = git_with(
+        &scratch,
+        "logging-git",
+        &format!("printf '%s\\n' \"$*\" >> '{}'", log.display()),
+    );
+    let own = root.join(".git/deep-diff-forge");
+    for (session, tree) in [("main", &root), ("linked", &linked)] {
+        start(tree, session);
+        secret(tree, "k.rs");
+        let _ = stop_with_path(&logging, tree, session, &script);
+        assert_eq!(
+            scratch_entries(&own),
+            Vec::<String>::new(),
+            "{session}: a scratch directory is under the Git common directory"
+        );
+    }
+    let made = scratch_repositories(&log);
+    assert!(
+        made.len() >= 2,
+        "(control) the stand-in saw no scratch repository made from each tree: {made:?}"
+    );
+    let base = sessions().parent().unwrap().join("scratch");
+    for dir in &made {
+        assert!(
+            dir.starts_with(&base) && !dir.starts_with(&own),
+            "a scratch repository was made at {}, not in {}",
+            dir.display(),
+            base.display()
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(&base).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "the scratch directory is not the user's alone"
+    );
+}
+
+/// Lane C2.4 of 0.11.2, the adversary's members (answer (a) of C2.4-Q1): a state directory in
+/// the judged repository's common Git directory, one reached through a link into it, and one
+/// whose `..` leads into it past a directory that does not exist yet, are refused with words by
+/// a stop from a linked tree (whose hooks keep their state there: it is not in that tree), and no
+/// scratch directory is made in the repository instead, nor the directories on the way to one.
+/// A state directory outside it is used (the control).
+#[test]
+fn a_state_directory_inside_the_repository_makes_no_scratch_there() {
+    let scratch = Scratch::new("hook-scratch-inside");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let linked = scratch.join("linked");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let own = root.join(".git/deep-diff-forge");
+    let in_git = root.join(".git/state-here");
+    let pointer = scratch.join("state-link");
+    std::fs::create_dir(root.join(".git/state-there")).unwrap();
+    std::os::unix::fs::symlink(root.join(".git/state-there"), &pointer).unwrap();
+    std::fs::create_dir(scratch.join("out")).unwrap();
+    // `out/missing` does not exist: making it, then `../..`, would land in the repository
+    let dots = scratch.join("out/missing/../../repo/.git/state-dots");
+    for (n, (what, state)) in [
+        ("inside the common Git directory", &in_git),
+        ("a link into it", &pointer),
+        ("a `..` into it", &dots),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = format!("s{n}");
+        let in_state = |command: &mut Command| {
+            command.env("XDG_STATE_HOME", state);
+        };
+        let (code, _, _) = hook_in(
+            "session-start",
+            &[],
+            &input("SessionStart", &linked, &session, false),
+            in_state,
+        );
+        assert_eq!(code, 0, "{what}");
+        std::fs::write(linked.join(format!("c{n}.rs")), "fn c() {}\n").unwrap();
+        let (_, stdout, _) = hook_in(
+            "stop",
+            &["--judge", script.to_str().unwrap()],
+            &input("Stop", &linked, &session, false),
+            in_state,
+        );
+        assert!(
+            stdout.contains("the hooks' scratch directory")
+                && stdout.contains("lies inside the project's common Git directory"),
+            "{what}: a scratch directory inside the repository was not refused with words: {stdout}"
+        );
+        assert_eq!(
+            scratch_entries(&own),
+            Vec::<String>::new(),
+            "{what}: a scratch directory was made under the common directory"
+        );
+        // (the sessions' state is kept there, beside it: that is not the scratch's)
+        assert!(
+            !state.join("deep-diff-forge/scratch").exists(),
+            "{what}: the hooks' scratch directory was made in the repository"
+        );
+    }
+    std::fs::write(linked.join("d.rs"), "fn d() {}\n").unwrap();
+    start(&linked, "outside");
+    secret(&linked, "k.rs");
+    let said = stop_from(&linked, "outside", &script);
+    assert!(
+        !said.to_string().contains("the hooks' scratch directory"),
+        "(control) a state directory outside the repository was refused: {said}"
+    );
+}
+
+/// Lane C2.4 of 0.11.2: what a build before 0.11.2 left under the Git common directory
+/// (`deep-diff-forge/tmp-r…`, unlocked) is cleared by the next stop, as before; a link of that
+/// name is not followed (the directory it points at, outside, keeps what it holds).
+#[test]
+fn a_scratch_left_under_the_common_directory_is_cleared_without_following_a_link() {
+    let scratch = Scratch::new("hook-scratch-legacy");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let own = root.join(".git/deep-diff-forge");
+    let left = own.join("tmp-r0123456789abcdef");
+    std::fs::create_dir_all(left.join("work")).unwrap();
+    let outside = scratch.join("outside");
+    std::fs::create_dir_all(outside.join("work")).unwrap();
+    std::fs::write(outside.join("work/kept"), "kept\n").unwrap();
+    let pointer = own.join("tmp-r1111111111111111");
+    std::os::unix::fs::symlink(&outside, &pointer).unwrap();
+    start(&root, "s");
+    secret(&root, "k.rs");
+    let _ = stop_from(&root, "s", &script);
+    assert!(!left.exists(), "what an earlier build left was not cleared");
+    assert!(
+        pointer.symlink_metadata().is_ok() && outside.join("work/kept").is_file(),
+        "a link of a scratch directory's name was followed"
+    );
+}
+
+/// Lane C2.4 of 0.11.2 (Vesper's missing finding 2, measured on 0.11.1: a FIFO there held a stop
+/// until a writer came, 70 s in the probe, past the 45 s a stop has): what stands at the
+/// repository's `info/exclude` is read only when it is a regular file. A FIFO, a link to a
+/// device and a link to a file outside the repository each make the change not judged, at once
+/// and with words; a plain file is read (the control). Each FIFO has a bounded writer, so a
+/// regression is a slow red, never a hang.
+#[test]
+fn the_repositorys_info_exclude_is_read_only_as_a_regular_file() {
+    let scratch = Scratch::new("hook-exclude-door");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let exclude = root.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    let outside = scratch.join("outside-exclude");
+    std::fs::write(&outside, "*.log\n").unwrap();
+    for (n, what) in ["a FIFO", "a link to a device", "a link to a file outside"]
+        .into_iter()
+        .enumerate()
+    {
+        let _ = std::fs::remove_file(&exclude);
+        // (a session of its own for each: a cause that made a stop UNJUDGED is said once in a
+        // session, and a change of this session, after its start)
+        let session = format!("s{n}");
+        start(&root, &session);
+        std::fs::write(root.join(format!("c{n}.rs")), "fn c() {}\n").unwrap();
+        let mut feeder = None;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match n {
+            0 => {
+                let made = Command::new("mkfifo").arg(&exclude).status().unwrap();
+                assert!(made.success());
+                let (fifo, done) = (exclude.clone(), done.clone());
+                // (bounded: unless the stop returned first, after 30 s it serves every reader of
+                // the FIFO for up to 60 s more, until the stop returns: it opens it for reading
+                // and writing, writes a line, holds it half a second and closes, again and again.
+                // Served once and closed at once, a waiting reader could lose the line, and a
+                // second reader was not served: each held a planted hook for good.)
+                feeder = Some(std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    let finished = || done.load(std::sync::atomic::Ordering::SeqCst);
+                    while started.elapsed() < std::time::Duration::from_secs(30) {
+                        if finished() {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    while !finished() && started.elapsed() < std::time::Duration::from_secs(90) {
+                        if let Ok(mut held) = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&fifo)
+                        {
+                            let _ = held.write_all(b"*.log\n");
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                    }
+                }));
+            }
+            1 => std::os::unix::fs::symlink("/dev/null", &exclude).unwrap(),
+            _ => std::os::unix::fs::symlink(&outside, &exclude).unwrap(),
+        }
+        let began = std::time::Instant::now();
+        let decision = stop_from(&root, &session, &script);
+        let took = began.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(feeder) = feeder {
+            feeder.join().unwrap();
+        }
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "{what}: the stop took {took:?}"
+        );
+        let said = stop_words(&decision);
+        assert!(
+            said.contains("the repository's info/exclude is not a regular file"),
+            "{what}: the repository's info/exclude was read: {said}"
+        );
+    }
+    let _ = std::fs::remove_file(&exclude);
+    std::fs::write(&exclude, "*.log\n").unwrap();
+    start(&root, "plain");
+    std::fs::write(root.join("p.rs"), "fn p() {}\n").unwrap();
+    let decision = stop_from(&root, "plain", &script);
+    let said = if decision.is_null() {
+        String::new()
+    } else {
+        stop_words(&decision).to_owned()
+    };
+    assert!(
+        !said.contains("info/exclude"),
+        "(control) a plain file was refused: {said}"
+    );
+}
+
+/// The names the judge must not inherit (lane C2.4 of 0.11.2, KI-018), as an agent sets them,
+/// and the ones it keeps; every value of a removed name points at another repository, index or
+/// configuration. A model's key is made at run time from a prefix and a repeated letter.
+fn widening_environment(scratch: &Scratch) -> (Vec<(&'static str, String)>, Vec<&'static str>) {
+    let other = scratch.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let at = |name: &str| other.join(name).display().to_string();
+    let set = vec![
+        ("GIT_DIR", at(".git")),
+        ("GIT_WORK_TREE", at("")),
+        ("GIT_INDEX_FILE", at("index")),
+        ("GIT_OBJECT_DIRECTORY", at("objects")),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", at("objects")),
+        ("GIT_COMMON_DIR", at(".git")),
+        ("GIT_SHALLOW_FILE", at("shallow")),
+        ("GIT_CONFIG_COUNT", "1".to_owned()),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath".to_owned()),
+        ("GIT_CONFIG_VALUE_0", at("hooks")),
+        ("GIT_CONFIG_PARAMETERS", "'color.ui'='never'".to_owned()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("MODEL_API_KEY", format!("t-{}", "a".repeat(24))),
+    ];
+    let removed = vec![
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_SHALLOW_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_PARAMETERS",
+    ];
+    (set, removed)
+}
+
+/// The names in an environment file `env` wrote (`NAME=value` lines; a value of several lines
+/// adds lines without `=` at a name's place, which no name of these tests has).
+fn names_in_env(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+        .collect()
+}
+
+/// Lane C2.4 of 0.11.2 (register KI-018, ruling 0): the judge a hook starts inherited the hook's
+/// whole environment, an agent's `GIT_DIR`, `GIT_INDEX_FILE` and `GIT_CONFIG_COUNT` among it
+/// (measured on the base with a stand-in judge). The judge's run (`check`, at a stop and at
+/// `agent check`) and its usage asked for bound mode (`check --help`) are started now without
+/// every name Git itself clears for another repository and the product's own `ENV_REMOVED`, and
+/// with everything else: the proxy, the key, `GIT_CONFIG_GLOBAL`, `PATH` and `HOME` reach it.
+#[test]
+fn the_judge_is_started_without_the_git_variables_that_widen_its_arguments() {
+    let scratch = Scratch::new("hook-judge-environment");
+    let root = repository(&scratch);
+    let seen = scratch.join("seen");
+    std::fs::create_dir(&seen).unwrap();
+    let judge = scratch.join("judge");
+    write_program(
+        &judge,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then /usr/bin/env > '{seen}/help'; echo 'usage: forge-warden check --policy P --patch F --ranker R --json'; exit 0; fi\n/usr/bin/env > '{seen}/check'\nexit 3\n",
+            seen = seen.display()
+        ),
+    );
+    let (set, removed) = widening_environment(&scratch);
+    let shape = |command: &mut Command| {
+        for (name, value) in &set {
+            command.env(name, value);
+        }
+    };
+    hook_in(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s", false),
+        shape,
+    );
+    // a commit of the session (a unit the stop asks the judge about bound mode for) and an
+    // uncommitted change
+    std::fs::write(root.join("c.rs"), "fn c() {}\n").unwrap();
+    git(&root, &["add", "c.rs"]);
+    git(
+        &root,
+        &["commit", "--quiet", "-m", "a commit of the session"],
+    );
+    silence_a_lint(&root);
+    let (code, stdout, _) = hook_in(
+        "stop",
+        &["--judge", judge.to_str().unwrap()],
+        &input("Stop", &root, "s", false),
+        shape,
+    );
+    assert_eq!(code, 0, "{stdout}");
+    let mut checked = vec![
+        ("a stop's run", seen.join("check")),
+        ("its usage", seen.join("help")),
+    ];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
+    command
+        .current_dir(&root)
+        .envs(ISOLATE)
+        .env("HOME", home())
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .args(["agent", "check", "--judge", judge.to_str().unwrap()]);
+    shape(&mut command);
+    std::fs::rename(seen.join("check"), seen.join("stop-check")).unwrap();
+    checked[0].1 = seen.join("stop-check");
+    let out = command.output().unwrap();
+    assert!(out.status.code().is_some(), "agent check ended by a signal");
+    checked.push(("agent check's run", seen.join("check")));
+    for (what, file) in &checked {
+        let names = names_in_env(file);
+        let inherited: Vec<_> = removed
+            .iter()
+            .filter(|name| names.iter().any(|n| n == *name))
+            .collect();
+        assert!(
+            inherited.is_empty(),
+            "{what}: the judge inherited {inherited:?}"
+        );
+        for kept in [
+            "HTTPS_PROXY",
+            "MODEL_API_KEY",
+            "GIT_CONFIG_GLOBAL",
+            "PATH",
+            "HOME",
+        ] {
+            assert!(
+                names.iter().any(|n| n == kept),
+                "{what}: (control) the judge was started without {kept}: {names:?}"
+            );
+        }
+    }
+}
+
+/// A stand-in judge that writes `git status --porcelain --untracked-files=all` of `tree` to
+/// `out` (appending, one block a run) while it runs, and gives no verdict.
+fn status_judge(scratch: &Scratch, tree: &Path, out: &Path) -> PathBuf {
+    let judge = scratch.join("status-judge");
+    write_program(
+        &judge,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nGIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C '{}' status --porcelain --untracked-files=all >> '{}' 2>&1\necho RAN >> '{}'\nexit 3\n",
+            tree.display(),
+            out.display(),
+            out.display()
+        ),
+    );
+    judge
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 1 (the Claude reviewer's C-M1): the hooks' scratch directory
+/// gets the sessions' `.gitignore`, so where the state directory lies in a working tree no hook
+/// of this session judges, that tree's `git status` lists none of the scratch while the judge
+/// runs (before, the agent's change as `change.patch`, the policy and a Git object store were
+/// untracked files of it). A dotfiles home with the project outside it, and the three P5d
+/// layouts with every hook run from the project's tree.
+#[test]
+fn the_scratch_is_no_untracked_file_of_the_tree_it_lies_in() {
+    // a dotfiles home, the project outside it
+    let scratch = Scratch::new("hook-scratch-ignored-dotfiles");
+    let root = repository(&scratch);
+    let home = home();
+    git(&home, &["init", "--quiet"]);
+    std::fs::write(home.join(".bashrc"), "# dotfiles\n").unwrap();
+    git(&home, &["add", ".bashrc"]);
+    git(&home, &["commit", "--quiet", "-m", "dotfiles"]);
+    let seen = scratch.join("seen-status");
+    let judge = status_judge(&scratch, &home, &seen);
+    start(&root, "s");
+    secret(&root, "k.rs");
+    let _ = stop_from(&root, "s", &judge);
+    let listed = std::fs::read_to_string(&seen).unwrap_or_default();
+    assert!(
+        listed.contains("RAN"),
+        "(control) the judge did not run: {listed}"
+    );
+    assert_eq!(
+        listed
+            .lines()
+            .filter(|line| *line != "RAN")
+            .collect::<Vec<_>>(),
+        Vec::<&str>::new(),
+        "the home repository lists the hooks' scratch while the judge runs"
+    );
+    // the three P5d layouts, every hook from the project's tree
+    for case in [
+        OtherTree::HomeMain,
+        OtherTree::HomeLinked,
+        OtherTree::Dotfiles,
+    ] {
+        let scratch = Scratch::new(&format!("hook-scratch-ignored-{case:?}"));
+        let laid = lay_other_tree(&scratch, case);
+        let seen = scratch.join("seen-status");
+        let judge = status_judge(&scratch, &laid.home, &seen);
+        hook_of(&laid, "session-start", &laid.project, "s", &judge);
+        secret(&laid.project, "leak.rs");
+        let _ = hook_of(&laid, "stop", &laid.project, "s", &judge);
+        let listed = std::fs::read_to_string(&seen).unwrap_or_default();
+        assert!(
+            listed.contains("RAN"),
+            "{case:?}: (control) the judge did not run: {listed}"
+        );
+        let scratch_lines: Vec<&str> = listed
+            .lines()
+            .filter(|line| line.contains(".local/state/deep-diff-forge/"))
+            .collect();
+        assert_eq!(
+            scratch_lines,
+            Vec::<&str>::new(),
+            "{case:?}: the home tree lists the hooks' scratch while the judge runs"
+        );
+    }
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 3 (Vesper's V-M2): `GIT_TEMPLATE_DIR` reached the judge, and
+/// a judge's own `git init` copied an outside template. The judge is started without it now: a
+/// stand-in judge that runs a real `git init` beside an outside template holding a canary makes a
+/// repository without the canary; without the variable set, the same (the control that the
+/// judge's `git init` ran).
+#[test]
+fn a_judges_own_git_init_reads_no_template_of_the_agents() {
+    let scratch = Scratch::new("hook-judge-template");
+    let root = repository(&scratch);
+    let template = scratch.join("outside-template");
+    std::fs::create_dir_all(&template).unwrap();
+    std::fs::write(template.join("CANARY"), "an outside template\n").unwrap();
+    let made = scratch.join("made-by-judge");
+    let judge = scratch.join("init-judge");
+    write_program(
+        &judge,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nn=0; while [ -e '{made}'.$n ]; do n=$((n+1)); done\nGIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q '{made}'.$n\nexit 3\n",
+            made = made.display()
+        ),
+    );
+    start(&root, "s");
+    silence_a_lint(&root);
+    let (code, stdout, _) = hook_in(
+        "stop",
+        &["--judge", judge.to_str().unwrap()],
+        &input("Stop", &root, "s", false),
+        |command| {
+            command.env("GIT_TEMPLATE_DIR", &template);
+        },
+    );
+    assert_eq!(code, 0, "{stdout}");
+    let first = PathBuf::from(format!("{}.0", made.display()));
+    assert!(
+        first.join(".git").is_dir(),
+        "(control) the judge's git init made no repository: {stdout}"
+    );
+    assert!(
+        !first.join(".git/CANARY").exists(),
+        "the judge's git init copied the agent's template: GIT_TEMPLATE_DIR reached the judge"
+    );
+}
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 8 (the Claude reviewer's C-L3): the trees a stop checks its
+/// scratch against were read from the common directory's records (`worktrees/`, listed), which
+/// skip what cannot be read and stop at 1,024, while the tree the stop judges is read from its own
+/// `.git` file. Member: the stop made from a linked tree that holds the state directory, with the
+/// common directory's `worktrees` that can be entered and not listed (mode 0300: the stop's tree
+/// is still judged through its own `.git`, and it was missing from the refused set). The stop
+/// refuses with words now and runs no judge; the property: the judge never runs with its scratch
+/// in the tree the stop judges. (Skipped where a mode 0300 directory can be listed: root.)
+#[test]
+fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("hook-scratch-unread-trees");
+    let laid = lay_other_tree(&scratch, OtherTree::HomeLinked);
+    let (script, log) = reading_judge(&scratch);
+    hook_of(&laid, "session-start", &laid.project, "s", &script);
+    let record = laid.project.join(".git/worktrees");
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&record).is_ok() {
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("SKIPPED: a mode 0300 directory can be listed here (root)");
+        return;
+    }
+    secret(&laid.home, "leak.rs");
+    let (code, stdout, stderr) = hook_in(
+        "stop",
+        &["--judge", script.to_str().unwrap()],
+        &input("Stop", &laid.home, "s", false),
+        |c| {
+            c.env("CLAUDE_PROJECT_DIR", &laid.project);
+        },
+    );
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        runs(&log),
+        0,
+        "the judge was run with its scratch in the tree the stop judges: {stdout}"
+    );
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    assert!(
+        stdout.contains("could not all be read")
+            && stdout.contains("lies in the tree this stop is in cannot be told. Make the repository's working-tree list complete and readable, then retry the stop. Nothing was judged"),
+        "{stdout}"
+    );
+    let made = laid.home.join(".local/state/deep-diff-forge/scratch");
+    assert!(
+        std::fs::read_dir(&made).map_or(true, |entries| entries
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with("tmp-"))),
+        "a scratch directory was made in the tree the stop judges"
     );
 }
