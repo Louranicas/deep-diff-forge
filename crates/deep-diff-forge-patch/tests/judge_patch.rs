@@ -2372,3 +2372,47 @@ fn the_regular_file_door_reads_up_to_its_bound() {
     assert_eq!(read_regular(&file, 6).unwrap().unwrap(), b"*.log\n");
     assert!(matches!(read_regular(&file, 5), Err(NotRead::OverCap(5))));
 }
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 7 (the Claude reviewer's C-L2): a link at `.git/info` to a
+/// directory outside the repository was followed, and the outside `exclude` was applied (Git
+/// names the resolved directory when asked for `info`). A link there is refused as a link at
+/// `info/exclude` is; a plain `info` directory is read (the control).
+#[test]
+fn a_link_at_the_info_directory_is_refused() {
+    let scratch = Scratch::new("judge-patch-info-link");
+    let root = scratch.join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&root, &["add", "--all"]);
+    git(&root, &["commit", "--quiet", "-m", "base"]);
+    std::fs::write(root.join("a.rs"), "fn a() { b(); }\n").unwrap();
+    std::fs::write(root.join("local.txt"), "untracked\n").unwrap();
+    let outside = scratch.join("outside-info");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("exclude"), "local.txt\n").unwrap();
+    let info = root.join(".git/info");
+    if info.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(&info).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, &info).unwrap();
+    match judge_patch(&root, "HEAD", &fresh(&scratch, "linked"), &options()) {
+        Err(JudgePatchError::Failed(GitAcquireError::InvalidSelection { detail })) => assert_eq!(
+            detail,
+            "the repository's info directory is a symbolic link, which this hook does not follow"
+        ),
+        Ok(made) => panic!(
+            "a link at .git/info was followed: {}",
+            String::from_utf8_lossy(&made.bytes)
+        ),
+        Err(other) => panic!("{other:?}"),
+    }
+    // (control) a plain info directory with no exclude: the untracked file is in the patch
+    std::fs::remove_file(&info).unwrap();
+    std::fs::create_dir(&info).unwrap();
+    let plain = judge_patch(&root, "HEAD", &fresh(&scratch, "plain"), &options()).unwrap();
+    assert!(
+        String::from_utf8_lossy(&plain.bytes).contains("local.txt"),
+        "(control)"
+    );
+}
