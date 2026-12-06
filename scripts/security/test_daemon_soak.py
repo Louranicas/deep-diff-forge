@@ -161,7 +161,7 @@ class FloodDecisions(unittest.TestCase):
             busy.replace(b'"id":null,', b""),
             busy.replace(b'"id":null', b'"id":9'),
         ):
-            with self.assertRaisesRegex(RuntimeError, "holder 3: daemon.nonesuch was answered with neither"):
+            with self.assertRaisesRegex(RuntimeError, "holder 3: daemon.nonesuch was answered with neither", msg=repr(wrong)):
                 daemon_soak.holder_answer(wrong, 3)
 
 

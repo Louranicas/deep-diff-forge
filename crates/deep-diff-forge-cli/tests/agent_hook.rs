@@ -8447,14 +8447,13 @@ struct Late {
     /// commit: [`JUDGING`] less the time from just before the hook was started (its clock
     /// began after that) to its end (it had decided before that).
     left_at_end: f64,
-    /// The least of its judging the stop can have had left when it came to its commits (from
-    /// the return of the slow call to the start of its first ask): [`JUDGING`] less the time
-    /// from just before the hook was started to the moment this test saw the judge's first run
-    /// at this stop begin (its first line in the log, which the judge writes before anything
-    /// else; the stop had come to its commits and decided to ask before that). `None` when no
-    /// commit was asked about. With [`Late::left_at_commits`] it bounds the time left there
-    /// from both sides (register KI-371, lane GATE-2).
-    left_at_first_ask: Option<f64>,
+    /// The least of its judging the stop can have had left when it came to its commits (the
+    /// return of the slow call): [`JUDGING`] less the time from just before the hook was started
+    /// (its clock began after that) to the moment this test saw the stop's next call of Git
+    /// begin (it began after the slow call had returned). `None` when no call was seen after
+    /// it. With [`Late::left_at_commits`] it bounds the time left at that moment from both sides
+    /// (register KI-371, lane GATE-2).
+    least_at_commits: Option<f64>,
 }
 
 /// One stop that comes to its commits `late` seconds after its first call of Git, because
@@ -8500,8 +8499,14 @@ fn late_stop(root: &Path, scratch: &Scratch, judge: &Path, log: &Path, late: f64
             .filter_map(|entry| entry.ok()?.metadata().ok()?.modified().ok())
             .min()
     };
+    // The waker also watches, every millisecond from the moment it wakes the slow call, for the
+    // slow call's `woke` (written as it returns) and then for the next call of Git to begin:
+    // the stop makes its calls one after another (`run_reading` waits for each), so that call
+    // begins after the listing has returned, and the moment it is seen is no earlier than that.
+    let stop_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let waker = {
-        let (calls, wake) = (calls.clone(), wake.clone());
+        let (calls, wake, returned) = (calls.clone(), wake.clone(), returned.clone());
+        let stop_ended = std::sync::Arc::clone(&stop_ended);
         std::thread::spawn(move || {
             let give_up = Instant::now() + Duration::from_secs(60);
             let first = loop {
@@ -8520,38 +8525,34 @@ fn late_stop(root: &Path, scratch: &Scratch, judge: &Path, log: &Path, late: f64
                 std::thread::sleep(wait.min(Duration::from_secs(60)));
             }
             std::fs::write(&wake, "").unwrap();
-            first
-        })
-    };
-    let before = judged_lines();
-    let shown_before = shown(log).len();
-    // When the judge's first run at this stop began: its first line, `ARGS … --patch …`, watched
-    // for (every 2 ms) until the stop has ended. A moment no earlier than that run's start.
-    let (asked_before, stop_ended) = (
-        judge_runs(log),
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    );
-    let asker = {
-        let (log, stop_ended) = (log.to_path_buf(), std::sync::Arc::clone(&stop_ended));
-        std::thread::spawn(move || {
-            loop {
-                if judge_runs(&log) > asked_before {
+            let count = |dir: &Path| std::fs::read_dir(dir).map_or(0, Iterator::count);
+            let mut calls_at_return = None;
+            let next = loop {
+                if calls_at_return.is_none() && returned.exists() {
+                    calls_at_return = Some(count(&calls));
+                }
+                if let Some(then) = calls_at_return
+                    && count(&calls) > then
+                {
                     break Some(Instant::now());
                 }
                 if stop_ended.load(std::sync::atomic::Ordering::SeqCst) {
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(2));
-            }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            (first, next)
         })
     };
+    let before = judged_lines();
+    let shown_before = shown(log).len();
     let started = SystemTime::now();
     let started_here = Instant::now();
     let decision = stop_with_path(&slow, root, "s", judge);
     let ended = SystemTime::now();
     stop_ended.store(true, std::sync::atomic::Ordering::SeqCst);
-    let first_ask = asker.join().unwrap();
-    let first = waker.join().unwrap().expect("the stop made no call of Git");
+    let (first, next_call) = waker.join().unwrap();
+    let first = first.expect("the stop made no call of Git");
     assert!(!flag.exists(), "the stand-in Git was not used");
     let woken = std::fs::metadata(&returned).unwrap().modified().unwrap();
     let seconds = |from: SystemTime, to: SystemTime| {
@@ -8565,18 +8566,9 @@ fn late_stop(root: &Path, scratch: &Scratch, judge: &Path, log: &Path, late: f64
         after: judged_lines(),
         left_at_commits: JUDGING - seconds(first, woken),
         left_at_end: JUDGING - seconds(started, ended),
-        left_at_first_ask: first_ask.map(|asked| JUDGING - (asked - started_here).as_secs_f64()),
+        least_at_commits: next_call
+            .map(|seen| JUDGING - seen.saturating_duration_since(started_here).as_secs_f64()),
     }
-}
-
-/// How many runs of the judge for a patch its log `log` records (each run's first line is
-/// `ARGS` and its arguments; a run for a patch has `--patch` among them).
-fn judge_runs(log: &Path) -> usize {
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| line.starts_with("ARGS ") && line.contains(" --patch "))
-        .count()
 }
 
 /// Of the two commits that take turns (`a` and `b` of [`three_commits_with_no_verdict`]),
@@ -8744,22 +8736,33 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         break;
     }
     // Over seven seconds left: the commit whose turn it is, then `c`. Only an attempt that asks
-    // about both commits, and whose remaining judging time when it came to its commits is
-    // measured from both sides, counts: its lower bound (`left_at_first_ask`, the least it can
-    // have had at the start of its first ask) greater than 7.00 s, and its upper bound
-    // (`left_at_commits`, the most it can have had at the return of the slow call) at most
-    // 7.55 s. Every stop is held to what the test asserts of any stop: the first asked is the
-    // one whose turn it is, the second `c`, what is written is what was asked, and fewer than
-    // both is right only for a stop that ended with under three seconds of its judging left. A
-    // stop outside the window, or one the machine took the time of, is made again; when none of
-    // five came to its commits inside the window and asked about both, the case was not
-    // exercised and the test fails. (Lane GATE of 0.11.2 had made each stop come to its commits
-    // earlier than the one before, and a stop with ten seconds could then stand in for this
-    // case: Astra's GATE-A-M3. Its closing credited an attempt by the upper bound alone, which a
-    // stop with 6.75 s left could meet: her confirming read, row 6; register KI-371.)
+    // about both commits, and whose remaining judging time when it came to its commits (the
+    // return of the slow call) is measured from both sides, counts: its lower bound
+    // (`least_at_commits`) greater than 7.00 s and its upper bound (`left_at_commits`) at most
+    // 7.55 s. (Measured alone, lane GATE-2: the two bounds 2 to 24 ms apart; the stop's own
+    // steps after that moment took 1.4 to 2.4 s before its first ask began, which part of them
+    // is not measured.) Every stop is held to what the test asserts of any stop: the first
+    // asked is the one whose turn it is, the second `c`, what is written is what was asked, and
+    // fewer than both is right only for a stop that ended with under three seconds of its
+    // judging left. A stop outside the window, or one the machine took the time of, is made
+    // again, while `c` can still be asked about beside the commit whose turn it is: once `c`
+    // has had five attempts (`ATTEMPTS` in hook_run.rs) it is asked about in turn, one such
+    // commit a stop, and no stop asks about both. When no attempt came to its commits inside the
+    // window and asked about both, the case was not exercised and the test fails. (Lane GATE of
+    // 0.11.2 had made each stop come to its commits earlier than the one before, and a stop with
+    // ten seconds could then stand in for this case: Astra's GATE-A-M3. Its closing credited an
+    // attempt by the upper bound alone, which a stop with 6.75 s left could meet: her confirming
+    // read, row 6; register KI-371.)
     let window = (7.0, JUDGING - 33.5 + 0.05);
+    let attempts_of_c = |written: &std::collections::BTreeMap<String, String>| -> u32 {
+        let line = &written[&commits[2].0];
+        line.strip_prefix('n')
+            .and_then(|rest| rest.split_once('@'))
+            .and_then(|(attempts, _)| attempts.parse().ok())
+            .unwrap_or_else(|| panic!("{line}"))
+    };
     let mut outside = Vec::new();
-    loop {
+    while attempts_of_c(&judged_lines()) < 5 {
         let late = late_stop(&root, &scratch, &script, &log, 33.5);
         let decision = &late.decision;
         written_is_what_was_asked(
@@ -8786,35 +8789,31 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
                 late.left_at_end
             );
         }
-        let inside = late
-            .left_at_first_ask
-            .is_some_and(|least| window.0 < least && late.left_at_commits <= window.1);
-        if inside && late.submitted.len() >= 2 {
-            println!(
-                "MEASURE the credited attempt: at least {:.2} and at most {:.2} s left at its commits",
-                late.left_at_first_ask.unwrap_or_default(),
-                late.left_at_commits
-            );
-            break;
-        }
-        outside.push(format!(
-            "at least {} and at most {:.2} s left at its commits, at least {:.2} s at its end, asked {:?}",
-            late.left_at_first_ask
-                .map_or_else(|| "(no ask)".to_owned(), |least| format!("{least:.2}")),
+        let seen = format!(
+            "at least {} and at most {:.3} s left at its commits, at least {:.2} s at its end, asked {:?}",
+            late.least_at_commits.map_or_else(
+                || "(no call seen after them)".to_owned(),
+                |least| format!("{least:.3}")
+            ),
             late.left_at_commits,
             late.left_at_end,
             late.submitted
-        ));
-        assert!(
-            outside.len() < 5,
-            "the seven-second case was not exercised: none of five attempts asked about both commits with its remaining judging time at its commits measured greater than {:.2} s (lower bound) and at most {:.2} s (upper bound): {outside:?}",
-            window.0,
-            window.1
         );
+        let inside = late
+            .least_at_commits
+            .is_some_and(|least| window.0 < least && late.left_at_commits <= window.1);
+        if inside && late.submitted.len() >= 2 {
+            println!(
+                "MEASURE the credited attempt, after {} outside the window: {seen}; outside: {outside:?}; stops of the first half made again for lack of time: {again}",
+                outside.len()
+            );
+            return;
+        }
+        outside.push(seen);
     }
-    println!(
-        "stops made again for lack of time: {again}; stops of the seven-second case made again: {} {outside:?}",
-        outside.len()
+    panic!(
+        "the seven-second case was not exercised: no attempt asked about both commits with its remaining judging time at its commits measured greater than {:.2} s (lower bound) and at most {:.2} s (upper bound), before `c` had five attempts: {outside:?}",
+        window.0, window.1
     );
 }
 
