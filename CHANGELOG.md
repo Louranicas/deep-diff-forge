@@ -1212,6 +1212,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   old pin named the tag object of an earlier `v2` (2.0.20), not a commit; the cargo-deny the
   action runs moves from 0.19.8 to 0.20.2, the version the same jobs already install for the
   fuzz harness.
+- **CodeQL action 4.39.4 to 4.39.5** (pull request 145, its CodeQL lines only), pinned by the
+  release's commit. Not taken from that pull request: `cargo-deny-action` v2.1.5, which runs
+  cargo-deny 0.22.2 while the jobs' own install and the local gate run 0.20.2 (it stays at
+  v2.1.1), and its `action-gh-release` line, the same 3.0.4 commit under a 3.0.3 comment.
+- **`ra-ap-rustc_lexer` 0.185.0 to 0.186.0**, the oracle of the fuzz target `rust_code_view`
+  and a dependency of the fuzz crate only (Dependabot pull request 144): its source is
+  unchanged but for the rust-lang/rust commit it is published from and its `unicode-ident`
+  floor (1.0.22 to 1.0.27, the version the fuzz lock already holds). The two lexer versions
+  gave the same token streams on 532 inputs from the base commit `222272ea`, covering its
+  tracked Rust files, patches and seeds for the three Rust fuzz targets, with large files split
+  into pieces. They also agreed on identifier start, identifier continuation, and whether the
+  first token consumed a following ASCII `a`, for every non-ASCII Unicode scalar. The
+  `rust_code_view` target passed the same 532 inputs with each version.
 ### Fixed (lane LEARN: the learning store keeps its own budget; its errors are shown safely)
 
 - **`learn record` no longer writes the record that makes the store unreadable** (register
