@@ -17623,7 +17623,8 @@ fn a_new_key_says_and_blocks_again_and_never_less() {
     silence_a_lint(&root);
     let advice = || hook("post-tool", &[], &input("PostToolUse", &root, "s", false)).1;
     let replace_key = |byte: u8| std::fs::write(sessions().join("key"), [byte; 32]).unwrap();
-    assert!(advice().contains("check_suppressed"));
+    let said = advice();
+    assert!(said.contains("check_suppressed"), "{said}");
     assert_eq!(advice(), "");
     blocked(&stop_as(&root, "s", &script, false));
     assert!(
@@ -17631,9 +17632,10 @@ fn a_new_key_says_and_blocks_again_and_never_less() {
     );
     replace_key(1);
     // the finding is said once more, and then not
+    let said = advice();
     assert!(
-        advice().contains("check_suppressed"),
-        "a new key forgot nothing"
+        said.contains("check_suppressed"),
+        "a new key forgot nothing: {said}"
     );
     assert_eq!(advice(), "");
     // the failure blocks once more, and then stands
