@@ -425,17 +425,23 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR`); every name beginning with either prefix `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_`;
   `GIT_TEMPLATE_DIR`; and the variables this product removes from its own Git calls
   (`GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS`, `GIT_LITERAL_PATHSPECS`,
-  `GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE` beside the ones named).
+  `GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE`, `GIT_REFERENCE_BACKEND`, `GIT_QUARANTINE_PATH` beside
+  the ones named).
   Every other variable is left in the judge command's environment if that command is reached. Those
-  variables also reach the hook's earlier Git calls: measured on an ordinary existing repository,
-  `GIT_REFERENCE_BACKEND=reftable` made the hook report that `HEAD` names no commit and
-  `GIT_QUARANTINE_PATH` made preparation of its scratch repository fail, so no judge started;
-  `GIT_CEILING_DIRECTORIES` reached the judge and only narrowed its Git discovery. An operator who
-  runs the hooks from an environment an agent can set trusts these variables as `PATH` is trusted.
-  When a judge starts, its own Git with `GIT_REFERENCE_BACKEND` chooses the ref format of a
-  repository it makes, and `GIT_QUARANTINE_PATH` makes its ref updates fail; neither measured member
-  read elsewhere. Measured on thirteen commit shapes (a text change, a rename, a mode change, a
-  deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
+  variables also reach the hook's earlier Git calls: measured on an ordinary existing repository (lane
+  ENV-2 of 0.11.2), `GIT_CONFIG_COUNT=1` with no `GIT_CONFIG_KEY_0`, a malformed
+  `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, and `GIT_ALLOC_LIMIT=1`
+  each made a Git call of the hook fail, so no judge started; `GIT_TRACE` or `GIT_TRACE2_EVENT` naming a
+  file made the hook's Git write its arguments and the paths of its scratch repositories into that file;
+  `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. An operator who runs the hooks
+  from an environment an agent can set trusts these variables as `PATH` is trusted (register KI-365: the
+  hooks' Git started from a named environment is the open repair). `GIT_CONFIG`, `GIT_REFERENCE_BACKEND`
+  and `GIT_QUARANTINE_PATH` reach neither the hook's Git nor the judge: since lane ENV-2 they are among
+  the variables the product removes from its own Git calls (before, `GIT_REFERENCE_BACKEND=reftable`
+  made the hook report that `HEAD` names no commit and `GIT_QUARANTINE_PATH` made preparation of its
+  scratch repository fail on the measured stop and `agent check`). Measured on thirteen commit
+  shapes (a text change, a rename, a mode change,
+  a deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
   path with a space, a path that is not UTF-8, a symlink, CRLF, a 3.6 MiB file): the hook's
   patch is byte-equal to forge-warden's `scripts/make_patch.sh` for each, and forge-warden at
   `005a1959` and `db4c580e` accepts each in bound mode. Measured cost (forge-warden `005a1959`,
