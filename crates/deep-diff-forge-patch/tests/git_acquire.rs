@@ -3028,7 +3028,6 @@ fn the_submodule_look_lists_nothing_through_a_link() {
     let root = std::fs::canonicalize(top.join("root")).unwrap();
     let within = |dir: &Path| dir.starts_with(&root);
     let looked = look_at_submodules(&dirs, &options(false), &within);
-    assert!(matches!(looked, Ok(Ok(()))), "{looked:?}");
     let after_look = accessed();
     // (control) a listing of the directory moves its access time
     set_back();
@@ -3042,4 +3041,5 @@ fn the_submodule_look_lists_nothing_through_a_link() {
         after_look, back,
         "the look listed the directory through the link"
     );
+    assert!(matches!(looked, Ok(Ok(()))), "{looked:?}");
 }
