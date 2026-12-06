@@ -496,6 +496,22 @@ class Bounds(unittest.TestCase):
             ddf.MAX_REQUEST_BYTES = original
 
 
+    def test_the_install_lines_name_this_version(self):
+        # Register KI-117: the install lines named old tags (@v0.11.0, @v0.8.3). Every Git install
+        # line, in the README, the package metadata and the reference, names this client's own
+        # version, which cli/tests/python_sdk.rs holds equal to the workspace's; so do the README's
+        # other mentions of the version.
+        import re
+        for relative in ("sdk/python/README.md", "sdk/python/pyproject.toml", "docs/reference/mcp-sdk-daemon.md"):
+            text = (REPO / relative).read_text(encoding="utf-8")
+            tags = re.findall(r"deep-diff-forge@v([0-9][0-9A-Za-z.\-]*)#subdirectory=sdk/python", text)
+            with self.subTest(file=relative):
+                self.assertTrue(tags, "no Git install line")
+                self.assertEqual(set(tags), {ddf.__version__})
+        readme = " ".join((REPO / "sdk" / "python" / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn(f"version `{ddf.__version__}`)", readme)
+        self.assertIn(f"# e.g. {ddf.__version__} 3", readme)
+
     def test_the_cap_is_the_one_line_cap_of_the_daemon_reference(self):
         reference = " ".join((REPO / "docs" / "reference" / "mcp-sdk-daemon.md").read_text(encoding="utf-8").split())
         self.assertIn(f"at most 80 MiB ({ddf.MAX_REQUEST_BYTES:,} bytes, `MAX_REQUEST_BYTES`) counting its newline", reference)

@@ -65,12 +65,18 @@ checks every answer's version, id and error shape. `Client::diagnostics(patch, g
 max_bytes)` fetches the diagnostics document from a daemon of engine protocol 3 page by page,
 rebuilds its bytes and checks them against `document_sha256`; a daemon of protocol 2 or older is
 `Error::ProtocolTooOld { daemon, needed: 3, method: "diff.diagnostics" }`, pages that carry a
-member this SDK does not know are `Error::UnknownMembers` (upgrade the SDK), and pages that break
+member this SDK does not know are `Error::UnknownMembers` (upgrade the SDK: the [stability rule](diagnostics.md#stability) says
+that an added member of `diagnostics.v0` needs an SDK that knows it for this paged, checked call,
+while `Diagnostics::from_json` ignores it), and pages that break
 the paging contract are `Error::Document` ([In MCP and the SDKs](diagnostics.md#in-mcp-and-the-sdks)).
 Any other daemon error is `Error::Rpc` with the daemon's message as it came: for a patch that does
 not parse, the daemon's words without the patch's text.
 
-- **Exit codes:** errors map to the CLI's exit codes (`Error::exit_code`).
+- **Exit codes:** `Error::exit_code` maps an error to the CLI's exit codes by meaning: `Parse` and a
+  daemon's error 4 are 4, `Refused` and error 7 are 7, error 3 is 3; every other daemon error (-32700,
+  -32600, -32601, -32602, 1, 2, 8 and any other code), a transport failure, `ProtocolTooOld`,
+  `UnknownMembers` and `Document` are 6 (the daemon failed). A daemon's -32602 (invalid params) is 6,
+  where the CLI refuses an argument it does not understand with 2.
 - **Ownership:** the SDK owns `Guards`, `Review` (opaque), `Error` (`#[non_exhaustive]`) and the diagnostics model (`Diagnostics` and its parts, each `#[non_exhaustive]`). `ReviewFile`, `InputSeal` and `RankedFile` are model types and change only with the schema version.
 - **Stability:** `tests/api.rs` pins every public function's signature, the payload of every `Error` variant and the type of every public field of the diagnostics model, so changing one fails to compile there and is a deliberate breaking change; the re-exported `ReviewFile`, `InputSeal` and `RankedFile` change only with the review schema's version and are not pinned there.
 

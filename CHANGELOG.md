@@ -1298,6 +1298,16 @@ through as the server sends them.
   `tests/api.rs`, which said "the compiler checks every line" while it pinned function signatures
   only, now also pins the payload of every `Error` variant and the type of every public field of
   the diagnostics model, and says what it does not pin.
+- **What the reference says of the clients is what they do** (register KI-060, KI-061, KI-117).
+  "Errors map to the CLI's exit codes" now says how: `Error::exit_code` keeps a daemon's errors 3,
+  4 and 7 and gives 6 for every other daemon error, -32602 (invalid params) included, where the
+  CLI refuses an argument it does not understand with 2 (measured over both clients against this
+  release's daemon; a test pins every code). The Rust reference points `UnknownMembers` to the
+  stability rule of `diagnostics.v0`, which already said that an added member needs an SDK that
+  knows it for the paged, checked call; nothing the clients accept changed. The Git install lines
+  of the Python client (its README, `pyproject.toml`, the reference) and the README's version are
+  held by a test to the client's own version, which the workspace's version holds, so a release
+  cannot name an older tag.
 
 ## [0.11.1] - 2026-11-30
 

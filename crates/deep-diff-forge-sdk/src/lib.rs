@@ -158,7 +158,10 @@ impl std::error::Error for Error {}
 impl Error {
     /// The CLI exit code (engine family) this error corresponds to. A daemon's domain errors keep
     /// their meaning: error 3 is an I/O or encoding failure, error 4 invalid input and error 7 a
-    /// refused contract, as on the CLI (council sdc1).
+    /// refused contract, as on the CLI (council sdc1). Every other daemon error (-32700, -32600,
+    /// -32601, -32602, 1, 2, 8 or any other code), a transport failure and the paging errors are 6,
+    /// the daemon failed: a daemon's -32602 (invalid params) is 6, where the CLI refuses an
+    /// argument it does not understand with 2 (register KI-060).
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self {
@@ -452,6 +455,16 @@ mod tests {
             6
         );
         assert_eq!(Error::Transport("t".into()).exit_code(), 6);
+        // Register KI-060: every daemon error but 3, 4 and 7 is 6, as the reference states.
+        for code in [
+            -32700, -32600, -32601, -32602, -32000, 0, 1, 2, 5, 6, 8, 101,
+        ] {
+            let error = Error::Rpc {
+                code,
+                message: "m".into(),
+            };
+            assert_eq!(error.exit_code(), 6, "daemon error {code}");
+        }
         assert_eq!(Error::Refused("0 files").to_string(), "refused: 0 files");
         assert_eq!(
             Error::Parse("p".into()).to_string(),
