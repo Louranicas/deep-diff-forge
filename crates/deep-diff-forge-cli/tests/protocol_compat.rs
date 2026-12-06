@@ -8,8 +8,11 @@
 //!
 //! Provenance: the head line names the binary by its SHA-256 ([`PUBLISHED`]), which is the
 //! recorder's claim; the file's own SHA-256 is pinned ([`TRANSCRIPT_SHA256`]), so an edited row
-//! fails here, and `scripts/record_protocol_transcript.sh --check BINARY` records the requests
-//! twice with that binary to show the rows are its answers. What the replay reaches (and so what
+//! fails here. `scripts/record_protocol_transcript.sh --check BINARY` records the requests twice
+//! with that binary and fails unless the two recordings agree outside the run-dependent values; it
+//! does not compare them with this file, so that the rows are the published binary's answers
+//! remains the recorder's claim (the pin holds only that they have not changed since). What the
+//! replay reaches (and so what
 //! `docs/reference/mcp-sdk-daemon.md` may say it holds) is measured by
 //! `the_reference_says_what_the_replay_reaches`.
 #![expect(
@@ -515,17 +518,19 @@ fn this_tree_serves_the_two_requests_a_protocol_2_daemon_refused() {
 
 /// Register KI-271: the replay holds every protocol-2 method's params, results, codes and messages
 /// only where its requests reach, and the reference says where that is. Measured here from the
-/// transcript: the methods with a result row (`review.change` has none: it is reached only up to
-/// its refusal without `--allow-repo` and its missing `repo`), the error codes answered, and the
-/// longest request; the sentence of `docs/reference/mcp-sdk-daemon.md` that names them must be the
+/// transcript: the methods with a result row (`review.change` has none: its rows are its missing
+/// `repo` and its refusal without `--allow-repo`, both required), the error codes answered, and the
+/// longest request and answer; the sentence of `docs/reference/mcp-sdk-daemon.md` that names them must be the
 /// one these figures give.
 #[test]
 fn the_reference_says_what_the_replay_reaches() {
     let records = transcript();
     let (mut codes, mut change, mut longest) = (std::collections::BTreeSet::new(), Vec::new(), 0);
+    let mut longest_answer = 0;
     let mut answered = std::collections::BTreeSet::new();
     for record in &records {
         longest = longest.max(record.request.len());
+        longest_answer = longest_answer.max(record.response.len());
         let answer: Value = serde_json::from_str(&record.response).unwrap();
         if let Some(code) = answer["error"]["code"].as_i64() {
             codes.insert(code);
@@ -537,15 +542,19 @@ fn the_reference_says_what_the_replay_reaches() {
             change.push(answer["error"]["message"].as_str().map(str::to_owned));
         }
     }
-    assert!(
-        change.iter().all(|m| matches!(
-            m.as_deref(),
-            Some(
-                "this server reads no repositories; start it with --allow-repo <path>"
-                    | "missing string param 'repo'"
-            )
-        )),
-        "{change:?}"
+    // Both refusals are reached, and nothing else of `review.change` (review round 1: an `all`
+    // did not require both).
+    let change: std::collections::BTreeSet<Option<String>> = change.into_iter().collect();
+    assert_eq!(
+        change,
+        [
+            "missing string param 'repo'",
+            "this server reads no repositories; start it with --allow-repo <path>"
+        ]
+        .into_iter()
+        .map(|m| Some(m.to_owned()))
+        .collect(),
+        "the review.change rows"
     );
     let protocol_2: std::collections::BTreeSet<String> = deep_diff_forge_daemon::METHODS
         .iter()
@@ -560,10 +569,25 @@ fn the_reference_says_what_the_replay_reaches() {
         );
     }
     let codes: Vec<String> = codes.iter().map(i64::to_string).collect();
+    // The line cap is 80 MiB: an answer of a few KiB is not near it.
+    assert!(longest_answer < 1 << 20, "{longest_answer}");
+    let thousands = |n: usize| {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    };
     let sentence = format!(
-        "the replay reaches the {} requests a published 0.10.0 binary answered: the results of every protocol-2 method but `review.change`, which it reaches only up to its refusal without `--allow-repo` and its missing `repo`; errors {}; and no request longer than {longest} bytes. It does not reach a `review.change` result or parameter check, errors 3, 6, 8 or -32000, or a request or answer near the line cap.",
+        "the replay reaches the {} requests a published 0.10.0 binary answered: the results of every protocol-2 method but `review.change`; errors {}; no request longer than {} bytes; and no answer longer than {} bytes. The replay checks the missing repo parameter and the refusal without --allow-repo. It reaches no successful review.change result or validation of its other parameters. It does not reach errors 3, 6, 8 or -32000, or a request or answer near the line cap.",
         records.len(),
-        codes.join(", ")
+        codes.join(", "),
+        thousands(longest),
+        thousands(longest_answer)
     );
     let reference = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),

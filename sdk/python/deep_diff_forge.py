@@ -403,11 +403,12 @@ class StdioClient(_Client):
     a large request. An answer that arrives before the whole request is taken is returned, and the
     child, now out of step with the stream, is killed, also when it broke the pipe. A child that
     writes more than one line for one request, or a line between two calls, is out of step too:
-    that call raises ``TransportError`` and the child is killed (a stray line that arrives after the
-    next request was sent is still read as that request's answer if its id is the request's or it
-    is an error with id null). A program that cannot be started raises ``TransportError`` from the
-    constructor. Once the client is closed or its child killed, both pipes are closed and every
-    call raises ``TransportError``."""
+    that call raises ``TransportError`` and the child is killed (a stray line that arrives once the
+    next call has begun, while its request is written or after, is still read as that call's answer
+    if its id is the request's or it is an error with id null (if it arrives before the whole
+    request is taken, the child is then killed)). A program that cannot be started raises
+    ``TransportError`` from the constructor. Once the client is closed or its child killed, both
+    pipes are closed and every call raises ``TransportError``."""
 
     def __init__(self, command=("deep-diff-forge", "rpc"), timeout=30.0):
         super().__init__()

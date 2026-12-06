@@ -1,10 +1,11 @@
-//! The SDK's public surface, pinned at compile time: every public function's signature, the
-//! payload of every `Error` variant (each built here with its typed payload) and the type of every
-//! public field of the diagnostics model (each read in `diagnostics_model_fields`). Changing any of
-//! them fails to compile here, so it is made deliberately, with a version bump. Not pinned here:
+//! tests/api.rs checks the listed façade and Unix-client signatures, constructs every current Error
+//! variant, and checks typed access to the public diagnostics fields. Its checks do not cover every
+//! re-exported function or every type change accepted by Rust coercions. A change these checks
+//! catch fails to compile here, so it is made deliberately, with a version bump. Not checked here:
 //! the re-exported `ReviewFile`, `InputSeal` and `RankedFile` (Deep-Diff-Forge's own model types,
-//! which change only with the review document's schema version), the entries of the `exit`
-//! registry, and what any function does (the other tests hold that).
+//! which change only with the review document's schema version), the re-exported `exit` module
+//! beyond `exit::lookup` and `exit::EXIT_CODES`, and what any function does (the other tests hold
+//! that).
 use deep_diff_forge_sdk::{
     CutFile, DIAGNOSTICS_SCHEMA, Diagnostic, Diagnostics, DiagnosticsCounts, DiagnosticsJudge,
     DiagnosticsTool, Error, Guards, InputSeal, MAX_NAMED_MEMBERS, RankedFile, Review, ReviewFile,
@@ -96,8 +97,9 @@ fn every_error_payload_is_pinned() {
     );
 }
 
-/// The type of every public field of the diagnostics model, read through a reference: a field
-/// renamed, removed or given another type fails to compile here (register KI-273).
+/// Typed access to every public field of the diagnostics model, read through a reference: a field
+/// renamed, removed or given a type that does not dereference to the checked one fails to compile
+/// here (register KI-273); these are coercion sites, so `Box<u64>` for `u64` still compiles.
 fn diagnostics_model_fields(d: &Diagnostics) -> usize {
     let _: (&String, &DiagnosticsTool, &DiagnosticsJudge) = (&d.input_sha256, &d.tool, &d.judge);
     let _: (&DiagnosticsCounts, &Vec<CutFile>) = (&d.counts, &d.cut);

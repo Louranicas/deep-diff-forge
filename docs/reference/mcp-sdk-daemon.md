@@ -78,7 +78,7 @@ not parse, the daemon's words without the patch's text.
   `UnknownMembers` and `Document` are 6 (the daemon failed). A daemon's -32602 (invalid params) is 6,
   where the CLI refuses an argument it does not understand with 2.
 - **Ownership:** the SDK owns `Guards`, `Review` (opaque), `Error` (`#[non_exhaustive]`) and the diagnostics model (`Diagnostics` and its parts, each `#[non_exhaustive]`). `ReviewFile`, `InputSeal` and `RankedFile` are model types and change only with the schema version.
-- **Stability:** `tests/api.rs` pins every public function's signature, the payload of every `Error` variant and the type of every public field of the diagnostics model, so changing one fails to compile there and is a deliberate breaking change; the re-exported `ReviewFile`, `InputSeal` and `RankedFile` change only with the review schema's version and are not pinned there.
+- **Stability:** tests/api.rs checks the listed façade and Unix-client signatures, constructs every current Error variant, and checks typed access to the public diagnostics fields. Its checks do not cover every re-exported function or every type change accepted by Rust coercions. The re-exported `ReviewFile`, `InputSeal` and `RankedFile` change only with the review schema's version.
 
 **Python:** `sdk/python/deep_diff_forge.py` uses only the standard library, and installs as the
 package `deep-diff-forge` (`python3 -m pip install ./sdk/python`, or from GitHub with
@@ -195,10 +195,11 @@ supported; this daemon speaks 0 to 2`) and `diff.diagnostics` with -32601. Every
 keeps its params, its result's members, their types and order, its error codes and its messages
 where `tests/protocol_compat.rs` replays a transcript of the published 0.10.0 binary; the
 replay reaches the 170 requests a published 0.10.0 binary answered: the results of every
-protocol-2 method but `review.change`, which it reaches only up to its refusal without
-`--allow-repo` and its missing `repo`; errors -32700, -32602, -32601, -32600, 1, 2, 4, 7; and no
-request longer than 685 bytes. It does not reach a `review.change` result or parameter check,
-errors 3, 6, 8 or -32000, or a request or answer near the line cap. Where it reaches, values differ
+protocol-2 method but `review.change`; errors -32700, -32602, -32601, -32600, 1, 2, 4, 7; no
+request longer than 685 bytes; and no answer longer than 3,927 bytes. The replay checks the
+missing repo parameter and the refusal without --allow-repo. It reaches no successful
+review.change result or validation of its other parameters. It does not reach errors 3, 6, 8 or
+-32000, or a request or answer near the line cap. Where it reaches, values differ
 only in the engine's version, in `tool.scorer_sha256`, in the `protocol` the daemon reports and the
 newest it names when it refuses one, in the methods it lists, in values of the run (a process id,
 an uptime, latencies, an admission wait), in values of the build (`daemon.health`'s

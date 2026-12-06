@@ -19,9 +19,10 @@
 //! [`Error`] is `#[non_exhaustive]`, so they can grow without breaking callers. [`ReviewFile`],
 //! [`InputSeal`] and [`RankedFile`] are Deep-Diff-Forge's own model types, re-exported as the
 //! review document's Rust form; they change only with that document's schema version.
-//! `tests/api.rs` pins the public functions' signatures, the payload of every [`Error`] variant and
-//! the type of every public field of the diagnostics model, and the review, rank and exit
-//! functions build on every platform: only `Client` needs Unix.
+//! `tests/api.rs` checks the listed façade and Unix-client signatures, constructs every current
+//! [`Error`] variant, and checks typed access to the public diagnostics fields; its checks do not
+//! cover every re-exported function or every type change accepted by Rust coercions. The review,
+//! rank and exit functions build on every platform: only `Client` needs Unix.
 
 use std::fmt;
 

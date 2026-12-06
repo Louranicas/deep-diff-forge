@@ -8,9 +8,12 @@ binary or build it with Cargo first.
 
 ## Installation
 
-Not on PyPI; install from a local checkout or directly from Git. The client
-depends on nothing, but pip builds it with setuptools 69 or later, which it
-fetches from the package index unless `--no-build-isolation` finds it installed:
+Not on PyPI; install from a local checkout or directly from Git. The client has
+no third-party Python runtime dependencies and uses a separately installed
+deep-diff-forge binary. Building from source declares setuptools>=69. pip can
+obtain the build dependency from a configured index or a local wheelhouse. With
+--no-build-isolation, provide the build backend in the build environment. The
+oldest setuptools that builds it was not measured (a build with 84.2.1 was).
 
 ```bash
 python3 -m pip install ./sdk/python
@@ -137,11 +140,16 @@ Exported exceptions (`__all__`):
   `StdioClient` whose program cannot be started raises it from the constructor,
   the `OSError` as its `__cause__`), exceeded `timeout` seconds (covering both
   write and read as one deadline), returned malformed/non-UTF-8/deeply-nested
-  JSON, a response ID that is not the request's integer (`1.0` is not `1`), or a
-  result of another shape than its method's (`methods()` and `diagnostics_patch`
-  check theirs), sent an answer line over `MAX_REQUEST_BYTES` (80 MiB counting
-  its newline), wrote a line no request asked for (more than one line for one
-  request, or a line between two calls), or was called after `close()`. A
+  JSON, a mismatched response ID, or a result that is not an object
+  (`engine.initialize` for `diagnostics_patch`; `engine.methods`, or one without
+  a list `methods`, for `methods()`), sent an answer line over
+  `MAX_REQUEST_BYTES` (80 MiB counting its newline), or was called after
+  `close()`. A result must carry the request’s integer ID. An error may also
+  carry a null ID. StdioClient rejects extra bytes it observes after an answer or
+  before sending the next request and reaps the child. It cannot distinguish a
+  matching reply that arrives after the next request is sent. SocketClient uses a
+  new connection for each call and reads one answer line. A paging-contract
+  failure raises PagingError and does not itself terminate the stdio child. A
   misbehaving `StdioClient` child (or one that answers before consuming the full
   request) is killed; an early refusal sent by the daemon is still read and
   raised as `RpcError`.

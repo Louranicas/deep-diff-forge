@@ -1253,27 +1253,30 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Clients (lane SDK: the Python and Rust clients say and do what the documents promise)
 
 Both clients were run against this release's server (`rpc` and `daemon`, over both Python
-transports and the Rust `Client`) beside 0.11.1's, call by call: no call of either client that
-worked against 0.11.1 breaks against it; what differs is the server's own registered changes
-(lane VIEWS: `over_budget`, the view cursor's form, an earlier release's cursor refused by name,
-`max_bytes` read as its schema says; KI-013's `review.change` wording), which `call()` passes
-through as the server sends them.
+transports and the Rust `Client`) beside 0.11.1's, call by call. The sampled client calls worked
+against both servers. Each diagnostics result matched its own server’s CLI bytes. Scorer
+fingerprints and the documents and cursors that incorporate them can differ across releases.
+Beside them, the server's own registered changes (lane VIEWS: `over_budget`, the view cursor's
+form, an earlier release's cursor refused by name, `max_bytes` read as its schema says; KI-013's
+`review.change` wording) reach `call()` as the server sends them.
 
 - **The Python client raises what it promises** (register KI-274, KI-275; reports differently):
-  - A result of another shape than its method's (`engine.initialize` that is not an object, for
-    `diagnostics_patch`; `engine.methods` that is not an object or has no list `methods`, for
-    `methods()`) raises `TransportError` and kills the `StdioClient` child, where 0.11.1 raised
-    `AttributeError`, `KeyError` or `TypeError` and left the child running.
+  - A result that is not an object (`engine.initialize` for `diagnostics_patch`; `engine.methods`,
+    or one without a list `methods`, for `methods()`) raises `TransportError`. Depending on the
+    malformed result, 0.11.1 raised AttributeError, KeyError or TypeError, or returned the non-list
+    methods value. The new stdio client raises TransportError and reaps the child.
   - A `StdioClient` whose program cannot be started raises `TransportError` ("deep-diff-forge rpc
     could not be started: …", the `OSError` as its `__cause__`), where 0.11.1 raised
     `FileNotFoundError` or `PermissionError`; a write to the child that fails other than by a broken
     pipe raises `TransportError` and kills the child, where 0.11.1 raised the bare `OSError`.
-  - A `StdioClient` child that writes more than one line for one request, or a line between two
-    calls, is out of step: the call raises `TransportError` and the child is killed. 0.11.1 kept
-    the bytes after an answer's newline and took the stray line for the next call's answer, an
-    error with id null raised as that call's `RpcError` though the child never answered it.
-  - An answer whose id is not the request's integer (`1.0` for request 1) is refused as another
-    request's (`TransportError`), as the Rust client already refused it.
+  - A result must carry the request’s integer ID. An error may also carry a null ID. StdioClient
+    rejects extra bytes it observes after an answer or before sending the next request and reaps
+    the child. It cannot distinguish a matching reply that arrives after the next request is sent.
+    SocketClient uses a new connection for each call and reads one answer line. A paging-contract
+    failure raises PagingError and does not itself terminate the stdio child. (0.11.1 took a result
+    with id `1.0` for request 1, which the Rust client already refused, and its `StdioClient` kept
+    the bytes after an answer's newline and took a stray line for the next call's answer, an error
+    with id null raised as that call's `RpcError` though the child never answered it.)
   - `diagnostics_patch` refuses a document whose schema identifier is not
     `deep-diff-forge.diagnostics.v0` (`PagingError`, "its schema is not
     deep-diff-forge.diagnostics.v0"), as the Rust client refuses it (the identifier is now checked:
@@ -1282,8 +1285,10 @@ through as the server sends them.
   refusals of the Python `diagnostics_patch` (`total` over the patch's length in bytes, a page's
   `count` that is not its diagnostics, a `next_cursor` neither a string nor null, a page without
   its `page` member, a page that is not a `diagnostics.v0` page), the Rust client's four of them and
-  a page member of another type, and the bounds of `UnknownMembers` (at most 8 names, each cut to
-  64 characters in Python and 64 bytes in Rust) were held by no test: a plant that removed each
+  a page member of another type, and the bounds of `UnknownMembers` (at most 8 names; Python clips
+  the member name to 64 input characters before escaping. Rust limits its rendered name prefix to
+  64 bytes. A location prefix and truncation suffix can make the displayed string longer.) were
+  held by no test: a plant that removed each
   check left every test green. Each now has its test; nothing the clients do changed.
 - **"A parse failure's message is cut before the text of the line it quotes" is cut from both
   clients' documentation** (register KI-285). Neither client cuts a daemon's message: it is
@@ -1291,17 +1296,21 @@ through as the server sends them.
   its text. A test in each client holds that a message that quotes the patch comes back whole.
 - **The evidence says what it holds** (register KI-271, KI-272, KI-273). The reference said that
   every protocol-2 method keeps its params, results, codes and messages and named
-  `tests/protocol_compat.rs` as the evidence; the replay reaches no `review.change` result or
-  parameter check, no error 3, 6, 8 or -32000 and no request near the line cap. The sentence now
-  says where the replay reaches and what it does not (170 requests; errors -32700, -32602, -32601,
-  -32600, 1, 2, 4, 7; requests of at most 685 bytes), and a test measures those figures from the
-  transcript and holds the reference's sentence to them. The transcript's own SHA-256 is pinned (an
+  `tests/protocol_compat.rs` as the evidence. The replay checks the missing repo parameter and the
+  refusal without --allow-repo. It reaches no successful review.change result or validation of its
+  other parameters, no error 3, 6, 8 or -32000, and no request or answer near the line cap. The
+  sentence now says where the replay reaches and what it does not (170 requests; errors -32700,
+  -32602, -32601, -32600, 1, 2, 4, 7; requests of at most 685 bytes and answers of at most 3,927),
+  and a test measures those figures from the transcript, requires both `review.change` refusals,
+  and holds the reference's sentence to them. The transcript's own SHA-256 is pinned (an
   edited row passed before: only its head line's claim was checked); the test that ran no client is
   named for what it holds (`this_tree_serves_the_two_requests_a_protocol_2_daemon_refused`); the
   two by-hand SDK tests fail when their variable is unset instead of passing with nothing done; and
   `tests/api.rs`, which said "the compiler checks every line" while it pinned function signatures
-  only, now also pins the payload of every `Error` variant and the type of every public field of
-  the diagnostics model, and says what it does not pin.
+  only, now says what it does: tests/api.rs checks the listed façade and Unix-client signatures,
+  constructs every current Error variant, and checks typed access to the public diagnostics fields.
+  Its checks do not cover every re-exported function or every type change accepted by Rust
+  coercions.
 - **What the reference says of the clients is what they do** (register KI-060, KI-061, KI-117).
   "Errors map to the CLI's exit codes" now says how: `Error::exit_code` keeps a daemon's errors 3,
   4 and 7 and gives 6 for every other daemon error, -32602 (invalid params) included, where the
@@ -1312,10 +1321,13 @@ through as the server sends them.
   of the Python client (its README, `pyproject.toml`, the reference) and the README's version are
   held by a test to the client's own version, which the workspace's version holds, so a release
   cannot name an older tag.
-  The README says that pip builds the client with setuptools 69 or later and fetches it from the
-  package index unless `--no-build-isolation` finds it installed (register KI-194: measured with
-  `--no-index` in a fresh virtual environment, where the install stops at "No matching
-  distribution found for setuptools>=69").
+  The README's installation now says (register KI-194): "The client has no third-party Python
+  runtime dependencies and uses a separately installed deep-diff-forge binary. Building from source
+  declares setuptools>=69. pip can obtain the build dependency from a configured index or a local
+  wheelhouse. With --no-build-isolation, provide the build backend in the build environment." The
+  oldest setuptools that builds it was not measured (a build with 84.2.1 was). With `--no-index`
+  and no local distribution, in a fresh virtual environment, the install stops at "No matching
+  distribution found for setuptools>=69".
 
 ## [0.11.1] - 2026-11-30
 
