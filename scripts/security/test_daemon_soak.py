@@ -10,6 +10,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -150,15 +151,112 @@ class FloodDecisions(unittest.TestCase):
         busy = b'{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}'
         self.assertEqual(daemon_soak.holder_answer(nonesuch, 1), "data")
         self.assertEqual(daemon_soak.holder_answer(busy, 1), "busy")
-        self.assertEqual(daemon_soak.holder_answer(busy.replace(b'"id":null,', b""), 1), "busy")
         self.assertEqual(daemon_soak.holder_answer(b"", 1), "busy")
+        # (busy is the shape the daemon writes, its id there and null: one with no id, or with
+        # the request's id, is no answer the daemon gives; lane GATE-2)
         for wrong in (
             b'{"id":9,"jsonrpc":"2.0","result":"method not found"}',
             nonesuch.replace(b'"id":9', b'"id":8'),
             b"not json",
+            busy.replace(b'"id":null,', b""),
+            busy.replace(b'"id":null', b'"id":9'),
         ):
             with self.assertRaisesRegex(RuntimeError, "holder 3: daemon.nonesuch was answered with neither"):
                 daemon_soak.holder_answer(wrong, 3)
+
+
+NONESUCH = b'{"id":9,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}\n'
+BUSY = b'{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}\n'
+
+
+class Connection:
+    """A connection the flood probe makes, as a test double: what it sent last decides what
+    read_line gives it; a silent one is read without blocking as open, or closed when its number
+    is in `closed`."""
+
+    made: list["Connection"] = []
+    closed: set[int] = set()
+
+    def __init__(self, *args: object) -> None:
+        self.number = len(Connection.made)
+        Connection.made.append(self)
+        self.sent = b""
+
+    def settimeout(self, seconds: float) -> None:
+        pass
+
+    def setblocking(self, flag: bool) -> None:
+        pass
+
+    def connect(self, path: str) -> None:
+        pass
+
+    def sendall(self, payload: bytes) -> None:
+        self.sent = payload
+
+    def recv(self, size: int) -> bytes:
+        if self.number in Connection.closed:
+            return b""
+        raise BlockingIOError
+
+    def close(self) -> None:
+        pass
+
+
+class FloodProbe(unittest.TestCase):
+    """The flood probe end to end on test doubles (its connections, its clock): what it says
+    after an inconclusive attempt (lane GATE-2, register KI-371, from Astra's confirming read of
+    lane GATE, row 1)."""
+
+    def flood(self, extras: list[bytes], recovery: object) -> dict[str, object]:
+        """Run flood_probe: every holder on a data slot; the control slot answers health and
+        refuses work; the connection past each silent pair answered by `extras` in turn (the
+        first pair's second connection closed by the daemon); then `recovery` (a function) for
+        each health after the flood."""
+        clock = Clock(100.0)
+        answers = [ANSWER, BUSY] + extras
+
+        def answer_or_closed(path: object, payload: bytes) -> bytes:
+            return answers.pop(0) if answers else recovery()  # type: ignore[operator]
+
+        def read_line(connection: Connection) -> bytes:
+            return ANSWER if b"daemon.health" in connection.sent else NONESUCH
+
+        Connection.made, Connection.closed = [], {daemon_soak.MAX_CONNECTIONS + 1}
+        with (
+            mock.patch.object(daemon_soak.socket, "socket", Connection),
+            mock.patch.object(daemon_soak, "answer_or_closed", answer_or_closed),
+            mock.patch.object(daemon_soak, "read_line", read_line),
+        ):
+            return daemon_soak.flood_probe(pathlib.Path("unused"), clock=clock, sleep=clock.sleep)
+
+    def test_a_recovery_that_never_comes_keeps_the_inconclusive_attempt(self) -> None:
+        # attempt 1: answered, and one of its pair closed by the daemon: inconclusive; attempt 2:
+        # unanswered; then health is never answered ok again (before, the failure said only "the
+        # daemon did not serve again after the flood ended")
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], lambda: b"")
+        said = str(failed.exception)
+        self.assertIn("the daemon did not serve again after the flood ended", said)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+        self.assertIn('"status":"ok"', said)
+
+    def test_a_recovery_that_cannot_connect_keeps_the_inconclusive_attempt(self) -> None:
+        def refused() -> bytes:
+            raise ConnectionRefusedError(111, "Connection refused")
+
+        with self.assertRaises(Exception) as failed:
+            self.flood([ANSWER, b""], refused)
+        said = str(failed.exception)
+        self.assertIn("the daemon did not serve again after the flood ended: ConnectionRefusedError", said)
+        self.assertIn("earlier inconclusive attempts: [{'attempt': 1, ", said)
+
+    def test_a_recovery_keeps_the_inconclusive_attempt_in_the_receipt(self) -> None:
+        receipt = self.flood([ANSWER, b""], lambda: ANSWER)
+        self.assertEqual(receipt["recovered"], True)
+        attempts = receipt["inconclusive_attempts"]
+        assert isinstance(attempts, list)
+        self.assertEqual([attempt["attempt"] for attempt in attempts], [1])
 
 
 if __name__ == "__main__":

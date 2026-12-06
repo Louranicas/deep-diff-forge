@@ -327,17 +327,18 @@ fn pair_open(connections: &[std::os::unix::net::UnixStream], made: std::time::In
 }
 
 /// Whether a slot holder's answer to `daemon.nonesuch` (id 1) shows a data slot: its error
-/// -32601 (method not found) with that id does; a control slot's refusal (code 8 with a null id,
-/// as `serve.rs`'s `refusal` writes it) or a connection closed unanswered past
-/// every slot (an empty line) does not. Anything else fails the test, by the holder's number.
+/// -32601 (method not found) with that id does; a control slot's refusal (code 8 with an id that
+/// is there and null, as `serve.rs`'s `refusal` writes it, and no other shape: lane GATE-2, from
+/// Astra's confirming read of lane GATE, row 3) or a connection closed unanswered past every
+/// slot (an empty line) does not. Anything else fails the test, by the holder's number.
 fn holder_on_a_data_slot(line: &str, holder: usize) -> bool {
     if line.is_empty() {
         return false;
     }
     let answer: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
-    match (answer["error"]["code"].as_i64(), &answer["id"]) {
-        (Some(-32_601), id) if *id == 1 => return true,
-        (Some(8), id) if id.is_null() || *id == 1 => return false,
+    match (answer["error"]["code"].as_i64(), answer.get("id")) {
+        (Some(-32_601), Some(id)) if *id == 1 => return true,
+        (Some(8), Some(serde_json::Value::Null)) => return false,
         _ => {}
     }
     panic!(
@@ -376,15 +377,15 @@ fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
     let busy = r#"{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}"#;
     assert!(holder_on_a_data_slot(&format!("{nonesuch}\n"), 1));
     assert!(!holder_on_a_data_slot(busy, 1));
-    assert!(!holder_on_a_data_slot(
-        &busy.replace(r#""id":null,"#, ""),
-        1
-    ));
     assert!(!holder_on_a_data_slot("", 1));
+    // (busy is the shape the daemon writes, its id there and null; one with no id, or with the
+    // request's id, is no answer the daemon gives, and fails the test)
     for wrong in [
         r#"{"id":1,"jsonrpc":"2.0","result":"method not found"}"#.to_owned(),
         nonesuch.replace(r#""id":1"#, r#""id":2"#),
         "not json".to_owned(),
+        busy.replace(r#""id":null,"#, ""),
+        busy.replace(r#""id":null"#, r#""id":1"#),
     ] {
         let said = std::panic::catch_unwind(|| holder_on_a_data_slot(&wrong, 3))
             .expect_err(&wrong)

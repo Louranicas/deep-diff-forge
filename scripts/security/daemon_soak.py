@@ -183,8 +183,9 @@ def excess_verdict(extra: bytes, socks: list[Any], made: float, *, clock: Any = 
 def holder_answer(answer: bytes, holder: int) -> str:
     """What a slot holder's answer to `daemon.nonesuch` (id NO_METHOD_ID) shows: "data" for the
     data slot's error METHOD_NOT_FOUND with that id; "busy" for a control slot's refusal
-    (RESOURCE_EXHAUSTED with a null id, as serve.rs's `refusal` writes it) or a
-    connection closed unanswered (past every slot). Anything else is a RuntimeError naming it."""
+    (RESOURCE_EXHAUSTED with an id that is there and null, as serve.rs's `refusal` writes it, and
+    no other shape) or a connection closed unanswered (past every slot). Anything else is a
+    RuntimeError naming it."""
     if not answer:
         return "busy"
     try:
@@ -195,15 +196,17 @@ def holder_answer(answer: bytes, holder: int) -> str:
     if isinstance(response, dict) and isinstance(error, dict):
         if error.get("code") == METHOD_NOT_FOUND and response.get("id") == NO_METHOD_ID:
             return "data"
-        if error.get("code") == RESOURCE_EXHAUSTED and response.get("id") in (None, NO_METHOD_ID):
+        if error.get("code") == RESOURCE_EXHAUSTED and "id" in response and response["id"] is None:
             return "busy"
     raise RuntimeError(f"holder {holder}: daemon.nonesuch was answered with neither its error nor busy: {answer[:200]!r}")
 
 
-def flood_probe(socket_path: pathlib.Path) -> dict[str, Any]:
+def flood_probe(socket_path: pathlib.Path, *, clock: Any = time.monotonic, sleep: Any = time.sleep) -> dict[str, Any]:
     """With every data slot held, a control slot still answers health and refuses work as busy
     (DDF-HUNT-DAEMON-7); with the control slots held too, a connection is closed unanswered; the
-    slots free when the holders leave."""
+    slots free when the holders leave. `clock` and `sleep` are the probe's monotonic clock and
+    its wait (a regression test gives its own). Every failure from the silent pairs on carries the
+    inconclusive attempts made before it, the failure to serve again after the flood too."""
     holders: list[socket.socket] = []
     retried: list[dict[str, Any]] = []
     try:
@@ -216,7 +219,7 @@ def flood_probe(socket_path: pathlib.Path) -> dict[str, Any]:
         # every slot, and comes again. Before, a holder answered on a control slot counted as one
         # on a data slot, a data slot came free, and the work below was answered there under a
         # second build's load (KI-324).
-        began = time.monotonic()
+        began = clock()
         first_answered: float | None = None
         while len(holders) < MAX_CONNECTIONS:
             number = len(holders) + 1
@@ -232,12 +235,12 @@ def flood_probe(socket_path: pathlib.Path) -> dict[str, Any]:
                 answer = b""
             if holder_answer(answer, number) == "busy":
                 sock.close()
-                if time.monotonic() - (first_answered or began) >= SETTLE:
+                if clock() - (first_answered or began) >= SETTLE:
                     raise RuntimeError(f"a data slot was not given back in {SETTLE:.0f} s: holder {number} read {answer[:200]!r}")
-                time.sleep(0.01)
+                sleep(0.01)
                 continue
             holders.append(sock)
-            first_answered = first_answered or time.monotonic()
+            first_answered = first_answered or clock()
             try:
                 sock.sendall(HEALTH + b"\n")
                 again = read_line(sock)
@@ -258,52 +261,59 @@ def flood_probe(socket_path: pathlib.Path) -> dict[str, Any]:
         # after its answer) is given no slot and closed at once; the next is then answered on the
         # control slot left free. An answer is judged by the silent pair, whenever it came
         # (excess_verdict): both open, it is against the daemon; one closed, the attempt is
-        # inconclusive and made again (the soak records earlier inconclusive attempts in its successful
-        # flood receipt and when the pair check rejects a reply or exhausts its retries), until SETTLE
-        # seconds after the first
-        # holder was answered.
-        while True:
-            assert first_answered is not None
-            if time.monotonic() - first_answered >= SETTLE or len(retried) >= 10:
-                raise RuntimeError(
-                    f"inconclusive: no pair of silent connections held both control slots until the next connection was judged, "
-                    f"in {len(retried)} attempts; the first: {retried[0] if retried else None}"
-                )
-            made = time.monotonic()
-            silent = []
-            for _ in range(CONTROL_CONNECTIONS):
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                sock.settimeout(5)
-                sock.connect(str(socket_path))
-                silent.append(sock)
-            holders.extend(silent)
-            extra = answer_or_closed(socket_path, HEALTH + b"\n")
-            seen = time.monotonic() - made
-            try:
-                verdict = excess_verdict(extra, silent, made)
-            except RuntimeError as exc:
-                raise RuntimeError(f"{exc}; earlier inconclusive attempts: {retried}") from None
-            if verdict == "unanswered":
-                break
-            retried.append({"attempt": len(retried) + 1, "answered_after_s": round(seen, 3), "answer": extra[:200].decode(errors="replace")})
-            for sock in silent:
-                sock.close()
+        # inconclusive and made again, until SETTLE seconds after the first holder was answered.
+        # The earlier inconclusive attempts are kept in the soak's successful flood receipt and in
+        # every failure from here on: a reply the pair check rejects, retries exhausted, an error
+        # of a connection, and the daemon not serving again after the flood (before lane GATE-2 that
+        # last failure said none of them: Astra's confirming read of lane GATE, row 1; KI-371).
+        try:
+            while True:
+                assert first_answered is not None
+                if clock() - first_answered >= SETTLE or len(retried) >= 10:
+                    raise RuntimeError(
+                        f"inconclusive: no pair of silent connections held both control slots until the next connection was judged, "
+                        f"in {len(retried)} attempts: {retried}"
+                    )
+                made = clock()
+                silent = []
+                for _ in range(CONTROL_CONNECTIONS):
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(5)
+                    sock.connect(str(socket_path))
+                    silent.append(sock)
+                holders.extend(silent)
+                extra = answer_or_closed(socket_path, HEALTH + b"\n")
+                seen = clock() - made
+                try:
+                    verdict = excess_verdict(extra, silent, made, clock=clock, sleep=sleep)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"{exc}; earlier inconclusive attempts: {retried}") from None
+                if verdict == "unanswered":
+                    break
+                retried.append({"attempt": len(retried) + 1, "answered_after_s": round(seen, 3), "answer": extra[:200].decode(errors="replace")})
+                for sock in silent:
+                    sock.close()
+        except OSError as exc:
+            raise RuntimeError(f"the silent pair or the connection past it failed: {exc!r}; earlier inconclusive attempts: {retried}") from exc
     finally:
         for sock in holders:
             sock.close()
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if b'"ok"' in answer_or_closed(socket_path, HEALTH + b"\n"):
-            return {
-                "kind": "flood",
-                "held": MAX_CONNECTIONS,
-                "control": "health answered, work refused busy",
-                "extra": "the extra operation received no answer",
-                "inconclusive_attempts": retried,
-                "recovered": True,
-            }
-        time.sleep(0.05)
-    raise RuntimeError("the daemon did not serve again after the flood ended")
+    deadline = clock() + 10
+    try:
+        while clock() < deadline:
+            if b'"ok"' in answer_or_closed(socket_path, HEALTH + b"\n"):
+                return {
+                    "kind": "flood",
+                    "held": MAX_CONNECTIONS,
+                    "control": "health answered, work refused busy",
+                    "extra": "the extra operation received no answer",
+                    "inconclusive_attempts": retried,
+                    "recovered": True,
+                }
+            sleep(0.05)
+    except OSError as exc:
+        raise RuntimeError(f"the daemon did not serve again after the flood ended: {exc!r}; earlier inconclusive attempts: {retried}") from exc
+    raise RuntimeError(f"the daemon did not serve again after the flood ended; earlier inconclusive attempts: {retried}")
 
 
 def concurrent_probe(socket_path: pathlib.Path, *, clients: int = 4 * MAX_CONNECTIONS, rounds: int = 25) -> dict[str, Any]:
