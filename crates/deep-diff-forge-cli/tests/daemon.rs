@@ -491,7 +491,8 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
     // its answer) is given no slot and is closed at once; the next is then answered on the control
     // slot left free. An answer is judged by the silent pair whenever it came ([`pair_open`]):
     // both open, it is against the daemon; one closed by the daemon, the attempt is inconclusive
-    // and made again, its observation kept, until [`SETTLE`] after the first holder was answered.
+    // and made again (earlier inconclusive attempts are printed when the pair check fails or
+    // exhausts its retries), until [`SETTLE`] after the first holder was answered.
     let mut inconclusive: Vec<String> = Vec::new();
     let (control, code, stdout, stderr, seen) = loop {
         assert!(
@@ -521,7 +522,7 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
     assert_eq!(
         (code, stdout.as_str()),
         (6, ""),
-        "health, {:.2} s after the silent pair was made (both of it open when looked at; inconclusive attempts before: {inconclusive:?}): {stderr}",
+        "health, {:.2} s after the silent pair was made (pair checked on successful health replies; inconclusive attempts before: {inconclusive:?}): {stderr}",
         seen.as_secs_f64()
     );
     assert!(

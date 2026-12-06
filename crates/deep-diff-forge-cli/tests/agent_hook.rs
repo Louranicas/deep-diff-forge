@@ -8631,7 +8631,9 @@ fn an_ask_is_written_down_when_it_was_made_and_only_then() {
 /// of the hooks, the table under HR9-L-2). With under three seconds left no commit is
 /// asked about and nothing is written: each is said not to have been asked. With over
 /// seven seconds the commit whose turn it is and the one with fewer attempts are both
-/// asked about, and both are written down.
+/// asked about, and both are written down. Only an attempt that asks about both commits and
+/// whose measured upper bound on remaining judging time is greater than 7.00 s and at most
+/// 7.55 s counts.
 #[test]
 fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
     let scratch = Scratch::new("hook-ask-edges");
@@ -8673,10 +8675,9 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         );
         break;
     }
-    // Over seven seconds left: the commit whose turn it is, then `c`. Only a stop that came to
-    // its commits inside this case's window counts for it: with over seven seconds of its
-    // judging left and, by the test's own measure, at most 7.55 (`left_at_commits`: the most it
-    // can have had). Every stop is held to what the test asserts of any stop: the first asked
+    // Over seven seconds left: the commit whose turn it is, then `c`. Only an attempt that asks
+    // about both commits and whose measured upper bound on remaining judging time is greater than
+    // 7.00 s and at most 7.55 s counts (`left_at_commits`: the most it can have had). Every stop is held to what the test asserts of any stop: the first asked
     // is the one whose turn it is, the second `c`, what is written is what was asked, and fewer
     // than both is right only for a stop that ended with under three seconds of its judging
     // left. A stop outside the window, or one the machine took the time of, is made again; when
@@ -8723,7 +8724,7 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         ));
         assert!(
             outside.len() < 5,
-            "the seven-second case was not exercised: none of five stops came to its commits with over {} and at most {:.2} seconds of its judging left and asked about both: {outside:?}",
+            "the seven-second case was not exercised: none of five attempts asked about both commits with a measured upper bound on remaining judging time greater than {:.2} s and at most {:.2} s: {outside:?}",
             window.0,
             window.1
         );
@@ -13676,10 +13677,10 @@ fn a_stashed_change_blocks_as_a_commit_and_again_when_it_is_back() {
 /// own judging: where that took more than the 30 s one run of the judge has, the held run was
 /// stopped and its stop was UNJUDGED (KI-348, macOS, run 47627629380). When a stop has ended,
 /// `judge.hold` is removed and then `judge.held`, so a run that comes to the hold after that is
-/// not held, and a stop that never runs the judge does not hold the other's run. Every wait is
-/// bounded by one deadline ([`TWO_STOPS_LIMIT`]): a stop's thread that ends without its answer,
-/// or a stop past the deadline, fails the test with the answers it has, the judge's new runs
-/// and the markers, after the stops still running are ended and reaped by their exact pids.
+/// not held, and a stop that never runs the judge does not hold the other's run. The parent drops
+/// its sender and uses one 120-second deadline while receiving the two answers. On failure it
+/// releases the markers and attempts to signal the PIDs registered at that instant
+/// ([`TWO_STOPS_LIMIT`]; that the children are owned until they are reaped is register KI-371).
 fn two_first_stops(
     scratch: &Scratch,
     root: &Path,
@@ -13752,7 +13753,7 @@ fn two_first_stops(
                             .status();
                     }
                     panic!(
-                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}, stops still running ended by pid: {ended_here:?}",
+                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}, PIDs registered at that instant, signalled: {ended_here:?}",
                         TWO_STOPS_LIMIT.as_secs(),
                         said.len(),
                         runs(&log) - before

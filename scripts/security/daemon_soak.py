@@ -258,7 +258,9 @@ def flood_probe(socket_path: pathlib.Path) -> dict[str, Any]:
         # after its answer) is given no slot and closed at once; the next is then answered on the
         # control slot left free. An answer is judged by the silent pair, whenever it came
         # (excess_verdict): both open, it is against the daemon; one closed, the attempt is
-        # inconclusive and made again, its observation kept, until SETTLE seconds after the first
+        # inconclusive and made again (the soak records earlier inconclusive attempts in its successful
+        # flood receipt and when the pair check rejects a reply or exhausts its retries), until SETTLE
+        # seconds after the first
         # holder was answered.
         while True:
             assert first_answered is not None

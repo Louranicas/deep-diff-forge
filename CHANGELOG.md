@@ -65,18 +65,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   answered), and health on the same connection. An answer to the connection past every slot is
   judged by the two silent connections that take the control slots, whenever it came: both still
   open, it counts against the daemon; one closed by the daemon, the attempt is inconclusive and
-  made again, its observation kept in the failure and the soak's receipt; no answer shows only
+  made again (the soak records earlier inconclusive attempts in its successful flood receipt and
+  when the pair check rejects a reply or exhausts its retries); no answer shows only
   that the extra connection received none. `two_first_stops_of_a_session_do_not_run_at_once`
   held the first stop's judge until a stop had ended: the failed macOS run (one in sixteen) shows
   that judge stopped at its 30 s, and a Linux fixture in which the other stop's judge takes 29 s
   fails the same way, 3 of 3 before and 0 of 3 after (where the 30 seconds went on macOS is not
-  measured). The hold now ends when the other stop runs its judge, or a stop ends; every wait has
-  one deadline, and a stop's thread that ends without its answer fails the test with what it has.
-  In `a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both` only a stop that came
-  to its commits inside the seven-second window and asked about both counts for that case; when
-  none of five does, the test fails saying the case was not exercised (an earlier commit of this release let a stop with
-  ten seconds stand in). Measured, sampled: alone 0 red of 3, beside 12 busy loops 2 of 2 for want
-  of such a stop: it is on `tests/LOAD_SENSITIVE` with that cause, and runs alone in every gate.
+  measured). The hold now ends when the other stop runs its judge, or a stop ends; the parent uses
+  one deadline for receiving both stop answers. The parent drops its sender and uses one
+  120-second deadline while receiving the two answers. On failure it releases the markers and
+  attempts to signal the PIDs registered at that instant.
+  In `a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both`: Only an attempt that
+  asks about both commits and whose measured upper bound on remaining judging time is greater than
+  7.00 s and at most 7.55 s counts. When none of five does, the test fails saying the case was not
+  exercised (an earlier commit of this release let a stop with ten seconds stand in). Measured,
+  sampled: alone 0 red of 3, beside 12 busy loops 2 of 2. The twice-observed loaded failure was a
+  failure to obtain two asks on the same qualifying attempt. It is on `tests/LOAD_SENSITIVE`, and
+  runs alone in every gate.
   The crowded stop's test is there too (its fixture needs forty-five failing commits judged in
   one stop). A killed stop's test waits for its judge or its end instead of twenty seconds; the new
   key's test gained a diagnostic (its failure was not reproduced and is not repaired). Two of
