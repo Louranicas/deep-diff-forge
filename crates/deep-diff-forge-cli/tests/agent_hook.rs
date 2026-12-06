@@ -13846,8 +13846,9 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
         .write_all(input("Stop", &root, "s", false).to_string().as_bytes())
         .unwrap();
     // Until the stop has come to its judge, or has ended without it (its own limit is 45 s;
-    // sixty is a guard against a hang, not a margin). It was twenty seconds, and a stop on a
-    // loaded host came to its judge later than that (lane GATE of 0.11.2, KI-331).
+    // sixty is a guard against a hang, not a margin). The earlier test reached its 20 s guard
+    // without a judge entry; its log did not distinguish a late judge from an already-ended stop
+    // (lane GATE of 0.11.2, KI-331).
     let asked = std::time::Instant::now();
     while runs(&log) == 0 {
         if stop.try_wait().unwrap().is_some() && runs(&log) == 0 {
@@ -13855,10 +13856,12 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
             std::io::Read::read_to_string(&mut stop.stdout.take().unwrap(), &mut said).unwrap();
             panic!("the stop ended before it came to its judge: {said}");
         }
-        assert!(
-            asked.elapsed() < std::time::Duration::from_secs(60),
-            "the stop neither came to its judge nor ended in sixty seconds"
-        );
+        if asked.elapsed() >= std::time::Duration::from_secs(60) {
+            // (the stop this test started is ended and waited for before it fails)
+            stop.kill().unwrap();
+            stop.wait().unwrap();
+            panic!("the stop neither came to its judge nor ended in sixty seconds");
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     stop.kill().unwrap();
