@@ -88,5 +88,14 @@ deep-diff-forge-testkit = { path = "crates/deep-diff-forge-testkit" }
 [profile.dev.package.deep-diff-forge-core]
 opt-level = 3
 
+# The graph crate is optimized in debug builds too (lane QA2a of 0.11.2): its tests are CPU-bound
+# scans, 221 s of every gate unoptimized and 29 s at opt-level 2 (graph tests as the gate runs
+# them, 608f15b0). Debug assertions and overflow checks stay on (an overflow in the crate still
+# panics). The scan-cost tests judge the optimized scan, as the release binary runs it: lane Q3's
+# plants P1 to P3 still fail, and so does P4' (the walk from the line start with each byte used
+# through black_box); P4 as first written passes, as LLVM folds its unused walk to one read.
+[profile.dev.package.deep-diff-forge-graph]
+opt-level = 2
+
 [profile.release]
 codegen-units = 1

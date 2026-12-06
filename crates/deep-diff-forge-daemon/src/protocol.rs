@@ -91,7 +91,7 @@ impl RpcError {
 /// compatibility with the CLI's terse local requests, but when present it must
 /// be exactly `"2.0"`.
 pub fn parse_request(line: &str) -> Result<Request, RpcError> {
-    let value: Value = serde_json::from_str(line).map_err(|e| {
+    let mut value: Value = serde_json::from_str(line).map_err(|e| {
         // A line that is the start of a pretty-printed object is the common framing mistake:
         // the server reads one JSON value per line (expert circle, Codex).
         let message = if e.is_eof() {
@@ -104,7 +104,7 @@ pub fn parse_request(line: &str) -> Result<Request, RpcError> {
         RpcError::new(PARSE_ERROR, message)
     })?;
     let object = value
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| RpcError::new(INVALID_REQUEST, "request must be a JSON object"))?;
 
     let jsonrpc = match object.get("jsonrpc") {
@@ -128,14 +128,17 @@ pub fn parse_request(line: &str) -> Result<Request, RpcError> {
             )
         })?
         .to_string();
-    let id = object.get("id").cloned().unwrap_or(Value::Null);
+    // Moved out, not cloned: `params` (a patch) or a string id can be most of the line, and a copy
+    // of it was held beside the parsed line before admission (lane DS, DS-2: half of the 2.67 GB
+    // a 79 MiB line of `[0,0,…]` reached was the copy of `params`).
+    let id = object.remove("id").unwrap_or(Value::Null);
     if !matches!(id, Value::Null | Value::String(_) | Value::Number(_)) {
         return Err(RpcError::new(
             INVALID_REQUEST,
             "id must be a string, number, or null",
         ));
     }
-    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    let params = object.remove("params").unwrap_or(Value::Null);
     if !matches!(params, Value::Null | Value::Object(_) | Value::Array(_)) {
         return Err(RpcError::new(
             INVALID_REQUEST,

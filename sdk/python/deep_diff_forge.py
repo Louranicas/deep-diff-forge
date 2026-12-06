@@ -13,6 +13,7 @@ input contract (``require_files``, ``require_hunks``), -32601 for an unknown met
 ``diagnostics_patch`` fetches the ``deep-diff-forge.diagnostics.v0`` document page by page from a
 daemon of engine protocol 3; an older daemon raises ``ProtocolTooOld``.
 """
+import errno
 import hashlib
 import itertools
 import json
@@ -154,6 +155,7 @@ def _diagnostics_bytes(header, cut, diagnostics, texts):
     return ("{\n" + ",\n".join("  " + _string(k) + ": " + v for k, v in members) + "\n}\n").encode()
 
 
+_SCHEMA = "deep-diff-forge.diagnostics.v0"
 _KNOWN = {"": ("schema", "input_sha256", "tool", "judge", "counts", "cut", "diagnostics", "texts"),
           "tool.": _ORDER["tool"], "judge.": _ORDER["judge"], "counts.": _ORDER["counts"],
           "cut[].": _ORDER["cut"], "diagnostics[].": _ORDER["diagnostic"]}
@@ -194,8 +196,11 @@ def _result(response, request_id):
     # An invalid request is answered with id null (JSON-RPC 2.0 §5); one request per exchange makes
     # that error this call's, so only an error may carry it.
     null_error = "id" in response and response["id"] is None and "result" not in response
-    if (response.get("id") != request_id or isinstance(response.get("id"), bool)) and not null_error:
-        raise TransportError(f"response id {response.get('id')!r} does not match {request_id}")
+    # The id is this request's integer: Python finds True == 1 and 1.0 == 1, so the type is checked
+    # too (register KI-275; the Rust client reads it as an integer).
+    answered = response.get("id")
+    if not (type(answered) is int and answered == request_id) and not null_error:
+        raise TransportError(f"response id {answered!r} does not match {request_id}")
     if ("result" in response) == ("error" in response):
         raise TransportError("a response must have exactly one of result and error")
     if "error" in response:
@@ -241,6 +246,15 @@ class _Client:
         """Raise ``error``, the transport failure for an answer that is not a valid response."""
         raise error
 
+    def _object(self, method, **params):
+        """``call`` of a method whose result is a JSON object; any other result is an answer that
+        is not a valid response to it: ``TransportError`` (register KI-274; before, the caller's
+        ``.get`` or ``[...]`` raised AttributeError, KeyError or TypeError and the child lived on)."""
+        result = self.call(method, **params)
+        if not isinstance(result, dict):
+            self._invalid(TransportError(f"the result of {method} is not an object"))
+        return result
+
     def review_patch(self, patch, require_files=False, require_hunks=False):
         """The ``deep-diff-forge.review.v0`` document for ``patch``."""
         return self.call("diff.compute", patch=patch, require_files=require_files, require_hunks=require_hunks)
@@ -271,7 +285,10 @@ class _Client:
 
     def methods(self):
         """Every daemon method with its params, result and protocol version."""
-        return self.call("engine.methods")["methods"]
+        methods = self._object("engine.methods").get("methods")
+        if not isinstance(methods, list):
+            self._invalid(TransportError("the result of engine.methods has no list of methods"))
+        return methods
 
     def diagnostics_patch(self, patch, require_files=False, require_hunks=False, max_bytes=None):
         """The ``deep-diff-forge.diagnostics.v0`` document of ``patch`` (``diff.diagnostics``,
@@ -284,15 +301,18 @@ class _Client:
         where the last ended and hold a diagnostic, no cursor may come back and the cursors must
         end with the document: at most ``total`` pages (one for an empty document), ``total`` no
         more than the patch's length in bytes; otherwise ``PagingError``. The document is rebuilt
-        in the documented byte form and returned only when its bytes hash to ``document_sha256``.
-        A parse failure's ``RpcError`` message is cut before the text of the line it quotes."""
+        in the documented byte form and returned only when its schema is
+        ``deep-diff-forge.diagnostics.v0`` and its bytes hash to ``document_sha256``.
+        A daemon's refusal raises ``RpcError`` with its message as it came: the SDK cuts nothing
+        from it, and ``diff.diagnostics`` words a parse failure with where the patch failed and
+        none of its text."""
         method, needed = "diff.diagnostics", 3
         try:
-            daemon = self.call("engine.initialize", protocol=needed).get("protocol")
+            daemon = self._object("engine.initialize", protocol=needed).get("protocol")
         except RpcError as error:
             if error.code != 2:
                 raise
-            raise ProtocolTooOld(self.call("engine.initialize").get("protocol"), needed, method) from None
+            raise ProtocolTooOld(self._object("engine.initialize").get("protocol"), needed, method) from None
         if not isinstance(daemon, int) or isinstance(daemon, bool) or daemon < needed:
             raise ProtocolTooOld(daemon, needed, method)
         params = {"patch": patch, "require_files": require_files, "require_hunks": require_hunks}
@@ -355,6 +375,11 @@ class _Client:
         members = _unknown_members(pages)
         if members:
             raise UnknownMembers(len(pages), members)
+        # The checksum holds the bytes, not what they are: the schema identifier is checked as the
+        # Rust client checks it (review round 1, SDK-A-M1: 0.11.1's client returned a document of
+        # another schema whose checksum matched).
+        if pages[0].get("schema") != _SCHEMA:
+            raise PagingError(len(pages), "its schema is not " + _SCHEMA)
         try:
             cut = [c for p in pages for c in p["cut"]]
             diagnostics = [d for p in pages for d in p["diagnostics"]]
@@ -376,16 +401,26 @@ class StdioClient(_Client):
     killed and ``TransportError`` raised, so a stuck, runaway or misbehaving child cannot hang or
     exhaust the caller. The deadline covers the write too: a child that stops reading cannot block
     a large request. An answer that arrives before the whole request is taken is returned, and the
-    child, now out of step with the stream, is killed, also when it broke the pipe. Once the client
-    is closed or its child killed, both pipes are closed and every call raises ``TransportError``."""
+    child, now out of step with the stream, is killed, also when it broke the pipe. A child that
+    writes more than one line for one request, or a line between two calls, is out of step too:
+    that call raises ``TransportError`` and the child is killed (a stray line that arrives once the
+    next call has begun, while its request is written or after, is still read as that call's answer
+    if its id is the request's or it is an error with id null (if it arrives before the whole
+    request is taken, the child is then killed)). A program that cannot be started raises
+    ``TransportError`` from the constructor. Once the client is closed or its child killed, both
+    pipes are closed and every call raises ``TransportError``."""
 
     def __init__(self, command=("deep-diff-forge", "rpc"), timeout=30.0):
         super().__init__()
         self._timeout = timeout
         self._buffer = bytearray()
         self._ended = None
-        self._process = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL)
+        try:
+            self._process = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL)
+        except OSError as error:
+            # A missing or unrunnable program: the child could not be reached (register KI-274).
+            raise TransportError(f"deep-diff-forge rpc could not be started: {error}") from error
         # Both pipes are non-blocking and driven by one selector under one deadline: a blocking
         # write of a request larger than the pipe buffer would hang on a child that stops reading,
         # before any deadline was armed.
@@ -398,6 +433,10 @@ class StdioClient(_Client):
         deadline = time.monotonic() + self._timeout
         pending = memoryview(request)
         stdin, stdout = self._process.stdin.fileno(), self._process.stdout.fileno()
+        # A line written before this request is no answer to it (register KI-275): before, it was
+        # taken as this call's, and an error with id null was raised as this call's RpcError.
+        if self._buffer or self._waiting(stdout):
+            self._fail("deep-diff-forge rpc wrote a line no request asked for")
         # The buffer grows in place and only new bytes are searched, so a long answer is read in
         # time linear in its size (before, each chunk copied and rescanned the whole buffer).
         newline = self._buffer.find(b"\n")
@@ -433,11 +472,31 @@ class StdioClient(_Client):
             self._fail("the answer exceeds the daemon's maximum size")
         line = bytes(self._buffer[:newline])
         del self._buffer[:newline + 1]
+        if self._buffer:
+            # One request, one line: bytes after the answer's newline mean the child is out of
+            # step, and which line answers this request cannot be told (register KI-275).
+            self._fail("deep-diff-forge rpc wrote more than one line for one request")
         if pending is None or pending:
             # It answered before taking the whole request: the unsent tail would garble the next
             # one, so the out-of-step child is killed and the next call is a TransportError.
             self._end("it answered before taking the whole request and was killed")
         return line
+
+    def _waiting(self, stdout):
+        """Whether the child has written bytes that no request has asked for yet. End of file is
+        not such bytes: the exchange then reports the closed child as before."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(stdout, selectors.EVENT_READ)
+            if not selector.select(0):
+                return False
+        try:
+            chunk = os.read(stdout, 1 << 16)
+        except BlockingIOError:
+            return False
+        except OSError as error:
+            self._fail(f"reading the answer of deep-diff-forge rpc failed: {error}")
+        self._buffer += chunk
+        return bool(chunk)
 
     def _write(self, selector, pending):
         """Write what the pipe takes of ``pending`` and return the rest: empty once it is all
@@ -449,6 +508,8 @@ class StdioClient(_Client):
         except BrokenPipeError:
             # The child stopped reading: it may still answer (a refusal), or close without one.
             pending = None
+        except OSError as error:
+            self._fail(f"writing the request to deep-diff-forge rpc failed: {error}")
         if not pending:
             selector.unregister(self._process.stdin.fileno())
         return pending
@@ -490,6 +551,13 @@ class StdioClient(_Client):
 
     def __exit__(self, *_):
         self.close()
+
+
+def _closed_by_daemon(error):
+    """Whether a failed send means the daemon closed its end: a broken pipe, a reset (Linux, when
+    it closed with bytes unread) or "not connected" (macOS, which Python raises as a plain
+    ``OSError`` with ``errno.ENOTCONN``)."""
+    return isinstance(error, (BrokenPipeError, ConnectionResetError)) or error.errno == errno.ENOTCONN
 
 
 def _peer_uid(connection):
@@ -551,13 +619,16 @@ class SocketClient(_Client):
             raise TransportError(f"the daemon at {self._path} runs as uid {uid}, not uid {os.geteuid()}")
         # A daemon that refuses a request early (its read budget is full) answers and closes before
         # the rest arrives, so the send breaks with the answer already waiting: read it, and report
-        # the broken send only when there is none (as the Rust client does).
+        # the broken send only when there is none (as the Rust client does). It breaks as a broken
+        # pipe, a reset or "not connected" (macOS); before, "not connected" lost the answer.
         unsent, broken = memoryview(request), None
         while unsent:
             arm()
             try:
                 unsent = unsent[connection.send(unsent):]
-            except (BrokenPipeError, ConnectionResetError) as error:
+            except OSError as error:
+                if not _closed_by_daemon(error):
+                    raise
                 broken = error
                 break
         # Bytes, not text: the caller decodes under its TransportError mapping.
@@ -566,7 +637,15 @@ class SocketClient(_Client):
             if len(answer) >= MAX_REQUEST_BYTES:
                 raise TransportError("the answer exceeds the daemon's maximum size")
             arm()
-            chunk = connection.recv(1 << 16)
+            try:
+                chunk = connection.recv(1 << 16)
+            except OSError as error:
+                # After a broken send, a receive that fails as "not connected" with nothing read is
+                # the same close seen again (macOS): the send's error, the first cause, is raised.
+                # A reset is raised as itself, as in 0.11.1.
+                if broken is not None and not answer and error.errno == errno.ENOTCONN:
+                    raise broken
+                raise
             if not chunk:
                 if broken is not None:
                     raise broken

@@ -160,7 +160,7 @@ deep-diff-forge review [--probe [--cols N] [--rows N]] [--side] [--palette | --c
 deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]
 deep-diff-forge learn {status|record --stdin} [--json]
 deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]
-deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]
+deep-diff-forge --stdin-patch [--json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]] | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side | --outline | --hunks [--address A]... [--path P]...] [--max-bytes N] [--cursor C] [--require-files] [--require-hunks] [--allow-empty]
 deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [--acquisition-json | <--stdin-patch output flags>]
 deep-diff-forge agent {setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json] | check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json] | verify-branch BASE..HEAD [--json] | policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe] | hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]}
 # internal, started by the stop hook itself: agent hook seal-rankers [--ranker-dir DIR]
@@ -220,6 +220,18 @@ in `crates/deep-diff-forge-daemon/src/protocol.rs`; release 0.10.0 shipped
 protocol 2). `engine.methods` is the authoritative list. `METHODS` in
 `handler.rs` is the only route into the dispatcher, and a test keeps the two in
 step. Unknown parameters on any method are refused with `-32602` (`INVALID_PARAMS`).
+A parameter is read as its type says: `null` for an optional parameter is the parameter
+absent, on every method and every MCP tool alike (but `engine.initialize`'s `protocol`, where
+`null` names no protocol and is refused); an `integer` is any JSON number with no
+fraction (`4096` and `4096.0` alike); a `max_bytes` that is a whole number outside its range
+is refused as `max_bytes N is outside LOW..=HIGH`, whatever its size; and `review.change`
+refuses a `view` that is present and not a string (since 0.11.2; before, `4096.0` and
+`max_bytes: null` were refused and a `view` of `5` was read as the outline).
+
+A view cursor (`next_cursor` of `review.outline`, `review.hunks`, `review.change`, and the CLI's
+`--outline`/`--hunks`) is `<patch>.<selection>-<engine>.<item>.<inner>`. A cursor is a position in a listing, not a proof of what was read: the server checks that it belongs to this patch, selection and engine and that its position exists; it does not check that a page issued it. Every item is listed exactly once along a chain of cursors each taken from the page before. The three fields are the first 64 bits of SHA-256 digests: they detect a cursor used with another patch, selection or engine by accident. A cursor is not an authenticated token. A
+cursor of another engine or of 0.11.1 or earlier is refused with -32602, `invalid cursor: it
+belongs to another engine…; ask for the first page again, without a cursor`.
 
 Protocol versions are additive: a client may pass `{"protocol": N}` to
 `engine.initialize` for any integer `N` from 0 to 3, and the answer lists that
@@ -242,10 +254,10 @@ unless `--allow-empty` is passed.
 | `diff.plan` | `patch: string` | `[ranked file]` (unsealed) | 0 |
 | `diff.compute` | `patch: string, require_files?: boolean, require_hunks?: boolean` | the `deep-diff-forge.review.v0` document `--stdin-patch --json` prints for the same patch | 1 |
 | `diff.rank` | `patch: string, require_files?: boolean, require_hunks?: boolean` | the `deep-diff-forge.rank.v0` document `--stdin-patch --rank --json` prints for the same patch (with each file's code `evidence`, below), as its JSON value plus `canonical_json`: a string holding the exact bytes the CLI prints, final newline included. Because the answer carries the document twice, it reaches the 80 MiB line cap (error 8) at under half the ranking size of compact-only form | 1 |
-| `review.outline` | `patch: string, require_files?: boolean, require_hunks?: boolean, max_bytes?: integer, cursor?: string` | `deep-diff-forge.review-outline.v0`: files in review-risk order with their hunks' addresses, ranges, `@@` headings (at most 256 bytes, `section_truncated: true` if cut) and counts, no line text; `max_bytes` 1,024–16,777,216 (default 65,536); `next_cursor` continues | 1 |
-| `review.hunks` | `patch: string, require_files?: boolean, require_hunks?: boolean, addresses?: [string], paths?: [string], max_bytes?: integer, cursor?: string` | `deep-diff-forge.review-hunks.v0`: the chosen hunks verbatim (`addresses` or `paths`, not both, or all), continued at a line (`complete: false` until the hunk's last page); `max_bytes` 1,024–16,777,216 (default 65,536). A path selects every section of that path, an address every hunk with it; a repeated name selects its hunks once in order of first mention; headings capped at 256 bytes (`section_truncated: true`) | 1 |
-| `review.change` | `repo: string, selection: "staged"\|"working_tree"\|"range", range?: "A..B", include_untracked?: boolean, view?: "outline"\|"hunks"\|"review"\|"rank", require_files?: boolean, require_hunks?: boolean, addresses?: [string], paths?: [string], max_bytes?: integer, cursor?: string` | that view (`outline` default) of the change Git returns, sealed over Git's exact bytes, with an `acquisition` member (`repo`, `selection`, `base`, `target`, `include_untracked`, `omitted_untracked`); only under an `--allow-repo` root (canonical path, top level, `git_dir` and `common_dir` all inside allowed roots; `objects/info/alternates` refused); Git stopped after 30 s; Git failure is error 3; non-UTF-8 Git header is error 4 | 1 |
-| `session.open` | `patch: string` | `{session, files}` (up to 64 retained sessions and 128 MiB aggregate payload; LRU evicted) | 0 |
+| `review.outline` | `patch: string, require_files?: boolean, require_hunks?: boolean, max_bytes?: integer, cursor?: string` | `deep-diff-forge.review-outline.v0`: files in review-risk order with their hunks' addresses, ranges, `@@` headings (at most 256 bytes, `section_truncated: true` if cut) and counts, no line text; `max_bytes` 1,024–16,777,216 (default 65,536); `next_cursor` continues on the engine that listed it: a cursor of another patch, selection or engine (an earlier release's among them) is refused by name, and the listing starts again without one; required metadata can exceed the budget even when the listing is empty (that page is marked and has no next cursor); for a nonempty listing, a page is over its budget only when its smallest step (one file's entry with its first hunk (a file with no hunks is a step by itself), or one hunk of a file continued, with the page's own members) is larger than the budget; it then holds that one step, is marked `over_budget: true`, and, if more items remain, `next_cursor` continues after that step; otherwise it is null | 1 |
+| `review.hunks` | `patch: string, require_files?: boolean, require_hunks?: boolean, addresses?: [string], paths?: [string], max_bytes?: integer, cursor?: string` | `deep-diff-forge.review-hunks.v0`: the chosen hunks verbatim (`addresses` or `paths`, not both, or all), continued at a line (`complete: false` until the hunk's last page); `max_bytes` 1,024–16,777,216 (default 65,536). A path selects every section of that path, an address every hunk with it; a repeated name selects its hunks once in order of first mention; headings capped at 256 bytes (`section_truncated: true`); required metadata can exceed the budget even when the listing is empty (that page is marked and has no next cursor); for a nonempty listing, a page is over its budget only when its smallest step (one hunk's header with its first line, or one line of a hunk continued, with the page's own members) is larger than `max_bytes`; it then holds that one step, is marked `over_budget: true`, and, if more items remain, `next_cursor` continues after that step; otherwise it is null; cursors as for `review.outline` (another engine's refused by name) | 1 |
+| `review.change` | `repo: string, selection: "staged"\|"working_tree"\|"range", range?: "A..B", include_untracked?: boolean, view?: "outline"\|"hunks"\|"review"\|"rank", require_files?: boolean, require_hunks?: boolean, addresses?: [string], paths?: [string], max_bytes?: integer, cursor?: string` | that view (`outline` default) of the change Git returns, sealed over Git's exact bytes, with an `acquisition` member (`repo`, `selection`, `base`, `target`, `include_untracked`, `omitted_untracked`); only under an `--allow-repo` root (canonical path, top level, `git_dir` and `common_dir` all inside allowed roots; `objects/info/alternates` refused; a root is the directory its path named at start, and one removed, renamed or replaced since is refused); Git stopped after 30 s; Git failure is error 3; non-UTF-8 Git header is error 4; an outline or hunks view pages as `review.outline` and `review.hunks`, its cursors refused by name on another engine, and keeps room for `acquisition` in `max_bytes` | 1 |
+| `session.open` | `patch: string` | `{session, files}` (up to 64 retained sessions and 128 MiB of accounted session data, the parsed patch payload with a binary patch's body counted: [daemon reference](reference/mcp-sdk-daemon.md); LRU evicted) | 0 |
 | `session.snapshot` | `session: string` | `[ranked file]` (refreshes LRU tick; ranks outside the session lock) | 0 |
 | `session.close` | `session: string` | `{closed}` | 0 |
 | `daemon.metrics` | — | `deep-diff-forge.daemon-metrics.v0`: requests, errors and 24-bucket log₂ latency per method; admission, connection and engine counters since start ([operations](OPERATIONS_AND_DAEMON.md#observability)) | 2 |
@@ -254,6 +266,13 @@ unless `--allow-empty` is passed.
 
 `cache_entries` is always `0`: there is no response cache (`handler.rs`, decision
 D-03).
+
+For a Git change the two surfaces offer different views: the daemon's and `rpc`'s `review.change`
+takes `view` `outline`, `hunks`, `review` or `rank` and refuses `diagnostics` (error `-32602`),
+while MCP's `review_change` takes `outline`, `hunks` or `diagnostics` and refuses `review` and
+`rank`. So the daemon, `rpc` and the SDKs cannot get the diagnostics of a Git change, and MCP cannot
+get its full review or ranking. No document records a reason for the difference; it is stated
+here as it stands.
 
 **Parity:** `diff.compute`, `diff.rank` and `diff.diagnostics` share the parser,
 input seal, renderer and `InputGuards` with the CLI. `agent doctor` verifies
@@ -338,7 +357,7 @@ over stdio, one JSON-RPC message per line (`crates/deep-diff-forge-cli/src/mcp.r
 | --- | --- | --- |
 | `review_patch` | `patch`, `require_files?`, `require_hunks?`, `detail?` (`auto`\|`summary`), `paths?` | `diff.compute`; full `review.v0` up to `REVIEW_FULL_CAP` (256 KiB), else `deep-diff-forge.review-summary.v0` (up to `SUMMARY_FILE_LIMIT` = 1,000 files, same seal) |
 | `rank_patch` | `patch`, `require_files?`, `require_hunks?` | `diff.rank`: sealed `rank.v0` (text copy is canonical `--rank --json` bytes escaped via `safe_text`, `structuredContent` is its value); canonical bytes over 256 KiB return `deep-diff-forge.rank-summary.v0` with the same seal |
-| `review_outline` | `patch`, `require_files?`, `require_hunks?`, `max_bytes?`, `cursor?` | `review.outline`; `max_bytes` 2,048–33,554,432 (default 32,768) counts the whole tool result as written (both `structuredContent` and escaped text copy) via `fit_emitted` |
+| `review_outline` | `patch`, `require_files?`, `require_hunks?`, `max_bytes?`, `cursor?` | `review.outline`; `max_bytes` 2,048–33,554,432 (default 32,768) counts the whole tool result as written (both `structuredContent` and escaped text copy) via `fit_emitted`; required metadata can exceed the budget even when the listing is empty (that page is marked and has no next cursor); for a nonempty listing, a page is over its budget only when its smallest step (one file's entry with its first hunk (a file with no hunks is a step by itself), or one hunk of a file continued, with the page's own members and both copies of the result) is larger than the budget; it then holds that one step, is marked `over_budget: true`, and, if more items remain, `next_cursor` continues after that step; otherwise it is null |
 | `review_hunks` | `patch`, `require_files?`, `require_hunks?`, `addresses?`, `paths?`, `max_bytes?`, `cursor?` | `review.hunks`, budgeted the same way (`addresses` and `paths` are mutually exclusive) |
 | `diagnose_patch` | `patch`, `require_files?`, `require_hunks?`, `max_bytes?`, `cursor?` | in-process daemon diagnostics pager (`pages::page`); returns one page of `deep-diff-forge.diagnostics.v0` with `page.document_sha256` and `page.next_cursor`; `max_bytes` 12,364–33,554,432 (`3 * 4,096 + 76`, default 32,768) counts the whole tool result as written, both copies |
 | `review_change` | `repo`, `selection` (`staged`\|`working_tree`\|`range`), `range?`, `include_untracked?`, `view?` (`outline`\|`hunks`\|`diagnostics`), `require_files?`, `require_hunks?`, `addresses?`, `paths?`, `max_bytes?`, `cursor?` | `review.change` (or `change_review` + diagnostics pager for `view: "diagnostics"`), only under `--allow-repo PATH` roots; Git stopped after 30 s; adds `acquisition` member (`omitted_untracked`, `base`, `target`) |
@@ -463,7 +482,10 @@ runs in the foreground; a supervisor owns the process. A client may call
   per line, 30-second cooperative execution deadline, 30-second non-blocking
   response write deadline (`RESPONSE_WRITE_LIMIT`), 8 concurrent data connections
   plus 2 control slots (4 KiB / 5 s read cap), 64 retained sessions (LRU evicted)
-  and a 128 MiB aggregate retained session-payload budget.
+  and 128 MiB of accounted session data (the parsed patch payload, a binary patch's body
+  counted: [daemon reference](reference/mcp-sdk-daemon.md)); a request line is parsed only when
+  its parse estimate is at most 8 times its length plus 16 MiB and at most 256 MiB, and a denser
+  one is refused `INVALID_REQUEST` (-32600).
 
 See [`SECURITY.md`](../SECURITY.md) for the maintained threat model, operational
 requirements and residual risks.
@@ -510,7 +532,7 @@ carry their own versioned schema names:
 | `deep-diff-forge.diagnostics.v0` | `--diagnostics --json`, `diff.diagnostics`, MCP `diagnose_patch` / `review_change(diagnostics)`, SDKs | Every ranking label located (`<label>@line` or `<label>@file`) with `cases`, `repairs`, `not_accepted`, `texts`; JSON Schema via `schema diagnostics` |
 | `deep-diff-forge.finding.v0` / `deep-diff-forge.findings.v0` | `findings verify`, `findings.verify`, MCP `verify_findings` | Agent finding input & verified verdict (`claim_verified: false`) |
 | `deep-diff-forge.review-outline.v0` / `deep-diff-forge.review-hunks.v0` | `--outline`, `--hunks`, `review.outline`, `review.hunks`, `review.change`, MCP | Budgeted, cursor-paged review views |
-| `deep-diff-forge.review-summary.v0` / `deep-diff-forge.rank-summary.v0` | MCP `review_patch` / `rank_patch` over 256 KiB | Bounded MCP summaries with the same seal |
+| `deep-diff-forge.review-summary.v0` / `deep-diff-forge.rank-summary.v0` | MCP `review_patch` / `rank_patch` over 256 KiB | Bounded MCP summaries with the same seal: the tool result, both copies, at most 256 KiB (the JSON-RPC line adds about 150 bytes); `selected_truncated: true` when a `selected` name was cut or left out; what does not fit is counted in `omitted_files`, a path over 4,096 bytes is cut (`path_truncated: true`) |
 | `deep-diff-forge.daemon-metrics.v0` | `daemon metrics`, `daemon.metrics` | Runtime counters & 24-bucket latency histograms (`--format prometheus` renders text 0.0.4) |
 | `deep-diff-forge.hook-state.v13` | `agent hook {session-start,post-tool,stop}` | Per-session hook state (`STATE_OWN = 13`, `STATE_FLOOR = 10`, HMAC-SHA-256 keyed history, guard-file tracking) |
 | `deep-diff-forge.agent-{setup,doctor,check,verify-branch}.v0` | `agent {setup,doctor,check,verify-branch} --json` | Agent integration & branch verification documents |
@@ -574,7 +596,9 @@ annotations.
 - **Refusal reasons:** `malformed`, `stale_review`, `unknown_path`,
   `unknown_address`, `line_outside_hunk`, `duplicate` and `too_long`.
 - **Limits.** 10,000 findings per call (`MAX_FINDINGS`; the rest are `over_limit`)
-  and 8 MiB (`MAX_FINDINGS_BYTES`):
+  and 8 MiB (`MAX_FINDINGS_BYTES`); over the daemon, `rpc` and MCP a request whose findings parse
+  into more than 8 times their bytes plus 16 MiB (about 17,000 findings of a few short members) is
+  refused with -32600 before it is read:
   - the CLI exits 4 on an oversized file or non-regular file;
   - the daemon answers `RESOURCE_EXHAUSTED` (8) when the array's JSONL is over 8 MiB.
 - **CLI exits:** 0; 7 with `--require-all` when any finding is refused or over

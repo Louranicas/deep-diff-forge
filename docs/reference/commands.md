@@ -8,7 +8,7 @@
 deep-diff-forge --stdin-patch [MODE] [--require-files] [--require-hunks] [--allow-empty]
 deep-diff-forge {--git-working-tree [--include-untracked] | --git-staged | --git-range A..B} [--repo PATH] [MODE | --acquisition-json] [--require-files] [--require-hunks]
 deep-diff-forge [--] <old> <new> [MODE] [--require-files] [--require-hunks]
-# MODE: --json | --jsonl | --rank [--fail-on LIST] | --diagnostics [--fail-on LIST]
+# MODE: --json | --jsonl | --rank [--fail-on LIST [--accept-unread KINDS]] | --diagnostics [--fail-on LIST [--accept-unread KINDS]]
 #       | --cluster [--parallel serial|auto|N] | --layout inline|side-by-side
 #       | --outline | --hunks [--address A]... [--path P]...   (both: [--max-bytes N] [--cursor C])
 ```
@@ -30,11 +30,12 @@ refused when given twice; here only `--address` and `--path` repeat (and `--allo
 | `--layout inline` / `--layout side-by-side` | Text projections with old and new line numbers, as wide as the file's largest. A `\` note row follows what a row cannot show: a non-UTF-8 line shown lossily, `\ No newline at end of file`, and a removed/added pair whose printed text looks the same (a tab against the spaces it advances to, a literal `\x1b` against a raw `ESC`, a trailing or no-break space, or in side-by-side a change past the column width). Inline prints tabs raw and judges them by 8-column tab stops; side-by-side shows a tab as four spaces. Letters that only look alike (Cyrillic `а` against Latin `a`) are not noted. |
 | `--require-files` | Refuse a patch with 0 files: exit 7, empty stdout, `refused: 0 files in input (--require-files)`. |
 | `--require-hunks` | Refuse a patch with 0 hunks or 0 changed lines (header-only, rename-only, context-only): exit 7, `refused: 0 hunks in input (--require-hunks)`. |
-| `--fail-on LIST` | With `--rank` or `--diagnostics` only (any other mode: exit 2, `error: --fail-on needs --rank or --diagnostics`), on `--stdin-patch`, the Git selections and `<old> <new>`. A gate on the ranking, with one verdict under both modes: `LIST` is comma-separated, no spaces, each token a class (`security`, `integrity`, `shape`) or a label `deep-diff-forge schema signals` lists; any other token, an empty one included, is exit 2 before the input is read. The ranking or the diagnostics are printed as without the flag; then the command exits 7 when any file's `signals[]` holds a selected label (`refused: N files carry a label of LIST (--fail-on)`) or when any file's evidence list was cut at 32 rows, whatever the list (`refused: the evidence of N files was cut at 32 rows (--fail-on evidence_truncated)`), each reason line followed by the files it names, and exits 7 even when the reader closed stdout. It reads `signals[]`, not the evidence rows, so a label with no row (`hazardous_text`) or one whose rows were cut still refuses. On a patch read from stdin, a file given as binary is judged by its shape only; use `--git-*`, which reads Git's attributes and raises `diff_suppressed`, or add `binary_change` to `--fail-on`. |
+| `--fail-on LIST` | With `--rank` or `--diagnostics` only (any other mode: exit 2, `error: --fail-on needs --rank or --diagnostics`), on `--stdin-patch`, the Git selections and `<old> <new>`. A gate on the ranking, with one verdict under both modes: `LIST` is comma-separated, no spaces, each token a class (`security`, `integrity`, `shape`) or a label `deep-diff-forge schema signals` lists; any other token, an empty one included, is exit 2 before the input is read. The ranking or the diagnostics are printed as without the flag; then the command exits 7 when any file's `signals[]` holds a selected label (`refused: N files carry a label of LIST (--fail-on)`) or when any file's evidence list was cut at 32 rows, whatever the list (`refused: the evidence of N files was cut at 32 rows (--fail-on evidence_truncated)`), each reason line followed by the files it names, and exits 7 even when the reader closed stdout. It reads `signals[]`, not the evidence rows, so a label with no row (`hazardous_text`) or one whose rows were cut still refuses. A list that names a class, or a label of class security or integrity, also refuses a file whose content the product did not read (a binary section no text of which was read, a submodule pointer, a rename or copy at 100 % or with no hunks and no similarity line): `refused: N files were not read, so LIST cannot say what they hold (--fail-on unread)`, then the files with their kind, up to 32 paths per reason or acceptance note, followed by the omitted count, then what makes the product read them ([Diagnostics](diagnostics.md#gates---fail-on)). |
+| `--accept-unread KINDS` | With `--fail-on` only (without it: exit 2, `error: --accept-unread needs --fail-on`). `KINDS` is comma-separated, each `binary`, `submodule` or `renamed` (any other token, an empty one included, is exit 2): files of those kinds are not refused for being unread; they are listed in a `note: N files were not read and are accepted (--accept-unread)` on stderr, up to 32 paths per reason or acceptance note, followed by the omitted count. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. |
 | `--allow-empty` | `--stdin-patch` only, Git's flag with Git's meaning: input in which Git finds no patch (zero bytes, whitespace, prose, a commit message alone) is an empty change, exit 0 with 0 files. Without it that input is refused as `git apply` refuses it: exit 4, empty stdout, stderr `error: no_patch_in_input: …`. The Git selections on a clean tree and a file pair of identical files still answer 0 files with exit 0. |
 | `--outline` | `deep-diff-forge.review-outline.v0`: files in review-risk order, each hunk's address, ranges, `@@` heading and counts, no line text. |
 | `--hunks [--address A]... [--path P]...` | `deep-diff-forge.review-hunks.v0`: the chosen hunks verbatim (all, by address or by path). A long hunk continues at a line (`complete: false`). |
-| `--max-bytes N` · `--cursor C` | For `--outline` / `--hunks`: the most bytes the answer may take (1 KiB–16 MiB, default 64 KiB), and the `next_cursor` of the previous page. The page prints as one line of JSON, the daemon's page byte for byte. |
+| `--max-bytes N` · `--cursor C` | For `--outline` / `--hunks`: the most bytes the answer may take (1 KiB–16 MiB, default 64 KiB), and the `next_cursor` of the previous page (a cursor of another engine, an earlier release's included, exits 2: `invalid cursor: it belongs to another engine…`); required metadata can exceed the budget even when the listing is empty (that page is marked and has no next cursor); for a nonempty listing, a page is over its budget only when its smallest step (for `--outline` one file's entry with its first hunk (a file with no hunks is a step by itself), or one hunk of a file continued; for `--hunks` one hunk's header with its first line, or one line of a hunk continued; with the page's own members) is larger than the budget; it then holds that one step, is marked `over_budget: true`, and, if more items remain, `next_cursor` continues after that step; otherwise it is null. The page prints as one line of JSON, the daemon's page byte for byte. |
 | `--acquisition-json` | Git input only: the `deep-diff-forge.git-acquisition.v0` identity of what Git returned. |
 
 Git selections run Git with a fixed argv and stop it after 120 s (`TimedOut`, exit 3), so a
@@ -127,7 +128,7 @@ A gate should **always pass both guards**. When both fail, the files guard repor
 ## The review cockpit
 
 ```bash
-git diff | deep-diff-forge review                    # interactive (needs a terminal)
+git diff | deep-diff-forge review                    # interactive: needs a terminal on standard output (redirected, exit 2)
 git diff | deep-diff-forge review --side             # start side by side
 git diff | deep-diff-forge review --findings found.jsonl   # load verified agent findings as notes
 git diff | deep-diff-forge review --probe            # one headless frame for CI and agents
@@ -146,13 +147,25 @@ git diff | deep-diff-forge review --probe --cols 120 --rows 40 --cmd rank
 | `T` | cycle theme (dark · midnight · mono) |
 | `:` · `?` | command palette · key help |
 | `Ctrl-d` / `Ctrl-u` · `PageDown` / `PageUp` | scroll the diff |
-| `q` · `Esc` | quit · close the overlay |
+| `q` · `Ctrl-C` · `Esc` | quit · quit · close the overlay |
 
 The mouse works too: the wheel scrolls, and clicks select the file on the row clicked, focus
 the diff when inside its pane and open menus; a click on a border or the status bar does
 nothing. The palette (`:` in the app, or `--palette` / `--cmd NAME` headless) runs `rank`,
 `outline`, `cluster`, `summary`, `notes`, `review`, `daemon`, `learning` and `maturity`
-against the loaded review. An unknown name or a non-numeric size is a usage error (exit 2).
+against the loaded review; the wheel moves through it. An unknown name or a non-numeric size is
+a usage error (exit 2); `--cols` or `--rows` without `--probe`, and `--palette` with `--cmd`, have
+no effect and say so in one `note:` line on stderr.
+
+SIGTERM, SIGHUP and SIGINT give the terminal back as `q` does and exit with 128 plus the signal's
+number. The cockpit shows the `\ No newline at end of file` and `\ non-UTF-8 line, shown lossily`
+notes wherever the layouts print them (a context line that carries one is never folded); the
+look-alike note (`\ differs from its pair only in bytes shown alike`) is judged by the cells each
+surface shows, so `--layout` and the cockpit can differ on it in either direction. The judgement
+compares each line's text as the cockpit lays it out; a character the terminal library paints in
+no cell (a combining mark with no base before it) is not seen by it, so two lines that differ only
+in such characters carry no note, as in 0.11.1. A note's title
+reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 ## Source files
 
@@ -178,7 +191,7 @@ deep-diff-forge rpc [--allow-repo PATH]...      # the daemon's JSON-RPC over std
 deep-diff-forge agent setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # print the MCP registration and the hooks, never written (agent-hooks.md)
 deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # the agent surfaces agree; --gate: every link a judged stop needs
 deep-diff-forge agent hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]  # the hook commands agent setup --hooks prints
-deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]  # the units a stop judges, judged with its judge and policy (agent-hooks.md)
+deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]  # the working-tree, staged and selected commit units the check reconstructs, judged with the selected judge and base policy (agent-hooks.md: which, with a session, by default and by an option)
 deep-diff-forge agent verify-branch BASE..HEAD [--json]  # every commit of the range passed by a stop in the project's ledger, else exit 7 (agent-hooks.md)
 deep-diff-forge agent policy-accept --commit C [--policy NAME] [--judge PATH] [--yes-from-pipe]  # record an acceptance of the policy at C: a local convention any process running as this user can invoke, not authentication (agent-hooks.md)
 deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-format text|json]|health|status|metrics [--format json|prometheus] [--out PATH]|stop} [--socket PATH]

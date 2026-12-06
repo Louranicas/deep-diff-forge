@@ -258,9 +258,11 @@ pub enum GitAcquireError {
         detail: String,
     },
     /// A side of a direct file comparison is not something DDF compares: a symbolic link, a
-    /// directory, a special file, or more bytes than the budget.
+    /// directory, a special file, or more bytes than the budget; or an untracked entry of a
+    /// working-tree acquisition that DDF does not review as it stands (a symbolic link to a
+    /// directory).
     FileRefused {
-        /// `old`, `new`, or `old and new` for the shared byte budget.
+        /// `old`, `new`, or `old and new` for the shared byte budget; `untracked` for an entry.
         side: &'static str,
         /// What was refused and why.
         detail: String,
