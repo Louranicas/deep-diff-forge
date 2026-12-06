@@ -15,7 +15,7 @@ to a compared path, an untracked link to a FIFO, an untracked repository outside
 replaced while a server runs, filters a repository defines run by the hooks, the hooks' scratch
 repository inside the Git directory, a judge that inherited the variables that redirect Git, a gate
 that passed files it did not read, the review council's sandbox, and a quoted name that could close
-its own quotes: [DDF-2026-013](docs/advisories/DDF-2026-013.md). Thirty-one packages landed, each
+its own quotes: [DDF-2026-013](docs/advisories/DDF-2026-013.md). Thirty-two packages landed, each
 read by two or three reviewers.
 
 Know before installing: many refusals are the security fix itself, each with its remedy in the

@@ -2171,8 +2171,12 @@ records say who found what, and the register numbers what they found):
 | RAW-UNSAFE | `5960786e` | A | round 1: the Claude reviewer GO, Vesper NO-GO (KI-368), Astra NO-GO (four sentences); fix round (9 rows): Vesper GO, the Claude reviewer GO with one cut, Astra's two cuts made |
 
 A thirty-second package, lane ENV-2 (KI-372, KI-373: found after the cut in the published 0.11.1 and
-on `5960786e`), lands before the tag; its record, readers and CI are not in this section (the
-branch merges it when it has landed).
+on `5960786e`), landed before the tag as `078052b3` on the release branch and was merged into this
+branch as `a3e8aa42` (its landing record `ENV2.md`): its integration gate `gate-env2-merge-1` 37 of
+37, run alone; two CI runs through CI-only commits of the lane's exact tree (47689329520 and
+47693319197), each read to the end, every non-mutation job green; readers: round 1 Vesper GO, the
+Claude reviewer GO, Astra NO-GO (four wordings), one fix round of words and members, then three GO on
+`f88858ea`.
 
 **Plants.** Twenty-four of the thirty-one landing records name the plants their lane ran (a
 property removed from the product code, each test that holds it seen red by its own message); the
