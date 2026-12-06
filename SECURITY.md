@@ -197,7 +197,7 @@ by confining Git on Linux). The test `the_threat_table_is_held_word_for_word`
 | 3 | A repository's author and a process writing under the root while a `review_change` call runs | concurrent | as row 2, and a checked path replaced by a link is read, its bytes in the answer (L3b) | a filter written into the configuration after the listing runs (L3a) | as row 2 | as row 2 | none beyond row 2: every check is followed by a use | stated limits L3a, L3b |
 | 4 | A client of `mcp`, `rpc` or the daemon socket of a server given `--allow-repo ROOT` | static | every repository under the roots, its untracked files that are not ignored, and every commit a revision names; no list per repository | as row 2 | as row 2 | as row 2 | the operator who starts the server and names the roots; a stdio client is the process that started the server, and a socket client must be the same user | stated limits L4a, L4b |
 | 5 | An agent confined to its workspace (the root) while the server is not | static and concurrent | rows 2 and 3, the agent in both roles: the server reads for it what it cannot | rows 2 and 3 | rows 2 and 3 | as row 2 | the agent's confinement, which does not reach Git started by the server | **Decision 7:** stated limits L2a, L2b, L3a, L3b, L5a |
-| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b); a checked-out submodule's Git directory wherever its `.git` names it (L6a); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d) | the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace, and through an `objects` link, the modification times of existing objects there (L6a) | the hooks' messages to the agent, with the ids of commits read through links inside the Git directory (L6a); a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6d, L6f, L6g |
+| 6 | The hooks, outside an agent's sandbox, with the agent confined to its workspace | static and concurrent | the project's Git directory, object store and `info/exclude` (L6a, L6b); a checked-out submodule's Git directory wherever its `.git` names it (L6a); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g) | the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration by a process that can write the user's state directory (row 8) | the hooks' records under the Git common directory; the state directory, the hooks' scratch repositories in it included; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace, and through an `objects` link, the modification times of existing objects there (L6a) | the hooks' messages to the agent, with the ids of commits read through links inside the Git directory (L6a); a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it | the judge on the pull request; the hooks are advice | the decision of row 5: stated limits L6a, L6b, L6f, L6g |
 | 7 | An agent or shell running as the user, unconfined, and the hooks | static and concurrent | everything the user can | everything the user can | the settings, Git's records, the hooks' state, key, ledger, scratch and judge | the hooks' messages | the judge on the pull request; the hooks are advice, not a boundary | stated limit L7a |
 | 8 | Another process of the same user | concurrent | everything the user can, between any check and its use | everything the user can | everything the user can | none of DDF's | the OS account is the boundary: owner-only modes, socket credentials and private directories do not keep it out | stated limit L8a |
 | 9 | The user's protected Git configuration (global, system, command) and the filters it installs | static | (trusted) | its filters, on the files a repository's attributes choose, unless the repository's configuration names the same driver ("Repository reads are opt-in", below) | what its filters write | their output, which is what the repository stores (a Git LFS pointer) | the user, as Git's own model has it | trusted (decided 2026-10-31) |
@@ -263,16 +263,15 @@ Stated limits by row:
   object store the `objects` link names. A checked-out submodule whose `.git` names a Git
   directory outside the workspace puts that directory's `HEAD` into the patch given to the judge,
   not into a hook's message: the hooks do not run the look `review_change` runs. The patch lies in
-  the stop's scratch directory under the Git common directory while the stop runs. At normal exit
-  the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the
-  patch under the Git common directory. A later hook that allocates scratch examines up to 4,096
+  the stop's scratch directory while the stop runs: in the user's state directory since 0.11.2
+  (`deep-diff-forge/scratch`), under the Git common directory before. At normal exit the hook
+  attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch
+  there. A later hook that allocates scratch examines up to 4,096
   entries and attempts to remove eligible stale directories it can lock. ("One deadline for each
   hook" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and
   this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)
 - **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on
   what stands there.
-- **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory,
-  where a writer of that directory can add a filter to its configuration.
 - **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can
   have its filter run by the hook's Git.
 - **L6g** (row 6): files the repository's configuration names outside the workspace
@@ -1016,20 +1015,37 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   one of the user, an `info/attributes` line and `core.autocrlf`, and require the same bytes
   and no run.
 - **The hooks' Git work stages nothing in the repository.** The index that is filled and
-  the objects that are written are in a scratch directory under the Git common directory
-  (`deep-diff-forge/`), removed when the hook ends; the repository's object store and
+  the objects that are written are in a scratch directory in the user's state directory
+  (`deep-diff-forge/scratch`, mode 0700, beside the sessions' state; since 0.11.2, lane C2.4:
+  under the Git common directory before, where whatever could write the Git directory could add
+  a filter to the scratch repository's configuration between its `git init` and the staging,
+  and a filter the tree's `.gitattributes` names then ran: measured on 0.11.1 in 12 to 20 of 20
+  tries per hook), removed when the hook ends. It must lie outside the project's working tree,
+  Git directory, common directory and every linked working tree the repository records, as it
+  resolves and as it reads with `..` taken out; a state directory set inside one, or reached
+  through a link into one, makes the hook UNJUDGED and `agent check` refuse (exit 3), with the
+  remedy, and no scratch is made in the repository instead
+  (`a_state_directory_inside_the_repository_makes_no_scratch_there`,
+  `a_check_whose_state_directory_lies_inside_the_project_refuses`). A process of the same user
+  can still write it (threat table, row 8), and the scratch repository still borrows the
+  repository's object store through its alternates file. The repository's object store and
   configuration are only read, and no command of DDF's stages content in its index. Stated: the
   listing of intent-to-add entries (`git diff --name-only`, the index against the working
   tree), run by the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have Git refresh the timestamp cache in
   the repository's index when a tracked file's time changed and its content did not, as a
   plain `git diff` does (no content, nothing staged, no ref; it takes `index.lock` for that
   moment, so a Git command of the user's at the same instant can fail on the lock; threat table,
-  row 6). For scratch names created before 0.11.0: a scratch directory that a killed hook left
-  (`tmp-<pid>`) is removed by a later hook that allocates scratch once `/proc` says its process
-  is gone: only a directory directly under `deep-diff-forge/`,
-  never what a link of that name points at. Two hooks in different process-id namespaces
-  that share one repository can take each other's process for gone; the hook that loses its
-  directory then reports UNJUDGED, not a pass.
+  row 6). A scratch directory a killed hook left (`tmp-r…`, mode 0700) is removed by a later
+  hook of any repository, under that directory's lock: a hook holds a lock (`flock`) on its own
+  while it works, so a live hook's is never taken, also from another repository
+  (`a_check_of_another_repository_leaves_a_live_stop_s_scratch`). What a build before 0.11.2
+  left under `deep-diff-forge/` in the Git common directory is removed the same way by the next
+  hook of that repository. For scratch names created before 0.11.0: a scratch directory that a
+  killed hook left (`tmp-<pid>`) is removed once `/proc` says its process is gone. Only a
+  directory directly under the scratch directory is removed, never what a link of that name
+  points at. Two hooks in different process-id namespaces that share one repository can take
+  each other's process for gone by that rule; the hook that loses its directory then reports
+  UNJUDGED, not a pass.
 - **Four files per session, and two shared by the account, in the user's state directory.**
   `deep-diff-forge/hooks` under an absolute `$XDG_STATE_HOME`, else under `~/.local/state`: a
   session's state, the list of commits named when it began, the list of judged commits and its
@@ -1066,7 +1082,9 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   directory lies inside a working tree of any repository (a home directory that is a dotfiles
   repository, or another working tree of the session's own project), Git leaves the hooks'
   files out of `git status` and `git add --all`, and a stop that judges that tree does not
-  judge them as the agent's change. None is made where the state directory is itself the top
+  judge them as the agent's change (since 0.11.2 a stop or a check whose scratch directory, beside
+  the state, would lie in a working tree of the session's own project judges nothing there and
+  says so: "The hooks' Git work stages nothing in the repository", above). None is made where the state directory is itself the top
   of a working tree (a `.git` stands in it): there the `*` would hide every untracked file of
   that tree. An agent that removes or replaces the file, or puts a `.git` entry in the
   directory before the first state is kept, gets the hooks' files judged as before 0.11.1
@@ -1154,8 +1172,9 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   prevents the pending saves of every session that keeps its state there, and the advice that
   needs such a save.
 - **Each directory of the hooks is a directory of its own.** `deep-diff-forge/` under the Git
-  common directory and `deep-diff-forge/hooks` in the state directory are made with mode
-  0700; when a symbolic link or a file stands at either the hook does not run and says so. A
+  common directory, and `deep-diff-forge/hooks` and `deep-diff-forge/scratch` in the state
+  directory, are made with mode 0700; when a symbolic link or a file stands at one the hook
+  does not run and says so. A
   state file is opened without following a link, must be a regular file of at most 4 MiB
   (the list of commits beside it: 67 MiB), and is written to a new file of mode 0600 that
   is moved into place. These are checks by
@@ -1237,7 +1256,10 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   into the hooks' state directory where that lies inside a working tree: the hooks'
   `.gitignore` there ignores it, and it is not judged while it is not staged (staged, it is
   judged). Measured on the 0.11.1 candidate, it is hidden exactly as a file under a
-  self-ignoring `.gitignore` is (the cases H1 and H1c of P5d's design).
+  self-ignoring `.gitignore` is (the cases H1 and H1c of P5d's design). Since 0.11.2 a stop from
+  such a tree of the session's own project judges nothing at all (UNJUDGED with the remedy: the
+  hooks' scratch directory would lie in that tree), staged or not
+  (`a_file_put_into_the_hooks_directory_is_judged_once_staged`).
 - **A Git directory inside one of the project's working trees is not supported** (known issue
   of 0.11.1). Where it lies there (`git init --separate-git-dir` into the tree), Git lists its
   own files as untracked, and every stop judges them, with the hooks' records and scratch, as

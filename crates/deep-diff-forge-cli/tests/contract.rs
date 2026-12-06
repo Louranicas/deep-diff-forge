@@ -2299,18 +2299,22 @@ enum Out {
     Full,
 }
 
-/// Run the binary in `dir` (its own `HOME`) with stdout as `out` says.
+/// Run the binary in `dir`, with `home` as its `HOME`, and stdout as `out` says. The home lies
+/// outside the repository a class runs in: since lane C2.4 of 0.11.2 `agent check` refuses
+/// where the hooks' scratch directory would lie inside the project (a home that is the working
+/// tree; `a_check_whose_state_directory_lies_inside_the_project_refuses` holds that member),
+/// and these runs drive the refusal classes, not that one.
 fn run_refusal(
     args: &[String],
     stdin: &str,
-    dir: &std::path::Path,
+    (dir, home): (&std::path::Path, &std::path::Path),
     out: Out,
 ) -> (Option<i32>, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
     command
         .args(args)
         .current_dir(dir)
-        .env("HOME", dir)
+        .env("HOME", home)
         .env_remove("XDG_STATE_HOME")
         .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::piped())
@@ -2389,9 +2393,11 @@ fn first_reason(stderr: &str) -> Option<(&str, &str)> {
 #[test]
 fn every_refusal_names_its_reason_on_stderr() {
     let scratch = deep_diff_forge_testkit::Scratch::new("refusal-reasons");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     for (class, tag, form) in refusal_classes() {
         let (args, stdin, dir, want) = refusal_driver(&class, &scratch);
-        let (code, stdout, stderr) = run_refusal(&args, &stdin, &dir, Out::Piped);
+        let (code, stdout, stderr) = run_refusal(&args, &stdin, (&dir, &home), Out::Piped);
         assert_eq!(code, Some(7), "{class}: {stderr}");
         assert_eq!(
             first_reason(&stderr),
@@ -2414,6 +2420,8 @@ fn every_refusal_names_its_reason_on_stderr() {
 #[test]
 fn a_closed_stdout_keeps_every_verdict_refusal() {
     let scratch = deep_diff_forge_testkit::Scratch::new("closed-stdout");
+    let home = scratch.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let full = std::path::Path::new("/dev/full").exists();
     let mut verdicts = 0;
     for (class, tag, form) in refusal_classes() {
@@ -2426,7 +2434,7 @@ fn a_closed_stdout_keeps_every_verdict_refusal() {
             if out == Out::Full && !full {
                 continue; // no /dev/full on this platform (Linux has it; the gate runs on Linux)
             }
-            let (code, _, stderr) = run_refusal(&args, &stdin, &dir, out);
+            let (code, _, stderr) = run_refusal(&args, &stdin, (&dir, &home), out);
             assert_eq!(
                 (code, first_reason(&stderr)),
                 (Some(7), Some((want.as_str(), tag.as_str()))),
@@ -2563,11 +2571,11 @@ const THREAT_ROWS: [[&str; 9]; 12] = [
         "The hooks, outside an agent's sandbox, with the agent confined to its workspace",
         "static and concurrent",
         "the project's Git directory, object store and `info/exclude` (L6a, L6b); a checked-out submodule's Git directory wherever its `.git` names it (L6a); files outside the workspace that the repository's configuration names (`include.path`, `core.attributesFile`, `diff.orderFile`): read by Git, not repeated in a hook's words (L6g)",
-        "the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration under the Git common directory (L6d)",
-        "the hooks' scratch directory and records under the Git common directory; the state directory; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace, and through an `objects` link, the modification times of existing objects there (L6a)",
+        "the hooks' Git calls that compare a working tree run with the repository's and each submodule's own filters switched off; a filter written into the configuration while a hook runs (L6f); a filter written into the hooks' scratch configuration by a process that can write the user's state directory (row 8)",
+        "the hooks' records under the Git common directory; the state directory, the hooks' scratch repositories in it included; the index's cached stat data; through an `index` that is a link, the file it points at, also outside the workspace, and through an `objects` link, the modification times of existing objects there (L6a)",
         "the hooks' messages to the agent, with the ids of commits read through links inside the Git directory (L6a); a failing Git command is named with its exit status and a fixed sentence, as `review_change` names it",
         "the judge on the pull request; the hooks are advice",
-        "the decision of row 5: stated limits L6a, L6b, L6d, L6f, L6g",
+        "the decision of row 5: stated limits L6a, L6b, L6f, L6g",
     ],
     [
         "7",
@@ -2640,7 +2648,7 @@ const THREAT_ROWS: [[&str; 9]; 12] = [
 /// The stated limits under that table, each item whole (its lines joined by one space), as the
 /// document must have them (review of C2 part one, Astra M4 and C2-CL-M3: only ids and rows were
 /// read, and a limit's prose could change unseen).
-const THREAT_LIMITS: [&str; 18] = [
+const THREAT_LIMITS: [&str; 17] = [
     "- **L2a** (row 2): files the repository's configuration names outside the root (`include.path`, `core.attributesFile`, `core.excludesFile`, `diff.orderFile`) are read by Git; their words are not in an answer, and they can influence it. Open until Git is confined.",
     "- **L2b** (row 2): the static look refuses a symbolic link, a FIFO or a device under the Git directory and the common directory, a `.git` that is a link, and a Git directory that contains a `reftable/tables.list` entry (the enumerated layouts; \"Repository reads are opt-in\", below). A socket is let through: it cannot be opened as a file, and Git's file-system monitor is switched off; a socket at an unused path did not affect the measured answers; at a path Git reads, the Git operation can fail. The look covers the repository's own Git directories in every selection (it opens and lists the directories under them, an absorbed submodule's among them) and, before a working-tree read, the Git directory of each submodule with a `.git` entry (since C2.8). Only a working-tree read reads a submodule's HEAD, and a working-tree answer can carry the changed submodule's HEAD (0.9.0 to 0.11.1 put an outside HEAD's commit id in one, measured). A submodule Git directory this server cannot verify (outside the allowed roots, reached through a symbolic link above the gitlink's entry, named by a `.git` entry in a form it does not read as Git reads it, holding a symbolic link, a FIFO or a device, or not looked through within its bounds) refuses the working-tree read. A gitlink whose working-tree entry is a regular file or a symbolic link, or lies under a regular file, is not looked at (since C2.8b). Git can open a regular file that replaced the entry and include its contents in the diff; it does not descend into that file as a submodule. For a symbolic link at the entry Git reads the link's text and nothing through the link. Where a regular file stands above the entry, a read with untracked files can read that file as an untracked file. Measured with Git 2.56.1. These entry-type decisions describe the tree as it stood when it was looked at (L3b). A working-tree review is refused when a submodule Git directory that requires a separate walk contains a reftable/tables.list entry. An absorbed submodule under an already walked directory can be answered. Staged and range skip the submodule-specific check. Their initial repository walk can enumerate an absorbed submodule's Git directory and can refuse the request. In the measured cases these selections did not open the submodule's HEAD. A working-tree read lists the whole index (`git ls-files --stage`), and a listing over 64 MiB is refused (\"Git output exceeds the 67108864-byte budget\": about 600,000 tracked files at ordinary path lengths, fewer with long paths). Before the look, the server's first Git process reads the repository's control files (`.git`, `HEAD`, `commondir`, `config` with its includes, `config.worktree`) through such a link; its answer is three directories, each checked. Layouts the look does not enumerate stay open until Git is confined. On 0.11.1, `objects` and `refs` as links to a repository outside the root put its history in a range and a working-tree answer, and an `index` that is a link had a working-tree read refresh the file outside (measured). On macOS, which resolves no path of 1,024 bytes or more, a submodule whose `.git` file or `commondir` names its directory by a joined spelling that long is refused (already observed before C2.8m on the macOS CI image: C2.8b's own check, by the system's path limit). Git can resolve a long `commondir` spelling when the resolved path it builds stays within the system's limit, and does not resolve the target of such a `.git` file (it checks the spelling with `/HEAD` appended): the refusals measured on the macOS CI job, Git's reading from its source.",
     "- **L2c** (row 2): a file under a root is in scope by its name there: an untracked hard link to a file that also has a name outside the roots is read (measured).",
@@ -2651,9 +2659,8 @@ const THREAT_LIMITS: [&str; 18] = [
     "- **L4a** (row 4): the roots are the only grant: any client of the server reads every change under them.",
     "- **L4b** (row 4): over stdio a request has no deadline of its own; each Git call of a `review_change` has 30 s.",
     "- **L5a** (row 5): a confined agent that can write under a root can use rows 2 and 3 to have the server read or run what the agent itself cannot.",
-    "- **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git, for reads and for the index's refresh, which rewrites the file an `index` link points at (measured: a stop and `agent check`, 0.11.1 and this build; `an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated`). With `objects` and `refs` linked to a repository outside the workspace, that repository's history is the project's to the hooks: a session's start and its stops name its commits by their ids, the project's records under the Git common directory (`ledger.jsonl`, `policy.jsonl`) keep those ids, the judge is given that repository's content in the patch and the policy at that repository's commit, and staging refreshes the modification times of existing objects in the object store the `objects` link names. A checked-out submodule whose `.git` names a Git directory outside the workspace puts that directory's `HEAD` into the patch given to the judge, not into a hook's message: the hooks do not run the look `review_change` runs. The patch lies in the stop's scratch directory under the Git common directory while the stop runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch under the Git common directory. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock. (\"One deadline for each hook\" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)",
+    "- **L6a** (row 6): links inside the project's Git directory are followed by the hooks' Git, for reads and for the index's refresh, which rewrites the file an `index` link points at (measured: a stop and `agent check`, 0.11.1 and this build; `an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated`). With `objects` and `refs` linked to a repository outside the workspace, that repository's history is the project's to the hooks: a session's start and its stops name its commits by their ids, the project's records under the Git common directory (`ledger.jsonl`, `policy.jsonl`) keep those ids, the judge is given that repository's content in the patch and the policy at that repository's commit, and staging refreshes the modification times of existing objects in the object store the `objects` link names. A checked-out submodule whose `.git` names a Git directory outside the workspace puts that directory's `HEAD` into the patch given to the judge, not into a hook's message: the hooks do not run the look `review_change` runs. The patch lies in the stop's scratch directory while the stop runs: in the user's state directory since 0.11.2 (`deep-diff-forge/scratch`), under the Git common directory before. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later hook that allocates scratch examines up to 4,096 entries and attempts to remove eligible stale directories it can lock. (\"One deadline for each hook\" in [the agent hooks reference](docs/reference/agent-hooks.md); measured on 0.11.1 and this build; `links_inside_the_git_directory_are_followed_by_the_hooks_as_stated`.)",
     "- **L6b** (row 6): the hooks read the repository's `info/exclude` themselves, with no bound on what stands there.",
-    "- **L6d** (row 6): the hooks' scratch repository lies under the project's Git common directory, where a writer of that directory can add a filter to its configuration.",
     "- **L6f** (row 6): a process that rewrites the repository's configuration while a hook runs can have its filter run by the hook's Git.",
     "- **L6g** (row 6): files the repository's configuration names outside the workspace (`include.path`, `core.attributesFile`, `diff.orderFile`) are read by the hooks' Git; their words are not in a hook's message, and they can influence it (measured for each key with a FIFO there, which held the hooks' Git until a hook's time ran out, on 0.11.1 and this build; `core.excludesFile` named there was not read by a hook). Open until Git is confined.",
     "- **L7a** (row 7): an agent that runs as the user can edit everything the hooks read and keep; the hooks guard against honest mistakes (\"Not a boundary\", under Agent hooks).",

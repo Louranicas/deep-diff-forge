@@ -1158,6 +1158,53 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   followed by 32 panic locations, the new location takes one place and the last panic location
   leaves the list. Both signals remain on the file and `evidence_truncated` is true. A token glued
   to further characters of its alphabet is not flagged by the three exact forms.
+### Security (lane C2.4: the hooks' scratch repository and what a hook's Git and judge inherit)
+
+- **The hooks' scratch repository is made in the user's state directory** (lane C2.4, register
+  KI-011; limit L6d removed). It was made under the judged repository's Git common directory
+  (`deep-diff-forge/tmp-r…`), where whatever could write the Git directory (an agent confined to
+  its workspace) could add a filter to its configuration between its `git init` and the staging,
+  and a filter the tree's `.gitattributes` names then ran: measured on 0.11.1 and on the base with
+  a writer that watched the directory (inotify), the filter ran in 15, 15, 17, 13, 20 and 17 of 20
+  tries (a stop, `agent check` and `agent doctor --gate`, each from the main tree and from a
+  linked tree). It is `tmp-r…` in `deep-diff-forge/scratch` in the user's state directory now
+  (mode 0700, beside the sessions' state in `deep-diff-forge/hooks`), for every hook, `agent check`,
+  `agent doctor --gate`, `agent policy-accept` and `agent verify-branch`; the same writer ran its
+  filter in none of 20 tries of each (a writer watching the user's state directory instead, a
+  process of the same user, ran it in 7 to 9 of 10: the stated limit below). It must lie outside the project's working tree, Git directory, common
+  directory and every linked working tree the repository records, as it resolves and as it reads
+  with `..` taken out, or nothing is made and the hook refuses with words; it is never made in the
+  repository instead. A scratch directory a killed hook left is removed by a later hook of any
+  repository under that directory's lock, never a live one; what a build before 0.11.2 left under
+  the Git common directory is cleared as before, never through a link. A process of the same user
+  can still write the scratch directory (threat table, row 8), and the scratch repository still
+  borrows the judged repository's object store through its alternates file
+  (`the_hooks_scratch_repository_is_outside_the_repository`,
+  `a_state_directory_inside_the_repository_makes_no_scratch_there`,
+  `a_check_whose_state_directory_lies_inside_the_project_refuses`,
+  `a_check_of_another_repository_leaves_a_live_stop_s_scratch`,
+  `a_scratch_left_under_the_common_directory_is_cleared_without_following_a_link`).
+- **Changed behaviour, refused where 0.11.1 answered** (lane C2.4, the security fix itself): where
+  the user's state directory (`$XDG_STATE_HOME`, else `$HOME/.local/state`) lies inside the
+  project's working tree, Git directory, common directory, main working tree or a linked working
+  tree, or reaches into one through a link, or cannot be made, or is not named at all (no absolute
+  `XDG_STATE_HOME` or `HOME`), 0.11.1 made its scratch in the Git common directory and judged.
+  Among them: a home directory that is another working tree of the session's project (0.11.1's
+  P5d layouts: the home directory the main tree and the project a linked one, the other way
+  round, and a dotfiles repository whose linked tree is the project), where 0.11.1 kept the
+  hooks' files out with the state directory's `.gitignore` and judged the agent's change; and no
+  state directory at all, where 0.11.1's stop judged the working tree without the state (F12.d).
+  Now `agent check` with a judge judges nothing and exits 3 with "error: the check judged nothing:
+  the hooks' scratch directory … lies inside the project's working tree …: point XDG_STATE_HOME
+  (or HOME) outside it" on stderr and nothing on stdout (also with `--require-pass`, `--json` and
+  `--session`; never "there is no unit to judge", never exit 0); a stop is UNJUDGED with those
+  words ("The stop hook did not run: …"), and the advice after a tool call says once that it did
+  not run; `agent doctor --gate` fails its `chain` and `patch` links with them; `agent policy-accept`
+  exits 3 with them where it reaches its scratch (read from the code, not measured: the probe met
+  an earlier refusal); `agent verify-branch` refuses (exit 7, `branch_unverified`, the words in `unverified`). A
+  CI agent whose home directory is the workspace is the usual case: set `XDG_STATE_HOME` (or
+  `HOME`) to a directory outside the checkout. A check with no judge stages nothing and is
+  UNJUDGED for that reason, as before.
 ### Dependencies
 
 - **`nix` 0.31.3 to 0.32.0** (Dependabot pull request 125, with the fuzz harness's

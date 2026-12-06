@@ -102,6 +102,16 @@ fn refuse(why: &str) -> ! {
     std::process::exit(exit::USAGE);
 }
 
+/// The hooks' scratch directory cannot be had (it lies inside the project, or cannot be made):
+/// the check refuses before it writes anything, with the reason on stderr and exit 3 (check the
+/// environment), with `--require-pass` and `--session` too. It is never a check that judged
+/// nothing (lane C2.4 of 0.11.2, answer (a) of C2.4-Q1: 0.11.1 made the scratch repository in the
+/// project's Git common directory and judged there).
+fn scratch_refused(why: &str) -> ! {
+    eprintln!("error: the check judged nothing: {why}");
+    std::process::exit(exit::IO);
+}
+
 /// The document `deep-diff-forge.agent-check.v0`: what was judged, with what, and what that
 /// says of a stop. A check that cannot judge says why in `unjudged` and has no unit.
 #[expect(
@@ -158,7 +168,8 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         (tips, session),
     ) {
         Ok(checked) => checked,
-        Err(why) => return unjudged(doc, &differs, &why),
+        Err(crate::hook_run::CheckFailed::Unjudged(why)) => return unjudged(doc, &differs, &why),
+        Err(crate::hook_run::CheckFailed::Scratch(why)) => scratch_refused(&why),
     };
     doc["base"] = json!({"commit": checked.base, "from": from});
     doc["ledger"] = match &checked.recorded {
