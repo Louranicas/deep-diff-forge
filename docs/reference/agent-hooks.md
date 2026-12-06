@@ -439,7 +439,8 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   and `GIT_QUARANTINE_PATH` reach neither the hook's Git nor the judge: since lane ENV-2 they are among
   the variables the product removes from its own Git calls (before, `GIT_REFERENCE_BACKEND=reftable`
   made the hook report that `HEAD` names no commit and `GIT_QUARANTINE_PATH` made preparation of its
-  scratch repository fail). Measured on thirteen commit shapes (a text change, a rename, a mode change,
+  scratch repository fail on the measured stop and `agent check`). Measured on thirteen commit
+  shapes (a text change, a rename, a mode change,
   a deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
   path with a space, a path that is not UTF-8, a symlink, CRLF, a 3.6 MiB file): the hook's
   patch is byte-equal to forge-warden's `scripts/make_patch.sh` for each, and forge-warden at

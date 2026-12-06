@@ -4043,7 +4043,7 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 /// neither the hook's Git nor the judge: since lane ENV-2 they are among the variables the product
 /// removes from its own Git calls (before, `GIT_REFERENCE_BACKEND=reftable` made the hook report
 /// that `HEAD` names no commit and `GIT_QUARANTINE_PATH` made preparation of its scratch repository
-/// fail).
+/// fail on the measured stop and `agent check`).
 const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
 
 /// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of

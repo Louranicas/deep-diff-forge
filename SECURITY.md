@@ -1601,7 +1601,7 @@ says when it closed:
   filters reads what every other Git call reads: since 0.11.2 (lane ENV-2) `GIT_CONFIG`, which Git
   reads only in `git config` and which pointed that listing at another file while a filter of the
   repository's own `.git/config` ran (0.11.1 too), is removed from every Git call the product makes
-  (`git_config_never_hides_a_filter_the_repository_defines`). Whoever can write those files already runs code as the user without Git (the
+  (`git_config_never_hides_a_filter_the_repository_defines`). Whoever can write the files of those protected scopes already runs code as the user without Git (the
   same-account boundary above, and Git's own model in git-config(1), "Protected
   configuration"); the same holds for `GIT_EXEC_PATH`, where the user's Git finds its own programs,
   as `PATH` finds Git itself: it is inherited and trusted (measured in lane C2.4 of 0.11.2: set to a

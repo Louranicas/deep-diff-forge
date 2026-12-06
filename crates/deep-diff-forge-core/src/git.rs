@@ -47,8 +47,9 @@ pub const ARGS: &[&str] = &[
 /// made the hooks read "the base commit has no policy file" where it has one, and
 /// `GIT_ICASE_PATHSPECS=1` made their `git ls-tree` of the policy fail (status 128); neither
 /// changed an answer of `review_change`, nor did `GIT_GLOB_PATHSPECS` and `GIT_NOGLOB_PATHSPECS`,
-/// which stay (measured harmless each alone; set together Git refuses them and a hook's Git call
-/// fails: lane ENV-2's measurement, stated in `docs/reference/agent-hooks.md`). And `GIT_ATTR_SOURCE` (ruling 1 of the lane, Vesper's V-M1:
+/// which stay: each flag enabled alone left the measured hook unchanged; with both flags set to 1,
+/// Git refused the combination before the judge ran (lane ENV-2's measurement, stated in
+/// `docs/reference/agent-hooks.md`). And `GIT_ATTR_SOURCE` (ruling 1 of the lane, Vesper's V-M1:
 /// measured with the value `HEAD`, the hooks' staging in their scratch repository, which has no
 /// `HEAD`, failed with `git add` exiting 128 and no judge ran; a resolvable commit had changed
 /// nothing in round 1's measurement). And `GIT_CONFIG` (lane ENV-2 of 0.11.2, register KI-372): Git
@@ -60,10 +61,11 @@ pub const ARGS: &[&str] = &[
 /// `GIT_QUARANTINE_PATH` (lane ENV-2, registers KI-373 and KI-365): with
 /// `GIT_REFERENCE_BACKEND=reftable` an ordinary repository's `HEAD` named no commit, so a
 /// working-tree or staged review compared against the empty tree (exit 0, a modified file shown as
-/// added), a range was refused and the hooks ran no judge; with `GIT_QUARANTINE_PATH` the hooks'
-/// scratch `git init` failed and no judge ran (measured on the base and on 0.11.1). A repository
-/// that uses reftable names its format in its own configuration (`extensions.refStorage`), which
-/// Git reads without the variable.
+/// added), a range was refused and the hooks ran no judge; with `GIT_QUARANTINE_PATH` set,
+/// scratch initialization failed on the measured stop and `agent check`, so neither reached its
+/// judge, while the session-start probe still reached its judge (measured on the base and on
+/// 0.11.1). A repository that uses reftable names its format in its own configuration
+/// (`extensions.refStorage`), which Git reads without the variable.
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
