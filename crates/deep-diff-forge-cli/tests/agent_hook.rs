@@ -13640,6 +13640,8 @@ fn two_first_stops(
     home: impl Fn() + Sync,
 ) -> Vec<Value> {
     let (log, held) = (scratch.join("judge.log"), scratch.join("judge.held"));
+    // (the runs of the judge before these two stops: a test may have made stops before)
+    let before = runs(&log);
     std::fs::write(scratch.join("judge.hold"), "").unwrap();
     let both = std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel();
@@ -13651,9 +13653,9 @@ fn two_first_stops(
             });
         }
         // `judge.held` is made after the holding run's line in the log, so with it there a
-        // second line is the other run's
+        // second new line is the other run's
         let first = loop {
-            if held.exists() && runs(&log) >= 2 {
+            if held.exists() && runs(&log) >= before + 2 {
                 let _ = std::fs::remove_file(&held);
             }
             match ended.recv_timeout(std::time::Duration::from_millis(10)) {
