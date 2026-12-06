@@ -13621,12 +13621,17 @@ fn a_stashed_change_blocks_as_a_commit_and_again_when_it_is_back() {
 }
 
 /// Two first stops of `session` from `root` at once, each with `home` the home of its hooks,
-/// judged by the reading judge of `scratch` (`script`): what each said, in the order they
-/// ended. The judge's first call waits until one of the stops has ended (`judge.hold`), so the
-/// stop that holds the session's lock still holds it for all of the other's wait, however slow
-/// the host: before, the first judge slept 5 s against the other's 3 s wait, and on a loaded
-/// runner (macOS, `cargo test --workspace`) the other came to the lock after the first had
-/// ended and rightly took it (review of P5c round 3, M1).
+/// judged by the reading judge of `scratch` (`script`, its log `judge.log`): what each said, in
+/// the order they ended. The judge's first run waits (`judge.hold`) until the judge has been
+/// run a second time, which the stop that does not hold the session's lock does only after its
+/// wait for the lock has ended; so the stop that holds the lock still holds it for all of the
+/// other's wait, however slow the host. Before, the first judge slept 5 s against the other's
+/// 3 s wait, and on a loaded runner (macOS, `cargo test --workspace`) the other came to the lock
+/// after the first had ended and rightly took it (review of P5c round 3, M1). Then the first
+/// run waited until one of the stops had ended, which held it also for all of the other stop's
+/// own judging: where that took more than the 30 s one run of the judge has, the held run was
+/// stopped and its stop was UNJUDGED (KI-348, macOS, run 47627629380). The wait also ends when
+/// a stop has ended, so a stop that never runs the judge does not hold the other's run.
 fn two_first_stops(
     scratch: &Scratch,
     root: &Path,
@@ -13634,6 +13639,7 @@ fn two_first_stops(
     session: &str,
     home: impl Fn() + Sync,
 ) -> Vec<Value> {
+    let (log, held) = (scratch.join("judge.log"), scratch.join("judge.held"));
     std::fs::write(scratch.join("judge.hold"), "").unwrap();
     let both = std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel();
@@ -13644,8 +13650,19 @@ fn two_first_stops(
                 done.send(stop_from(root, session, script)).unwrap();
             });
         }
-        let first = ended.recv().unwrap();
-        let _ = std::fs::remove_file(scratch.join("judge.held"));
+        // `judge.held` is made after the holding run's line in the log, so with it there a
+        // second line is the other run's
+        let first = loop {
+            if held.exists() && runs(&log) >= 2 {
+                let _ = std::fs::remove_file(&held);
+            }
+            match ended.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(said) => break said,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(gone) => panic!("a stop's thread ended without its answer: {gone}"),
+            }
+        };
+        let _ = std::fs::remove_file(&held);
         vec![first, ended.recv().unwrap()]
     });
     let _ = std::fs::remove_file(scratch.join("judge.hold"));
