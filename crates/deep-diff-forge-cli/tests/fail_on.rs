@@ -686,16 +686,28 @@ fn a_binary_under_a_diff_attribute_that_was_not_read_is_refused() {
     drowned.push(b'\n');
     repository(
         &scratch,
-        &[(".gitattributes", b"*.png binary\ntool -diff\ntext.rs -diff\n")],
+        &[(
+            ".gitattributes",
+            b"*.png binary\ntool -diff\ntext.rs -diff\n",
+        )],
         &[("logo.png", &image(0)), ("tool", &drowned)],
     );
     let (code, stderr) = range_run(root, "integrity", &[]);
     assert_eq!(code, Some(7), "{stderr}");
-    assert!(stderr.contains("  \"logo.png\": binary: not read\n"), "{stderr}");
-    assert!(stderr.contains("  \"tool\": binary: not read\n"), "{stderr}");
+    assert!(
+        stderr.contains("  \"logo.png\": binary: not read\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("  \"tool\": binary: not read\n"),
+        "{stderr}"
+    );
     let (code, stderr) = range_run(root, "network_fetch", &[]);
     assert_eq!(code, Some(7), "{stderr}");
-    assert!(stderr.contains("  \"tool\": binary: not read\n"), "{stderr}");
+    assert!(
+        stderr.contains("  \"tool\": binary: not read\n"),
+        "{stderr}"
+    );
     std::fs::write(root.join("text.rs"), "fn t() {}\n").unwrap();
     git_in(root, &["add", "-A"]);
     git_in(root, &["commit", "-qm", "text"]);

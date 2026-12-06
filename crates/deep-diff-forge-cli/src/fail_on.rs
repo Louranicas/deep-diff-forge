@@ -398,8 +398,7 @@ mod tests {
             "diff --git a/a.rs b/b.rs\nsimilarity index 100%\ncopy from a.rs\ncopy to b.rs\n";
         assert_eq!(kind(copied), Some(Unread::Renamed));
         // Round 1 of review, F5: no similarity line and no hunks.
-        let bare =
-            "diff --git a/a.rs b/.github/workflows/ci.yml\nrename from a.rs\nrename to .github/workflows/ci.yml\n";
+        let bare = "diff --git a/a.rs b/.github/workflows/ci.yml\nrename from a.rs\nrename to .github/workflows/ci.yml\n";
         assert_eq!(kind(bare), Some(Unread::Renamed));
         let bare_copy = "diff --git a/a.rs b/c.rs\ncopy from a.rs\ncopy to c.rs\n";
         assert_eq!(kind(bare_copy), Some(Unread::Renamed));
