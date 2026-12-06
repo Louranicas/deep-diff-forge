@@ -1,7 +1,7 @@
 // Review council: Rootless Podman sandbox for quality gates; candidate code never runs with the controller's authority.
 // Design/status: docs/REVIEW_COUNCIL.md#gate-sandbox
 //! Gate commands execute inside a rootless Podman container (measured before every gate command
-//! and refused otherwise, [`Sandbox::rootless`]): no network, read-only root, all capabilities
+//! and refused otherwise, [`Sandbox::rootless`]; on Linux only, KI-342): no network, read-only root, all capabilities
 //! dropped, `no-new-privileges`, a keep-id user namespace and no host home mounts. The candidate source,
 //! the vendored dependencies and the Cargo home are mounted read-only; only the job's own scratch
 //! directory is writable, so a gate cannot read agent credentials, write controller evidence or change
@@ -230,6 +230,10 @@ impl Sandbox {
     /// answer, a missing or unparseable one, or none in time refuses; the judged values go into
     /// every job's record.
     pub(crate) fn rootless(&self, run_id: &str, image: &Image) -> Result<serde_json::Value> {
+        // Off Linux, refused before Podman is asked anything here and before a probe container is
+        // started (KI-342). On Linux the argument is the constant `true` and the refusal is never
+        // taken.
+        judge_platform(cfg!(target_os = "linux"))?;
         let (uid, gid) = (
             nix::unistd::geteuid().as_raw(),
             nix::unistd::getegid().as_raw(),
@@ -408,6 +412,15 @@ pub(crate) fn variable_name(name: &str) -> bool {
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+/// The refusal of every gate off Linux (KI-342), short enough for the CLI to show whole.
+pub(crate) const PLATFORM_REFUSAL: &str = "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on";
+/// Refuse a gate off Linux (KI-342). [`Sandbox::rootless`] reads the controller's own
+/// `/proc/self/mountinfo` and judges the probe's mounts against it; on macOS the containers run in
+/// a virtual machine's kernel, where neither means anything. A path that measures that machine
+/// instead would accept what is refused here: its own package (GATE-MAC).
+fn judge_platform(linux: bool) -> Result<()> {
+    require(linux, PLATFORM_REFUSAL)
 }
 /// Refuse a controller that runs as root: its gates would run as root (KI-021).
 fn judge_controller(uid: u32) -> Result<()> {
@@ -1205,6 +1218,27 @@ mod tests {
             let unique = names.iter().collect::<std::collections::BTreeSet<_>>();
             assert_eq!(unique.len(), names.len(), "a name passed twice: {names:?}");
         }
+    }
+
+    /// KI-342: off Linux every gate is refused by one fixed sentence the CLI shows whole ("error: "
+    /// and it within 200 bytes); on Linux the platform judgment passes and the measurement goes on.
+    #[test]
+    fn gates_are_refused_off_linux_by_one_sentence() {
+        use super::{PLATFORM_REFUSAL, judge_platform};
+        assert!(judge_platform(true).is_ok());
+        let refused = judge_platform(false).unwrap_err().0;
+        assert_eq!(refused, PLATFORM_REFUSAL);
+        assert_eq!(
+            refused,
+            "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on"
+        );
+        assert!(PLATFORM_REFUSAL.len() + "error: ".len() <= 200);
+        assert!(!PLATFORM_REFUSAL.contains('\n'));
+        // The judgment the measurement starts with is this build's own platform.
+        assert_eq!(
+            judge_platform(cfg!(target_os = "linux")).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     /// KI-021: rootless is measured, and each answer that is not "an unprivileged controller, a

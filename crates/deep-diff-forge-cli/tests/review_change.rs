@@ -1447,7 +1447,7 @@ fn a_submodules_commondir_is_read_only_as_a_bounded_regular_file_inside_the_root
     );
 }
 
-/// The output budget of C2.8's `git ls-files --stage -z` (64 MiB).
+/// The output budget of C2.8's `git ls-files --stage -z` (64 MiB) until lane STREAM read it as a stream.
 const LISTING_BUDGET: usize = 64 * 1024 * 1024;
 
 /// The longest whole path, in bytes, a fixture of this file makes: macOS allows 1,024 bytes for
@@ -1532,45 +1532,45 @@ fn many_gitlinks(name: &str, permille: usize) -> (Dir, usize) {
     (r, count * record)
 }
 
-/// Review of part two round 2, Vesper M1 (ruling 4 row 1): a working-tree read lists the whole
-/// index with C2.8's `git ls-files --stage`, whose output budget is 64 MiB. Gitlinks on long paths
-/// whose listing is about 5 % over the budget are refused with the budget's words; as many as make
-/// it about 7 % under are answered (with no file: each gitlink's empty directory is checked out).
-/// 0.11.1 and part one answered both. Every path is at most 1,000 bytes (macOS allows 1,024); the
-/// member passes on Linux, and macOS is shown only by a run there (register KI-251: the first
-/// fixture's paths of about 3,900 bytes were refused on macOS).
+/// Lane STREAM (KI-045), which changes the outcome pinned by review of part two round 2, Vesper
+/// M1 (ruling 4 row 1): a working-tree read lists the whole index with C2.8's `git ls-files
+/// --stage`, now read as a stream that keeps the gitlinks only. Gitlinks on long paths whose
+/// listing is about 5 % over 64 MiB were refused with "Git output exceeds the 67108864-byte
+/// budget" (old outcome, at `b2f5f051`); they are answered now (new outcome), as 0.11.1 and part
+/// one answered them, and as many as make it about 7 % under are answered as before (with no file:
+/// each gitlink's empty directory is checked out). Every path is at most 1,000 bytes (macOS allows
+/// 1,024); the member passes on Linux, and macOS is shown only by a run there (register KI-251:
+/// the first fixture's paths of about 3,900 bytes were refused on macOS).
 #[test]
-fn a_working_tree_index_listing_over_64_mib_is_refused() {
-    let (under, listed) = many_gitlinks("listing-under", 930);
-    assert!(listed < LISTING_BUDGET, "{listed}");
-    let engine = allowing(&[&under.0]);
-    let answer = call(
-        &engine,
-        &json!({"repo": under.0, "selection": "working_tree"}),
-    )
-    .unwrap_or_else(|e| panic!("the under-budget listing was refused: {}", e.message));
-    assert_eq!(
-        answer["files"],
-        json!([]),
-        "the under-budget listing was answered with changes"
-    );
-    drop(under);
-    let (over, listed) = many_gitlinks("listing-over", 1050);
-    assert!(listed > LISTING_BUDGET, "{listed}");
-    let engine = allowing(&[&over.0]);
-    let refused = call(
-        &engine,
-        &json!({"repo": over.0, "selection": "working_tree"}),
-    )
-    .err()
-    .unwrap_or_else(|| panic!("the over-budget listing was answered"));
-    assert!(
-        refused
-            .message
-            .contains("Git output exceeds the 67108864-byte budget"),
-        "the over-budget listing was refused for another reason: {}",
-        refused.message
-    );
+fn a_working_tree_index_listing_over_64_mib_is_answered() {
+    for (name, permille) in [("listing-under", 930), ("listing-over", 1050)] {
+        let (r, listed) = many_gitlinks(name, permille);
+        assert_eq!(
+            listed > LISTING_BUDGET,
+            permille > 1000,
+            "{name}: {listed} bytes listed"
+        );
+        let engine = allowing(&[&r.0]);
+        let answer = call(&engine, &json!({"repo": r.0, "selection": "working_tree"}))
+            .unwrap_or_else(|e| panic!("{name}: the listing was refused: {}", e.message));
+        assert_eq!(answer["files"], json!([]), "{name}: answered with changes");
+        if permille > 1000 {
+            // a gitlink listed after the first 64 MiB, its Git directory outside the root: the
+            // stream reads to the listing's end, and this one is looked at and refused
+            let outside = outside_with("listing-over-outside", "LISTING_OVER_OUTSIDE");
+            let last = embedded_at(&r.0, "zz");
+            std::fs::remove_dir_all(last.join(".git")).unwrap();
+            std::fs::write(
+                last.join(".git"),
+                format!("gitdir: {}\n", outside.0.join(".git").display()),
+            )
+            .unwrap();
+            let refused = call(&engine, &json!({"repo": r.0, "selection": "working_tree"}))
+                .err()
+                .unwrap_or_else(|| panic!("{name}: the gitlink after 64 MiB was not looked at"));
+            assert_eq!(refused.message, submodule_refusal(&r.0), "{name}");
+        }
+    }
 }
 
 /// C2.8c (review of part two round 2, C2P2-CL-R2-M1; ruling 4 row 2), narrowed by C2.8b (KI-042):
@@ -3616,7 +3616,8 @@ fn c210_refused_only_with_untracked(r: &Path, away: &Path, sentence: &str) {
 /// link to a FIFO outside the roots, at a name of 4,096 bytes or more by its absolute path (its
 /// name relative to the top, as Git names it, is shorter), cannot be looked at by its absolute
 /// name and is refused as not looked at before Git is given it (the FIFO has no writer: a read
-/// that opened it would wait for the Git limit).
+/// that opened it would wait for the Git limit). On macOS, whose bound is 1,024 bytes (a name of
+/// 4,000 bytes there is one Git cannot read either), the lengths are 3,072 bytes less (lane MAC2).
 #[test]
 fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
     let outside = Scratch::new("c210-r2-long-outside");
@@ -3624,8 +3625,14 @@ fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
     mkfifo(&away.join("fifo"));
     let r = two_commits("c210-r2-long");
     // a directory of about 4,088 bytes by its absolute name (shorter by its relative one), in
-    // components of at most 200 bytes
-    let want = 4088 - r.0.as_os_str().len() - 1;
+    // components of at most 200 bytes; the system's bound on a path is 4,096 bytes on Linux, 1,024
+    // on macOS
+    let bound: usize = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    let want = 4088 + bound - 4096 - r.0.as_os_str().len() - 1;
     let mut rel = String::new();
     while rel.len() < want {
         if !rel.is_empty() {
@@ -3646,7 +3653,7 @@ fn an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence() {
         .status()
         .unwrap();
     assert!(made.success());
-    assert!(r.0.as_os_str().len() + 1 + rel.len() + "/LLLLLLLLLL".len() >= 4096);
+    assert!(r.0.as_os_str().len() + 1 + rel.len() + "/LLLLLLLLLL".len() >= bound);
     c210_refused_only_with_untracked(
         &r.0,
         &away,
@@ -3698,7 +3705,7 @@ fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
     };
     mode(0o000);
     let sentence = format!(
-        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
+        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, more than 64 MiB for the index's directory names and lookup tables, an index listing this server does not read, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
         r.0.display()
     );
     let checked =
@@ -3760,5 +3767,305 @@ fn a_target_that_cannot_be_searched_and_a_git_file_that_cannot_be_read_have_thei
     mode(&n.join(".git"), 0o644);
     if let Err(panic) = gitfile {
         std::panic::resume_unwind(panic);
+    }
+}
+
+/// Set the mode of the index entry `name` to `mode` in the version-2 index file `index`, and its
+/// trailing checksum to zeros (which Git takes as "not written"): what a writer under the root can
+/// do to `.git/index` (`git update-index` writes only the four modes Git makes).
+fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+    let mut bytes = std::fs::read(index).unwrap();
+    assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+    let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    let mut at = 12;
+    let mut hit = 0;
+    for _ in 0..count {
+        let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+        let len = usize::from(flags & 0xfff);
+        if &bytes[at + 62..at + 62 + len] == name {
+            bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+            hit += 1;
+        }
+        at += (62 + len + 8) / 8 * 8;
+    }
+    assert_eq!(hit, 1, "{name:?}");
+    let end = bytes.len();
+    bytes[end - 20..].fill(0);
+    std::fs::write(index, bytes).unwrap();
+}
+
+/// Lane STREAM, KI-339 and finding 3: Git reads a submodule's HEAD through `<path>/.git` for a
+/// gitlink of any mode with a gitlink's type bits (`160755`, `160644`: listed as such, skipped by
+/// C2.8's look, which tested the text `160000 `), and for a regular file or a symbolic link of
+/// the index whose working-tree entry has become a directory (`check_removed`); on the base and
+/// on 0.11.1 the outside HEAD's commit id was in the working-tree answer (measured). Each is
+/// looked at now and refused with C2.8's sentence where its `.git` leads outside; staged reads
+/// none of it and is answered. An index entry of a type Git does not read in a work tree (Git
+/// stops on it, "unsupported `ce_mode`") is refused with the same sentence. Controls: the same
+/// forms with the Git directory under the root are answered.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one member per form, each with its control"
+)]
+fn every_entry_git_reads_as_a_submodule_is_looked_at_by_its_type_bits() {
+    let outside = outside_with("stream-f1-outside", "STREAM_F1_OUTSIDE");
+    let outside_head = head_of(&outside.0);
+    for (form, lead_outside) in [
+        ("gitlink 160755", true),
+        ("gitlink 160644", true),
+        ("gitlink 160755 inside", false),
+        ("file replaced", true),
+        ("link replaced", true),
+        ("deep file replaced", true),
+        ("file replaced inside", false),
+        ("unknown type", true),
+    ] {
+        let sup = two_commits(&format!("stream-f1-{}", form.replace(' ', "-")));
+        let at = match form {
+            "link replaced" => {
+                std::os::unix::fs::symlink("src", sup.0.join("l")).unwrap();
+                git(&sup.0, &["add", "l"]);
+                git(&sup.0, &["commit", "-qm", "link"]);
+                sup.0.join("l")
+            }
+            "deep file replaced" => sup.0.join("sub/x.txt"),
+            f if f.starts_with("file replaced") => {
+                std::fs::write(sup.0.join("m"), "m\n").unwrap();
+                git(&sup.0, &["add", "m"]);
+                git(&sup.0, &["commit", "-qm", "file"]);
+                sup.0.join("m")
+            }
+            _ => {
+                let sub = sup.0.join("m");
+                std::fs::create_dir(&sub).unwrap();
+                git(&sub, &["init", "-q"]);
+                std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+                git(&sub, &["add", "f.txt"]);
+                git(&sub, &["commit", "-qm", "m"]);
+                git(&sup.0, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+                git(&sup.0, &["commit", "-qm", "gitlink"]);
+                sub
+            }
+        };
+        // the entry: a directory whose `.git` names a Git directory outside the root, or one
+        // under it (`inside`, a copy of the outside repository's)
+        if std::fs::symlink_metadata(&at).unwrap().is_dir() {
+            std::fs::remove_dir_all(at.join(".git")).unwrap();
+        } else {
+            std::fs::remove_file(&at).unwrap();
+            std::fs::create_dir(&at).unwrap();
+        }
+        let named = if lead_outside {
+            outside.0.join(".git")
+        } else {
+            let inside = sup.0.join("inside");
+            git(
+                &sup.0,
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    &outside.0.display().to_string(),
+                    "inside",
+                ],
+            );
+            inside
+        };
+        std::fs::write(at.join(".git"), format!("gitdir: {}\n", named.display())).unwrap();
+        let rel = at
+            .strip_prefix(&sup.0)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec();
+        match form {
+            "gitlink 160755" | "gitlink 160755 inside" => {
+                set_index_mode(&sup.0.join(".git/index"), &rel, 0o160_755);
+            }
+            "gitlink 160644" => set_index_mode(&sup.0.join(".git/index"), &rel, 0o160_644),
+            "unknown type" => set_index_mode(&sup.0.join(".git/index"), &rel, 0o170_000),
+            _ => {}
+        }
+        let engine = allowing(&[&sup.0]);
+        let read = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+        );
+        if lead_outside {
+            let refused = read.err().unwrap_or_else(|| panic!("{form}: answered"));
+            assert_eq!(refused.message, submodule_refusal(&sup.0), "{form}");
+            assert!(!refused.message.contains(&outside_head), "{form}");
+        } else {
+            let answer = read.unwrap_or_else(|e| panic!("{form}: refused: {}", e.message));
+            assert!(
+                answer.to_string().contains(&outside_head),
+                "{form}: (control) not read"
+            );
+        }
+        let staged = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "staged", "view": "hunks"}),
+        )
+        .unwrap_or_else(|e| panic!("{form}: staged refused: {}", e.message));
+        assert!(
+            !staged.to_string().contains(&outside_head),
+            "{form}: staged"
+        );
+    }
+}
+
+/// Review of STREAM, C-H1: the index's tracked file `M`, and in the work tree a directory `m`
+/// whose `.git` names a Git directory outside the root. On a case-insensitive file system
+/// (macOS's default; Git sets `core.ignorecase`) Git's `lstat` of `M` finds `m`, reads it as a
+/// submodule and resolves its HEAD there: the working-tree read is refused with C2.8's sentence
+/// (the lane's first build answered with the outside HEAD's commit id: reproduced by the reviewer
+/// on a Linux casefold directory). On a case-sensitive file system (Linux) `M` is gone, Git reads
+/// it as deleted and resolves nothing: answered, with no outside id, as the base answers. The
+/// test asks the file system which it is (`lstat` of `M` once `m` exists), so it holds on both.
+/// The same with Unicode normalization: the index's `é` (NFC) and a directory `é` in NFD, which
+/// macOS's file system also finds by the other form (both forms measured by the lane on a Linux
+/// casefold directory, which normalizes too: the frozen round-2 binary refuses, the round-1
+/// binary, the base and 0.11.1 put the outside HEAD's commit id in the answer).
+#[test]
+fn a_tracked_name_that_differs_in_case_from_the_directory_is_looked_at_as_lstat_finds_it() {
+    let outside = outside_with("stream-case-outside", "STREAM_CASE_OUTSIDE");
+    let outside_head = head_of(&outside.0);
+    // the index's name and the directory's: case; and Unicode normalization (NFC in the index,
+    // NFD on disk: macOS's file system finds one by the other)
+    for (tag, tracked, directory) in [("case", "M", "m"), ("nfd", "\u{e9}", "e\u{301}")] {
+        let sup = two_commits(&format!("stream-{tag}"));
+        std::fs::write(sup.0.join(tracked), "m\n").unwrap();
+        git(&sup.0, &["add", tracked]);
+        git(&sup.0, &["commit", "-qm", "tracked"]);
+        std::fs::remove_file(sup.0.join(tracked)).unwrap();
+        std::fs::create_dir(sup.0.join(directory)).unwrap();
+        std::fs::write(
+            sup.0.join(directory).join(".git"),
+            format!("gitdir: {}\n", outside.0.join(".git").display()),
+        )
+        .unwrap();
+        let found_by_lstat = std::fs::symlink_metadata(sup.0.join(tracked)).is_ok();
+        let engine = allowing(&[&sup.0]);
+        let read = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+        );
+        if found_by_lstat {
+            let refused = read
+                .err()
+                .unwrap_or_else(|| panic!("{tag}, found by lstat: answered"));
+            assert_eq!(refused.message, submodule_refusal(&sup.0), "{tag}");
+        } else {
+            let answer =
+                read.unwrap_or_else(|e| panic!("{tag}, not found: refused: {}", e.message));
+            assert!(
+                !answer.to_string().contains(&outside_head),
+                "{tag}, not found: the outside HEAD is in the answer"
+            );
+        }
+    }
+}
+
+/// Review of STREAM, round 2 row 3 (C-M1 b, C-M2, C-M3; the reviewer's `linkabove.sh`): a tracked
+/// file `la/d` whose parent `la` has become a symbolic link to a directory holding a directory `d`.
+/// Git reads `la/d` as deleted (`has_symlink_leading_path`) and resolves nothing there. The
+/// round's first build listed the directory through the link and refused where the base and 0.11.1
+/// answered. Now, as the base: `plain-dir` (a plain `d`) answered, `la/d` deleted; `dotgit-outside`
+/// (`d/.git` names a Git directory outside the root) answered, no outside id; `link-outside` (`la`
+/// leads outside the root) refused with lane C2.10's on-the-way sentence, as the base refuses it.
+/// Runs the same on macOS and Linux.
+#[test]
+fn a_tracked_path_below_a_link_is_read_as_git_reads_it() {
+    let outside = outside_with("stream-la-outside", "STREAM_LA_OUTSIDE");
+    let outside_head = head_of(&outside.0);
+    let far = Scratch::new("stream-la-far");
+    std::fs::create_dir_all(far.join("t/d")).unwrap();
+    for variant in ["plain-dir", "dotgit-outside", "link-outside"] {
+        let sup = two_commits(&format!("stream-la-{variant}"));
+        std::fs::create_dir(sup.0.join("la")).unwrap();
+        std::fs::write(sup.0.join("la/d"), "d\n").unwrap();
+        git(&sup.0, &["add", "la/d"]);
+        git(&sup.0, &["commit", "-qm", "la"]);
+        std::fs::remove_dir_all(sup.0.join("la")).unwrap();
+        if variant == "link-outside" {
+            std::os::unix::fs::symlink(far.join("t"), sup.0.join("la")).unwrap();
+        } else {
+            std::fs::create_dir_all(sup.0.join("t/d")).unwrap();
+            if variant == "dotgit-outside" {
+                std::fs::write(
+                    sup.0.join("t/d/.git"),
+                    format!("gitdir: {}\n", outside.0.join(".git").display()),
+                )
+                .unwrap();
+            }
+            std::os::unix::fs::symlink("t", sup.0.join("la")).unwrap();
+        }
+        let engine = allowing(&[&sup.0]);
+        let read = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "view": "hunks"}),
+        );
+        if variant == "link-outside" {
+            let refused = read.err().unwrap_or_else(|| panic!("{variant}: answered"));
+            assert_eq!(refused.message, way_refusal(&sup.0), "{variant}");
+        } else {
+            let answer = read.unwrap_or_else(|e| panic!("{variant}: refused: {}", e.message));
+            let outline = call(
+                &engine,
+                &json!({"repo": sup.0, "selection": "working_tree", "view": "outline"}),
+            )
+            .unwrap_or_else(|e| panic!("{variant}: outline refused: {}", e.message));
+            assert!(
+                outline["files"].as_array().is_some_and(|files| files
+                    .iter()
+                    .any(|file| file["path"] == "la/d" && file["status"] == "deleted")),
+                "{variant}: la/d is not read as deleted: {outline}"
+            );
+            assert!(
+                !answer.to_string().contains(&outside_head),
+                "{variant}: the outside HEAD is in the answer"
+            );
+        }
+    }
+}
+
+/// Review of STREAM, V-M1, ruled "the refusal stays and is stated" (register KI-345: the give-back
+/// by Git's own tags is package C2.10b): a tracked regular file `m` marked assume-unchanged, and
+/// one marked skip-worktree, whose working-tree path has become a directory whose `.git` names a
+/// Git directory outside the root. Git's working-tree comparison does not examine such an entry
+/// (`git diff HEAD` and `status` are empty; 0.11.1 and the base answer an empty review); the look
+/// does, and refuses, with and without untracked files: the known difference, pinned. Runs the same
+/// on macOS and Linux.
+#[test]
+fn an_assume_unchanged_or_skip_worktree_entry_over_a_repository_is_refused_as_stated() {
+    let outside = outside_with("stream-flag-outside", "STREAM_FLAG_OUTSIDE");
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let sup = two_commits(&format!("stream-flag{flag}"));
+        std::fs::write(sup.0.join("m"), "m\n").unwrap();
+        git(&sup.0, &["add", "m"]);
+        git(&sup.0, &["commit", "-qm", "m"]);
+        git(&sup.0, &["update-index", flag, "m"]);
+        std::fs::remove_file(sup.0.join("m")).unwrap();
+        std::fs::create_dir(sup.0.join("m")).unwrap();
+        std::fs::write(
+            sup.0.join("m/.git"),
+            format!("gitdir: {}\n", outside.0.join(".git").display()),
+        )
+        .unwrap();
+        let engine = allowing(&[&sup.0]);
+        for untracked in [false, true] {
+            let refused = call(
+                &engine,
+                &json!({"repo": sup.0, "selection": "working_tree", "include_untracked": untracked}),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{flag}, untracked {untracked}: answered"));
+            assert_eq!(
+                refused.message,
+                submodule_refusal(&sup.0),
+                "{flag}, untracked {untracked}"
+            );
+        }
     }
 }
