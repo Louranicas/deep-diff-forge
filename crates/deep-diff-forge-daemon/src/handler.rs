@@ -1113,7 +1113,12 @@ fn acquire_change(
     if held.is_empty() {
         return Err(no_repositories());
     }
-    let allowed = held.paths();
+    // The roots whose path names the held directory now, taken once for this request: every
+    // directory checked below (the repository's, its Git and common directories, a submodule's,
+    // the ceiling, the directories on the way) is checked against these and no other (round 1
+    // of review, F2: a Git directory under a second root replaced since start was served).
+    let live = held.live();
+    let allowed: &[std::path::PathBuf] = &live;
     // A repo that does not resolve to a path under a root gets one answer whatever the cause, and
     // it names only the path as the client sent it: the errno and the resolved path told a client
     // of an allowed root whether any path exists, whether it may be read and where a link points
@@ -1132,11 +1137,11 @@ fn acquire_change(
     let canonical = (!detour)
         .then(|| std::fs::canonicalize(&repo).ok())
         .flatten()
-        .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
+        .filter(|canonical| held.paths().iter().any(|root| canonical.starts_with(root)))
         .ok_or_else(|| refused(" does not resolve to a path under"))?;
     // A root is the directory its path named when the server started (KI-027): one removed,
     // renamed or replaced since is no root, whatever is at its path now.
-    if held.holding(&canonical).is_err() {
+    if !allowed.iter().any(|root| canonical.starts_with(root)) {
         return Err(RpcError::invalid_params(format!(
             "repo {sent}: {ROOT_REPLACED}"
         )));

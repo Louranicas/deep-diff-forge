@@ -1383,7 +1383,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   Git runs (`a_root_replaced_while_the_server_runs_is_no_root`, `a_root_deleted_and_made_again_is_no_root`,
   `a_root_made_again_at_its_path_is_not_the_root_that_was_held`). Held open, a deleted root's
   inode is not freed, so a directory made again at its path has another (without the handle,
-  ext4 gave it the freed number and it was served: found in review).
+  ext4 gave it the freed number and it was served: found in review). Every directory a request
+  checks under the roots (the Git directory, the common directory, a submodule's, the ceiling and
+  the directories on the way) is checked against the roots whose path still names the held
+  directory at that request (`a_git_directory_under_a_replaced_second_root_is_refused`).
   A root replaced while a call runs is not seen (SECURITY.md, L3b).
 - **Library.** `deep-diff-forge-daemon` gains `AllowedRoots` (`hold`, `extend`, `paths`,
   `is_empty`, `holding`), `NotHeld`, `Engine::allowing_held` and `change_review_held`;

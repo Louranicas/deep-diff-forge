@@ -683,14 +683,14 @@ fn a_root_deleted_and_made_again_is_no_root() {
     let root = base.join("root");
     let r = root.join("R");
     staged_repo_at(&r, "original.rs");
-    let mut ask = root_surfaces(&[&root]);
-    let served = ask(&r);
+    let mut ask = root_surfaces(&[root.as_path()]);
+    let served = ask(r.as_path());
     assert_eq!(&served[..2], ["original.rs", "original.rs"], "{served:?}");
     std::fs::remove_dir_all(&root).unwrap();
     staged_repo_at(&r, "recreated.rs");
     let surfaces = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
     let mut served_where_refused = Vec::new();
-    for (surface, answer) in surfaces.iter().zip(ask(&r)) {
+    for (surface, answer) in surfaces.iter().zip(ask(r.as_path())) {
         if !answer.contains("is no longer the directory the server was started with")
             || answer.contains("recreated.rs")
         {
@@ -700,6 +700,67 @@ fn a_root_deleted_and_made_again_is_no_root() {
     assert!(
         served_where_refused.is_empty(),
         "a deleted root made again was not refused on: {served_where_refused:#?}"
+    );
+}
+
+/// Round 1 of review, F2 (KI-027): a repository under one root whose Git directory lies under a
+/// second root (`git init --separate-git-dir`, and a linked worktree whose main repository is
+/// under the second root). The second root replaced after the first answer (by a copy of itself,
+/// so the content is the same): before, only the repository's own path was checked by identity
+/// and the copy's Git directory was read; now every directory is checked against the roots that
+/// still name their held directory, and each surface refuses.
+#[test]
+fn a_git_directory_under_a_replaced_second_root_is_refused() {
+    let scratch = Scratch::new("review-change-second-root");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let (r1, r2) = (base.join("r1"), base.join("r2"));
+    std::fs::create_dir_all(&r1).unwrap();
+    std::fs::create_dir_all(&r2).unwrap();
+    // A repository at r1/sep whose Git directory is r2/g.git.
+    let sep = r1.join("sep");
+    let gitdir = r2.join("g.git");
+    git(&base, &["init", "-q", &format!("--separate-git-dir={}", gitdir.display()), sep.to_str().unwrap()]);
+    std::fs::write(sep.join("a.rs"), "a\n").unwrap();
+    git(&sep, &["add", "."]);
+    git(&sep, &["commit", "-qm", "base"]);
+    std::fs::write(sep.join("a.rs"), "b\n").unwrap();
+    git(&sep, &["add", "a.rs"]);
+    // A linked worktree at r1/wt whose main repository is r2/main.
+    let main = r2.join("main");
+    staged_repo_at(&main, "main.rs");
+    git(&main, &["commit", "-qm", "staged"]);
+    let wt = r1.join("wt");
+    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    std::fs::write(wt.join("main.rs"), "c\n").unwrap();
+    git(&wt, &["add", "main.rs"]);
+    let mut ask = root_surfaces(&[r1.as_path(), r2.as_path()]);
+    for repo in [&sep, &wt] {
+        let served = ask(repo.as_path());
+        assert!(
+            served[..2].iter().all(|a| a.ends_with(".rs")),
+            "the control serves {}: {served:?}",
+            repo.display()
+        );
+    }
+    let copied = std::process::Command::new("cp")
+        .args(["-a", r2.to_str().unwrap(), base.join("r2.copy").to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    std::fs::rename(&r2, base.join("r2.away")).unwrap();
+    std::fs::rename(base.join("r2.copy"), &r2).unwrap();
+    let surfaces = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
+    let mut served_where_refused = Vec::new();
+    for repo in [&sep, &wt] {
+        for (surface, answer) in surfaces.iter().zip(ask(repo.as_path())) {
+            if answer.ends_with(".rs") || answer.starts_with("served ") {
+                served_where_refused.push(format!("{} on {surface}: {answer}", repo.display()));
+            }
+        }
+    }
+    assert!(
+        served_where_refused.is_empty(),
+        "a Git directory under a replaced second root was read on: {served_where_refused:#?}"
     );
 }
 
