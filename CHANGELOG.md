@@ -1377,10 +1377,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   on 0.11.1 on all three). `mcp` also resolved its roots again at every call of `review_change`, so
   a root replaced by a symbolic link to a directory outside every root read the repository there
   (measured on 0.11.1, the outline and the diagnostics view; the daemon and `rpc` refused it). Each
-  root is now resolved and held when the server starts, with the identity (device and inode) of
-  the directory it names, and a request is served under a root only while its path still names
-  that directory: one `stat` per root over the path asked for, before Git runs
-  (`a_root_replaced_while_the_server_runs_is_no_root`, `a_root_made_again_at_its_path_is_not_the_root_that_was_held`).
+  root is now resolved, opened and held open when the server starts, with the identity (device
+  and inode) of the directory taken from that handle, and a request is served under a root only
+  while its path still names that directory: one `stat` per root over the path asked for, before
+  Git runs (`a_root_replaced_while_the_server_runs_is_no_root`, `a_root_deleted_and_made_again_is_no_root`,
+  `a_root_made_again_at_its_path_is_not_the_root_that_was_held`). Held open, a deleted root's
+  inode is not freed, so a directory made again at its path has another (without the handle,
+  ext4 gave it the freed number and it was served: found in review).
   A root replaced while a call runs is not seen (SECURITY.md, L3b).
 - **Library.** `deep-diff-forge-daemon` gains `AllowedRoots` (`hold`, `extend`, `paths`,
   `is_empty`, `holding`), `NotHeld`, `Engine::allowing_held` and `change_review_held`;
@@ -1394,7 +1397,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   restart the server to read what is there now" (error -32602; an MCP tool error). A root deleted
   and cloned again during a long session needs the server restarted. A repository moved or made
   again inside a root that is still the same directory is served as before. `mcp` refuses a root
-  replaced by a link with the words of a path outside the roots.
+  replaced by a link with the words of a path outside the roots. Refused at start where 0.11.1
+  started: `--allow-repo` naming something that is not a directory (exit 2). While a server
+  runs, a held root's directory stays allocated after it is deleted, until the server stops, and
+  its file system cannot be unmounted.
 ### Clients (lane SDK: the Python and Rust clients say and do what the documents promise)
 
 Both clients were run against this release's server (`rpc` and `daemon`, over both Python

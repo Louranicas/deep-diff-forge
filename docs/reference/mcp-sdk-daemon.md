@@ -174,7 +174,12 @@ server on an owner-private Unix domain socket.
   started with (it was removed, renamed or replaced since); restart the server to read what is
   there now". A root given as a symbolic link is held as the directory the link named at
   start (its canonical path and that directory's identity); the same directory named twice is
-  one root. The look is one `stat` per root over the path asked for, before Git runs; a root
+  one root. Each root directory is held open for the server's life and its identity is taken
+  from that handle, so a root deleted and made again at its path is another directory (before,
+  ext4 could give it the deleted one's inode number and it was served). For an operator: a held
+  root's directory stays allocated after it is deleted, until the server stops, and its file
+  system cannot be unmounted while the server runs; a root that is not a directory is refused
+  at start. The look is one `stat` per root over the path asked for, before Git runs; a root
   replaced after it, while the call runs, is not seen. 0.11.1 compared roots by path at every
   call, and its `mcp` resolved its roots again at every call, so a root replaced by a link read
   the directory the link names.

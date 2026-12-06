@@ -621,6 +621,88 @@ fn a_root_replaced_while_the_server_runs_is_no_root() {
     );
 }
 
+/// `rpc`, `mcp` and the daemon's engine, each allowed `roots`, asked one question at a time for
+/// the staged change of `repo`: per surface (rpc, daemon, MCP outline, MCP diagnostics) the
+/// changed path or `served <repo>`, or the refusal's words.
+fn root_surfaces(roots: &[&Path]) -> impl FnMut(&Path) -> Vec<String> {
+    let mut args = Vec::new();
+    for root in roots {
+        args.push("--allow-repo".to_owned());
+        args.push(root.to_str().unwrap().to_owned());
+    }
+    let with = |what: &str| -> Vec<String> {
+        let mut all = vec![what.to_owned()];
+        all.extend(args.iter().cloned());
+        all
+    };
+    let rpc_args = with("rpc");
+    let mcp_args = with("mcp");
+    let mut rpc = Served::start(&rpc_args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut mcp = Served::start(&mcp_args.iter().map(String::as_str).collect::<Vec<_>>());
+    mcp.ask(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+    let engine = allowing(roots);
+    move |repo: &Path| {
+        let params = json!({"repo": repo, "selection": "staged"});
+        let answer = rpc
+            .ask(&json!({"jsonrpc": "2.0", "id": 1, "method": "review.change", "params": params}));
+        let rpc_said = answer["result"]["files"][0]["path"]
+            .as_str()
+            .map_or_else(|| answer["error"]["message"].to_string(), str::to_owned);
+        let daemon = call(&engine, &params).map_or_else(
+            |e| e.message,
+            |v| v["files"][0]["path"].as_str().unwrap().to_owned(),
+        );
+        let mut answers = vec![rpc_said, daemon];
+        for view in ["outline", "diagnostics"] {
+            let mut arguments = params.clone();
+            arguments["view"] = json!(view);
+            let answer = mcp.ask(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "review_change", "arguments": arguments}}));
+            let result = &answer["result"];
+            answers.push(if result["isError"] == true {
+                result["content"][0]["text"].to_string()
+            } else {
+                let served = result["structuredContent"]["acquisition"]["repo"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                format!("served {served}")
+            });
+        }
+        answers
+    }
+}
+
+/// Round 1 of review, F1 (KI-027): a root deleted (not renamed) and made again at its path, with
+/// another repository in it. On ext4 the new directory was given the freed inode number and was
+/// served on every surface; the root is now held open, so its inode is not freed and the new
+/// directory is refused on rpc, MCP (outline and diagnostics) and the daemon.
+#[test]
+fn a_root_deleted_and_made_again_is_no_root() {
+    let scratch = Scratch::new("review-change-root-deleted");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let root = base.join("root");
+    let r = root.join("R");
+    staged_repo_at(&r, "original.rs");
+    let mut ask = root_surfaces(&[&root]);
+    let served = ask(&r);
+    assert_eq!(&served[..2], ["original.rs", "original.rs"], "{served:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+    staged_repo_at(&r, "recreated.rs");
+    let surfaces = ["rpc", "daemon", "mcp outline", "mcp diagnostics"];
+    let mut served_where_refused = Vec::new();
+    for (surface, answer) in surfaces.iter().zip(ask(&r)) {
+        if !answer.contains("is no longer the directory the server was started with")
+            || answer.contains("recreated.rs")
+        {
+            served_where_refused.push(format!("{surface}: {answer}"));
+        }
+    }
+    assert!(
+        served_where_refused.is_empty(),
+        "a deleted root made again was not refused on: {served_where_refused:#?}"
+    );
+}
+
 /// Bug hunt 2026-10-28, H5-03: an untracked nested repository is not captured, and the sealed
 /// answer's `acquisition` names it, so an agent knows the review is not the whole change.
 #[test]

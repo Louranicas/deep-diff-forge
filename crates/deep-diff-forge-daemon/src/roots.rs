@@ -7,20 +7,34 @@
 //! by a symbolic link read the directory the link names, outside every root. A root is now its
 //! canonical path and the identity (device and inode) of the directory that path named when it was
 //! held; a request is served under a root only while the path still names that directory.
+//!
+//! Each root directory is held open for the server's life, and its identity is taken from that
+//! handle: while the handle is open the directory's inode cannot be freed, so a root deleted and
+//! made again cannot be given the same inode number (round 1 of review, F1: ext4 reused it, and
+//! a root removed and made again was served). Each request checks current identity. An absent
+//! path can fail resolution; the original directory is accepted if restored. Restart to authorize
+//! a different directory at that path.
 
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The roots `review.change` (and MCP's `review_change`) may read. Empty: it reads none.
 ///
-/// Each root is resolved to its canonical path when it is held, and the identity of the
-/// directory there is kept; [`AllowedRoots::holding`] serves a path only under a root whose path
-/// still names that directory. Holding is done once, when a server starts: a root removed,
-/// renamed or replaced after that is refused until the server is started again.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Each root is resolved to its canonical path when it is held, the directory there is opened
+/// and kept open, and its identity is taken from that handle; [`AllowedRoots::holding`] and
+/// [`AllowedRoots::live`] serve a path only under a root whose path still names that directory.
+/// Holding is done once, when a server starts. Each request checks current identity. An absent
+/// path can fail resolution; the original directory is accepted if restored. Restart to
+/// authorize a different directory at that path. While the server runs, a held root's directory
+/// stays allocated after it is deleted, and its file system cannot be unmounted.
+#[derive(Debug, Clone, Default)]
 pub struct AllowedRoots {
     paths: Vec<PathBuf>,
     ids: Vec<(u64, u64)>,
+    /// The open root directories: held for the server's life, so that no inode in `ids` is
+    /// freed and given to another directory while it runs.
+    handles: Vec<Arc<std::fs::File>>,
 }
 
 /// Why a path under the roots is not served ([`AllowedRoots::holding`]).
@@ -34,9 +48,10 @@ pub enum NotHeld {
 }
 
 impl AllowedRoots {
-    /// Hold `roots`: each resolved to its canonical path, with the identity of the directory
-    /// there. A root that does not resolve is an error naming it, so a typo cannot silently allow
-    /// nothing or something else.
+    /// Hold `roots`: each resolved to its canonical path, the directory there opened (as a
+    /// directory, following no link at the last component) and kept open, and its identity taken
+    /// from that handle. A root that does not resolve or is not a directory is an error naming
+    /// it, so a typo cannot silently allow nothing or something else.
     ///
     /// # Errors
     /// The root as given and the I/O error.
@@ -53,9 +68,15 @@ impl AllowedRoots {
     pub fn extend(&mut self, roots: &[PathBuf]) -> Result<(), (PathBuf, std::io::Error)> {
         for root in roots {
             let canonical = std::fs::canonicalize(root).map_err(|e| (root.clone(), e))?;
-            let id = identity(&canonical).map_err(|e| (root.clone(), e))?;
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+                .open(&canonical)
+                .map_err(|e| (root.clone(), e))?;
+            let meta = handle.metadata().map_err(|e| (root.clone(), e))?;
             self.paths.push(canonical);
-            self.ids.push(id);
+            self.ids.push((meta.dev(), meta.ino()));
+            self.handles.push(Arc::new(handle));
         }
         Ok(())
     }
@@ -70,6 +91,20 @@ impl AllowedRoots {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty()
+    }
+
+    /// The roots whose path still names the directory held there, now: one `stat` per root. A
+    /// request takes this list once and uses it for every directory it checks under the roots
+    /// (round 1 of review, F2: the Git directory under a second root that was replaced was
+    /// checked by path).
+    #[must_use]
+    pub fn live(&self) -> Vec<PathBuf> {
+        self.paths
+            .iter()
+            .zip(&self.ids)
+            .filter(|(path, id)| identity(path).is_ok_and(|now| now == **id))
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     /// Whether `canonical` (a canonical path) may be read now: some root's path is a prefix of it
@@ -98,9 +133,8 @@ impl AllowedRoots {
     }
 }
 
-/// The device and inode of what `path` names (links followed: a held path is canonical and has
-/// none; a link put in its place names another directory). A root that is not a directory is
-/// held as before 0.11.2 accepted it; no repository is found under it.
+/// The device and inode of what `path` names now (links followed: a held path is canonical and
+/// has none; a link put in its place names another directory).
 fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
     let meta = std::fs::metadata(path)?;
     Ok((meta.dev(), meta.ino()))
@@ -125,6 +159,41 @@ mod tests {
         let missing = root.join("missing");
         let (named, _) = AllowedRoots::hold(std::slice::from_ref(&missing)).unwrap_err();
         assert_eq!(named, missing);
+        // A root is opened as a directory: a file is refused at start (0.11.1 accepted it and
+        // could find no repository under it).
+        let file = root.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let (named, _) = AllowedRoots::hold(std::slice::from_ref(&file)).unwrap_err();
+        assert_eq!(named, file);
+    }
+
+    /// Round 1 of review, F1: a root deleted and made again at its path. Without a held handle
+    /// ext4 gave the new directory the freed inode number, and it was served; held open, the old
+    /// inode is not freed, so the new directory has another and is refused.
+    #[test]
+    fn a_root_deleted_and_made_again_is_not_the_root_that_was_held() {
+        let (_scratch, root) = scratch_root("roots-deleted");
+        let held = AllowedRoots::hold(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(held.holding(&root.join("repo")), Ok(()));
+        for _ in 0..3 {
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::create_dir_all(root.join("repo")).unwrap();
+            assert_eq!(held.holding(&root.join("repo")), Err(NotHeld::Replaced));
+            assert!(held.live().is_empty());
+        }
+    }
+
+    /// The original directory moved away and back is the root again: the handle names it.
+    #[test]
+    fn the_original_directory_restored_is_the_root_again() {
+        let (_scratch, root) = scratch_root("roots-restored");
+        let held = AllowedRoots::hold(std::slice::from_ref(&root)).unwrap();
+        let away = root.with_file_name("root.away");
+        std::fs::rename(&root, &away).unwrap();
+        assert_eq!(held.holding(&root.join("repo")), Err(NotHeld::Replaced));
+        std::fs::rename(&away, &root).unwrap();
+        assert_eq!(held.holding(&root.join("repo")), Ok(()));
+        assert_eq!(held.live(), [root.clone()]);
     }
 
     /// KI-027: the root renamed away and made again at its path is no longer the root; the
@@ -145,8 +214,10 @@ mod tests {
     }
 
     /// The root's path replaced by a link to the very directory that was held: the identity is
-    /// that directory's, so it is held (a canonical repository path under the link's name does
-    /// not arise: canonicalising it leaves the root's path).
+    /// that directory's, so it is held. No product caller reaches the second half: every
+    /// surface canonicalises the path asked for first, so a path through the link resolves to
+    /// the moved directory and is refused as outside the roots ("does not resolve"); this pins
+    /// only what `holding` itself does with such a path.
     #[test]
     fn a_root_replaced_by_a_link_names_the_directory_the_link_names() {
         let (_scratch, root) = scratch_root("roots-link");
