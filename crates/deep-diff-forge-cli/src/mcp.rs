@@ -3028,11 +3028,12 @@ mod tests {
                 "--- a/f{i}.rs\n+++ b/f{i}.rs\n@@ -1 +1 @@\n-{heavy}{i}\n+{heavy}x{i}\n"
             );
         }
-        // The measure of 0.10.0: the text copy unescaped, the line only `json_line_safe`.
+        // The measure of 0.10.0: the text copy unescaped, the line as serde writes it (bidi raw;
+        // `json_line_safe` escapes them since 0.11.2, KI-028, and no C1, DEL or separator is here).
         let before = |value: &Value| {
             let text = value.to_string();
             let result = json!({"content": [{"type": "text", "text": text}], "isError": false, "structuredContent": value});
-            deep_diff_forge_core::json_line_safe(&result.to_string()).len()
+            result.to_string().len()
         };
         let mut earlier = 0;
         for max in [MCP_MIN_BYTES, 8192, 32_768] {
@@ -3349,32 +3350,40 @@ mod tests {
                 "{name}: the text copy says it too"
             );
         }
-        // A page the daemon holds within its budget whose result, with the escapes of both
-        // copies (a bidi character is three bytes in the page and thirteen in the result), is
-        // over: only this server can mark it.
-        let hidden = format!(
-            "--- /dev/null\n+++ b/h.rs\n@@ -0,0 +1 @@\n+{}\n",
-            "\u{202e}".repeat(80)
-        );
-        let page = daemon_value(
-            "review.hunks",
-            json!({"patch": hidden, "max_bytes": deep_diff_forge_daemon::views::MIN_MAX_BYTES})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
+        // A page the daemon holds within its budget whose result, with both copies (a bidi
+        // character is six bytes in the page since 0.11.2, KI-028, and thirteen in the result),
+        // is over: only this server can mark it. Every such length is marked, and there is one.
+        let mut marked = 0;
+        for count in 1..=160 {
+            let hidden = format!(
+                "--- /dev/null\n+++ b/h.rs\n@@ -0,0 +1 @@\n+{}\n",
+                "\u{202e}".repeat(count)
+            );
+            let page = daemon_value(
+                "review.hunks",
+                json!({"patch": hidden, "max_bytes": deep_diff_forge_daemon::views::MIN_MAX_BYTES})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+            if page.get("over_budget").is_some() {
+                continue;
+            }
+            let over = call_tool(
+                json!({"name": "review_hunks", "arguments": {"patch": hidden, "max_bytes": MCP_MIN_BYTES}}),
+                &[],
+            )
+            .unwrap();
+            if emitted(&over) > MCP_MIN_BYTES {
+                assert_eq!(over["structuredContent"]["over_budget"], true, "{count}");
+                marked += 1;
+            }
+        }
         assert!(
-            page.get("over_budget").is_none(),
-            "the daemon's page fits: {page}"
+            marked > 0,
+            "no length had a page the daemon holds and this server marks"
         );
-        let over = call_tool(
-            json!({"name": "review_hunks", "arguments": {"patch": hidden, "max_bytes": MCP_MIN_BYTES}}),
-            &[],
-        )
-        .unwrap();
-        assert!(emitted(&over) > MCP_MIN_BYTES, "{}", emitted(&over));
-        assert_eq!(over["structuredContent"]["over_budget"], true);
     }
 
     /// Register KI-276, round 2 (VIEWS-CL-1): over MCP `over_budget` is present if and only if

@@ -6,6 +6,19 @@ Every machine document names its schema. `--json` prints one document and `--jso
 event per line. Results go to **stdout**, diagnostics to **stderr**, and on error stdout is
 empty.
 
+**Hidden characters: one rule for every surface (since 0.11.2, register KI-028).** Every JSON the
+product writes (the command line's JSON forms, `--acquisition-json`, `envelope`, `agent setup
+--json`, the daemon's and `rpc`'s answers, MCP's lines and text copies) decodes to the input's
+characters exactly, so a machine reader gets the true path and line; in its bytes each control
+character (C0, DEL, C1), line or paragraph separator, bidi control and invisible character
+(the set of the diagnostics [byte form](diagnostics.md#byte-form)) stands as a `\u` escape, lowercase,
+two of them above U+FFFF, so no character of a path can reorder, hide or split text where the
+JSON is shown. Every text a person reads (stderr, the text forms, the cockpit) shows them as
+visible escapes (`\x0d`, `\u{202e}`). Before 0.11.2 the command line's JSON forms,
+`--acquisition-json`, `envelope` and the daemon's and `rpc`'s protocol-2 methods wrote bidi and
+invisible characters raw, and `envelope` also DEL, C1 and the separators; the values were the
+same. Hooks' answers to an agent's client are not covered by this rule (not measured).
+
 In the text forms that list files for a person (the summary of a change, `--rank` without
 `--json`), each control character other than the horizontal tab, and each bidi and invisible
 character, of a name is shown as an escape (`\x0d`, `\u{202e}`) and `\` is shown as it is, so a
@@ -95,8 +108,8 @@ the final newline, are the document's canonical form on every surface: the daemo
 `canonical_json`, a string holding exactly those bytes, and MCP's `rank_patch` gives them as its
 text with one difference: each hidden character (a bidi control, an invisible character, a
 control character other than line feed and tab, a line separator) is written there as a `\u`
-escape ([MCP server](mcp-sdk-daemon.md#mcp-server), *Text*), so that text equals the bytes only
-when the document holds none, and always equals them in value; the value is also given as
+escape ([MCP server](mcp-sdk-daemon.md#mcp-server), *Text*); since 0.11.2 the bytes hold those
+escapes too (the rule above), so that text equals the bytes; the value is also given as
 `structuredContent`. Seal or compare the bytes, not a re-serialisation of the value; on MCP,
 compare the value, or the bytes after reading the escapes back. Before 0.10.0 the daemon, `rpc` and MCP gave only a compact form with sorted keys,
 equal in value but not in bytes. `diff.plan` and `session.snapshot` still answer with the bare

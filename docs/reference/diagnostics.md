@@ -157,9 +157,10 @@ next input has another `input_sha256`.
 ## Byte form
 
 The document is written in the canonical form of `rank.v0`: `schema` first, members in the
-orders above, the same bytes on every surface. Strings are escaped as `rank.v0` escapes them and,
-in addition, every bidi control and invisible character is written as `\uXXXX`, so a path cannot
-reorder or hide text where it is shown. The value of `path` equals the value in `rank.v0`.
+orders above, the same bytes on every surface. Strings are escaped as `rank.v0` escapes them:
+every bidi control and invisible character is written as `\uXXXX`, so a path cannot reorder or
+hide text where it is shown (since 0.11.2 the one rule of every JSON surface,
+[output](output-and-exit-codes.md#output-formats-and-schemas); `rank.v0` wrote them raw before). The value of `path` equals the value in `rank.v0`.
 `address` and `body_sha256` are not carried: both are hashes of the change's text.
 
 Exactly, so that a reader can write the same bytes from the parsed document:

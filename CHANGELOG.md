@@ -1296,6 +1296,26 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   that closes it is KI-253's remainder, at the next change of `AgentAnnotation`). Tests:
   `a_callers_note_that_claims_the_engine_is_an_agents`, `no_door_of_the_store_keeps_the_engines_id`.
 
+### Output (lane GATE-IN: one rule for hidden characters on every JSON surface)
+
+- **Reports differently: bytes differ, values do not** (register KI-028). Every JSON the product
+  writes now holds each control character (C0, DEL, C1), line or paragraph separator, bidi control
+  and invisible character as a `\u` escape (lowercase, two above U+FFFF), and decodes to the input's
+  characters exactly. Before, the command line's `--json`, `--jsonl`, `--rank --json`,
+  `--outline`, `--hunks`, `--cluster --json`, `--acquisition-json`, `agent setup --json` and the
+  daemon's and `rpc`'s `diff.compute`, `diff.rank`, `review.outline`, `review.hunks` and
+  `review.change` wrote bidi and invisible characters raw (measured on 0.11.1: U+202E, U+2066,
+  U+200B), and `envelope` (`ddf.result.v1`) also DEL, C1 and U+2028/9; MCP and every diagnostics
+  document already escaped them. The daemon's `canonical_json` stays the bytes `--rank --json`
+  prints, so MCP's `rank_patch` text now equals them too. The rule is written once
+  (`docs/reference/output-and-exit-codes.md`). Nothing that is hashed or compared moves for an
+  existing value: the input seal is over the input, `scorer_sha256` over the scorer's sources, a
+  cursor over internal strings, a diagnostics `document_sha256` over bytes that already escaped
+  these; a judge's `rank_sha256` of a ranking is release-bound (the document carries
+  `tool.version` and `scorer_sha256`). Hooks' answers to an agent's client are not covered
+  (not measured). Tests: `every_json_surface_escapes_hidden_characters_and_keeps_the_value`,
+  `a_git_selection_escapes_hidden_characters_in_a_name`.
+
 ### Security (lane GATE-IN: a root is the directory the server was started with)
 
 - **A root removed, renamed or replaced while a server runs is no root** (register KI-027). The
