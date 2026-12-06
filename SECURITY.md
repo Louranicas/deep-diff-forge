@@ -483,7 +483,7 @@ flowchart LR
   newline); they still need a connection: a data slot, one of the two control slots (whose
   reader takes a frame of at most 4,096 bytes with its newline and classifies it by a parse
   before the scan), or beyond them the overflow thread, which answers only a stop (since 0.11.2;
-  before, they waited behind the data requests: 4.4 s measured).
+  before, they waited behind the data requests: `daemon.health` 2.8 s behind two 67 MB `diff.compute` requests on 0.11.1, a single run).
 - Request lines being read and answered are capped across connections at 160 MiB
   (`MAX_READ_BYTES`, `admission.rs`, since 2026-11-03). Before, eight connections
   could each hold an 80 MiB line, and parse it, outside the in-flight budget. With the parse
@@ -1206,7 +1206,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   as in 0.11.0. When the state cannot be kept, a stop
   says so every time and the advice hook once in the session for that cause where it can make
   its marker (an empty file beside the scratch directory; an advice hook that cannot have the
-  session's lock in a third of a second says nothing); the advice hook then gives no advice
+  session's lock in three tenths of a second (0.3 s) says nothing); the advice hook then gives no advice
   while it cannot record its session state. A later save of a stop that writes the session's
   state clears an earlier one's error; a new key the earlier one could not put in place stays
   pending, and the later save puts it in place before the state or fails with that cause; a
@@ -1536,9 +1536,10 @@ Two readers have no target of their own, on purpose:
   when they leave the repository, the file is read through a 32 MiB cap, and the target
   `journal_recover` runs the whole import, session reading included, on a fixed session.
 - The learning store reader (`load_receipts` in `crates/deep-diff-forge-learning/src/store.rs`):
-  it reads only receipts this program appended to its own state directory (a regular file of
-  mode 0600, refused when it is a link), not bytes from a patch or a peer; whoever can write that
-  file already runs as the user, and the reader still caps the file at 64 MiB, a record at 1 MiB
+  it reads parseable receipts from this program's owner-private state file (a regular file of
+  mode 0600, refused when it is a link); the normal writer is `learn record`, but another same-user
+  process or a hand edit can supply records. It reads no bytes from a patch or a peer; whoever can
+  write that file already runs as the user, and the reader still caps the file at 64 MiB, a record at 1 MiB
   and the count at 100,000, and refuses a corrupt line instead of skipping it.
 
 ## Residual risks and non-goals

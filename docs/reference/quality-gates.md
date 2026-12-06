@@ -50,8 +50,8 @@ Across the tree:
   Non-provider patterns and validity checks are not available for this user-owned repository, so
   gitleaks (the `secret scan` check and the versioned pre-push hook) is the compensating control
   ([SECURITY.md](../../SECURITY.md#supply-chain-and-releases)).
-- **Local replica.** `scripts/ci_local.sh` (`just ci`) runs the CI gate jobs locally: 36 steps
-  from 0.11.0 (35 in 0.10.0, 32 before). It prints the commit it gates and writes nothing into the checkout: the
+- **Local replica.** `scripts/ci_local.sh` (`just ci`) runs the CI gate jobs locally: 37 steps
+  from 0.11.2 (36 in 0.11.0 and 0.11.1, 35 in 0.10.0, 32 before). It prints the commit it gates and writes nothing into the checkout: the
   SBOM step generates into the gate's own scratch directory and compares, so `sbom.spdx.json` is
   never rewritten, also when the step is stopped. From 0.11.2 the release-script self-test runs
   per commit only when a file it exercises differs from the last release tag (the list is
@@ -59,9 +59,11 @@ Across the tree:
   and in every gate with `DDF_GATE_FULL=1`, which the owner's release tool sets; the gate's second
   line names the mode. A step not run is a line `SKIP <name>` with its reason, counted apart from
   passed and failed steps in the line before `steps failed:` (for example
-  `steps passed: 35, skipped: 1 (release-script self-test), failed: 0`). Per commit the test step
+  `steps passed: 36, skipped: 1 (release-script self-test), failed: 0`). The council's real-Podman
+  step is a `SKIP` too where it cannot run (no Podman, no gate image, or a credential file its probes
+  read is not readable), and in full mode it is then a failure with that reason. Per commit the test step
   runs the generated differential's 8 fixed seeds instead of seeds 1 to 64 (`DDF_GATE_FULL=1`
-  runs all 64) and names the 56 it left out in its `skipped:`. Four steps run only there; they are listed as
+  runs all 64) and names the 56 it left out in its `skipped:`. Five steps run only there; they are listed as
   `LOCAL_ONLY` in `crates/deep-diff-forge-cli/tests/ci_replica.rs`, since GitHub's workflow is a
   mirror and is not changed for them (every step is a `ci.yml` step or a member of the list, and
   every member is a step): the **release-script self-test** (`scripts/test_release_local.sh`: a
@@ -73,7 +75,9 @@ Across the tree:
   built binary must list `diagnostics_parity` and find it true, and two tests run by their exact
   names, each required to be the one test that ran: the test in which every doctor check fails
   its condition, and the canary that puts a marker in every patch-derived place of a patch and
-  finds it only in the escaped path of `diff.diagnostics`) and the **contract matrix**. `scripts/release_local.sh` writes the
+  finds it only in the escaped path of `diff.diagnostics`), the **contract matrix** and the
+  **council sandbox planted breaches (real Podman)** (the council's planted-breach suite against the
+  real gate sandbox, KI-157; the review council's section below). `scripts/release_local.sh` writes the
   checks run on the artefact and the gate's result (from the log `DDF_GATE_LOG` names) into the
   release receipt, and beside it `RELEASE-MANIFEST.json` (what the binary reads and writes, read
   from the binary itself; [the release document](../RELEASE_AND_PUBLICATION.md)), which the
@@ -168,7 +172,8 @@ per-round history. This section is a map, not a copy.
   to real bytes in the snapshot. Missing evidence is `HOLD` with exit 7, never an empty pass
   (and an I/O failure after a decision is journaled by `import-tuicr --execute` exits 3,
   `recorded_incomplete`). Nothing is approved automatically.
-- **Eight evidence gates** run only inside a [rootless Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox):
+- **Eight evidence gates** run only inside a [rootless Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox),
+  on Linux only (KI-342: off Linux every gate is refused before a container starts):
   format, check, clippy, pedantic, tests, antipatterns, fuzz and mutation. The sandbox:
   - uses the operator-admitted image, by ID;
   - runs with `--network=none` (only dependency vendoring is networked);

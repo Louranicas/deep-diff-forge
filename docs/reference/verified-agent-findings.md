@@ -31,7 +31,7 @@ deep-diff-forge review --findings found.jsonl < change.patch              # the 
   characters is `too_long` (never cut, so two agents are never one duplicate key); a title is at
   most 200 characters, a body 4,096, and at most 16 evidence strings of 500.
   Over the daemon, `rpc` and MCP, a request whose findings parse into more than 8 times their
-  bytes plus 16 MiB (about 17,000 findings of a few short members) is refused with -32600 before
+  bytes plus 16 MiB (about 23,000 findings of one short member, more for longer findings: about 66,000 of 68 bytes each, measured) is refused with -32600 before
   it is read; within that, findings past 10,000 are counted as `over_limit`.
 - **Claims are not checked.** DDF checks *where* a finding points, never *what* it says.
   `claim_verified` is always `false`, every accepted finding says `source: "agent"`, and

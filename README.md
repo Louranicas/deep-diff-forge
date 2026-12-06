@@ -308,7 +308,7 @@ over `rpc` (`review.outline`, `review.hunks`, `review.change`).
 
 ```bash
 deep-diff-forge --git-staged --outline                         # where to look
-deep-diff-forge --git-staged --hunks --address 44a87108…        # read one hunk
+deep-diff-forge --git-staged --hunks --address ADDRESS         # read one hunk (all 64 hex digits --outline gave)
 git diff | deep-diff-forge --stdin-patch --hunks --path src/lib.rs --max-bytes 8192
 ```
 
@@ -326,7 +326,7 @@ still working, and asks a judge before it stops.
 (`--judge PATH`, `--policy NAME` and `--ranker-dir DIR` go into the commands it prints). The
 hooks guard against an agent's honest mistakes and shortcuts; they are not a boundary against an
 agent that sets out to evade them (that boundary is the judge on the pull request). The events,
-the rule of the stop hook and the stated limits are in [the agent hooks reference](docs/reference/agent-hooks.md).
+the rule of the stop hook and the stated limits are in [the agent hooks reference](docs/reference/agent-hooks.md); a first judged stop is walked step by step under [First run](docs/reference/agent-hooks.md#first-run) (without a judge every stop is UNJUDGED, never a pass).
 
 ## Reference
 

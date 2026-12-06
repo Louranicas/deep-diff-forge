@@ -504,7 +504,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   Bedrock, `CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_ACCESS_TOKEN`, or any other `CODEX_*`, `OPENAI_*`,
   `ANTHROPIC_*` or `CLAUDE_*` setting) fails until its exact name is listed in
   `DDF_COUNCIL_PROVIDER_ENV`; `council review` then prints the names the provider ran with and
-  names that variable.
+  names that variable (for a provider that failed or timed out: a stale, over-long or malformed
+  answer is a protocol error, not the environment's doing, and gets no such line).
 - `export-tuicr` skips a report whose model text or reported model name holds `[DDF-COUNCIL ` or
   `[ddf:` (a model name with `[` or `]` is no identity), and notes quote
   claims and summaries with `> `.
@@ -546,6 +547,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   path.
 - A controller ended by a signal after re-starting itself makes the command exit 128 plus that
   signal; `DDF_COUNCIL_RESTARTED_BY` set in the caller's environment is refused ("unset it").
+- A gate is refused (exit 4) when a receipt (`execution.json`) of an earlier job of the run cannot
+  be read: every gate of one run is compared with the image its earlier jobs ran, and the refusal
+  names the unreadable receipt's path on a line of its own (0.11.1 read no earlier receipt before a
+  gate).
 ### The review cockpit tells what the other surfaces tell (lane TUI)
 
 - **`deep-diff-forge-agent`, `grounding_of`: A note is classified as grounded when its recorded
@@ -630,7 +635,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   answered: such dense lines, including `findings.verify` with 17,500 or more minimal six-member findings (17,400 answered, measured), and a request whose other members do not fit beside its patch: A patch in JSON (its newlines escaped) counts three times its length in the estimate, so beside a patch of P bytes the other members of a request get at most 256 MiB − 3 × P of parsed form (16 MiB when the patch fills the 80 MiB line). All members and the estimated escape scratch share the whole-line parse budget. The measured 83,533,757-byte findings request had an estimated cost of 270,251,246 bytes and exceeded the 268,435,456-byte limit.
 - **The control requests skip the data admission queue.** `daemon.health`, `daemon.status`,
   `daemon.metrics` and `daemon.shutdown`, in a line of at most 4 KiB, do not wait behind data
-  requests for the in-flight budget; before, `daemon.health` waited 4.4 s behind two large requests
+  requests for the in-flight budget; before, `daemon.health` waited 2.8 s behind two 67 MB `diff.compute` requests on 0.11.1 (4.4 s on the branch before this change; single runs)
   and either could be refused busy after 30 s. They still need a connection: a data slot, one of
   the two control slots, or beyond them the overflow thread, which answers only `daemon.shutdown`.
 - **Connections beyond every slot no longer hold the accept loop.** One overflow thread reads them
@@ -650,8 +655,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `docs/OPERATIONS_AND_DAEMON.md`, `docs/API_AND_IPC.md`, `docs/ARCHITECTURE.md`,
   `docs/PERFORMANCE_AND_NOVELTY.md` and `docs/reference/verified-agent-findings.md` say the above;
   "a waiting request is never overtaken" became "among data requests", and findings past 10,000
-  are counted as `over_limit` only within the parse limit (about 17,000 findings of a few short
-  members).
+  are counted as `over_limit` only within the parse limit (about 23,000 findings of one short
+  member, more for longer findings: about 66,000 of 68 bytes each, measured).
 - Test repair (KI-250): `a_closed_peer_ends_the_response_at_once_not_at_its_limit` shuts the
   client's end down both ways before dropping it. A child process that another test spawns holds a
   copy of every descriptor between its fork and its exec, so the dropped end could still be open:

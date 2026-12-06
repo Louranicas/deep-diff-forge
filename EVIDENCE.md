@@ -2066,3 +2066,19 @@ and built and published the same way ([local release](docs/RELEASE_AND_PUBLICATI
   Forgejo, the release build of the tag, the signatures of its `SHA256SUMS` and of its
   `RELEASE-MANIFEST.json`, publishing the files, and crates.io. None had happened when this
   section was written.
+
+## Council gate images measured on the owner's machine
+
+Moved here on 2026-12-07 (release preparation of 0.11.2, register KI-361) from step 2 of
+"Operator setup" in [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#operator-setup), where it
+read as if it held for every machine. These are measurements of the owner's machine, word for word
+as they stood there: on this host, `podman image inspect` gives the tag
+`localhost/ddf-council-gate:20261026c` the image ID
+`8f4ea620d02155bfb4dd97dd43a1d2dff1147f6d3739ab0a6125ea687a5f2d4b` (measured 2026-10-26; its
+build log shows the crate checksum `OK` and both patches applied). Earlier images: `:20261026b`
+(`32976d40…`) honours a bare `#[test]` in its strict build; `:20261026a` (`d739908e…`) has no
+strict build; `:20261025c` (`74a31d36…`) has neither. `:20261025b` (`d26503c7…`) lacks
+`/opt/ddf-probe-writable`, so the planted-breach test's positive control fails on it. The first
+image, `:20261025` (`bb89cf38…`), lacked `git` and a C++ compiler. Council r4's tests and fuzz
+gates failed closed on it: the Git-backed fixtures could not run, and `libfuzzer-sys` could not
+compile.

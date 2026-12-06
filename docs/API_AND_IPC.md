@@ -597,7 +597,7 @@ annotations.
   `unknown_address`, `line_outside_hunk`, `duplicate` and `too_long`.
 - **Limits.** 10,000 findings per call (`MAX_FINDINGS`; the rest are `over_limit`)
   and 8 MiB (`MAX_FINDINGS_BYTES`); over the daemon, `rpc` and MCP a request whose findings parse
-  into more than 8 times their bytes plus 16 MiB (about 17,000 findings of a few short members) is
+  into more than 8 times their bytes plus 16 MiB (about 23,000 findings of one short member, more for longer findings: about 66,000 of 68 bytes each, measured) is
   refused with -32600 before it is read:
   - the CLI exits 4 on an oversized file or non-regular file;
   - the daemon answers `RESOURCE_EXHAUSTED` (8) when the array's JSONL is over 8 MiB.
