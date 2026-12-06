@@ -2495,3 +2495,87 @@ fn a_check_whose_session_cannot_be_resolved_answers_before_the_scratch() {
     assert!(stderr.contains("there is no unit to judge"), "{stderr}");
     assert!(!log.exists(), "a judge ran");
 }
+
+/// Lane C2.4 of 0.11.2, ruling 2 row 1 (the Claude reviewer, measured in a user namespace): an
+/// existing scratch directory another account owns (mode 0700) was refused only after the check
+/// wrote its `.gitignore` into it and cleared that account's stale `tmp-r…`. In a user namespace
+/// (`unshare --map-root-user --map-auto`: uid 0 there is this account, uid 1000 there a
+/// subordinate id, another account) the check is refused with the words and the other account's
+/// directory is as it was: its listing and its stale entry. Skipped where no such namespace can be
+/// made unprivileged (the order is then held by the unit member
+/// `an_existing_scratch_directory_of_another_account_is_refused` and the plant).
+#[test]
+fn a_scratch_directory_another_account_owns_is_left_as_it_was() {
+    let usable = Command::new("unshare")
+        .args(["--map-root-user", "--map-auto", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|done| done.success());
+    if !usable {
+        eprintln!("SKIPPED: no user namespace with subordinate ids can be made here");
+        return;
+    }
+    let scratch = Scratch::new("agent-check-scratch-other-account");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    let base = home.join(".local/state/deep-diff-forge/scratch");
+    std::fs::create_dir_all(base.join("tmp-r0123456789abcdef/work")).unwrap();
+    let out = scratch.join("seen");
+    std::fs::create_dir(&out).unwrap();
+    // in the namespace: the directory given to uid 1000 there, the check run, what is there
+    // after read, and the directory given back to this account (uid 0 there) for the cleanup
+    let inner = r#"set -u
+B=$1; S=$2; J=$3; O=$4
+if chown -R 1000:1000 "$S" && chmod 0700 "$S"; then
+  "$B" agent check --judge "$J" </dev/null >"$O/stdout" 2>"$O/stderr"; echo $? >"$O/rc"
+  ls -A "$S" >"$O/after"; ls -A "$S/tmp-r0123456789abcdef" >"$O/after-stale"
+  stat -c %u "$S" >"$O/owner"
+else
+  echo setup >"$O/rc"
+fi
+chown -R 0:0 "$S"
+"#;
+    let done = Command::new("unshare")
+        .args(["--map-root-user", "--map-auto", "sh", "-c", inner, "sh"])
+        .arg(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .arg(&base)
+        .arg(&fail)
+        .arg(&out)
+        .current_dir(&root)
+        .envs(ISOLATE)
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(done.success(), "(control) the namespace's script failed");
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+    assert_ne!(
+        read("rc").trim(),
+        "setup",
+        "(control) the directory could not be given to another account"
+    );
+    assert_eq!(
+        read("owner").trim(),
+        "1000",
+        "(control) the directory was not another account's"
+    );
+    assert_eq!(
+        (read("after").trim(), read("after-stale").trim()),
+        ("tmp-r0123456789abcdef", "work"),
+        "the other account's scratch directory was written into or cleared before the refusal"
+    );
+    assert_eq!(read("rc").trim(), "3", "{}", read("stderr"));
+    assert!(read("stdout").is_empty(), "{}", read("stdout"));
+    assert!(
+        read("stderr").contains("is not the user's alone"),
+        "{}",
+        read("stderr")
+    );
+}

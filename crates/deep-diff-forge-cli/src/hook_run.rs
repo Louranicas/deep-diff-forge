@@ -761,26 +761,12 @@ impl Scratch {
     /// (nothing that refused before 0.11.2 is let through by the move); and what a build before
     /// 0.11.2 left there (`tmp-…`) is cleared as before, never through a link.
     fn new(place: &Place, cwd: Option<&Path>) -> Result<Self, String> {
-        use std::os::unix::fs::MetadataExt as _;
         own_directory(&place.own)?;
         clear_stale(&place.own);
+        // (an existing scratch directory that is not the user's alone is refused in
+        // [`scratch_base`], before anything is written into it: [`existing_scratch_alone`])
         let base = scratch_base(place, cwd)?;
-        // An existing scratch directory is used only when it is the user's alone (ruling 1 of
-        // lane C2.4, the Claude reviewer's register item 2): one that group or others can write
-        // is refused before anything is made in it, and one another account owns is refused once
-        // this hook's own directory, made in it, shows whose it is not (where a directory that
-        // only its owner can write could be written at all by this user).
-        let not_alone = || scratch_not_alone(&base);
-        // (the mode is asked in [`scratch_base`], before its `.gitignore` is made)
-        let found = std::fs::symlink_metadata(&base)
-            .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
-        let made = Self::new_in(&base)?;
-        let mine = std::fs::symlink_metadata(&made.0).map(|own| own.uid()).ok();
-        if mine != Some(found.uid()) {
-            drop(made);
-            return Err(not_alone());
-        }
-        Ok(made)
+        Self::new_in(&base)
     }
 
     /// A scratch directory of this process directly in `own`, a directory of the hooks' own.
@@ -954,16 +940,9 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(words) = inside(&resolved(&base)) {
         return Err(words);
     }
-    // An existing scratch directory that group or others can write is refused before anything is
-    // made in it (ruling 1 of the lane; its owner is asked in [`Scratch::new`]).
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let found = std::fs::symlink_metadata(&base)
-            .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
-        if found.mode() & 0o022 != 0 {
-            return Err(scratch_not_alone(&base));
-        }
-    }
+    // An existing scratch directory that is not the user's alone is refused before anything is
+    // written into it, its `.gitignore` and the clearing of stale entries included.
+    existing_scratch_alone(&base, nix::unistd::geteuid().as_raw())?;
     // The sessions' `.gitignore`, made the same way (ruling 1 of the lane, C-M1): where the state
     // directory lies in a working tree that no hook of this session judges (a home directory that
     // is a dotfiles repository, or another tree of the project: [`ignore_everything_at`]), Git
@@ -973,6 +952,25 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
         ignore_everything_at(&at);
     }
     Ok(base)
+}
+
+/// Whether the hooks' scratch directory `base`, which exists, is the user's alone: owned by `euid`
+/// (the effective user) and writable by neither its group nor others; `Err` with the words where
+/// it is not. Asked in [`scratch_base`] before anything is written into it (ruling 1 of lane C2.4
+/// for the mode; ruling 2, the Claude reviewer measured in a user namespace that a directory
+/// another account owns was refused only after its `.gitignore` was written and that account's
+/// stale entry cleared, when the owner was asked after the making).
+fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = std::fs::symlink_metadata(base)
+        .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+    if found.mode() & 0o022 != 0 {
+        return Err(scratch_not_alone(base));
+    }
+    if found.uid() != euid {
+        return Err(scratch_not_alone(base));
+    }
+    Ok(())
 }
 
 /// What is said where the hooks' scratch directory `base` exists and is not the user's alone.
@@ -20112,6 +20110,44 @@ mod tests {
             0o700,
             "a scratch directory is not the user's alone"
         );
+    }
+
+    /// Lane C2.4 of 0.11.2, ruling 2 row 1: an existing scratch directory owned by another account
+    /// (here: an owner other than the uid asked about) is refused with the words, and the check
+    /// writes and removes nothing in it (its listing and another account's stale entry stay); the
+    /// user's own is accepted. The order (this check before anything is written) is held by
+    /// `a_scratch_directory_another_account_owns_is_left_as_it_was` where a user namespace can be
+    /// made.
+    #[test]
+    fn an_existing_scratch_directory_of_another_account_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-other-owner");
+        let base = scratch.join("scratch");
+        std::fs::create_dir_all(base.join("tmp-r0123456789abcdef/work")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let me = std::fs::metadata(&base).unwrap().uid();
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&base)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        let refused = existing_scratch_alone(&base, me.wrapping_add(1));
+        assert_eq!(
+            listing(),
+            before,
+            "the other account's scratch directory was written into"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("is not the user's alone")),
+            "a scratch directory another account owns was taken: {refused:?}"
+        );
+        assert_eq!(existing_scratch_alone(&base, me), Ok(()), "(control)");
     }
 
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with
