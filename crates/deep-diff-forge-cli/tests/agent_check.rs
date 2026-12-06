@@ -2406,3 +2406,31 @@ fn walk_names(dir: &Path) -> Vec<String> {
     }
     out
 }
+
+/// Lane C2.4 of 0.11.2, ruling 1 row 9 (the Claude reviewer's register item 2): an existing
+/// `deep-diff-forge/scratch` was used whatever its mode or owner. One that group or others can
+/// write is refused now with words (exit 3), and nothing is made in it; the same directory made
+/// the user's alone again is used (the control).
+#[test]
+fn a_scratch_directory_others_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("agent-check-scratch-shared");
+    let (home, root) = repository(&scratch);
+    let fail = scratch.join("judge");
+    judge(&fail, "fail", None);
+    silence_a_lint(&root);
+    let base = home.join(".local/state/deep-diff-forge/scratch");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (code, stdout, stderr) = check(&home, &root, &["--judge", fail.to_str().unwrap()], None);
+    assert_eq!((code, stdout.as_str()), (3, ""), "{stderr}");
+    assert!(stderr.contains("is not the user's alone"), "{stderr}");
+    assert_eq!(
+        std::fs::read_dir(&base).unwrap().count(),
+        0,
+        "something was made in a scratch directory others can write"
+    );
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let doc = check_json(&home, &root, &["--judge", fail.to_str().unwrap()], None);
+    assert_eq!(doc["units"][0]["outcome"], "fail", "(control) {doc}");
+}

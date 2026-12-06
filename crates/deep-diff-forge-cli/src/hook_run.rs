@@ -761,10 +761,26 @@ impl Scratch {
     /// (nothing that refused before 0.11.2 is let through by the move); and what a build before
     /// 0.11.2 left there (`tmp-…`) is cleared as before, never through a link.
     fn new(place: &Place, cwd: Option<&Path>) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt as _;
         own_directory(&place.own)?;
         clear_stale(&place.own);
         let base = scratch_base(place, cwd)?;
-        Self::new_in(&base)
+        // An existing scratch directory is used only when it is the user's alone (ruling 1 of
+        // lane C2.4, the Claude reviewer's register item 2): one that group or others can write
+        // is refused before anything is made in it, and one another account owns is refused once
+        // this hook's own directory, made in it, shows whose it is not (where a directory that
+        // only its owner can write could be written at all by this user).
+        let not_alone = || scratch_not_alone(&base);
+        // (the mode is asked in [`scratch_base`], before its `.gitignore` is made)
+        let found = std::fs::symlink_metadata(&base)
+            .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+        let made = Self::new_in(&base)?;
+        let mine = std::fs::symlink_metadata(&made.0).map(|own| own.uid()).ok();
+        if mine != Some(found.uid()) {
+            drop(made);
+            return Err(not_alone());
+        }
+        Ok(made)
     }
 
     /// A scratch directory of this process directly in `own`, a directory of the hooks' own.
@@ -936,6 +952,16 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(words) = inside(&resolved(&base)) {
         return Err(words);
     }
+    // An existing scratch directory that group or others can write is refused before anything is
+    // made in it (ruling 1 of the lane; its owner is asked in [`Scratch::new`]).
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let found = std::fs::symlink_metadata(&base)
+            .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+        if found.mode() & 0o022 != 0 {
+            return Err(scratch_not_alone(&base));
+        }
+    }
     // The sessions' `.gitignore`, made the same way (ruling 1 of the lane, C-M1): where the state
     // directory lies in a working tree that no hook of this session judges (a home directory that
     // is a dotfiles repository, or another tree of the project: [`ignore_everything_at`]), Git
@@ -945,6 +971,14 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
         ignore_everything_at(&at);
     }
     Ok(base)
+}
+
+/// What is said where the hooks' scratch directory `base` exists and is not the user's alone.
+fn scratch_not_alone(base: &Path) -> String {
+    format!(
+        "the hooks' scratch directory {} is not the user's alone (another account owns it, or its group or others can write it): make it the user's alone (chmod 0700) or set XDG_STATE_HOME to a writable absolute directory of the user's",
+        shown(base)
+    )
 }
 
 /// What is said where the hooks' scratch directory `base` lies inside the project's `what` at
