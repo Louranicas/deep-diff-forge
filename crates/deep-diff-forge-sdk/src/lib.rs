@@ -18,9 +18,10 @@
 //! **Stability.** The SDK owns [`Guards`], [`Review`] and [`Error`]: the first two are opaque, and
 //! [`Error`] is `#[non_exhaustive]`, so they can grow without breaking callers. [`ReviewFile`],
 //! [`InputSeal`] and [`RankedFile`] are Deep-Diff-Forge's own model types, re-exported as the
-//! review document's Rust form; they change only with that document's schema version. The public
-//! signatures are pinned by `tests/api.rs`, and the review, rank and exit functions build on every
-//! platform: only `Client` needs Unix.
+//! review document's Rust form; they change only with that document's schema version.
+//! `tests/api.rs` pins the public functions' signatures, the payload of every [`Error`] variant and
+//! the type of every public field of the diagnostics model, and the review, rank and exit
+//! functions build on every platform: only `Client` needs Unix.
 
 use std::fmt;
 

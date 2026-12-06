@@ -72,7 +72,7 @@ not parse, the daemon's words without the patch's text.
 
 - **Exit codes:** errors map to the CLI's exit codes (`Error::exit_code`).
 - **Ownership:** the SDK owns `Guards`, `Review` (opaque), `Error` (`#[non_exhaustive]`) and the diagnostics model (`Diagnostics` and its parts, each `#[non_exhaustive]`). `ReviewFile`, `InputSeal` and `RankedFile` are model types and change only with the schema version.
-- **Stability:** `tests/api.rs` pins every public signature, so changing one is a deliberate breaking change.
+- **Stability:** `tests/api.rs` pins every public function's signature, the payload of every `Error` variant and the type of every public field of the diagnostics model, so changing one fails to compile there and is a deliberate breaking change; the re-exported `ReviewFile`, `InputSeal` and `RankedFile` change only with the review schema's version and are not pinned there.
 
 **Python:** `sdk/python/deep_diff_forge.py` uses only the standard library, and installs as the
 package `deep-diff-forge` (`python3 -m pip install ./sdk/python`, or from GitHub with
@@ -187,14 +187,20 @@ protocol-2 methods, `diff.rank` among them, keep their released message, which q
 release 0.10.0 answers `engine.initialize` with `protocol: 3` with error 2 (`protocol 3 is not
 supported; this daemon speaks 0 to 2`) and `diff.diagnostics` with -32601. Every protocol-2 method
 keeps its params, its result's members, their types and order, its error codes and its messages
-(`tests/protocol_compat.rs` replays a transcript of the published 0.10.0 binary); values differ
+where `tests/protocol_compat.rs` replays a transcript of the published 0.10.0 binary; the
+replay reaches the 170 requests a published 0.10.0 binary answered: the results of every
+protocol-2 method but `review.change`, which it reaches only up to its refusal without
+`--allow-repo` and its missing `repo`; errors -32700, -32602, -32601, -32600, 1, 2, 4, 7; and no
+request longer than 685 bytes. It does not reach a `review.change` result or parameter check,
+errors 3, 6, 8 or -32000, or a request or answer near the line cap. Where it reaches, values differ
 only in the engine's version, in `tool.scorer_sha256`, in the `protocol` the daemon reports and the
 newest it names when it refuses one, in the methods it lists, in values of the run (a process id,
 an uptime, latencies, an admission wait), in values of the build (`daemon.health`'s
 `retained_bytes` and `daemon.metrics`' `engine.peak_retained_bytes` are estimates from the
 build's memory layout: a client must not compare them across builds), and in the members, the
 accepted inputs, the refusals and the values a release's register names as changed (0.11.2: the
-view cursor's form, `over_budget`, parameters read as their schema says). A view cursor (`next_cursor` of `review.outline`, `review.hunks`,
+view cursor's form, `over_budget`, parameters read as their schema says, and the words of
+`review.change`'s refusal of a repository that does not resolve under the roots). A view cursor (`next_cursor` of `review.outline`, `review.hunks`,
 `review.change`) is an opaque value; its form changed in 0.11.2, and a cursor from an earlier
 release is refused by name (`invalid cursor: it belongs to another engine (a cursor of release
 0.11.1 or earlier); ask for the first page again, without a cursor`). A cursor is a position in a listing, not a proof of what was read: the server checks that it belongs to this patch, selection and engine and that its position exists; it does not check that a page issued it. Every item is listed exactly once along a chain of cursors each taken from the page before. The three fields are the first 64 bits of SHA-256 digests: they detect a cursor used with another patch, selection or engine by accident. A cursor is not an authenticated token.

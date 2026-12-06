@@ -1285,6 +1285,19 @@ through as the server sends them.
   clients' documentation** (register KI-285). Neither client cuts a daemon's message: it is
   returned as it came, and this release's `diff.diagnostics` names where a patch failed and none of
   its text. A test in each client holds that a message that quotes the patch comes back whole.
+- **The evidence says what it holds** (register KI-271, KI-272, KI-273). The reference said that
+  every protocol-2 method keeps its params, results, codes and messages and named
+  `tests/protocol_compat.rs` as the evidence; the replay reaches no `review.change` result or
+  parameter check, no error 3, 6, 8 or -32000 and no request near the line cap. The sentence now
+  says where the replay reaches and what it does not (170 requests; errors -32700, -32602, -32601,
+  -32600, 1, 2, 4, 7; requests of at most 685 bytes), and a test measures those figures from the
+  transcript and holds the reference's sentence to them. The transcript's own SHA-256 is pinned (an
+  edited row passed before: only its head line's claim was checked); the test that ran no client is
+  named for what it holds (`this_tree_serves_the_two_requests_a_protocol_2_daemon_refused`); the
+  two by-hand SDK tests fail when their variable is unset instead of passing with nothing done; and
+  `tests/api.rs`, which said "the compiler checks every line" while it pinned function signatures
+  only, now also pins the payload of every `Error` variant and the type of every public field of
+  the diagnostics model, and says what it does not pin.
 
 ## [0.11.1] - 2026-11-30
 

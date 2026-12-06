@@ -652,13 +652,14 @@ fn cursors_that_repeat_or_never_end_end_the_call() {
 /// Measurement, run by hand (lane w11S): `DDF_SDK_SAMPLE` names a file of patch paths, one a
 /// line; `DDF_SDK_SOCKET` a running daemon (else one in this process). Each patch the daemon
 /// answers is fetched with `Client::diagnostics` at the smallest budget, 4096, and must be the
-/// builder's bytes; a patch the facade refuses must be refused by the daemon too.
+/// builder's bytes; a patch the facade refuses must be refused by the daemon too. Without
+/// `DDF_SDK_SAMPLE` it fails: a run by hand that measured nothing does not pass (register KI-272).
 #[test]
 #[ignore = "a measurement over a corpus sample; run by hand"]
 fn sample_pages_at_the_floor_rebuild_the_builders_document() {
-    let Some(list) = std::env::var_os("DDF_SDK_SAMPLE") else {
-        return;
-    };
+    let list = std::env::var_os("DDF_SDK_SAMPLE").expect(
+        "DDF_SDK_SAMPLE names a file of patch paths, one a line: this measurement has no sample",
+    );
     let own = std::env::var_os("DDF_SDK_SOCKET")
         .is_none()
         .then(|| live_daemon("sdk-sample"));
@@ -691,13 +692,14 @@ fn sample_pages_at_the_floor_rebuild_the_builders_document() {
 }
 
 /// By hand (lane w11S): `DDF_OLD_DAEMON_SOCKET` names the socket of a daemon of release 0.10.0;
-/// prints what `Client::diagnostics` returns.
+/// prints what `Client::diagnostics` returns. Without `DDF_OLD_DAEMON_SOCKET` it fails: a run by
+/// hand that reached no daemon does not pass (register KI-272).
 #[test]
 #[ignore = "needs a published 0.10.0 daemon; run by hand"]
 fn an_old_daemon_by_hand() {
-    let Some(socket) = std::env::var_os("DDF_OLD_DAEMON_SOCKET") else {
-        return;
-    };
+    let socket = std::env::var_os("DDF_OLD_DAEMON_SOCKET").expect(
+        "DDF_OLD_DAEMON_SOCKET names the socket of a daemon of release 0.10.0: no daemon to ask",
+    );
     let client = Client::at(std::path::Path::new(&socket));
     let outcome = client.diagnostics(
         "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
