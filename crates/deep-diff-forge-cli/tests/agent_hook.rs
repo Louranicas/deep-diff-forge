@@ -13723,7 +13723,7 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
         .args(["agent", "hook", "stop", "--client", "claude", "--judge"])
         .arg(&script)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut stop = command.spawn().unwrap();
     stop.stdin
@@ -13731,11 +13731,19 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
         .unwrap()
         .write_all(input("Stop", &root, "s", false).to_string().as_bytes())
         .unwrap();
+    // Until the stop has come to its judge, or has ended without it (its own limit is 45 s;
+    // sixty is a guard against a hang, not a margin). It was twenty seconds, and a stop on a
+    // loaded host came to its judge later than that (lane GATE of 0.11.2, KI-331).
     let asked = std::time::Instant::now();
     while runs(&log) == 0 {
+        if stop.try_wait().unwrap().is_some() && runs(&log) == 0 {
+            let mut said = String::new();
+            std::io::Read::read_to_string(&mut stop.stdout.take().unwrap(), &mut said).unwrap();
+            panic!("the stop ended before it came to its judge: {said}");
+        }
         assert!(
-            asked.elapsed() < std::time::Duration::from_secs(20),
-            "the stop did not reach its judge in twenty seconds"
+            asked.elapsed() < std::time::Duration::from_secs(60),
+            "the stop neither came to its judge nor ended in sixty seconds"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
