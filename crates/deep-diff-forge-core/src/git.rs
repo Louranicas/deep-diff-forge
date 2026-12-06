@@ -47,7 +47,8 @@ pub const ARGS: &[&str] = &[
 /// made the hooks read "the base commit has no policy file" where it has one, and
 /// `GIT_ICASE_PATHSPECS=1` made their `git ls-tree` of the policy fail (status 128); neither
 /// changed an answer of `review_change`, nor did `GIT_GLOB_PATHSPECS` and `GIT_NOGLOB_PATHSPECS`,
-/// which stay (measured harmless). And `GIT_ATTR_SOURCE` (ruling 1 of the lane, Vesper's V-M1:
+/// which stay (measured harmless each alone; set together Git refuses them and a hook's Git call
+/// fails: lane ENV-2's measurement, stated in `docs/reference/agent-hooks.md`). And `GIT_ATTR_SOURCE` (ruling 1 of the lane, Vesper's V-M1:
 /// measured with the value `HEAD`, the hooks' staging in their scratch repository, which has no
 /// `HEAD`, failed with `git add` exiting 128 and no judge ran; a resolvable commit had changed
 /// nothing in round 1's measurement). And `GIT_CONFIG` (lane ENV-2 of 0.11.2, register KI-372): Git

@@ -1597,7 +1597,11 @@ says when it closed:
   file it includes) carries any key of the same driver name: then that driver is switched off
   whole for these calls (measured: a repository's `filter.NAME.description` alone switches off the
   owner's `filter.NAME.clean`; so since lane C1).
-  (`an_owner_filter_runs_unless_the_repository_names_its_driver`) Whoever can write those files already runs code as the user without Git (the
+  (`an_owner_filter_runs_unless_the_repository_names_its_driver`) The listing of the repository's
+  filters reads what every other Git call reads: since 0.11.2 (lane ENV-2) `GIT_CONFIG`, which Git
+  reads only in `git config` and which pointed that listing at another file while a filter of the
+  repository's own `.git/config` ran (0.11.1 too), is removed from every Git call the product makes
+  (`git_config_never_hides_a_filter_the_repository_defines`). Whoever can write those files already runs code as the user without Git (the
   same-account boundary above, and Git's own model in git-config(1), "Protected
   configuration"); the same holds for `GIT_EXEC_PATH`, where the user's Git finds its own programs,
   as `PATH` finds Git itself: it is inherited and trusted (measured in lane C2.4 of 0.11.2: set to a
