@@ -1324,9 +1324,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   file diagnostic, the line diagnostic replaces that file diagnostic. In the package example, the
   build hook gains a line anchor at 34 (the package example: 33 `glpat-` lines above a
   `postinstall` line of a `package.json`, whose line 34 0.8.3 listed). A location of one of the
-  seven forms can leave the list:
-  its `secret_like` code is then `@file` where it was `@line` (one GitLab-form line above 33
-  `eval(` lines of a created Python file). On the comparison corpus
+  seven forms can leave the list; where it was the only listed `secret_like` location, that code
+  is then `@file` where it was `@line` (one GitLab-form line above 33 `eval(` lines of a created
+  Python file). On the comparison corpus
   (7,715 patches) no list changes: `rank.v0` and `diagnostics.v0` are byte-identical to the
   branch's apart from `scorer_sha256`, which moves as for every ranking source change.
 
