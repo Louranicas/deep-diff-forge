@@ -589,6 +589,8 @@ fn the_campaign_uses_nothing_bash_3_2_lacks() {
 /// Lane CN round 2, row 6: where the council's real-Podman suite cannot run (here: the runtime
 /// answers that the gate image is absent), a per-commit gate shows a SKIP line with the reason and
 /// passes; the owner's full gate (`DDF_GATE_FULL=1`) fails that step with the same reason.
+/// The functions are sourced from a file: macOS's bash 3.2 sources nothing from `<(…)`, which
+/// stopped this test there with "`council_sandbox_step`: command not found" (lane MAC2).
 #[test]
 fn the_council_sandbox_step_skips_per_commit_and_fails_in_full_mode() {
     let s = scratch("council-sandbox-step");
@@ -603,7 +605,8 @@ fn the_council_sandbox_step_skips_per_commit_and_fails_in_full_mode() {
                 "-c",
                 r#"gate_steps="$1/steps-$DDF_GATE_FULL.tsv"; scratch="$1"; failed=0
 . "$2/scripts/gate_steps.sh"
-. <(sed -n '/^council_sandbox_ready() {/,/^}/p;/^council_sandbox() {/,/^}/p;/^council_sandbox_step() {/,/^}/p;/^council_sandbox_missing() {/,/^}/p;/^skip_step() {/,/^}/p' "$2/scripts/ci_local.sh")
+sed -n '/^council_sandbox_ready() {/,/^}/p;/^council_sandbox() {/,/^}/p;/^council_sandbox_step() {/,/^}/p;/^council_sandbox_missing() {/,/^}/p;/^skip_step() {/,/^}/p' "$2/scripts/ci_local.sh" >"$1/council-steps.sh"
+. "$1/council-steps.sh"
 council_sandbox_step
 echo "failed: $failed""#,
                 "bash",

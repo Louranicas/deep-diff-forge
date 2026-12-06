@@ -679,6 +679,829 @@ impl Runner<'_> {
         )?;
         Ok(String::from_utf8_lossy(&out).trim().to_owned())
     }
+
+    /// `git ls-files --stage -z` read as a stream (lane STREAM of 0.11.2, KI-045): each record is
+    /// checked against the form Git writes and given to `keep` while Git runs, so this process
+    /// holds one record and what `keep` keeps, whatever the index's size (the whole listing was
+    /// read into memory under a 64 MiB budget before, and a larger index was refused). Git runs as
+    /// [`Self::run`] runs it; its standard error is kept to [`STDERR_CAP`] bytes; the deadline
+    /// stops and reaps it, as [`Self::output_reading`] does. A record longer than
+    /// [`INDEX_RECORD_MOST`], a record not in Git's form, or `keep` refusing a record stops and
+    /// reaps Git at once, and is the inner [`ListingStop`]; a record cut short by the end of the
+    /// output is one only when Git exited 0 (else Git's failure is answered, as before).
+    ///
+    /// # Errors
+    /// The outer [`GitAcquireError`]: Git could not be started, timed out, failed, or its output
+    /// could not be read.
+    fn index_listing<K>(&self, keep: K) -> Result<Result<K, ListingStop>, GitAcquireError>
+    where
+        K: KeepRecords + Send + 'static,
+    {
+        self.index_listing_within(keep, INDEX_RECORD_MOST)
+    }
+
+    /// [`Self::index_listing`] with the record bound `record_most`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
+    )]
+    fn index_listing_within<K>(
+        &self,
+        keep: K,
+        record_most: usize,
+    ) -> Result<Result<K, ListingStop>, GitAcquireError>
+    where
+        K: KeepRecords + Send + 'static,
+    {
+        let command = "git ls-files";
+        let mut cmd = self.command(&[
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+        ]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let spawn_err = |e: std::io::Error| GitAcquireError::Spawn {
+            command,
+            detail: e.to_string(),
+        };
+        let mut child = cmd.spawn().map_err(spawn_err)?;
+        let stderr = child.stderr.take();
+        let stderr_reader = std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = pipe.by_ref().take(STDERR_CAP).read_to_end(&mut kept);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            kept
+        });
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // (review of STREAM, C-M1 a: set when the read is given up; the reader checks it before
+        // each record and the look within its per-record work, so it ends within one record's
+        // work. Before, a reader left at the deadline went on for minutes at a full core)
+        let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut keep = keep;
+        keep.halt_with(std::sync::Arc::clone(&halt));
+        let stdout = child.stdout.take();
+        let flag = std::sync::Arc::clone(&stopped);
+        let halted = std::sync::Arc::clone(&halt);
+        let stdout_reader = std::thread::spawn(move || {
+            let mut keep = keep;
+            let read = stdout.map_or(Ok(()), |pipe| {
+                read_index_records(pipe, record_most, &mut keep, &halted)
+            });
+            if matches!(read, Err(Stopped::Early(_))) {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            (keep, read)
+        });
+        let reaped = |child: &mut std::process::Child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        let joined = |reader: std::thread::JoinHandle<(K, Result<(), Stopped>)>| {
+            reader.join().map_err(|_| GitAcquireError::Spawn {
+                command,
+                detail: "the listing's reader stopped".to_owned(),
+            })
+        };
+        let mut pause = std::time::Duration::from_millis(1);
+        let status = loop {
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                halt.store(true, std::sync::atomic::Ordering::SeqCst);
+                reaped(&mut child);
+                drop(stderr_reader);
+                // (the reader set the flag as its last act: it is ending, not waiting on Git)
+                return match joined(stdout_reader)?.1 {
+                    Err(Stopped::Early(why)) => Ok(Err(why)),
+                    _ => Ok(Err(ListingStop::Form)),
+                };
+            }
+            if let Some(status) = child.try_wait().map_err(spawn_err)?
+                && stdout_reader.is_finished()
+                && stderr_reader.is_finished()
+            {
+                break status;
+            }
+            if deadline_after(std::time::Duration::ZERO) >= self.deadline {
+                halt.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Git finished, and the look at what it listed did not: the look is what did not
+                // finish within the bounds (review of STREAM, C-M1 a: "`git ls-files` did not
+                // finish" was said of a Git that had)
+                let finished = matches!(child.try_wait(), Ok(Some(_)));
+                reaped(&mut child);
+                // (detached, not joined: a process Git started can hold the pipes open; the
+                // reader ends within one record's work, by the flag)
+                drop((stdout_reader, stderr_reader));
+                if finished {
+                    return Ok(Err(ListingStop::Unfinished));
+                }
+                return Err(GitAcquireError::TimedOut {
+                    command,
+                    limit_ms: self.options.time_limit.as_millis(),
+                });
+            }
+            std::thread::sleep(pause);
+            pause = next_pause(pause);
+        };
+        let (keep, read) = joined(stdout_reader)?;
+        let stderr = stderr_reader.join().unwrap_or_default();
+        let at_end = match read {
+            Ok(()) => None,
+            Err(Stopped::Early(why)) => return Ok(Err(why)),
+            Err(Stopped::Halted) => return Ok(Err(ListingStop::Unfinished)),
+            Err(Stopped::Io(e)) => return Err(spawn_err(e)),
+            Err(Stopped::AtEnd(why)) => Some(why),
+        };
+        match status.code() {
+            Some(0) => Ok(at_end.map_or(Ok(keep), Err)),
+            code => Err(GitAcquireError::CommandFailed {
+                command,
+                code,
+                stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
+            }),
+        }
+    }
+}
+
+/// The most bytes one record of `git ls-files --stage -z` may hold before its NUL (the
+/// streamed index listing of [`look_at_submodules`] and [`acquire_within`]): the whole listing's earlier budget, 64 MiB, so that no record the
+/// earlier reader read is refused by it. (Git's index holds and lists paths longer than the
+/// system's 4,096-byte path limit, measured with Git 2.56.1: 5,000 and 70,000 bytes; such a path
+/// cannot be opened in the work tree, but it can be listed.)
+pub const INDEX_RECORD_MOST: usize = 64 * 1024 * 1024;
+
+/// The most bytes a look keeps of a streamed index listing ([`look_at_submodules`]'s gitlinks,
+/// [`acquire_within`]'s tracked directories): 64 MiB, each counted as the structure holds it.
+pub const INDEX_KEPT_MOST: usize = 64 * 1024 * 1024;
+
+/// Why [`Runner::index_listing`] stopped before the listing's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingStop {
+    /// A record longer than [`INDEX_RECORD_MOST`].
+    Long,
+    /// A record that is not in the form `git ls-files --stage -z` writes.
+    Form,
+    /// What the look keeps would pass its bound ([`INDEX_KEPT_MOST`]).
+    Kept,
+    /// A record whose mode's type bits are none Git reads in a work tree (a regular file, a
+    /// symbolic link, a gitlink): Git 2.56.1 stops a working-tree read on such an entry
+    /// (`read-cache.c`: "unsupported `ce_mode`"), and this server does not guess what it is.
+    Mode,
+    /// A tracked path's working-tree entry could not be looked at by `lstat` for a reason Git,
+    /// looking at the same path by its relative name, need not meet.
+    Unlooked,
+    /// Git finished within the time limit and the look at what it listed did not.
+    Unfinished,
+}
+
+/// How [`read_index_records`] ended short of the listing's end.
+#[derive(Debug)]
+enum Stopped {
+    /// At a record: Git is stopped at once.
+    Early(ListingStop),
+    /// The output ended inside a record: a failure only if Git exited 0.
+    AtEnd(ListingStop),
+    /// The pipe could not be read.
+    Io(std::io::Error),
+    /// The read was given up ([`Runner::index_listing`]'s flag): the reader stopped before a record.
+    Halted,
+}
+
+/// What a look keeps of each record of a streamed index listing ([`Runner::index_listing`]).
+trait KeepRecords {
+    /// One record: its mode, as the octal number Git printed, and its path. An error stops the
+    /// listing: what is kept would pass its bound, or the record is not one the look understands.
+    fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop>;
+
+    /// The flag set when the read is given up, for a look whose per-record work can be long.
+    fn halt_with(&mut self, _halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+}
+
+/// One record of `git ls-files --stage -z` without its NUL, read against the form Git 2.56.1
+/// writes it in (`builtin/ls-files.c` `show_ce`: `"%06o %s %d\t"`, then the name): the mode, six
+/// to eleven octal digits with no leading zero beyond six (a 32-bit value); one space; the object
+/// id, 40 or 64 lowercase hexadecimal digits; one space; the stage, one digit `0` to `3`; one
+/// tab; the path, not empty (a tab, a line feed or any other byte but NUL may be in it), not
+/// beginning with `/` and holding no empty, `.` or `..` component ([`path_git_writes`]). The mode
+/// and the path, or `None` for anything else. A linear reader, no grammar.
+pub(crate) fn index_record(record: &[u8]) -> Option<(u32, &[u8])> {
+    let tab = record.iter().position(|&byte| byte == b'\t')?;
+    let (head, path) = (&record[..tab], &record[tab + 1..]);
+    if !path_git_writes(path) {
+        return None;
+    }
+    let mut fields = head.split(|&byte| byte == b' ');
+    let (Some(mode), Some(id), Some(stage), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    let octal = (6..=11).contains(&mode.len())
+        && (mode.len() == 6 || mode[0] != b'0')
+        && mode.iter().all(|byte| (b'0'..=b'7').contains(byte));
+    let hex = (id.len() == 40 || id.len() == 64)
+        && id
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
+    let staged = matches!(stage, [b'0'..=b'3']);
+    if !(octal && hex && staged) {
+        return None;
+    }
+    let value = mode.iter().try_fold(0_u32, |value, byte| {
+        value.checked_mul(8)?.checked_add(u32::from(byte - b'0'))
+    })?;
+    Some((value, path))
+}
+
+/// Whether `path` is one Git itself writes into an index: not empty, not beginning with `/`, and no
+/// component empty (`a//b`, a final `/`), `.` or `..`. Git 2.56.1's `verify_path` refuses every
+/// other form (`read-cache.c` `verify_path_internal`, lines 1011 to 1076: from the path's start and
+/// after each `/`, another `/` or a `.` or `..` component (`verify_dotfile`, lines 967 to 1005) is
+/// `PATH_INVALID`, lines 1053 to 1056; a final `/` only for a sparse directory, which `ls-files`
+/// without `--sparse` does not list). Such a path comes only from an index written by hand, and the
+/// looks would join it to the top and leave it (review of STREAM round 2, R2-M1: `x/../../m` and an
+/// absolute path had the look `lstat` and list a directory outside the roots), so it is refused
+/// as not understood ([`ListingStop::Form`]) before any look makes a file-system call.
+fn path_git_writes(path: &[u8]) -> bool {
+    !path.is_empty()
+        && path
+            .split(|&byte| byte == b'/')
+            .all(|part| !matches!(part, b"" | b"." | b".."))
+}
+
+/// Read NUL-ended records from `pipe` as they come, each at most `most` bytes, and give each to
+/// `keep` ([`Runner::index_listing`]). One record is held at a time; a record is never skipped:
+/// one that is too long, not in Git's form ([`index_record`]), or refused by `keep` ends the read.
+fn read_index_records<R: std::io::Read, K: KeepRecords>(
+    pipe: R,
+    most: usize,
+    keep: &mut K,
+    halt: &std::sync::atomic::AtomicBool,
+) -> Result<(), Stopped> {
+    use std::io::BufRead as _;
+    let mut pipe = std::io::BufReader::with_capacity(64 * 1024, pipe);
+    let mut record = Vec::new();
+    loop {
+        if halt.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Stopped::Halted);
+        }
+        record.clear();
+        let read = (&mut pipe)
+            .take(most as u64 + 1)
+            .read_until(0, &mut record)
+            .map_err(Stopped::Io)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if record.last() != Some(&0) {
+            // (no NUL within the bound, or the output ended inside a record)
+            return Err(if record.len() > most {
+                Stopped::Early(ListingStop::Long)
+            } else {
+                Stopped::AtEnd(ListingStop::Form)
+            });
+        }
+        record.pop();
+        let Some((mode, path)) = index_record(&record) else {
+            return Err(Stopped::Early(ListingStop::Form));
+        };
+        keep.record(mode, path).map_err(Stopped::Early)?;
+    }
+}
+
+/// The mode Git gives a gitlink in its index, as [`look_at_nested`] tests it (the exact value: a
+/// gitlink of another mode is entered by that walk and looked at, a superset of what Git's
+/// untracked listing probes).
+const GITLINK_MODE: u32 = 0o160_000;
+
+/// The type bits of an index mode (`S_IFMT`).
+const TYPE_BITS: u32 = 0o170_000;
+/// The type bits of a regular file, a symbolic link and a gitlink in an index mode: the types Git
+/// 2.56.1 reads in a work tree (`ce_mode` of another type stops it, "unsupported `ce_mode`").
+const REGULAR_TYPE: u32 = 0o100_000;
+/// See [`REGULAR_TYPE`].
+const LINK_TYPE: u32 = 0o120_000;
+/// See [`REGULAR_TYPE`].
+const GITLINK_TYPE: u32 = 0o160_000;
+
+/// Whether the working-tree entry of the tracked path `path` under `top` is a directory, by
+/// `lstat` (its components resolved as Git's `lstat` of the relative name resolves them; the
+/// entry itself never followed): Git 2.56.1 reads a directory standing where the index has a
+/// regular file or a symbolic link as a submodule, and resolves its HEAD through `<path>/.git`
+/// (`diff-lib.c` `check_removed`, `resolve_gitlink_ref`; measured: an outside HEAD's commit id
+/// in a working-tree answer, lane STREAM finding 3). Nothing there (`NotFound`, not a
+/// directory on the way, a loop of links) or no search permission on the way: not a directory
+/// to Git either. A name too long for this process's absolute path is refused unless Git's
+/// relative name is too long as well (4,096 bytes or more, or a component of more than 255);
+/// any other error: refused as not looked at.
+fn entry_is_a_directory(top: &Path, path: &[u8]) -> Result<bool, ListingStop> {
+    /// `ELOOP` and `ENAMETOOLONG`: Linux's numbers, else the BSDs' and macOS's.
+    const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+    const ENAMETOOLONG: i32 = if cfg!(target_os = "linux") { 36 } else { 63 };
+    match std::fs::symlink_metadata(top.join(path_from_bytes(path.to_vec()))) {
+        Ok(found) => Ok(found.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::PermissionDenied
+            ) || error.raw_os_error() == Some(ELOOP) =>
+        {
+            Ok(false)
+        }
+        Err(error)
+            if error.raw_os_error() == Some(ENAMETOOLONG)
+                && (path.len() >= 4096
+                    || path
+                        .split(|&byte| byte == b'/')
+                        .any(|part| part.len() > 255)) =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(ListingStop::Unlooked),
+    }
+}
+
+/// The type of each entry of one directory at a time, for [`Gitlinks`]: one `read_dir` of a
+/// tracked path's parent (each entry's own type, the entry never followed: what `lstat` of that
+/// path gives) in place of an `lstat` per tracked path, which tripled a working-tree read of
+/// 100,000 files (lane STREAM, F1's cost). The read answers only for a name it listed byte for
+/// byte; a name it did not list is looked at by [`entry_is_a_directory`] itself, since on a case-
+/// or normalization-insensitive file system Git's `lstat` of `M` finds the directory `m` that the
+/// read lists only as `m` (review of STREAM, C-H1: macOS's default; reproduced on a Linux
+/// casefold directory, an outside HEAD's commit id in the answer). Where the listing cannot stand
+/// for the `lstat` (the parent cannot be read, an entry's type cannot be read, its entries pass
+/// [`INDEX_KEPT_MOST`] counted, a name `""`, `.` or `..`, or a parent listed before, which is not
+/// listed again), the path is looked at by [`entry_is_a_directory`] too. A parent that does not
+/// exist, is not a directory or is a loop of links has nothing beneath it, as `lstat` finds.
+struct DirectoryTypes {
+    /// The parent listed last, relative to the top, and each name it holds with whether that
+    /// entry is a directory (`None`: not listed; each path under it is looked at by `lstat`).
+    parent: Option<Vec<u8>>,
+    entries: Option<std::collections::HashMap<Vec<u8>, bool>>,
+    /// The parent confirmed last to be reached from the top through directories only, each
+    /// component by `lstat` and none a symbolic link ([`DirectoryTypes::way`]); and the shortest
+    /// prefix found last that ends the way (a link, a non-directory, nothing there).
+    plain: Option<Vec<u8>>,
+    ended: Option<Vec<u8>>,
+    /// Set when the read is given up: a directory read stops (and stands for nothing).
+    halt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Hashes of the parents listed so far (a collision only sends a path to `lstat`), at most
+    /// [`LISTED_MOST`].
+    listed: std::collections::HashSet<u64>,
+    hasher: std::collections::hash_map::RandomState,
+}
+
+/// The most parents [`DirectoryTypes`] remembers as listed; past it, a path under a parent not
+/// listed last is looked at by `lstat`.
+const LISTED_MOST: usize = 1 << 20;
+
+impl DirectoryTypes {
+    fn new() -> Self {
+        Self {
+            parent: None,
+            entries: None,
+            plain: None,
+            ended: None,
+            halt: None,
+            listed: std::collections::HashSet::new(),
+            hasher: std::collections::hash_map::RandomState::new(),
+        }
+    }
+
+    /// Whether the working-tree entry of the tracked path `path` under `top` is a directory, as
+    /// [`entry_is_a_directory`] answers it.
+    fn is_directory(&mut self, top: &Path, path: &[u8]) -> Result<bool, ListingStop> {
+        use std::hash::BuildHasher as _;
+        let (parent, name) = match path.iter().rposition(|&byte| byte == b'/') {
+            Some(at) => (&path[..at], &path[at + 1..]),
+            None => (&b""[..], path),
+        };
+        // (review of STREAM, C-M1 b, C-M2, C-M3: nothing is read through a symbolic link on the
+        // way. Git 2.56.1's `diff-lib.c` `check_removed` (lines 42 to 78) takes an entry with a
+        // symbolic link in a leading component as removed (`has_symlink_leading_path`, line 56)
+        // before it would resolve a repository at it (lines 58 to 75), and `read-cache.c`
+        // `refresh_cache_ent` (line 1405) does the same before its `lstat`: such an entry is not a
+        // directory to Git, and is neither listed nor `lstat`ed here. The round's first build
+        // listed the directory a link led to, outside the roots too, and refused a repository the
+        // base answered.)
+        if !self.way(top, parent)? {
+            return Ok(false);
+        }
+        if matches!(name, b"" | b"." | b"..") {
+            return entry_is_a_directory(top, path);
+        }
+        if self.parent.as_deref() != Some(parent) {
+            let key = self.hasher.hash_one(parent);
+            if self.listed.contains(&key) || self.listed.len() >= LISTED_MOST {
+                return entry_is_a_directory(top, path);
+            }
+            self.listed.insert(key);
+            self.parent = Some(parent.to_vec());
+            self.entries = entry_types(
+                &top.join(path_from_bytes(parent.to_vec())),
+                INDEX_KEPT_MOST,
+                self.halt.as_deref(),
+            );
+        }
+        // (only a name the read listed byte for byte is answered from it: review of STREAM, C-H1)
+        match self.entries.as_ref().and_then(|entries| entries.get(name)) {
+            Some(&is_dir) => Ok(is_dir),
+            None => entry_is_a_directory(top, path),
+        }
+    }
+}
+
+impl DirectoryTypes {
+    /// Whether every component of `parent` (relative to the top; empty: the top itself) is a
+    /// directory by `lstat`, none a symbolic link: the way Git's `lstat` of a path under it takes
+    /// with no link to follow. `false` where a component is a symbolic link (Git takes the entry
+    /// as removed, `has_symlink_leading_path`), is not a directory, or is not there, or may not be
+    /// searched (Git's own `lstat` of the entry fails there: nothing resolved); a name too long
+    /// for this process's absolute path but not for Git's relative one, or any other error,
+    /// refuses as not looked at. Components already confirmed for the parent before are not
+    /// looked at again; a prefix found to end the way ends it for every path under it.
+    fn way(&mut self, top: &Path, parent: &[u8]) -> Result<bool, ListingStop> {
+        /// `ELOOP` and `ENAMETOOLONG`: Linux's numbers, else the BSDs' and macOS's.
+        const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+        const ENAMETOOLONG: i32 = if cfg!(target_os = "linux") { 36 } else { 63 };
+        // `path` lies strictly under `prefix`
+        let under = |prefix: &[u8], path: &[u8]| {
+            path.len() > prefix.len() && path.starts_with(prefix) && path[prefix.len()] == b'/'
+        };
+        if parent.is_empty() {
+            return Ok(true);
+        }
+        if let Some(ended) = &self.ended
+            && (ended == parent || under(ended, parent))
+        {
+            return Ok(false);
+        }
+        let mut start = 0;
+        loop {
+            let end = parent[start..]
+                .iter()
+                .position(|&byte| byte == b'/')
+                .map_or(parent.len(), |at| start + at);
+            let prefix = &parent[..end];
+            // (a prefix of the parent confirmed last is confirmed)
+            let known = self
+                .plain
+                .as_deref()
+                .is_some_and(|plain| plain == prefix || under(prefix, plain));
+            if !known {
+                let ends =
+                    match std::fs::symlink_metadata(top.join(path_from_bytes(prefix.to_vec()))) {
+                        Ok(found) => !found.file_type().is_dir(),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::NotADirectory
+                                    | std::io::ErrorKind::PermissionDenied
+                            ) || error.raw_os_error() == Some(ELOOP) =>
+                        {
+                            true
+                        }
+                        Err(error)
+                            if error.raw_os_error() == Some(ENAMETOOLONG)
+                                && (prefix.len() >= 4096
+                                    || prefix
+                                        .split(|&byte| byte == b'/')
+                                        .any(|part| part.len() > 255)) =>
+                        {
+                            true
+                        }
+                        Err(_) => return Err(ListingStop::Unlooked),
+                    };
+                if ends {
+                    self.ended = Some(prefix.to_vec());
+                    return Ok(false);
+                }
+            }
+            if end == parent.len() {
+                self.plain = Some(parent.to_vec());
+                return Ok(true);
+            }
+            start = end + 1;
+        }
+    }
+}
+
+/// The bytes [`entry_types`] counts for an entry beyond its name: about what the map holds for it
+/// (the name's vector header, its allocation's least size, the table's slot; review of STREAM,
+/// C-L2: the name bytes alone undercounted a directory of many short names about tenfold).
+const ENTRY_COUNTED: usize = 64;
+
+/// Each entry of `dir` by one `read_dir`, with whether it is a directory ([`DirectoryTypes`]):
+/// empty where `dir` does not exist, is not a directory, or is a loop of links; `None` where it
+/// cannot stand for an `lstat` of each path under it (its names and [`ENTRY_COUNTED`] bytes each
+/// passing `most`, [`INDEX_KEPT_MOST`] for a read).
+fn entry_types(
+    dir: &Path,
+    most: usize,
+    halt: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<std::collections::HashMap<Vec<u8>, bool>> {
+    /// `ELOOP`: Linux's number, else the BSDs' and macOS's.
+    const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) || error.raw_os_error() == Some(ELOOP) =>
+        {
+            return Some(std::collections::HashMap::new());
+        }
+        Err(_) => return None,
+    };
+    let mut types = std::collections::HashMap::new();
+    let mut bytes = 0_usize;
+    for (at, entry) in entries.enumerate() {
+        // (the flag is read every 1,024 entries: a read given up stops here, standing for nothing)
+        if at % 1024 == 0 && halt.is_some_and(|halt| halt.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return None;
+        }
+        let entry = entry.ok()?;
+        // (`DirEntry::file_type` is the entry's own type, never followed)
+        let is_dir = entry.file_type().ok()?.is_dir();
+        let name = entry.file_name().into_encoded_bytes();
+        bytes += name.len() + ENTRY_COUNTED;
+        if bytes > most {
+            return None;
+        }
+        types.insert(name, is_dir);
+    }
+    Some(types)
+}
+
+/// The gitlinks of a streamed index listing, in the listing's order, for [`look_at_submodules`]:
+/// each kept as the bytes of its path it does not share with the gitlink before it (a 4-byte
+/// shared length, a 4-byte rest length, the rest). Each costs at most 8 bytes more than its path,
+/// and its record cost at least 50 bytes more, so the gitlinks of a listing the earlier 64 MiB
+/// budget held fit [`INDEX_KEPT_MOST`].
+///
+/// A gitlink is a record whose mode has a gitlink's type bits, whatever its other bits, as Git
+/// tests it (`S_ISGITLINK`; register KI-339: a gitlink of mode `160755` was skipped, and Git read
+/// its outside HEAD). With `top`, a record of a regular file or a symbolic link whose
+/// working-tree entry is a directory is kept too, since Git reads that directory as a submodule
+/// ([`entry_is_a_directory`]); a record of any other type stops the listing ([`ListingStop::Mode`]).
+struct Gitlinks {
+    coded: Vec<u8>,
+    last: Vec<u8>,
+    most: usize,
+    top: Option<PathBuf>,
+    types: DirectoryTypes,
+}
+
+impl Gitlinks {
+    fn new(most: usize) -> Self {
+        Self {
+            coded: Vec::new(),
+            last: Vec::new(),
+            most,
+            top: None,
+            types: DirectoryTypes::new(),
+        }
+    }
+
+    /// [`Self::new`], looking at each regular file's and symbolic link's working-tree entry
+    /// under `top`.
+    fn under(most: usize, top: &Path) -> Self {
+        Self {
+            top: Some(top.to_path_buf()),
+            ..Self::new(most)
+        }
+    }
+
+    /// The gitlinks' paths, in order.
+    fn paths(&self) -> GitlinkPaths<'_> {
+        GitlinkPaths {
+            coded: &self.coded,
+            path: Vec::new(),
+        }
+    }
+}
+
+impl KeepRecords for Gitlinks {
+    fn halt_with(&mut self, halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.types.halt = Some(halt);
+    }
+
+    fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop> {
+        match (mode & TYPE_BITS, &self.top) {
+            (GITLINK_TYPE, _) => {}
+            (REGULAR_TYPE | LINK_TYPE, Some(top)) => {
+                if !self.types.is_directory(top, path)? {
+                    return Ok(());
+                }
+            }
+            (REGULAR_TYPE | LINK_TYPE, None) => return Ok(()),
+            _ => return Err(ListingStop::Mode),
+        }
+        let shared = self
+            .last
+            .iter()
+            .zip(path)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let rest = &path[shared..];
+        let (Ok(shared_len), Ok(rest_len)) = (u32::try_from(shared), u32::try_from(rest.len()))
+        else {
+            return Err(ListingStop::Kept);
+        };
+        if self.coded.len() + 8 + rest.len() > self.most {
+            return Err(ListingStop::Kept);
+        }
+        self.coded.extend_from_slice(&shared_len.to_le_bytes());
+        self.coded.extend_from_slice(&rest_len.to_le_bytes());
+        self.coded.extend_from_slice(rest);
+        self.last.truncate(shared);
+        self.last.extend_from_slice(rest);
+        Ok(())
+    }
+}
+
+/// [`Gitlinks::paths`].
+struct GitlinkPaths<'a> {
+    coded: &'a [u8],
+    path: Vec<u8>,
+}
+
+impl Iterator for GitlinkPaths<'_> {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Vec<u8>> {
+        let word = |at: &[u8]| -> Option<usize> {
+            Some(u32::from_le_bytes(at.get(..4)?.try_into().ok()?) as usize)
+        };
+        let shared = word(self.coded)?;
+        let rest = word(self.coded.get(4..)?)?;
+        let bytes = self.coded.get(8..8 + rest)?;
+        self.path.truncate(shared);
+        self.path.extend_from_slice(bytes);
+        self.coded = &self.coded[8 + rest..];
+        Some(self.path.clone())
+    }
+}
+
+/// The directories of the tracked paths of a streamed index listing, and its gitlinks, for
+/// [`look_at_nested`] (lane STREAM, KI-340): a tree of names, each name kept once under its parent
+/// (C2.10 kept every directory prefix of every path as its own full path: a 1.2 MB listing of
+/// 300 deep paths held 1.2 GB). A directory is the path before any `/` of a listed path (of every
+/// record), a gitlink a listed path whose mode is [`GITLINK_MODE`]; `/` splits a path as the
+/// earlier prefixes did, so the same paths are found. What it keeps is counted as it is held (the
+/// names, [`TRACKED_NODE`] bytes a node, four bytes a slot of its table) and bounded by `most`.
+struct Tracked {
+    names: Vec<u8>,
+    nodes: Vec<TreeNode>,
+    /// Open addressing over `nodes` by parent and name; [`EMPTY`] is free; never more than half
+    /// full.
+    slots: Vec<u32>,
+    hasher: std::collections::hash_map::RandomState,
+    most: usize,
+}
+
+/// One name of [`Tracked`].
+#[derive(Clone, Copy)]
+struct TreeNode {
+    parent: u32,
+    start: u32,
+    len: u32,
+    flags: u8,
+}
+
+/// The bytes [`Tracked`] counts for one node.
+const TRACKED_NODE: usize = std::mem::size_of::<TreeNode>();
+/// A free slot of [`Tracked::slots`].
+const EMPTY: u32 = u32::MAX;
+/// [`TreeNode::flags`]: a directory of a tracked path.
+const TRACKED_DIR: u8 = 1;
+/// [`TreeNode::flags`]: a gitlink.
+const TRACKED_GITLINK: u8 = 2;
+
+impl Tracked {
+    /// The tree's root, the work tree's top.
+    const ROOT: u32 = 0;
+
+    fn new(most: usize) -> Self {
+        Self {
+            names: Vec::new(),
+            nodes: vec![TreeNode {
+                parent: EMPTY,
+                start: 0,
+                len: 0,
+                flags: 0,
+            }],
+            slots: vec![EMPTY; 1024],
+            hasher: std::collections::hash_map::RandomState::new(),
+            most,
+        }
+    }
+
+    /// The bytes held: names, nodes and slots.
+    fn kept(&self) -> usize {
+        self.names.len() + self.nodes.len() * TRACKED_NODE + self.slots.len() * 4
+    }
+
+    fn slot(&self, parent: u32, name: &[u8]) -> usize {
+        use std::hash::BuildHasher as _;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a hash: only its low bits pick a slot"
+        )]
+        let start = self.hasher.hash_one((parent, name)) as usize;
+        start & (self.slots.len() - 1)
+    }
+
+    fn name(&self, node: TreeNode) -> &[u8] {
+        &self.names[node.start as usize..(node.start + node.len) as usize]
+    }
+
+    /// The child `name` of `parent`, if listed.
+    fn child(&self, parent: u32, name: &[u8]) -> Option<u32> {
+        let mut at = self.slot(parent, name);
+        loop {
+            let id = self.slots[at];
+            if id == EMPTY {
+                return None;
+            }
+            let node = self.nodes[id as usize];
+            if node.parent == parent && self.name(node) == name {
+                return Some(id);
+            }
+            at = (at + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    /// The child `name` of `parent`, added if not listed; `None` past `most`.
+    fn add(&mut self, parent: u32, name: &[u8]) -> Option<u32> {
+        if let Some(id) = self.child(parent, name) {
+            return Some(id);
+        }
+        let grow = self.nodes.len() * 2 > self.slots.len();
+        let more = name.len() + TRACKED_NODE + if grow { self.slots.len() * 4 } else { 0 };
+        if self.kept() + more > self.most {
+            return None;
+        }
+        let id = u32::try_from(self.nodes.len()).ok()?;
+        let start = u32::try_from(self.names.len()).ok()?;
+        let len = u32::try_from(name.len()).ok()?;
+        self.names.extend_from_slice(name);
+        self.nodes.push(TreeNode {
+            parent,
+            start,
+            len,
+            flags: 0,
+        });
+        if grow {
+            self.slots = vec![EMPTY; self.slots.len() * 2];
+            for old in 1..=id {
+                self.place(old);
+            }
+        } else {
+            self.place(id);
+        }
+        Some(id)
+    }
+
+    fn place(&mut self, id: u32) {
+        let node = self.nodes[id as usize];
+        let mut at = self.slot(node.parent, self.name(node));
+        while self.slots[at] != EMPTY {
+            at = (at + 1) & (self.slots.len() - 1);
+        }
+        self.slots[at] = id;
+    }
+
+    fn flags(&self, id: u32) -> u8 {
+        self.nodes[id as usize].flags
+    }
+}
+
+impl KeepRecords for Tracked {
+    fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop> {
+        let gitlink = mode == GITLINK_MODE;
+        let mut parts = path.split(|&byte| byte == b'/').peekable();
+        let mut node = Self::ROOT;
+        while let Some(part) = parts.next() {
+            let last = parts.peek().is_none();
+            if last && !gitlink {
+                break;
+            }
+            let Some(id) = self.add(node, part) else {
+                return Err(ListingStop::Kept);
+            };
+            self.nodes[id as usize].flags |= if last { TRACKED_GITLINK } else { TRACKED_DIR };
+            node = id;
+        }
+        Ok(())
+    }
 }
 
 fn os_arg(path: &GitPath) -> Result<OsString, GitAcquireError> {
@@ -838,13 +1661,20 @@ pub enum Indirection {
     /// ([`acquire_within`], review of C2.10, Astra M1).
     NestedEntry,
     /// With untracked files, the directories Git's listing looks into could not be looked at:
-    /// more than [`NESTED_DIRS`], the time limit, an entry that could not be read, or a `git
+    /// more than [`NESTED_DIRS`], the time limit, an entry that could not be read, the index's
+    /// listing past this server's bounds ([`INDEX_RECORD_MOST`], [`INDEX_KEPT_MOST`]), or a `git
     /// check-ignore` that failed ([`acquire_within`], KI-309).
     NestedUnlooked,
 }
 
-/// The most entries [`look_inside`] looks at; a repository with more is refused.
-pub const LOOK_ENTRIES: usize = 250_000;
+/// The most entries [`look_inside`] looks at; a repository with more is refused. 1,000,000 since
+/// lane STREAM of 0.11.2 (register KI-035; 250,000 before, about 187,900 Git LFS objects in a
+/// packed repository): measured on a real Git LFS store of 935,000 objects pinned at the bound, a
+/// staged read answered at 1,000,000 entries in 0.88 to 0.91 s and refused at 1,000,001 in 0.67 to
+/// 0.73 s, the server holding 7 MB at most (one exclusive turn, warm cache). Every entry is still
+/// looked at: nothing under the Git directory is passed by name (ruling R2-1: an ordinary LFS
+/// user's own filter reads and writes `.git/lfs` during working-tree reads).
+pub const LOOK_ENTRIES: usize = 1_000_000;
 /// The deepest directory under a Git directory that [`look_inside`] goes into; a deeper one
 /// refuses the repository.
 pub const LOOK_DEPTH: usize = 24;
@@ -971,9 +1801,16 @@ impl Look {
 /// own Git directory, also where that lies outside the allowed roots; only a working-tree read
 /// reads a submodule's `HEAD` or content.
 ///
-/// Which submodules: the index's gitlinks (mode 160000, at any stage), listed by one `git
-/// ls-files --stage` of the whole index, run with the checked `GIT_DIR` and `GIT_WORK_TREE`
-/// (a listing over 64 MiB is refused). A gitlink whose working-tree entry is a regular file or a
+/// Which submodules: the index's gitlinks (a mode with a gitlink's type bits, at any stage: Git
+/// tests `S_ISGITLINK`, and a gitlink of mode `160755` was skipped here while Git read its HEAD,
+/// register KI-339), and every regular file or symbolic link of the index whose working-tree
+/// entry is a directory, which Git reads as a submodule (lane STREAM, finding 3; an index entry
+/// of any other type refuses), listed by one `git ls-files --stage` of the whole index, run with the checked `GIT_DIR` and `GIT_WORK_TREE`,
+/// read as a stream that keeps the gitlinks only (lane STREAM of 0.11.2, KI-045; before, the
+/// whole listing was read under a 64 MiB budget and a larger index refused): a record longer than
+/// [`INDEX_RECORD_MOST`] or not in the form Git writes, or gitlinks that take more than
+/// [`INDEX_KEPT_MOST`] to keep, refuse (no repository whose listing fit the earlier
+/// budget). A gitlink whose working-tree entry is a regular file or a
 /// symbolic link, or lies under a regular file, is passed: Git reads it as a type change or a
 /// deletion, can open a regular file at the entry for its contents, does not descend into it as a
 /// submodule, and reads nothing through a link at the entry (C2.8b; measured with Git 2.56.1); a
@@ -1011,36 +1848,24 @@ pub fn look_at_submodules(
             dirs.top.clone().into_os_string(),
         ),
     ]);
-    let listing = Runner {
+    // (lane STREAM, KI-045: read as a stream, keeping the gitlinks only; the whole listing was
+    // read under a 64 MiB budget before, and a larger index was refused)
+    let Ok(gitlinks) = Runner {
         options: &pinned,
         cwd: dirs.top.clone(),
         deadline,
         config_env: Vec::new(),
     }
-    .run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("--stage"),
-            OsStr::new("-z"),
-        ],
-        &[0],
-        64 * 1024 * 1024,
-    )?;
+    .index_listing(Gitlinks::under(INDEX_KEPT_MOST, &dirs.top))?
+    else {
+        return Ok(Err(Indirection::Submodule));
+    };
     let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
     let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
-    // each entry is `MODE ID STAGE\tPATH`
-    for entry in listing.split(|byte| *byte == 0) {
-        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
-            continue;
-        };
-        let (head, path) = (&entry[..tab], &entry[tab + 1..]);
-        // (any stage, as package C2b has it: each matching index record is resolved; the stages
-        // of an unmerged gitlink name one `<path>/.git`, and a directory already walked is not
-        // walked again)
-        if !head.starts_with(b"160000 ") {
-            continue;
-        }
+    // (any stage, as package C2b has it: each matching index record is resolved; the stages of
+    // an unmerged gitlink name one `<path>/.git`, and a directory already walked is not walked
+    // again)
+    for path in gitlinks.paths() {
         // In this order, per gitlink (review of part two, Astra A3-M6 and C2P2-CL-M1, ruling 3
         // row 3): the deadline; `lstat` of `<path>/.git`; the Git directory it names; that
         // directory under a root before anything in it is opened; its `commondir`; that one
@@ -1050,7 +1875,7 @@ pub fn look_at_submodules(
         if passed() {
             return Ok(Err(Indirection::Submodule));
         }
-        let relative = path_from_bytes(path.to_vec());
+        let relative = path_from_bytes(path);
         // (C2.8c: the way from the top to the gitlink's entry holds no symbolic link, the entry
         // itself included, looked at by `lstat` per component and never followed: a link there
         // had `<path>/.git` looked at and read where it led, outside the roots too, before any
@@ -1219,7 +2044,34 @@ fn system_reading(path: &Path) -> std::io::Result<PathBuf> {
     if let Some(given) = runner_tests::GIVEN_READING.with(|given| given.borrow().clone()) {
         return Ok(given);
     }
+    // (lane MAC2: a reading given for one path only, so that a test can give one look a
+    // disagreeing reading while the other looks of the same walk read the system's)
+    #[cfg(all(test, unix))]
+    if let Some(given) = runner_tests::GIVEN_FOR.with(|given| {
+        given
+            .borrow()
+            .iter()
+            .find(|(at, _)| at == path)
+            .map(|(_, reading)| reading.clone())
+    }) {
+        return Ok(given);
+    }
     std::fs::canonicalize(path)
+}
+
+/// `path` resolved where the system's reading ([`system_reading`]) and this server's walk
+/// ([`resolved_as_git_reads`]) name the same place, whatever that place is (a directory, a
+/// `.git` file, a file); `None` otherwise. Lane MAC2 of 0.11.2 (KI-343, found by reading before
+/// any release): lane C2.10's looks at a nested `.git` and at a link on the way resolved by the
+/// system's reading alone, and macOS's `realpath(3)` takes `<file>/..` inside a link's text by
+/// its text where the kernel, through which Git opens the same entry, refuses it (ENOTDIR): a
+/// nested `.git` link `f/..` named its own directory, which the walk took for a repository Git
+/// reads and did not enter, while Git, finding no repository there, entered it and read a `.git`
+/// below it that led outside. On Linux the two readings never differ where the system's
+/// succeeds (lane C2.8m), so nothing answered there before is refused.
+fn agreed_path(path: &Path) -> Option<PathBuf> {
+    let real = system_reading(path).ok()?;
+    (resolved_as_git_reads(path).as_deref() == Some(real.as_path())).then_some(real)
 }
 
 /// [`canonical_dir`] with the system's reading `system` given: the unit tests give one that
@@ -1477,7 +2329,9 @@ enum Nested {
 /// a kernel watch; with a 300,000-file ignored tree, which costs one question). A tracked
 /// directory that is ignored is entered here and not by Git (a superset).
 /// Within `most` directories ([`NESTED_DIRS`] for a read) and the read's deadline; past either, or when
-/// `check-ignore` fails, the read is refused as not looked at.
+/// `check-ignore` fails, the read is refused as not looked at. The index is read as a stream into
+/// [`Tracked`] (lane STREAM, KI-340), at most [`INDEX_KEPT_MOST`] bytes held: past it, or a record
+/// past [`INDEX_RECORD_MOST`] or not in Git's form, the read is refused as not looked at too.
 fn look_at_nested(
     runner: &Runner<'_>,
     top: &Path,
@@ -1485,36 +2339,17 @@ fn look_at_nested(
     allowed: &dyn Fn(&Path) -> bool,
     most: usize,
 ) -> Result<Result<(), Indirection>, GitAcquireError> {
-    let listing = runner.run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("--stage"),
-            OsStr::new("-z"),
-        ],
-        &[0],
-        64 * 1024 * 1024,
-    )?;
-    let mut gitlinks = std::collections::HashSet::new();
-    let mut tracked = std::collections::HashSet::new();
-    for entry in listing.split(|&byte| byte == 0) {
-        let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
-            continue;
-        };
-        let path = &entry[tab + 1..];
-        if entry.starts_with(b"160000 ") {
-            gitlinks.insert(path.to_vec());
-        }
-        for (end, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
-            tracked.insert(path[..end].to_vec());
-        }
-    }
+    // (lane STREAM, KI-045 and KI-340: read as a stream into a tree of names, each kept once)
+    let Ok(tracked) = runner.index_listing(Tracked::new(INDEX_KEPT_MOST))? else {
+        return Ok(Err(Indirection::NestedUnlooked));
+    };
     let Ok(mut ignore) = CheckIgnore::start(runner) else {
         return Ok(Err(Indirection::NestedUnlooked));
     };
-    let mut queue = std::collections::VecDeque::from([Vec::new()]);
+    // each directory with its node in `tracked`, if it is a directory of a tracked path
+    let mut queue = std::collections::VecDeque::from([(Vec::new(), Some(Tracked::ROOT))]);
     let mut visited = 0_usize;
-    while let Some(dir) = queue.pop_front() {
+    while let Some((dir, node)) = queue.pop_front() {
         visited += 1;
         if visited > most || deadline_after(std::time::Duration::ZERO) >= runner.deadline {
             return Ok(Err(Indirection::NestedUnlooked));
@@ -1557,16 +2392,21 @@ fn look_at_nested(
                 child.push(b'/');
             }
             child.extend_from_slice(name.as_encoded_bytes());
-            children.push(child);
+            children.push((child, name));
         }
         children.sort();
-        for child in children {
-            if gitlinks.contains(&child) {
-                continue;
-            }
-            if tracked.contains(&child) {
-                queue.push_back(child);
-                continue;
+        for (child, name) in children {
+            // (a directory under one that is not tracked is neither tracked nor a gitlink: both
+            // are kept with every directory above them)
+            let found = node.and_then(|node| tracked.child(node, name.as_encoded_bytes()));
+            if let Some(id) = found {
+                if tracked.flags(id) & TRACKED_GITLINK != 0 {
+                    continue;
+                }
+                if tracked.flags(id) & TRACKED_DIR != 0 {
+                    queue.push_back((child, Some(id)));
+                    continue;
+                }
             }
             match ignore.ignored(&child, runner.deadline) {
                 Ok(true) => continue,
@@ -1574,7 +2414,7 @@ fn look_at_nested(
                 Err(why) => return Ok(Err(why)),
             }
             match nested_git_dir(&top.join(path_from_bytes(child.clone())), git_dir, allowed) {
-                Ok(Nested::Plain) => queue.push_back(child),
+                Ok(Nested::Plain) => queue.push_back((child, None)),
                 Ok(Nested::Repository) => {}
                 Err(why) => return Ok(Err(why)),
             }
@@ -1730,7 +2570,8 @@ fn nested_git_dir(
         Err(_) => return Err(Indirection::NestedUnlooked),
         Ok(_) => {}
     }
-    let resolved = std::fs::canonicalize(&dotgit).map_err(|_| Indirection::Nested)?;
+    // (lane MAC2, KI-343: only where the system's reading and the walk agree)
+    let resolved = agreed_path(&dotgit).ok_or(Indirection::Nested)?;
     if !allowed(&resolved) {
         return Err(Indirection::Nested);
     }
@@ -1800,7 +2641,11 @@ fn nested_git_dir(
             }
             Err(_) => return Err(Indirection::NestedUnlooked),
             Ok(found) if found.file_type().is_symlink() => {
-                let to = std::fs::canonicalize(&at).map_err(|_| Indirection::Nested)?;
+                // (the system's reading alone: where it takes `<file>/..` by its text and the
+                // kernel refuses, `searchable` below asks the kernel, which refuses too, and the
+                // directory is entered; pinned by
+                // `a_link_the_kernel_cannot_follow_leaves_the_directory_entered`)
+                let to = system_reading(&at).map_err(|_| Indirection::Nested)?;
                 if !allowed(&to) {
                     return Err(Indirection::Nested);
                 }
@@ -2204,8 +3049,9 @@ impl<'a> OnTheWay<'a> {
                 Ok(false)
             }
             Err(_) => Err(Indirection::WayUnlooked),
-            Ok(found) if found.file_type().is_symlink() => match std::fs::canonicalize(&at) {
-                Ok(resolved) if (self.allowed)(&resolved) => Ok(true),
+            // (lane MAC2, KI-343: only where the system's reading and the walk agree)
+            Ok(found) if found.file_type().is_symlink() => match agreed_path(&at) {
+                Some(resolved) if (self.allowed)(&resolved) => Ok(true),
                 _ => Err(Indirection::LinkOnTheWay),
             },
             Ok(found) => Ok(found.is_dir()),
@@ -3050,6 +3896,145 @@ mod runner_tests {
         /// The reading [`system_reading`] gives in this thread instead of the system's, when set.
         pub(super) static GIVEN_READING: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// Readings [`system_reading`] gives in this thread for these paths only (lane MAC2).
+        pub(super) static GIVEN_FOR: std::cell::RefCell<Vec<(PathBuf, PathBuf)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Run `look` with `reading` given as the system's reading of `at` alone (lane MAC2).
+    fn with_reading_for<T>(at: &Path, reading: &Path, look: impl FnOnce() -> T) -> T {
+        GIVEN_FOR.with(|given| {
+            given
+                .borrow_mut()
+                .push((at.to_path_buf(), reading.to_path_buf()));
+        });
+        let out = look();
+        GIVEN_FOR.with(|given| given.borrow_mut().clear());
+        out
+    }
+
+    /// A Git directory's shape at `git`: `HEAD` naming a ref, `objects` and `refs` directories.
+    fn git_dir_shape(git: &Path) {
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    /// Lane MAC2 of 0.11.2 (KI-343, site B): a nested `.git` that is a link whose text holds
+    /// `<file>/..` (`D/.git -> f/..`, beside `D/HEAD`, `D/objects`, `D/refs`). macOS's
+    /// `realpath(3)` names `D` by the text; the kernel, through which Git opens `D/.git`, refuses
+    /// it, so Git takes `D` for no repository and enters it. Given macOS's reading, the look
+    /// refuses (`Nested`): it does not take `D` for a repository the walk may skip. The system's
+    /// own reading here (Linux: ENOTDIR) refuses too; the agreeing control, a `.git` link to a
+    /// Git directory, is a repository; its sibling `D/.git -> f/../gitfile` is refused the same way.
+    #[test]
+    fn a_nested_git_link_is_taken_only_where_the_systems_reading_agrees_with_the_walk() {
+        let dir = Scratch::new("mac2-nested-link");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let git_dir = top.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let allowed = |path: &Path| path.starts_with(&top);
+        let d = top.join("D");
+        git_dir_shape(&d);
+        std::fs::write(d.join("f"), "x\n").unwrap();
+        std::os::unix::fs::symlink("f/..", d.join(".git")).unwrap();
+        let given = with_reading_for(&d.join(".git"), &d, || {
+            nested_git_dir(&d, &git_dir, &allowed)
+        });
+        assert!(
+            matches!(given, Err(Indirection::Nested)),
+            "a reading of D/.git -> f/.. by its text was taken by the nested look"
+        );
+        assert!(
+            matches!(
+                nested_git_dir(&d, &git_dir, &allowed),
+                Err(Indirection::Nested)
+            ),
+            "(control) the system's own reading, nothing given"
+        );
+        // the sibling: `f/../gitfile`, the file naming a Git directory inside the roots
+        let s = top.join("S");
+        git_dir_shape(&s.join("G"));
+        std::fs::write(s.join("f"), "x\n").unwrap();
+        std::fs::write(s.join("gitfile"), "gitdir: G\n").unwrap();
+        std::os::unix::fs::symlink("f/../gitfile", s.join(".git")).unwrap();
+        let given = with_reading_for(&s.join(".git"), &s.join("gitfile"), || {
+            nested_git_dir(&s, &git_dir, &allowed)
+        });
+        assert!(
+            matches!(given, Err(Indirection::Nested)),
+            "a reading of S/.git -> f/../gitfile by its text was taken by the nested look"
+        );
+        // the control: a link the two readings agree on, to a Git directory
+        let c = top.join("C");
+        git_dir_shape(&top.join("CG"));
+        std::fs::create_dir_all(&c).unwrap();
+        std::os::unix::fs::symlink("../CG", c.join(".git")).unwrap();
+        assert!(
+            matches!(
+                nested_git_dir(&c, &git_dir, &allowed),
+                Ok(Nested::Repository)
+            ),
+            "(control) an agreeing link to a Git directory"
+        );
+    }
+
+    /// Lane MAC2 of 0.11.2 (KI-343, site D): a link on the way to a compared path whose text
+    /// holds `<file>/..` (`p -> f/..`): macOS's `realpath(3)` names the top by the text, and the
+    /// kernel refuses it. Given that reading, the look refuses (`LinkOnTheWay`) rather than going
+    /// on beneath; the system's own reading here refuses too; the control, a link to a directory
+    /// inside, goes on.
+    #[test]
+    fn a_link_on_the_way_is_followed_only_where_the_systems_reading_agrees_with_the_walk() {
+        let dir = Scratch::new("mac2-way-link");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(top.join("f"), "x\n").unwrap();
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::os::unix::fs::symlink("f/..", top.join("p")).unwrap();
+        std::os::unix::fs::symlink("sub", top.join("q")).unwrap();
+        let allowed = |path: &Path| path.starts_with(&top);
+        let look = |prefix: &[u8]| {
+            let deadline = deadline_after(std::time::Duration::from_secs(30));
+            OnTheWay::new(&top, &allowed, deadline).prefix(prefix)
+        };
+        assert_eq!(
+            with_reading_for(&top.join("p"), &top, || look(b"p")),
+            Err(Indirection::LinkOnTheWay),
+            "a reading of p -> f/.. by its text was followed"
+        );
+        assert_eq!(
+            look(b"p"),
+            Err(Indirection::LinkOnTheWay),
+            "(control) the system's own reading, nothing given"
+        );
+        assert_eq!(look(b"q"), Ok(true), "(control) an agreeing link inside");
+    }
+
+    /// Lane MAC2 of 0.11.2 (KI-343, site C, no change): a nested Git directory whose `objects` is
+    /// a link with `<file>/..` in its text. Given macOS's reading of it (the directory holding
+    /// `f`, inside the roots), the look still leaves the directory `Plain`, so the walk enters it,
+    /// as Git does: whether `objects` may be searched is asked of the kernel (`searchable`),
+    /// which refuses `f/..` as Git's `access` does.
+    #[test]
+    fn a_link_the_kernel_cannot_follow_leaves_the_directory_entered() {
+        let dir = Scratch::new("mac2-objects-link");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let git_dir = top.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let allowed = |path: &Path| path.starts_with(&top);
+        let d = top.join("D");
+        let git = d.join(".git");
+        std::fs::create_dir_all(git.join("refs")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git.join("f"), "x\n").unwrap();
+        std::os::unix::fs::symlink("f/..", git.join("objects")).unwrap();
+        let given = with_reading_for(&git.join("objects"), &git, || {
+            nested_git_dir(&d, &git_dir, &allowed)
+        });
+        assert!(
+            matches!(given, Ok(Nested::Plain)),
+            "a reading of objects -> f/.. by its text made D a repository the walk skips"
+        );
     }
 
     /// The closing of lane C2.8m, row 4: [`canonical_dir`] itself goes through the agreement.
@@ -3214,6 +4199,27 @@ mod runner_tests {
 
     fn ample() -> std::time::Instant {
         deadline_after(std::time::Duration::from_secs(60))
+    }
+
+    /// Lane STREAM, row 2 (KI-035, ruling R2-3): the walk's bound is 1,000,000 entries, and the
+    /// look refuses at the entry after its bound, never before: pinned at the unit the constant
+    /// feeds (`look_inside` passes `LOOK_ENTRIES` to `look_within`; the real store at 1,000,000
+    /// and 1,000,001 entries is in the lane's measurement, `logs/meas1m-excl.log`).
+    #[test]
+    fn the_walk_refuses_at_the_entry_after_its_bound() {
+        assert_eq!(LOOK_ENTRIES, 1_000_000, "the walk's bound");
+        let (_dir, dirs) = layout("edge");
+        // HEAD, objects, objects/ab, refs, refs/heads, refs/heads/main
+        assert_eq!(
+            look_within(&dirs, ample(), 6, LOOK_DEPTH),
+            Ok(()),
+            "at the bound"
+        );
+        assert_eq!(
+            look_within(&dirs, ample(), 5, LOOK_DEPTH),
+            Err(Indirection::Unlooked),
+            "past the bound"
+        );
     }
 
     /// Lane C2.10 (KI-297): the look on the way refuses as not looked at past its deadline, and
@@ -3531,5 +4537,763 @@ mod runner_tests {
         assert_eq!(next_pause(ms(8)), ms(16));
         assert_eq!(next_pause(ms(16)), ms(20));
         assert_eq!(next_pause(ms(20)), ms(20));
+    }
+}
+
+/// Lane STREAM of 0.11.2 (KI-045, KI-340): the index listing read as a stream.
+#[cfg(test)]
+#[cfg(unix)]
+mod index_listing_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+    use std::collections::HashSet;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// `read_index_records` with a flag that is never set.
+    fn read_now<R: std::io::Read, K: KeepRecords>(
+        pipe: R,
+        most: usize,
+        keep: &mut K,
+    ) -> Result<(), Stopped> {
+        read_index_records(pipe, most, keep, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// The earlier reader of `look_at_submodules`, as it stood at `b2f5f051`: the whole listing,
+    /// each NUL-ended entry split at its first tab, a gitlink where the entry starts `160000 `.
+    fn whole_gitlinks(listing: &[u8]) -> Vec<Vec<u8>> {
+        let mut found = Vec::new();
+        for entry in listing.split(|byte| *byte == 0) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            if entry[..tab].starts_with(b"160000 ") {
+                found.push(entry[tab + 1..].to_vec());
+            }
+        }
+        found
+    }
+
+    /// The earlier sets of `look_at_nested` at `b2f5f051`: the gitlinks' paths and every
+    /// directory prefix of every listed path.
+    fn whole_sets(listing: &[u8]) -> (HashSet<Vec<u8>>, HashSet<Vec<u8>>) {
+        let mut gitlinks = HashSet::new();
+        let mut tracked = HashSet::new();
+        for entry in listing.split(|&byte| byte == 0) {
+            let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+                continue;
+            };
+            let path = &entry[tab + 1..];
+            if entry.starts_with(b"160000 ") {
+                gitlinks.insert(path.to_vec());
+            }
+            for (end, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+                tracked.insert(path[..end].to_vec());
+            }
+        }
+        (gitlinks, tracked)
+    }
+
+    /// What `tracked` says of the path `path`, looked up name by name from the root as the walk
+    /// looks it up: its flags, or `None` where a name on the way is not kept.
+    fn flags_of(tracked: &Tracked, path: &[u8]) -> Option<u8> {
+        let mut node = Tracked::ROOT;
+        for name in path.split(|&byte| byte == b'/') {
+            node = tracked.child(node, name)?;
+        }
+        Some(tracked.flags(node))
+    }
+
+    fn record(mode: &str, stage: u8, path: &[u8]) -> Vec<u8> {
+        let mut out = format!("{mode} {ID} {stage}\t").into_bytes();
+        out.extend_from_slice(path);
+        out.push(0);
+        out
+    }
+
+    /// A listing in Git's form: files, links and gitlinks on paths with a tab, a line feed, a
+    /// quote, a byte that is not UTF-8, deep and shallow ones, an unmerged gitlink (three
+    /// stages), gitlinks sharing long prefixes and none, from a fixed seed.
+    fn corpus() -> Vec<u8> {
+        let mut seed: u64 = 0x5eed_1234_abcd_0042;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let names: [&[u8]; 8] = [
+            b"src",
+            b"a\tb",
+            b"new\nline",
+            b"q\"uote",
+            b"\xff\xfe",
+            b"d",
+            b"sub mod",
+            b"x",
+        ];
+        let modes = ["100644", "100755", "120000", "160000"];
+        let mut out = Vec::new();
+        for n in 0..300 {
+            let depth = 1 + next(6);
+            let mut path = Vec::new();
+            for level in 0..depth {
+                if level > 0 {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(names[usize::try_from(next(8)).unwrap()]);
+            }
+            path.extend_from_slice(format!("/f{n}").as_bytes());
+            let mode = modes[usize::try_from(next(4)).unwrap()];
+            out.extend(record(mode, 0, &path));
+        }
+        for stage in 1..=3 {
+            out.extend(record("160000", stage, b"conflict/sub"));
+        }
+        out.extend(record("160000", 0, b"top"));
+        out.extend(record("100644", 0, b"top-file"));
+        out
+    }
+
+    /// Reads at most `step` bytes at a time.
+    struct Chunked<'a> {
+        data: &'a [u8],
+        step: usize,
+    }
+
+    impl std::io::Read for Chunked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.step.min(buf.len()).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    /// Every gitlink the whole-output reader found, the stream finds, in the same order, whatever
+    /// the pipe's reads cut (every chunk size from 1 to 64 bytes, so a record is split at every
+    /// offset); and the tree of names answers every lookup as the earlier sets did.
+    #[test]
+    fn a_record_split_at_any_offset_gives_what_the_whole_reader_gave() {
+        let listing = corpus();
+        let whole = whole_gitlinks(&listing);
+        let (gitlinks, tracked) = whole_sets(&listing);
+        assert!(whole.len() > 50, "(control) the corpus holds gitlinks");
+        for step in 1..=64 {
+            let mut kept = Gitlinks::new(INDEX_KEPT_MOST);
+            let read = read_now(
+                Chunked {
+                    data: &listing,
+                    step,
+                },
+                INDEX_RECORD_MOST,
+                &mut kept,
+            );
+            assert!(read.is_ok(), "chunks of {step}: {read:?}");
+            assert_eq!(
+                kept.paths().collect::<Vec<_>>(),
+                whole,
+                "chunks of {step}: the gitlinks differ"
+            );
+            let mut tree = Tracked::new(INDEX_KEPT_MOST);
+            let read = read_now(
+                Chunked {
+                    data: &listing,
+                    step,
+                },
+                INDEX_RECORD_MOST,
+                &mut tree,
+            );
+            assert!(read.is_ok(), "chunks of {step}: {read:?}");
+            for path in &tracked {
+                assert!(
+                    flags_of(&tree, path).is_some_and(|flags| flags & TRACKED_DIR != 0),
+                    "chunks of {step}: a tracked directory is not kept: {path:?}"
+                );
+            }
+            for path in &gitlinks {
+                assert!(
+                    flags_of(&tree, path).is_some_and(|flags| flags & TRACKED_GITLINK != 0),
+                    "chunks of {step}: a gitlink is not kept: {path:?}"
+                );
+            }
+            for path in [&b"src/zz"[..], b"top-file", b"nothing", b"conflict"] {
+                let flags = flags_of(&tree, path).unwrap_or(0);
+                assert_eq!(flags & TRACKED_DIR != 0, tracked.contains(path), "{path:?}");
+                assert_eq!(
+                    flags & TRACKED_GITLINK != 0,
+                    gitlinks.contains(path),
+                    "{path:?}"
+                );
+            }
+        }
+    }
+
+    /// Only the form `git ls-files --stage -z` writes is read; anything else is no record (and
+    /// stops the listing: a record skipped would be a gitlink not looked at).
+    #[test]
+    fn a_record_is_read_only_in_the_form_git_writes() {
+        let ok = |text: &[u8]| index_record(text).map(|(mode, path)| (mode, path.to_vec()));
+        let line = |mode: &str, id: &str, stage: &str, path: &[u8]| {
+            let mut out = format!("{mode} {id} {stage}\t").into_bytes();
+            out.extend_from_slice(path);
+            out
+        };
+        assert_eq!(
+            ok(&line("160000", ID, "0", b"a\tb\nc\"\xff")),
+            Some((0o160_000, b"a\tb\nc\"\xff".to_vec()))
+        );
+        assert_eq!(
+            ok(&line("100644", &"ab".repeat(32), "3", b"x")),
+            Some((0o100_644, b"x".to_vec()))
+        );
+        assert_eq!(
+            ok(&line("040000", ID, "0", b"d")),
+            Some((0o40_000, b"d".to_vec()))
+        );
+        assert_eq!(
+            ok(&line("37777777777", ID, "0", b"x")),
+            Some((u32::MAX, b"x".to_vec()))
+        );
+        for bad in [
+            line("16000", ID, "0", b"x"),
+            line("0160000", ID, "0", b"x"),
+            line("160080", ID, "0", b"x"),
+            line("40000000000", ID, "0", b"x"),
+            line("160000", &ID.to_uppercase(), "0", b"x"),
+            line("160000", &ID[1..], "0", b"x"),
+            line("160000", ID, "4", b"x"),
+            line("160000", ID, "00", b"x"),
+            line("160000", ID, "0", b""),
+            format!("160000  {ID} 0\tx").into_bytes(),
+            format!("160000 {ID} 0 \tx").into_bytes(),
+            format!("160000 {ID} 0x").into_bytes(),
+            b"garbage".to_vec(),
+            Vec::new(),
+        ] {
+            assert_eq!(ok(&bad), None, "{:?}", String::from_utf8_lossy(&bad));
+        }
+    }
+
+    /// Review of STREAM round 2, R2-M1: a path Git's `verify_path` never writes (absolute, or holding
+    /// an empty, `.` or `..` component, at its start, in its middle or at its end) is no record;
+    /// its neighbours that Git does write are read.
+    #[test]
+    fn a_path_git_never_writes_is_no_record() {
+        let ok = |path: &[u8]| {
+            let mut out = format!("100644 {ID} 0\t").into_bytes();
+            out.extend_from_slice(path);
+            index_record(&out).map(|(_, path)| path.to_vec())
+        };
+        for bad in [
+            &b"/a"[..],
+            b"/",
+            b"/a/b",
+            b"a//b",
+            b"a/",
+            b"//a",
+            b"./a",
+            b"a/./b",
+            b"a/.",
+            b".",
+            b"../a",
+            b"a/../b",
+            b"a/..",
+            b"..",
+            b"x/../../../outside/m",
+        ] {
+            assert_eq!(ok(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        for good in [
+            &b"a..b"[..],
+            b"...",
+            b".a",
+            b"a.",
+            b"a\\b",
+            b"a/...b/c",
+            b"..a/b",
+            b"a/b..",
+            b"a\\..\\b",
+        ] {
+            assert_eq!(
+                ok(good),
+                Some(good.to_vec()),
+                "{}",
+                String::from_utf8_lossy(good)
+            );
+        }
+    }
+
+    /// Each way the reader ends short of the listing's end, at its exact bound.
+    #[test]
+    fn the_reader_stops_at_each_bound_and_never_skips() {
+        let gitlink = record("160000", 0, b"m");
+        let read = |data: &[u8], most: usize, keep: &mut Gitlinks| {
+            read_now(Chunked { data, step: 7 }, most, keep)
+        };
+        // a record of exactly `most` bytes is read; one more byte is too long
+        let most = gitlink.len() - 1;
+        assert!(read(&gitlink, most, &mut Gitlinks::new(1024)).is_ok());
+        assert!(matches!(
+            read(&gitlink, most - 1, &mut Gitlinks::new(1024)),
+            Err(Stopped::Early(ListingStop::Long))
+        ));
+        // the output ends inside a record
+        assert!(matches!(
+            read(
+                &gitlink[..gitlink.len() - 1],
+                1024,
+                &mut Gitlinks::new(1024)
+            ),
+            Err(Stopped::AtEnd(ListingStop::Form))
+        ));
+        // a record not in Git's form, then a gitlink: stopped at the first, never past it
+        let mut bad = b"160000 nothex 0\tm\0".to_vec();
+        bad.extend(&gitlink);
+        let mut kept = Gitlinks::new(1024);
+        assert!(matches!(
+            read(&bad, 1024, &mut kept),
+            Err(Stopped::Early(ListingStop::Form))
+        ));
+        assert_eq!(kept.paths().count(), 0);
+        // the gitlinks kept: 8 bytes and the path's unshared rest each, at most `most`
+        let two = [record("160000", 0, b"ab"), record("160000", 0, b"ac")].concat();
+        assert!(read(&two, 1024, &mut Gitlinks::new(8 + 2 + 8 + 1)).is_ok());
+        assert!(matches!(
+            read(&two, 1024, &mut Gitlinks::new(8 + 2 + 8)),
+            Err(Stopped::Early(ListingStop::Kept))
+        ));
+        // the tree's bound: what it holds, never past it
+        let deep = record("100644", 0, b"a/b/c/f");
+        let mut tree = Tracked::new(usize::MAX);
+        assert!(read_now(&deep[..], 1024, &mut tree).is_ok());
+        let held = tree.kept();
+        let mut tree = Tracked::new(held);
+        assert!(read_now(&deep[..], 1024, &mut tree).is_ok());
+        let mut tree = Tracked::new(held - 1);
+        assert!(matches!(
+            read_now(&deep[..], 1024, &mut tree),
+            Err(Stopped::Early(ListingStop::Kept))
+        ));
+        assert!(tree.kept() < held, "the tree passed its bound");
+    }
+
+    /// KI-340: the tree keeps each name once. A listing of deep paths (the shape that made C2.10's
+    /// sets hold 1.2 GB for 1.2 MB) is held in a few times its own size, where every prefix as
+    /// its own path is hundreds of times it.
+    #[test]
+    fn deep_tracked_paths_are_held_in_a_few_times_the_listing() {
+        let mut listing = Vec::new();
+        for n in 0..40 {
+            let path = format!("d{n:02}/{}f", "dir/".repeat(500));
+            listing.extend(record("100644", 0, path.as_bytes()));
+        }
+        let (_, prefixes) = whole_sets(&listing);
+        let every_prefix: usize = prefixes.iter().map(Vec::len).sum();
+        let mut tree = Tracked::new(INDEX_KEPT_MOST);
+        assert!(read_now(&listing[..], INDEX_RECORD_MOST, &mut tree).is_ok());
+        assert!(
+            every_prefix > 100 * listing.len(),
+            "(control) every prefix as its own path: {every_prefix} bytes for a listing of {}",
+            listing.len()
+        );
+        assert!(
+            tree.kept() <= 8 * listing.len() + 4096,
+            "the tree holds {} bytes for a listing of {} bytes",
+            tree.kept(),
+            listing.len()
+        );
+    }
+
+    /// Lane STREAM, F1: the directory read of `DirectoryTypes` answers each tracked path as an
+    /// `lstat` of it does (`entry_is_a_directory`): a directory, a file, a link to a directory, a
+    /// path under a file, under a missing directory, under a link to a directory, under a
+    /// directory that may be searched and not read (the read cannot stand for the `lstat`: each
+    /// path is looked at by itself), `.` and `..` and an empty name; a parent met again after
+    /// another (looked at by `lstat`, not listed again).
+    #[test]
+    fn a_directory_read_answers_as_an_lstat_of_each_path() {
+        let dir = Scratch::new("listing-directory-types");
+        let top = dir.path().to_path_buf();
+        for d in ["a/d", "a/e", "s/d", "w/d"] {
+            std::fs::create_dir_all(top.join(d)).unwrap();
+        }
+        std::fs::write(top.join("a/f"), "f").unwrap();
+        std::fs::write(top.join("s/f"), "f").unwrap();
+        std::os::unix::fs::symlink("d", top.join("a/l")).unwrap();
+        std::os::unix::fs::symlink("a", top.join("la")).unwrap();
+        std::fs::set_permissions(top.join("s"), std::fs::Permissions::from_mode(0o311)).unwrap();
+        let paths: [&[u8]; 15] = [
+            b"a/d",
+            b"a/f",
+            b"a/l",
+            b"a/e",
+            b"a/f/x",
+            b"a/missing",
+            b"missing/x",
+            b"s/d",
+            b"s/f",
+            b"a/.",
+            b"a/..",
+            b"a/",
+            b"w/d",
+            b"a/d",
+            b"la",
+        ];
+        let mut types = DirectoryTypes::new();
+        for path in paths {
+            assert_eq!(
+                types.is_directory(&top, path),
+                entry_is_a_directory(&top, path),
+                "{:?}",
+                String::from_utf8_lossy(path)
+            );
+        }
+        // (below the link `la` nothing is listed or `lstat`ed: not a directory, as Git's
+        // `check_removed` reads it, where an `lstat` through the link finds one: round 2, row 3)
+        assert_eq!(entry_is_a_directory(&top, b"la/d"), Ok(true), "(control)");
+        assert_eq!(types.is_directory(&top, b"la/d"), Ok(false), "below a link");
+        assert_eq!(types.is_directory(&top, b"la/f"), Ok(false), "below a link");
+        // (the read of `s` was refused, so each path under it was looked at by itself, and both
+        // agree that `s/d` is a directory)
+        assert_eq!(types.is_directory(&top, b"s/d"), Ok(true), "(control)");
+        std::fs::set_permissions(top.join("s"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Review of STREAM, C-H1: the directory read answers only for a name it listed byte for
+    /// byte; a name it did not list is looked at by `lstat`. On a case- or normalization-
+    /// insensitive file system Git's `lstat` of the index's `M` finds the directory `m`, which the
+    /// read lists only as `m`: here a read that lacks the name stands in for that listing, and the
+    /// entry is still found to be a directory (before: "not a directory", and an outside HEAD's
+    /// commit id reached the answer on a casefold directory, measured by the reviewer).
+    #[test]
+    fn a_name_the_directory_read_did_not_list_is_looked_at_by_lstat() {
+        use std::hash::BuildHasher as _;
+        let dir = Scratch::new("listing-unlisted-name");
+        let top = dir.path().to_path_buf();
+        std::fs::create_dir(top.join("m")).unwrap();
+        let mut types = DirectoryTypes::new();
+        // (the top listed already, and `m` not among its names)
+        let key = types.hasher.hash_one(&b""[..]);
+        types.listed.insert(key);
+        types.parent = Some(Vec::new());
+        types.entries = Some(std::collections::HashMap::from([(
+            b"other".to_vec(),
+            false,
+        )]));
+        assert_eq!(
+            types.is_directory(&top, b"m"),
+            Ok(true),
+            "a name the read did not list was answered from the read"
+        );
+        // (control) a name the read listed is answered from it
+        types.entries = Some(std::collections::HashMap::from([(b"m".to_vec(), false)]));
+        assert_eq!(types.is_directory(&top, b"m"), Ok(false), "(control)");
+    }
+
+    /// Review of STREAM, C-L3, pinned and not changed: a directory that may be read and not
+    /// searched (mode 0644) lists a child directory, whose own `lstat` (and Git's) fails: the read
+    /// takes it for a directory, and the look made then refuses. Stricter than Git, never looser
+    /// (on a file system that gives no entry types the read falls back to the `lstat`).
+    #[test]
+    fn a_directory_that_may_be_read_and_not_searched_is_read_strictly() {
+        let dir = Scratch::new("listing-read-not-search");
+        let top = dir.path().to_path_buf();
+        std::fs::create_dir_all(top.join("r/d")).unwrap();
+        std::fs::set_permissions(top.join("r"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut types = DirectoryTypes::new();
+        let answer = types.is_directory(&top, b"r/d");
+        let lstat = entry_is_a_directory(&top, b"r/d");
+        let read_stands = entry_types(&top.join("r"), INDEX_KEPT_MOST, None).is_some();
+        std::fs::set_permissions(top.join("r"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(lstat, Ok(false), "(control) the lstat is refused");
+        assert_eq!(
+            answer,
+            Ok(read_stands),
+            "the read stands for the lstat where it gives types"
+        );
+    }
+
+    /// Review of STREAM, round 2 row 3 (C-M1 b, C-M2, C-M3): below a symbolic link nothing is
+    /// listed or `lstat`ed, and the entry is not a directory, as Git's `check_removed` reads it.
+    /// The way is looked at component by component, never through a link; a component that
+    /// ends it (a link, a file, nothing there) ends it for the paths after it under that prefix.
+    #[test]
+    fn the_way_to_a_tracked_path_is_looked_at_without_following_a_link() {
+        let dir = Scratch::new("listing-way");
+        let top = dir.path().to_path_buf();
+        let outside = Scratch::new("listing-way-outside");
+        std::fs::create_dir_all(outside.join("t/d")).unwrap();
+        std::fs::create_dir_all(top.join("p/q/d")).unwrap();
+        std::fs::create_dir_all(top.join("t/d")).unwrap();
+        std::os::unix::fs::symlink("t", top.join("la")).unwrap();
+        std::os::unix::fs::symlink(outside.join("t"), top.join("lo")).unwrap();
+        std::os::unix::fs::symlink("../t", top.join("p/lq")).unwrap();
+        std::fs::write(top.join("f"), "f").unwrap();
+        let mut types = DirectoryTypes::new();
+        for (path, expected) in [
+            (&b"p/q/d"[..], true),
+            (b"la/d", false),
+            (b"la/d/x", false),
+            (b"lo/d", false),
+            (b"p/lq/d", false),
+            (b"p/q/d", true),
+            (b"f/d", false),
+            (b"t/d", true),
+            (b"gone/d", false),
+        ] {
+            assert_eq!(
+                types.is_directory(&top, path),
+                Ok(expected),
+                "{}",
+                String::from_utf8_lossy(path)
+            );
+        }
+    }
+
+    /// Review of STREAM, C-M1 a: once the read is given up (the flag set), the reader stops before
+    /// the next record, and a directory read in progress stops too and stands for nothing.
+    #[test]
+    fn the_reader_stops_within_one_record_once_the_read_is_given_up() {
+        struct Halting {
+            seen: usize,
+            halt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl KeepRecords for Halting {
+            fn record(&mut self, _mode: u32, _path: &[u8]) -> Result<(), ListingStop> {
+                self.seen += 1;
+                self.halt.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let listing: Vec<u8> = (0..5).flat_map(|_| record("100644", 0, b"f")).collect();
+        let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut keep = Halting {
+            seen: 0,
+            halt: std::sync::Arc::clone(&halt),
+        };
+        let read = read_index_records(&listing[..], 1024, &mut keep, &halt);
+        assert!(matches!(read, Err(Stopped::Halted)), "{read:?}");
+        assert_eq!(keep.seen, 1, "records read after the flag");
+        let dir = Scratch::new("listing-halted-read");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        assert!(
+            entry_types(dir.path(), INDEX_KEPT_MOST, None).is_some(),
+            "(control)"
+        );
+        assert_eq!(
+            entry_types(dir.path(), INDEX_KEPT_MOST, Some(&halt)),
+            None,
+            "a directory read went on after the flag"
+        );
+    }
+
+    /// Review of STREAM, C-L2: the directory read counts each entry's name and 64 bytes beside
+    /// it, and stops standing for the `lstat`s past its bound, at the exact edge.
+    #[test]
+    fn the_directory_read_counts_each_entry_at_its_edge() {
+        let dir = Scratch::new("listing-entry-count");
+        let top = dir.path().to_path_buf();
+        std::fs::create_dir(top.join("a")).unwrap();
+        std::fs::write(top.join("bb"), "b").unwrap();
+        std::fs::write(top.join("ccc"), "c").unwrap();
+        let counted = 1 + 2 + 3 + 3 * ENTRY_COUNTED;
+        let read = entry_types(&top, counted, None).expect("at the bound");
+        assert_eq!(read.get(&b"a"[..]), Some(&true));
+        assert_eq!(read.get(&b"bb"[..]), Some(&false));
+        assert_eq!(entry_types(&top, counted - 1, None), None, "past the bound");
+    }
+
+    /// A stand-in Git running `script` (its arguments ignored).
+    fn stub(name: &str, script: &str) -> (Scratch, GitAcquireOptions) {
+        let dir = Scratch::new(&format!("listing-{name}"));
+        let stub = dir.join("git");
+        std::fs::write(&stub, format!("#!/bin/sh\n{script}")).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = GitAcquireOptions {
+            git_program: stub.into_os_string(),
+            time_limit: std::time::Duration::from_secs(30),
+            ..GitAcquireOptions::default()
+        };
+        (dir, options)
+    }
+
+    /// What [`listing`] read: the gitlinks, or why it stopped.
+    type Listed = Result<Result<Vec<Vec<u8>>, ListingStop>, GitAcquireError>;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the stopped listings are timed against the deadline they must not wait for"
+    )]
+    fn listing(
+        options: &GitAcquireOptions,
+        dir: &Path,
+        record_most: usize,
+        kept_most: usize,
+    ) -> (Listed, std::time::Duration) {
+        let runner = Runner {
+            options,
+            cwd: dir.to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        // (a stand-in Git written just now can be busy for a moment: ETXTBSY)
+        let mut done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
+        if matches!(&done, Err(GitAcquireError::Spawn { detail, .. }) if detail.contains("busy")) {
+            done = runner.index_listing_within(Gitlinks::new(kept_most), record_most);
+        }
+        (
+            done.map(|inner| inner.map(|kept| kept.paths().collect())),
+            started.elapsed(),
+        )
+    }
+
+    const GL: &str = "printf '160000 0123456789abcdef0123456789abcdef01234567 0\\tm\\0'";
+
+    /// What a slow look keeps: each record counted, then a pause of 100 ms.
+    struct Slow(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl KeepRecords for Slow {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: a look slower than the read's time limit"
+        )]
+        fn record(&mut self, _mode: u32, _path: &[u8]) -> Result<(), ListingStop> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Ok(())
+        }
+    }
+
+    /// Review of STREAM, C-M1 a: Git lists 50 records and exits at once; the look at them is
+    /// slower than the time limit. The read is refused as a look that did not finish (not as a
+    /// Git that did not: the first build said "`git ls-files` did not finish"), and the reader,
+    /// given up, stops within one record: the count stays where it was.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: waits to see that the reader does not go on"
+    )]
+    fn a_look_slower_than_the_time_limit_stops_and_says_so() {
+        let one = "printf '100644 0123456789abcdef0123456789abcdef01234567 0\\tf\\0'";
+        let (dir, mut options) = stub(
+            "slow-look",
+            &format!("i=0; while [ $i -lt 50 ]; do {one}; i=$((i+1)); done\n"),
+        );
+        options.time_limit = std::time::Duration::from_millis(400);
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner = Runner {
+            options: &options,
+            cwd: dir.path().to_path_buf(),
+            deadline: deadline_after(options.time_limit),
+            config_env: Vec::new(),
+        };
+        let done = runner.index_listing(Slow(std::sync::Arc::clone(&seen)));
+        assert!(
+            matches!(done, Ok(Err(ListingStop::Unfinished))),
+            "{:?}",
+            done.map(|inner| inner.map(|_| ()))
+        );
+        let at_answer = seen.load(std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let later = seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            later <= at_answer + 1,
+            "the reader went on: {at_answer} then {later}"
+        );
+        assert!(
+            later < 50,
+            "(control) the look was slower than the limit: {later}"
+        );
+    }
+
+    /// One probe per way out of the streamed listing (the exit list of lane STREAM's row 1): the
+    /// deadline; Git failing; Git killed by a signal inside a record; a record cut by the end
+    /// with exit 0; a record not in Git's form; a record over its bound; the gitlinks over theirs;
+    /// and, for the last three, Git still writing or holding its pipe after the bound: stopped
+    /// at once, not at the deadline. Control: a listing read whole.
+    #[test]
+    fn each_way_out_of_the_streamed_listing() {
+        let (dir, options) = stub("ok", &format!("{GL}; {GL}\n"));
+        let (done, _) = listing(&options, dir.path(), 1024, 1024);
+        assert_eq!(
+            done.unwrap(),
+            Ok(vec![b"m".to_vec(), b"m".to_vec()]),
+            "(control)"
+        );
+
+        let (dir, mut options) = stub("deadline", "exec sleep 30\n");
+        options.time_limit = std::time::Duration::from_millis(300);
+        let (done, took) = listing(&options, dir.path(), 1024, 1024);
+        assert!(
+            matches!(
+                done,
+                Err(GitAcquireError::TimedOut {
+                    command: "git ls-files",
+                    ..
+                })
+            ),
+            "{done:?}"
+        );
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+
+        let (dir, options) = stub("fails", "echo 'fatal: index file corrupt' >&2; exit 128\n");
+        let (done, _) = listing(&options, dir.path(), 1024, 1024);
+        assert!(
+            matches!(&done, Err(GitAcquireError::CommandFailed { code: Some(128), stderr, .. }) if stderr.contains("corrupt")),
+            "{done:?}"
+        );
+
+        let (dir, options) = stub("signal", &format!("{GL}; printf '160000 01'; kill -9 $$\n"));
+        let (done, _) = listing(&options, dir.path(), 1024, 1024);
+        assert!(
+            matches!(done, Err(GitAcquireError::CommandFailed { code: None, .. })),
+            "{done:?}"
+        );
+
+        let (dir, options) = stub("cut", &format!("{GL}; printf '160000 01'\n"));
+        let (done, _) = listing(&options, dir.path(), 1024, 1024);
+        assert_eq!(done.unwrap(), Err(ListingStop::Form));
+
+        let wait = std::time::Duration::from_secs(5);
+        for (name, script, record_most, kept_most, why) in [
+            (
+                "form",
+                format!("{GL}; printf 'garbage\\0'; {GL}; exec sleep 30\n"),
+                1024,
+                1024,
+                ListingStop::Form,
+            ),
+            (
+                "long",
+                format!("{GL}; printf '160000 0123456789'; exec sleep 30\n"),
+                16,
+                1024,
+                ListingStop::Long,
+            ),
+            (
+                "kept",
+                format!("{GL}; {GL}; {GL}; exec sleep 30\n"),
+                1024,
+                2 * 9,
+                ListingStop::Kept,
+            ),
+            (
+                "writing",
+                format!(
+                    "{GL}; {GL}; {GL}; i=0; while [ $i -lt 3000 ]; do {GL}; i=$((i+1)); sleep 0.01; done\n"
+                ),
+                1024,
+                2 * 9,
+                ListingStop::Kept,
+            ),
+        ] {
+            let (dir, options) = stub(name, &script);
+            let (done, took) = listing(&options, dir.path(), record_most, kept_most);
+            assert_eq!(done.unwrap(), Err(why), "{name}");
+            assert!(took < wait, "{name}: not stopped at once: {took:?}");
+        }
     }
 }

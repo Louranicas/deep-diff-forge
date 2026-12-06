@@ -829,10 +829,17 @@ fn links_out_of_the_working_tree_put_no_outside_marker_in_an_answer() {
         hook_markers: [vec![marker.to_owned()], sentinels(&top)].concat(),
     });
     // review of C2.10, F1: the same link at a name of 4,096 bytes or more by its absolute path
-    // (Git's relative name is shorter): round 1 passed it to Git, which read the FIFO
+    // (Git's relative name is shorter): round 1 passed it to Git, which read the FIFO. On macOS,
+    // whose bound on a path is 1,024 bytes, 3,072 bytes less (lane MAC2): a name of 4,000 bytes
+    // there is one Git cannot read either
     let root = top.join("roots/long");
     two_commits(&root);
-    let want = 4088 - root.as_os_str().len() - 1;
+    let bound: usize = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    let want = 4088 + bound - 4096 - root.as_os_str().len() - 1;
     let mut parts: Vec<String> = Vec::new();
     let mut total = 0;
     while total < want {
