@@ -3251,7 +3251,10 @@ mod tests {
         // a closed pipe here is that refusal, not a failure (the line was written in two writes,
         // and the newline's found the slot closed: CI run 47664519094, lane GATE of 0.11.2).
         let line = format!("{}\n", padded_health(1, CONTROL_REQUEST_BYTES + 1));
-        match writer.write_all(line.as_bytes()).and_then(|()| writer.flush()) {
+        match writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush())
+        {
             Ok(()) => {}
             Err(error)
                 if matches!(
@@ -4713,6 +4716,10 @@ mod tests {
 
     /// A socket a daemon still listens on is never removed; one nothing listens on is.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: waits, bounded, until nothing listens"
+    )]
     fn only_a_socket_nothing_listens_on_is_removed() {
         let (parent, _) = explicit_scratch("stale-live", 0o700);
         let sock = parent.join("d.sock");
