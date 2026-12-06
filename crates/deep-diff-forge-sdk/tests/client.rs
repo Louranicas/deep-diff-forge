@@ -689,6 +689,7 @@ fn sample_pages_at_the_floor_rebuild_the_builders_document() {
         differ.len()
     );
     assert!(differ.is_empty(), "{differ:?}");
+    assert!(same + refused > 0, "the sample measured nothing");
 }
 
 /// By hand (lane w11S): `DDF_OLD_DAEMON_SOCKET` names the socket of a daemon of release 0.10.0;
