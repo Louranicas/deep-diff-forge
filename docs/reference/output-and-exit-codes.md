@@ -138,6 +138,14 @@ another), `mode_changed` (only the mode changed, such as the executable bit), `b
 | 7 | Input contract refused. A contract the caller asked for, or the check the command exists to make, did not hold; stderr names the reason class in one line `refused: <text> (<tag>)` (see [Refusal reasons (exit 7)](#refusal-reasons-exit-7)). Gates should pass both `--require-files` and `--require-hunks`. | `change_input` |
 | 101 | Internal error (a panic). Report it as a bug. | `report_bug` |
 
+Exit 6 on the terminal's side is a terminal that fails once a command uses it: the cockpit
+that could not take or run the terminal it was given (`error: review requires an interactive
+terminal: …`), or `agent policy-accept` that could not read the typed digest. A command that
+needs a terminal and is not given one is a usage error (exit 2): `review` with its standard
+output redirected, before it reads the patch (`review --probe` draws one frame without a
+terminal), and `agent policy-accept` with a standard input that is not a terminal, unless given
+`--yes-from-pipe`.
+
 On `--stdin-patch` the refusals come in this order: a parse error (4), then `--require-files` / `--require-hunks` (7), then input in which Git finds no patch (4, stderr `error: no_patch_in_input: …`, unless `--allow-empty`).
 
 A reader that closes stdout ends a command with exit 0 (`… | head`), except while a

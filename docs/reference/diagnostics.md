@@ -221,7 +221,7 @@ judge, so `judge` is `{"state": "unknown", "ranker_sha256": null}`. On Git input
 as binary carries `diff_suppressed@file` with its cause in `cases` (`attribute`, `content`,
 `encoding` or `unread`, as in `rank.v0`) and the repairs of that cause. The three inputs give
 one document for one change, except `input_sha256` and the keys, which hash the patch bytes
-each input makes, and, for `<old> <new>`, the paths, which are the two paths as given.
+each input makes, and, for `<old> <new>`, the paths, which are the canonical paths of the two files without their leading `/` (commands.md, Compare two files).
 
 Without `--json` it prints a text form for agents. First one line per diagnostic whose
 `audience` is `agent`, in document order, then for each file the count of its `floor_only`

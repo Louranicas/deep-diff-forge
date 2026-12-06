@@ -26,6 +26,44 @@ deep-diff-forge agent setup --client claude --hooks   # the MCP registration, th
 deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the same, with older rankers offered (0.11.0; also --judge PATH, --policy NAME)
 ```
 
+<a id="first-run"></a>
+
+**First run: a judged stop, step by step.** Without a judge every stop is **UNJUDGED**, said
+plainly, and never a pass; `agent doctor --gate` then names the judge it did not find (`judge`) and
+the policy file `HEAD` does not have (`policy`). The judge is
+[forge-warden](https://gitlab.com/lukeomahoney/forge-warden), a separate program this release does
+not ship, built from source (forge-warden publishes no binary). The steps below are those of a build
+of forge-warden's `main` that writes `require_verified` and takes bound mode (no forge-warden
+release does yet). With a build of the released 0.2.1 the same steps give a v0 starter policy that
+requires no verified claims: `agent doctor --gate` exits 0 and stops are judged without bound mode
+(measured on 2026-12-07: a commit passed, a credential blocked). The steps were walked for 0.11.2 on
+2026-12-07 on a machine whose owner had enrolled its Git, in a new repository with a private home,
+the 0.11.2 binary and forge-warden 0.2.2, a build of its repository's `main` (installing
+forge-warden was not part of the walk):
+
+0. forge-warden judges only with a Git the machine's owner has enrolled: a root-owned
+   `/etc/forge-warden/git-allowlist.toml` listing that Git's SHA-256 (forge-warden's
+   `docs/GIT_RUNTIME.md`, the owner's step, with sudo). Without it `agent doctor --gate` fails
+   `chain` ("Git admission: no Git allowlist enrolled") and every stop is UNJUDGED.
+1. `forge-warden init > warden.toml` writes a starter policy. It requires verified claims, so only
+   a commit can pass.
+2. The policy admits this binary as its ranker by its SHA-256, in a `[producer]` table:
+   `printf '\n[producer]\nsha256 = ["%s"]\n' "$(sha256sum "$(command -v deep-diff-forge)" | cut -d' ' -f1)" >> warden.toml`,
+   then `forge-warden lint warden.toml`. Without the table the judge refuses every ranking ("the
+   policy has no [producer] sha256 allowlist"), and `agent doctor --gate` fails `chain` and the two
+   links after it.
+3. `deep-diff-forge agent setup --client claude --hooks` (it names the judge it found by its
+   absolute path), and merge the printed `hooks` block into `.claude/settings.json`.
+4. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
+   session's base commit, and the starter policy holds an uncommitted change of the client's
+   settings for a person.
+5. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
+   ready, `claims_verified` ("under this policy only a commit can pass"); a session's start says
+   "One link is weak: claims_verified" and its stops are judged.
+
+In a session after that, a commit with one parent passed at the next stop (silent, a `pass` in
+the ledger), and an uncommitted file holding a credential was a fail that blocked the stop.
+
 | Event | Command | What the agent gets |
 | --- | --- | --- |
 | `SessionStart` | `agent hook session-start` | What the hooks do, the commit the session's changes are measured from, and whether a stop can be judged here: the chain is checked the way `agent doctor --gate` checks it, and a link that is missing is named instead of a promise. |
@@ -385,7 +423,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   verdict, and the reason names it.
 - **Under a policy that requires verified claims, only a commit can pass** (0.11.0, S3.25.b).
   forge-warden holds a change whose claims it cannot verify (`[claims] require_verified`; its
-  `init` writes that from 0.3.0), with the note `claims_unverified`. A commit with one parent is
+  `init` writes that from its unreleased 0.3.0 line (builds of forge-warden's `main` from 6387a3d, which report 0.2.1 or 0.2.2; the released 0.2.1 does not: tell them apart by `forge-warden init | grep require_verified` and `forge-warden check --help | grep -- --repo`)), with the note `claims_unverified`. A commit with one parent is
   judged in bound mode: the judge is started with `--repo <the repository's Git common
   directory> --base <the parent> --head <the commit>` beside the hook's patch, makes `git diff
   merge-base..head` itself from a verified copy of the repository's objects, refuses a patch
@@ -395,7 +433,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   name) and a commit in a repository bound mode does not admit as it is (a shallow clone, object
   alternates, a path with `:` or a control character) can at best hold, so commit first. Which
   judge takes bound mode is read once a stop from the judge's own usage: `check --help` that
-  names `--repo` (forge-warden from its 0.3.0 line; the released 0.2.1 does not, and is started
+  names `--repo` (forge-warden from its unreleased 0.3.0 line (builds of forge-warden's `main` from 6387a3d, which report 0.2.1 or 0.2.2; the released 0.2.1 does not: tell them apart by `forge-warden init | grep require_verified` and `forge-warden check --help | grep -- --repo`); the released 0.2.1 is started
   as before; it also refuses a `forge-warden.policy.v1` policy, so under `require_verified` its
   stops are UNJUDGED as they were). A judge that refuses bound mode for a commit (exit 3: a
   repository it does not admit; exit 4: a patch that is not its diff, or a ranker it does not
@@ -1359,7 +1397,7 @@ Stated limits, which the judge on the pull request covers:
   nothing and says so; a repeated start of a session that has a baseline keeps it and
   reports it. An advice hook works without the lock and takes it only to write, onto the state as
   it is then, and only what it owns (what it has said): what a stop wrote in the meantime
-  stays. When it cannot have the lock in a third of a second it writes nothing and says
+  stays. When it cannot have the lock in three tenths of a second (0.3 s) it writes nothing and says
   nothing; the advice is new again after the next tool call. The lock ends with the
   process that holds it, so a hook that is killed holds nothing, and a stop that is cut off
   in the middle (an outage, a kill) has written nothing and makes nothing final: only a
@@ -1411,7 +1449,7 @@ Stated limits, which the judge on the pull request covers:
   had a finding and said nothing if it had none. Its
   wait for the write turn is a budget from what is left of its time, with the tenth of a second
   allowance, not a promise on the clock. An advice hook that cannot have the session's lock in
-  a third of a second writes nothing and says nothing, as before.
+  three tenths of a second (0.3 s) writes nothing and says nothing, as before.
 - An entry made with `git add -N` is no staged content; it is in the uncommitted change.
 - A session with only commits the judge cannot judge, and nothing else that gets a
   verdict, asks about up to three of them at a stop and then about the judge's probe: the

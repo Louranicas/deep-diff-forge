@@ -31,7 +31,7 @@
 - **Gate uid:gid (0.3.0 / PR #21).** Gate containers run as the controller's effective uid and gid, taken from the kernel with `geteuid`/`getegid` (`operator()` in `crates/deep-diff-forge-review/src/sandbox.rs`). Before PR #21 (`7a2f5ae`), the controller read `/proc/self` and fell back to `0:0`. On a host without `/proc`, such as macOS, every gate container therefore ran as root. The first macOS test run found it (CI run 40618280385). The test now takes the expected `--user` from POSIX `id`, which is independent of the code under test (`crates/deep-diff-forge-cli/tests/council.rs`). The [Podman invocation](#podman-invocation) table is updated to match.
 - **Journal recovery & exit code 3 (0.10.0 / DDF-2026-004).** Added `flock` locking (`decisions.lock`), `O_NOFOLLOW`, create-new atomic artefact writes, `reconcile` recovery (`repairs`), council exit code `3` (`recorded_incomplete`), and the `journal_recover` libFuzzer target.
 - **Releases and evidence.** Release dry runs and fuzz numbers are tracked in [`EVIDENCE.md`](../EVIDENCE.md).
-- **Paths in examples.** `ddf-integration-20261025` and `ddf-council-20261025` are helpers on the operator workstation. Anyone else runs `deep-diff-forge council …` from a build of `deep-diff-forge-cli`.
+- **Paths in examples.** The commands name the binary `deep-diff-forge` (a build of `deep-diff-forge-cli` on `PATH`). `ddf-integration-20261025` and `ddf-council-20261025`, named in the operator notes below, are helpers on the owner's workstation only.
 
 Related current docs: [release and publication](RELEASE_AND_PUBLICATION.md), [operations and daemon](OPERATIONS_AND_DAEMON.md), [testing standard](TESTING_GOLD_STANDARD.md).
 
@@ -139,36 +139,36 @@ Every reviewer applies the same correctness, boundary, verification and complexi
 
 ## CLI usage
 
-Build with `cargo build --locked -p deep-diff-forge-cli`. The local reviewed build is also reachable via `ddf-integration-20261025` on this machine.
+Build with `cargo build --locked -p deep-diff-forge-cli`, or use a released `deep-diff-forge`; the commands below name it as `deep-diff-forge` on `PATH`.
 
 ```sh
-ddf-integration-20261025 council example > council-request.json
+deep-diff-forge council example > council-request.json
 ```
 
 Edit the concrete repository, analysis/decision paths, builder family, selected contexts, providers/models and budgets. The template intentionally does not invent a latest model slug or credentials. Produce analysis.v1 with the existing `analyze` command from stable base/candidate snapshot directories. All source paths in that artifact must match current candidate file bytes; renamed/copied/binary source adaptation remains unsupported.
 
 ```sh
-ddf-integration-20261025 council prepare council-request.json /absolute/new-run-directory
-ddf-integration-20261025 council status /absolute/new-run-directory
+deep-diff-forge council prepare council-request.json /absolute/new-run-directory
+deep-diff-forge council status /absolute/new-run-directory
 # Missing evidence returns HOLD and exit 7, never a successful empty review.
 
-ddf-integration-20261025 council review /absolute/new-run-directory correctness-codex independent --execute
-ddf-integration-20261025 council review /absolute/new-run-directory security-claude independent --execute
+deep-diff-forge council review /absolute/new-run-directory correctness-codex independent --execute
+deep-diff-forge council review /absolute/new-run-directory security-claude independent --execute
 # Run every other configured reviewer before beginning any challenge job.
-ddf-integration-20261025 council review /absolute/new-run-directory correctness-codex challenge --execute
+deep-diff-forge council review /absolute/new-run-directory correctness-codex challenge --execute
 # Run the challenge job for every configured reviewer.
 
 # Gates refuse unless the gate image is set and present locally; see "Gate sandbox".
 export DDF_COUNCIL_GATE_IMAGE=localhost/ddf-council-gate:20261026c
-ddf-integration-20261025 council gate /absolute/new-run-directory format --execute
-ddf-integration-20261025 council gate /absolute/new-run-directory check --execute
-ddf-integration-20261025 council gate /absolute/new-run-directory clippy --execute
-ddf-integration-20261025 council gate /absolute/new-run-directory pedantic --execute
-ddf-integration-20261025 council gate /absolute/new-run-directory tests --execute
-ddf-integration-20261025 council gate /absolute/new-run-directory antipatterns --execute
-ddf-integration-20261025 council gate /absolute/new-run-directory fuzz --execute
-ddf-integration-20261025 council gate /absolute/new-run-directory mutation --execute
-ddf-integration-20261025 council status /absolute/new-run-directory
+deep-diff-forge council gate /absolute/new-run-directory format --execute
+deep-diff-forge council gate /absolute/new-run-directory check --execute
+deep-diff-forge council gate /absolute/new-run-directory clippy --execute
+deep-diff-forge council gate /absolute/new-run-directory pedantic --execute
+deep-diff-forge council gate /absolute/new-run-directory tests --execute
+deep-diff-forge council gate /absolute/new-run-directory antipatterns --execute
+deep-diff-forge council gate /absolute/new-run-directory fuzz --execute
+deep-diff-forge council gate /absolute/new-run-directory mutation --execute
+deep-diff-forge council status /absolute/new-run-directory
 ```
 
 The output directory's parent must exist, and the new run must be outside the reviewed repository. A relative run directory is resolved once, against the controller's working directory, and used absolutely from then on, so the sealed snapshot and its mutation scope name the same files however the run is spelled. Existing runs/jobs/reports are never overwritten. `council import <run> <report.json>` admits external structured reports but explicitly labels manual import unverified; it cannot satisfy a missing measured provider invocation. The run's `manifest.json` and captured artifacts are reviewable before `--execute`. Preparation/status do not launch a hosted model. No execution occurs merely because a reviewer requested a check.
@@ -183,11 +183,11 @@ Exit 0 means the requested operation completed under its contract; status exit 0
 
 ```sh
 # Dry run (default): every identity check, then the planned notes as JSON. Never invokes tuicr, never writes.
-ddf-integration-20261025 council export-tuicr /absolute/run-directory --session ~/.local/share/tuicr/reviews/sessions/<hash>.json
+deep-diff-forge council export-tuicr /absolute/run-directory --session ~/.local/share/tuicr/reviews/sessions/<hash>.json
 # Perform the writes through `tuicr review add`.
-ddf-integration-20261025 council export-tuicr /absolute/run-directory --session <session.json> --execute
+deep-diff-forge council export-tuicr /absolute/run-directory --session <session.json> --execute
 # Explicitly file findings whose anchor cannot be verified as review-level notes instead of refusing.
-ddf-integration-20261025 council export-tuicr /absolute/run-directory --session <session.json> --allow-review-level --execute
+deep-diff-forge council export-tuicr /absolute/run-directory --session <session.json> --allow-review-level --execute
 ```
 
 Find the session path with `tuicr review list --repo <repository>`. Rules, each covered by [the export tests](../crates/deep-diff-forge-cli/tests/council_tuicr.rs):
@@ -210,9 +210,9 @@ tuicr locates its store with `directories::ProjectDirs` (`$XDG_DATA_HOME/tuicr/r
 
 ```sh
 # Dry run (default): every check, then the events it would append, as JSON. Writes nothing.
-ddf-integration-20261025 council import-tuicr /absolute/run-directory --session <session.json>
+deep-diff-forge council import-tuicr /absolute/run-directory --session <session.json>
 # Append the events.
-ddf-integration-20261025 council import-tuicr /absolute/run-directory --session <session.json> --execute
+deep-diff-forge council import-tuicr /absolute/run-directory --session <session.json> --execute
 ```
 
 Exit 0 means the import completed. Exit 7 means the events include a conflict; they are still appended in `--execute` mode. Exit 4 is a refusal, and nothing is appended. Exit 3 (`recorded_incomplete`) means the events were recorded but a later write failed (or the journal's own sync failed, so whether they are durable is unknown): the message names the events' sequence numbers and the file, and running the same import again completes it. Rules, each covered by [the journal tests](../crates/deep-diff-forge-cli/tests/council_tuicr.rs):
@@ -811,15 +811,15 @@ Only `crates-io` is replaced. A candidate with git or alternative-registry depen
 
 ### Operator setup
 
-1. Build the image. The header of the Containerfile gives the command:
+1. From a clone of the repository, build the image. The header of the Containerfile gives the command:
 
    ```sh
    podman build --pull=never -t localhost/ddf-council-gate:20261026c -f review-policy/sandbox/Containerfile review-policy/sandbox
    ```
 
    `--pull=never` refuses to fetch the base image, so on a fresh machine first pull the digest-pinned `FROM` reference: `podman pull registry.fedoraproject.org/fedora:44@sha256:0d2a354d…`, using the full digest from the Containerfile. The build itself needs network; the gates do not.
-2. Set `DDF_COUNCIL_GATE_IMAGE=localhost/ddf-council-gate:20261026c`, or another local tag you built. On this host, `podman image inspect` gives that tag the image ID `8f4ea620d02155bfb4dd97dd43a1d2dff1147f6d3739ab0a6125ea687a5f2d4b` (measured 2026-10-26; its build log shows the crate checksum `OK` and both patches applied). It carries `ddf-cargo-mutants-noexclude` and `ddf-cargo-mutants-strict` for the [exemption oracle](#allow-list-r17); the mutation gate refuses on an image without them. Earlier images: `:20261026b` (`32976d40…`) honours a bare `#[test]` in its strict build; `:20261026a` (`d739908e…`) has no strict build; `:20261025c` (`74a31d36…`) has neither. `:20261025b` (`d26503c7…`) lacks `/opt/ddf-probe-writable`, so the planted-breach test's positive control fails on it. The first image, `:20261025` (`bb89cf38…`), lacked `git` and a C++ compiler. Council r4's tests and fuzz gates failed closed on it: the Git-backed fixtures could not run, and `libfuzzer-sys` could not compile.
-3. On Fedora Atomic (Silverblue/Kinoite), Podman is on the host and not in the default Toolbx container. Measured here: `fedora-toolbox-44` has `flatpak-spawn` but no `podman`. You have two options:
+2. Set `DDF_COUNCIL_GATE_IMAGE=localhost/ddf-council-gate:20261026c`, or another local tag you built. The image carries `ddf-cargo-mutants-noexclude` and `ddf-cargo-mutants-strict` for the [exemption oracle](#allow-list-r17); the mutation gate refuses on an image without them. The image IDs measured on the owner's machine for this tag and the earlier ones, and what each earlier image lacked, are evidence of that machine, not of yours: [EVIDENCE.md](../EVIDENCE.md#council-gate-images-measured-on-the-owners-machine).
+3. On Fedora Atomic (Silverblue/Kinoite), Podman is on the host and not in the default Toolbx container. Measured on the owner's machine: `fedora-toolbox-44` has `flatpak-spawn` but no `podman`. You have two options:
    - Run the controller on the host.
    - From a toolbox, set `DDF_COUNCIL_PODMAN="flatpak-spawn --host podman"`. The variable is split on whitespace into the runtime argv. Exit statuses propagate through it; `container exists` answers 1 for an absent container (measured).
 

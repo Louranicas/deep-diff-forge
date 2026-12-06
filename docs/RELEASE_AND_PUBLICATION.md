@@ -2,8 +2,13 @@
 
 This document defines how Deep-Diff-Forge moves from commit to public artifact.
 
-## Status of 0.11.1 and the releases before it
+## Status of 0.11.2 and the releases before it
 
+- **0.11.2** is a security release: it repairs faults of 0.11.1 that let a read of a repository, a
+  hook or a gate reach or report what lay outside what it was given
+  ([DDF-2026-013](advisories/DDF-2026-013.md)). Its changed behaviour, each change with its remedy,
+  and its known issues and stated limits are in its [release notes](release-notes/0.11.2.md). The owner's
+  release run signs tag `v0.11.2`; it is published as described below.
 - **0.11.1** closes the hole 0.11.0 stated too narrowly: a commit that a session left without
   its stop could loosen the policy for itself and for the next fresh session's own work
   ([DDF-2026-012](advisories/DDF-2026-012.md), 0.10.0 and 0.11.0). A stop judges each unit under the
@@ -81,10 +86,10 @@ This document defines how Deep-Diff-Forge moves from commit to public artifact.
 
 | Channel | Purpose | Today |
 | --- | --- | --- |
-| `main` | Current development branch. | 0.11.1 (from 0.8.4 merged on GitLab; GitHub's `main` is brought level by a pull request); up to 0.8.3 it was reached only through pull requests (branch ruleset). |
+| `main` | Current development branch. | 0.11.2 once the owner merges it (from 0.8.4 merged on GitLab; GitHub's `main` is brought level by a pull request); up to 0.8.3 it was reached only through pull requests (branch ruleset). |
 | GitHub Releases | Up to v0.8.3 the primary binary release; from 0.8.4 a mirror of the GitLab release. | `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.8.1`, `v0.8.2`, `v0.8.3` built by `release.yml`; `v0.8.4` and `v0.9.0` mirrored (2026-11-22), `v0.10.0` and `v0.11.0` mirrored from their GitLab files. |
 | GitLab | Up to 0.8.3 a mirror; from 0.8.4 the repository of record and the place of release and contribution (merge requests). | Up to 0.8.3 pushed to match GitHub; from 0.8.4 every signed tag and its release files are published here ([local release](#local-release-from-084)). |
-| crates.io | Rust library and CLI distribution. | 0.9.0, fourteen crates (2026-11-23); from 0.10.0 a step of every release, 0.10.0, 0.11.0 and 0.11.1 from their tags. |
+| crates.io | Rust library and CLI distribution. | 0.9.0, fourteen crates (2026-11-23); from 0.10.0 a step of every release, 0.10.0, 0.11.0 and 0.11.1 from their tags; 0.11.2 when the owner publishes it from its tag. |
 | cargo-binstall | Fast binary installation. | Not configured (no binstall metadata in any `Cargo.toml`). |
 | package managers | Later, after CLI stabilizes. | None. |
 
@@ -93,7 +98,7 @@ This document defines how Deep-Diff-Forge moves from commit to public artifact.
 Semantic versioning. The plan below is the original 2026-06 sequence, kept as
 written; the releases did not follow it (`v0.2.0` already held 12 crates,
 including the TUI, daemon and learning crates; the review and SDK crates came
-later; 0.11.1 is the newest release):
+later; this tree prepares 0.11.2):
 
 ```text
 0.1.0: model and CLI bootstrap
@@ -528,7 +533,7 @@ reports/releases/vX.Y.Z/
 From 0.8.4 GitLab is the repository of record, with mirrors on Gitea and Forgejo. For 0.8.4
 and 0.9.0 nothing was pushed to GitHub at their release; since 2026-11-22 GitHub is a mirror
 again: it gets each release tag and a release page with the GitLab files (as "Publish" above
-says; it holds `v0.11.0` and `v0.11.1`), and its `main` is brought level by a pull request. Up
+says; it holds `v0.11.0` and `v0.11.1`, and gets `v0.11.2` from the owner's release steps), and its `main` is brought level by a pull request. Up
 to 0.8.3, GitHub was the primary remote:
 
 ```text

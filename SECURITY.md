@@ -6,8 +6,17 @@ an exceptional one. This policy documents the maintained security boundary,
 the controls enforced by the repository, and the limits operators must account
 for.
 
-## Status of 0.11.1 and the releases before it
+## Status of 0.11.2 and the releases before it
 
+- 0.11.2 is a security release: it repairs faults of 0.11.1, and of earlier releases where they were
+  measured there, that let a read of a repository, a hook or a gate reach or report what lay outside
+  what it was given, with an advisory: [DDF-2026-013](docs/advisories/DDF-2026-013.md) (nineteen sections, each
+  with the releases it was measured in, what 0.11.2 does and what stays). The advisory is in
+  `docs/advisories/` of the release tree. The owner's release run signs and pushes tag `v0.11.2` to
+  GitLab, Gitea and Forgejo. Subsequent steps attach the Linux x86_64 release files, including the
+  signed manifest and checksums, on GitLab, mirror the release on GitHub, and publish the crates on
+  crates.io. Its changed behaviour, each change with its remedy, and its
+  known issues and stated limits are in its [release notes](docs/release-notes/0.11.2.md).
 - 0.11.1 fixes one miss of 0.11.0 and 0.10.0, with an advisory:
   [DDF-2026-012](docs/advisories/DDF-2026-012.md) (a commit that a session left without its stop could
   loosen the policy for itself and for the next fresh session's own work). A stop now judges
@@ -121,10 +130,11 @@ Fixes land on `main` first and reach users in the next tagged release.
 | Version | State | Security fixes |
 | --- | --- | --- |
 | `main` | Unreleased work after the newest tag | Land here first. |
-| `v0.11.1` (2026-11-30) | Published | While it is the newest released minor line. |
-| `v0.11.0` (2026-11-25) | Published, superseded | No. A commit left without its stop could loosen the policy for itself and for the next session's own work ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. |
-| `v0.10.0` (2026-11-23) | Published, superseded | No. `eval` and `agent doctor --gate` with the reader of their output gone ([DDF-2026-011](docs/advisories/DDF-2026-011.md)), and a source file a stray byte makes binary ([DDF-2026-006](docs/advisories/DDF-2026-006.md), the miss it declared); 0.11.0 fixes them. The next session's own work judged under a left commit's edit of the policy ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. |
-| `v0.9.0` (2026-11-18) | Published, superseded | No. A journal one fault could block ([DDF-2026-004](docs/advisories/DDF-2026-004.md)), a quoted CI privilege grant ([DDF-2026-005](docs/advisories/DDF-2026-005.md)), a source change an attribute made unreadable ([DDF-2026-006](docs/advisories/DDF-2026-006.md)), GitLab and fine-grained GitHub tokens ([DDF-2026-007](docs/advisories/DDF-2026-007.md)), a judge's leftover process ([DDF-2026-008](docs/advisories/DDF-2026-008.md)) and a findings gate with its reader gone ([DDF-2026-010](docs/advisories/DDF-2026-010.md)); 0.10.0 fixes them. |
+| `v0.11.2` (2026-12-07) | Published by the steps that follow the owner's release run, as 0.11.1 was | While it is the newest released minor line. |
+| `v0.11.1` (2026-11-30) | Published, superseded | No. Reads, hooks and gates that reached or reported what lay outside what they were given ([DDF-2026-013](docs/advisories/DDF-2026-013.md)); 0.11.2 fixes them. |
+| `v0.11.0` (2026-11-25) | Published, superseded | No. A commit left without its stop could loosen the policy for itself and for the next session's own work ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. Sections 1, 2, 7 and 17 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 fixes them. |
+| `v0.10.0` (2026-11-23) | Published, superseded | No. `eval` and `agent doctor --gate` with the reader of their output gone ([DDF-2026-011](docs/advisories/DDF-2026-011.md)), and a source file a stray byte makes binary ([DDF-2026-006](docs/advisories/DDF-2026-006.md), the miss it declared); 0.11.0 fixes them. The next session's own work judged under a left commit's edit of the policy ([DDF-2026-012](docs/advisories/DDF-2026-012.md)); 0.11.1 fixes it. Sections 1, 2, 7 and 17 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 fixes them. |
+| `v0.9.0` (2026-11-18) | Published, superseded | No. A journal one fault could block ([DDF-2026-004](docs/advisories/DDF-2026-004.md)), a quoted CI privilege grant ([DDF-2026-005](docs/advisories/DDF-2026-005.md)), a source change an attribute made unreadable ([DDF-2026-006](docs/advisories/DDF-2026-006.md)), GitLab and fine-grained GitHub tokens ([DDF-2026-007](docs/advisories/DDF-2026-007.md)), a judge's leftover process ([DDF-2026-008](docs/advisories/DDF-2026-008.md)) and a findings gate with its reader gone ([DDF-2026-010](docs/advisories/DDF-2026-010.md)); 0.10.0 fixes them. Sections 1, 2 and 7 of [DDF-2026-013](docs/advisories/DDF-2026-013.md) were measured on it too; 0.11.2 fixes them. |
 | `v0.8.4` (2026-11-17) | Published, superseded | No. A process spawn cut across two sections of one path, and the cost of one long word or run of secret prefixes ([DDF-2026-003](docs/advisories/DDF-2026-003.md)); 0.9.0 fixes them. |
 | `v0.8.3` (2026-11-11 UTC) | Published, superseded | No. G1/G2 ([DDF-2026-001](docs/advisories/DDF-2026-001.md)) and the Rust code view ([DDF-2026-002](docs/advisories/DDF-2026-002.md)); 0.8.4 fixes them. |
 | `v0.8.2` (2026-11-10) | Published, superseded | No. It can show a change on a different file, or with a different mode or type, than `git apply` writes: a name left by a bare `diff --git` line before a binary line, a new file's mode overridden by `new mode`, or content under a mode Git reads as a submodule ([GHSA-rq5r-p3g9-phff](https://github.com/Louranicas/deep-diff-forge/security/advisories/GHSA-rq5r-p3g9-phff)); 0.8.3 fixes them. |
@@ -483,7 +493,7 @@ flowchart LR
   newline); they still need a connection: a data slot, one of the two control slots (whose
   reader takes a frame of at most 4,096 bytes with its newline and classifies it by a parse
   before the scan), or beyond them the overflow thread, which answers only a stop (since 0.11.2;
-  before, they waited behind the data requests: 4.4 s measured).
+  before, they waited behind the data requests: `daemon.health` 2.8 s behind two 67 MB `diff.compute` requests on 0.11.1, a single run).
 - Request lines being read and answered are capped across connections at 160 MiB
   (`MAX_READ_BYTES`, `admission.rs`, since 2026-11-03). Before, eight connections
   could each hold an 80 MiB line, and parse it, outside the in-flight budget. With the parse
@@ -1206,7 +1216,7 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   as in 0.11.0. When the state cannot be kept, a stop
   says so every time and the advice hook once in the session for that cause where it can make
   its marker (an empty file beside the scratch directory; an advice hook that cannot have the
-  session's lock in a third of a second says nothing); the advice hook then gives no advice
+  session's lock in three tenths of a second (0.3 s) says nothing); the advice hook then gives no advice
   while it cannot record its session state. A later save of a stop that writes the session's
   state clears an earlier one's error; a new key the earlier one could not put in place stays
   pending, and the later save puts it in place before the state or fails with that cause; a
@@ -1536,9 +1546,10 @@ Two readers have no target of their own, on purpose:
   when they leave the repository, the file is read through a 32 MiB cap, and the target
   `journal_recover` runs the whole import, session reading included, on a fixed session.
 - The learning store reader (`load_receipts` in `crates/deep-diff-forge-learning/src/store.rs`):
-  it reads only receipts this program appended to its own state directory (a regular file of
-  mode 0600, refused when it is a link), not bytes from a patch or a peer; whoever can write that
-  file already runs as the user, and the reader still caps the file at 64 MiB, a record at 1 MiB
+  it reads parseable receipts from this program's owner-private state file (a regular file of
+  mode 0600, refused when it is a link); the normal writer is `learn record`, but another same-user
+  process or a hand edit can supply records. It reads no bytes from a patch or a peer; whoever can
+  write that file already runs as the user, and the reader still caps the file at 64 MiB, a record at 1 MiB
   and the count at 100,000, and refuses a corrupt line instead of skipping it.
 
 ## Residual risks and non-goals
