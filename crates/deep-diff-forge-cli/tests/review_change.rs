@@ -4013,3 +4013,43 @@ fn a_tracked_path_below_a_link_is_read_as_git_reads_it() {
         }
     }
 }
+
+/// Review of STREAM, V-M1, ruled "the refusal stays and is stated" (register KI-345: the give-back
+/// by Git's own tags is package C2.10b): a tracked regular file `m` marked assume-unchanged, and
+/// one marked skip-worktree, whose working-tree path has become a directory whose `.git` names a
+/// Git directory outside the root. Git's working-tree comparison does not examine such an entry
+/// (`git diff HEAD` and `status` are empty; 0.11.1 and the base answer an empty review); the look
+/// does, and refuses, with and without untracked files: the known difference, pinned. Runs the same
+/// on macOS and Linux.
+#[test]
+fn an_assume_unchanged_or_skip_worktree_entry_over_a_repository_is_refused_as_stated() {
+    let outside = outside_with("stream-flag-outside", "STREAM_FLAG_OUTSIDE");
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let sup = two_commits(&format!("stream-flag{flag}"));
+        std::fs::write(sup.0.join("m"), "m\n").unwrap();
+        git(&sup.0, &["add", "m"]);
+        git(&sup.0, &["commit", "-qm", "m"]);
+        git(&sup.0, &["update-index", flag, "m"]);
+        std::fs::remove_file(sup.0.join("m")).unwrap();
+        std::fs::create_dir(sup.0.join("m")).unwrap();
+        std::fs::write(
+            sup.0.join("m/.git"),
+            format!("gitdir: {}\n", outside.0.join(".git").display()),
+        )
+        .unwrap();
+        let engine = allowing(&[&sup.0]);
+        for untracked in [false, true] {
+            let refused = call(
+                &engine,
+                &json!({"repo": sup.0, "selection": "working_tree", "include_untracked": untracked}),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{flag}, untracked {untracked}: answered"));
+            assert_eq!(
+                refused.message,
+                submodule_refusal(&sup.0),
+                "{flag}, untracked {untracked}"
+            );
+        }
+    }
+}
