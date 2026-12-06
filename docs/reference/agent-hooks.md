@@ -425,12 +425,16 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR`); every name beginning with either prefix `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_`;
   `GIT_TEMPLATE_DIR`; and the variables this product removes from its own Git calls
   (`GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS`, `GIT_LITERAL_PATHSPECS`,
-  `GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE` beside the ones named). Every other variable of the
-  hook's environment reaches the judge, `GIT_CEILING_DIRECTORIES`, `GIT_REFERENCE_BACKEND` and
-  `GIT_QUARANTINE_PATH` among them (measured with a judge's own Git: the first only narrows
-  discovery, the second chooses the ref format of a repository it makes, the third makes its ref
-  updates fail; none reads elsewhere): an operator who runs the hooks from an environment an
-  agent can set trusts those variables as `PATH` is trusted. Measured on thirteen commit shapes (a text change, a rename, a mode change, a
+  `GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE` beside the ones named).
+  Every other variable is left in the judge command's environment if that command is reached. Those
+  variables also reach the hook's earlier Git calls: measured on an ordinary existing repository,
+  `GIT_REFERENCE_BACKEND=reftable` made the hook report that `HEAD` names no commit and
+  `GIT_QUARANTINE_PATH` made preparation of its scratch repository fail, so no judge started;
+  `GIT_CEILING_DIRECTORIES` reached the judge and only narrowed its Git discovery. An operator who
+  runs the hooks from an environment an agent can set trusts these variables as `PATH` is trusted.
+  When a judge starts, its own Git with `GIT_REFERENCE_BACKEND` chooses the ref format of a
+  repository it makes, and `GIT_QUARANTINE_PATH` makes its ref updates fail; neither measured member
+  read elsewhere. Measured on thirteen commit shapes (a text change, a rename, a mode change, a
   deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
   path with a space, a path that is not UTF-8, a symlink, CRLF, a 3.6 MiB file): the hook's
   patch is byte-equal to forge-warden's `scripts/make_patch.sh` for each, and forge-warden at
@@ -507,9 +511,11 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   outside every working tree the hook judges (the project's, and for a stop the tree of the
   repository its directory is in), the Git directory and the common directory: where the state
   directory lies inside one (a home directory that is the working
-  tree), a stop is UNJUDGED and `agent check` refuses, each saying "the hooks' scratch
-  directory … lies inside the project's working tree …. Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it.", and nothing is made in the
-  repository instead. An earlier session-state refusal keeps its own message. Advice warns once
+  tree), nothing is made in the repository instead. A stop or check that reaches scratch
+  allocation reports the scratch path and the remedy below. A stop refused earlier by session
+  state reports the state path instead. For example: "the hooks' scratch directory … lies inside
+  the project's working tree …. Set XDG_STATE_HOME to a writable absolute directory outside the
+  named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it." An earlier session-state refusal keeps its own message. Advice warns once
   when its own operation encounters the relevant failure. For stop automation, an UNJUDGED
   refusal has `systemMessage` alone; the normal first policy failure has `decision:"block"` and
   `reason`. Both exit 0. A process of the same user can still

@@ -1221,8 +1221,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the hook judges (the project's, and for a stop the tree of the repository its directory is in),
   the Git directory and the common directory, as it resolves, as it reads with `..` taken out and
   as the system takes `..` out, or no scratch repository is made there and the hook refuses with
-  words; nothing is made in a judged tree, the Git directory or the common directory before such a
-  refusal (`a_dot_dot_after_a_link_makes_nothing_in_the_working_tree`), and it is never made in the
+  words; nothing on the way to the scratch directory is made in a judged tree, the Git directory or
+  the common directory before such a refusal (the hooks' own `deep-diff-forge/` under the common
+  directory is made as before: `agent doctor --gate` leaves it, empty, as 0.11.1 does) (`a_dot_dot_after_a_link_makes_nothing_in_the_working_tree`), and it is never made in the
   repository instead. An existing scratch directory is used only when it is the user's alone. A
   later scratch allocation examines up to 4,096 entries in each applicable directory and attempts
   to remove eligible stale scratch, under each directory's lock, never a live one; what a build
@@ -1265,15 +1266,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     a stop from the home tree make its scratch (read from the code, not measured in these layouts).
   - The advice after a tool call: Advice warns once when its own operation encounters the relevant
     failure.
-  - `agent doctor --gate` fails its `chain` and `patch` links with the reason.
-  - `agent verify-branch` exits 7 as before, with the cause in `unverified` and no commits (on
-    ordinary input its commits carry their outcome and `unverified` is null).
-  - `agent policy-accept`: 0.11.1 accepted a bound policy with its matching digest; now it exits 3
-    with the cause on stderr and nothing on stdout, before the judge's lint.
+  - When the operation itself is refused scratch allocation:
+    - `agent doctor --gate` fails its `chain` and `patch` links with the reason.
+    - `agent verify-branch` exits 7 as before, with the cause in `unverified` and no commits (on
+      ordinary input its commits carry their outcome and `unverified` is null).
+    - `agent policy-accept`: 0.11.1 accepted a bound policy with its matching digest; now it
+      exits 3 with the cause on stderr and nothing on stdout, before the judge's lint.
   For stop automation, an UNJUDGED refusal has `systemMessage` alone; the normal first policy
-  failure has `decision:"block"` and `reason`. Both exit 0. The remedy: Set XDG_STATE_HOME to a
-  writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset,
-  move HOME outside it. A CI agent whose home directory is the workspace is the usual case. (Round
+  failure has `decision:"block"` and `reason`. Both exit 0. For scratch inside a judged tree or Git
+  directory: Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git
+  directory. If XDG_STATE_HOME is unset, move HOME outside it. If the stop could not read the
+  complete working-tree list, restore that listing before retrying. A CI agent whose home directory is the workspace is the usual case. (Round
   1 of the lane's review added the `..`, the existing scratch directory and the unread working
   trees to this list; each is a refusal where 0.11.1 answered, read from the code and held by the
   member named in the item above, not in Astra's table.)
@@ -1342,12 +1345,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `GIT_REPLACE_REF_BASE`, `GIT_PREFIX`, `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR` (Git 2.56.1's
   `local_repo_env[]`), nor `GIT_TEMPLATE_DIR` (with it a judge's own `git init` copied an outside
   template: measured, ruling 1 of the lane), nor `GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`,
-  `GIT_DIFF_OPTS` and the other variables the product removes from its own Git calls. Every other
-  variable reaches the judge, `GIT_CEILING_DIRECTORIES`, `GIT_REFERENCE_BACKEND` and
-  `GIT_QUARANTINE_PATH` among them (measured with a judge's own Git: the first narrows discovery,
-  the second chooses the ref format of a repository it makes, the third makes its ref updates
-  fail; none reads elsewhere); an operator who runs the hooks from an environment an agent can set
-  trusts those variables as `PATH` is trusted. The judge loses an operator's hardening with them
+  `GIT_DIFF_OPTS` and the other variables the product removes from its own Git calls.
+  Every other variable is left in the judge command's environment if that command is reached. Those
+  variables also reach the hook's earlier Git calls: measured on an ordinary existing repository,
+  `GIT_REFERENCE_BACKEND=reftable` made the hook report that `HEAD` names no commit and
+  `GIT_QUARANTINE_PATH` made preparation of its scratch repository fail, so no judge started;
+  `GIT_CEILING_DIRECTORIES` reached the judge and only narrowed its Git discovery. An operator who
+  runs the hooks from an environment an agent can set trusts these variables as `PATH` is trusted.
+  When a judge starts, its own Git with `GIT_REFERENCE_BACKEND` chooses the ref format of a
+  repository it makes, and `GIT_QUARANTINE_PATH` makes its ref updates fail; neither measured member
+  read elsewhere. The judge loses an operator's hardening with them
   too: replace refs come back on for a judge whose operator set `GIT_NO_REPLACE_OBJECTS=1`, and
   settings given by `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` no longer reach it; an operator
   gives such settings by the judge's own configuration. Everything else of the environment

@@ -894,7 +894,7 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
                 .all(|(top, _)| !top.as_os_str().is_empty());
         if !whole && !cwd.starts_with(&place.top) {
             return Err(format!(
-                "the working trees of the repository could not all be read (one whose records cannot be read, or more than {TREES_READ}), so whether the hooks' scratch directory {} lies in the tree this stop is in cannot be told: set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory",
+                "the working trees of the repository could not all be read (one whose records cannot be read, or more than {TREES_READ}), so whether the hooks' scratch directory {} lies in the tree this stop is in cannot be told. Make the repository's working-tree list complete and readable, then retry the stop",
                 shown(&named)
             ));
         }
@@ -929,8 +929,10 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
     // before a `..` does not exist yet, the system's reading is not known before it is made
     // (ruling 1 of the lane, the Claude reviewer's C-L1: `<o>/link/../missing/..`, the link into
     // the working tree, made `missing/` and the scratch directory in the tree before the check
-    // after the making refused): refused before anything is made. So nothing is made in a judged
-    // tree, the Git directory or the common directory before a refusal.
+    // after the making refused): refused before anything is made. So nothing on the way to the
+    // scratch directory is made in a judged tree, the Git directory or the common directory before
+    // such a refusal (the hooks' own `deep-diff-forge/` under the common directory is made as
+    // before: `agent doctor --gate` leaves it, empty, as 0.11.1 does).
     let Some(by_system) = through_links(&named) else {
         return Err(format!(
             "the hooks' scratch directory {} names a directory that does not exist yet before a `..`, so where it would be made cannot be told before it is made: set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory, without such a `..`",
@@ -4014,10 +4016,17 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 
 /// Removed from a judge's start besides [`LOCAL_REPO_ENV`] and the product's `ENV_REMOVED` (ruling
 /// 1 of lane C2.4, Vesper's V-M2): `GIT_TEMPLATE_DIR`, with which a judge's own `git init` copied
-/// an outside template (measured). Measured and kept, a judge's own Git with each
-/// (`out/r3b-judge-git-vars.txt`): `GIT_REFERENCE_BACKEND` chooses the ref format of a repository
-/// it makes and reads nothing elsewhere; `GIT_QUARANTINE_PATH` makes its ref updates fail and
-/// reads or writes nothing there; `GIT_CEILING_DIRECTORIES` only narrows discovery.
+/// an outside template (measured).
+///
+/// Every other variable is left in the judge command's environment if that command is reached.
+/// Those variables also reach the hook's earlier Git calls: measured on an ordinary existing
+/// repository, `GIT_REFERENCE_BACKEND=reftable` made the hook report that `HEAD` names no commit
+/// and `GIT_QUARANTINE_PATH` made preparation of its scratch repository fail, so no judge started;
+/// `GIT_CEILING_DIRECTORIES` reached the judge and only narrowed its Git discovery. An operator who
+/// runs the hooks from an environment an agent can set trusts these variables as `PATH` is trusted.
+/// When a judge starts, its own Git with `GIT_REFERENCE_BACKEND` chooses the ref format of a
+/// repository it makes, and `GIT_QUARANTINE_PATH` makes its ref updates fail; neither measured
+/// member read elsewhere.
 const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
 
 /// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of

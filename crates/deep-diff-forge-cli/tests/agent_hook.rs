@@ -19523,7 +19523,7 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
     assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
     assert!(
         stdout.contains("could not all be read")
-            && stdout.contains("lies in the tree this stop is in cannot be told"),
+            && stdout.contains("lies in the tree this stop is in cannot be told. Make the repository's working-tree list complete and readable, then retry the stop. Nothing was judged"),
         "{stdout}"
     );
     let made = laid.home.join(".local/state/deep-diff-forge/scratch");
