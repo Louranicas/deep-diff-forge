@@ -248,7 +248,7 @@ impl Fixture {
 /// KI-342: off Linux the controller refuses every gate with this sentence, before Podman is asked
 /// anything but `image inspect` and before any container starts (`judge_platform` in the review
 /// crate's `sandbox.rs`).
-const OFF_LINUX_REFUSAL: &str = "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on (0.11.1 ran them unmeasured)";
+const OFF_LINUX_REFUSAL: &str = "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on";
 
 thread_local! {
     /// Each gate member's mismatch with the refusal off Linux, reported whole at the end of the

@@ -527,9 +527,10 @@ container (`crates/deep-diff-forge-review/src/sandbox.rs`; design and threat
 model: [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#gate-sandbox)), and on
 Linux only: on macOS, where Podman runs in a virtual machine, the controller
 cannot measure the machine its containers run on, and every gate is refused
-before a container is started (KI-342; 0.11.1 ran gates there with no
-measurement of the sandbox; whether a gate completed there with a real Podman
-machine was never measured by us). Rootless
+before a container is started (KI-342). 0.11.1 allowed gate execution on
+macOS without verifying rootlessness or the container host’s mounts. The
+earlier macOS tests used a stand-in runtime. Gate execution on a real Podman
+machine was not established. Rootless
 is judged before every gate command, before any job slot: a controller whose
 effective uid is 0, a Podman that reports `rootless=false`, Podman id mappings
 that are missing, unparseable or do not put container id 0 on the controller's

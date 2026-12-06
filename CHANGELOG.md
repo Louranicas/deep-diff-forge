@@ -426,9 +426,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 - **The council's gates run on Linux only** (KI-342). On macOS, where Podman runs in a virtual
   machine, the controller cannot measure the machine its containers run on, and every gate is
-  refused before a container is started (0.11.1 ran gates there with no measurement of the
-  sandbox; whether a gate completed there with a real Podman machine was never measured by us).
-  The commands that start no gate are not affected.
+  refused before a container is started. 0.11.1 allowed gate execution on macOS without verifying
+  rootlessness or the container host’s mounts. The earlier macOS tests used a stand-in runtime.
+  Gate execution on a real Podman machine was not established. The commands that start no gate
+  are not affected.
 - `council gate` refuses as root, under a rootful Podman, with a relative runtime path, with a gate
   image whose declared environment holds an entry that is not `NAME=value`, with one of Podman's
   documented remote selectors (`CONTAINER_HOST` or `CONTAINER_CONNECTION` set, `--remote`, `-r`,
@@ -991,7 +992,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     from 1,024 bytes by the absolute path (a directory on the way, an untracked entry), and with
     untracked files so does an untracked directory the walk opens or whose `.git` it looks at at
     that length; Linux answers these up to 4,095 bytes, and Git can still read such an entry by its
-    shorter relative name (lane MAC2).
+    shorter relative name (lane MAC2);
+  - on macOS, a nested `.git` link or a link on the way whose text the system's `realpath(3)` names
+    otherwise than the text (another case or Unicode normalization of a stored name) is refused
+    (lane MAC2) (by reading; not measured on a Mac).
   The remedies, by cause: for a link on the way, replace the link with the directory it stands
   for, or allow a root that holds where it leads (a link that resolves inside the roots is
   answered); for a nested repository, ignore that directory or review without untracked files

@@ -414,7 +414,7 @@ pub(crate) fn variable_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 /// The refusal of every gate off Linux (KI-342), short enough for the CLI to show whole.
-pub(crate) const PLATFORM_REFUSAL: &str = "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on (0.11.1 ran them unmeasured)";
+pub(crate) const PLATFORM_REFUSAL: &str = "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on";
 /// Refuse a gate off Linux (KI-342). [`Sandbox::rootless`] reads the controller's own
 /// `/proc/self/mountinfo` and judges the probe's mounts against it; on macOS the containers run in
 /// a virtual machine's kernel, where neither means anything. A path that measures that machine
@@ -1230,7 +1230,7 @@ mod tests {
         assert_eq!(refused, PLATFORM_REFUSAL);
         assert_eq!(
             refused,
-            "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on (0.11.1 ran them unmeasured)"
+            "gate sandbox refused: the council's gates run on Linux only; on this system the controller cannot measure the machine its containers run on"
         );
         assert!(PLATFORM_REFUSAL.len() + "error: ".len() <= 200);
         assert!(!PLATFORM_REFUSAL.contains('\n'));
