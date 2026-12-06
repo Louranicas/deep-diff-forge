@@ -606,6 +606,15 @@ fn find(dir: &Path, deadline: Deadline) -> Found {
     if !dir.is_dir() {
         return Found::Gone;
     }
+    // No Git is started on a caller's `GIT_CONFIG_COUNT` set that is not well formed: its words
+    // are said as they are, without "Git could not say …" (ruling 1 of lane HOOKS-ENV, the
+    // Claude reviewer's finding 5).
+    if let GitEnvironment::Refused(words) = hooks_git_environment() {
+        return Found::Failed {
+            reason: words.clone(),
+            words: words.clone(),
+        };
+    }
     // Git's words are read below: every hooks' Git call has `LC_ALL=C` ([`Deadline::git`]).
     let options = deadline.git();
     match repository_dirs(dir, &options) {
@@ -1051,42 +1060,11 @@ fn scratch_base_at(
     {
         return Err(words);
     }
-    // (whether the parent was there before this hook: one it makes now is the user's, and its
-    // mode is the user's umask)
-    let parent_was_there = named
-        .parent()
-        .is_some_and(|parent| std::fs::symlink_metadata(parent).is_ok());
-    let base = match state_dir_at(Ok(named.clone()), true) {
-        StateDir::Own(dir) => dir,
-        StateDir::NotOwn { dir, .. } => return Err(not_own_words(&dir)),
-        StateDir::None(why) => return Err(why.kept_words()),
-    };
+    let at = opened_scratch(&named, euid)?;
     // And as it resolves once it is there (a link put on the way in the meantime).
-    if let Some(words) = inside(&resolved(&base)) {
+    if let Some(words) = inside(&resolved(&named)) {
         return Err(words);
     }
-    // The parent, then the scratch directory through it, each opened once with no link followed
-    // and checked from its handle, before anything is written into either (the `.gitignore` and
-    // the clearing of stale entries included).
-    let parent = base
-        .parent()
-        .ok_or_else(|| "the hooks' scratch directory has no parent".to_owned())?;
-    let parent = At::open(parent, false).map_err(|e| {
-        format!(
-            "the hooks' state directory {} could not be opened as a directory of its own (a symbolic link or a file stands there, or it cannot be read: {e})",
-            shown(parent)
-        )
-    })?;
-    alone_at(
-        &parent,
-        euid,
-        parent_was_there,
-        "the hooks' state directory",
-    )?;
-    let at = parent
-        .open_in(Path::new(SCRATCH_DIR))
-        .map_err(|e| format!("{} ({e})", not_own_words(&base)))?;
-    alone_at(&at, euid, true, "the hooks' scratch directory")?;
     between();
     // The scratch directory's own `.gitignore` (ruling 1 of lane C2.4, C-M1; its words name the
     // scratch since lane HOOKS-ENV): where the state directory lies in a working tree that no
@@ -1097,11 +1075,76 @@ fn scratch_base_at(
     ignore_scratch_at(&at).map_err(|e| {
         format!(
             "the hooks' scratch directory {} could not be given its .gitignore ({e}), which keeps the scratch repositories and the patches given to the judge out of a Git working tree it may lie in: make the directory writable, or set XDG_STATE_HOME to a writable absolute directory of the user's",
-            shown(&base)
+            shown(&named)
         )
     })?;
     Ok(at)
 }
+
+/// The hooks' scratch directory `base`, opened for [`scratch_base_at`]: its parent made where
+/// nothing stands at its name, opened with no link followed and checked from its handle (owned
+/// by `euid`; with its mode asked where it was there before), then the scratch directory made and
+/// opened through that handle, no link followed, and checked the same way; nothing is written
+/// into either.
+fn opened_scratch(base: &Path, euid: u32) -> Result<At, String> {
+    let parent = base
+        .parent()
+        .ok_or_else(|| "the hooks' scratch directory has no parent".to_owned())?;
+    // The parent is made (with what is missing above it) only where nothing stands at its name;
+    // whether it was there decides whether its mode is asked (one this hook makes now is the
+    // user's, made 0700 as requested).
+    let parent_was_there = std::fs::symlink_metadata(parent).is_ok();
+    if !parent_was_there {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Err(error) = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+        {
+            return Err(format!("its state directory could not be made: {error}"));
+        }
+    }
+    // The parent opened once with no link followed and checked from its handle before anything
+    // is made or written in it (ruling 1 of lane HOOKS-ENV, the Claude reviewer's finding 1:
+    // the scratch directory was made by its name, through a link at the parent, before the
+    // parent was refused); then the scratch directory made and opened through that handle and
+    // checked the same way, before anything is written into it (the `.gitignore` and the
+    // clearing of stale entries included).
+    let parent = At::open(parent, false)
+        .map_err(|e| not_own_dir_words("the hooks' state directory", parent, &e))?;
+    alone_at(
+        &parent,
+        euid,
+        parent_was_there,
+        "the hooks' state directory",
+    )?;
+    match parent.make_dir(Path::new(SCRATCH_DIR)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("its scratch directory could not be made: {e}")),
+    }
+    let at = parent
+        .open_in(Path::new(SCRATCH_DIR))
+        .map_err(|e| not_own_dir_words("the hooks' scratch directory", base, &e))?;
+    alone_at(&at, euid, true, "the hooks' scratch directory")?;
+    Ok(at)
+}
+
+/// What is said where the directory `dir` (`what`) cannot be opened as a directory of its own.
+fn not_own_dir_words(what: &str, dir: &Path, error: &std::io::Error) -> String {
+    format!(
+        "{what} {} could not be opened as a directory of its own (a symbolic link or a file stands there, or it cannot be read: {error}): {}",
+        shown(dir),
+        FRESH_STATE_REMEDY
+    )
+}
+
+/// The remedy for a hooks' directory that is a link, another account's, or not to be trusted
+/// (ruling 1 of lane HOOKS-ENV, Astra's finding 4: `chmod go-w` repairs the mode alone).
+const FRESH_STATE_REMEDY: &str = "use a fresh private absolute XDG_STATE_HOME outside the judged worktrees and Git directories, or have the owner replace the entry with a private directory owned by the hook user";
+
+/// The remedy for a real directory of the user's whose group or others can write it.
+const CHMOD_REMEDY: &str = "if this is a real directory you own and trust, remove group and other write access with `chmod go-w` on that directory; for contents you cannot trust, use a fresh private absolute XDG_STATE_HOME outside the judged worktrees and Git directories";
 
 /// Whether the open directory `at` (the hooks' state directory or their scratch directory,
 /// `what`) is the user's alone, from its handle: owned by `euid` (the effective user) and, with
@@ -1113,15 +1156,18 @@ fn alone_at(at: &At, euid: u32, mode: bool, what: &str) -> Result<(), String> {
         .dir
         .metadata()
         .map_err(|e| format!("{what} {} could not be read: {e}", shown(&at.name)))?;
-    if found.uid() != euid || (mode && found.mode() & 0o022 != 0) {
-        return Err(if what == "the hooks' scratch directory" {
-            scratch_not_alone(&at.name)
-        } else {
-            format!(
-                "{what} {} is not the user's alone (another account owns it, or its group or others can write it, so another account could put another scratch directory in it): make it the user's alone (chmod go-w) or set XDG_STATE_HOME to a writable absolute directory of the user's",
-                shown(&at.name)
-            )
-        });
+    // (another account owns it: `chmod go-w` cannot give it to the hook user)
+    if found.uid() != euid {
+        return Err(format!(
+            "{what} {} is not the user's alone (another account owns it, so it could put another scratch directory in it): {FRESH_STATE_REMEDY}",
+            shown(&at.name)
+        ));
+    }
+    if mode && found.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{what} {} is not the user's alone (its group or others can write it, so another account could put another scratch directory in it): {CHMOD_REMEDY}",
+            shown(&at.name)
+        ));
     }
     Ok(())
 }
@@ -1137,14 +1183,6 @@ fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
     let at = At::open(base, false)
         .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
     alone_at(&at, euid, true, "the hooks' scratch directory")
-}
-
-/// What is said where the hooks' scratch directory `base` exists and is not the user's alone.
-fn scratch_not_alone(base: &Path) -> String {
-    format!(
-        "the hooks' scratch directory {} is not the user's alone (another account owns it, or its group or others can write it): make it the user's alone (chmod 0700) or set XDG_STATE_HOME to a writable absolute directory of the user's",
-        shown(base)
-    )
 }
 
 /// What is said where the hooks' scratch directory `base` lies inside the project's `what` at
@@ -2097,9 +2135,9 @@ impl At {
     }
 
     /// Remove the directory `name` in it with all it holds, through it and the directories
-    /// opened under it (no link followed; at most [`TREE_DEPTH_MOST`] levels).
+    /// opened under it (no link followed; [`remove_tree_at`]).
     fn remove_tree(&self, name: &Path) -> std::io::Result<()> {
-        remove_tree_at(&self.dir, name, 0)
+        remove_tree_at(&self.dir, name)
     }
 
     /// Whether its name still names it.
@@ -2218,28 +2256,22 @@ impl At {
     }
 }
 
-/// The most levels [`At::remove_tree`] goes down (a scratch directory holds a scratch repository:
-/// a few levels).
-const TREE_DEPTH_MOST: usize = 64;
+/// One directory of a tree being removed by [`remove_tree_at`]: its handle, its name in the one
+/// above it, and the entries of it not yet removed.
+struct Level {
+    dir: std::fs::File,
+    name: std::ffi::OsString,
+    left: Vec<(std::ffi::OsString, bool)>,
+}
 
-/// Remove the directory `name` in the open directory `parent`, with all it holds: each entry
-/// through the directory opened under it, no link followed (a link is removed as a file).
-fn remove_tree_at(
-    parent: &impl std::os::fd::AsFd,
-    name: &Path,
-    depth: usize,
-) -> std::io::Result<()> {
+/// Open the directory `name` in `parent` (no link followed) and list its entries, each with
+/// whether it is a directory (a link is not).
+fn level_at(parent: &impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> std::io::Result<Level> {
     use nix::fcntl::OFlag;
-    use nix::unistd::UnlinkatFlags;
     use std::os::unix::ffi::OsStrExt as _;
-    if depth > TREE_DEPTH_MOST {
-        return Err(std::io::Error::other(
-            "the tree is deeper than the hooks remove",
-        ));
-    }
     let dir = std::fs::File::from(nix::fcntl::openat(
         parent,
-        name,
+        Path::new(name),
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         nix::sys::stat::Mode::empty(),
     )?);
@@ -2249,40 +2281,60 @@ fn remove_tree_at(
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
         nix::sys::stat::Mode::empty(),
     )?;
-    let mut entries = Vec::new();
+    let mut left = Vec::new();
     for entry in listing.iter() {
         let entry = entry?;
         let bytes = entry.file_name().to_bytes();
         if bytes == b"." || bytes == b".." {
             continue;
         }
-        entries.push((
-            std::ffi::OsStr::from_bytes(bytes).to_os_string(),
-            entry.file_type(),
-        ));
-    }
-    drop(listing);
-    for (entry, kind) in entries {
-        let entry = Path::new(&entry);
-        let is_dir = match kind {
+        let entry_name = std::ffi::OsStr::from_bytes(bytes).to_os_string();
+        let is_dir = match entry.file_type() {
             Some(kind) => kind == nix::dir::Type::Directory,
-            None => nix::sys::stat::fstatat(&dir, entry, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
-                .is_ok_and(|found| {
-                    nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
-                        .contains(nix::sys::stat::SFlag::S_IFDIR)
-                }),
+            None => nix::sys::stat::fstatat(
+                &dir,
+                Path::new(&entry_name),
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .is_ok_and(|found| {
+                nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
+                    .contains(nix::sys::stat::SFlag::S_IFDIR)
+            }),
         };
-        if is_dir {
-            remove_tree_at(&dir, entry, depth + 1)?;
-        } else {
-            nix::unistd::unlinkat(&dir, entry, UnlinkatFlags::NoRemoveDir)?;
+        left.push((entry_name, is_dir));
+    }
+    Ok(Level {
+        dir,
+        name: name.to_os_string(),
+        left,
+    })
+}
+
+/// Remove the directory `name` in the open directory `parent`, with all it holds: each entry
+/// through the directory opened above it, no link followed (a link is removed as a file), with no
+/// bound on the depth (ruling 1 of lane HOOKS-ENV, the Claude reviewer's finding 7: a bound of 64
+/// left a deeper stale entry for good). It walks down holding one handle per level it is in,
+/// iteratively, and removes each directory once it is empty.
+fn remove_tree_at(parent: &std::fs::File, name: &Path) -> std::io::Result<()> {
+    use nix::unistd::UnlinkatFlags;
+    let mut levels = vec![level_at(parent, name.as_os_str())?];
+    while let Some(top) = levels.last_mut() {
+        match top.left.pop() {
+            Some((entry, true)) => {
+                let below = level_at(&top.dir, &entry)?;
+                levels.push(below);
+            }
+            Some((entry, false)) => {
+                nix::unistd::unlinkat(&top.dir, Path::new(&entry), UnlinkatFlags::NoRemoveDir)?;
+            }
+            None => {
+                let done = levels.pop().expect("a level is there");
+                let above: &std::fs::File = levels.last().map_or(parent, |level| &level.dir);
+                nix::unistd::unlinkat(above, Path::new(&done.name), UnlinkatFlags::RemoveDir)?;
+            }
         }
     }
-    Ok(nix::unistd::unlinkat(
-        parent,
-        name,
-        UnlinkatFlags::RemoveDir,
-    )?)
+    Ok(())
 }
 
 /// The member `trees` of a state ([`State::trees`]): an object whose keys are trees as
@@ -20671,7 +20723,7 @@ mod tests {
                     .as_ref()
                     .is_err_and(|words| words.contains("the hooks' state directory")
                         && words.contains("is not the user's alone")),
-                "{case}: {:?}",
+                "{case}: a hooks' state directory another account could write was taken: {:?}",
                 refused.as_ref().map(|made| made.0.clone())
             );
             assert_eq!(
@@ -20695,6 +20747,69 @@ mod tests {
             refused.as_ref().map(|made| made.0.clone())
         );
         assert_eq!(names_in(&real.join("scratch")), ["tmp-r0123456789abcdef"]);
+    }
+
+    /// Ruling 1 of lane HOOKS-ENV (the Claude reviewer's finding 1): the parent is opened and
+    /// checked before the scratch directory is made, and the scratch directory is made through
+    /// the parent's handle: with a link at `deep-diff-forge/` to an empty directory outside, the
+    /// hook refuses with the words, and nothing is made at the link's target. Before, an empty
+    /// `scratch/` was made there by its name before the refusal.
+    #[test]
+    fn a_link_at_the_state_directory_gets_nothing_made_through_it() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-parent-link-empty");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        let parent = named.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&parent).unwrap();
+        let target = scratch.join("outside");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &parent).unwrap();
+        let refused = Scratch::made(&place, None, &named, owner, || {});
+        assert!(
+            refused.as_ref().is_err_and(|words| words
+                .contains("could not be opened as a directory of its own")),
+            "a link at the hooks' state directory was followed: {:?}",
+            refused.as_ref().map(|made| made.0.clone())
+        );
+        assert_eq!(
+            names_in(&target),
+            Vec::<String>::new(),
+            "something was made through the link at the hooks' state directory before the refusal"
+        );
+    }
+
+    /// Ruling 1 of lane HOOKS-ENV (the Claude reviewer's finding 7): a stale scratch entry of a
+    /// killed hook is removed whatever its depth (here 70 levels; a bound of 64 left it for
+    /// good), through handles, no link followed: a link deep inside it to a file outside is
+    /// removed as a link and the file stays.
+    #[test]
+    fn a_stale_scratch_entry_of_any_depth_is_removed_and_no_link_in_it_is_followed() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-deep-stale");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        let outside = scratch.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "kept\n").unwrap();
+        let stale = own.join(format!("{SCRATCH_PREFIX}00000000000000aa"));
+        let mut deep = stale.clone();
+        for _ in 0..70 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f"), "f\n").unwrap();
+        std::os::unix::fs::symlink(&outside, deep.join("link")).unwrap();
+        let made = Scratch::new_in(&own).unwrap();
+        assert!(
+            !stale.exists(),
+            "a stale scratch entry 70 levels deep was not removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("kept"))
+                .ok()
+                .as_deref(),
+            Some("kept\n"),
+            "a link inside a stale scratch entry was followed"
+        );
+        drop(made);
     }
 
     /// Lane HOOKS-ENV (register KI-366): a scratch directory's `.gitignore` that cannot be made is

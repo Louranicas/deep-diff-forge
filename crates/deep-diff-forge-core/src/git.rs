@@ -144,14 +144,18 @@ pub const HOOKS_KEPT_PREFIXES: &[&str] = &["LD_", "DYLD_"];
 /// The environment the hooks give their own Git (lane HOOKS-ENV, register KI-365), from the hook's
 /// inherited environment `vars`: the names of [`HOOKS_KEPT`] and every name beginning with one of
 /// [`HOOKS_KEPT_PREFIXES`], as inherited, and the caller's `GIT_CONFIG_COUNT` with its
-/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` when the set is well formed: the count is empty
-/// (no set) or ASCII digits, every pair below it is set, and no other name beginning
-/// `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_` is (a pair at or above the count, or a name whose
-/// number Git would never read, such as `GIT_CONFIG_KEY_01`).
+/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` when the set is well formed (ruling 1 of lane
+/// HOOKS-ENV, Astra's words): an absent or empty count means zero pairs. Otherwise use unsigned
+/// ASCII decimal digits that fit the platform count, with no sign or whitespace. Leading zeroes in
+/// the count are accepted. Use canonical indices in the variable names, starting at 0, and set
+/// exactly one key and value at every index below the count. A caller using `+1` on 0.11.2 must
+/// write `1`.
 ///
 /// # Errors
-/// A set that is not well formed: the words name the variable and what is wrong, never a value
-/// (a configuration value can hold a credential). No Git is to be started with it.
+/// A set that is not well formed, with words that name the variable and what is wrong. A refusal
+/// may report the numeric count and environment variable names. It does not echo the contents of
+/// a configuration key or its value (a value can hold a credential). No Git is to be started with
+/// it.
 pub fn hooks_environment(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Result<Vec<(OsString, OsString)>, String> {
@@ -184,7 +188,8 @@ pub fn hooks_environment(
                 .then(|| std::str::from_utf8(digits).ok()?.parse::<usize>().ok())
                 .flatten()
                 .ok_or_else(|| {
-                    "GIT_CONFIG_COUNT is not a decimal number, so the hooks start no Git with \
+                    "GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the platform \
+                     count, so the hooks start no Git with \
                      it: unset GIT_CONFIG_COUNT with its GIT_CONFIG_KEY_<n> and \
                      GIT_CONFIG_VALUE_<n>, or set them whole"
                         .to_owned()
@@ -213,7 +218,8 @@ pub fn hooks_environment(
             let shown = crate::display_safe(&lossy);
             return Err(match &count {
                 None => format!(
-                    "{shown} is set and GIT_CONFIG_COUNT is not, so the hooks start no Git with \
+                    "{shown} is set and GIT_CONFIG_COUNT is absent or empty, so the hooks start no \
+                     Git with \
                      it: unset {shown}, or set GIT_CONFIG_COUNT with every pair below it"
                 ),
                 Some((count, _)) => format!(
@@ -374,21 +380,37 @@ mod tests {
                 vec![("GIT_CONFIG_COUNT", "1")],
                 "GIT_CONFIG_KEY_0 is not set",
             ),
-            (vec![("GIT_CONFIG_COUNT", "x")], "not a decimal number"),
-            (vec![("GIT_CONFIG_COUNT", " 1")], "not a decimal number"),
-            (vec![("GIT_CONFIG_COUNT", "+1")], "not a decimal number"),
-            (vec![("GIT_CONFIG_COUNT", "-1")], "not a decimal number"),
+            (
+                vec![("GIT_CONFIG_COUNT", "x")],
+                "must contain unsigned decimal digits and fit the platform count",
+            ),
+            (
+                vec![("GIT_CONFIG_COUNT", " 1")],
+                "must contain unsigned decimal digits and fit the platform count",
+            ),
+            (
+                vec![("GIT_CONFIG_COUNT", "+1")],
+                "must contain unsigned decimal digits and fit the platform count",
+            ),
+            (
+                vec![("GIT_CONFIG_COUNT", "-1")],
+                "must contain unsigned decimal digits and fit the platform count",
+            ),
             (
                 vec![("GIT_CONFIG_COUNT", "99999999999999999999999")],
-                "not a decimal number",
+                "must contain unsigned decimal digits and fit the platform count",
             ),
             (
                 vec![("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "a.b")],
                 "GIT_CONFIG_VALUE_0 is not set",
             ),
             (
+                vec![("GIT_CONFIG_COUNT", ""), pair[0], pair[1]],
+                "GIT_CONFIG_KEY_0 is set and GIT_CONFIG_COUNT is absent or empty",
+            ),
+            (
                 vec![pair[0], pair[1]],
-                "GIT_CONFIG_KEY_0 is set and GIT_CONFIG_COUNT is not",
+                "GIT_CONFIG_KEY_0 is set and GIT_CONFIG_COUNT is absent or empty",
             ),
             (
                 vec![

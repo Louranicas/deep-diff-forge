@@ -466,7 +466,7 @@ fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
         ),
         (
             vec![("GIT_CONFIG_COUNT", "one")],
-            "GIT_CONFIG_COUNT is not a decimal number",
+            "GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the platform count",
         ),
         (
             vec![
@@ -481,8 +481,10 @@ fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
         let (said, patch) = p.check(&set);
         let calls = p.calls();
         assert!(
-            said.contains(words) && !said.contains("secret-value"),
-            "{set:?}: the hook did not refuse by name: {said}"
+            said.contains(words)
+                && !said.contains("secret-value")
+                && !said.contains("Git could not say which repository"),
+            "{set:?}: the hook did not refuse by name, or named a Git it did not start: {said}"
         );
         assert!(
             patch.is_empty() && calls.is_empty(),
@@ -581,9 +583,9 @@ fn every_entry_point_starts_its_git_from_the_named_environment() {
         ),
     ];
     for (what, entry) in &entries {
-        let c = Probe::new("entries-control");
+        let c = Probe::new("entries-ctl");
         let control = comparable(&entry(&c, &[]), &c);
-        let p = Probe::new("entries");
+        let p = Probe::new("entries-hst");
         let set = p.hostile();
         let extra: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let got = comparable(&entry(&p, &extra), &p);
