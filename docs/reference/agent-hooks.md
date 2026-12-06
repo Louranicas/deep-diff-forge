@@ -434,16 +434,19 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_CEILING_DIRECTORIES` (replaced on the calls made for a found
   project, as below), `TMPDIR`, `GIT_EXEC_PATH`, every name beginning `LD_` or `DYLD_`, and the caller's
   `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` when that set is well
-  formed; then what the product sets, `LC_ALL=C` on every call among it. A set that is not well formed
-  (the count not a decimal number, a pair below it not set, or another name beginning `GIT_CONFIG_KEY_`
-  or `GIT_CONFIG_VALUE_` set) is refused: the hook starts no Git and says which variable and what is
-  wrong, never a value. Measured with `agent check` on an ordinary repository
+  formed; then what the product sets, `LC_ALL=C` on every call among it. A set that is not well formed is refused: the hook starts no Git and
+  says which variable and what is wrong. An absent or empty count means zero pairs. Otherwise use
+  unsigned ASCII decimal digits that fit the platform count, with no sign or whitespace. Leading
+  zeroes in the count are accepted. Use canonical indices in the variable names, starting at 0, and
+  set exactly one key and value at every index below the count. A caller using `+1` on 0.11.2 must
+  write `1`. A refusal may report the numeric count and environment variable names. It does not
+  echo the contents of a configuration key or its value. Measured with `agent check` on an ordinary repository
   (`each_measured_form_alone_leaves_the_judge_its_patch`,
   `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
   `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed
   `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`, or
   every `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep, set at once, the judge received the patch it
-  receives without them, and `GIT_TRACE` and `GIT_TRACE2_EVENT` wrote no trace; in 0.11.2 the first
+  receives without them, and `GIT_TRACE` and `GIT_TRACE2_EVENT` wrote no trace (a `trace2.eventTarget` in the user's own Git configuration still writes one); in 0.11.2 the first
   three stopped the hook before its judge and the trace variables made its Git write its arguments and
   the paths of its scratch repositories into the file they named. An operator who runs the hooks from an
   environment an agent can set trusts the kept names as `PATH` is trusted. Measured on thirteen
@@ -535,14 +538,18 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   store through its alternates file. Since lane HOOKS-ENV (register KI-366) the scratch directory
   and its parent `deep-diff-forge/` are each opened once, no link followed at either name, and
   checked from that handle: owned by the user, and writable by neither its group nor others (the
-  parent where the hook did not just make it; the hooks make it with mode 0700, not by the umask); the scratch directory's `.gitignore`, the clearing
+  parent where the hook did not just make it), the parent before the scratch directory is made, and
+  the scratch directory made through the parent's handle. The hooks request 0700 when creating
+  missing directories. An ordinary shared-group umask such as 002 therefore creates a private 0700
+  parent. A umask that removes owner permissions can leave the directory unusable. The scratch
+  directory's `.gitignore`, the clearing
   of stale entries and the making of the hook's own directory are done through the scratch
   directory's handle, and where its name no longer names that directory once the hook's own is
   made, the hook removes what it made and refuses ("… was replaced while it was being made
   ready"). A `.gitignore` that cannot be made there is said: the hook refuses ("… could not be
   given its .gitignore"); its words name the scratch directory. The hook's own directory is then
-  used by its path (Git is given paths): a later replacement by a process of the same user is not
-  looked for. Stated: the listing of
+  used by its path (Git is given paths): a later replacement by a process of the same user, or of
+  an account that can write a directory above `deep-diff-forge/`, is not looked for. Stated: the listing of
   intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
   the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have
   Git refresh the timestamp cache in the
