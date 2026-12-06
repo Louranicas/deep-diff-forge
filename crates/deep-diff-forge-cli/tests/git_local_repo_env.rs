@@ -361,3 +361,153 @@ fn git_attr_source_never_reaches_the_hooks_git() {
         "GIT_ATTR_SOURCE reached the hooks' Git: the judge did not receive the normal patch: {said}"
     );
 }
+
+/// Write the program `body` at `path` through a child process (ETXTBSY).
+fn program(path: &Path, body: &str) {
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+            path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+impl Probe {
+    /// The policy committed (so `agent check` reads one at the base) and a change of the working
+    /// tree after it: the reads of this file's later members.
+    fn with_policy(name: &str) -> Self {
+        let p = Self::new(name);
+        std::fs::write(p.root.join("warden.toml"), "# policy\n").unwrap();
+        git(&p.root, &["add", "warden.toml"]);
+        git(&p.root, &["commit", "-q", "-m", "policy"]);
+        std::fs::write(p.root.join("h.txt"), "h\n").unwrap();
+        p
+    }
+
+    /// `agent check` with a stand-in judge that keeps the patch it is given, `extra` in the
+    /// hook's environment: the patch (empty when no judge ran) and what the check said.
+    fn check_patch(&self, extra: &[(&str, &str)]) -> (String, String) {
+        let judge = self.home.join("judge");
+        let copy = self.home.join("patch-copy");
+        if !judge.exists() {
+            program(
+                &judge,
+                &format!(
+                    "#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --patch ]; then cat \"$2\" >> '{}'; fi; shift; done\nexit 3\n",
+                    copy.display()
+                ),
+            );
+        }
+        let _ = std::fs::remove_file(&copy);
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .current_dir(&self.root)
+            .envs(ISOLATE)
+            .env("HOME", &self.home)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .envs(extra.iter().copied())
+            .args(["agent", "check", "--judge", judge.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            std::fs::read_to_string(&copy).unwrap_or_default(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    /// The command line's three Git selections, each as its acquisition document, with `extra`
+    /// in the environment: the exit code and the document of each.
+    fn cli_selections(&self, extra: &[(&str, &str)]) -> Vec<(Option<i32>, String)> {
+        let repo = self.root.to_str().unwrap();
+        [
+            vec!["--git-working-tree"],
+            vec!["--git-staged"],
+            vec!["--git-range", "HEAD~1..HEAD"],
+        ]
+        .iter()
+        .map(|selection| {
+            let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+                .envs(ISOLATE)
+                .env("HOME", &self.home)
+                .envs(extra.iter().copied())
+                .args(selection)
+                .args(["--repo", repo, "--acquisition-json"])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        })
+        .collect()
+    }
+}
+
+/// Lane ENV-2 of 0.11.2 (register KI-372): Git reads `GIT_CONFIG` only in `git config`, where it
+/// names the one file that command reads. With it inherited, the product's listing of the filters
+/// the repository's configuration defines read that file, so a filter of the repository's own
+/// `.git/config` was not switched off and ran (measured on the base and on 0.11.1: a canary filter
+/// over `--git-working-tree`, `review_change` and the hooks). It is removed from every Git call
+/// now. Three forms of the variable (an empty file, another repository's configuration, a file
+/// that defines a filter of the same name): the canary runs on no read, and every answer (the
+/// three selections over `mcp` and on the command line, the patch `agent check` gives its judge)
+/// is the control's.
+#[test]
+fn git_config_never_hides_a_filter_the_repository_defines() {
+    let p = Probe::with_policy("git-config");
+    let ran = p.outside.join("canary.ran");
+    let canary = p.outside.join("canary");
+    program(
+        &canary,
+        &format!("#!/bin/sh\necho ran >> '{}'\nexec cat\n", ran.display()),
+    );
+    std::fs::write(p.root.join(".git/info/attributes"), "*.txt filter=evil\n").unwrap();
+    git(
+        &p.root,
+        &["config", "filter.evil.clean", canary.to_str().unwrap()],
+    );
+    let empty = p.outside.join("empty");
+    std::fs::write(&empty, "").unwrap();
+    let other = p.outside.join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    let same = p.outside.join("same-name");
+    std::fs::write(&same, "[filter \"evil\"]\n\tclean = cat\n").unwrap();
+    let read = |extra: &[(&str, &str)]| {
+        (
+            p.answers(extra),
+            p.cli_selections(extra),
+            p.check_patch(extra).0,
+        )
+    };
+    let control = read(&[]);
+    assert!(
+        !ran.exists(),
+        "(control) the repository's filter ran without GIT_CONFIG"
+    );
+    assert!(
+        control.2.contains("h.txt") && control.1.iter().all(|(code, _)| *code == Some(0)),
+        "(control) {control:?}"
+    );
+    for form in [&empty, &other.join(".git/config"), &same] {
+        let got = read(&[("GIT_CONFIG", form.to_str().unwrap())]);
+        assert!(
+            !ran.exists(),
+            "GIT_CONFIG={} hid the repository's filter from the product's listing: it ran",
+            form.display()
+        );
+        assert_eq!(
+            got,
+            control,
+            "GIT_CONFIG={} changed an answer",
+            form.display()
+        );
+    }
+}

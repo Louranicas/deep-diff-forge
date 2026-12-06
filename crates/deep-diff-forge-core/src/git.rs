@@ -50,7 +50,12 @@ pub const ARGS: &[&str] = &[
 /// which stay (measured harmless). And `GIT_ATTR_SOURCE` (ruling 1 of the lane, Vesper's V-M1:
 /// measured with the value `HEAD`, the hooks' staging in their scratch repository, which has no
 /// `HEAD`, failed with `git add` exiting 128 and no judge ran; a resolvable commit had changed
-/// nothing in round 1's measurement).
+/// nothing in round 1's measurement). And `GIT_CONFIG` (lane ENV-2 of 0.11.2, register KI-372): Git
+/// reads it only in `git config`, where it names the one file that command reads, so the product's
+/// listing of the filters a repository's configuration defines read that file and not the
+/// repository's `.git/config`, while every other Git call read the repository's: a filter the
+/// repository defines was not switched off and ran (measured on the base and on 0.11.1, a canary
+/// filter over `--git-working-tree` and in the hooks).
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -68,6 +73,7 @@ pub const ENV_REMOVED: &[&str] = &[
     "GIT_LITERAL_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
     "GIT_ATTR_SOURCE",
+    "GIT_CONFIG",
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
@@ -111,6 +117,7 @@ mod tests {
             "GIT_LITERAL_PATHSPECS",
             "GIT_ICASE_PATHSPECS",
             "GIT_ATTR_SOURCE",
+            "GIT_CONFIG",
         ] {
             assert!(ENV_REMOVED.contains(&name), "{name}");
         }
