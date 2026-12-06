@@ -194,7 +194,7 @@ refuses each whole.
 **Prebuilt binaries.** From 0.8.4 a release ships one binary, for Linux x86_64, built and
 tested on the owner's machine; Linux arm64 and macOS are not built for this release, and v0.8.3
 is the last release with binaries for them ([supported platforms](#supported-platforms)).
-GitLab is the place of release: **0.11.2** (the signed tag `v0.11.2`, 2026-12-07), **0.11.1** (`v0.11.1`, 2026-11-30), **0.11.0**
+GitLab is the place of release: **0.11.2** (the signed tag `v0.11.2`, 2026-12-07, which the owner's release run publishes there as 0.11.1 was), **0.11.1** (`v0.11.1`, 2026-11-30), **0.11.0**
 (`v0.11.0`, 2026-11-25), **0.10.0** (`v0.10.0`, 2026-11-23), **0.9.0** (`v0.9.0`, 2026-11-18) and **0.8.4** (`v0.8.4`, 2026-11-17) are on its [releases page](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases)
 with the archive and its `.sha256`, the SBOM, the build receipt, `SHA256SUMS` and the owner's
 signature of it, `SHA256SUMS.sig`, and from 0.11.0 `RELEASE-MANIFEST.json` with the owner's
@@ -214,7 +214,7 @@ its signature, and a rebuild that must give the same binary. The clone needs a r
 `scripts/ci_local.sh` pins (1.99.1) and one `cargo fetch --locked`; the rebuild matches only at the
 build's `CARGO_HOME` path ([local release](docs/RELEASE_AND_PUBLICATION.md#local-release-from-084), "Verify").
 
-**From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0, 0.11.1 and 0.11.2 from their tags): `cargo install deep-diff-forge-cli --locked`
+**From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags; 0.11.2 when the owner publishes it from its tag): `cargo install deep-diff-forge-cli --locked`
 builds the same CLI from the fourteen published crates.
 
 **From source** (`main` on GitLab, mirrored to GitHub: everything in this README). This needs
@@ -351,7 +351,7 @@ moved from this page. The release archive ships this README alone: read them in 
 
 ## Project status
 
-- **Released:** 0.11.2 (2026-12-07), a signed tag on GitLab, Gitea and Forgejo, with release
+- **Released:** 0.11.2 (2026-12-07), a signed tag that the owner's release run publishes on GitLab, Gitea and Forgejo, with release
   pages on GitLab and, mirrored, on GitHub, and its crates on crates.io (0.9.0's since
   2026-11-23); from 0.8.4 a release is built only for `x86_64-unknown-linux-gnu`
   ([supported platforms](#supported-platforms)). With forge-warden as the judge, upgrade in the

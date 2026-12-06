@@ -26,7 +26,7 @@ Release and publication:
 - **0.11.2 is released** (the signed tag `v0.11.2`, 2026-12-07): a security release, the fixes of
   [DDF-2026-013](advisories/DDF-2026-013.md) (repository reads, the hooks' scratch and environment,
   roots held by the server, `--fail-on` and unread files, the council's sandbox). In its
-  [release notes](release-notes/0.11.2.md), published as 0.11.1 was.
+  [release notes](release-notes/0.11.2.md); to be published by the owner's release run, as 0.11.1 was.
 - **0.11.1 is released** (the signed tag `v0.11.1`, 2026-11-30): two policies a stop and
   `agent policy-accept`, the fix of [DDF-2026-012](advisories/DDF-2026-012.md); the session's lock wherever
   its state is kept; the state directory that ignores itself; messages under long paths; the
