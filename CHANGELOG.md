@@ -70,6 +70,9 @@ GitHub and the crates on crates.io from the tag.
 - **A new `--socket` parent is secured through a handle.**
 - **With `--log-format json` a panic is one JSON log line**
 - **Security (lane DS: the daemon's memory bounds)**: 3 more items, in the notes
+- **A filter the repository's own configuration defines no longer runs when `GIT_CONFIG` is inherited**
+- **An inherited `GIT_REFERENCE_BACKEND` or `GIT_QUARANTINE_PATH` no longer changes an answer**
+- **Reports differently (lane ENV-2)**: an operator's own setting of one of the three variables no longer applies to the product's reads
 
 ### The agent hooks and `agent check`
 
