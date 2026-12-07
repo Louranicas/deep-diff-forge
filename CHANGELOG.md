@@ -30,6 +30,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   1.26 s on a quiet desktop and 4.94 s instead of more than 8 s beside 64 busy loops. A backtrace
   still names the file and line of every frame; a debugger no longer shows variables or types
   (`CONTRIBUTING.md`). Release builds are unchanged.
+- **Two sentences corrected** (register KI-388). The agent hooks reference said a step of a hook
+  "gets the time that is left, never a limit of its own on top"; two steps have a shorter limit
+  of their own inside that time (one run of the judge, 30 s; the seal of the rankers, 8 s), and it
+  now says so with what a stop says when the seal's limit is met. A comment said a debug build is
+  "under a hundred" MB; it was 132,034,456 bytes. `SECURITY.md` states the seal's bound for a
+  debug build of this binary with the measured figures.
 
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 

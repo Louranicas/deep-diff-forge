@@ -10689,8 +10689,10 @@ fn now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
-/// The largest ranker that is hashed. A release build of this binary is a few megabytes and a
-/// debug build under a hundred; forge-warden itself refuses an executable over 512 MiB.
+/// The largest ranker that is hashed. A release build of this binary is about 10 MB (10,552,784
+/// bytes at `3ee44398`); a debug build was 132,034,456 bytes with the whole debug information
+/// and is 58,366,120 with line tables only (measured 2026-12-07, lane HOOKS of 0.11.3, register
+/// KI-388); forge-warden itself refuses an executable over 512 MiB.
 const RANKER_BYTES_CAP: u64 = 256 * 1024 * 1024;
 /// How long listing and hashing rankers may take in one hook, all candidates together: the
 /// helper that does it is killed when this has passed. It counts against the hook's one

@@ -1456,10 +1456,19 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
 - **A ranker is hashed under bounds.** To seal a verdict to the ranker it gave, the hook
   hashes each candidate in pieces: a regular file of at most 256 MiB. Listing the ranker
   directory and hashing are done by a helper the hook starts as a child (`agent hook
-  seal-rankers`, not an event of a client) and kills when 8 seconds have passed, since a
-  stalled file system can hold one read for as long as it likes. A candidate that is larger
-  or not a regular file is not offered and is named with its reason; a helper that does not
-  come back makes the stop UNJUDGED. A read the kernel will not interrupt even for a kill
+  seal-rankers`, not an event of a client) and kills when 8 seconds have passed (or the time
+  the hook has left, when that is less), since a stalled file system can hold one read for as
+  long as it likes. The helper stops hashing half a second before that, at a moment the hook
+  gives it on the machine's monotonic clock, so that it can name a candidate it had no time for
+  (from 0.11.3: before, it kept its own 8 s from its own start and a slow candidate could lose
+  the whole list, register KI-387). A candidate that is larger, not a regular file or not hashed
+  in that time is not offered and is named with its reason; a helper that does not come back
+  makes the stop UNJUDGED. The bound is met by this binary itself when it is a debug build under
+  load: the tests' debug binary was 132,034,456 bytes and took 1.26 s to hash on a quiet desktop,
+  and beside 64 busy loops on 16 CPUs it took more than 8 s and the stop was UNJUDGED (0.11.2's
+  tests, measured 2026-12-07); since 0.11.3 debug builds carry line tables only (58,366,120
+  bytes, 0.58 s quiet, 4.94 s beside the same load). A release build took 0.08 s quiet and 0.47 s
+  beside that load. A read the kernel will not interrupt even for a kill
   (a hard-mounted network file system that has gone away) is beyond this bound. A code
   without that, a code that is not a verdict, a missing judge or policy, or a ranker the
   policy does not admit is UNJUDGED: never a pass, and never a block. The seals bind an

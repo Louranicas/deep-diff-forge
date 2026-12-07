@@ -1119,8 +1119,13 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   once in a session, not after every tool call.
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
-  advice has 4 of 5 and a start 8 of 10. A step gets the time that is left, never a limit of
-  its own on top. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
+  advice has 4 of 5 and a start 8 of 10. A step gets the time that is left and never more. Two
+  steps also have a shorter limit of their own inside it: one run of the judge has at most 30
+  seconds, and the helper that lists and hashes the rankers at most 8 seconds (it stops hashing
+  half a second before that, so that it can still name a ranker it had no time for). A ranker not
+  hashed in that time is not offered to the judge; a stop whose rankers could not be listed and
+  hashed in it is UNJUDGED ("the rankers could not be listed and hashed in the time a hook has
+  (…)"). The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
   live stop's scratch.)
