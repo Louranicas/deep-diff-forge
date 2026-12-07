@@ -2822,7 +2822,7 @@ fn work_and_policy_the_session_committed_are_judged_from_where_it_began() {
     let (script, log, _) = failing_judge(&scratch);
     let base = git(&root, &["rev-parse", "HEAD"]);
     let since = format!(
-        "changes since this session began (commit {}; this includes commits pulled or made by others in that time)",
+        "changes since commit {}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)",
         &base[..7]
     );
 
@@ -2943,7 +2943,7 @@ fn a_base_the_branch_left_is_still_judged_and_one_that_is_gone_is_unjudged() {
     let reason = blocked(&decision);
     assert!(
         reason.contains(&format!(
-            "changes since this session began (commit {}; this includes commits pulled or made by others in that time); the branch has moved and no longer contains that commit",
+            "changes since commit {}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time); the branch has moved and no longer contains that commit",
             &second[..7]
         )),
         "{reason}"
@@ -4738,7 +4738,7 @@ fn a_failure_blocks_once_in_a_session_also_over_later_turns() {
         assert!(!reason.contains(unfit), "{unfit}: {reason}");
     }
     assert!(
-        reason.contains("this includes commits pulled or made by others in that time")
+        reason.contains("and commits pulled or made by others in that time")
             && reason.contains("what they name in work it did not make is for a person"),
         "{reason}"
     );
@@ -4766,7 +4766,7 @@ fn a_failure_blocks_once_in_a_session_also_over_later_turns() {
     std::fs::write(root.join("new.rs"), "#[allow(unused)]\nfn n() {}\n").unwrap();
     let advice = hook("post-tool", &[], &input("PostToolUse", &root, "s", false)).1;
     assert!(
-        advice.contains("new findings in the changes since this session began")
+        advice.contains("new findings in the changes since commit ")
             && !advice.contains("your changes"),
         "{advice}"
     );
@@ -16899,6 +16899,77 @@ fn a_hold_for_unverified_claims_is_said_at_every_stop_and_never_passes() {
             said.contains("HOLD") && said.contains("claims_unverified"),
             "{said}"
         );
+    }
+}
+
+// Lane CLI of 0.11.3: messages that said something untrue (registers KI-391, KI-377, KI-362).
+// Its members stand together here.
+
+/// A stand-in judge that answers `check --help` and otherwise prints `bytes` blanks on its
+/// standard output and exits 0, written as [`write_program`] writes one.
+fn blank_judge(path: &Path, bytes: u64) {
+    write_program(
+        path,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nhead -c {bytes} /dev/zero | tr '\\000' ' '\nexit 0\n"
+        ),
+    );
+}
+
+/// Register KI-391: a judge stopped because its standard output passed the 4 MiB one run may
+/// write was said to have been stopped by time ("this run had 30.0 seconds, the most one run of
+/// the judge has") after about a second, and a judge that could not be started was said to have
+/// been stopped too. Each says its own cause now; the unit is UNJUDGED and never blocks, and the
+/// ledger's class is `time.judge_stopped`, as before. The control: exactly 4 MiB is read (and is
+/// no verdict). A run stopped by its time keeps its words (`…the most one run of the judge has`,
+/// held by the members of the time a run had).
+#[test]
+fn a_judge_stopped_by_its_output_limit_or_never_started_says_its_cause() {
+    let scratch = Scratch::new("cli-judge-cause");
+    let root = repository(&scratch);
+    std::fs::write(root.join("a.rs"), "fn a() { let x = 1; }\nfn b() {}\n").unwrap();
+    let (at_limit, over, unstarted) = (
+        scratch.join("judge-at-limit"),
+        scratch.join("judge-over"),
+        scratch.join("judge-unstarted"),
+    );
+    blank_judge(&at_limit, 4_194_304);
+    blank_judge(&over, 4_194_305);
+    write_program(&unstarted, "#!/nonexistent/interpreter\nexit 0\n");
+    for (session, judge, opening, cause) in [
+        (
+            "at-limit",
+            &at_limit,
+            "the judge exited 0 (pass) but that is not a verdict: ",
+            "",
+        ),
+        (
+            "over",
+            &over,
+            "the judge was stopped before it gave a verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard output)",
+            "time.judge_stopped",
+        ),
+        (
+            "unstarted",
+            &unstarted,
+            "the judge could not be started (",
+            "time.judge_stopped",
+        ),
+    ] {
+        let decision = stop_from(&root, session, judge);
+        let said = allowed(&decision);
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED.")
+                && said.contains(&format!("not judged: {opening}"))
+                && !said.contains("this run had"),
+            "{session}: {said}"
+        );
+        let stops = stops_of(&root, session);
+        assert_eq!(stops.len(), 1, "{session}: {stops:?}");
+        assert_eq!(stops[0]["outcome"], "unjudged", "{session}");
+        if !cause.is_empty() {
+            assert_eq!(stops[0]["class"], cause, "{session}");
+        }
     }
 }
 

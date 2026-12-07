@@ -493,7 +493,7 @@ pub(crate) fn class_of_words(words: &str) -> ReasonClass {
             ReasonClass::PlaceGitFailed
         }
     };
-    let opening: [(&str, ReasonClass); 14] = [
+    let opening: [(&str, ReasonClass); 16] = [
         (
             "the judge refused the policy, the ranking or the ranker (exit 4)",
             ReasonClass::ChainJudgeRefused,
@@ -504,6 +504,16 @@ pub(crate) fn class_of_words(words: &str) -> ReasonClass {
         ),
         (
             "the judge was stopped before it gave a verdict",
+            ReasonClass::TimeJudgeStopped,
+        ),
+        // (a run that gave no exit code for another cause than its time, KI-391: the class a
+        // stop records for it)
+        (
+            "the judge could not be started",
+            ReasonClass::TimeJudgeStopped,
+        ),
+        (
+            "the judge's output could not be read",
             ReasonClass::TimeJudgeStopped,
         ),
         (

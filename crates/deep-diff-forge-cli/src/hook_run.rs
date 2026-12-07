@@ -48,7 +48,7 @@ use crate::hook::{
     self, Event, Finding, Holds, Input, Judged, StartBase, StopDecision, TreeJudged,
 };
 use deep_diff_forge_core::PatchLineKind;
-use deep_diff_forge_core::process::{Limits, run_bounded};
+use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
 use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, GitEnvironment, HeadState, InputGuards,
     JudgePatchError, Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
@@ -4506,8 +4506,68 @@ fn judge_words(stderr: &[u8]) -> Option<String> {
 }
 
 /// What one run of the judge gave: its exit code, its verdict document, what it said on its
-/// error stream, and the SHA-256 of the document.
-type Run = (Option<i32>, Option<Value>, Option<String>, Option<String>);
+/// error stream, the SHA-256 of the document, and, for a run that gave no exit code, why
+/// ([`Halt`]).
+type Run = (
+    Option<i32>,
+    Option<Value>,
+    Option<String>,
+    Option<String>,
+    Option<Halt>,
+);
+
+/// The words every run of the judge that gave no exit code had: the reason of
+/// [`ReasonClass::TimeJudgeStopped`].
+const JUDGE_STOPPED: &str = "the judge was stopped before it gave a verdict";
+
+/// Why a run of the judge gave no exit code: each way `run_bounded` ends a run without one
+/// (register KI-391: a judge stopped at its output limit was said to have been stopped by time,
+/// "this run had 30.0 seconds", after about a second). Each has its own words ([`Halt::words`]);
+/// the unit is UNJUDGED in every case, and its class stays [`ReasonClass::TimeJudgeStopped`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Halt {
+    /// It ran past the time it had (or exited in time while a process outside its group still
+    /// held its output at the deadline): the words of the time it had are the caller's.
+    Time,
+    /// It wrote more than this many bytes on its standard output.
+    Output(u64),
+    /// It could not be started: the system's words.
+    Start(String),
+    /// Waiting for it or reading its output failed: the system's words.
+    Read(String),
+}
+
+impl Halt {
+    fn of(stopped: &Stopped) -> Self {
+        match stopped {
+            Stopped::TimedOut { .. } => Self::Time,
+            Stopped::OutputLimit { limit_bytes } => Self::Output(*limit_bytes),
+            Stopped::Spawn(e) => Self::Start(e.to_string()),
+            Stopped::Io(e) => Self::Read(e.to_string()),
+        }
+    }
+
+    /// `reason` (a unit's words that begin with [`JUDGE_STOPPED`]) with the cause in place of
+    /// those words, or `None` for [`Halt::Time`], whose words say the time the run had.
+    fn words(&self, reason: &str) -> Option<String> {
+        let rest = reason.strip_prefix(JUDGE_STOPPED)?;
+        let opening = match self {
+            Self::Time => return None,
+            Self::Output(limit) => format!(
+                "{JUDGE_STOPPED} (it wrote more than the {limit} bytes one run of the judge may write on its standard output)"
+            ),
+            Self::Start(why) => format!(
+                "the judge could not be started ({})",
+                deep_diff_forge_core::display_safe(why)
+            ),
+            Self::Read(why) => format!(
+                "the judge's output could not be read ({})",
+                deep_diff_forge_core::display_safe(why)
+            ),
+        };
+        Some(format!("{opening}{rest}"))
+    }
+}
 
 /// Run the judge once: its exit code, its verdict document and what it said on its error
 /// stream, when it gave any of them. It gets the time the hook has left, at most
@@ -4567,9 +4627,16 @@ fn run_judge(
                 verdict,
                 judge_words(&done.stderr),
                 digest,
+                None,
             )
         }
-        Err(stopped) => (None, None, Some(stopped.to_string()), None),
+        Err(stopped) => (
+            None,
+            None,
+            Some(stopped.to_string()),
+            None,
+            Some(Halt::of(&stopped)),
+        ),
     }
 }
 
@@ -4832,7 +4899,7 @@ impl<'a> Bench<'a> {
                 break;
             };
             ran = true;
-            let ((code, verdict, said, digest), refused) =
+            let ((code, verdict, said, digest, halt), refused) =
                 self.run_bound(&patch_file, ranker, bound, time, (after, part));
             *self.sealed.borrow_mut() = Some(crate::ledger::Seals {
                 policy: self.policy_sha256.clone(),
@@ -4850,8 +4917,13 @@ impl<'a> Bench<'a> {
             // A run that was stopped says what time it had, and why it was no more: "the
             // judge was stopped" did not name the cause (eighth independent review of the
             // hooks, HR8-L-2). Either the stop had little left, or the run had its part of
-            // what was left and the rest is kept for what is judged after it.
-            if code.is_none()
+            // what was left and the rest is kept for what is judged after it. A run stopped by
+            // another bound, or never started, says that instead (KI-391).
+            if let (Some(halt), Judged::Unjudged { reason, .. }) = (&halt, &mut last)
+                && let Some(words) = halt.words(reason)
+            {
+                *reason = words;
+            } else if code.is_none()
                 && let Judged::Unjudged { reason, .. } = &mut last
             {
                 let had = time.min(JUDGE_TIME).as_secs_f32();
@@ -14456,7 +14528,7 @@ fn probe(
             patch: &patch_sha256,
             ranker: &ranker_sha256,
         };
-        let (code, verdict, said, _) = run_judge(
+        let (code, verdict, said, _, halt) = run_judge(
             program,
             &policy_file,
             &patch_file,
@@ -14464,10 +14536,14 @@ fn probe(
             None,
             deadline.left(),
         );
-        match (
-            code,
-            hook::judged(code, verdict.as_ref(), said.as_deref(), sealed),
-        ) {
+        let mut judged = hook::judged(code, verdict.as_ref(), said.as_deref(), sealed);
+        // (the cause of a run that gave no exit code, as a stop says it: KI-391)
+        if let (Some(halt), Judged::Unjudged { reason, .. }) = (&halt, &mut judged)
+            && let Some(words) = halt.words(reason)
+        {
+            *reason = words;
+        }
+        match (code, judged) {
             (
                 Some(code),
                 Judged::Pass | Judged::Hold { .. } | Judged::Fail { .. } | Judged::Refused { .. },
@@ -14830,6 +14906,20 @@ mod tests {
                 ReasonClass::TimeJudgeStopped,
             ),
             (
+                "the judge was stopped before it gave a verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard output)"
+                    .to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
+                "the judge could not be started (No such file or directory (os error 2))"
+                    .to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
+                "the judge's output could not be read (x)".to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
                 format!("the commit could not be read from Git: {}", git_words(&timed())),
                 ReasonClass::TimeGit,
             ),
@@ -14862,6 +14952,54 @@ mod tests {
         ] {
             assert_eq!(crate::hook::reason::class_of_words(&words), class, "{words}");
         }
+    }
+
+    /// Register KI-391: a run of the judge that gave no exit code says which way `run_bounded`
+    /// ended it, each in its own words, in place of the words every such run had; time is left
+    /// to the words of the time the run had, and what came after the opening words is kept.
+    #[test]
+    fn a_run_of_the_judge_with_no_exit_code_names_its_cause() {
+        let io = |words: &str| std::io::Error::other(words.to_owned());
+        assert_eq!(
+            Halt::of(&Stopped::TimedOut {
+                limit: Duration::from_secs(30)
+            }),
+            Halt::Time
+        );
+        assert_eq!(
+            Halt::of(&Stopped::OutputLimit {
+                limit_bytes: JUDGE_STDOUT
+            }),
+            Halt::Output(4_194_304)
+        );
+        assert_eq!(Halt::of(&Stopped::Spawn(io("s"))), Halt::Start("s".into()));
+        assert_eq!(Halt::of(&Stopped::Io(io("r"))), Halt::Read("r".into()));
+        assert_eq!(Halt::Time.words(JUDGE_STOPPED), None);
+        for (halt, said) in [
+            (
+                Halt::Output(4_194_304),
+                "the judge was stopped before it gave a verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard output); after",
+            ),
+            (
+                Halt::Start("No such file or directory (os error 2)".into()),
+                "the judge could not be started (No such file or directory (os error 2)); after",
+            ),
+            (
+                Halt::Read("a\u{1b}b".into()),
+                "the judge's output could not be read (a\\x1bb); after",
+            ),
+        ] {
+            let words = halt.words(&format!("{JUDGE_STOPPED}; after"));
+            assert_eq!(words.as_deref(), Some(said), "{halt:?}");
+            // the class a stop records for it stays the one of a stopped judge
+            assert_eq!(
+                crate::hook::reason::class_of_words(said),
+                ReasonClass::TimeJudgeStopped,
+                "{halt:?}"
+            );
+        }
+        // words that do not open with those of a stopped judge are not changed
+        assert_eq!(Halt::Output(1).words("the judge exited 9"), None);
     }
 
     /// Each reason a stop can end on as a whole carries its class (lane H2, the design's

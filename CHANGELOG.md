@@ -387,6 +387,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image
   stores (not measured).
 
+### Changed (lane CLI: messages and first-run steps that said something untrue)
+
+Nothing refuses more or less than 0.11.2, and no exit status changes; each entry below reports
+differently.
+
+- **Reports differently than 0.11.2: a judge stopped by its output limit, or never started, says
+  so** (register KI-391). A judge whose standard output passed the 4 MiB one run of the judge may
+  write (4,194,304 bytes; exactly that much is read) was said to have been stopped by time, "the
+  judge was stopped before it gave a verdict (this run had 30.0 seconds, the most one run of the
+  judge has)", after about a second; it now says "the judge was stopped before it gave a verdict
+  (it wrote more than the 4194304 bytes one run of the judge may write on its standard output)".
+  A judge that could not be started (an interpreter that is not there) had the same words about
+  time; it now says "the judge could not be started (…)" with the system's words, and a failure to
+  read the judge's output "the judge's output could not be read (…)". A judge stopped by its time
+  keeps its words. The unit is UNJUDGED in every case, as before, at a stop, in `agent check` and in
+  `agent doctor --gate`'s `chain`, and the ledger's class stays `time.judge_stopped`.
+
 ## [0.11.2] - 2026-12-08
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,

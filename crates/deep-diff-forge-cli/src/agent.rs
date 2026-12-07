@@ -111,10 +111,17 @@ fn setup(args: &[String]) {
         );
         return;
     }
+    // (said where the line is printed: only standard error said it, register KI-362, a real
+    // client session of 0.11.2)
+    let no_repo = if server_args.len() == 1 {
+        NO_ALLOW_REPO
+    } else {
+        ""
+    };
     if client == "claude" {
         let words: Vec<String> = server_args.iter().map(|a| sh_quote(a)).collect();
         emitln!(
-            "# Claude Code: register deep-diff-forge's MCP server for your user (run once):\nclaude mcp add --scope user deep-diff-forge -- {} {}\n\n# Or, for one project, in its .mcp.json:\n{}",
+            "# Claude Code: register deep-diff-forge's MCP server for your user (run once):\n{no_repo}claude mcp add --scope user deep-diff-forge -- {} {}\n\n# Or, for one project, in its .mcp.json:\n{}",
             sh_quote(&command),
             words.join(" "),
             json!({"mcpServers": {"deep-diff-forge": {"command": command, "args": server_args}}})
@@ -122,7 +129,7 @@ fn setup(args: &[String]) {
     } else {
         let toml_args: Vec<String> = server_args.iter().map(|a| json_escape(a)).collect();
         emitln!(
-            "# Codex: add to ~/.codex/config.toml\n[mcp_servers.deep-diff-forge]\ncommand = {}\nargs = [{}]",
+            "# Codex: add to ~/.codex/config.toml\n{no_repo}[mcp_servers.deep-diff-forge]\ncommand = {}\nargs = [{}]",
             json_escape(&command),
             toml_args.join(", ")
         );
@@ -456,7 +463,8 @@ fn doctor(args: &[String]) {
     // are a bug (exit 101), not a refusal.
     if surfaces_agree && !ok {
         eprintln!(
-            "error: the chain is not ready: a stop here would not be judged, or the policy would not hold"
+            "error: the chain is not ready: {}",
+            not_ready_words(&checks)
         );
         let failed = checks.iter().filter(|c| !c.ok).count();
         let class = exit::refusal("chain_not_ready");
@@ -499,6 +507,50 @@ mod tests {
     fn every_doctor_check_passes_on_this_build() {
         for check in checks() {
             assert!(check.ok, "{}: {}", check.name, check.detail);
+        }
+    }
+
+    /// Register KI-362: the doctor's `error:` line says what a session's start says of the same
+    /// links: judged, with the weak ones named, where only weak links are not ready (one link,
+    /// as under `forge-warden init`'s starter policy, or both); otherwise a stop may be
+    /// UNJUDGED.
+    #[test]
+    fn the_not_ready_words_say_what_a_start_says_of_the_same_links() {
+        let links = |failed: &[&'static str]| -> Vec<Check> {
+            [
+                "git",
+                "chain",
+                "policy_protects_itself",
+                "claims_verified",
+                "advice_hook_registered",
+            ]
+            .into_iter()
+            .map(|name| Check {
+                name,
+                ok: !failed.contains(&name),
+                detail: String::new(),
+            })
+            .collect()
+        };
+        assert_eq!(
+            not_ready_words(&links(&["claims_verified"])),
+            "stops here will be judged, but one link is weak: claims_verified"
+        );
+        assert_eq!(
+            not_ready_words(&links(&["policy_protects_itself", "claims_verified"])),
+            "stops here will be judged, but some links are weak: policy_protects_itself, claims_verified"
+        );
+        for failed in [
+            &["chain"][..],
+            &["advice_hook_registered"],
+            &["claims_verified", "git"],
+            &[],
+        ] {
+            assert_eq!(
+                not_ready_words(&links(failed)),
+                "stops here may be UNJUDGED, or the policy may not hold",
+                "{failed:?}"
+            );
         }
     }
 
