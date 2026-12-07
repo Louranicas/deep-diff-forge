@@ -37,7 +37,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   listing exceeds its spill or retained-path bound, the uncommitted change is UNJUDGED and the error
   names the listing. During the search for unreadable files after staging fails, an untracked
   listing that cannot be collected or spilled within its bounds contributes no paths and produces
-  no separate listing-limit message. The error over a bound begins "the repository is too large for
+  no separate listing-limit message. For a required listing that exceeds its spill or retained-path bound, the error begins "the repository is too large for
   the hooks' Git reading" (held by unit members; no repository that large was measured). A record
   not in Git's form still refuses, and a skip-worktree mark still answers first wherever each
   stands. An untracked listing that Git fails during the search for unreadable files is still read

@@ -600,7 +600,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   listing exceeds its spill or retained-path bound, the uncommitted change is UNJUDGED and the error
   names the listing. During the search for unreadable files after staging fails, an untracked
   listing that cannot be collected or spilled within its bounds contributes no paths and produces
-  no separate listing-limit message. The error over a bound begins "the repository is too large for
+  no separate listing-limit message. For a required listing that exceeds its spill or retained-path bound, the error begins "the repository is too large for
   the hooks' Git reading"; a record over 64 MiB, or a record of an index's listing not in Git's
   form, makes the stop UNJUDGED as before. On the measured 70,000-file repository, 0.11.2 reported
   the uncommitted change as UNJUDGED because the listing exceeded 67,108,864 bytes. A failing commit
