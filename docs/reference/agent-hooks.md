@@ -54,20 +54,19 @@ forge-warden was not part of the walk):
    links after it. The policy must admit the executable that `agent setup` names in the hook
    commands (step 3): if you run a copy that is not the first `deep-diff-forge` on `PATH`, hash
    that copy instead, or the judge refuses its rankings.
-3. `t=$(mktemp -d) && deep-diff-forge agent setup --client claude --hooks --json > "$t/setup.json" && jq '{hooks}' "$t/setup.json" > "$t/hooks.json" && mkdir -p .claude && mv "$t/hooks.json" .claude/settings.json`
+3. Where `.claude/settings.json` exists already,
+   `t=$(mktemp -d) && deep-diff-forge agent setup --client claude --hooks --json > "$t/setup.json" && jq '{hooks}' "$t/setup.json"`
+   prints the `hooks` block. Merge the printed hooks into your existing settings. Use the installation command below only if the file does not yet exist.
+   `t=$(mktemp -d) && deep-diff-forge agent setup --client claude --hooks --json > "$t/setup.json" && jq '{hooks}' "$t/setup.json" > "$t/hooks.json" && mkdir -p .claude && mv "$t/hooks.json" .claude/settings.json`
    writes the `hooks` block and nothing else to `.claude/settings.json` (it names the judge it
    found by its absolute path; `jq` is a separate program). The block is made in a directory of
    its own first, so a failed `agent setup` or `jq` writes no settings file, and none in part,
    and the line exits with that step's failure; the directory `$t` is left in the temporary
-   directory.
-   Where `.claude/settings.json` exists already, merge the block into it instead: `jq '{hooks}'
-   "$t/setup.json"` prints it. The text form, `agent setup --client claude --hooks`, prints the
-   same block after the MCP registration.
+   directory. The text form, `agent setup --client claude --hooks`, prints the same block after
+   the MCP registration.
 4. The client's own permissions. For MCP tools as well as hooks, run `deep-diff-forge agent setup --client claude --allow-repo "$PWD"` and execute the MCP registration command it prints. The hooks-only steps are sufficient for a judged stop.
-   The hooks need no permission: the client runs the hooks the settings name. The MCP server's
-   tools need a rule that allows them: `mcp__deep-diff-forge` (the server's name), in
-   `.claude/settings.local.json` (`{"permissions": {"allow": ["mcp__deep-diff-forge"]}}`) or for
-   one run (`--allowedTools mcp__deep-diff-forge`). In a headless Claude Code 2.1.333 session with the server configured, the server-wide rule `mcp__deep-diff-forge` allowed `review_change` from local settings or `--allowedTools`. Without a matching permission the call was refused. The client ignored the project-level allow entry because the scratch workspace was untrusted. An untracked, unignored local settings file is part of the uncommitted change, and the starter
+   The hooks need no permission: the client runs the hooks the settings name. To allow all tools from this server, put the server-wide rule `mcp__deep-diff-forge` in local settings or pass it with `--allowedTools` for one run.
+   In `.claude/settings.local.json` that is `{"permissions": {"allow": ["mcp__deep-diff-forge"]}}`. In a headless Claude Code 2.1.333 session with the server configured, the server-wide rule `mcp__deep-diff-forge` allowed `review_change` from local settings or `--allowedTools`. Without a matching permission the call was refused. The client ignored the project-level allow entry because the scratch workspace was untrusted. An untracked, unignored local settings file is part of the uncommitted change, and the starter
    policy holds it for a person at every stop (rule `ci-is-owned`): keep it out of Git
    (`.gitignore` or `.git/info/exclude`). What the agent does itself (an edit, a commit) needs
    the permissions the client asks for in any project.
@@ -921,13 +920,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   file is not tested),
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
-  `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time
-  it has and says what they show, as the doctor's `error:` line does: "the judge answered the
-  readiness probe" where every one of them is ready, or where the only ones that are not are
-  `policy_protects_itself` and `claims_verified`, which it then names as weak checks (a later
-  change can still be one the judge refuses); "PostToolUse advice is not registered. The stop
-  readiness checks passed." where `advice_hook_registered` is the only one; otherwise "Readiness
-  checks failed: …" with each.
+  `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time it has and says what they show: "the judge answered the readiness probe" where every one of them is ready, or where the only ones that are not are `policy_protects_itself` and `claims_verified`, which it then names as weak checks (a later change can still be one the judge refuses); "PostToolUse advice is not registered. The stop readiness checks passed." where `advice_hook_registered` is the only one; otherwise "Readiness checks failed: …" with each. Where a check is not ready, the doctor's `error:` line says the same.
 - **`agent check` judges, on demand, the working-tree, staged and selected commit units the
   check reconstructs, with the selected judge and base policy** (0.11.0; which judge and which
   base, with a session, by default and by an option, as below).

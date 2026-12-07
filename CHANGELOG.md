@@ -476,7 +476,7 @@ These seven CLI changes preserve their integration base's decisions and exit sta
   "Readiness checks failed: {names}. See each check's detail." and the start "Readiness checks
   failed: {each with its detail}", where the start said "The chain is not ready, so stops may be
   UNJUDGED: …". Where every check is ready the start said "… checks it: stops will be judged." and
-  says "… checks it: the judge answered the readiness probe.". Exit 7, as before.
+  says "… checks it: the judge answered the readiness probe.". Doctor still exits 7 when a readiness check fails and 0 when all pass.
 - **Reports differently than 0.11.2: `agent setup` says beside the MCP registration that it reads
   no repository** (register KI-362). With no `--allow-repo` the printed `claude mcp add …` line and
   the `~/.codex/config.toml` block register a server whose `review_change` reads no repository,
