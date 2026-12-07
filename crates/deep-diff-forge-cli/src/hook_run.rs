@@ -4894,6 +4894,71 @@ impl<'a> Bench<'a> {
     }
 }
 
+/// `judged` with the files of `patch` whose content was not read (register KI-353, lane HOOKS of
+/// 0.11.3), decided by the command line's own reader ([`crate::fail_on::unread_files`] on the
+/// patch parsed as `--stdin-patch` parses it), said in the hook's own words
+/// ([`crate::fail_on::unread_lines`]). The one change of answer is a pass to a hold: a pass of a
+/// patch with such a file is a hold of the hook's (`hold.unread`), not silent; a hold and a fail
+/// keep their answer and name the files beside the judge's words; no verdict, and a hold the
+/// hook keeps once, stay as they are. A patch the hook cannot read again is said so, and a pass
+/// of it is held. Before, a binary the ranker could not read was given to the judge as a `GIT
+/// binary patch` (an added file whole, a modified one as a delta) and whatever the judge's policy
+/// said of it was the stop's answer: under forge-warden 0.2.2's starter policy a modified binary
+/// with a credential appended passed in silence, where the command line's `--fail-on security`
+/// refuses it.
+fn with_unread(judged: Judged, patch: &[u8]) -> Judged {
+    if !matches!(
+        judged,
+        Judged::Pass | Judged::Hold { .. } | Judged::Fail { .. }
+    ) {
+        return judged;
+    }
+    let unread = unread_in(patch);
+    if unread.is_empty() {
+        return judged;
+    }
+    match judged {
+        Judged::Pass => Judged::Hold {
+            rules: Vec::new(),
+            said: Vec::new(),
+            unread,
+        },
+        Judged::Hold { rules, said, .. } => Judged::Hold {
+            rules,
+            said,
+            unread,
+        },
+        Judged::Fail { rules, said, .. } => Judged::Fail {
+            rules,
+            said,
+            unread,
+        },
+        other => other,
+    }
+}
+
+/// The hook's words of the files of `patch` whose content was not read ([`with_unread`]); none
+/// when every file was read.
+fn unread_in(patch: &[u8]) -> Vec<String> {
+    let parsed = std::str::from_utf8(patch)
+        .ok()
+        .and_then(|text| deep_diff_forge_patch::parse(text).ok());
+    match parsed {
+        Some(files) => {
+            let unread = crate::fail_on::unread_files(&files);
+            if unread.is_empty() {
+                Vec::new()
+            } else {
+                crate::fail_on::unread_lines(&unread)
+            }
+        }
+        None => vec![
+            "the change could not be read again to find the files its ranker did not read, so none is taken to be read".to_owned(),
+            "A person reads the change.".to_owned(),
+        ],
+    }
+}
+
 impl Bench<'_> {
     /// `bound` when this judge takes bound mode ([`takes_bound_mode`], asked once), else none.
     fn bound<'b>(&self, bound: Option<&'b Bound>) -> Option<&'b Bound> {
@@ -6105,10 +6170,11 @@ impl<'a> Judge<'a> {
             .all(|((_, ran), half)| *ran || matches!(half.bench, Some(Err(_))));
         let mut answers = answers.into_iter();
         let first = answers.next().map_or(Judged::Pass, |(answer, _)| answer);
-        match answers.next() {
+        let judged = match answers.next() {
             Some((second, _)) => united(first, second, &self.words()),
             None => first,
-        }
+        };
+        with_unread(judged, patch)
     }
 
     /// The words that name the two policies of the stop ([`Halves`]).
@@ -6464,13 +6530,29 @@ fn stricter(
             };
             Judged::Unjudged { reason, class }
         }
-        Judged::Fail { rules, mut said } => {
+        Judged::Fail {
+            rules,
+            mut said,
+            unread,
+        } => {
             said.extend(beside());
-            Judged::Fail { rules, said }
+            Judged::Fail {
+                rules,
+                said,
+                unread,
+            }
         }
-        Judged::Hold { rules, mut said } => {
+        Judged::Hold {
+            rules,
+            mut said,
+            unread,
+        } => {
             said.extend(beside());
-            Judged::Hold { rules, said }
+            Judged::Hold {
+                rules,
+                said,
+                unread,
+            }
         }
         other @ (Judged::Pass | Judged::Refused { .. }) => other,
     }
@@ -6529,27 +6611,39 @@ fn tie(first: Judged, second: Judged, (based, accepted): (&str, Option<&str>)) -
     };
     match (first, second) {
         (
-            Judged::Fail { rules, said },
+            Judged::Fail {
+                rules,
+                said,
+                unread,
+            },
             Judged::Fail {
                 rules: more,
                 said: also,
+                unread: also_unread,
             },
         ) => Judged::Fail {
             rules: rules_of(rules, more),
             said: said_of(said, also),
+            unread: said_of(unread, also_unread),
         },
         (
-            Judged::Hold { rules, said },
+            Judged::Hold {
+                rules,
+                said,
+                unread,
+            },
             Judged::Hold {
                 rules: more,
                 said: also,
+                unread: also_unread,
             },
         ) => Judged::Hold {
             rules: rules_of(rules, more),
             said: said_of(said, also),
+            unread: said_of(unread, also_unread),
         },
         (
-            Judged::Hold { rules, said },
+            Judged::Hold { rules, said, .. },
             Judged::Refused {
                 class,
                 sentence,
@@ -6564,7 +6658,7 @@ fn tie(first: Judged, second: Judged, (based, accepted): (&str, Option<&str>)) -
                 reason,
                 lines,
             },
-            Judged::Hold { rules, said },
+            Judged::Hold { rules, said, .. },
         ) => refused_over_held((rules, said), (class, sentence, reason, lines)),
         (
             Judged::Refused {
@@ -8193,13 +8287,35 @@ fn sorted_commits(
             Some(Answer::Fail(kept)) => {
                 let (rules, _) = reason_kept(kept, false);
                 let said = Vec::new();
-                units[at] = Some(from_before(id, Judged::Fail { rules, said }));
+                units[at] = Some(from_before(
+                    id,
+                    Judged::Fail {
+                        rules,
+                        said,
+                        unread: Vec::new(),
+                    },
+                ));
             }
             Some(Answer::Hold(kept)) => {
                 let (rules, class) = reason_kept(kept, true);
                 let named = rules.is_empty();
                 let said = Vec::new();
-                let mut unit = from_before(id, Judged::Hold { rules, said });
+                // (a hold of the hook's alone for files it did not read keeps being the hook's: a
+                // later stop does not list it as held by the judge; one line, its class's
+                // meaning, and no file is counted again: KI-353)
+                let unread = if class == ReasonClass::HoldUnread {
+                    vec![class.meaning().to_owned()]
+                } else {
+                    Vec::new()
+                };
+                let mut unit = from_before(
+                    id,
+                    Judged::Hold {
+                        rules,
+                        said,
+                        unread,
+                    },
+                );
                 // (with no rule, a later stop names it by its class, not by the judge's words)
                 if named {
                     unit.what = format!("{} (held: {})", unit.what, class.meaning());
@@ -11423,6 +11539,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         class,
         seals: None,
         blocked: false,
+        unread: 0,
     };
     let mut decision = match subject(&work, deadline) {
         Subject::Nothing => {
@@ -12012,6 +12129,7 @@ fn stateless_stop(
         class: why.class,
         seals: None,
         blocked: false,
+        unread: 0,
     });
     if input.stop_hook_active
         && let StopDecision::Block { reason } = &decision
@@ -12105,6 +12223,7 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
                 class: ReasonClass::Pass,
                 seals: seals.clone(),
                 blocked: false,
+                unread: 0,
             }),
         }
     }
@@ -12126,6 +12245,12 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
         } else {
             names
         };
+        let unread = match judged {
+            Judged::Hold { unread, .. } | Judged::Fail { unread, .. } => {
+                crate::fail_on::unread_count(unread)
+            }
+            _ => 0,
+        };
         for (name, seals) in names {
             let blocked = *blocks;
             out.push(Unit {
@@ -12134,6 +12259,7 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
                 class,
                 seals,
                 blocked,
+                unread,
             });
         }
     }
@@ -13369,14 +13495,17 @@ pub(crate) fn check_units(
                 Bench::new(&place.top, &base, &scratch, args, &writable, deadline)
             }) {
                 Ok(bench) => {
-                    let judged = bench
-                        .judge(
-                            patch,
-                            "change.patch",
-                            (After::Trees(Duration::ZERO), Part::Alone),
-                            bound,
-                        )
-                        .0;
+                    let judged = with_unread(
+                        bench
+                            .judge(
+                                patch,
+                                "change.patch",
+                                (After::Trees(Duration::ZERO), Part::Alone),
+                                bound,
+                            )
+                            .0,
+                        patch,
+                    );
                     let admitted = bench.ranked_by.borrow_mut().take();
                     let other =
                         admitted
@@ -16028,6 +16157,7 @@ mod tests {
                     .collect(),
             }],
             said: Vec::new(),
+            unread: Vec::new(),
         }
     }
 
@@ -16346,6 +16476,7 @@ mod tests {
                         .collect(),
                 }],
                 said: Vec::new(),
+                unread: Vec::new(),
             })
         };
         // the lines of `now` that `then` does not have, or has with fewer items
@@ -21335,10 +21466,12 @@ mod tests {
         let fail = |id: &str| Judged::Fail {
             rules: vec![rule(id, false, id)],
             said: vec![format!("note of {id}")],
+            unread: Vec::new(),
         };
         let hold = |id: &str| Judged::Hold {
             rules: vec![rule(id, true, id)],
             said: Vec::new(),
+            unread: Vec::new(),
         };
         let none = |reason: &str, class| Judged::Unjudged {
             reason: reason.to_owned(),
@@ -21405,7 +21538,10 @@ mod tests {
             ),
             (late.clone(), fail("no-secrets"), late_at_base.clone()),
         ] {
-            let Judged::Fail { rules, said: told } = united(first, second, &words) else {
+            let Judged::Fail {
+                rules, said: told, ..
+            } = united(first, second, &words)
+            else {
                 panic!("not a fail")
             };
             assert_eq!(rules, vec![rule("no-secrets", false, "no-secrets")]);
@@ -21425,6 +21561,7 @@ mod tests {
                     "note of no-secrets".to_owned(),
                     "judged under two policies: the one first recorded (commit aaaaaaa) and the one at HEAD (commit ccccccc); the stricter stands".to_owned()
                 ],
+                unread: Vec::new(),
             }
         );
         for (first, second) in [
@@ -21481,21 +21618,24 @@ mod tests {
                     "note of no-todo".to_owned(),
                     "note of no-secrets".to_owned()
                 ],
+                unread: Vec::new()
             }
         );
         let tied = united(hold("ci-is-owned"), hold("no-spawn"), &words);
         assert!(
-            matches!(&tied, Judged::Hold { rules, said } if rules.len() == 2 && said.is_empty())
+            matches!(&tied, Judged::Hold { rules, said, ..  } if rules.len() == 2 && said.is_empty())
         );
         assert_eq!(hook::class_of(&tied, false), ReasonClass::HoldRule);
         // one rule of both keeps the violations of both
         let one = Judged::Fail {
             rules: vec![rule("no-secrets", false, "a.rs")],
             said: Vec::new(),
+            unread: Vec::new(),
         };
         let other = Judged::Fail {
             rules: vec![rule("no-secrets", false, "b.rs")],
             said: Vec::new(),
+            unread: Vec::new(),
         };
         let Judged::Fail { rules, .. } = united(one, other, &words) else {
             panic!()
@@ -21514,6 +21654,7 @@ mod tests {
         let claims = Judged::Hold {
             rules: Vec::new(),
             said: vec!["note claims_unverified: c".to_owned()],
+            unread: Vec::new(),
         };
         let claims_told = united(claims.clone(), Judged::Pass, &words);
         assert_ne!(claims_told, claims);
@@ -21577,14 +21718,17 @@ mod tests {
             Judged::Fail {
                 rules: vec![rule("a", false)],
                 said: Vec::new(),
+                unread: Vec::new(),
             },
             Judged::Hold {
                 rules: vec![rule("b", true)],
                 said: Vec::new(),
+                unread: Vec::new(),
             },
             Judged::Hold {
                 rules: Vec::new(),
                 said: vec!["note claims_unverified: c".to_owned()],
+                unread: Vec::new(),
             },
             Judged::Refused {
                 class: ReasonClass::HoldVersionGap,
@@ -21805,6 +21949,7 @@ mod tests {
             class,
             seals: None,
             blocked: false,
+            unread: 0,
         };
         let mut records = vec![
             unit(&waits, "unjudged", ReasonClass::TimeNotAsked),

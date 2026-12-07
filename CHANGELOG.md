@@ -49,6 +49,34 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the ledger records it as before. Where a commit new to the stop is counted with the reason ("1
   commit of this session: UNJUDGED / not judged: …"), nothing changes.
 
+- **A file whose content was not read is never a silent pass at a stop** (register KI-353). Which
+  files of a unit's patch were not read is decided by the command line's own reader (`--fail-on`'s
+  `Unread`: a binary section no text of which was read, a submodule pointer); a pass of the
+  judge's for such a patch is now a HOLD for a person, in deep-diff-forge's own words, never the
+  judge's; a hold or a fail of the judge's stays as it was, with the files named beside the judge's
+  words; no verdict stays no verdict; nothing new blocks. Measured on the 0.11.2 candidate with
+  forge-warden 0.2.2's starter policy: a commit that modifies a binary, also with a credential
+  appended, passed in silence, where `--stdin-patch --rank --fail-on security` refuses the same
+  patch; an added binary and a submodule pointer were held by forge-warden already.
+- **Refuses or reports less than 0.11.2** (here: a pass becomes a hold). A commit or an uncommitted
+  change that modifies a binary is held for a person under the starter policy; under a policy that
+  passes binaries on purpose, every change that adds or modifies a binary or a submodule pointer
+  is held. It is said at every stop while the change or the session's commit is there (measured:
+  a held commit of the session at each later stop, "1 held by deep-diff-forge for files not read,
+  for a person: Commit …"; an uncommitted change at each stop with its files named); a commit the
+  session did not make (left or merged since the project was first recorded) is said once, as a
+  hold of the judge's on such a commit is. Remedy: none in the hooks (they
+  have no `--accept-unread`); a person reads the file.
+- **Reports differently than 0.11.2.** The ledger records a hold of deep-diff-forge's alone with
+  the new reason class `hold.unread`, and every unit with unread files with the member
+  `unread_files` (their number; absent where there is none). `agent check --json` gives each unit
+  `unread_files` (deep-diff-forge's lines for those files; empty where there is none), and its
+  text says "deep-diff-forge itself, not the judge, names …". An older build reading a ledger with
+  such a row (measured with the 0.11.2 candidate): its stop answers as before and names the held
+  commit by the meaning it has for a hold with no rule ("the judge holds with no rule held, for its
+  notes"); its `agent check` is unchanged; its `agent verify-branch` refuses the ledger ("line 3 of
+  the ledger … is not a record of this build", UNVERIFIED, exit 7).
+
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 
 - **A token that a Rust identifier continues past ASCII is part of that identifier** (register

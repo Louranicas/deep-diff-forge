@@ -4667,7 +4667,17 @@ fn another_repository_and_a_submodule_with_changes_are_named_at_every_stop() {
         Value::Null,
         "a submodule with changes that are not committed in it was not named: the stop was silent"
     );
-    assert_eq!(allowed(&decision), format!("deep-diff-forge: {submodule}"));
+    // (from 0.11.3, register KI-353: the commit that added the submodule changes its pointer, which
+    // is not read, so the judge's pass of it is deep-diff-forge's hold, said before the note; it
+    // was not made by this session, so, like a hold of the judge's on such a commit, the ledger's
+    // record takes it out of what later stops judge or name)
+    let said = allowed(&decision).to_owned();
+    assert!(
+        said.contains("deep-diff-forge itself names this, not the judge: these files of the change were not read")
+            && said.contains("- \"vendor/sub\": submodule: not read\n")
+            && said.ends_with(&format!("\n\n{submodule}")),
+        "{said}"
+    );
     assert_eq!(
         allowed(&stop_from(&root, "3c", &script)),
         "deep-diff-forge: 1 thing in this project is not judged: the submodule \"vendor/sub\"."
@@ -20319,6 +20329,221 @@ fn a_stop_whose_judge_cannot_be_had_says_why_it_asked_nothing_of_the_commits_it_
         assert!(
             reason.contains(&format!("Commit {key}: FAIL\n")),
             "{case}: the next stop did not ask about the commit that kept its turn: {reason}"
+        );
+    }
+}
+
+/// What a stop says when the patch it judged holds a file whose content was not read (register
+/// KI-353, lane HOOKS, ruling 0 row 10 and its addendum): the stop's answer for each kind, given
+/// the stand-in judge's answer for the rest (pass, hold, fail, or no judge).
+fn unread_case(case: &str, committed: bool) -> (Value, PathBuf, Scratch) {
+    let scratch = Scratch::new(&format!(
+        "hook-unread-{case}-{}",
+        if committed { "commit" } else { "tree" }
+    ));
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    // a base that holds a binary, a file to rename, and a submodule's source
+    std::fs::write(
+        root.join("data.bin"),
+        [0_u8, 1, 2, 3, 0, 9, 8, 7].repeat(64),
+    )
+    .unwrap();
+    std::fs::write(root.join("old.rs"), "fn old() {}\n").unwrap();
+    commit_all(&root, "base files");
+    let source = scratch.join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--quiet"]);
+    std::fs::write(source.join("s.rs"), "fn s() {}\n").unwrap();
+    git(&source, &["add", "--all"]);
+    git(&source, &["commit", "--quiet", "-m", "s"]);
+    start(&root, "s");
+    let binary = |root: &Path| {
+        let mut bytes = [0_u8, 1, 2, 3, 0, 9, 8, 7].repeat(64);
+        bytes.extend_from_slice(b"SECRET");
+        std::fs::write(root.join("data.bin"), bytes).unwrap();
+    };
+    match case {
+        "binary-modified" | "no-judge" => binary(&root),
+        "binary-added" => {
+            std::fs::write(root.join("new.png"), [0x89_u8, 0x50, 0, 1, 0, 2].repeat(40)).unwrap();
+        }
+        "submodule" => {
+            git(
+                &root,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "--quiet",
+                    source.to_str().unwrap(),
+                    "sub",
+                ],
+            );
+        }
+        "symlink" => std::os::unix::fs::symlink("a.rs", root.join("link")).unwrap(),
+        "rename" => {
+            git(&root, &["mv", "old.rs", "new.rs"]);
+        }
+        "text" => std::fs::write(root.join("t.rs"), "fn t() {}\n").unwrap(),
+        "judge-holds" => {
+            binary(&root);
+            std::fs::write(root.join("h.rs"), "// HOLDME\n").unwrap();
+        }
+        "judge-fails" => {
+            binary(&root);
+            secret(&root, "k.rs");
+        }
+        other => panic!("{other}"),
+    }
+    if committed {
+        commit_all(&root, case);
+    }
+    let judge = if case == "no-judge" {
+        "/nonexistent/forge-warden".to_owned()
+    } else {
+        script.to_str().unwrap().to_owned()
+    };
+    let decision = stop_with(&root, "s", &["--judge", &judge]);
+    // (the scratch is handed back: dropped, it takes the repository and its ledger with it)
+    (decision, root, scratch)
+}
+
+/// Register KI-353 (lane HOOKS, ruling 0 row 10 and its addendum). A unit whose patch holds a
+/// file whose content was not read, by the command line's own reader (`Unread::of`: a binary
+/// block not read, a submodule pointer), is not a silent pass: a pass of the judge's is a HOLD of
+/// the hook's own, which says the files in its own words and never in the judge's; a hold of the
+/// judge's stays a hold and a fail a fail, with the hook's words beside the judge's; no verdict
+/// stays no verdict; nothing new blocks. A symlink (read and labelled), a whole rename (the
+/// hook's patch has no renames: its content is read) and a text file are unchanged. The ledger
+/// records a hold of the hook's alone as `hold.unread` and every such unit with `unread_files`.
+/// Before (0.11.2), a binary was given to the judge as a `GIT binary patch` and the judge's pass
+/// was the stop's: forge-warden 0.2.2's starter policy passed a modified binary with a credential
+/// appended, in silence.
+#[test]
+fn a_change_with_a_file_not_read_is_never_a_silent_pass() {
+    let hooks = "deep-diff-forge itself names this, not the judge: these files of the change were not read, so no rule could read what they hold; a person reads them:\n";
+    let hooks_head = "deep-diff-forge: HOLD. This change (";
+    for committed in [true, false] {
+        let form = if committed { "commit" } else { "tree" };
+        for (case, file) in [
+            ("binary-modified", "\"data.bin\": binary: not read"),
+            ("binary-added", "\"new.png\": binary: not read"),
+            ("submodule", "\"sub\": submodule: not read"),
+        ] {
+            hooks_hold_case(case, file, committed, hooks, hooks_head);
+        }
+        for case in ["symlink", "rename", "text"] {
+            let (decision, _, _) = unread_case(case, committed);
+            assert!(
+                decision.is_null(),
+                "{case} ({form}): a change whose files were all read is no longer a silent pass: {decision}"
+            );
+        }
+        // a hold of the judge's: the judge's words, and the hook's beside them, each named
+        let (decision, root, _kept) = unread_case("judge-holds", committed);
+        let said = allowed(&decision).to_owned();
+        assert!(
+            said.starts_with(
+                "deep-diff-forge: HOLD. The judge wants a person to look at this change ("
+            ) && said.contains(hooks)
+                && said.contains("- \"data.bin\": binary: not read\n"),
+            "judge-holds ({form}): {said}"
+        );
+        assert!(
+            ledger(&root)
+                .iter()
+                .any(|record| record["outcome"] == "hold"
+                    && record["class"] != "hold.unread"
+                    && record["unread_files"] == 1),
+            "judge-holds ({form}): {:?}",
+            ledger(&root)
+        );
+        // a fail of the judge's: still a fail that blocks, with the file named
+        let (decision, _, _) = unread_case("judge-fails", committed);
+        let reason = blocked(&decision).to_owned();
+        assert!(
+            reason.contains("rule no-secrets")
+                && reason.contains("- \"data.bin\": binary: not read\n"),
+            "judge-fails ({form}): {reason}"
+        );
+        // no judge: no verdict, and nothing of the hook's about files
+        let (decision, _, _) = unread_case("no-judge", committed);
+        let said = allowed(&decision).to_owned();
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED.") && !said.contains(hooks),
+            "no-judge ({form}): {said}"
+        );
+    }
+}
+
+/// One case of [`a_change_with_a_file_not_read_is_never_a_silent_pass`] whose file was not read:
+/// the stop's words, the ledger, and (for some) `agent check` and a later stop.
+fn hooks_hold_case(case: &str, file: &str, committed: bool, hooks: &str, hooks_head: &str) {
+    let form = if committed { "commit" } else { "tree" };
+    let (decision, root, kept) = unread_case(case, committed);
+    let said = allowed(&decision).to_owned();
+    assert!(
+        said.starts_with(hooks_head)
+            && said.contains("has files whose content was not read")
+            && said.contains(hooks)
+            && said.contains(&format!("- {file}\n"))
+            && !said.contains("The judge wants")
+            && !said.contains("The judge also names"),
+        "{case} ({form}): a pass with a file not read is not the hook's own hold: {said}"
+    );
+    let entries = ledger(&root);
+    let held = entries
+        .iter()
+        .filter(|record| record["outcome"] == "hold")
+        .collect::<Vec<_>>();
+    assert!(
+        !held.is_empty()
+            && held
+                .iter()
+                .all(|record| record["class"] == "hold.unread" && record["unread_files"] == 1),
+        "{case} ({form}): the ledger does not say whose hold it is: {entries:?}"
+    );
+    if committed && case == "binary-modified" {
+        // a later stop: still the hook's hold, named as the hook's, at every stop
+        let judge = kept.join("judge");
+        let again = allowed(&stop_with(
+            &root,
+            "s",
+            &["--judge", judge.to_str().unwrap()],
+        ))
+        .to_owned();
+        assert!(
+            again.starts_with(hooks_head)
+                && again.contains(
+                    "1 held by deep-diff-forge for files not read, for a person: Commit "
+                )
+                && !again.contains("held by the judge"),
+            "a later stop names the hook's hold as the judge's: {again}"
+        );
+    }
+    if !committed && case == "binary-modified" {
+        // what `agent check` says of the uncommitted change: a hold, with the file named
+        // as the hook's, not the judge's
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .envs(ISOLATE)
+            .env("HOME", home())
+            .current_dir(&root)
+            .args(["agent", "check", "--json", "--judge"])
+            .arg(kept.join("judge"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        assert!(
+            doc["units"].as_array().is_some_and(|units| units
+                .iter()
+                .any(|unit| unit["outcome"] == "hold"
+                    && unit["judge_notes"] == 0
+                    && unit["unread_files"] == json!(["\"data.bin\": binary: not read"]))),
+            "agent check does not say the hook's hold: {doc:#}"
         );
     }
 }

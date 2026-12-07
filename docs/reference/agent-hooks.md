@@ -406,6 +406,25 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   named `forge-warden` and exits 0 does not pass a stop, and exit 0 or 8 with such a document
   is UNJUDGED. The seals do not prove who wrote the document; they bind a real judge's answer
   to these inputs.
+- **A file whose content was not read is never a silent pass** (from 0.11.3, register KI-353).
+  Which files of a unit's patch were not read is decided as the command line's `--fail-on`
+  decides it (a binary section no text of which was read, a submodule pointer; the hooks' patch
+  has no renames, so a moved file's content is read): a pass of the judge's for such a patch is
+  a HOLD for a person, said in deep-diff-forge's own words and never in the judge's ("deep-diff-
+  forge itself names this, not the judge: these files of the change were not read, …", a line
+  for each file with its kind, and what makes the product read it), at every stop while the
+  change or the session's commit is there (a commit the session did not make once, as a hold of
+  the judge's on it is); a later stop lists such a commit of the session as "held by
+  deep-diff-forge for files not read, for a person". A hold or a fail of the judge's stays as it is, with those
+  lines beside the judge's words; no verdict stays no verdict; nothing new blocks. The ledger
+  records a hold of deep-diff-forge's alone as `hold.unread`, and every unit with such files
+  with `unread_files` (their number). Before, a binary reached the judge as a `GIT binary patch`
+  (an added file whole, a modified one as a delta) and the judge's policy decided alone:
+  forge-warden 0.2.2's starter policy holds an added binary (note `status_mismatch`) and a
+  submodule pointer (`patch_unverifiable`), and passed a modified binary, also one with a
+  credential appended. A symlink's change is read (its target is text) and labelled
+  `symlink_change`; under that starter policy it passes, as before. There is no switch in the
+  hooks to accept unread files: a person reads them.
 - **Exit 7 is the judge's fail, and a fail holds the stop even when its document cannot be
   read as a verdict** (no document, a schema this build does not read, a document that is
   not whole, not sealed to these inputs or that says another outcome): the stop is held once,
@@ -872,7 +891,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `outcome` `pass`, `hold`, `fail` or `unjudged`, each rule by `id` with `held` and the
   `signal`, `path` and number of `items` of each violation, the number of things the judge
   named beside its rules, `judge_notes`, with their codes, `judge_note_codes`, and the
-  `reason` of an UNJUDGED, and `ranker`, `advice_only` and `advice_unread`, below),
+  `reason` of an UNJUDGED, `unread_files` (from 0.11.3: deep-diff-forge's own lines of the
+  unit's files whose content was not read, below), and `ranker`, `advice_only` and
+  `advice_unread`, below),
   `unjudged` (why nothing could be judged: no repository, no
   judge, a session with no state or no base, a base or a range that is refused) and `stop`.
   Nothing of the judge's own words is repeated: they can quote the patch.
@@ -1786,6 +1807,7 @@ recorded with the class their kept words say; a reason kept with no words this b
 | `hold.claims_unverified` | HOLD | never |
 | `hold.notes` | HOLD | never |
 | `hold.version_gap` | block once, then HOLD | once for each cause, at most three stops |
+| `hold.unread` | HOLD | never |
 | `work.unreadable` | block once, then UNJUDGED | once for each cause, at most three stops |
 | `work.skip_worktree` | block once, then UNJUDGED | once for each cause, at most three stops |
 | `chain.judge_missing` | UNJUDGED | never |
