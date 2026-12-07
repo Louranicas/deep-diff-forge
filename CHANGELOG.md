@@ -6,6 +6,52 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
+
+- **A token that a Rust identifier continues past ASCII is part of that identifier** (register
+  KI-368; KI-369). One definition of what goes on a Rust name, `continues_rust_name` (an ASCII
+  letter, digit or `_`, or past ASCII a character of `XID_Continue` by the table the lexer view
+  already reads names with, Unicode 18.0.0; no new dependency), is read by every rule of a Rust file
+  that matches tokens, in every reading: this version's, and those of releases 0.8.3 and 0.8.4,
+  as a third listed exception to "nothing is lower than 0.8.3" (docs/reference/risk-ranking.md,
+  docs/ALGORITHMS_AND_HEURISTICS.md). The compiler's white space past ASCII and every other
+  character outside `XID_Continue` (U+00A0, U+2003, U+2192, U+FEFF) still end a token; a token that
+  begins with punctuation (`#[allow(`) keeps the ASCII boundary; other languages are unchanged.
+- **Reports less than 0.11.2.** Where a character of `XID_Continue` past ASCII stands straight before
+  a token of a Rust rule that begins with a name character, or straight after one that ends with one,
+  the item is gone: `unsafe_added` for `let éunsafe` and `let unsafeé` (also after a Greek, Cyrillic
+  or CJK letter, a combining mark, U+00B7 or U+200D), `process_spawn` for `éCommand::new(x)`,
+  `éprocess::Command`, `Command::newé(x)`, `process::Commandé`, `network_fetch` for `éreqwest::`,
+  `éureq::`, `éTcpStream::connect`, `éUdpSocket::bind`, `TcpStream::connecté(`, `UdpSocket::bindé(`,
+  `error_swallowed` for `éErr(_) => {}`; and after `r#unsafe` with such a letter, the suffix's
+  signal (`r#unsafeéunsafe`, `r#unsafeéreqwest::get`, `r#unsafeéCommand::new`). Releases 0.8.3,
+  0.10.0, 0.11.0, 0.11.1 and the 0.11.2 release candidate report each of them (measured, lane UNI's
+  table). 33 such lines no longer push a real item off the list of 32. Removing a false location
+  can leave the file score unchanged; if the signal disappears entirely, its contribution drops
+  out at the weight applicable to that path. One text the compiler refuses is read so too: a
+  character that goes on a name but cannot start one (a combining mark), after a character that is
+  no part of a name, straight before a token (`x; \u{301}unsafe { }`), which releases 0.8.3 to
+  0.11.2 report. And since the reader of tokens reads `r#unsafe` as a name (below), a construct at
+  its bound of 64 tokens that holds `r#unsafe` counts it as one token, as it counts `r#foo`:
+  `x.unwrap::<(r#unsafe, A, …)>()` with 30 `A` raises `panic_path_added` on the 0.11.2 release
+  candidate and nothing here, and the same with `r#foo` raises nothing on either (lane UNI's
+  series).
+- **Reports more than 0.11.2.** `r#unsafe` is the name `unsafe` to the reader of tokens (KI-369), as
+  `r#foo` is `foo`: `#[cfg(r#unsafe)]` over a test module or a test (also inside `all(…)`) emits
+  `test_skipped` (a custom predicate, unset under the ranker's default-build assumptions; rustc
+  1.99.1 sets it with `--cfg 'r#unsafe'`), and `assert_eq!(r#unsafe, r#unsafe)` or
+  `assert!(r#unsafe == r#unsafe)` emits `trivial_assert`; releases 0.11.0 to 0.11.2 report nothing
+  there, 0.8.3 and 0.10.0 a false `unsafe_added`. `r#unsafeé` is the name `unsafeé` (only its `r#`
+  is blanked), so `assert_eq!(r#unsafeé, unsafeé)` emits `trivial_assert`. The rule of
+  `unsafe_added` still reads `r#unsafe` blanked (OD-E): nothing raises it there.
+- **Stated, open (KI-368, narrowed):** the secret rows read the line as written, strings and
+  comments included, and keep their ASCII boundary, since a credential written straight after a
+  letter past ASCII in a string or a comment is plausibly real and a hunk can begin inside a string.
+  So a credential form inside a Rust identifier continued past ASCII is still a `secret_like` item,
+  and 33 such lines before a real item push that item off the list (the score and `signals` keep
+  it).
+- `tool.scorer_sha256` changes.
+
 ### Fixed
 
 - **What lane GATE's cuts left open in its tests is closed** (lane GATE-2, register KI-371; tests
