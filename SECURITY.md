@@ -581,8 +581,19 @@ that a default-mounts file names for `/run/secrets` (measured with
 `--default-mounts-file` given through `DDF_COUNCIL_PODMAN`; a `mounts.conf` by
 reading) are copied into the container's own `/run/secrets`, with no mount of
 their own, and a gate read them; a `base_hosts_file` copies a host file's
-lines into a gate's `/etc/hosts`. The
-controller removes the container by name and proves it gone before reading
+lines into a gate's `/etc/hosts`.
+In that Podman 6.2.1 measurement, the networked vendoring container's
+`/etc/resolv.conf` was generated from the host resolver configuration, and
+every container's `/etc/hosts` named the host LAN address as
+`host.containers.internal`.
+Until a later release closes these limits, run council gates only with a
+trusted Podman configuration that supplies none of those `volumes`, `netns =
+"host"`, default-mounts or `base_hosts_file` settings; include user and system
+`mounts.conf` and runtime words in `DDF_COUNCIL_PODMAN` in that check.
+0.11.2 also refuses a rootless Podman setup that uses the `vfs` storage driver
+or a RunRoot not backed by tmpfs; use the overlay driver and a tmpfs RunRoot
+for council gates.
+The controller removes the container by name and proves it gone before reading
 anything it wrote.
 
 The container runs as the controller's own `uid:gid`, taken from

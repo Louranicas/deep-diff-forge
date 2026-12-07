@@ -2257,8 +2257,10 @@ paragraph changes documents only):
   reaches a gate container (KI-380 to KI-382: `netns = "host"`, default-mounts content in
   `/run/secrets`, `base_hosts_file`). They are in this release and are stated in `SECURITY.md`,
   the release notes' known issues and advisory DDF-2026-013 by the commit that adds this bullet;
-  no code changed. The measurements are that lane's (its outputs are beside its plan); no reader
-  has reproduced them.
+  no code changed. The measurements are that lane's (its outputs are beside its plan, except
+  KI-382's, which only its plan reports; the tree review's Claude reader saw a `base_hosts_file`
+  line in `/etc/hosts` of a plain `podman run` of the gate image, `--network=none` included); no
+  reader has rerun them through a gate.
 
 **Not measured for 0.11.2** are an independent rescore, the owner's final release build, a
 complete four-shard diff-mutation result at the release tip, and a Codex client session.
