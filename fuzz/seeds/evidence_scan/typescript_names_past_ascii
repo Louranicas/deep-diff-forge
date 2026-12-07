@@ -11,3 +11,6 @@ x = aͺeval(y);
 f();
 let y = 4;
 execSync(c);
+f();
+let y = 5;
+x = a﻿eval(y);
