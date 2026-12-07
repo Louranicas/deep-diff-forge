@@ -226,22 +226,13 @@ fuzz_target!(|data: &[u8]| {
         // Which items the reading of 0.8.3 finds is said beside the list, item for item.
         let marks = file_evidence_released(file);
         assert_eq!(marks.len(), all.len());
-        let of_0_8_3: Vec<&Evidence> = all
-            .iter()
-            .zip(&marks)
-            .filter(|(_, m)| **m)
-            .map(|(e, _)| e)
-            .collect();
+        let of_0_8_3: Vec<&Evidence> =
+            all.iter().zip(&marks).filter(|(_, m)| **m).map(|(e, _)| e).collect();
         let released = || of_0_8_3.iter().copied();
         let listed = || ranked.evidence.iter().filter(|e| of_0_8_3.contains(e));
-        assert_eq!(
-            listed().count(),
-            released().count().min(MAX_EVIDENCE_PER_FILE)
-        );
+        assert_eq!(listed().count(), released().count().min(MAX_EVIDENCE_PER_FILE));
         assert!(
-            listed()
-                .zip(released())
-                .all(|(listed, found)| listed == found),
+            listed().zip(released()).all(|(listed, found)| listed == found),
             "the released items listed are not the first of the file"
         );
         for item in &ranked.evidence {
@@ -332,10 +323,7 @@ fn one_text_in_hunks(pick: u8, text: &str) {
     // A hunk past the bound is read alone; the first is read from the top of the file either way.
     let evidence = file_evidence(file);
     let mut state = RustLexerState::default();
-    let added = hunks
-        .iter()
-        .take(together.max(1))
-        .flat_map(|hunk| &hunk.lines);
+    let added = hunks.iter().take(together.max(1)).flat_map(|hunk| &hunk.lines);
     for line in added {
         let view = rust_lexer_view(&line.text, &mut state);
         let Some(number) = line.new_line else {
