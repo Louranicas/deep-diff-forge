@@ -2782,3 +2782,57 @@ fn the_threat_table_is_held_word_for_word() {
         }
     }
 }
+
+/// Ruling 1 of lane CLI, row 10: the first-run block and the hook table of
+/// `docs/reference/agent-hooks.md` quote the doctor's `error:` line, a session's start and the
+/// advice in the words the code writes. Each quote is made here from the code's own literal
+/// (`agent.rs`, `hook.rs`), so the document and the binary cannot drift apart unseen.
+#[test]
+fn the_reference_quotes_the_readiness_and_range_words_the_code_writes() {
+    let flat = |path: &str| {
+        repo_text(path)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let doc = flat("docs/reference/agent-hooks.md");
+    let agent = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
+    let hook = repo_text("crates/deep-diff-forge-cli/src/hook.rs");
+    for (source, literal, filled, name) in [
+        (
+            &agent,
+            "\"error: the chain is not ready: {}\"",
+            None,
+            "the error line",
+        ),
+        (
+            &agent,
+            "\"the judge answered the readiness probe. Weak checks: {}.\"",
+            Some("the judge answered the readiness probe. Weak checks: claims_verified."),
+            "the doctor's weak checks",
+        ),
+        (
+            &hook,
+            "\"- The judge answered the readiness probe. Weak checks: {}.\"",
+            Some("The judge answered the readiness probe. Weak checks: claims_verified: "),
+            "the start's weak checks",
+        ),
+        (
+            &hook,
+            "\"changes still present in the working tree relative to commit {short}, where this session began\"",
+            Some(
+                "changes still present in the working tree relative to the commit the session began from",
+            ),
+            "the advice's range",
+        ),
+    ] {
+        assert!(source.contains(literal), "{name}: the code's literal");
+        if let Some(filled) = filled {
+            assert!(doc.contains(filled), "{name}: agent-hooks.md");
+        }
+    }
+    assert!(
+        doc.contains("says \"error: the chain is not ready: the judge answered the readiness probe. Weak checks: claims_verified.\""),
+        "step 6's quote of the error line"
+    );
+}
