@@ -2934,4 +2934,10 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         commands.contains(&format!("the error is followed by \"{corpus}\"")),
         "eval's note: commands.md"
     );
+    // item 6: where deploy status says the gates run
+    let gates = product_const(&main, "DEPLOY_GATES_RUN");
+    assert!(
+        commands.contains(&format!("from 0.11.3 it says \"{gates}\"")),
+        "deploy status's gates: commands.md"
+    );
 }

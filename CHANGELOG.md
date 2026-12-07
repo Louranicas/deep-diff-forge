@@ -559,6 +559,10 @@ changes (register KI-362, its six items of 2026-12-06).
   followed by "note: the default corpus is fixtures/eval under the current directory: run eval
   from a clone's root or give --corpus DIR", or, with `--corpus`, "note: the corpus is the
   directory --corpus names: DIR". The error line and the exit status stay.
+- **Reports differently than 0.11.2: `deploy status` says where its gates run.** It said "(not run
+  by this command; run them with: just ci)" to a user of the binary, who has no justfile; it now
+  says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or
+  just ci)". The `--json` form, which has no such words, is unchanged.
 
 ## [0.11.2] - 2026-12-08
 

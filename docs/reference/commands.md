@@ -208,7 +208,7 @@ deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md 
 deep-diff-forge learn status [--json]                 # local receipts, scores, trust verdict
 echo '<receipt>' | deep-diff-forge learn record --stdin
 deep-diff-forge analyze <patch-file> <base-dir> <candidate-dir>   # deep-diff-forge.analysis.v1
-deep-diff-forge deploy status [--json]                # declared maturity and gate stack; the gates it names run from a clone (scripts/ci_local.sh, or just ci)
+deep-diff-forge deploy status [--json]                # declared maturity and gate stack; the gates it names run from a clone (scripts/ci_local.sh, or just ci): from 0.11.3 it says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or just ci)"
 deep-diff-forge deploy release [--json]               # per-target publication posture
 deep-diff-forge deploy doctor [--json] [--socket PATH] # can this machine run the daemon and Git? exit 6 if not
 deep-diff-forge doctor                                # runtime, cache, state and socket paths

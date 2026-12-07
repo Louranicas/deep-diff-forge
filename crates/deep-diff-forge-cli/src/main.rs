@@ -1933,10 +1933,15 @@ fn deploy_release(json: bool) {
     }
 }
 
+/// What `deploy status` says after the gates it names: where they run (register KI-362: it said
+/// "run them with: just ci" to a user of the binary, who has no justfile).
+const DEPLOY_GATES_RUN: &str = "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or just ci)";
+
 /// Emit a machine- or human-readable deployment status snapshot.
 ///
 /// Gates are reported `not-run`: this is a static snapshot, not a gate run, and the JSON says so
-/// with `"gates_run": false` (anchor E-06). Execute the gates with `just ci`.
+/// with `"gates_run": false` (anchor E-06). The gates run from a clone of the repository
+/// (`scripts/ci_local.sh`, or `just ci`), which a user of the binary alone does not have.
 fn deploy_status(json: bool) {
     use deep_diff_forge_core::{DeploymentStatus, GateState};
     const GATES: [&str; 7] = [
@@ -1977,10 +1982,7 @@ fn deploy_status(json: bool) {
             status.maturity.name()
         );
         let names: Vec<&str> = status.gates.iter().map(|g| g.name.as_str()).collect();
-        emitln!(
-            "gates:    {} (not run by this command; run them with: just ci)",
-            names.join(", ")
-        );
+        emitln!("gates:    {} {DEPLOY_GATES_RUN}", names.join(", "));
     }
 }
 
