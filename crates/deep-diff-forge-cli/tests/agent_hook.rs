@@ -17342,7 +17342,10 @@ fn earlier_uncommitted_changes_are_measured_only_while_they_are_there() {
     let advice = advice_in(&root, "staged");
     assert_eq!(advice.len(), 0, "staged: advice");
     let decision = stop_from(&root, "staged", &script);
-    assert_eq!(decision["decision"], "block", "staged: the stop did not block");
+    assert_eq!(
+        decision["decision"], "block",
+        "staged: the stop did not block"
+    );
     let reason = decision["reason"].as_str().unwrap_or_default();
     assert!(
         reason.contains("Staged changes in ") && reason.contains("FAIL"),
