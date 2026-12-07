@@ -569,7 +569,19 @@ refused (measured: such an entry reached the gate container, and code there
 read a host file); an entry at one of Podman's own file points whose source
 path ends as Podman's own does is not (KI-307, open). The init program (`--init`)
 is the trusted runtime's configuration: recorded, not verified. The
-configuration can change in the seconds between the probe and the gate. The
+configuration can change in the seconds between the probe and the gate. Four
+more ways of this class were measured on Podman 6.2.1 after this release's
+review and are not refused (KI-307 and KI-380 to KI-382, open): a `volumes`
+entry whose source is another container's own Podman file passes like the
+entry above; an operator's `containers.conf` `netns = "host"` applies to the
+networked dependency-vendoring container, which is started without a
+`--network` flag, so it runs in the controller's own network namespace and
+holds the host's `/sys` tree, while the no-network probe passes; host files
+that a default-mounts file names for `/run/secrets` (measured with
+`--default-mounts-file` given through `DDF_COUNCIL_PODMAN`; a `mounts.conf` by
+reading) are copied into the container's own `/run/secrets`, with no mount of
+their own, and a gate read them; a `base_hosts_file` copies a host file's
+lines into a gate's `/etc/hosts`. The
 controller removes the container by name and proves it gone before reading
 anything it wrote.
 

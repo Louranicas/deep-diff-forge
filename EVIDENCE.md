@@ -2250,5 +2250,15 @@ paragraph changes documents only):
   The MCP command printed by `agent setup --hooks` omitted `--allow-repo`. The client rehearsal
   supplied it. See KI-376 and KI-362.
 
+- **Found after the review, by the first lane of the next release (2026-12-07).** Measuring the
+  council's mount check on Podman 6.2.1 for KI-307, lane GATE-MOUNTS found the stated limit at all
+  six of Podman's file points (the release's lane had run three), a `volumes` entry sourced from
+  another container's own file passing, and three more ways an operator's Podman configuration
+  reaches a gate container (KI-380 to KI-382: `netns = "host"`, default-mounts content in
+  `/run/secrets`, `base_hosts_file`). They are in this release and are stated in `SECURITY.md`,
+  the release notes' known issues and advisory DDF-2026-013 by the commit that adds this bullet;
+  no code changed. The measurements are that lane's (its outputs are beside its plan); no reader
+  has reproduced them.
+
 **Not measured for 0.11.2** are an independent rescore, the owner's final release build, a
 complete four-shard diff-mutation result at the release tip, and a Codex client session.
