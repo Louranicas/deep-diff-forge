@@ -4895,13 +4895,13 @@ impl<'a> Bench<'a> {
 }
 
 /// `judged` with the files of `patch` whose content was not read (register KI-353, lane HOOKS of
-/// 0.11.3), decided by the command line's own reader ([`crate::fail_on::unread_files`] on the
-/// patch parsed as `--stdin-patch` parses it), said in the hook's own words
-/// ([`crate::fail_on::unread_lines`]). The one change of answer is a pass to a hold: a pass of a
-/// patch with such a file is a hold of the hook's (`hold.unread`), not silent; a hold and a fail
-/// keep their answer and name the files beside the judge's words; no verdict, and a hold the
-/// hook keeps once, stay as they are. A patch the hook cannot read again is said so, and a pass
-/// of it is held. Before, a binary the ranker could not read was given to the judge as a `GIT
+/// 0.11.3), decided by the command line's own reading ([`crate::sealed_review`], the function
+/// `--stdin-patch` and `--fail-on` read through, then [`crate::fail_on::unread_files`]), said in
+/// the hook's own words ([`crate::fail_on::unread_lines`]). The one change of answer is a pass to
+/// a hold: a pass of a patch with such a file is a hold of the hook's (`hold.unread`), not
+/// silent; a hold and a fail keep their answer and name the files beside the judge's words; no
+/// verdict, and a hold the hook keeps once, stay as they are. A patch that reading refuses is
+/// said so, with no file named or counted, and a pass of it is held. Before, a binary the ranker could not read was given to the judge as a `GIT
 /// binary patch` (an added file whole, a modified one as a delta) and whatever the judge's policy
 /// said of it was the stop's answer: under forge-warden 0.2.2's starter policy a modified binary
 /// with a credential appended passed in silence, where the command line's `--fail-on security`
@@ -4914,7 +4914,7 @@ fn with_unread(judged: Judged, patch: &[u8]) -> Judged {
         return judged;
     }
     let unread = unread_in(patch);
-    if unread.is_empty() {
+    if !unread.any() {
         return judged;
     }
     match judged {
@@ -4937,25 +4937,32 @@ fn with_unread(judged: Judged, patch: &[u8]) -> Judged {
     }
 }
 
-/// The hook's words of the files of `patch` whose content was not read ([`with_unread`]); none
-/// when every file was read.
-fn unread_in(patch: &[u8]) -> Vec<String> {
-    let parsed = std::str::from_utf8(patch)
-        .ok()
-        .and_then(|text| deep_diff_forge_patch::parse(text).ok());
-    match parsed {
-        Some(files) => {
-            let unread = crate::fail_on::unread_files(&files);
-            if unread.is_empty() {
-                Vec::new()
-            } else {
-                crate::fail_on::unread_lines(&unread)
+/// The hook's words of the files of `patch` whose content was not read ([`with_unread`]), read
+/// by the command line's own reading ([`crate::sealed_review`], no input contract); none when
+/// every file was read. Before (`2a8ae3b6`) the hook read the patch as UTF-8 and then parsed it,
+/// where the command line decodes it file by file: a patch with one line that is not UTF-8 (a
+/// text file in another encoding, which `--stdin-patch` reads) was taken as not read at all, a
+/// pass of it was held, and the sentence that said so was counted as a file (the first readers
+/// of lane HOOKS, KI-353).
+fn unread_in(patch: &[u8]) -> hook::NotRead {
+    match crate::sealed_review(patch, crate::InputGuards::NONE) {
+        Ok(review) => {
+            let unread = crate::fail_on::unread_files(review.files());
+            hook::NotRead {
+                lines: if unread.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::fail_on::unread_lines(&unread)
+                },
+                unknown: None,
             }
         }
-        None => vec![
-            "the change could not be read again to find the files its ranker did not read, so none is taken to be read".to_owned(),
-            "A person reads the change.".to_owned(),
-        ],
+        Err(error) => hook::NotRead {
+            lines: Vec::new(),
+            unknown: Some(format!(
+                "the change could not be read again by the command line's reading ({error})"
+            )),
+        },
     }
 }
 
@@ -6624,7 +6631,7 @@ fn tie(first: Judged, second: Judged, (based, accepted): (&str, Option<&str>)) -
         ) => Judged::Fail {
             rules: rules_of(rules, more),
             said: said_of(said, also),
-            unread: said_of(unread, also_unread),
+            unread: unread.or(also_unread),
         },
         (
             Judged::Hold {
@@ -6640,7 +6647,7 @@ fn tie(first: Judged, second: Judged, (based, accepted): (&str, Option<&str>)) -
         ) => Judged::Hold {
             rules: rules_of(rules, more),
             said: said_of(said, also),
-            unread: said_of(unread, also_unread),
+            unread: unread.or(also_unread),
         },
         (
             Judged::Hold { rules, said, .. },
@@ -8292,7 +8299,7 @@ fn sorted_commits(
                     Judged::Fail {
                         rules,
                         said,
-                        unread: Vec::new(),
+                        unread: hook::NotRead::default(),
                     },
                 ));
             }
@@ -8303,10 +8310,13 @@ fn sorted_commits(
                 // (a hold of the hook's alone for files it did not read keeps being the hook's: a
                 // later stop does not list it as held by the judge; one line, its class's
                 // meaning, and no file is counted again: KI-353)
-                let unread = if class == ReasonClass::HoldUnread {
-                    vec![class.meaning().to_owned()]
-                } else {
-                    Vec::new()
+                let unread = hook::NotRead {
+                    lines: if class == ReasonClass::HoldUnread {
+                        vec![class.meaning().to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                    unknown: None,
                 };
                 let mut unit = from_before(
                     id,
@@ -12247,7 +12257,7 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
         };
         let unread = match judged {
             Judged::Hold { unread, .. } | Judged::Fail { unread, .. } => {
-                crate::fail_on::unread_count(unread)
+                crate::fail_on::unread_count(&unread.lines)
             }
             _ => 0,
         };
@@ -16157,7 +16167,7 @@ mod tests {
                     .collect(),
             }],
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: hook::NotRead::default(),
         }
     }
 
@@ -16476,7 +16486,7 @@ mod tests {
                         .collect(),
                 }],
                 said: Vec::new(),
-                unread: Vec::new(),
+                unread: hook::NotRead::default(),
             })
         };
         // the lines of `now` that `then` does not have, or has with fewer items
@@ -21466,12 +21476,12 @@ mod tests {
         let fail = |id: &str| Judged::Fail {
             rules: vec![rule(id, false, id)],
             said: vec![format!("note of {id}")],
-            unread: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let hold = |id: &str| Judged::Hold {
             rules: vec![rule(id, true, id)],
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let none = |reason: &str, class| Judged::Unjudged {
             reason: reason.to_owned(),
@@ -21561,7 +21571,7 @@ mod tests {
                     "note of no-secrets".to_owned(),
                     "judged under two policies: the one first recorded (commit aaaaaaa) and the one at HEAD (commit ccccccc); the stricter stands".to_owned()
                 ],
-                unread: Vec::new(),
+                unread: hook::NotRead::default(),
             }
         );
         for (first, second) in [
@@ -21618,7 +21628,7 @@ mod tests {
                     "note of no-todo".to_owned(),
                     "note of no-secrets".to_owned()
                 ],
-                unread: Vec::new()
+                unread: hook::NotRead::default()
             }
         );
         let tied = united(hold("ci-is-owned"), hold("no-spawn"), &words);
@@ -21630,12 +21640,12 @@ mod tests {
         let one = Judged::Fail {
             rules: vec![rule("no-secrets", false, "a.rs")],
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let other = Judged::Fail {
             rules: vec![rule("no-secrets", false, "b.rs")],
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let Judged::Fail { rules, .. } = united(one, other, &words) else {
             panic!()
@@ -21654,7 +21664,7 @@ mod tests {
         let claims = Judged::Hold {
             rules: Vec::new(),
             said: vec!["note claims_unverified: c".to_owned()],
-            unread: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let claims_told = united(claims.clone(), Judged::Pass, &words);
         assert_ne!(claims_told, claims);
@@ -21718,17 +21728,17 @@ mod tests {
             Judged::Fail {
                 rules: vec![rule("a", false)],
                 said: Vec::new(),
-                unread: Vec::new(),
+                unread: hook::NotRead::default(),
             },
             Judged::Hold {
                 rules: vec![rule("b", true)],
                 said: Vec::new(),
-                unread: Vec::new(),
+                unread: hook::NotRead::default(),
             },
             Judged::Hold {
                 rules: Vec::new(),
                 said: vec!["note claims_unverified: c".to_owned()],
-                unread: Vec::new(),
+                unread: hook::NotRead::default(),
             },
             Judged::Refused {
                 class: ReasonClass::HoldVersionGap,

@@ -448,9 +448,16 @@ fn unit(kind: &str, commit: Option<&str>, judged: &Judged) -> Value {
         } if class.is_work() => ("unjudged", json!([]), &[][..], Some(sentence.as_str())),
         Judged::Refused { sentence, .. } => ("hold", json!([]), &[][..], Some(sentence.as_str())),
     };
-    json!({"unit": kind, "commit": commit, "ranker": null, "advice_only": null, "advice_unread": null, "outcome": outcome, "rules": rules, "judge_notes": said.len(),
+    let mut doc = json!({"unit": kind, "commit": commit, "ranker": null, "advice_only": null, "advice_unread": null, "outcome": outcome, "rules": rules, "judge_notes": said.len(),
            "judge_note_codes": said.iter().map(|words| note_code(words)).collect::<Vec<_>>(), "reason": reason,
-           "unread_files": unread_files(judged)})
+           "unread_files": unread_files(judged)});
+    // (which files were not read is not known: the patch could not be read again; never a file)
+    if let Judged::Hold { unread, .. } | Judged::Fail { unread, .. } = judged
+        && let Some(why) = &unread.unknown
+    {
+        doc["unread_unknown"] = json!(why);
+    }
+    doc
 }
 
 /// The hook's own lines of the files of a unit whose content was not read (register KI-353):
@@ -459,6 +466,7 @@ fn unit(kind: &str, commit: Option<&str>, judged: &Judged) -> Value {
 fn unread_files(judged: &Judged) -> Vec<String> {
     match judged {
         Judged::Hold { unread, .. } | Judged::Fail { unread, .. } => unread
+            .lines
             .split_last()
             .map(|(_, files)| files.to_vec())
             .unwrap_or_default(),
@@ -611,6 +619,7 @@ fn unit_text(unit: &Value, out: &mut Vec<String>) {
         } else if matches!(unit["outcome"].as_str(), Some("hold" | "fail"))
             && unit["rules"].as_array().is_none_or(Vec::is_empty)
             && unit["unread_files"].as_array().is_none_or(Vec::is_empty)
+            && unit["unread_unknown"].is_null()
         {
             out.push("  the judge named no rule and nothing beside its rules".to_owned());
         }
@@ -619,6 +628,9 @@ fn unit_text(unit: &Value, out: &mut Vec<String>) {
             out.push(format!(
                 "  deep-diff-forge itself, not the judge, names {unread} line(s) of files whose content was not read: a person reads them (unread_files in the --json form)"
             ));
+        }
+        if !unit["unread_unknown"].is_null() {
+            out.push("  deep-diff-forge itself, not the judge, could not read the change again to find which files were not read: a person reads it (unread_unknown in the --json form)".to_owned());
         }
         if let Some(ranker) = unit["ranker"].as_str() {
             out.push(format!(
@@ -655,7 +667,7 @@ mod tests {
             "expired waiver 0 for rule r: owner o, expired 2026-01-01".to_owned(),
             "note Bad Code: words".to_owned(),
         ];
-        let mut doc = json!({"units": [unit("uncommitted", None, &Judged::Hold { rules: vec![], said, unread: vec![] })],
+        let mut doc = json!({"units": [unit("uncommitted", None, &Judged::Hold { rules: vec![], said, unread: hook::NotRead::default() })],
                              "unjudged": null, "stop": {"differences": []}});
         let said = text(&doc);
         assert!(
@@ -669,7 +681,7 @@ mod tests {
             &Judged::Fail {
                 rules: vec![],
                 said: vec![],
-                unread: vec![],
+                unread: hook::NotRead::default(),
             }
         )]);
         assert!(

@@ -20343,7 +20343,20 @@ fn unread_case(case: &str, committed: bool) -> (Value, PathBuf, Scratch) {
     ));
     let root = repository(&scratch);
     let (script, _) = reading_judge(&scratch);
-    // a base that holds a binary, a file to rename, and a submodule's source
+    // every patch the judge is given is kept, for the differential member (ruling 1 row 1)
+    let patches = scratch.join("patches");
+    std::fs::create_dir(&patches).unwrap();
+    let body = std::fs::read_to_string(&script).unwrap();
+    let keep = format!(
+        "n=0; while [ -e '{0}/p'$n ]; do n=$((n+1)); done; cp \"$patch\" '{0}/p'$n\nprintf 'PATCH-NAMES",
+        patches.display()
+    );
+    assert!(body.contains("printf 'PATCH-NAMES"), "{body}");
+    write_program(&script, &body.replacen("printf 'PATCH-NAMES", &keep, 1));
+    // a base that holds a binary, a file to rename, a file Git does not diff as text, and a
+    // submodule's source
+    std::fs::write(root.join(".gitattributes"), "opaque.txt -diff\n").unwrap();
+    std::fs::write(root.join("opaque.txt"), "plain words\n").unwrap();
     std::fs::write(
         root.join("data.bin"),
         [0_u8, 1, 2, 3, 0, 9, 8, 7].repeat(64),
@@ -20387,6 +20400,16 @@ fn unread_case(case: &str, committed: bool) -> (Value, PathBuf, Scratch) {
             git(&root, &["mv", "old.rs", "new.rs"]);
         }
         "text" => std::fs::write(root.join("t.rs"), "fn t() {}\n").unwrap(),
+        // (ruling 1 rows 1, 3 and 5)
+        "latin1" => std::fs::write(root.join("l.rs"), b"// caf\xe9\n").unwrap(),
+        "name-latin1" => {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::fs::write(root.join(OsStr::from_bytes(b"caf\xe9.rs")), "fn c() {}\n").unwrap();
+        }
+        "diff-attr" => std::fs::write(root.join("opaque.txt"), "other words\n").unwrap(),
+        "binary-rename" => {
+            git(&root, &["mv", "data.bin", "moved.dat"]);
+        }
         "judge-holds" => {
             binary(&root);
             std::fs::write(root.join("h.rs"), "// HOLDME\n").unwrap();
@@ -20545,5 +20568,152 @@ fn hooks_hold_case(case: &str, file: &str, committed: bool, hooks: &str, hooks_h
                     && unit["unread_files"] == json!(["\"data.bin\": binary: not read"]))),
             "agent check does not say the hook's hold: {doc:#}"
         );
+    }
+}
+
+/// The first readers of lane HOOKS (ruling 1 row 1, register KI-353). The hooks read a unit's
+/// patch to find its unread files as the command line reads it (decoded file by file), not as
+/// UTF-8 first: a text file with one Latin-1 byte, which `--stdin-patch` reads, is read, so a
+/// pass of the judge's stays a silent pass, with a ledger record `pass`, as on 0.11.2. Built at
+/// `2a8ae3b6` it was a HOLD "has files whose content was not read", naming a sentence as a file.
+#[test]
+fn a_text_file_in_another_encoding_is_read_by_the_hooks_as_the_command_line_reads_it() {
+    for committed in [true, false] {
+        let form = if committed { "commit" } else { "tree" };
+        let (decision, root, _kept) = unread_case("latin1", committed);
+        assert!(
+            decision.is_null(),
+            "latin1 ({form}): a file the command line reads is held as not read: {decision}"
+        );
+        let entries = ledger(&root);
+        assert!(
+            entries.iter().any(|record| record["outcome"] == "pass")
+                && entries
+                    .iter()
+                    .all(|record| record["outcome"] != "hold"
+                        && record.get("unread_files").is_none()),
+            "latin1 ({form}): {entries:?}"
+        );
+    }
+}
+
+/// Ruling 1 rows 1 and 5 (lane HOOKS, register KI-353): a differential. For each kind of change,
+/// uncommitted, under a judge that passes, the files the stop names as not read are exactly the
+/// files `--stdin-patch --rank --fail-on security` (no `--accept-unread`) refuses as not read, on
+/// the very patch the judge was given. (A file `.gitattributes` marks `-diff` reaches the judge
+/// as text, so it is read: the hooks' patch is not cut by the repository's own attributes.)
+#[test]
+fn the_hooks_name_as_unread_exactly_what_fail_on_refuses() {
+    for case in [
+        "text",
+        "latin1",
+        "binary-modified",
+        "binary-added",
+        "submodule",
+        "diff-attr",
+        "binary-rename",
+    ] {
+        let (decision, _root, kept) = unread_case(case, false);
+        let named = |text: &str, prefix: &str| -> std::collections::BTreeSet<String> {
+            text.lines()
+                .filter_map(|line| line.trim_start().strip_prefix(prefix))
+                .filter(|line| line.starts_with('"'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let hooks = if decision.is_null() {
+            std::collections::BTreeSet::new()
+        } else {
+            named(allowed(&decision), "- ")
+        };
+        let mut refused = std::collections::BTreeSet::new();
+        let mut patches = 0;
+        for entry in std::fs::read_dir(kept.join("patches")).unwrap() {
+            let patch = std::fs::read(entry.unwrap().path()).unwrap();
+            patches += 1;
+            let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+                .envs(ISOLATE)
+                .args(["--stdin-patch", "--rank", "--fail-on", "security"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&patch).unwrap();
+            let out = child.wait_with_output().unwrap();
+            refused.extend(named(&String::from_utf8_lossy(&out.stderr), ""));
+        }
+        assert!(patches > 0, "{case}: the judge was given no patch");
+        assert_eq!(
+            hooks, refused,
+            "{case}: the hooks' unread files differ from what --fail-on refuses"
+        );
+        let expected = match case {
+            "binary-modified" => &["\"data.bin\": binary: not read"][..],
+            "binary-added" => &["\"new.png\": binary: not read"][..],
+            "submodule" => &["\"sub\": submodule: not read"][..],
+            "binary-rename" => &["\"moved.dat\": binary: not read"][..],
+            _ => &[][..],
+        };
+        assert_eq!(
+            hooks.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected,
+            "{case}: not the files expected"
+        );
+    }
+}
+
+/// Ruling 1 row 3 (lane HOOKS, register KI-353): a patch the command line's reading refuses (here
+/// a file whose name is not UTF-8: "invalid, non-UTF-8 or unsafe Git path", which `--stdin-patch`
+/// refuses too) is said so, in deep-diff-forge's own words, and a pass of it is held; no file is
+/// named or counted: the ledger has no `unread_files`, `agent check` lists none in `unread_files`
+/// and says why in `unread_unknown`. Built at `2a8ae3b6`, the sentence was listed and counted as
+/// a file (`unread_files: 1`).
+#[test]
+fn a_patch_the_command_line_cannot_read_is_held_with_no_file_counted() {
+    for committed in [true, false] {
+        let form = if committed { "commit" } else { "tree" };
+        let (decision, root, kept) = unread_case("name-latin1", committed);
+        let said = allowed(&decision).to_owned();
+        assert!(
+            said.starts_with("deep-diff-forge: HOLD. This change (")
+                && said.contains("deep-diff-forge itself names this, not the judge: the change could not be read again by the command line's reading (patch parse failed: invalid, non-UTF-8 or unsafe Git path at line ")
+                && said.contains("so which of its files were not read is not known; a person reads the change.")
+                && !said.contains("\n- "),
+            "name-latin1 ({form}): {said}"
+        );
+        let entries = ledger(&root);
+        assert!(
+            entries
+                .iter()
+                .any(|record| record["outcome"] == "hold" && record["class"] == "hold.unread")
+                && entries
+                    .iter()
+                    .all(|record| record.get("unread_files").is_none()),
+            "name-latin1 ({form}): the unknown count is recorded as a number: {entries:?}"
+        );
+        if !committed {
+            let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+                .envs(ISOLATE)
+                .env("HOME", home())
+                .current_dir(&root)
+                .args(["agent", "check", "--json", "--judge"])
+                .arg(kept.join("judge"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let doc: Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+            assert!(
+                doc["units"]
+                    .as_array()
+                    .is_some_and(|units| units.iter().any(|unit| unit["outcome"] == "hold"
+                        && unit["unread_files"] == json!([])
+                        && unit["unread_unknown"]
+                            .as_str()
+                            .is_some_and(|why| why.contains("could not be read again")))),
+                "agent check counts the sentence as a file: {doc:#}"
+            );
+        }
     }
 }

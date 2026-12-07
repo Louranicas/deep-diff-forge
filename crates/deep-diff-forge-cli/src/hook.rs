@@ -962,6 +962,31 @@ pub(crate) fn post_tool_output(advice: Option<&str>) -> Option<String> {
     })
 }
 
+/// What deep-diff-forge itself says of the files of a unit's patch whose content was not read
+/// (lane HOOKS of 0.11.3, register KI-353): never the judge's words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NotRead {
+    /// The files, each with its kind ([`crate::fail_on::unread_lines`]: a line a file, at most
+    /// 32, then a count of the others), then what makes the product
+    /// read each kind; empty when every file was read, or when which files is not known.
+    pub(crate) lines: Vec<String>,
+    /// Why which files were not read is not known: the patch could not be read again by the
+    /// command line's reading. Never a file, never counted.
+    pub(crate) unknown: Option<String>,
+}
+
+impl NotRead {
+    /// Whether the hook names anything: files, or that it cannot know them.
+    pub(crate) fn any(&self) -> bool {
+        !self.lines.is_empty() || self.unknown.is_some()
+    }
+
+    /// `self`, else `other` (two halves of one unit read one patch: at most one carries it).
+    pub(crate) fn or(self, other: Self) -> Self {
+        if self.any() { self } else { other }
+    }
+}
+
 /// What the judge said about the session's change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Judged {
@@ -969,14 +994,12 @@ pub(crate) enum Judged {
     Pass,
     /// forge-warden exit 8: a person has to look. `rules` are the rules that hold; `said` is
     /// what the judge wrote that is not a rule (its notes). `unread` is the hook's own words,
-    /// never the judge's: the files of the patch whose content was not read, each with its kind,
-    /// and what makes the product read them ([`crate::fail_on::unread_lines`]); a pass of a
-    /// patch that has such files is a hold with no rule and no note of the judge's (lane HOOKS
-    /// of 0.11.3, register KI-353).
+    /// never the judge's ([`NotRead`]); a pass of a patch that has such files is a hold with no
+    /// rule and no note of the judge's (lane HOOKS of 0.11.3, register KI-353).
     Hold {
         rules: Vec<RuleOutcome>,
         said: Vec<String>,
-        unread: Vec<String>,
+        unread: NotRead,
     },
     /// forge-warden exit 7. `rules` are the rules that fail and then the rules the judge
     /// holds for ([`RuleOutcome::held`]); `said` is what the judge wrote that is not a rule
@@ -985,7 +1008,7 @@ pub(crate) enum Judged {
     Fail {
         rules: Vec<RuleOutcome>,
         said: Vec<String>,
-        unread: Vec<String>,
+        unread: NotRead,
     },
     /// No verdict: the judge or the policy is missing, no ranker is admitted, the judge failed
     /// or timed out. Never a pass. `class` says why, for the ledger; no decision reads it.
@@ -1453,12 +1476,12 @@ pub(crate) fn judged(
         Some(8) => verdict_of(8, "hold", &|| Judged::Hold {
             rules: rules("hold"),
             said: verdict.map_or_else(Vec::new, |document| said_beside_rules(document, false)),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         }),
         Some(7) => verdict_of(7, "fail", &|| Judged::Fail {
             rules: [rules("fail"), rules("hold")].concat(),
             said: verdict.map_or_else(Vec::new, |document| said_beside_rules(document, true)),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         }),
         Some(4) => Judged::Unjudged {
             reason: format!(
@@ -1497,7 +1520,7 @@ pub(crate) fn class_of(judged: &Judged, blocks: bool) -> ReasonClass {
             rules,
             said,
             unread,
-        } if rules.is_empty() && said.is_empty() && !unread.is_empty() => ReasonClass::HoldUnread,
+        } if rules.is_empty() && said.is_empty() && unread.any() => ReasonClass::HoldUnread,
         Judged::Hold { rules, .. } if !rules.is_empty() => ReasonClass::HoldRule,
         Judged::Hold { said, .. }
             if said.iter().any(|words| !stops_words(words))
@@ -1535,7 +1558,7 @@ pub(crate) fn stop_judged(
                 ),
                 SAID_CHARS,
             )],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         },
         Judged::Hold {
             rules,
@@ -1711,9 +1734,14 @@ fn rules_text(rules: &[RuleOutcome], failed: bool) -> String {
 /// The hook's own words of the files of a change whose content was not read (`unread`, from
 /// [`crate::fail_on::unread_lines`]: a line a file, then what makes the product read each kind),
 /// said after the judge's and never among them (lane HOOKS of 0.11.3, register KI-353).
-fn unread_text(unread: &[String]) -> String {
+fn unread_text(unread: &NotRead) -> String {
     use std::fmt::Write as _;
-    let Some((remedy, files)) = unread.split_last() else {
+    if let Some(why) = &unread.unknown {
+        return format!(
+            "deep-diff-forge itself names this, not the judge: {why}, so which of its files were not read is not known; a person reads the change.\n"
+        );
+    }
+    let Some((remedy, files)) = unread.lines.split_last() else {
         return String::new();
     };
     let mut text = String::from(
@@ -1735,7 +1763,7 @@ fn judge_holds(judged: &Judged) -> bool {
             rules,
             said,
             unread,
-        } => !rules.is_empty() || !said.is_empty() || unread.is_empty(),
+        } => !rules.is_empty() || !said.is_empty() || !unread.any(),
         Judged::Refused { .. } => true,
         _ => false,
     }
@@ -2440,14 +2468,18 @@ fn unit_within(
     });
     // the hook's own files not read keep one line too, never among the judge's (KI-353)
     let not_read = unread
+        .lines
         .split_last()
         .and_then(|(_, files)| files.first())
-        .map_or_else(String::new, |first| {
-            format!(
-                "deep-diff-forge itself names this, not the judge: files of the change were not read, so a person reads them (the first: {})\n",
-                end_cut(first, SAID_BRIEF)
-            )
-        });
+        .map_or_else(
+            || unread_text(unread),
+            |first| {
+                format!(
+                    "deep-diff-forge itself names this, not the judge: files of the change were not read, so a person reads them (the first: {})\n",
+                    end_cut(first, SAID_BRIEF)
+                )
+            },
+        );
     // with the first path of each rule alone when even a share of the room is too little
     let left = room.saturating_sub(brief.len() + beside.len() + not_read.len());
     let with_paths = rules_brief(rules, failed, left);
@@ -3101,7 +3133,7 @@ mod tests {
                 },
             ],
             said: vec!["note x at p: words".to_owned()],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let lines = lines_whole(&failed);
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -3204,7 +3236,7 @@ mod tests {
         let fail = Judged::Fail {
             rules: Vec::new(),
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         assert_eq!(class_of(&fail, true), ReasonClass::FailNew);
         assert_eq!(class_of(&fail, false), ReasonClass::FailStands);
@@ -3212,7 +3244,7 @@ mod tests {
         let hold = |rules: Vec<RuleOutcome>, said: &[&str]| Judged::Hold {
             rules,
             said: said.iter().map(|words| (*words).to_owned()).collect(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let rule = RuleOutcome {
             id: "r".to_owned(),
@@ -3339,7 +3371,7 @@ mod tests {
                 })
                 .collect(),
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         }
     }
 
@@ -3386,7 +3418,7 @@ mod tests {
             Judged::Fail { rules, said, .. } => Judged::Hold {
                 rules,
                 said,
-                unread: Vec::new(),
+                unread: NotRead::default(),
             },
             other => other,
         };
@@ -3580,14 +3612,14 @@ mod tests {
                     })
                     .collect(),
                 said: Vec::new(),
-                unread: Vec::new(),
+                unread: NotRead::default(),
             }
         };
         let held = |n: usize, rules: usize| match failing(n, rules) {
             Judged::Fail { rules, said, .. } => Judged::Hold {
                 rules,
                 said,
-                unread: Vec::new(),
+                unread: NotRead::default(),
             },
             other => other,
         };
@@ -3765,7 +3797,7 @@ mod tests {
                 .map(|(path, items)| rule(path, *items))
                 .collect(),
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let mut remembered: Vec<String> = Vec::new();
         // (what the tree's failure is at this stop, whether the stop blocks)
@@ -3978,7 +4010,7 @@ mod tests {
         let without = Judged::Fail {
             rules: Vec::new(),
             said: vec!["a waiver has expired".to_owned()],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let text = |units: &[TreeJudged]| match decide_stop_trees(units, &[], RANGE) {
             StopDecision::Block { reason } => reason,
@@ -3993,7 +4025,7 @@ mod tests {
         let held = Judged::Hold {
             rules,
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         assert!(text(&[uncommitted(&held)]).ends_with(SOURCE));
         let standing = [uncommitted(&with_rule)];
@@ -4110,7 +4142,7 @@ mod tests {
                     .collect(),
             }],
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let StopDecision::Block { reason } = decide_stop(&rule(MAX_FINDINGS), &[], RANGE) else {
             panic!("a fail blocks")
@@ -4139,7 +4171,7 @@ mod tests {
         let hold = Judged::Hold {
             rules: Vec::new(),
             said: vec!["note n: d".to_owned()],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let none = Judged::Unjudged {
             reason: "the ranker did not answer in time".to_owned(),
@@ -4284,7 +4316,7 @@ mod tests {
                 })
                 .collect(),
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let StopDecision::Block { reason } = decide_stop(&long, &[], RANGE) else {
             panic!("a fail blocks")
@@ -4312,7 +4344,7 @@ mod tests {
                 &Judged::Hold {
                     rules,
                     said,
-                    unread: Vec::new(),
+                    unread: NotRead::default(),
                 },
                 &[],
                 RANGE,
@@ -5539,7 +5571,7 @@ mod tests {
             judged: Some(Judged::Fail {
                 rules,
                 said: Vec::new(),
-                unread: Vec::new(),
+                unread: NotRead::default(),
             }),
             holds,
         };
@@ -6068,7 +6100,7 @@ mod tests {
                 violations: vec![("test_removed".to_owned(), "tests/a.rs".to_owned(), 1)],
             }],
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let StopDecision::Allow {
             message: Some(message),
@@ -6242,7 +6274,7 @@ mod tests {
                     .collect(),
             }],
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let kept = |count: usize| uncommitted_failures(&[uncommitted(&many(count))]);
         assert_eq!(kept(LINES_KEPT).len(), LINES_KEPT);
@@ -6280,7 +6312,7 @@ mod tests {
                     .collect(),
             }],
             said: vec!["note x: s\u{1b}[31m\u{202e}".to_owned()],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let StopDecision::Allow {
             message: Some(message),
@@ -6429,7 +6461,7 @@ mod tests {
                     1
                 ))],
                 said: Vec::new(),
-                unread: Vec::new()
+                unread: NotRead::default()
             }
         );
         // A verdict that fails for one rule and holds for another keeps both: the failing
@@ -6457,7 +6489,7 @@ mod tests {
                     2
                 )],
                 said: Vec::new(),
-                unread: Vec::new()
+                unread: NotRead::default()
             }
         );
         assert_eq!(
@@ -6468,7 +6500,7 @@ mod tests {
                     "expired waiver 0 for rule no-silent-suppression: owner @you, expired 2020-01-01"
                         .to_owned()
                 ],
-                unread: Vec::new(),
+                unread: NotRead::default(),
             }
         );
         assert_eq!(
@@ -6479,7 +6511,7 @@ mod tests {
                     "note patch_unverifiable: unsupported file mode 160000 (a submodule or unknown file type); coverage cannot be verified, so nothing passes by default"
                         .to_owned()
                 ],
-                unread: Vec::new(),
+                unread: NotRead::default(),
             }
         );
     }
@@ -6518,7 +6550,7 @@ mod tests {
         let alone = Judged::Fail {
             rules: rules.iter().filter(|rule| !rule.held).cloned().collect(),
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         assert_eq!(
             uncommitted_failures(&[uncommitted(&both)]),
@@ -6597,7 +6629,7 @@ mod tests {
         let both = Judged::Fail {
             rules: failed,
             said: vec!["expired waiver 1 for rule x: owner @o, expired 2020-01-01".to_owned()],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let StopDecision::Block { reason } = decide_stop(&both, &[], RANGE) else {
             panic!("a fail blocks")
@@ -6642,7 +6674,7 @@ mod tests {
                 violations: vec![("secret_like".to_owned(), "lib/a.rs".to_owned(), items)],
             }],
             said: said.iter().map(|words| (*words).to_owned()).collect(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         assert!(matches!(
             decide_stop(&with(1, &[]), &[], RANGE),
@@ -6672,7 +6704,7 @@ mod tests {
         let lines = failure_lines(&Judged::Fail {
             rules,
             said,
-            unread: Vec::new(),
+            unread: NotRead::default(),
         });
         assert_eq!(lines.values().copied().collect::<Vec<_>>().len(), 3);
         let rule_line = line_key("no-secrets\0secret_like\0lib/a.rs");
@@ -6684,7 +6716,7 @@ mod tests {
         let more = failure_lines(&Judged::Fail {
             rules: more,
             said: Vec::new(),
-            unread: Vec::new(),
+            unread: NotRead::default(),
         });
         assert_eq!(more, BTreeMap::from([(rule_line, 2)]));
     }
@@ -6721,7 +6753,7 @@ mod tests {
         let hold = Judged::Hold {
             rules: Vec::new(),
             said: vec!["note n: d".to_owned()],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let decide =
             |trees: &[TreeJudged], blocked: &[String]| decide_stop_trees(trees, blocked, RANGE);
@@ -6904,7 +6936,7 @@ mod tests {
         let long = Judged::Hold {
             rules: Vec::new(),
             said: vec!["n".repeat(SAID_CHARS); SAID_KEPT],
-            unread: Vec::new(),
+            unread: NotRead::default(),
         };
         let mut units: Vec<TreeJudged> = (1..=4).map(|n| unit(n, &long, Holds::Now)).collect();
         units.push(unit(5, &failing, Holds::Now));
@@ -7137,7 +7169,7 @@ mod tests {
                     said: vec![format!(
                         "exit 7 is the judge's fail, so the stop is held; its verdict could not be read, so which rules failed is not known: {reason}"
                     )],
-                    unread: Vec::new()
+                    unread: NotRead::default()
                 },
                 "{what}"
             );
@@ -7505,7 +7537,7 @@ mod tests {
             judged: Some(Judged::Hold {
                 rules: Vec::new(),
                 said: said.iter().map(|word| (*word).to_owned()).collect(),
-                unread: Vec::new(),
+                unread: NotRead::default(),
             }),
             holds: Holds::Never,
         };
