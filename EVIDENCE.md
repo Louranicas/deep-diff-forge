@@ -1,13 +1,13 @@
 # Deployment Evidence — L0 → L9 (… + Daemon + Release + Learning)
 
-## Status 2026-10-31 (0.5.0)
+## Status 2026-12-08 (0.11.2 prepared for its tag)
 
-**Kind:** append-only evidence log. Each section is dated or session-tagged and records what was measured then. Sections are not rewritten. Later sections correct earlier ones.
+**Kind:** append-only evidence log. Each section is dated or session-tagged and records what was measured then. Sections are not rewritten. Later sections correct earlier ones. This status block is the one exception: it is replaced when it goes stale (it said "Status 2026-10-31 (0.5.0)" until 2026-12-02 and named `v0.5.0` as the newest release, eleven tags (six minor versions) late).
 
-**Current at 0.5.0:**
+**Current at 0.11.2 (prepared, not yet tagged):**
 
-- The newest evidence is at the end of this file: [v0.5.0 release readiness (2026-10-31)](#v050-release-readiness-2026-10-31); before it, [v0.4.0 release readiness (2026-10-30)](#v040-release-readiness-2026-10-30), then [daemon metrics overhead](#daemon-metrics-overhead-2026-10-30) and [findings verification by address](#findings-verification-by-address-2026-10-30). The fuzz numbers in [v0.3.0 release readiness (2026-10-29)](#v030-release-readiness-2026-10-29) supersede the 2026-10-28 ones, which predate the last parser change.
-- Published GitHub releases are `v0.1.0`, `v0.2.0`, `v0.3.0` (2026-10-29), `v0.4.0` (2026-10-30) and `v0.5.0` (2026-10-31), each by owner decision. `v0.2.1` was never tagged.
+- The newest evidence is at the end of this file: [0.11.2 release preparation (2026-12-07)](#0112-release-preparation-2026-12-07) and, before it, [Council gate images measured on the owner's machine](#council-gate-images-measured-on-the-owners-machine) (moved there from `docs/REVIEW_COUNCIL.md`); before them, [0.11.1 release preparation (2026-11-28)](#0111-release-preparation-2026-11-28). 0.11.1 has no section written after its tag (`v0.11.1`, 2026-11-29); what it shipped is in [its release notes](docs/release-notes/0.11.1.md), and what 0.11.2 ships is in [its notes](docs/release-notes/0.11.2.md).
+- Released versions are the tags `v0.1.0` to `v0.11.1` (`git tag`; `v0.11.2` is the owner's at the tag), each by owner decision; `v0.2.1` was never tagged. To v0.8.3 they were built and published by GitHub's release workflow; from 0.8.4 they are built on the owner's machine and published as [the release document](docs/RELEASE_AND_PUBLICATION.md) says.
 - crates.io was on hold by owner decision until 2026-11-23, when the owner lifted the hold: 0.9.0's crates were published on 2026-11-23, and from 0.10.0 publishing is a step of the release ([release document](docs/RELEASE_AND_PUBLICATION.md)). That wording replaced the older "token-gated" wording in the L8 and L9 sections. A configured token alone publishes nothing: the publish job in `.github/workflows/release.yml` runs only on a `v*` tag **and** when the repository variable `DDF_CRATES_IO` is `open`. `deep-diff-forge deploy release` reported `crates.io blocked` up to 0.9.0 (measured with the binary); from 0.10.0 it reports every target `published`.
 - The 2026-10-26 section ends with "Nothing is tagged or published". That refers to the council stack only. The `v0.1.0` and `v0.2.0` GitHub releases already existed.
 - Test counts in older sections (568, 765, 794) are counts at that time and are not current.
@@ -2066,3 +2066,278 @@ and built and published the same way ([local release](docs/RELEASE_AND_PUBLICATI
   Forgejo, the release build of the tag, the signatures of its `SHA256SUMS` and of its
   `RELEASE-MANIFEST.json`, publishing the files, and crates.io. None had happened when this
   section was written.
+
+## Council gate images measured on the owner's machine
+
+Moved here on 2026-12-07 (release preparation of 0.11.2, register KI-361) from step 2 of
+"Operator setup" in [`docs/REVIEW_COUNCIL.md`](docs/REVIEW_COUNCIL.md#operator-setup), where it
+read as if it held for every machine. These are measurements of the owner's machine, word for word
+as they stood there: on this host, `podman image inspect` gives the tag
+`localhost/ddf-council-gate:20261026c` the image ID
+`8f4ea620d02155bfb4dd97dd43a1d2dff1147f6d3739ab0a6125ea687a5f2d4b` (measured 2026-10-26; its
+build log shows the crate checksum `OK` and both patches applied). Earlier images: `:20261026b`
+(`32976d40…`) honours a bare `#[test]` in its strict build; `:20261026a` (`d739908e…`) has no
+strict build; `:20261025c` (`74a31d36…`) has neither. `:20261025b` (`d26503c7…`) lacks
+`/opt/ddf-probe-writable`, so the planted-breach test's positive control fails on it. The first
+image, `:20261025` (`bb89cf38…`), lacked `git` and a C++ compiler. Council r4's tests and fuzz
+gates failed closed on it: the Git-backed fixtures could not run, and `libfuzzer-sys` could not
+compile.
+
+## 0.11.2 release preparation (2026-12-07)
+
+Written by the release-preparation lane (REL) on the branch `release/0.11.2-prep`, based on the
+release branch's tip at the cut, `5960786e` (thirty-one packages on the published 0.11.1). Every
+figure names its command or its log; nothing is rounded up. Where this section quotes a record of
+the project's own plan (the known-issues register, a package's landing record), the record is the
+source and is named.
+
+**The local gate.** `scripts/ci_local.sh` has 37 steps from 0.11.2 (36 in 0.11.0 and 0.11.1; lane
+CN added "council sandbox planted breaches (real Podman)"). On the release branch's tip `5960786e`,
+the integration gate `gate-rawunsafe-merge-1` (2026-12-07, per commit, run alone): "steps passed:
+37, skipped: 0, failed: 0"; the test step 692.0 s ("skipped: 10 tests ignored; 56 of the generated
+differential's 64 seeds"), the council sandbox suite against real Podman 31.3 s, the release-script
+self-test 174.3 s, the contract matrix 164.9 s with 39 real rows run and 0 skipped. Its receipt
+(`ci-local.*.receipt.json`) names each step's status, time and what it skipped; it holds no test
+counts. The gate of the release-prepared commit is the lane's last step (its line is in the
+hand-back of the lane, not here), and the owner's release tool runs it again, in full mode, on the
+tag's commit.
+
+**The test counts.** `scripts/test_step.sh` run alone on `98c5d046` (this branch: the version, the
+corrections, the advisory, the notes and the documents; EVIDENCE.md, which no test reads, not yet),
+2026-12-06 18:24:41Z to 18:36:12Z (log `test-step-98c5d046.log` of the lane): pass 1, 3,359 tests
+passed, 0 failed, 10 ignored, in 104 test binaries and doc-test groups; pass 2, the 7 tests
+`crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE` names, alone on one thread, each once, 7 passed
+(the `test result:` lines of its log, summed). An earlier run on `26e16b51` counted 3,358 passed and
+1 failed in pass 1: the contract test read the changelog while it was being written (a link to the
+advisory before the advisory's file existed); the same test passes at every commit of the branch.
+
+**CI on the release branch's tips** (the register's rulings; each run read to the end of the
+macOS tests, Linux arm64 tests and deploy gate-feature jobs):
+
+| Tip | Packages on it | Run | Result |
+| --- | --- | --- | --- |
+| `1320b958` | MAC2 | 47635186858 | every non-mutation job green, macOS included (the first such run since lane CN landed on 2026-12-03) |
+| `3f894857` | STREAM | 47639021939 | every non-mutation job green |
+| `6a97e36b` | SDK | 47645728458 | every non-mutation job green |
+| `cc50c130` | DEPS-2 | 47651616206, on the CI-only commit `47ae9f3b` | the three test jobs green, 0 failing |
+| `7790620a` | RANK-ATTR | 47657894478, on the CI-only commit `25f2e786` | the three test jobs green, 0 failing |
+| `c8417fc0` | GATE-IN | 47670086455, on the CI-only commit `7c49b6ca` | the three test jobs green, 0 failing |
+| `07186db2` | C2.4 | 47678309403, through the CI-only branch | macOS, Linux arm64 and the deploy gate green |
+| `5960786e` | GATE, RAW-UNSAFE | the run was being read when this section was written | not in the records read |
+
+Seven tips in a row green. Since lane DEPS-2 landed (`cc50c130`), the release branch's draft pull
+request into GitHub's `main` conflicts (GitHub's `main` holds Dependabot's own bump of the fuzz
+oracle's lexer; register KI-363) and GitHub starts no run on it: each later tip ran as a CI-only
+commit with exactly the tip's tree and two parents (the tip, GitHub's `main`) on the branch
+`ci/release-tip-on-main`. The release's merge into GitHub's `main` conflicts in `fuzz/Cargo.toml`
+and `fuzz/Cargo.lock`; the release's side (the lexer 0.186.0) resolves it. The mutation shards do
+not finish in the workflow's time (the owner's queue).
+
+**The readers of each package** (the `rounds` line of each landing record, shortened; the
+records say who found what, and the register numbers what they found):
+
+| Package | Merge | Tier | Readers and rounds |
+| --- | --- | --- | --- |
+| S1 | `92ed34bf` | not recorded | one fix round on two rulings of the orchestrator; no reader round |
+| P5e | `f8bd6f33` | three readers | Astra, Vesper and a fresh Claude reviewer: three reads, two fix rounds, the claim then cut by a ruling |
+| C1 | `07b79313` | A | round 1: three NO-GO; one fix round; a confirming read, each reader its own findings |
+| T1 | `259fb843` | B | no reader round (the orchestrator's reruns; readers at the tree review) |
+| C3 | `608f15b0` | A | review 1: three NO-GO; one fix round (13 rows); confirming read: Vesper GO, Claude GO, Astra NO-GO on words; closing by exact cuts; C3b re-read by its finder: GO |
+| C2 part one | `03ea4d86` | A | review 1: three NO-GO; one fix round (14 rows); confirming read: three NO-GO (two highs by the Claude reviewer); closing by ruling 2; the two highs re-read by their finder: GO |
+| C2 part two | `bd85e59e` | A | review: three NO-GO, three highs; one fix round (10 rows); confirming read: three NO-GO on small points; closing (8 rows); the finders' re-reads: Vesper GO, the Claude reviewer: the code holds |
+| QA2a with QA2c | `8359a8fb` | B | no reader round (three merge gates; readers at the tree review) |
+| QA2b | `87a99648` | B | no reader round (a test; readers at the tree review) |
+| T1.4 with H1 | `1e9057b3` | A (sentences), B (tests) | review: three NO-GO (15 mediums, 15 lows); one fix round (15 rows); confirming read: the Claude reviewer GO, Astra ten of sixteen closed, Vesper one low; closing by ruling 2 |
+| DS | `1327e556` | A | review: three NO-GO (KI-259 to KI-261 found); one fix round; confirming read: Vesper GO, Astra and the Claude reviewer NO-GO on one MCP silence (KI-267) and words; closing; Astra's re-read |
+| TUI | `b414af5e` | A | review: three NO-GO (KI-254 to KI-258 found); one fix round (12 rows); confirming read: Vesper GO; closing; the landed tip shown frame-identical |
+| C2.8b | `9b1394a1` | A | review: three NO-GO (a refusal the base did not have); one fix round (13 rows); confirming read: three NO-GO on one exemption; closing |
+| QA2d | `416f02e8` | B | Astra NO-GO (four mediums in the tests); fix round; Astra GO after a closing; a fresh Claude reviewer NO-GO (two mediums); closing 2: the Claude reviewer GO |
+| ESC | `cfd52998` | A | round 1: three NO-GO, the quoted form not broken (12 rows); fix round: Vesper GO, Astra GO, the Claude reviewer NO-GO (a cut site); closings to the final readers' GO (Vesper and the Claude reviewer on c23dab81) |
+| DEPS | `711fa275` | B | one read: a fresh Claude reviewer GO, Vesper GO; no fix round |
+| CN | `0179f7f3` | A | round 1: three NO-GO, no container escape (16 rows); round 2: three NO-GO on the mount check and the waiver checker (13 rows); round 3 and a closing |
+| C2.10 | `b2f5f051` | A | round 1: Vesper, Astra and the Claude reviewer (F1 high: the FIFO leak open for a 4,096-byte name); one fix round; confirming reads; every row tight |
+| AGY-1 | `80c00dc4` | A | round 1: three NO-GO (two false sentences; places kept for 0.8.3's items); one fix round; Vesper GO, the Claude reviewer GO; the last documents commits read by no reader (the record says so) |
+| VIEWS | `bf97cf02` | A | three readers, a fix round, a confirming read and four closings (a quadratic cursor cost found by Vesper, 2.2 s to 0.066 s); landed on the convergence rule for its last words |
+| C2.8m | `d4b4de4a` | A | Vesper GO, the Claude reviewer GO, Astra NO-GO (two sentences); a closing: Vesper GO, the Claude reviewer GO; Astra's neighbouring phrases cut (the convergence rule) |
+| LEARN | `222272ea` | B | Astra and a fresh Claude reviewer: round 1 NO-GO; one fix round (6 rows); a confirming read; a closing (3 rows): the code right for both; the last document words landed on the convergence rule |
+| MAC2 | `1320b958` | A | round 1: Vesper GO, the Claude reviewer GO, Astra NO-GO (two claims, two test weaknesses); fix round: the Claude reviewer GO; closing: Astra GO |
+| STREAM | `3f894857` | A | round 1: three NO-GO (finding 3 open on a casefold file system); fix round (10 rows); round 2: three NO-GO (a hand-written index path); closing: Vesper GO, the Claude reviewer GO; the merge read by the Claude reviewer: GO |
+| SDK | `6a97e36b` | B | round 1: Astra NO-GO, the Claude reviewer NO-GO (sentences, one missing check); one fix round; the Claude reviewer GO; Astra's two wordings cut as she wrote them |
+| DEPS-2 | `cc50c130` | C | the Claude reviewer GO on the CodeQL half; Astra verified the checksum, the source, the differential and its plant; one wording replaced by hers |
+| RANK-ATTR | `7790620a` | A | round 1: Vesper GO; Astra NO-GO (three wordings); the Claude reviewer NO-GO (KI-360 found); fix round: Astra GO; the Claude reviewer GO with one cut |
+| GATE-IN | `c8417fc0` | A | round 1: Vesper GO; Astra NO-GO (three mediums); the Claude reviewer NO-GO (high: a root made again at its path was served); fix round (15 rows): the Claude reviewer GO, Vesper GO with a cut, Astra's cuts made |
+| C2.4 | `07186db2` | A | round 1: three NO-GO (KI-358 found by Vesper); fix round (20 rows); confirming read: three NO-GO, each on its own rows (KI-365 stated); a closing: Vesper GO and the Claude reviewer GO |
+| GATE | `b3b3d529` | B | round 1: the Claude reviewer GO, Astra NO-GO (a late reply could be forgotten); fix round (11 rows): the Claude reviewer GO; Astra's three cuts made |
+| RAW-UNSAFE | `5960786e` | A | round 1: the Claude reviewer GO, Vesper NO-GO (KI-368), Astra NO-GO (four sentences); fix round (9 rows): Vesper GO, the Claude reviewer GO with one cut, Astra's two cuts made |
+
+A thirty-second package, lane ENV-2 (KI-372, KI-373: found after the cut in the published 0.11.1 and
+on `5960786e`), landed before the tag as `078052b3` on the release branch and was merged into this
+branch as `a3e8aa42` (its landing record `ENV2.md`): its integration gate `gate-env2-merge-1` 37 of
+37, run alone; two CI runs through CI-only commits of the lane's exact tree (47689329520 and
+47693319197), each read to the end, every non-mutation job green; readers: round 1 Vesper GO, the
+Claude reviewer GO, Astra NO-GO (four wordings), one fix round of words and members, then three GO on
+`f88858ea`.
+
+**Plants.** Twenty-five of the thirty-two landing records mention mutation checks ('plants'). Some
+give individual checks and outcomes, while others give a lane total or a per-row result. The orchestrator did not rerun the lanes' plants and tables (C2.10;
+CN, 32 plants; DS, 17; ESC, 18; TUI, 45; QA2d), as the records say.
+
+**The tree review, pass 1** (on `3f894857`, 2026-12-06): the reference documents (a fresh Claude
+reader: ten false sentences in seven places, none a security claim) and `SECURITY.md` (Vesper: one
+false sentence, the learning-store reader's provenance; the threat table's rows 1 to 12 agree with
+their elaborations). Register KI-357. Each of the eleven sentences is corrected in this branch's
+commit `26e16b51`, the corrected wording checked on the 0.11.2 binary first (the findings limit:
+23,643 one-member findings answered over `rpc`, 23,671 refused; 65,521 of 68 bytes answered,
+65,569 refused). Four stated limits that no kept test holds are register KI-359 (open).
+
+**The first-run rehearsal** (the frozen binary of `3f894857`, a private home, 2026-12-06): about
+ninety commands behaved as documented; twelve findings, one blocking (a judged stop could not be
+reached from the documents alone). Register KI-361 and KI-362. The documents' findings are
+corrected in `26e16b51`; the product's words (KI-362) are open. **This lane walked the first judged
+stop** on a machine whose owner had enrolled its Git (a root-owned
+`/etc/forge-warden/git-allowlist.toml`; without it every stop is UNJUDGED), in a new repository with
+a private home, the 0.11.2 binary and forge-warden 0.2.2 (a build
+of its repository's `main`; `~/.local/bin/forge-warden`, SHA-256 `4858017884eee91e…`):
+`forge-warden init > warden.toml` (exit 0); a `[producer]` table with this binary's SHA-256;
+`forge-warden lint warden.toml` (exit 0, 15 rules); `agent setup --client claude --hooks` (exit
+0, the judge named by its path); the block merged into `.claude/settings.json`; both files
+committed; `agent doctor --gate` exit 7 with one link not ready, `claims_verified`; a session's
+start (exit 0, "One link is weak: claims_verified"); a commit, then a stop: exit 0, silent, a
+`pass` in the ledger; an uncommitted credential, then a stop: `decision: block`. Without the
+`[producer]` table `agent doctor --gate` failed `chain` ("the policy has no [producer] sha256
+allowlist"). Not walked: installing forge-warden (no release of that version exists). The same steps
+with a build of forge-warden's released 0.2.1 (the `0.2.1-build` of `scripts/contract-matrix/binaries.tsv`)
+gave a v0 starter policy, `agent doctor --gate` exit 0, a commit passed and a credential blocked
+(measured by the tree review's Claude reader on 2026-12-07, `rel0112-review/claude-tree-3.md`).
+
+**Measured on the release tree after the lane** (the merge `2c002adf` on `integrate/0.11.2`, whose
+tree is the lane's `09b45b98`; by the orchestrator on 2026-12-07; the commit that adds this
+paragraph changes documents only):
+
+- **Gate and CI.** The per-commit gate on `2c002adf` passed all 37 steps, including the eight
+  fixed differential seeds. CI on that exact tree (run 47707160342): Linux arm64 tests, macOS
+  tests, macOS launchd agent, deploy gate-feature, review controller mutation and fuzz evidence,
+  bench, declared Rust 1.88 compatibility, supply chain audit and secret scan, all green; all
+  four diff-mutation shards started their mutation step and were cancelled before completion.
+- **Release build, dry run.** `scripts/release_local.sh build` on `2c002adf`: two builds from two
+  exports, one SHA-256 (`8cea4ffb…`); the receipt names that gate run (37 steps, 0 failed, no
+  uncommitted changes) and the manifest's `binary_sha256` is the digest of the binary in the
+  archive; its `scorer_sha256` is `563482a6…`, the value the release notes state; `sha256sum -c
+  SHA256SUMS`: five files OK. Receipt and manifest were read field by field. This is not the
+  owner's release run: that run builds again from the release commit.
+- **Fuzzing.** In a separate checkout at `2c002adf`, the campaign reported no tracked changes.
+  All 21 targets exited 0 with a 300-second fuzzing budget per target, using seeds copied from
+  the tree or generated by its script. The receipt records nightly-2026-10-25 and a run from
+  22:26:41Z on December 6 to 00:12:59Z on December 7. No files were present under
+  `fuzz/artifacts` when checked.
+- **A real client session.** Three headless Claude Code 2.1.333 sessions ran in a new fixture
+  repository with `--setting-sources project,local`, the hooks in `.claude/settings.json`, and
+  private DDF state. The client started the three hooks from the block `agent setup --client
+  claude --hooks` printed (it names
+  the lane's frozen binary, SHA-256 `408374c1…`), and forge-warden 0.2.2 judged the stops, as the
+  ledger records: a commit, `pass`; an uncommitted edit flagged for a credential-shaped line and
+  missing accompanying tests, `fail` (the client was blocked once, repaired nothing and told its
+  user why), then `fail_stands`; an uncommitted edit,
+  `hold` (`claims_unverified`). In a third session the client loaded the MCP server from a
+  `--mcp-config` file, saw nine tools and called `review_change`; a raw stdio session gave the
+  same nine names and the same `input_sha256`. Not exercised: the interactive client, a user's
+  own global hooks beside the product's, a session resumed or compacted, Codex. The session
+  report records documentation and message issues. It records no incorrect verdict.
+  In the first-run block, step 2 hashed the first `deep-diff-forge` on `PATH`. This commit adds
+  a sentence about choosing the hook executable. At step 3 the operator extracted the hooks JSON
+  from mixed output. With the starter policy, `agent doctor --gate` exited 7. Its stderr began
+  with 'error: the chain is not ready' and ended with 'refused: 1 checks failed (agent doctor)'.
+  The MCP command printed by `agent setup --hooks` omitted `--allow-repo`. The client rehearsal
+  supplied it. See KI-376 and KI-362.
+
+- **Found after the review, by the first lane of the next release (2026-12-07).** Measuring the
+  council's mount check on Podman 6.2.1 for KI-307, lane GATE-MOUNTS found the stated limit at all
+  six of Podman's file points (the release's lane had run three), a `volumes` entry sourced from
+  another container's own file passing, and three more ways an operator's Podman configuration
+  reaches a gate container (KI-380 to KI-382: `netns = "host"`, default-mounts content in
+  `/run/secrets`, `base_hosts_file`). They are in this release and are stated in `SECURITY.md`,
+  the release notes' known issues and advisory DDF-2026-013 by the commit that adds this bullet;
+  no code changed. The measurements are that lane's (its outputs are beside its plan, except
+  KI-382's, which only its plan reports; the tree review's Claude reader saw a `base_hosts_file`
+  line in `/etc/hosts` of a plain `podman run` of the gate image, `--network=none` included); no
+  reader has rerun them through a gate.
+
+**The owner's first release run stopped at its gate; lane DEPS-3 (2026-12-07).** The owner's
+release run on `f706037f` (GitLab `main`, the merge of `505b5325`; started 21:26 AEDT) ended "steps
+passed: 33, skipped: 0, failed: 4" and tagged nothing: "cargo-deny (bans, licenses, sources,
+advisories)", "cargo-deny fuzz harness", "cargo audit (strict advisory gate)" and "cargo audit fuzz
+lockfile" refused `serde_json` 1.0.154 for RUSTSEC-2026-0649 ("Deserializing RawValue from Map
+skips JSON validation") and RUSTSEC-2026-0650 ("Parsing Value from untrusted input can overflow
+stack"), both dated 2026-12-06 and patched in 1.0.157 (the advisory database's commit
+`c3bc49d6`, committed 2026-12-07 20:18 AEDT; the integration gate `gate-ki380-2`, whose log ends at
+14:48 AEDT that day, had passed the same four steps on the same tree). Lane DEPS-3:
+
+- **The update** (`01ca4db0`): the three exact pins (`-cli`, `-review`, `-sdk`) to `=1.0.157`;
+  `cargo update -p serde_json --precise 1.0.157` in the workspace and in `fuzz/` moved only
+  `serde_json`'s version and checksum lines of each lock. The checksum `debc07d7…` equals the
+  registry index's `cksum` for 1.0.157 and the SHA-256 of the cached crate archive; 1.0.157 is the
+  newest release in the index, not yanked, with 1.0.154's normal dependencies and features and
+  `rust-version` 1.71 (`cargo info serde_json@1.0.157` and the index entry). The SBOM was
+  regenerated by `scripts/security/generate_spdx_sbom.py` (`serde_json`'s package entry, its
+  relationships and the document namespace move). After it, `cargo deny --locked check` and `cargo
+  audit --deny warnings` passed on both locks, and the daemon's `json_bound` tests passed (7). The
+  sizes `json_bound.rs` reads from `serde_json` were read again in 1.0.157: `src/value/de.rs` is
+  byte-identical, `src/read.rs` adds only a function behind `raw_value`, and the recursion limit is
+  128 in both.
+- **Reach, measured.** `cargo tree --locked --offline -e features -i serde_json`, on both locks at
+  the release commit and at `v0.11.1`: the product's `serde_json` has the features `default` and
+  `std` only (a second instance with `preserve_order` is a build dependency of `tree-sitter`'s
+  build script). By reading 1.0.154's source, the key `$serde_json::private::RawValue` is read as a
+  raw value only under the feature `raw_value`, and the type `RawValue` exists only with it. The
+  advisory's payload (its `payload(n)`, built by a small program: 400 layers, 1,706,801 bytes;
+  1,000 layers, 10,267,001 bytes) was given to the published 0.11.1 binary (`39d8922b…`) and to the
+  release candidate (`408374c1…`, `serde_json` 1.0.154) by the lane's `doors.py`, each run under a
+  6 GiB address-space limit, an 8 MiB stack limit, a timeout and a private home (2026-12-07 22:02
+  AEDT). Both binaries gave the same answer at every door:
+
+  | Door | 400 layers | 1,000 layers |
+  | --- | --- | --- |
+  | `mcp` input, after `initialize` | the payload alone: no answer (it has no id); as `explain_exit_code`'s arguments: `isError`, "unknown argument: $serde_json::private::RawValue"; the next `ping` answered; exit 0 | the same |
+  | `rpc` input | -32600 "method must be a non-empty string of at most 256 bytes"; as `daemon.health`'s params: -32602 "daemon.health takes no param '$serde_json::private::RawValue'"; the next request answered; exit 0 | the same |
+  | the daemon's socket (`daemon start --foreground`) | the same three answers; the daemon still running, then stopped with exit 0 | the same |
+  | a hook's input (`agent hook post-tool --client claude`) | the payload alone: "the hook did not run: the hook input is for , not PostToolUse. Nothing was judged.", exit 0; as a PostToolUse's `tool_input`: exit 0, nothing printed | the same |
+  | the judge's standard output (`agent check --base HEAD~1 --judge J`, an uncommitted change) | the unit `unjudged`: "its document is not a whole forge-warden.verdict.v2: it does not name the schema forge-warden.verdict.v2", exit 0 | the unit `unjudged`: "the judge was stopped before it gave a verdict (this run had 30.0 seconds, the most one run of the judge has)", exit 0, in about a second: the payload is over the 4 MiB the judge's standard output may hold, and the judge was stopped there before its output was read as JSON |
+  | `learn record --stdin` | exit 4, "invalid receipt: deserialize error: missing field `file_hash`" | the same |
+  | `findings verify --findings FILE` | exit 0, the line refused (`refused: 1`) | exit 4, "over the 8388608-byte limit" |
+  | the learning store (`learn status --json`) | exit 3, refused by size before it is read as JSON (0.11.1: "receipt record exceeds the per-record budget"; the candidate: "holds a line longer …") | the same |
+  | the project's ledger (`agent verify-branch HEAD~1..HEAD --json`) | exit 7, "line 1 of the ledger … is not a record of this build" | the same |
+  | the project's policy record (`agent hook session-start --client claude`) | exit 0, "line 1 is not a record of this build" | exit 0, the record "is larger than 4194304 bytes" |
+
+  The positive control, in the same run and under the same limits: `serde_json` 1.0.154 alone,
+  parsing the 400-layer payload into a `Value` on a spawned thread (2 MiB stack): built with the
+  product's features, an object with one member; built with `raw_value`, "has overflowed its
+  stack", SIGABRT; 1.0.157 with `raw_value`, "unsupported nesting of RawValue". Not run as doors:
+  the hooks' session state file, the review council's journal and reports, and the other readers
+  of a JSON file; each is the same `serde_json` build.
+- **The test** (`92c487a0`): `crates/deep-diff-forge-cli/tests/serde_json_advisories.rs` builds the
+  payload at run time and holds the build without `raw_value`, the daemon's line door on a 2 MiB
+  thread, and the `rpc`, `mcp` and hook doors of the binary. Plants, each in a scratch clone with
+  its own target directory, `raw_value` switched on in the daemon crate: on the base `f706037f`
+  (`serde_json` 1.0.154) the first test failed with its words ("serde_json is built with
+  raw_value"), the second aborted the test binary ("has overflowed its stack", SIGABRT) and the
+  third failed with "deep-diff-forge [\"rpc\"] ended by a signal" (the binary's main thread
+  overflowed); on the lane's `92c487a0` (1.0.157) the first failed with its words and the other two
+  on the code -32700 (the second's message: "unsupported nesting of RawValue at line 1 column
+  122"), a refusal and not a crash. The base without a plant passed all three.
+
+Checked by the orchestrator on 2026-12-07, by commands of his own, on the lane's commit `7d8cd0f9` (the commit
+that adds this paragraph changes documents only). CI run 47811950897 on a commit with exactly that tree
+(`bf26e5b9`): the nine jobs that are not diff-mutation shards ended green, read from the run's whole job list
+(Linux arm64 tests, macOS tests, macOS launchd agent, deploy gate-feature, supply chain audit, declared Rust 1.88
+compatibility, secret scan, bench, review controller mutation and fuzz evidence); the four diff-mutation shards
+were started and cancelled. The frozen build (sha256 `9b9f3b06…`) against the release candidate (`408374c1…`):
+standard output, standard error and exit status, nothing replaced, on the comparison corpus's 7,715 patches in
+four forms (`--json`, `--rank --json`, `--diagnostics --json`, `--diagnostics`): 0 differing runs of 30,860; the
+same comparison of the candidate against the published 0.10.0 on 200 of the patches differs in 724 of 800 runs.
+The advisory's payload of 400 and of 1,000 layers on the standard input of `rpc`, alone and as the `params` of
+`daemon.health`: the published 0.11.1, the candidate and the frozen build each answered -32600 and -32602 and
+ended with exit status 0; in the same run the lane's control program built with `raw_value` ended by SIGABRT on
+both sizes and the one without it parsed both.
+
+**Not measured for 0.11.2** are an independent rescore, the owner's final release build, a
+complete four-shard diff-mutation result at the release tip, and a Codex client session.

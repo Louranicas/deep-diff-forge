@@ -9,7 +9,7 @@ Items on hold for lack of hardware are under
 
 | Phase | State | What exists at `v0.11.0` / what remains |
 | --- | --- | --- |
-| 0. Vocabulary and contracts | Done | Core model, exit-code registry with unified exit 7 (11 reason classes on stderr `refused: <text> (<tag>)`, closed-stdout verdict-refusal preservation), `envelope` (`ddf.result.v1`), `schema [result\|exit-codes\|signals\|diagnostics]`, `explain`, `--self-test`, `doctor`, `claude-code-contract`, `chain-contract`, `cluster-contract`, `loom-contract`. |
+| 0. Vocabulary and contracts | Done | Core model, exit-code registry with unified exit 7 (12 reason classes on stderr `refused: <text> (<tag>)`, closed-stdout verdict-refusal preservation), `envelope` (`ddf.result.v1`), `schema [result\|exit-codes\|signals\|diagnostics]`, `explain`, `--self-test`, `doctor`, `claude-code-contract`, `chain-contract`, `cluster-contract`, `loom-contract`. |
 | 1. Patch baseline | Mostly done | Strict 42-shape Git header conformance parser (`CONFORMANCE.md`), `judge_patch`, `git_raw.rs`, `-U0` unanchored hunk refusal (`HunkPlacedElsewhere`), empty/prose `--stdin-patch` refusal without `--allow-empty` (exit 4 `no_patch_in_input`), renderer, side-by-side and inline projections, `--stdin-patch` with `--json`, `--jsonl`, `--rank [--fail-on]`, `--diagnostics [--fail-on]`, `--cluster`, `--layout`, `--outline`, `--hunks`. Remaining: `--plain` and `--exit-code` do not exist (refused as unknown options); the pipeline has ingest and render stages only. |
 | 2. Pager and terminal review | Partial | Done: stdin patch, Git selections (`--git-working-tree`, `--git-staged`, `--git-range`) with `--text` binary re-read and stray-byte lossy code-evidence reading ([DDF-2026-006](advisories/DDF-2026-006.md)), file-pair diff (`deep-diff-forge [--] <old> <new>`, two regular files), Rust syntax highlighting, keyboard and mouse TUI. Remaining: directory-pair diff, Git external-diff/difftool mode, automatic width-based layout and a stacked layout. |
 | 3. Structural diff | Partial | Done: tree-sitter with the Rust grammar only, byte (`2 MiB`) and node (`200,000`) budgets and a cooperative time budget, token-level structural diff with reformat-only and best-effort moved-block detection (`structural <old> <new>`). Remaining: more languages, structural spans tied to hunks. |
@@ -18,11 +18,15 @@ Items on hold for lack of hardware are under
 | 6. App surfaces | Partial | Done: TUI cockpit tested through key sequences (`tui/src/ui.rs`, `TestBackend`), its live loop (`tui/src/run.rs`), bare `review` in a pseudo-terminal (`cli/tests/review_tty.rs`), and macOS `/dev/tty` key reading (`crossterm` `use-dev-tty`). Remaining: desktop, web, IDE and forge adapters. |
 | 7. Daemon | Partial | Done: Unix-socket JSON-RPC 2.0, **protocol 3** with **17 methods** (adding paged `diff.diagnostics` with `document_sha256`, `daemon.metrics` JSON/Prometheus textfile export + systemd/launchd service units, `findings.verify`), sessions, `engine.methods`, `0700`/`0600` permissions, `SO_PEERCRED`/`getpeereid` on both ends, `<socket>.lock`, parallel admission under 128 MiB in-flight cap, 80 MiB line cap, `--allow-repo`, graceful drain on `daemon stop`/signals, and `--log-format json`. Remaining: AST and line-index cache, subscriptions. |
 | 8. Cluster and loom | Cluster partial, loom withdrawn | Done: `deep-diff-forge-cluster` with contiguous shards, join policies and a receipt, run by `--cluster`. Two dimensions run: patch and risk (`cluster-contract`). Withdrawn 2026-10-31: the `cluster` and `chain` subcommands (served by `--cluster` and shell composition), the semantic, agent, runtime, storage, history and presentation lanes, and the loom (`loom` refused with exit 2). |
-| 9. Deployment spine | Done | CI (`ci.yml` + `codeql.yml`, 13 required checks up to 0.8.3; weekly `campaign.yml`); local 36-step replica gate (`scripts/ci_local.sh`, including `diagnostics contract`, `scripts/contract_matrix.sh`, `release-script self-test`); reproducible local Linux x86_64 release builds since 0.8.4 (`scripts/release_local.sh`, glibc 2.34 floor, signed `SHA256SUMS` and from 0.11.0 signed `RELEASE-MANIFEST.json`); signed tags on GitLab (place of release), Gitea and Forgejo; GitHub release-page mirror; 14 workspace crates published on crates.io (hold lifted 2026-11-23; release step from 0.10.0); `deploy status\|release\|doctor`; hostile daemon soak; PR `bench (base vs head)` comparison; council exit code 3 (`recorded_incomplete`) and [DDF-2026-004](advisories/DDF-2026-004.md) decision-journal recovery. |
+| 9. Deployment spine | Done | CI (`ci.yml` + `codeql.yml`, 13 required checks up to 0.8.3; weekly `campaign.yml`); local 37-step replica gate (`scripts/ci_local.sh`, including `diagnostics contract`, `scripts/contract_matrix.sh`, `release-script self-test`); reproducible local Linux x86_64 release builds since 0.8.4 (`scripts/release_local.sh`, glibc 2.34 floor, signed `SHA256SUMS` and from 0.11.0 signed `RELEASE-MANIFEST.json`); signed tags on GitLab (place of release), Gitea and Forgejo; GitHub release-page mirror; 14 workspace crates published on crates.io (hold lifted 2026-11-23; release step from 0.10.0); `deploy status\|release\|doctor`; hostile daemon soak; PR `bench (base vs head)` comparison; council exit code 3 (`recorded_incomplete`) and [DDF-2026-004](advisories/DDF-2026-004.md) decision-journal recovery. |
 | 10. Learning loop | Partial | Done: local-only strategy receipts (`learn record --stdin`), scoring and trust (`learn status`), library-only learners (`PlannerLearner`, `RankingWeights`, `AnnotationTrust`, `PromotionPolicy`); labelled evaluation corpus (`fixtures/eval/MANIFEST.json`, **73 cases** with **155 declared items** [130 `known_miss` + 25 `known_false_positive`], `eval`, `deep-diff-forge.eval.v0`); and 9-workload benchmarks (`bench`, `deep-diff-forge.bench.v0`, `scripts/bench_compare.py`). Remaining: nothing emits receipts automatically; `learn record` does not take `bench.v0` or `eval.v0`; no wiring of learned weights into ranking. See [LEARNING_LOOP.md](LEARNING_LOOP.md). |
 
 Release and publication:
 
+- **0.11.2** (2026-12-08) is a security release covering the fixes in [DDF-2026-013](advisories/DDF-2026-013.md).
+  See the [release notes](release-notes/0.11.2.md) for repository reads, the hooks' scratch and
+  environment, server roots, unread files at the gate and the council's sandbox. The owner's release
+  run signs and verifies tag `v0.11.2` and pushes it to GitLab, Gitea and Forgejo.
 - **0.11.1 is released** (the signed tag `v0.11.1`, 2026-11-30): two policies a stop and
   `agent policy-accept`, the fix of [DDF-2026-012](advisories/DDF-2026-012.md); the session's lock wherever
   its state is kept; the state directory that ignores itself; messages under long paths; the
@@ -55,13 +59,11 @@ Release and publication:
   `release.yml`'s publish job, which runs only when the repository variable `DDF_CRATES_IO` is
   `open` (a configured token does not open it), is not used.
 
-Production readiness (2026-10-28 verdict): ready for its declared scope, a local single-user
-review tool (CLI, daemon, `rpc`, `mcp`, SDKs) on Linux and macOS, released as GitHub binaries.
-The last verdict (2026-11-18) found 0.9.0 not production-ready yet; none of 0.8.4 to 0.11.1 has
-had an independent rescore, and 0.11.1's mapping of every `SECURITY.md` sentence to a test a
-plant turns red is not met ([evidence](../EVIDENCE.md)).
-Not claimed at that verdict: crates.io (subsequently published from `v0.9.0` on 2026-11-23; release
-step from `v0.10.0`), a multi-user or shared-host daemon (still out of scope at `v0.11.0`).
+Production readiness: the last verdict (2026-11-18) found 0.9.0 not production-ready yet; none of
+0.8.4 to 0.11.1 has had an independent rescore, and 0.11.1's mapping of every `SECURITY.md`
+sentence to a test a plant turns red is not met ([evidence](../EVIDENCE.md)). The earlier dated
+verdicts are in the [project history](release-notes/README.md#project-history) and
+[PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
 
 Residual risks (open):
 

@@ -68,11 +68,11 @@ RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --worksp
 
 `just gate-feature` runs formatting, compilation, clippy, pedantic clippy, workspace tests and
 the contract probes; `just docs` runs the rustdoc check above, and `just gate-release` runs both.
-`scripts/ci_local.sh` (or `just ci`) runs all 36 steps of the local gate (replicating the
+`scripts/ci_local.sh` (or `just ci`) runs all 37 steps of the local gate (replicating the
 `secrets`, `msrv`, `gate` and `supply-chain` CI jobs on pinned Rust 1.99.1 plus Rust 1.88.0 for
-MSRV, along with the four local-only steps including the diagnostics contract and the
-forge-warden contract matrix); it does not replay the Podman sandbox, diff-mutation or bench
-jobs. `just install-hooks` installs the versioned gitleaks pre-push hook
+MSRV, along with the five local-only steps including the diagnostics contract, the forge-warden
+contract matrix and the council's planted-breach suite against real Podman, a `SKIP` where Podman
+or the gate image is missing); it does not replay CI's diff-mutation or bench jobs. `just install-hooks` installs the versioned gitleaks pre-push hook
 (`scripts/hooks/pre-push`), which refuses a push that adds a secret.
 
 What the gates enforce, and what we ask in review:
