@@ -458,11 +458,16 @@ These seven CLI changes preserve their integration base's decisions and exit sta
   read limit. It said the answer "is larger than the controller reads (65536 bytes)"; it says the
   answer "reached the controller's read limit (65536 bytes)".
 - **Documents** (register KI-376). The first-run block of the agent hooks reference writes the
-  hooks block with one command (`agent setup --client claude --hooks --json | jq '{hooks}'`), where
-  step 3 had a person cut a JSON block out of mixed output, and has a step for the client's own
-  permissions, walked with Claude Code 2.1.333 headless: the hooks need none; the MCP tools need the
-  rule `mcp__deep-diff-forge`, which allowed the call from `.claude/settings.local.json` or
-  `--allowedTools` and did not from the project's `.claude/settings.json`.
+  hooks block with one command (`agent setup --client claude --hooks --json`, then `jq '{hooks}'`,
+  made in a directory of its own so that a failed step writes no settings file), where step 3 had a
+  person cut a JSON block out of mixed output, and has a step for the client's own permissions,
+  which first registers the MCP server (`agent setup --client claude --allow-repo "$PWD"`). In a
+  headless Claude Code 2.1.333 session with the server configured, the server-wide rule
+  `mcp__deep-diff-forge` allowed `review_change` from local settings or `--allowedTools`. Without a
+  matching permission the call was refused. The client ignored the project-level allow entry
+  because the scratch workspace was untrusted. Its introduction said `agent doctor --gate` names,
+  without a judge, "the policy file `HEAD` does not have"; it reports the policy at HEAD under
+  `policy` whether or not a judge is found.
 
 ## [0.11.2] - 2026-12-08
 

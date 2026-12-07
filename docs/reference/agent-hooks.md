@@ -29,8 +29,8 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
 <a id="first-run"></a>
 
 **First run: a judged stop, step by step.** Without a judge every stop is **UNJUDGED**, said
-plainly, and never a pass; `agent doctor --gate` then names the judge it did not find (`judge`) and
-the policy file `HEAD` does not have (`policy`). The judge is
+plainly, and never a pass. Doctor names a missing judge under `judge`. Its separate `policy` check
+reports whether it can find the policy at HEAD. The judge is
 [forge-warden](https://gitlab.com/lukeomahoney/forge-warden), a separate program this release does
 not ship, built from source (forge-warden publishes no binary). The steps below are those of a build
 of forge-warden's `main` that writes `require_verified` and takes bound mode (no forge-warden
@@ -54,22 +54,23 @@ forge-warden was not part of the walk):
    links after it. The policy must admit the executable that `agent setup` names in the hook
    commands (step 3): if you run a copy that is not the first `deep-diff-forge` on `PATH`, hash
    that copy instead, or the judge refuses its rankings.
-3. `mkdir -p .claude && deep-diff-forge agent setup --client claude --hooks --json | jq '{hooks}' > .claude/settings.json`
-   writes the `hooks` block and nothing else (it names the judge it found by its absolute path;
-   `jq` is a separate program). Where `.claude/settings.json` exists already, merge that block
-   into it instead: the same command without `> .claude/settings.json` prints it. The text form,
-   `agent setup --client claude --hooks`, prints the same block after the MCP registration.
-4. The client's own permissions. The hooks need none: the client runs the hooks the settings
-   name. The MCP server's tools need a rule that allows them: `mcp__deep-diff-forge` (the
-   server's name). Put it in `.claude/settings.local.json`
-   (`{"permissions": {"allow": ["mcp__deep-diff-forge"]}}`) and keep that file out of Git
-   (`.gitignore` or `.git/info/exclude`), or give it for one run (`--allowedTools
-   mcp__deep-diff-forge`). Without it a headless run's call is refused ("Claude requested
-   permissions to use mcp__deep-diff-forge__review_change, but you haven't granted it yet").
-   With Claude Code 2.1.333 the same rule in the project's `.claude/settings.json` did not allow
-   the call. An untracked `.claude/settings.local.json` is part of the uncommitted change, and
-   the starter policy holds it for a person at every stop (rule `ci-is-owned`). What the agent
-   does itself (an edit, a commit) needs the permissions the client asks for in any project.
+3. `t=$(mktemp -d) && deep-diff-forge agent setup --client claude --hooks --json > "$t/setup.json" && jq '{hooks}' "$t/setup.json" > "$t/hooks.json" && mkdir -p .claude && mv "$t/hooks.json" .claude/settings.json`
+   writes the `hooks` block and nothing else to `.claude/settings.json` (it names the judge it
+   found by its absolute path; `jq` is a separate program). The block is made in a directory of
+   its own first, so a failed `agent setup` or `jq` writes no settings file, and none in part,
+   and the line exits with that step's failure; the directory `$t` is left in the temporary
+   directory.
+   Where `.claude/settings.json` exists already, merge the block into it instead: `jq '{hooks}'
+   "$t/setup.json"` prints it. The text form, `agent setup --client claude --hooks`, prints the
+   same block after the MCP registration.
+4. The client's own permissions. For MCP tools as well as hooks, run `deep-diff-forge agent setup --client claude --allow-repo "$PWD"` and execute the MCP registration command it prints. The hooks-only steps are sufficient for a judged stop.
+   The hooks need no permission: the client runs the hooks the settings name. The MCP server's
+   tools need a rule that allows them: `mcp__deep-diff-forge` (the server's name), in
+   `.claude/settings.local.json` (`{"permissions": {"allow": ["mcp__deep-diff-forge"]}}`) or for
+   one run (`--allowedTools mcp__deep-diff-forge`). In a headless Claude Code 2.1.333 session with the server configured, the server-wide rule `mcp__deep-diff-forge` allowed `review_change` from local settings or `--allowedTools`. Without a matching permission the call was refused. The client ignored the project-level allow entry because the scratch workspace was untrusted. An untracked, unignored local settings file is part of the uncommitted change, and the starter
+   policy holds it for a person at every stop (rule `ci-is-owned`): keep it out of Git
+   (`.gitignore` or `.git/info/exclude`). What the agent does itself (an edit, a commit) needs
+   the permissions the client asks for in any project.
 5. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
    session's base commit, and the starter policy holds an uncommitted change of the client's
    settings for a person.
@@ -82,12 +83,18 @@ forge-warden was not part of the walk):
 
 In a session after that, a commit with one parent passed at the next stop (silent, a `pass` in
 the ledger), and an uncommitted file holding a credential was a fail that blocked the stop.
-Steps 3 and 4 were walked on 2026-12-08 on the build of the 0.11.3 branch at `099d4afe` with
-Claude Code 2.1.333, headless (`claude -p`), the project's and local settings only, and the MCP
-server named by `--mcp-config`: the block step 3 writes equals the one the text form prints;
-with no rule the hooks ran and the call to `review_change` was refused; with the rule in
-`.claude/settings.local.json` (excluded from Git) or `--allowedTools` it answered, and the stop
-was silent. The interactive client, which asks, was not walked.
+Step 4's permissions were walked on 2026-12-08 on the build of the 0.11.3 branch at `099d4afe`
+with Claude Code 2.1.333, headless (`claude -p`), the project's and local settings only, and the
+MCP server named by `--mcp-config`: with no rule the hooks ran and the call to `review_change` was
+refused; with the rule in `.claude/settings.local.json` (excluded from Git) or `--allowedTools` it
+answered, and the stop was silent. The interactive client, which asks, and a trusted workspace
+were not walked. Steps 1 to 6 as written here, step 4's registration with a home of its own
+(`claude mcp add`, then `claude mcp get deep-diff-forge`), were walked again on the lane's build
+the same day, with a home of its own and forge-warden 0.2.2: step 3's file equals the block the
+text form prints; `claude mcp get deep-diff-forge` showed the server registered; `agent doctor
+--gate` exited 7 with the words of step 6; a session's start said them; a commit then passed at
+the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
+`.claude/settings.json`.
 
 | Event | Command | What the agent gets |
 | --- | --- | --- |
