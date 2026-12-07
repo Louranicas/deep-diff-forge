@@ -30,10 +30,8 @@
 // budget not charged for any one of Python, JavaScript, Go, shell or YAML fails on them.
 //
 // And in a Python, JavaScript (TypeScript) or Go file, a token of release 0.8.3's rules that its
-// view of a changed line shows is evidence, less the third listed floor exception by name: a
-// token that a name of that language continues past ASCII (KI-379, lane UNI-2). The names are
-// classed by this crate's own `unicode-ident`, and Go's letters by a table of its own held to the
-// general categories of `unicode-properties`.
+// view of a changed line shows is evidence, with no exception: a token beside a character past
+// ASCII is read in these languages (lane UNI-2; KI-379 is a stated limit).
 //
 //
 // And the same lines as hunks of three lines with unseen lines between them (eighth independent
@@ -63,7 +61,6 @@ use deep_diff_forge_graph::{
 use deep_diff_forge_patch::{InputGuards, SealedReview};
 use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
-use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 const PATHS: &[&str] = &[
     "src/lib.rs",
@@ -401,8 +398,8 @@ fn released_reading_is_found(file: &deep_diff_forge_core::ReviewFile) {
 }
 
 /// The token rules of release 0.8.3 (its table, which 0.8.4 kept) for Python, JavaScript and Go
-/// files that this target derives again from that release's view alone, with the name rule of
-/// the language (KI-379, lane UNI-2): a token and its signal, on added lines.
+/// files that this target derives again from that release's view alone (lane UNI-2): a token and
+/// its signal, on added lines.
 fn released_tokens(language: Language) -> Rules {
     match language {
         Language::Python => &[
@@ -423,112 +420,24 @@ fn released_tokens(language: Language) -> Rules {
     }
 }
 
-/// The characters of `XID_Start` that are no letter to Go's specification (general category Nl
-/// and U+1885, U+1886, U+2118, U+212E), printed by `scripts/go_letters_table.py` from the Unicode
-/// Character Database: the target's own copy, held to the general categories of
-/// `unicode-properties` ([`go_table_holds`]).
-#[rustfmt::skip]
-const GO_NOT_LETTERS: &[(u32, u32)] = &[
-    // DerivedCoreProperties-18.0.0.txt: XID_Start less the general categories Lu, Ll, Lt, Lm, Lo
-    // (566 code points: Nl and U+1885, U+1886, U+2118, U+212E).
-    (0x16EE, 0x16F0), (0x1885, 0x1886), (0x2118, 0x2118), (0x212E, 0x212E),
-    (0x2160, 0x2182), (0x2185, 0x2188), (0x3007, 0x3007), (0x3021, 0x3029),
-    (0x3038, 0x303A), (0xA6E6, 0xA6EF), (0x10140, 0x10174), (0x10341, 0x10341),
-    (0x1034A, 0x1034A), (0x103D1, 0x103D5), (0x12400, 0x1246F), (0x12475, 0x1247F),
-    (0x12550, 0x12686), (0x16FF4, 0x16FF6),
-];
-
-/// Whether `c` is in [`GO_NOT_LETTERS`].
-fn go_not_letter(c: char) -> bool {
-    let c = u32::from(c);
-    GO_NOT_LETTERS
-        .iter()
-        .any(|&(first, last)| first <= c && c <= last)
-}
-
-/// Once per process: every character of `XID_Start` past ASCII (`unicode-ident`) is a letter by
-/// the general categories of `unicode-properties` (Lu, Ll, Lt, Lm, Lo; Unicode 18.0.0) exactly
-/// when [`GO_NOT_LETTERS`] does not take it out.
-fn go_table_holds() {
-    static HOLDS: std::sync::Once = std::sync::Once::new();
-    HOLDS.call_once(|| {
-        for c in (0x80..=0x0010_FFFF_u32).filter_map(char::from_u32) {
-            if unicode_ident::is_xid_start(c) {
-                assert_eq!(
-                    !go_not_letter(c),
-                    c.general_category_group() == GeneralCategoryGroup::Letter,
-                    "U+{:04X}: the Go table and the general categories differ",
-                    u32::from(c)
-                );
-            }
-        }
-    });
-}
-
-/// Whether a name starts with a character, and whether it goes on with one.
-type NameClasses = (fn(char) -> bool, fn(char) -> bool);
-
-/// A name rule of the target's own, from `unicode-ident` and the target's Go table: whether a
-/// name of `language` starts and goes on with `c`.
-fn name_classes(language: Language) -> NameClasses {
-    fn xid_start(c: char) -> bool {
-        c == '_' || unicode_ident::is_xid_start(c)
-    }
-    fn xid_continue(c: char) -> bool {
-        unicode_ident::is_xid_continue(c)
-    }
-    fn go_letter(c: char) -> bool {
-        c == '_' || (unicode_ident::is_xid_start(c) && !go_not_letter(c))
-    }
-    fn go_continue(c: char) -> bool {
-        go_letter(c) || c.is_ascii_digit()
-    }
-    if language == Language::Go {
-        (go_letter, go_continue)
-    } else {
-        (xid_start, xid_continue)
-    }
-}
-
-/// Whether `token` stands in `view` (release 0.8.3's view of a line of `language`) where that
-/// release found it (ASCII boundaries), less the third listed floor exception by name (KI-379):
-/// a character past ASCII that goes on a name of the language straight before a token that
-/// begins with a name character, in a run a character able to start a name began, or straight
-/// after one that ends with a name character.
-fn of_0_8_3_in(view: &str, token: &str, language: Language) -> bool {
-    let (starts, continues) = name_classes(language);
+/// Whether `token` stands in `view` (release 0.8.3's view of a line of a Python, JavaScript or
+/// Go file) where that release found it: ASCII boundaries, with no exception (lane UNI-2, ruling
+/// 1: a token beside a character past ASCII is read in these languages, KI-379).
+fn of_0_8_3_in(view: &str, token: &str) -> bool {
     let bytes = view.as_bytes();
+    let name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let ends_in_name = token.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
     view.match_indices(token).any(|(at, _)| {
         let end = at + token.len();
-        let ascii = (at == 0
-            || !(bytes[at - 1].is_ascii_alphanumeric() || b"_.$".contains(&bytes[at - 1])))
-            && (!ends_in_name
-                || bytes
-                    .get(end)
-                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_')));
-        let mut walk = view[..at].chars().rev();
-        let joined_before = match walk.next() {
-            Some(c) if !c.is_ascii() && continues(c) => std::iter::once(c)
-                .chain(walk)
-                .find(|c| !continues(*c) || starts(*c))
-                .is_some_and(starts),
-            _ => false,
-        };
-        let joined_after = ends_in_name
-            && view[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| !c.is_ascii() && continues(c));
-        ascii && !joined_before && !joined_after
+        (at == 0 || !(name(bytes[at - 1]) || b".$".contains(&bytes[at - 1])))
+            && (!ends_in_name || bytes.get(end).is_none_or(|b| !name(*b)))
     })
 }
 
 /// What release 0.8.3's token rules for a Python, JavaScript or Go file find in its view of a
-/// changed line ([`released_tokens`], [`of_0_8_3_in`]) is in the file's evidence (KI-379: the
-/// floor, less the third listed exception by name).
+/// changed line ([`released_tokens`], [`of_0_8_3_in`]) is in the file's evidence (lane UNI-2: the
+/// floor, with no exception in these languages).
 fn released_reading_is_found_in(file: &deep_diff_forge_core::ReviewFile, language: Language) {
-    go_table_holds();
     let evidence = file_evidence(file);
     for hunk in &file.patch_twin.hunks {
         let mut new = ScanState::default();
@@ -542,7 +451,7 @@ fn released_reading_is_found_in(file: &deep_diff_forge_core::ReviewFile, languag
             };
             for (token, signal) in released_tokens(language) {
                 assert!(
-                    !of_0_8_3_in(&view, token, language)
+                    !of_0_8_3_in(&view, token)
                         || evidence.iter().any(|e| {
                             e.hunk == hunk.id
                                 && e.signal == *signal

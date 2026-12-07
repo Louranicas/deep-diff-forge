@@ -98,8 +98,6 @@ dependencies = [
  "libfuzzer-sys",
  "ra-ap-rustc_lexer",
  "serde_json",
- "unicode-ident",
- "unicode-properties",
 ]
 
 [[package]]

@@ -24,11 +24,6 @@ libfuzzer-sys = "0.4"
 # when the two disagree), which is the version of the tables in the graph crate's `lexical.rs`.
 ra-ap-rustc_lexer = "0.186.0"
 serde_json = "1"
-# The character classes of `evidence_scan`'s floor reference for Python, JavaScript and Go
-# (KI-379): `XID_Start`/`XID_Continue` and the general categories, Unicode 18.0.0, independent of
-# the graph crate's own tables. Both are already in this lock through `ra-ap-rustc_lexer`.
-unicode-ident = "1.0.27"
-unicode-properties = "0.1.5"
 
 [lints.rust]
 unsafe_code = "forbid"
