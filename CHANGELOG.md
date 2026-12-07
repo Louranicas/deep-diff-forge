@@ -417,16 +417,22 @@ These seven CLI changes preserve their integration base's decisions and exit sta
   ``… could not be read from Git: `HEAD` does not name a commit``; a repository with no commit yet
   still says `HEAD has no policy file "warden.toml"`. The link is not ready in every case and the
   exit status is 7, as before.
-- **Reports differently than 0.11.2: `agent doctor --gate`'s `error:` line says what a session's
-  start says** (register KI-362, found in a real client session of 0.11.2). Under the starter
-  policy of `forge-warden init` (one link not ready, `claims_verified`) it ended "error: the chain
+- **Reports differently than 0.11.2: `agent doctor --gate`'s `error:` line and a session's start
+  say no more than the readiness checks show** (register KI-362, found in a real client session
+  of 0.11.2; the words of each state are Astra's, ruling 1 of lane CLI). Under the starter policy
+  of `forge-warden init` (one link not ready, `claims_verified`) the doctor ended "error: the chain
   is not ready: a stop here would not be judged, or the policy would not hold", while the start of
-  a session said "Stops will be judged" and its stops were judged. Where the only links not ready
-  are the weak ones the start names (`policy_protects_itself`, `claims_verified`) it now says
-  "error: the chain is not ready: stops here will be judged, but one link is weak:
-  claims_verified" (or "some links are weak: …" with each named); otherwise "error: the chain is
-  not ready: stops here may be UNJUDGED, or the policy may not hold", as the start says "stops may
-  be UNJUDGED". Exit 7 in both, as before.
+  a session said "Stops will be judged. One link is weak: claims_verified: …"; the next stop can be
+  UNJUDGED all the same (measured by Astra: a file name with a byte that is not UTF-8, which the
+  judge refused). Where the only links not ready are the weak ones (`policy_protects_itself`,
+  `claims_verified`) the doctor now says "error: the chain is not ready: the judge answered the
+  readiness probe. Weak checks: claims_verified." and the start "The judge answered the readiness
+  probe. Weak checks: claims_verified: …"; where only `advice_hook_registered` is not ready, both
+  "PostToolUse advice is not registered. The stop readiness checks passed."; otherwise the doctor
+  "Readiness checks failed: {names}. See each check's detail." and the start "Readiness checks
+  failed: {each with its detail}", where the start said "The chain is not ready, so stops may be
+  UNJUDGED: …". Where every check is ready the start said "… checks it: stops will be judged." and
+  says "… checks it: the judge answered the readiness probe.". Exit 7, as before.
 - **Reports differently than 0.11.2: `agent setup` says beside the MCP registration that it reads
   no repository** (register KI-362). With no `--allow-repo` the printed `claude mcp add …` line and
   the `~/.codex/config.toml` block register a server whose `review_change` reads no repository,

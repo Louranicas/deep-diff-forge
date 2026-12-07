@@ -155,26 +155,28 @@ fn setup(args: &[String]) {
 }
 
 /// What `agent doctor --gate`'s `error:` line says after "the chain is not ready: ", from the
-/// links that are not: where they are only the weak ones a session's start names as weak, stops
-/// are judged, as the start says ("Stops will be judged. One link is weak: …"); otherwise a
-/// stop may be UNJUDGED, as the start says. It said "a stop here would not be judged, or the
-/// policy would not hold" in both cases (register KI-362, a real client session of 0.11.2:
-/// under `forge-warden init`'s starter policy a commit passed and a change was failed).
+/// links that are not, in the words of each state that a session's start uses too (Astra's, ruling
+/// 1 of lane CLI, row 1): the weak ones alone, where the judge answered the readiness probe and
+/// no more is known (a later change can still make it refuse: "stops here will be judged" was
+/// said and the next stop was UNJUDGED); the advice hook alone, where a stop's own links passed;
+/// otherwise the links that failed. It said "a stop here would not be judged, or the policy would
+/// not hold" in each (register KI-362, a real client session of 0.11.2). The checks are written
+/// after this line, on standard output.
 fn not_ready_words(checks: &[Check]) -> String {
     let weak = [crate::hook::PROTECTS_ITSELF, crate::hook::CLAIMS_VERIFIED];
     let failed: Vec<&str> = checks.iter().filter(|c| !c.ok).map(|c| c.name).collect();
     if !failed.is_empty() && failed.iter().all(|name| weak.contains(name)) {
         format!(
-            "stops here will be judged, but {}: {}",
-            if failed.len() == 1 {
-                "one link is weak"
-            } else {
-                "some links are weak"
-            },
+            "the judge answered the readiness probe. Weak checks: {}.",
             failed.join(", ")
         )
+    } else if failed == [crate::hook::ADVICE_REGISTERED] {
+        "PostToolUse advice is not registered. The stop readiness checks passed.".to_owned()
     } else {
-        "stops here may be UNJUDGED, or the policy may not hold".to_owned()
+        format!(
+            "Readiness checks failed: {}. See each check's detail.",
+            failed.join(", ")
+        )
     }
 }
 
@@ -537,12 +539,13 @@ mod tests {
         }
     }
 
-    /// Register KI-362: the doctor's `error:` line says what a session's start says of the same
-    /// links: judged, with the weak ones named, where only weak links are not ready (one link,
-    /// as under `forge-warden init`'s starter policy, or both); otherwise a stop may be
-    /// UNJUDGED.
+    /// Register KI-362 and ruling 1 of lane CLI, row 1: the doctor's `error:` line says, in Astra's
+    /// words, no more than the checks show: the judge answered the readiness probe where only
+    /// weak links are not ready (one, as under `forge-warden init`'s starter policy, or both); the
+    /// stop's own links passed where only the advice hook is not registered; otherwise which
+    /// checks failed.
     #[test]
-    fn the_not_ready_words_say_what_a_start_says_of_the_same_links() {
+    fn the_not_ready_words_say_no_more_than_the_checks_show() {
         let links = |failed: &[&'static str]| -> Vec<Check> {
             [
                 "git",
@@ -561,24 +564,24 @@ mod tests {
         };
         assert_eq!(
             not_ready_words(&links(&["claims_verified"])),
-            "stops here will be judged, but one link is weak: claims_verified"
+            "the judge answered the readiness probe. Weak checks: claims_verified."
         );
         assert_eq!(
             not_ready_words(&links(&["policy_protects_itself", "claims_verified"])),
-            "stops here will be judged, but some links are weak: policy_protects_itself, claims_verified"
+            "the judge answered the readiness probe. Weak checks: policy_protects_itself, claims_verified."
         );
-        for failed in [
-            &["chain"][..],
-            &["advice_hook_registered"],
-            &["claims_verified", "git"],
-            &[],
-        ] {
-            assert_eq!(
-                not_ready_words(&links(failed)),
-                "stops here may be UNJUDGED, or the policy may not hold",
-                "{failed:?}"
-            );
-        }
+        assert_eq!(
+            not_ready_words(&links(&["advice_hook_registered"])),
+            "PostToolUse advice is not registered. The stop readiness checks passed."
+        );
+        assert_eq!(
+            not_ready_words(&links(&["claims_verified", "advice_hook_registered"])),
+            "Readiness checks failed: claims_verified, advice_hook_registered. See each check's detail."
+        );
+        assert_eq!(
+            not_ready_words(&links(&["git", "chain"])),
+            "Readiness checks failed: git, chain. See each check's detail."
+        );
     }
 
     /// Each condition of each check fails it on its own.

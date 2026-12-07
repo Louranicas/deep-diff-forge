@@ -75,9 +75,10 @@ forge-warden was not part of the walk):
    settings for a person.
 6. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
    ready, `claims_verified` ("under this policy only a commit can pass"), and its standard error
-   says "error: the chain is not ready: stops here will be judged, but one link is weak:
-   claims_verified"; a session's start says "One link is weak: claims_verified" and its stops are
-   judged.
+   says "error: the chain is not ready: the judge answered the readiness probe. Weak checks:
+   claims_verified."; a session's start says "The judge answered the readiness probe. Weak checks:
+   claims_verified: …". The probe is the judge's verdict on a probe change, no more: a later
+   change can still be one the judge refuses, and that stop is UNJUDGED.
 
 In a session after that, a commit with one parent passed at the next stop (silent, a `pass` in
 the ledger), and an uncommitted file holding a credential was a fail that blocked the stop.
@@ -892,9 +893,12 @@ was silent. The interactive client, which asks, was not walked.
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
   `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time
-  it has and says "stops will be judged" only when every one of them is ready, or when the
-  only ones that are not are `policy_protects_itself` and `claims_verified`, which it then
-  names as weak.
+  it has and says what they show, as the doctor's `error:` line does: "the judge answered the
+  readiness probe" where every one of them is ready, or where the only ones that are not are
+  `policy_protects_itself` and `claims_verified`, which it then names as weak checks (a later
+  change can still be one the judge refuses); "PostToolUse advice is not registered. The stop
+  readiness checks passed." where `advice_hook_registered` is the only one; otherwise "Readiness
+  checks failed: …" with each.
 - **`agent check` judges, on demand, the working-tree, staged and selected commit units the
   check reconstructs, with the selected judge and base policy** (0.11.0; which judge and which
   base, with a session, by default and by an option, as below).

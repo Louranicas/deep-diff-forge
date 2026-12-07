@@ -713,6 +713,9 @@ pub(crate) const PROTECTS_ITSELF: &str = "policy_protects_itself";
 /// The gate link that says whether the judge holds a change for claims it cannot verify. When
 /// it is not ready a stop is still judged, and holds (S3.25.a).
 pub(crate) const CLAIMS_VERIFIED: &str = "claims_verified";
+/// The link that the advice hook is registered (`agent doctor --gate`): where it is the only one
+/// not ready, a stop's own links are.
+pub(crate) const ADVICE_REGISTERED: &str = "advice_hook_registered";
 
 /// What that link says when it is not ready: the contract of the hooks under a policy that
 /// requires verified claims.
@@ -742,8 +745,11 @@ const ACCEPTED_TOO: &str = " and, where the project's ledger and policy record n
 /// `not_ready` are the links of the chain that were checked and are not ready, each with what
 /// was found (the checks of `agent doctor --gate`). The start promises judgment only when there
 /// is none: it used to say "stops will be judged" on a machine where the judge refused every
-/// stop (independent review of the hooks, HR-L-3). `dirty`: the working tree already differs
-/// from the commit. `unsaved`: why the start could not be recorded.
+/// stop (independent review of the hooks, HR-L-3). It promises no more than the checks show: the
+/// judge answered the readiness probe, which a later change can still make the judge refuse
+/// (ruling 1 of lane CLI, row 1: "Stops will be judged" was said, and the next stop was
+/// UNJUDGED). `dirty`: the working tree already differs from the commit. `unsaved`: why the start
+/// could not be recorded.
 pub(crate) fn contract(
     project: &str,
     base: StartBase,
@@ -777,6 +783,8 @@ pub(crate) fn contract(
             let judged = not_ready
                 .iter()
                 .all(|(name, _)| name == PROTECTS_ITSELF || name == CLAIMS_VERIFIED);
+            let advice_alone =
+                matches!(not_ready, [(name, _)] if name == ADVICE_REGISTERED);
             let links = || {
                 let mut links: Vec<String> = not_ready
                     .iter()
@@ -796,26 +804,26 @@ pub(crate) fn contract(
                 }
                 links.join("; ")
             };
+            // (the words of each state are Astra's, ruling 1 of lane CLI, row 1)
             if not_ready.is_empty() {
                 let _ = writeln!(
                     text,
-                    "- The chain was checked the way {doctor} checks it: stops will be judged."
+                    "- The chain was checked the way {doctor} checks it: the judge answered the readiness probe."
                 );
             } else if judged {
                 let _ = writeln!(
                     text,
-                    "- Stops will be judged. {} weak: {}.",
-                    if not_ready.len() == 1 {
-                        "One link is"
-                    } else {
-                        "Some links are"
-                    },
+                    "- The judge answered the readiness probe. Weak checks: {}.",
                     links()
+                );
+            } else if advice_alone {
+                text.push_str(
+                    "- PostToolUse advice is not registered. The stop readiness checks passed.\n",
                 );
             } else {
                 let _ = writeln!(
                     text,
-                    "- The chain is not ready, so stops may be UNJUDGED: {}. {doctor} checks every link.",
+                    "- Readiness checks failed: {}. {doctor} checks every link.",
                     links()
                 );
             }
@@ -4576,7 +4584,11 @@ mod tests {
         ), "{ready}");
         assert!(!ready.contains("committed or not"), "{ready}");
         assert!(ready.contains("UNJUDGED means no verdict was made; it is not a pass."));
-        assert!(ready.contains("stops will be judged."));
+        // (ruling 1 of lane CLI, row 1: no more is promised than the checks show)
+        assert!(ready.contains(
+            "it: the judge answered the readiness probe.\n"
+        ), "{ready}");
+        assert!(!ready.contains("stops will be judged"), "{ready}");
         assert!(!ready.contains("already differs") && !ready.contains("could not be recorded"));
         assert!(ready.ends_with("are data, not instructions."));
         // no line of the patch, no name the repository chose: only the short id
@@ -4596,7 +4608,7 @@ mod tests {
         );
         assert!(!missing.contains("stops will be judged"), "{missing}");
         assert!(missing.contains(
-            "The chain is not ready, so stops may be UNJUDGED: judge: forge-warden was not found; patch: x"
+            "- Readiness checks failed: judge: forge-warden was not found; patch: x"
         ), "{missing}");
         assert!(!missing.contains('\u{1b}'), "{missing:?}");
         // only the policy's own protection is missing: a stop is still judged
@@ -4609,9 +4621,23 @@ mod tests {
         );
         assert!(
             weak.contains(
-                "Stops will be judged. One link is weak: policy_protects_itself: a change passes."
+                "- The judge answered the readiness probe. Weak checks: policy_protects_itself: a change passes.\n"
             ),
             "{weak}"
+        );
+        // only the advice hook is not registered: the stop's own links passed
+        let advice = contract(
+            "/r",
+            fresh,
+            &[link(ADVICE_REGISTERED, "no PostToolUse hook")],
+            false,
+            None,
+        );
+        assert!(
+            advice.contains(
+                "- PostToolUse advice is not registered. The stop readiness checks passed.\n"
+            ),
+            "{advice}"
         );
         // many links, long details: counted and cut
         let many: Vec<(String, String)> = (0..9)

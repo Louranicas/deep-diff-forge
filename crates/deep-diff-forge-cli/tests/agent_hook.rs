@@ -945,7 +945,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     );
     assert!(
         stdout.contains(
-            "The chain is not ready, so stops may be UNJUDGED: judge: forge-warden was not found"
+            "- Readiness checks failed: judge: forge-warden was not found"
         ),
         "{stdout}"
     );
@@ -956,7 +956,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     let judge_arg = ["--judge", script.to_str().unwrap()];
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("The chain is not ready, so stops may be UNJUDGED: hooks_registered: no Claude Code settings file registers a stop hook"),
+        stdout.contains("- Readiness checks failed: hooks_registered: no Claude Code settings file registers a stop hook"),
         "{stdout}"
     );
     std::fs::create_dir(home.join(".claude")).unwrap();
@@ -968,7 +968,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "3").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("The chain is not ready, so stops may be UNJUDGED: chain: ")
+        stdout.contains("- Readiness checks failed: chain: ")
             && stdout.contains("(exit 3)"),
         "{stdout}"
     );
@@ -978,7 +978,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "8").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains(&format!("- The chain was checked the way `{} agent doctor --gate` checks it: stops will be judged.\n", this_binary().display())),
+        stdout.contains(&format!("- The chain was checked the way `{} agent doctor --gate` checks it: the judge answered the readiness probe.\n", this_binary().display())),
         "{stdout}"
     );
     assert!(
@@ -992,7 +992,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "0").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("- Stops will be judged. One link is weak: policy_protects_itself: "),
+        stdout.contains("- The judge answered the readiness probe. Weak checks: policy_protects_itself: "),
         "{stdout}"
     );
     // another policy name: the link that is missing is named
@@ -16870,7 +16870,7 @@ fn doctor_gate_says_stops_hold_when_the_policy_requires_verified_claims() {
         &input("SessionStart", &root, "s1", false),
     );
     assert!(
-        stdout.contains("- Stops will be judged. Some links are weak: policy_protects_itself: ")
+        stdout.contains("- The judge answered the readiness probe. Weak checks: policy_protects_itself: ")
             && stdout.contains("claims_verified: stops here will hold, never pass: "),
         "{stdout}"
     );
@@ -17074,19 +17074,19 @@ fn doctor_says_the_policy_was_not_checked_where_git_could_not_read_it() {
     );
 }
 
-/// Register KI-362 (a client session of 0.11.2): under a policy whose only links not ready are
-/// the weak ones a session's start names (`policy_protects_itself`, `claims_verified`), the
-/// start says "Stops will be judged" and `agent doctor --gate` ended with "a stop here would
-/// not be judged, or the policy would not hold". Both say now that stops are judged and name
-/// the weak links; with another link not ready, both say a stop may be UNJUDGED. Exit 7 in both
-/// cases, as before.
+/// Register KI-362 (a client session of 0.11.2) and ruling 1 of lane CLI, row 1: under a policy
+/// whose only links not ready are the weak ones (`policy_protects_itself`, `claims_verified`) the
+/// start said "Stops will be judged" and `agent doctor --gate` "a stop here would not be judged, or
+/// the policy would not hold"; then (round 0 of this lane) "stops here will be judged", and the next
+/// stop could be UNJUDGED (Astra). Both say now, in Astra's words for each state, no more than the
+/// checks show: the judge answered the readiness probe; the advice hook alone is not registered and
+/// the stop's own links passed; which checks failed. The contradiction fixture: the doctor's line
+/// for weak links, then a stop the judge refuses (a stand-in told to refuse after the probe): the
+/// line is true beside the UNJUDGED stop. Exit 7 in each state, as before.
 #[test]
-fn doctor_and_the_start_agree_on_a_chain_whose_only_links_not_ready_are_weak() {
+fn doctor_and_the_start_say_no_more_than_the_readiness_checks_show() {
     let (scratch, root, home, script, _log, exit_file) = gate_fixture("cli-doctor-weak");
     let judge_arg = ["--judge", script.to_str().unwrap()];
-    let (again, _, _) = judge(&scratch, &unverified_hold());
-    assert_eq!(again, script);
-    std::fs::write(&exit_file, "8").unwrap();
     let error = |stderr: &str| {
         stderr
             .lines()
@@ -17094,29 +17094,21 @@ fn doctor_and_the_start_agree_on_a_chain_whose_only_links_not_ready_are_weak() {
             .unwrap_or_default()
             .to_owned()
     };
-    // no hook registered: a link that is not weak
-    let (code, _, stderr) = doctor_gate(&root, &home, &judge_arg);
-    assert_eq!(
-        (code, error(&stderr).as_str()),
-        (
-            7,
-            "error: the chain is not ready: stops here may be UNJUDGED, or the policy may not hold"
-        ),
-        "not weak"
-    );
-    let (_, stdout, _) = hook(
-        "session-start",
-        &judge_arg,
-        &input("SessionStart", &root, "s1", false),
-    );
-    assert!(
-        stdout.contains("- The chain is not ready, so stops may be UNJUDGED: "),
-        "{stdout}"
-    );
+    let start = |session: &str| {
+        hook(
+            "session-start",
+            &judge_arg,
+            &input("SessionStart", &root, session, false),
+        )
+        .1
+    };
+    // the advice hook alone not registered (the judge protects the policy: exit 8 on a rule)
     std::fs::create_dir(root.join(".claude")).unwrap();
+    let mut settings: Value = serde_json::from_str(&stop_hook_settings(&script)).unwrap();
+    settings["hooks"].as_object_mut().unwrap().remove("PostToolUse");
     std::fs::write(
         root.join(".claude/settings.local.json"),
-        stop_hook_settings(&script),
+        settings.to_string(),
     )
     .unwrap();
     let (code, doc, stderr) = doctor_gate(&root, &home, &judge_arg);
@@ -17124,22 +17116,71 @@ fn doctor_and_the_start_agree_on_a_chain_whose_only_links_not_ready_are_weak() {
         (code, error(&stderr).as_str()),
         (
             7,
-            "error: the chain is not ready: stops here will be judged, but some links are weak: policy_protects_itself, claims_verified"
+            "error: the chain is not ready: PostToolUse advice is not registered. The stop readiness checks passed."
+        ),
+        "advice alone: {doc:#}"
+    );
+    let said = start("advice");
+    assert!(
+        said.contains(
+            "- PostToolUse advice is not registered. The stop readiness checks passed.\n"
+        ),
+        "start, advice alone: {said}"
+    );
+    // the weak links alone (a judge that holds for claims it cannot verify)
+    std::fs::write(
+        root.join(".claude/settings.local.json"),
+        stop_hook_settings(&script),
+    )
+    .unwrap();
+    let (again, _, _) = judge(&scratch, &unverified_hold());
+    assert_eq!(again, script);
+    std::fs::write(&exit_file, "8").unwrap();
+    let (code, doc, stderr) = doctor_gate(&root, &home, &judge_arg);
+    assert_eq!(
+        (code, error(&stderr).as_str()),
+        (
+            7,
+            "error: the chain is not ready: the judge answered the readiness probe. Weak checks: policy_protects_itself, claims_verified."
         ),
         "weak: {doc:#}"
     );
-    let (_, stdout, _) = hook(
-        "session-start",
-        &judge_arg,
-        &input("SessionStart", &root, "s2", false),
-    );
+    let said = start("weak");
     assert!(
-        stdout.contains("- Stops will be judged. Some links are weak: policy_protects_itself: "),
-        "{stdout}"
+        said.contains("- The judge answered the readiness probe. Weak checks: policy_protects_itself: ")
+            && !said.contains("will be judged"),
+        "start, weak: {said}"
     );
-    // and a stop is judged: a verdict (a hold), not UNJUDGED
-    let decision = stop_from(&root, "s2", &script);
-    assert!(allowed(&decision).contains("HOLD"), "{decision}");
+    // the contradiction fixture: that line, and then a stop the judge refuses: UNJUDGED
+    std::fs::write(&exit_file, "4").unwrap();
+    let decision = stop_from(&root, "weak", &script);
+    assert!(
+        allowed(&decision).starts_with("deep-diff-forge: UNJUDGED."),
+        "{decision}"
+    );
+    let stops = stops_of(&root, "weak");
+    assert_eq!(
+        stops.last().map(|stop| stop["class"].clone()),
+        Some(json!("chain.judge_refused")),
+        "{stops:?}"
+    );
+    // other links failed: they are named
+    std::fs::remove_file(root.join(".claude/settings.local.json")).unwrap();
+    std::fs::write(&exit_file, "8").unwrap();
+    let (code, _, stderr) = doctor_gate(&root, &home, &judge_arg);
+    assert_eq!(
+        (code, error(&stderr).as_str()),
+        (
+            7,
+            "error: the chain is not ready: Readiness checks failed: policy_protects_itself, claims_verified, hooks_registered, hook_timeout, start_hook_registered, advice_hook_registered. See each check's detail."
+        ),
+        "others"
+    );
+    let said = start("others");
+    assert!(
+        said.contains("- Readiness checks failed: policy_protects_itself: "),
+        "start, others: {said}"
+    );
 }
 
 /// Register KI-362: the MCP registration `agent setup` prints with no `--allow-repo` reads no
