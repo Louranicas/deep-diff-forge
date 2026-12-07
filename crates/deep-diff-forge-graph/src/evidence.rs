@@ -6125,9 +6125,9 @@ mod tests {
     /// as the reference, a test agreed with KI-360's `unsafe` in `r#unsafeunsafe`. The token is
     /// read as 0.8.3 read it ([`unsafe_of_0_8_3`]), with the third listed floor exception by name.
     /// In a Python, JavaScript or Go file the items of the signals that release read by token and
-    /// import rules are not the product's reading at all but this module's own reading of every
-    /// changed line ([`tokens_of_0_8_3`], lane UNI-2): the reference neither agrees with an item
-    /// the product's reading of 0.8.3 adds nor misses one it drops.
+    /// import rules come from this module's own candidates over every changed line
+    /// ([`tokens_of_0_8_3`], lane UNI-2): the reference does not take its items from the product's
+    /// reading of 0.8.3; it shares that reading's view and table.
     fn found_by_0_8_3(hunk: &PatchHunk, kind: &FileKind) -> Vec<(Side, S, u32)> {
         let rules: Vec<&Rule> = RELEASED_RULES
             .iter()
@@ -6195,8 +6195,10 @@ mod tests {
     /// release's view of it ([`code_view`] from a fresh state at the hunk's top, one per side),
     /// against every token and import rule of its table ([`RELEASED_RULES`]) the file admits,
     /// with ASCII boundaries and no exception ([`token_of_0_8_3`]: in these languages a token
-    /// beside a character past ASCII is still read, KI-379, a stated limit). So an item the
-    /// product's reading of 0.8.3 drops is still 0.8.3's here, and one it adds is not.
+    /// beside a character past ASCII is still read, KI-379, a stated limit), and 0.8.3's import
+    /// rule as measured on the published 0.8.3 binary ([`import_of_0_8_3`]). So an item the
+    /// product's matching code drops is still 0.8.3's here, and one it adds is not; the view and
+    /// the table are shared with the product.
     fn tokens_of_0_8_3(hunk: &PatchHunk, kind: &FileKind) -> Vec<(Side, S, u32)> {
         let Some(language @ (Language::Python | Language::JavaScript | Language::Go)) =
             kind.language
@@ -6229,12 +6231,7 @@ mod tests {
                             View::Code => token_of_0_8_3(&view, token),
                             View::Raw => token_of_0_8_3(&line.text, token),
                         }),
-                        Match::Imports(modules) => {
-                            ["require", "import", "from"]
-                                .iter()
-                                .any(|keyword| token_of_0_8_3(&view, keyword))
-                                && modules.iter().any(|m| line.text.contains(m))
-                        }
+                        Match::Imports(modules) => import_of_0_8_3(&view, &line.text, modules),
                         _ => false,
                     };
                     if hit {
@@ -6244,6 +6241,118 @@ mod tests {
             }
         }
         found
+    }
+
+    /// Whether a JavaScript line loads one of `modules` as release 0.8.3's import rule read it,
+    /// written out here (not asked of [`imports_module`]) from lane UNI-2's measurement of the
+    /// published 0.8.3 binary on 30 forms ([`the_reference_reads_imports_as_0_8_3_did`]): a
+    /// keyword `require`, `import` or `from` in the code view `view` with no ASCII name byte, `.`
+    /// or `$` before it (but `module.` before `require`) and no name byte after it; not an
+    /// `import` after `typeof`, nor a keyword in a statement that begins `import type ` or
+    /// `export type `; then blanks and `(` (a `require` needs one `(`), a quote in the view, and the
+    /// specifier read from the raw line `raw` up to the same quote, `node:` taken off, equal to a
+    /// module.
+    fn import_of_0_8_3(view: &str, raw: &str, modules: &[&str]) -> bool {
+        let v = view.as_bytes();
+        ["require", "import", "from"].iter().any(|keyword| {
+            view.match_indices(keyword).any(|(at, _)| {
+                let before = &view[..at];
+                let free = at == 0
+                    || !(v[at - 1].is_ascii_alphanumeric() || b"_.$".contains(&v[at - 1]))
+                    || (*keyword == "require" && before.ends_with("module."));
+                let end = at + keyword.len();
+                if !free
+                    || v.get(end)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    || (*keyword == "import" && before.trim_end().ends_with("typeof"))
+                {
+                    return false;
+                }
+                let head = before.rfind(';').map_or(before, |semi| &before[semi + 1..]);
+                let head = head.trim_start();
+                if head.starts_with("import type ") || head.starts_with("export type ") {
+                    return false;
+                }
+                let gap = v[end..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_whitespace() || **b == b'(')
+                    .count();
+                if *keyword == "require" && !v[end..end + gap].contains(&b'(') {
+                    return false;
+                }
+                let q = end + gap;
+                let Some(&quote) = v.get(q).filter(|b| matches!(b, b'"' | b'\'' | b'`')) else {
+                    return false;
+                };
+                let Some(rest) = raw.get(q + 1..) else {
+                    return false;
+                };
+                let Some(close) = rest.find(char::from(quote)) else {
+                    return false;
+                };
+                let name = &rest[..close];
+                modules.contains(&name.strip_prefix("node:").unwrap_or(name))
+            })
+        })
+    }
+
+    /// Release 0.8.3's import rule as the reference reads it ([`import_of_0_8_3`]) gives the
+    /// published 0.8.3 binary's answers on lane UNI-2's 30 measured forms (`--stdin-patch --rank
+    /// --json`, one added line of a modified `src/a.js`, `process_spawn` on line 2 or nothing;
+    /// the base `099d4afe` and the lane's build gave the same answers), and the reference as a
+    /// whole ([`tokens_of_0_8_3`], token and import rules together) gives them too.
+    #[test]
+    fn the_reference_reads_imports_as_0_8_3_did() {
+        let bt = '`';
+        let template = format!("const cp = require({bt}child_process{bt});");
+        let forms: [(&str, bool); 30] = [
+            ("const cp = require(\"child_process\");", true),
+            ("const cp = module.require(\"child_process\");", true),
+            ("const cp = require (\"child_process\");", true),
+            (template.as_str(), true),
+            ("const cp = await import(\"child_process\");", true),
+            ("const t = typeof require(\"child_process\");", true),
+            ("import cp from \"node:child_process\";", true),
+            ("require(\"fs\"); // child_process", false),
+            ("import type {A} from \"child_process\";", false),
+            ("x = foo.require(\"child_process\");", false),
+            ("let s = \"child_process\"; import x from \"y\";", false),
+            ("import { exec } from 'child_process';", true),
+            ("export { exec } from \"child_process\";", true),
+            ("type T = typeof import(\"child_process\");", false),
+            ("const cp = require(\"child_process_x\");", false),
+            ("const cp = require( ( \"child_process\"));", true),
+            ("const cp = require\"child_process\";", true),
+            ("export type {A} from \"child_process\";", false),
+            ("import cp from\"child_process\";", true),
+            ("const cp = $require(\"child_process\");", false),
+            ("const cp = _require(\"child_process\");", false),
+            ("import(\"child_process\").then(f);", true),
+            (
+                "const a = require(\"x\"); const b = require(\"child_process\");",
+                true,
+            ),
+            (
+                "import type A from \"y\"; import cp from \"child_process\";",
+                true,
+            ),
+            ("const cp = require(\"node:child_process\");", true),
+            ("const cp = requirex(\"child_process\");", false),
+            ("const cp = require(\"child_process\" );", true),
+            ("const cp = require('child_process');", true),
+            ("from \"child_process\"", true),
+            ("const cp = require(name, \"child_process\");", false),
+        ];
+        for (line, by_0_8_3) in forms {
+            let file = added("src/a.js", &[line]);
+            let kind = FileKind::of(&file);
+            let found = tokens_of_0_8_3(&file.patch_twin.hunks[0], &kind);
+            assert_eq!(
+                found.contains(&(Side::New, S::ProcessSpawn, 2)),
+                by_0_8_3,
+                "the reference's reading of 0.8.3's imports, against the 0.8.3 binary: {line}"
+            );
+        }
     }
 
     /// Whether `token` (a rule's token, with its `*` or `$` form) stands in `view` as release
@@ -10040,8 +10149,9 @@ mod tests {
     /// version's reading and by that of release 0.8.4 (the table of 0.8.3), as in every release:
     /// any name in these languages can be bound to any callable, module or receiver, so a longer
     /// name the line alone shows may be the genuine call (an alias, a renamed receiver) or an
-    /// unrelated name; a join would hide the first (the readers' cases below). The ASCII twin
-    /// (`x` for the character) is one ASCII name and is not read: the ASCII boundary's own gap.
+    /// unrelated name; a join would hide the first (the readers' cases below). In the ASCII twin
+    /// (`x` for the character) the preceding ASCII `x` blocks the match: the ASCII boundary's own
+    /// gap.
     #[test]
     fn a_token_beside_a_letter_past_ascii_is_read_in_python_js_and_go() {
         for (path, form, signal, of_0_8_3) in OTHER_CONTINUED_FORMS {
@@ -10077,7 +10187,17 @@ mod tests {
                     [S::TestRemoved],
                     "KI-379, the stated limit: {path}: {form} with the {name}"
                 );
+                assert!(
+                    found_by_0_8_4(&file).contains(&S::TestRemoved),
+                    "KI-379, the reading of 0.8.4: {path}: {form} with the {name}"
+                );
             }
+            let file = removed(path, &[continued(form, 'x').as_str()]);
+            assert_eq!(
+                signals(&file),
+                [],
+                "the ASCII twin: {path}: {form} with an ASCII x"
+            );
         }
     }
 
@@ -10102,8 +10222,8 @@ mod tests {
     /// node returned 5), also in `TypeScript`; a Go test whose `*testing.T` receiver is named `本t`
     /// calls `Skip` (by source; no Go compiler was run). Vesper: U+0558, a letter new in Unicode
     /// 18.0.0 that `CPython` 3.15.2 and node v24.22.1 refuse; without it the flagged call remains.
-    /// Each ASCII twin (`xself`, `xeval`, `xt`) is one ASCII name and is not read, as by every
-    /// release: the ASCII boundary's own gap, registered apart.
+    /// In each ASCII twin (`xself`, `xeval`, `xt`) the preceding ASCII `x` blocks the match, as in
+    /// every release: the ASCII boundary's own gap, registered apart.
     #[test]
     fn the_readers_genuine_calls_through_longer_names_are_reported() {
         let found = |file: &ReviewFile| -> Vec<(S, u32)> {
@@ -10374,11 +10494,15 @@ mod tests {
     /// listed (lane UNI-2), as [`the_bounded_list_holds_every_item_0_8_3_listed`] holds it for
     /// Rust: generated files of 40 to 120 changed lines, with the rule tokens of 0.8.3 for the
     /// file's language, the same tokens after a letter or another character past ASCII (read, as
-    /// by 0.8.3: KI-379), and credential forms; for the token and import rules of these
-    /// languages the reference reads 0.8.3's tokens on every changed line itself
-    /// ([`tokens_of_0_8_3`]): its own candidates, view and ASCII boundary test, not a filter on
-    /// the product's reading. An item is marked released exactly when that reading alone finds
-    /// it, in both directions.
+    /// by 0.8.3: KI-379), imports (`require` and `module.require`), and credential forms; for the
+    /// token and import rules of these languages the reference reads 0.8.3's tokens on every
+    /// changed line ([`tokens_of_0_8_3`]): its own candidates and ASCII boundary test over the
+    /// product's view of 0.8.3 ([`code_view`]) and its table ([`RELEASED_RULES`]), not a filter
+    /// on the product's reading. An item is marked released exactly when that reading alone
+    /// finds it, in both directions. The table is shared, so an edit of it is invisible here:
+    /// what holds the table is the corpus comparison against the published 0.8.3
+    /// (`tools/lost3.py`), and, for three, three and two tokens of these languages, the fuzz
+    /// target `evidence_scan`, whose token list is its own copy.
     #[test]
     fn the_bounded_list_holds_every_item_0_8_3_listed_in_python_js_and_go() {
         use std::fmt::Write as _;
@@ -10416,6 +10540,8 @@ mod tests {
                         "execSync(c);".into(),
                         "x = a\u{e9}eval(y);".into(),
                         "a\u{5909}fetch(u);".into(),
+                        "const cp = require(\"child_process\");".into(),
+                        "const cp = module.require(\"child_process\");".into(),
                         "new XMLHttpRequest\u{e9}();".into(),
                         "x =\u{a0}eval(y);".into(),
                         format!("{akia};"),
@@ -10549,6 +10675,39 @@ mod tests {
             "KI-383, the floor: a credential form after the mark (a line of {} bytes)",
             akia.len() + 3
         );
+    }
+
+    /// KI-383 on a later line of a created file (Vesper, lane UNI-2's confirming read): the clause
+    /// reads one line and does not know its place in the file, so `<U+FEFF>r#unsafe!();` on line 2
+    /// of a created file is the raw name too (rustc skips a BOM at the beginning of the source
+    /// file; treating one at the beginning of later lines is this lexical policy, not compiler
+    /// equivalence). The equality requires the BOM to be the complete prefix before `r#`: a BOM
+    /// after whitespace, two BOMs and a mid-line BOM keep the released reading (`unsafe_added`).
+    #[test]
+    fn a_byte_order_mark_before_a_raw_prefix_on_a_later_line_of_a_created_file() {
+        let found = |second: &str| -> Vec<(S, u32)> {
+            let text = format!(
+                "--- /dev/null\n+++ b/src/x.rs\n@@ -0,0 +1,2 @@\n+fn f() {{}}\n+{second}\n"
+            );
+            file_evidence(&parse(&text).unwrap().remove(0))
+                .iter()
+                .map(|e| (e.signal, e.line))
+                .collect()
+        };
+        assert!(
+            !found("\u{feff}r#unsafe!();").contains(&(S::UnsafeAdded, 2)),
+            "KI-383: a BOM that begins line 2 of a created file before r#unsafe"
+        );
+        for (label, second) in [
+            ("a BOM after whitespace", " \u{feff}r#unsafe!();"),
+            ("two BOMs", "\u{feff}\u{feff}r#unsafe!();"),
+            ("a mid-line BOM", "let x = 1;\u{feff}r#unsafe!();"),
+        ] {
+            assert!(
+                found(second).contains(&(S::UnsafeAdded, 2)),
+                "KI-383, the released reading: {label} on line 2 of a created file"
+            );
+        }
     }
 
     /// KI-369: a second reading of the reader of tokens sees `r#unsafe` as the name `unsafe`
