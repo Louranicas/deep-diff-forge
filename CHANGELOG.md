@@ -410,6 +410,11 @@ differently.
   Where Git cannot read the commit's tree, it says `the policy file "warden.toml" at HEAD could not
   be read from Git: …` with Git's command and status. The link is not ready in both cases and the
   exit status is 7, as before.
+- **Reports differently than 0.11.2: the council's size refusal at exactly its limit** (register
+  KI-385). A Podman answer of exactly 65,536 bytes is refused, as before, read whole: the read cannot
+  tell it from a longer one. It was said to be "larger than the controller reads (65536 bytes)"; the
+  refusal now says the answer "reached the controller's read limit (65536 bytes)", for an answer
+  over the limit too.
 
 ## [0.11.2] - 2026-12-08
 

@@ -724,7 +724,8 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// (`other_passwd`) another container's own `passwd`; a gate's but not the probe's
 /// (`gate_changed`) a host bind at `/ddf-gm-changed`; (`hooks`) a declared OCI hook;
 /// (`netns_host`) the networked container in the caller's network namespace; (`big_table`) a mount
-/// table over the controller's cap (`+exits_after`: then a non-zero exit); (`job_create_fails`)
+/// table over the controller's cap (`+exits_after`: then a non-zero exit), (`exact_table`) an
+/// answer of exactly the cap, 65,536 bytes, and a successful exit; (`job_create_fails`)
 /// a job's `create` exits 125 after a passed probe; and `other_image`
 /// resolves the tag to another image ID. The first two words of every call go to
 /// `fake-bin/runtime-calls.log` (one JSON line each).
@@ -859,7 +860,9 @@ if args[:2]==['unshare','/usr/bin/head']:
     cid='0c68ad57'*8 if 'cgroup_other' in modes else st['id']
     if 'cgroup_other' in modes:lines=[l.replace('libpod-'+st['id'],'libpod-'+cid) for l in lines]
     if 'big_table' in modes:lines+=['%d 1 0:99999 / /ddf-big-%d ro - tmpfs tmpfs rw'%(i,i) for i in range(2000)]
-    print('==> /proc/%s/mountinfo <==\n%s\n\n==> /proc/%s/cgroup <==\n0::/fake.slice/libpod-%s.scope/container'%(pid,'\n'.join(lines),pid,cid))
+    answer='==> /proc/%s/mountinfo <==\n%s\n\n==> /proc/%s/cgroup <==\n0::/fake.slice/libpod-%s.scope/container\n'%(pid,'\n'.join(lines),pid,cid)
+    if 'exact_table' in modes:answer+=' '*(65536-len(answer.encode()))
+    sys.stdout.write(answer)
     if 'exits_after' in modes:
         # The arm64 schedule, on purpose: the writer exits non-zero after a table over the cap.
         try:sys.stdout.flush()
@@ -3221,12 +3224,21 @@ const REFUSED_BEFORE_ANY_SLOT: &[(&str, &str)] = &[
         "no_config",
         "the container's OCI configuration (config.json) could not be read",
     ),
-    ("big_table", "is larger than the controller reads"),
+    (
+        "big_table",
+        "reached the controller's read limit (65536 bytes)",
+    ),
     // Ruling 2, row 5: over the cap and then a non-zero exit (CI's arm64 schedule, built on
     // purpose): still refused for the size.
     (
         "big_table+exits_after",
-        "is larger than the controller reads",
+        "reached the controller's read limit (65536 bytes)",
+    ),
+    // KI-385: exactly the cap and a successful exit: refused, read whole, by the same words
+    // ("is larger than the controller reads" was said of it).
+    (
+        "exact_table",
+        "reached the controller's read limit (65536 bytes)",
     ),
     (
         "probe_fail",
