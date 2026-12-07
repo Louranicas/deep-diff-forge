@@ -560,22 +560,25 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   The stop reads Git's listings of the index as streams (since 0.11.3, register KI-344): the
   gitlinks, the index's paths and skip-worktree marks, the scratch index's paths, the untracked
   paths, the staged change's entries and a submodule's status, one record at a time while Git
-  writes them; a record of a listing of an index is checked against the form Git writes. A stop keeps the gitlinks' paths
-  and the nested repositories' paths, at most 64 MiB of each, and writes what it passes on whole
-  (the index's paths, the paths an ignore rule left out, the untracked paths after a failed staging,
-  the staged entries) to a file of its scratch directory that has no name: made exclusively, mode
-  0600, its name removed at once, at most 1 GiB a listing, read back or given to Git through its
-  descriptor, and freed by the system when the stop ends, killed or not. Over one of those bounds
-  the stop is UNJUDGED and says "the repository's index is too large for the hooks' Git reading"
-  with the listing named; a record over 64 MiB, or a record of an index's listing not in Git's
-  form, makes the stop UNJUDGED as before (in the search for unreadable files after a failed
-  staging, the untracked listing is then read as none, as before). Before,
-  a listing over 64 MiB made every stop UNJUDGED with "Git output exceeds the 67108864-byte budget"
-  (measured: a repository of 70,000 files with paths of about 930 bytes). There a session start and
-  a stop each stage the whole tree, Git's own work: with the release binary, quiet, a start took 4.6
-  to 6.7 s of its 8 s and a stop 4.6 to 6.5 s (five runs each), of which the hook's own processor
-  time was 0.28 to 0.33 s. With 70,000 files of 61-byte paths a start or a stop took 2.1 to 2.6 s,
-  as in 0.11.2.
+  writes them; a record of a listing of an index is checked against the form Git writes. A stop
+  keeps the gitlinks' paths and the nested repositories' paths, at most 64 MiB of each, and writes
+  what it passes on whole (the index's paths, the paths an ignore rule left out, the untracked paths
+  after a failed staging, the staged entries) to a file of its scratch directory, at most 1 GiB a
+  listing, read back or given to Git through its descriptor: created exclusively with permissions
+  no broader than 0600, then unlinked immediately after open; normal exits and kills after that
+  unlink free it when the last descriptor closes. A kill before unlink can leave the owner-private
+  name for stale-scratch cleanup; a same-user process is outside this boundary. When a required
+  listing exceeds its spill or retained-path bound, the uncommitted change is UNJUDGED and the error
+  names the listing. During the search for unreadable files after staging fails, an untracked
+  listing that cannot be collected or spilled within its bounds contributes no paths and produces
+  no separate listing-limit message. The error over a bound begins "the repository is too large for
+  the hooks' Git reading"; a record over 64 MiB, or a record of an index's listing not in Git's
+  form, makes the stop UNJUDGED as before. On the measured 70,000-file repository, 0.11.2 reported
+  the uncommitted change as UNJUDGED because the listing exceeded 67,108,864 bytes. A failing commit
+  in the same stop still blocked. There a session start and a stop each stage the whole tree, Git's
+  own work: with the release binary, quiet, a start took 4.6 to 6.7 s of its 8 s and a stop 4.6 to
+  6.5 s (five runs each). In three separate runs the hook used 0.28–0.33 s of CPU per start or stop and its waited-for children used 4.28–4.41 s.
+  With 70,000 files and 61-byte paths, the elapsed ranges overlapped in five runs per build. Starts took 2.07–2.24 s on the build and 2.14–2.73 s on the base. Stops took 2.08–2.59 s and 2.20–2.55 s respectively. In three separate CPU runs, the hook itself used 0.05–0.07 s on the build and 0.12–0.15 s on the base.
   The patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
   `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before
   0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. ("One deadline for each

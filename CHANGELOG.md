@@ -8,48 +8,48 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Changed (lane LIST: a stop reads Git's index listings as streams)
 
-- **A stop on a repository whose index listings pass 64 MiB is judged** (register KI-344). A stop
-  read Git's listings of the index whole, each under 64 MiB: the gitlinks (`git ls-files --stage`),
-  the index's paths (`git ls-files -t`), the scratch index's paths, the untracked paths (twice),
-  the staged change's entries, and a submodule's `git status`. On a repository of 70,000 files whose
-  paths are about 930 bytes the gitlinks' listing is 68,460,118 bytes, and every stop was UNJUDGED:
-  "the change could not be read from Git: Git output exceeds the 67108864-byte budget". Each listing
-  is now read while Git writes it, one record at a time (a record of a listing of an index checked
-  against the form Git writes), and only what the stop needs is kept: the gitlinks' paths (at most 64 MiB of them; every
-  gitlink, checked out or not, as before: the 256 counts the checked-out ones), whether a path is
-  marked skip-worktree, the nested repositories' paths (at most 64 MiB), whether a submodule's
-  status lists anything. What a stop passes on whole (the index's paths, the paths an ignore rule
-  left out, the untracked paths after a failed staging, the staged entries) is written to a file of
-  the stop's scratch directory that has no name (made exclusively, mode 0600, its name removed at
-  once, at most 1 GiB a listing) and read back, or given to Git, through its descriptor; the system
-  frees it when the stop ends, killed or not. The paths an ignore rule left out are found by merging
-  two listings in Git's index order; a listing out of that order is an error, never a dropped path.
+- **A Git index listing over 64 MiB no longer by itself prevents judging the uncommitted change.**
+  (register KI-344). A stop read Git's listings of the index whole, each under 64 MiB: the gitlinks
+  (`git ls-files --stage`), the index's paths (`git ls-files -t`), the scratch index's paths, the
+  untracked paths (twice), the staged change's entries, and a submodule's `git status`. On a
+  repository of 70,000 files whose paths are about 930 bytes the gitlinks' listing is 68,460,118
+  bytes. On the measured 70,000-file repository, 0.11.2 reported the uncommitted change as UNJUDGED
+  because the listing exceeded 67,108,864 bytes. A failing commit in the same stop still blocked.
+  Each listing is now read while Git writes it, one record at a time (a record of a listing of an
+  index checked against the form Git writes), and only what the stop needs is kept: the gitlinks'
+  paths (at most 64 MiB of them; every gitlink, checked out or not, as before: the 256 counts the
+  checked-out ones), whether a path is marked skip-worktree, the nested repositories' paths (at
+  most 64 MiB), whether a submodule's status lists anything. What a stop passes on whole (the
+  index's paths, the paths an ignore rule left out, the untracked paths after a failed staging, the
+  staged entries) is written to a file of the stop's scratch directory, at most 1 GiB a listing,
+  and read back, or given to Git, through its descriptor: created exclusively with permissions no
+  broader than 0600, then unlinked immediately after open; normal exits and kills after that unlink
+  free it when the last descriptor closes. A kill before unlink can leave the owner-private name for
+  stale-scratch cleanup; a same-user process is outside this boundary. The paths an ignore rule
+  left out are found by merging two listings in Git's index order; a listing out of that order is
+  an error, never a dropped path.
 - **Reports differently.** On that 70,000-file repository a stop with an untracked, a staged or a
-  committed new file is judged (a stand-in judge blocked each), where 0.11.2 was UNJUDGED for the
-  uncommitted change. With an untracked listing over 64 MiB and an untracked file this account
-  cannot read, a stop holds once naming the file, where 0.11.2 was UNJUDGED with the budget's words
-  (measured with 18,200 untracked files of 3,764-byte paths). Still UNJUDGED: a patch over 64 MiB,
-  as before ("Git output exceeds the 67108864-byte budget"); a listing a stop writes that passes
-  1 GiB, or gitlinks' or nested repositories' paths that pass 64 MiB, now said as "the repository's
-  index is too large for the hooks' Git reading: …" with the listing named (held by unit members;
-  no repository that large was measured); a record over 64 MiB; an
-  intent-to-add listing over 64 MiB (as before). A record not in Git's form still refuses, and a
-  skip-worktree mark still answers first wherever each stands. An untracked listing that Git fails
-  during the search for unreadable files is still read as none.
-- **Cost.** On the 70,000-file repository the hook process's own peak memory was 7,928 kB where
-  0.11.2's was 137,880 kB (it read the listing whole before it stopped); with its Git children the
-  peak was 295 MB, Git's own staging of the 70,000 entries, which 0.11.2 never reached. A stop took
-  5.0 to 6.4 s, mostly Git's own `git add --all` and `git write-tree` (0.11.2 stopped after 0.5 to
-  1.7 s, UNJUDGED). A session start stages the whole tree too (its check of the chain makes the
-  patch a stop would make): 4.6 to 6.7 s of its 8 s there with the release binary, quiet, five runs
-  (0.4 to 0.6 s on 0.11.2, which gave up at the listing); 4.2 to 4.6 s with 18,200 entries of
-  3,764-byte paths and 4.9 to 5.6 s with 82,000 entries of 823-byte paths: Git's own work (the
-  hook's own processor time 0.28 to 0.33 s of a start or a stop on the 70,000-file repository,
-  its Git children's 4.3 to 4.4 s). Where 0.11.2 judged too (70,000 files of 61-byte paths) the
-  stream costs nothing measurable: a start 2.07 to 2.24 s (0.11.2: 2.14 to 2.73 s), a stop 2.08 to
-  2.59 s (0.11.2: 2.20 to 2.55 s), the hook's own processor time 0.05 to 0.07 s (0.11.2: 0.12 to
-  0.15 s), five and three runs, quiet. A stop writes at most 1 GiB a listing to the user's state
-  directory while it runs.
+  committed new file is judged (a stand-in judge blocked each). With an untracked listing over
+  64 MiB and an untracked file this account cannot read, a stop holds once naming the file, where
+  0.11.2 was UNJUDGED with the budget's words (measured with 18,200 untracked files of 3,764-byte
+  paths). Still UNJUDGED: a patch over 64 MiB, as before ("Git output exceeds the 67108864-byte
+  budget"); a record over 64 MiB; an intent-to-add listing over 64 MiB (as before). When a required
+  listing exceeds its spill or retained-path bound, the uncommitted change is UNJUDGED and the error
+  names the listing. During the search for unreadable files after staging fails, an untracked
+  listing that cannot be collected or spilled within its bounds contributes no paths and produces
+  no separate listing-limit message. The error over a bound begins "the repository is too large for
+  the hooks' Git reading" (held by unit members; no repository that large was measured). A record
+  not in Git's form still refuses, and a skip-worktree mark still answers first wherever each
+  stands. An untracked listing that Git fails during the search for unreadable files is still read
+  as none.
+- **Cost.** On the 70,000-file fixture the hook process’s sampled VmHWM fell from 137,880 to 7,928 kB in the lane builds (7,876 kB on the frozen build). Across six stops per build, GNU time’s maximum RSS rose from 143,840–144,112 to 294,996–295,500 kB. This is the largest process peak seen across the command and its waited-for descendants. Combined simultaneous memory use was not measured. The new build reached scratch staging on this fixture.
+  Across the six timed stops the base took 0.44–1.72 s and the build 5.00–6.40 s. A session start
+  stages the whole tree too (its check of the chain makes the patch a stop would make): 4.6 to
+  6.7 s of its 8 s there with the release binary, quiet, five runs (0.4 to 0.6 s on 0.11.2, which
+  gave up at the listing); 4.2 to 4.6 s with 18,200 entries of 3,764-byte paths and 4.9 to 5.6 s
+  with 82,000 entries of 823-byte paths. In three separate runs the hook used 0.28–0.33 s of CPU per start or stop and its waited-for children used 4.28–4.41 s.
+  With 70,000 files and 61-byte paths, the elapsed ranges overlapped in five runs per build. Starts took 2.07–2.24 s on the build and 2.14–2.73 s on the base. Stops took 2.08–2.59 s and 2.20–2.55 s respectively. In three separate CPU runs, the hook itself used 0.05–0.07 s on the build and 0.12–0.15 s on the base.
+  A stop writes at most 1 GiB a listing to the user's state directory while it runs.
 
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 
