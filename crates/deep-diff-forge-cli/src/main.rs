@@ -184,6 +184,9 @@ fn main() {
             refuse_withdrawn(name);
         }
         Some(_) if file_pair::requested(rest) => file_pair::run(&args),
+        // (one word alone that names an existing path is half of a comparison, not a command:
+        // register KI-362; the exit status is the same)
+        Some(path) if std::fs::symlink_metadata(path).is_ok() => file_pair::one_path(path),
         Some(command) => {
             eprintln!("unknown command: {}", display_safe_bounded(command, 200));
             eprintln!("run `deep-diff-forge --help` for supported bootstrap commands");

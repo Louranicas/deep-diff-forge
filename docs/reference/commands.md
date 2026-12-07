@@ -115,7 +115,7 @@ the signals that read a path read the new file's canonical path. Put `--` first 
 | The path itself is a symbolic link, a directory, or a FIFO, socket or device (`old file refused: … is a directory, not a regular file`); a linked parent directory is resolved, not refused | 4 |
 | Git cannot open a file it was given, as when it is removed after the checks (`` `git diff --no-index` exited with status 1: error: Could not access … ``) | 3 |
 | Two files whose sizes together exceed the 64 MiB input budget, checked before Git reads them | 4 |
-| Fewer than two paths, an unknown option, or conflicting modes | 2 |
+| Fewer than two paths (`a direct comparison needs two paths`; from 0.11.3 also for one word alone that names an existing path, which was called an unknown command), an unknown option, or conflicting modes | 2 |
 | A first word that is neither a command nor an existing path, without `--` (`unknown command: …`) | 2 |
 
 Directories are out of scope: a tree comparison brings nested repositories, links and special

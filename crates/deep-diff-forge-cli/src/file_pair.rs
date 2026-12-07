@@ -25,6 +25,24 @@ use deep_diff_forge_patch::{GitAcquireOptions, diff_files};
 pub(crate) const USAGE: &str =
     "deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]";
 
+/// The refusal of a direct comparison given fewer than two paths: after `--`, and where the one
+/// word given alone names an existing path ([`one_path`]; before 0.11.3 that said "unknown
+/// command", register KI-362).
+pub(crate) const TWO_PATHS: &str = "error: a direct comparison needs two paths";
+
+/// The refusal of a first word that is no command but names an existing path, with nothing
+/// after it that a second path could be: [`TWO_PATHS`], what the word is, and the usage. Exit 2,
+/// as for an unknown command.
+pub(crate) fn one_path(word: &str) -> ! {
+    eprintln!("{TWO_PATHS}");
+    eprintln!(
+        "note: {} names an existing path, not a command",
+        display_safe_bounded(word, 200)
+    );
+    eprintln!("usage: {USAGE}");
+    std::process::exit(exit::USAGE);
+}
+
 /// Whether the arguments after an unrecognised first word ask for a direct comparison: a second
 /// path follows it. A lone unknown word stays an unknown command.
 pub(crate) fn requested(rest: &[String]) -> bool {
@@ -36,7 +54,7 @@ pub(crate) fn run(args: &[String]) {
     let explicit = args.first().is_some_and(|first| first == "--");
     let args = if explicit { &args[1..] } else { args };
     let [old, new, opts @ ..] = args else {
-        eprintln!("error: a direct comparison needs two paths");
+        eprintln!("{TWO_PATHS}");
         eprintln!("usage: {USAGE}");
         std::process::exit(exit::USAGE);
     };

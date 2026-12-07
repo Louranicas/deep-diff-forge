@@ -480,3 +480,35 @@ fn the_contracts_list_only_modes_that_run() {
     }
     assert_eq!(modes, 6);
 }
+
+/// Register KI-362, lane CLI-2: one word alone that names an existing path (a file, a directory),
+/// also with an option after it, is half of a comparison: it is refused as a comparison with one
+/// path, with exit 2 as before, where it was called an unknown command. A word that names nothing
+/// keeps the unknown command's words (the control).
+#[test]
+fn one_existing_path_alone_is_a_comparison_with_one_path_not_an_unknown_command() {
+    let dir = Dir::new("one-path");
+    dir.file("old.rs", b"fn a() {}\n");
+    std::fs::create_dir(dir.0.join("tree")).unwrap();
+    let said = |word: &str| {
+        format!(
+            "error: a direct comparison needs two paths\nnote: {word} names an existing path, not a command\nusage: deep-diff-forge <old> <new> [<--stdin-patch output flags but --allow-empty>]\n"
+        )
+    };
+    for (args, word) in [
+        (&["old.rs"][..], "old.rs"),
+        (&["old.rs", "--rank"], "old.rs"),
+        (&["tree"], "tree"),
+    ] {
+        let (code, stdout, stderr) = ddf_in(&dir.0, &ISOLATE, args);
+        assert_eq!((code, stdout.as_str()), (2, ""), "{args:?}: {stderr}");
+        assert_eq!(stderr, said(word), "{args:?}: the one-path words");
+    }
+    let (code, stdout, stderr) = ddf_in(&dir.0, &ISOLATE, &["nosuch.rs"]);
+    assert_eq!((code, stdout.as_str()), (2, ""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "unknown command: nosuch.rs\nrun `deep-diff-forge --help` for supported bootstrap commands\n",
+        "the control: a word that names nothing"
+    );
+}

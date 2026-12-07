@@ -2890,4 +2890,13 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
             "the instructions' sentence {name}: mcp-sdk-daemon.md"
         );
     }
+    let commands = flat("docs/reference/commands.md");
+    // item 2: one word alone that names an existing path
+    let pair = repo_text("crates/deep-diff-forge-cli/src/file_pair.rs");
+    let two = product_const(&pair, "TWO_PATHS");
+    let two = two.strip_prefix("error: ").unwrap_or(&two);
+    assert!(
+        commands.contains(&format!("Fewer than two paths (`{two}`;")),
+        "the one-path refusal: commands.md"
+    );
 }

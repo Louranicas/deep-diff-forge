@@ -528,6 +528,12 @@ changes (register KI-362, its six items of 2026-12-06).
   review_change reads no repository, so review a patch with the tools that follow." The patch
   tools' sentence begins "To review a patch cheaply". `initialize` and `server/discover` give the
   same text. 851 bytes before; 1089 with `--allow-repo`, 986 without.
+- **Reports differently than 0.11.2: one existing path alone is a comparison with one path.**
+  `deep-diff-forge old.rs`, where `old.rs` exists, said "unknown command: old.rs"; one word alone
+  that names an existing path (a file or a directory), also with an option after it, now says
+  "error: a direct comparison needs two paths", "note: old.rs names an existing path, not a
+  command" and the comparison's usage line. Exit 2, as before; a word that names nothing is still
+  an unknown command.
 
 ## [0.11.2] - 2026-12-08
 
