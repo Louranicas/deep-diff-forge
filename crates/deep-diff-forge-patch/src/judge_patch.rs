@@ -47,8 +47,8 @@
 //! and modes, not that commit's.
 
 use crate::git_acquire::{
-    INDEX_KEPT_MOST, KeepRecords, ListingStop, Runner, deadline_after, neutral_filters,
-    path_from_bytes, repository_filters_off, unprotected_filter_names,
+    INDEX_KEPT_MOST, INDEX_RECORD_MOST, KeepRaw, KeepRecords, ListingStop, Runner, deadline_after,
+    neutral_filters, path_from_bytes, repository_filters_off, unprotected_filter_names,
 };
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
@@ -1727,13 +1727,23 @@ impl SubmoduleLook<'_> {
             return Ok(false);
         }
         self.counted(depth)?;
-        let status = Runner {
+        // (lane LIST of 0.11.3, KI-344: whether Git lists anything is all that is asked, so
+        // nothing of the listing is kept: it was read whole under 64 MiB, and a submodule with a
+        // larger status was not found out)
+        struct Any(bool);
+        impl KeepRaw for Any {
+            fn raw(&mut self, _record: &[u8]) -> Result<(), ListingStop> {
+                self.0 = true;
+                Ok(())
+            }
+        }
+        let Any(listed) = Runner {
             options: self.options,
             cwd: dir.to_path_buf(),
             deadline: self.deadline,
             config_env: repository_filters_off(self.options, dir, self.deadline)?,
         }
-        .run(
+        .listing_within(
             "git status",
             &[
                 OsStr::new("--no-optional-locks"),
@@ -1743,10 +1753,11 @@ impl SubmoduleLook<'_> {
                 OsStr::new("--ignore-submodules=dirty"),
                 OsStr::new("--untracked-files=normal"),
             ],
-            &[0],
-            INDEX_LISTING_CAP,
-        )?;
-        if !status.is_empty() {
+            Any(false),
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(|why| listing_stopped("git status", "git status", why, "", self.options))?;
+        if listed {
             return Ok(true);
         }
         for path in self.gitlinks(dir)? {
