@@ -7468,6 +7468,19 @@ fn a_policy_with_no_probe_still_has_every_commit_judged() {
 /// attempt counts. After five attempts the commit was asked about no more: the judge
 /// recovered, the failing verdict was never obtained, and no stop of the session blocked. It
 /// is asked about again in its turn, and the stop after the recovery blocks.
+///
+/// Every stop is asked about what it says, not about how far it got: a stop judges as many
+/// commits as its time allows and says what it left (lane HOOKS of 0.11.3, ruling 0 row 7,
+/// measured with a delay before the commits from 0 to 41.5 s: each stop either asked both
+/// waiting commits or said of the one it did not ask "not asked at this stop for lack of time
+/// (it keeps its turn)" or counted it, and a run stopped by its time was an attempt and said
+/// so). So the judge's no-verdict answers are used up over as many stops as it takes, at most
+/// [`STOPS_FOR_ANSWERS`], and the stop that blocks is looked for over at most [`STOPS_TO_BLOCK`];
+/// before, the member counted exactly five stops and one block after them, which held only at
+/// speed (beside 32 busy loops started in the build turn it was red 5 of 30: two by the seal's
+/// limit, register KI-367, one by a stop that said nothing of why it asked nothing, register
+/// KI-390, and two whose cause was not established). No stop of either half passes, and every
+/// stop names the waiting commit.
 #[test]
 fn a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks() {
     let scratch = Scratch::new("hook-attempts");
@@ -7477,37 +7490,39 @@ fn a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks() {
     secret(&root, "k.rs");
     let key = commit_all(&root, "a key");
     std::fs::write(scratch.join("judge.flaky"), "5\n").unwrap();
-    let harmless = |stop: usize| {
-        std::fs::write(root.join(format!("fine{stop}.rs")), "fn f() {}\n").unwrap();
+    let made = std::cell::Cell::new(0_usize);
+    let harmless = || {
+        made.set(made.get() + 1);
+        std::fs::write(root.join(format!("fine{}.rs", made.get())), "fn f() {}\n").unwrap();
         commit_all(&root, "harmless");
     };
-    for stop in 1..=5 {
-        harmless(stop);
+    let mut stops = 0;
+    while scratch.join("judge.flaky").exists() {
+        stops += 1;
+        assert!(
+            stops <= STOPS_FOR_ANSWERS,
+            "the judge's five no-verdict answers were not used up in {STOPS_FOR_ANSWERS} stops"
+        );
+        harmless();
         let said = allowed(&stop_from(&root, "s", &script)).to_owned();
         assert!(
             said.starts_with("deep-diff-forge: UNJUDGED. ")
                 && said.contains(&format!("1 commit of this session has no verdict: {key} (")),
-            "stop {stop}: {said}"
+            "stop {stops}: {said}"
         );
     }
-    assert!(
-        !scratch.join("judge.flaky").exists(),
-        "five times no verdict"
-    );
-    // the judge answers again: the commit is asked about, after the new one, and blocks
-    harmless(6);
-    let before = runs(&log);
-    let reason = blocked(&stop_from(&root, "s", &script)).to_owned();
+    // the judge answers again: the commit is asked about in its turn, before the new one, and
+    // blocks
+    harmless();
+    let (reason, asked) = first_block(&root, "s", &script, &log, &key);
     assert!(
         reason.contains(&format!("Commit {key}: FAIL\n")),
         "{reason}"
     );
-    assert_eq!(runs(&log), before + 2);
     // (the commit that waits for its turn is asked about before the new one: round 16)
-    let asked = shown(&log);
-    assert_eq!(asked[asked.len() - 2..], ["k.rs", "fine6.rs"]);
+    assert_eq!(asked.first().map(String::as_str), Some("k.rs"), "{asked:?}");
     // like any commit that failed: it has blocked once, and stands
-    harmless(7);
+    harmless();
     assert!(
         allowed(&stop_from(&root, "s", &script))
             .contains(&format!("Commit {key}: FAIL, which stands\n"))
@@ -7521,35 +7536,81 @@ fn a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks() {
     secret(&root, "k2.rs");
     let second = commit_all(&root, "another key");
     std::fs::write(scratch.join("judge.flaky"), "10\n").unwrap();
-    for stop in 1..=5 {
-        harmless(10 + stop);
+    let mut stops = 0;
+    while scratch.join("judge.flaky").exists() {
+        stops += 1;
+        assert!(
+            stops <= 2 * STOPS_FOR_ANSWERS,
+            "the judge's ten no-verdict answers were not used up in {} stops",
+            2 * STOPS_FOR_ANSWERS
+        );
+        harmless();
         let said = allowed(&stop_from(&root, "two", &script)).to_owned();
         assert!(
-            said.contains("2 commits of this session have no verdict: "),
-            "stop {stop}: {said}"
+            said.starts_with("deep-diff-forge: UNJUDGED. ")
+                && said.contains("2 commits of this session have no verdict: ")
+                && said.contains(&format!("{first} ("))
+                && said.contains(&format!("{second} (")),
+            "stop {stops}: {said}"
         );
     }
-    assert!(!scratch.join("judge.flaky").exists());
-    let before = runs(&log);
-    let reason = blocked(&stop_from(&root, "two", &script)).to_owned();
+    let (reason, asked) = first_block(&root, "two", &script, &log, &first);
     assert!(
         reason.contains(&format!("Commit {first}: FAIL\n"))
             && reason.contains(&format!(
-                "1 commit of this session has no verdict: {second} (no verdict in 5 attempts; it is asked about again in its turn, one such commit at each stop; the last reason: "
-            )),
-        "{reason}"
+                "1 commit of this session has no verdict: {second} (no verdict in "
+            ))
+            && reason.contains(
+                " attempts; it is asked about again in its turn, one such commit at each stop; the last reason: "
+            ),
+        "the stop that blocked does not name the commit that waits for its turn: {reason}"
     );
     assert_eq!(
-        runs(&log),
-        before + 1,
-        "one commit is asked about in its turn"
+        asked.iter().filter(|name| name.starts_with('k')).count(),
+        1,
+        "one commit is asked about in its turn: {asked:?}"
     );
-    let reason = blocked(&stop_from(&root, "two", &script)).to_owned();
+    let (reason, _) = first_block(&root, "two", &script, &log, &second);
     assert!(
         reason.contains(&format!("Commit {second}: FAIL\n"))
             && reason.contains(&format!("Commit {first}: FAIL, which stands\n")),
         "{reason}"
     );
+}
+
+/// How many stops [`a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks`]
+/// allows the judge's five no-verdict answers to be used up in: five at speed, and one more for
+/// each stop whose time ran out before it asked.
+const STOPS_FOR_ANSWERS: usize = 12;
+
+/// How many stops that member looks at for the first one that blocks.
+const STOPS_TO_BLOCK: usize = 4;
+
+/// The first of at most [`STOPS_TO_BLOCK`] stops of `session` from `root` that blocks, with the
+/// files the judge was shown at that stop, in order. A stop before it must be UNJUDGED and name
+/// `waiting` (it says what it left); one that passes or names nothing fails the test.
+fn first_block(
+    root: &Path,
+    session: &str,
+    script: &Path,
+    log: &Path,
+    waiting: &str,
+) -> (String, Vec<String>) {
+    for stop in 1..=STOPS_TO_BLOCK {
+        let before = shown(log).len();
+        let decision = stop_from(root, session, script);
+        let asked = shown(log)[before..].to_vec();
+        if decision.get("decision").is_some() {
+            return (blocked(&decision).to_owned(), asked);
+        }
+        let said = allowed(&decision);
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED. ")
+                && said.contains(&format!("{waiting} (")),
+            "stop {stop} after the judge's recovery neither blocked nor named the waiting commit: {said}"
+        );
+    }
+    panic!("no stop of {STOPS_TO_BLOCK} after the judge's recovery blocked");
 }
 
 /// Sixth independent review of the hooks, HR6-M-1 (a), as a table over stops. A failure that
