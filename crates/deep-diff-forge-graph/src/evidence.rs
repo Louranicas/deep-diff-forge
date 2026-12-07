@@ -2162,18 +2162,20 @@ fn floor_view(rule: &Rule) -> View {
 /// Whether `text` holds one of a rule's `tokens`, with the second listed floor exception (OD-E):
 /// `r#unsafe` is an identifier named `unsafe`, not the keyword, so `unsafe_added` reads the text
 /// with each such name blanked ([`without_raw_prefixes`], which the views of this version are
-/// read through already, but for this name: [`od_e_view`]; the readings of 0.8.3 and 0.8.4 have
-/// their own views). A raw identifier that only begins `r#unsafe` (`r#unsafeunsafe`,
-/// `r#unsafeé`) is not that name (KI-360).
+/// read through already; the readings of 0.8.3 and 0.8.4 have their own views). A raw
+/// identifier that only begins `r#unsafe` (`r#unsafeunsafe`, `r#unsafeé`) is not that name
+/// (KI-360).
 ///
 /// The third listed floor exception (KI-368): a token that a Rust identifier continues past
 /// ASCII is part of that identifier. A rule of a Rust file, in every reading (those of 0.8.3
 /// and 0.8.4 too), reads its tokens with [`has_rust_token`]: after a character past ASCII that
 /// goes on a name (`XID_Continue`, [`crate::lexical::continues_rust_name`]) a token that
 /// begins with a name character is none (`éunsafe`), and so is one that ends with a name
-/// character before such a character (`unsafeé`). The compiler's white space past ASCII, and
-/// every character outside `XID_Continue`, still ends a token there. Every release from 0.8.3
-/// to 0.11.2 reported such a token.
+/// character before such a character (`unsafeé`); before a token, only where a character able
+/// to start a name began the name (`x; \u{301}unsafe` keeps its token). A non-ASCII character
+/// outside `XID_Continue` remains a boundary for this name check. The existing ASCII boundary
+/// rules are unchanged. Every release from 0.8.3 to 0.11.2 reported such a token where that
+/// release had the matching rule (0.8.3's Rust rules have no swallowed-error match).
 fn tokens_hit(rule: &Rule, text: &str, tokens: &[&str]) -> bool {
     let unraw = (rule.signal == S::UnsafeAdded)
         .then(|| without_raw_prefixes(text))
@@ -2236,6 +2238,7 @@ fn legacy_views(hunk: &PatchHunk) -> Views {
         lines,
         old: true,
         new: true,
+        raw_unsafe: Vec::new(),
     }
 }
 
@@ -2319,6 +2322,9 @@ struct Views {
     new: bool,
     /// Counts the lines of this reading while it is alive.
     _held: Held,
+    /// Where a Rust reading blanked the name `r#unsafe` in code (OD-E): the line, the side (the
+    /// new one when true) and the byte of its `r`. Empty for every other reading.
+    raw_unsafe: Vec<(usize, bool, usize)>,
 }
 
 std::thread_local! {
@@ -2386,6 +2392,7 @@ fn plain_views(lines: &[&PatchLine], language: Option<Language>) -> Views {
         lines,
         old: true,
         new: true,
+        raw_unsafe: Vec::new(),
     }
 }
 
@@ -2422,9 +2429,10 @@ impl<'a> RustText<'a> {
 
 /// One reading of a Rust text: each side that has a start read whole from it, exactly as the
 /// compiler would read that text from there, and never mixed with another reading. A raw
-/// identifier reads as the identifier it is, `r#unsafe` as the name `unsafe` too
-/// ([`blank_raw_prefixes`]; the rule of `unsafe_added` reads it blanked, [`od_e_view`]). With
-/// the views, what each side's reading says of its strings (`None` for a side with no start).
+/// identifier reads as the identifier it is ([`without_raw_prefixes`]); where that blanked the
+/// name `r#unsafe` in code (OD-E), the place is kept ([`Views::raw_unsafe`]) for the reading of
+/// [`rust_reader_items`] (KI-369). With the views, what each side's reading says of its strings
+/// (`None` for a side with no start).
 fn rust_reading(
     length: usize,
     old: &RustText,
@@ -2433,13 +2441,19 @@ fn rust_reading(
     new_start: Option<RustStart>,
 ) -> (Views, bool, bool) {
     let mut lines = vec![(None, None); length];
+    let mut raw_unsafe = Vec::new();
     let mut read = |side: &RustText, start: Option<RustStart>, new_side: bool| {
         let Some(start) = start else {
             return false;
         };
         let read = rust_side(&side.texts, start);
         for (at, code) in side.places.iter().zip(read.views) {
-            let code = blank_raw_prefixes(&code, false).unwrap_or(code);
+            each_raw_prefix(&code, |column, name| {
+                if name == 8 {
+                    raw_unsafe.push((*at, new_side, column));
+                }
+            });
+            let code = without_raw_prefixes(&code).unwrap_or(code);
             if new_side {
                 lines[*at].1 = Some(code);
             } else {
@@ -2455,6 +2469,7 @@ fn rust_reading(
         lines,
         old: old_start.is_some(),
         new: new_start.is_some(),
+        raw_unsafe,
     };
     (views, old_carries, new_carries)
 }
@@ -2756,7 +2771,7 @@ fn view_matches(
     let views = &reading.lines;
     let next_on = |side: Side, at: usize| next_line_on(lines, views, side, at);
     let tokens = if language == Some(Language::Rust) {
-        rust_tokens::read_hunk(lines, views, reading.old, reading.new)
+        rust_reader_items(lines, reading)
     } else {
         rust_tokens::HunkItems::default()
     };
@@ -2802,11 +2817,12 @@ fn view_matches(
             None
         };
         let raw = raw.as_deref().unwrap_or(line.text.as_str());
-        let unsafe_view = (language == Some(Language::Rust))
-            .then(|| view.and_then(|code| od_e_view(code, &line.text)))
-            .flatten();
         let hits = |rule: &Rule| {
-            let text = rule_text(rule, raw, view, unsafe_view.as_deref(), &line.text);
+            let text = match rule.view {
+                View::Raw => raw,
+                // A rule that reads code needs a language; `Scope::Any` code rules have none.
+                View::Code => view.unwrap_or(line.text.as_str()),
+            };
             match rule.matches {
                 Match::Tokens(tokens) => tokens_hit(rule, text, tokens),
                 Match::AnyCode => !text.trim().is_empty(),
@@ -2863,25 +2879,6 @@ fn view_matches(
     found
 }
 
-/// The text `rule` reads on a line of [`view_matches`]: the line as written (`raw`, its raw
-/// identifiers' prefixes blanked for Rust), or its code view, which a rule that reads code needs
-/// a language for (`Scope::Any` code rules have none: they read `line`). The view of a Rust
-/// reading keeps the name of `r#unsafe` for the reader of tokens (KI-369); the rule of
-/// `unsafe_added` reads it blanked (`unsafe_view`, OD-E, [`od_e_view`]).
-fn rule_text<'a>(
-    rule: &Rule,
-    raw: &'a str,
-    view: Option<&'a str>,
-    unsafe_view: Option<&'a str>,
-    line: &'a str,
-) -> &'a str {
-    match rule.view {
-        View::Raw => raw,
-        View::Code if rule.signal == S::UnsafeAdded => unsafe_view.or(view).unwrap_or(line),
-        View::Code => view.unwrap_or(line),
-    }
-}
-
 /// `text` with the prefix of each raw identifier blanked (`x.r#unwrap()` reads `x.  unwrap()`),
 /// or `None` when it holds none. To the compiler `r#unwrap` is the identifier `unwrap`, so a
 /// rule that reads a name has to read it the same way; the rules pass over whitespace, and the
@@ -2895,20 +2892,9 @@ fn rule_text<'a>(
 /// `r#unwrap` is the name as after a blank (fifth independent review, IR5-M-2: taken for part
 /// of a name, the mark left `x.<U+200E>r#unwrap()` and `#[<U+200E>r#ignore]` unread).
 fn without_raw_prefixes(text: &str) -> Option<String> {
-    blank_raw_prefixes(text, true)
-}
-
-/// `text` with the prefix of each raw identifier blanked as [`without_raw_prefixes`] does, but
-/// the name `unsafe` kept when `od_e` is false: the views of a Rust reading ([`rust_reading`])
-/// are read so, and the reader of tokens reads `r#unsafe` as the name `unsafe`, as it reads
-/// `r#foo` as `foo` (KI-369: `#[cfg(r#unsafe)]` over a test is a skip). The rule of
-/// `unsafe_added` still reads such a view with the name blanked ([`od_e_view`]).
-fn blank_raw_prefixes(text: &str, od_e: bool) -> Option<String> {
     let mut out: Option<Vec<u8>> = None;
     each_raw_prefix(text, |at, name| {
-        let out = out.get_or_insert_with(|| text.as_bytes().to_vec());
-        let name = if od_e { name } else { 2 };
-        out[at..at + name].fill(b' ');
+        out.get_or_insert_with(|| text.as_bytes().to_vec())[at..at + name].fill(b' ');
     });
     // Only ASCII bytes (two or eight) were replaced by ASCII blanks: still UTF-8.
     out.and_then(|bytes| String::from_utf8(bytes).ok())
@@ -2947,22 +2933,61 @@ fn each_raw_prefix(text: &str, mut found: impl FnMut(usize, usize)) {
     }
 }
 
-/// `view`, a view of a Rust reading whose raw identifiers keep their names
-/// ([`blank_raw_prefixes`]), with the name `unsafe` blanked where `raw`, the line as written,
-/// holds `r#unsafe` and the view shows that name at the same bytes (a view blanks byte for
-/// byte): what the rule of `unsafe_added` reads (OD-E). `None` when nothing is blanked; only a
-/// line that holds `r#unsafe` is copied.
-fn od_e_view(view: &str, raw: &str) -> Option<String> {
-    if !raw.contains("r#unsafe") {
-        return None;
+/// The reader of tokens' items of a Rust reading (first read from its views, where OD-E blanked
+/// the name `r#unsafe` whole), with what a second reading adds (KI-369): the same views with the
+/// name `unsafe` written back where OD-E blanked it in code ([`Views::raw_unsafe`]), so that
+/// `#[cfg(r#unsafe)]` is a predicate and `r#unsafe` compared with itself a trivial assertion, as
+/// `r#foo` is. The second reading only adds: an item of the first stays exactly as it is, and an
+/// item it does not have is taken from the second. So the name, now one of the reader's tokens,
+/// takes no place a bounded construct of the first reading needed (Vesper, round 1 of lane UNI:
+/// `x.unwrap::<(r#unsafe, A, …)>()` with thirty `A` keeps its `panic_path_added`). Only a
+/// reading that blanked such a name is read twice, and the copy of its views is counted while
+/// it is alive.
+fn rust_reader_items(lines: &[&PatchLine], reading: &Views) -> rust_tokens::HunkItems {
+    let old = rust_tokens::read_hunk(lines, &reading.lines, reading.old, reading.new);
+    if reading.raw_unsafe.is_empty() {
+        return old;
     }
-    let mut out: Option<Vec<u8>> = None;
-    each_raw_prefix(raw, |at, name| {
-        if name == 8 && view.as_bytes().get(at..at + 8) == Some(b"  unsafe") {
-            out.get_or_insert_with(|| view.as_bytes().to_vec())[at + 2..at + 8].fill(b' ');
+    let _held = Held::of(reading.lines.len());
+    let mut named = reading.lines.clone();
+    for &(at, new_side, column) in &reading.raw_unsafe {
+        let view = if new_side {
+            &mut named[at].1
+        } else {
+            &mut named[at].0
+        };
+        if let Some(view) = view.as_mut()
+            && view.get(column..column + 8) == Some("        ")
+        {
+            view.replace_range(column + 2..column + 8, "unsafe");
         }
-    });
-    out.and_then(|bytes| String::from_utf8(bytes).ok())
+    }
+    let added = rust_tokens::read_hunk(lines, &named, reading.old, reading.new);
+    drop(named);
+    rust_tokens::HunkItems {
+        new: added_items(old.new, &added.new),
+        old: added_items(old.old, &added.old),
+    }
+}
+
+/// `first` (items in line order, then signal order) with each item of `second` it has no item
+/// for at that line and signal, in that order.
+fn added_items(
+    first: Vec<rust_tokens::Item>,
+    second: &[rust_tokens::Item],
+) -> Vec<rust_tokens::Item> {
+    let key = |item: &rust_tokens::Item| (item.line, item.signal);
+    let mut out = Vec::with_capacity(first.len() + second.len());
+    let mut second = second.iter().peekable();
+    for item in first {
+        while let Some(extra) = second.next_if(|extra| key(extra) < key(&item)) {
+            out.push(*extra);
+        }
+        second.next_if(|extra| key(extra) == key(&item));
+        out.push(item);
+    }
+    out.extend(second.copied());
+    out
 }
 
 /// Whether `line`, a line of a Cargo file, switches a lint off (F2b): a key whose value is the
@@ -9445,8 +9470,9 @@ mod tests {
     /// The third listed floor exception (KI-368): a token that a Rust identifier continues past
     /// ASCII is part of that identifier, and no reading finds it: not this version's, not that
     /// of release 0.8.3 (`legacy_hits`), not that of 0.8.4 (`Asked::Released`). Every release
-    /// from 0.8.3 to 0.11.2 reported each of these lines (measured for `é`, Cyrillic, CJK, a
-    /// combining mark and the middle dot on the five binaries, lane UNI's PLAN). Beside a
+    /// from 0.8.3 to 0.11.2 reported each of these lines where that release had the matching rule
+    /// (measured for `é`, Cyrillic, CJK, a combining mark and the middle dot on the five binaries,
+    /// lane UNI's PLAN; 0.8.3's Rust rules have no swallowed-error match). Beside a
     /// character that ends a Rust token each is still found, by every reading that has its rule.
     #[test]
     fn a_token_a_rust_name_goes_on_past_ascii_is_no_token() {
@@ -9528,26 +9554,94 @@ mod tests {
         );
     }
 
-    /// A limit of the third floor exception, stated and pinned (lane UNI, ruling 0 row 3): a
-    /// character that goes on a name but cannot start one (the combining acute, U+0301), written
-    /// after a character that is no part of a name and straight before a token, makes the token
-    /// read as the end of a name, and it is not found. The compiler refuses that text: rustc
-    /// 1.99.1, `x; \u{301}unsafe { }`, "unknown start of token: \u{301}". Releases 0.8.3, 0.10.0,
-    /// 0.11.0, 0.11.1 and the 0.11.2 release candidate report `unsafe_added` for each line below
-    /// (measured, lane UNI `probe3.py`). One character more of look-back would keep the first
-    /// line and still drop the second (two marks), so the limit stays stated either way.
+    /// The left side of the third floor exception is anchored (lane UNI, ruling 1 row 2; Vesper
+    /// and the Claude reviewer, round 1): a character that goes on a name but cannot start one
+    /// (U+0301, U+0660, U+203F, U+200D, U+00B7), after a character that is no part of a name,
+    /// begins no name, and the token after it stands. The compiler refuses such a line as
+    /// written ("unknown start of token"), but a `.rs` template is executable once a generator
+    /// takes the mark away (rustc 1.99.1 accepts the line without it), so its token is a finding.
+    /// Releases 0.8.3, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2 release candidate report each of
+    /// these lines; the build of round 1 (`635312be`) did not. A run of such characters that a
+    /// character able to start a name began is one identifier, and its token is none.
     #[test]
-    fn a_mark_that_starts_no_name_before_a_token_is_read_as_a_name_stated() {
-        for line in [
-            "x; \u{301}unsafe { f() }",
-            "x; \u{301}\u{301}unsafe { f() }",
-            "let c = \u{301}Command::new(x);",
+    fn a_mark_that_begins_no_name_leaves_the_token_standing() {
+        for (label, line, signal) in [
+            (
+                "a combining acute",
+                "x; \u{301}unsafe { f() }",
+                S::UnsafeAdded,
+            ),
+            (
+                "a combining acute, no blank",
+                "x;\u{301}unsafe { f() }",
+                S::UnsafeAdded,
+            ),
+            (
+                "two combining acutes",
+                "x; \u{301}\u{301}unsafe { f() }",
+                S::UnsafeAdded,
+            ),
+            (
+                "an Arabic-Indic digit",
+                "x; \u{660}unsafe { f() }",
+                S::UnsafeAdded,
+            ),
+            (
+                "a zero width joiner",
+                "x; \u{200d}unsafe { f() }",
+                S::UnsafeAdded,
+            ),
+            ("a middle dot", "f(\u{b7}unsafe { g() })", S::UnsafeAdded),
+            (
+                "a combining acute",
+                "let c = \u{301}Command::new(x);",
+                S::ProcessSpawn,
+            ),
+            (
+                "an undertie",
+                "let c = \u{203f}Command::new(x);",
+                S::ProcessSpawn,
+            ),
+            (
+                "a mark at the line's start",
+                "\u{301}unsafe { f() }",
+                S::UnsafeAdded,
+            ),
+            (
+                "the template with its mark taken away",
+                "x; unsafe { f() }",
+                S::UnsafeAdded,
+            ),
+        ] {
+            assert_eq!(
+                signals(&added("src/a.rs", &[line])),
+                [signal],
+                "KI-368: a token after {label} that begins no name"
+            );
+        }
+        for (label, line) in [
+            ("e and a combining acute", "let e\u{301}unsafe = 1;"),
+            (
+                "x, a digit and a combining acute",
+                "let x9\u{301}unsafe = 1;",
+            ),
+            (
+                "a letter, a joiner and a mark",
+                "let a\u{200d}\u{301}unsafe = 1;",
+            ),
+            (
+                "an earlier name and two marks",
+                "let unsafe\u{301}\u{301}unsafe = 1;",
+            ),
+            (
+                "an underscore and an undertie",
+                "let c = _\u{203f}Command::new(x);",
+            ),
         ] {
             assert_eq!(
                 signals(&added("src/a.rs", &[line])),
                 [],
-                "KI-368, the stated limit: a line of {} bytes",
-                line.len()
+                "KI-368: a token in one name begun by {label}"
             );
         }
     }
@@ -9634,13 +9728,53 @@ mod tests {
             "KI-368, the stated limit: 33 credential forms in names push line 35 off ({} listed)",
             ranked.evidence.len()
         );
+        // Only forms recognized by 0.8.3 receive its list priority (Astra, round 1 of lane
+        // UNI): with a later form in the 33 names, line 35 stays listed; both signals count.
+        let later = format!("{}{}{}", "github", "_pat_", "q".repeat(82));
+        let mut lines: Vec<String> = (0..33)
+            .map(|i| format!("let x{i}\u{e9}{later} = {i};"))
+            .collect();
+        lines.push("unsafe { f() }".to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let ranked = crate::rank::RankedFile::scored(&added("src/a.rs", &lines));
+        assert!(
+            ranked.evidence_truncated
+                && ranked
+                    .evidence
+                    .iter()
+                    .any(|e| (e.signal, e.line) == (S::UnsafeAdded, 35))
+                && ranked
+                    .signals
+                    .contains(&crate::risk::RiskSignal::Code(S::SecretLike)),
+            "KI-368: 33 later credential forms in names keep line 35 listed ({} listed)",
+            ranked.evidence.len()
+        );
     }
 
-    /// KI-369: the views of a Rust reading keep the name of `r#unsafe` for the reader of tokens,
-    /// so `#[cfg(r#unsafe)]` is a custom predicate as `#[cfg(r#foo)]` is (rustc 1.99.1: unset by
-    /// default, set by `--cfg 'r#unsafe'`), and `r#unsafe` compared with itself is a trivial
-    /// assertion. Releases 0.11.0 to 0.11.2 report nothing for these lines, 0.8.3 and 0.10.0 a
-    /// false `unsafe_added`. The rule of `unsafe_added` still reads the name blanked (OD-E).
+    /// Other languages are unchanged by lane UNI (their own boundary questions are register
+    /// KI-379): a letter past ASCII straight before a Python, a JavaScript and a Go token still
+    /// lets the token be found, as in every release.
+    #[test]
+    fn other_languages_keep_the_ascii_boundary() {
+        for (path, line) in [
+            ("src/a.py", "x\u{e9}subprocess.run(x)"),
+            ("src/a.js", "x\u{e9}execSync(y);"),
+            ("src/a.go", "c := x\u{e9}exec.Command(y)"),
+        ] {
+            assert_eq!(
+                signals(&added(path, &[line])),
+                [S::ProcessSpawn],
+                "KI-379: other languages keep the ASCII boundary ({path})"
+            );
+        }
+    }
+
+    /// KI-369: a second reading of the reader of tokens sees `r#unsafe` as the name `unsafe`
+    /// ([`rust_reader_items`]), so `#[cfg(r#unsafe)]` is a custom predicate as `#[cfg(r#foo)]` is
+    /// (rustc 1.99.1: unset by default, set by `--cfg 'r#unsafe'`), and `r#unsafe` compared with
+    /// itself is a trivial assertion. Releases 0.11.0 to 0.11.2 report nothing for these lines,
+    /// 0.8.3 and 0.10.0 a false `unsafe_added`. The rule of `unsafe_added` reads the views of the
+    /// first reading, where the name is blank (OD-E); a name in a string is never written back.
     #[test]
     fn r_unsafe_is_the_name_unsafe_to_the_reader_of_tokens() {
         for (raw, foo) in [
@@ -9674,21 +9808,38 @@ mod tests {
         for line in ["let r#unsafe = 1;", "f(r#unsafe);", "r#unsafe { f() }"] {
             assert_eq!(signals(&added("src/a.rs", &[line])), [], "OD-E: {line}");
         }
+        // In a string the name is blank in every reading: the second reading writes nothing
+        // back there, and the line reads as one with another string of its length.
         assert_eq!(
-            od_e_view("#[cfg(  unsafe)]", "#[cfg(r#unsafe)]").as_deref(),
-            Some("#[cfg(        )]"),
-            "OD-E: the rule of unsafe_added reads the name blanked"
+            signals(&added(
+                "src/a.rs",
+                &["fn t() { assert_eq!(\"r#unsafe\", \"r#unsafe\"); }"]
+            )),
+            signals(&added(
+                "src/a.rs",
+                &["fn t() { assert_eq!(\"r#foo_xy\", \"r#foo_xy\"); }"]
+            )),
+            "KI-369: a name in a string is not written back"
         );
-        assert_eq!(
-            od_e_view("let s = \"        \";", "let s = \"r#unsafe\";"),
-            None,
-            "OD-E: a view that blanked a string is not copied"
-        );
-        assert_eq!(
-            od_e_view("  unsafe_x", "r#unsafe_x"),
-            None,
-            "KI-360: a name that goes on is not the name unsafe"
-        );
+    }
+
+    /// KI-369 adds, never takes away (Vesper, round 1 of lane UNI): the second reading counts
+    /// `r#unsafe` as one of the reader's tokens, and a construct at the bound of 64 tokens that
+    /// holds it reads otherwise there; the first reading, where the name is blank, stays whole.
+    /// So a generic `unwrap` whose arguments hold `r#unsafe` and thirty `A` keeps the
+    /// `panic_path_added` the 0.11.2 release candidate reports (rustc 1.99.1 accepts the call
+    /// with `type r#unsafe = ();` and a generic `unwrap` that panics, Vesper's fixture).
+    #[test]
+    fn r_unsafe_takes_no_place_a_bounded_construct_needs() {
+        for k in [29, 30] {
+            let args = vec!["A"; k].join(", ");
+            let line = format!("fn f() {{ x.unwrap::<(r#unsafe, {args})>(); }}");
+            assert_eq!(
+                signals(&added("src/a.rs", &[line.as_str()])),
+                [S::PanicPathAdded],
+                "KI-369: the panic path with r#unsafe and {k} arguments"
+            );
+        }
     }
 
     /// Lane UNI, `goes_on` (ruling 0 row 4): `r#unsafeé` is the name `unsafeé`, whose `r#` alone
@@ -9732,7 +9883,22 @@ mod tests {
         for rule in RULES.iter().chain(LEGACY_RUST_RULES).chain(RELEASED_RULES) {
             if let (Scope::Languages(RUST), Match::Tokens(tokens)) = (rule.scope, rule.matches) {
                 for token in tokens {
-                    assert!(!token.ends_with(['*', '$']), "{token}");
+                    assert!(
+                        !token.ends_with(['*', '$']),
+                        "KI-368: the Rust token {token} is a prefix or ends its statement"
+                    );
+                    // The walk back of `has_rust_token` stops at the end of an earlier match:
+                    // the name a token ends with must be one an ASCII letter or `_` began.
+                    let tail: String = token
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    assert!(
+                        tail.is_empty()
+                            || tail.ends_with(|c: char| c.is_ascii_alphabetic() || c == '_'),
+                        "KI-368: the Rust token {token} ends with a name no letter began"
+                    );
                 }
             }
         }
