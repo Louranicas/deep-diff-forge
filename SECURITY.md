@@ -1406,6 +1406,19 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
 - **The patch given to the judge has forge-warden's patch-maker options** (full index lines,
   `--submodule=short`, `--ignore-submodules=none`, the store's commit-graph and multi-pack
   index not read), held byte for byte by a test that runs a recorded copy of `make_patch.sh`.
+- **A stop reads Git's listings of the index as streams, with stated bounds** (since 0.11.3,
+  register KI-344). Each listing is read one record at a time, a record of a listing of an index
+  checked against the form Git writes; a record over 64 MiB, or a record of an index's listing not
+  in that form, makes the stop UNJUDGED as before (the search for unreadable files after a failed
+  staging then reads the untracked listing as none, as before). A stop holds
+  in memory one record and, at most 64 MiB each, the gitlinks' paths and the nested repositories'
+  paths. What it passes on whole (the index's paths, the paths an ignore rule left out, the untracked
+  paths after a failed staging, the staged entries) it writes to files of its scratch directory in
+  the user's state directory: made exclusively, mode 0600, with no name from the moment they are
+  made, at most 1 GiB each, read back or given to Git only through their descriptors, and freed by
+  the system when the stop ends, killed or not. Over a bound the stop is UNJUDGED, never a pass
+  ("the repository's index is too large for the hooks' Git reading", the listing named). Before, a
+  listing over 64 MiB made every stop UNJUDGED.
 - **Not a boundary: work hidden with Git's own rules.** A judged agent can hide work from the
   hooks with a directory of mode 000, an untracked `.gitignore` that ignores itself, a
   directory named `.git` below the top, or a plain directory at a path the base records as a

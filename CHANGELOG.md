@@ -6,6 +6,42 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane LIST: a stop reads Git's index listings as streams)
+
+- **A stop on a repository whose index listings pass 64 MiB is judged** (register KI-344). A stop
+  read Git's listings of the index whole, each under 64 MiB: the gitlinks (`git ls-files --stage`),
+  the index's paths (`git ls-files -t`), the scratch index's paths, the untracked paths (twice),
+  the staged change's entries, and a submodule's `git status`. On a repository of 70,000 files whose
+  paths are about 930 bytes the gitlinks' listing is 68,460,118 bytes, and every stop was UNJUDGED:
+  "the change could not be read from Git: Git output exceeds the 67108864-byte budget". Each listing
+  is now read while Git writes it, one record at a time (a record of a listing of an index checked
+  against the form Git writes), and only what the stop needs is kept: the gitlinks' paths (at most 64 MiB of them; every
+  gitlink, checked out or not, as before: the 256 counts the checked-out ones), whether a path is
+  marked skip-worktree, the nested repositories' paths (at most 64 MiB), whether a submodule's
+  status lists anything. What a stop passes on whole (the index's paths, the paths an ignore rule
+  left out, the untracked paths after a failed staging, the staged entries) is written to a file of
+  the stop's scratch directory that has no name (made exclusively, mode 0600, its name removed at
+  once, at most 1 GiB a listing) and read back, or given to Git, through its descriptor; the system
+  frees it when the stop ends, killed or not. The paths an ignore rule left out are found by merging
+  two listings in Git's index order; a listing out of that order is an error, never a dropped path.
+- **Reports differently.** On that 70,000-file repository a stop with an untracked, a staged or a
+  committed new file is judged (a stand-in judge blocked each), where 0.11.2 was UNJUDGED for the
+  uncommitted change. With an untracked listing over 64 MiB and an untracked file this account
+  cannot read, a stop holds once naming the file, where 0.11.2 was UNJUDGED with the budget's words
+  (measured with 18,200 untracked files of 3,764-byte paths). Still UNJUDGED: a patch over 64 MiB,
+  as before ("Git output exceeds the 67108864-byte budget"); a listing a stop writes that passes
+  1 GiB, or gitlinks' or nested repositories' paths that pass 64 MiB, now said as "the repository's
+  index is too large for the hooks' Git reading: …" with the listing named (held by unit members;
+  no repository that large was measured); a record over 64 MiB; an
+  intent-to-add listing over 64 MiB (as before). A record not in Git's form still refuses, and a
+  skip-worktree mark still answers first wherever each stands. An untracked listing that Git fails
+  during the search for unreadable files is still read as none.
+- **Cost.** On the 70,000-file repository the hook process's own peak memory was 7,928 kB where
+  0.11.2's was 137,880 kB (it read the listing whole before it stopped); with its Git children the
+  peak was 295 MB, Git's own staging of the 70,000 entries, which 0.11.2 never reached. A stop took
+  5.0 to 6.4 s, mostly Git's own `git add --all` and `git write-tree` (0.11.2 stopped after 0.5 to
+  1.7 s, UNJUDGED). A stop writes at most 1 GiB a listing to the user's state directory while it runs.
+
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 
 - **A token that a Rust identifier continues past ASCII is part of that identifier** (register

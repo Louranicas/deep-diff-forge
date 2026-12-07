@@ -556,8 +556,23 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   the user did not make. git-crypt was not measured. Where the patch
   would pass the 64 MiB the hooks make a patch to, no patch of the change is given to the judge:
   the stop is UNJUDGED and says "the change could not be read from Git: Git output exceeds the
-  67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file). The
-  patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
+  67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file).
+  The stop reads Git's listings of the index as streams (since 0.11.3, register KI-344): the
+  gitlinks, the index's paths and skip-worktree marks, the scratch index's paths, the untracked
+  paths, the staged change's entries and a submodule's status, one record at a time while Git
+  writes them; a record of a listing of an index is checked against the form Git writes. A stop keeps the gitlinks' paths
+  and the nested repositories' paths, at most 64 MiB of each, and writes what it passes on whole
+  (the index's paths, the paths an ignore rule left out, the untracked paths after a failed staging,
+  the staged entries) to a file of its scratch directory that has no name: made exclusively, mode
+  0600, its name removed at once, at most 1 GiB a listing, read back or given to Git through its
+  descriptor, and freed by the system when the stop ends, killed or not. Over one of those bounds
+  the stop is UNJUDGED and says "the repository's index is too large for the hooks' Git reading"
+  with the listing named; a record over 64 MiB, or a record of an index's listing not in Git's
+  form, makes the stop UNJUDGED as before (in the search for unreadable files after a failed
+  staging, the untracked listing is then read as none, as before). Before,
+  a listing over 64 MiB made every stop UNJUDGED with "Git output exceeds the 67108864-byte budget"
+  (measured: a repository of 70,000 files with paths of about 930 bytes).
+  The patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
   `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before
   0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. ("One deadline for each
   hook", below.)
