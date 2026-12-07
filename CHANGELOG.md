@@ -44,6 +44,95 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   slot's refusal has (code 8, an integer, with an id that is there and null), in the soak and in the
   daemon test; the daemon test's failures after its silent pairs also print the earlier inconclusive
   attempts.
+### Security (lane HOOKS-ENV: the hooks' own Git starts from a named environment)
+
+- **The hooks' own Git calls start from a cleared environment with a named list** (lane HOOKS-ENV,
+  register KI-365; ruling 0 of the lane). Every Git process a hook starts (a session's start, the
+  advice after a tool call, a stop, `agent check`, `agent doctor --gate`, `agent verify-branch`,
+  `agent policy-accept`) gets, as inherited, only `PATH`, `HOME`, `XDG_CONFIG_HOME`,
+  `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`,
+  `GIT_CEILING_DIRECTORIES`, `TMPDIR`, `GIT_EXEC_PATH`, every name beginning `LD_` or `DYLD_`, and the
+  caller's `GIT_CONFIG_COUNT` with its pairs when that set is well formed
+  (`deep_diff_forge_core::git::hooks_environment`); then what the product sets, `LC_ALL=C` on every
+  call among it (before, only the repository's discovery set it). Before, the hooks' Git inherited
+  the hook's whole environment less a list of names, and a variable outside the list could stop the
+  hook before its judge (measured on 0.11.2's tip: a malformed `GIT_CONFIG_PARAMETERS`,
+  `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`) or make its Git write its
+  arguments and the scratch's paths into a file the variable named (`GIT_TRACE`,
+  `GIT_TRACE2_EVENT`). Now the judge receives the patch it receives without them, also with every
+  `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep set at once, and those
+  variables write no trace (a `trace2.eventTarget` in the user's own Git configuration still does)
+  (`every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
+  `each_measured_form_alone_leaves_the_judge_its_patch`,
+  `every_entry_point_starts_its_git_from_the_named_environment`). Measured without each kept name
+  on the lane's fixtures: without `PATH`, `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL` or
+  `GIT_CONFIG_SYSTEM` (where the user's filter was defined there) a stop named an untouched linked
+  tree as having changes that are not committed, and without `HOME` and `XDG_CONFIG_HOME` the user's
+  ignore file was not read and an ignored file entered the judge's patch. The judge's own
+  environment is unchanged. `review_change`'s Git (the command line, `rpc`, MCP, the daemon) keeps
+  its inheritance.
+- **The hooks' scratch directory is held by one handle** (lane HOOKS-ENV, register KI-366). The
+  scratch directory (`deep-diff-forge/scratch` in the user's state directory) and its parent
+  `deep-diff-forge/` are each opened once, no link followed at either name, and checked from that
+  handle: owned by the effective user, and writable by neither its group nor others (the parent
+  where the hook did not just make it). The parent is opened and checked before the scratch
+  directory is made, and the scratch directory is made through the parent's handle (a link at
+  `deep-diff-forge/` gets nothing made at its target:
+  `a_link_at_the_state_directory_gets_nothing_made_through_it`). The `.gitignore`, the clearing of
+  stale entries and the
+  making of the hook's own directory go through the scratch directory's handle, and the hook's
+  own directory is removed through it at the end; where the scratch directory's name no longer
+  names the directory checked once the hook's own is made, the hook removes what it made and
+  refuses. Before, owner and mode were read by the name, the directory was then opened and
+  written by the name again, and the parent was not checked
+  (`a_scratch_directory_replaced_after_its_check_gets_nothing_and_is_refused`,
+  `a_state_directory_another_account_could_write_is_refused`). The scratch directory's
+  `.gitignore` names the scratch directory (it named the sessions' state); one that cannot be
+  made is said (`a_scratch_gitignore_is_said_when_it_cannot_be_made_and_names_the_scratch`). The
+  CLI crate enables `nix`'s `dir` feature (the same pinned version; `Cargo.lock` unchanged) to
+  list and remove through a directory's handle; a stale entry is removed whatever its depth
+  (`a_stale_scratch_entry_of_any_depth_is_removed_and_no_link_in_it_is_followed`). The hooks
+  request 0700 when creating missing directories. An ordinary shared-group umask such as 002
+  therefore creates a private 0700 parent. A umask that removes owner permissions can leave the
+  directory unusable. (Under a umask of 002 the parent was made 0775, measured, which the parent's
+  check would refuse at every later hook:
+  `the_hooks_state_directory_is_made_the_users_alone_whatever_the_umask`.)
+- **Refuses or reports less than 0.11.2:**
+  - A `GIT_CONFIG_COUNT` set that is not well formed is refused by name before any Git starts. An
+    absent or empty count means zero pairs. Otherwise use unsigned ASCII decimal digits that fit the
+    platform count, with no sign or whitespace. Leading zeroes in the count are accepted. Use
+    canonical indices in the variable names, starting at 0, and set exactly one key and value at
+    every index below the count. A caller using `+1` on 0.11.2 must write `1`. Refused besides: a
+    pair at or above the count, a number Git does not read such as `01`, and a pair with an absent
+    or empty count, which Git ignored and the hooks ran with before. The hook says which variable
+    and what is wrong ("GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the platform
+    count"; "… GIT_CONFIG_COUNT is absent or empty"). A refusal may report the numeric count and
+    environment variable names. It does not echo the contents of a configuration key or its value
+    (`a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`). Remedy: set
+    `GIT_CONFIG_COUNT` with exactly the pairs below it, or unset them all.
+  - `GIT_CONFIG_PARAMETERS` no longer reaches the hooks' Git. Remedy: give such settings by
+    `GIT_CONFIG_COUNT` with its pairs, or in the user's or the system's configuration file.
+  - The hooks' Git no longer inherits trace variables such as `GIT_TRACE` and `GIT_TRACE2_EVENT`.
+    To diagnose an individual Git command, run it separately with tracing enabled. To trace the
+    hook's Git calls themselves, an operator can temporarily configure `trace2.eventTarget` in their
+    own Git configuration. Other Git processes reading that configuration can also write there.
+  - Every other inherited variable no longer reaches the hooks' Git: the locale (Git's own words are
+    the English ones; no answer of a hook shows them), Git's test switches such as
+    `GIT_TEST_ASSUME_DIFFERENT_OWNER`, transports' variables (the hooks' Git uses no transport), and
+    every `GIT_*` name not kept. Remedy: configuration goes into the user's or the system's
+    configuration file or `GIT_CONFIG_COUNT`; a Git that needs another variable to start is not
+    supported for the hooks.
+  - A hooks' state directory `deep-diff-forge/` that the hook did not just make and that its group
+    or others can write, or that another account owns, or a symbolic link at that name, is refused
+    by every hook command that makes a scratch directory, with words that name it; before, it was
+    not checked and a link there was followed. Remedy: if this is a real directory you own and
+    trust, remove group and other write access with `chmod go-w` on that directory. For a link, a
+    different owner, or contents you cannot trust, use a fresh private absolute `XDG_STATE_HOME`
+    outside the judged worktrees and Git directories, or have the owner replace the entry with a
+    private directory owned by the hook user.
+  - A scratch directory replaced at its name while a hook makes it ready, and a scratch
+    `.gitignore` that cannot be made, are refused with words (before: the replaced directory was
+    used; the failed `.gitignore` was silent). Remedy: retry; make the scratch directory writable.
 
 ## [0.11.2] - 2026-12-07
 

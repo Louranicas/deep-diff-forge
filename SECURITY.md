@@ -1084,7 +1084,24 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
   compares resolved paths; a case-folding directory or a bind mount that names an inside
   directory another way was not measured. A process of the same user
   can still write it (threat table, row 8), and the scratch repository still borrows the
-  repository's object store through its alternates file. The repository's object store and
+  repository's object store through its alternates file. Since lane HOOKS-ENV (register KI-366)
+  the scratch directory and its parent `deep-diff-forge/` are each opened once, no link followed
+  at either name, and checked from that handle (owned by the effective user; writable by neither
+  its group nor others, the parent where the hook did not just make it), and the `.gitignore`,
+  the clearing of stale entries and the making of the hook's own directory go through the scratch
+  directory's handle; the parent is opened and checked before the scratch directory is made, and
+  the scratch directory is made through the parent's handle
+  (`a_link_at_the_state_directory_gets_nothing_made_through_it`). The hooks request 0700 when
+  creating missing directories. An ordinary shared-group umask such as 002 therefore creates a
+  private 0700 parent. A umask that removes owner permissions can leave the directory unusable. A
+  scratch directory replaced at its name while it is made ready is refused
+  (`a_scratch_directory_replaced_after_its_check_gets_nothing_and_is_refused`,
+  `a_state_directory_another_account_could_write_is_refused`). Before, owner and mode were read
+  by the name and the directory was then opened and written by the name again, and the parent was
+  not checked: another account that could write the parent could put another scratch directory at
+  the name between the check and the writes. The hook's own directory is used by its path once
+  made (Git is given paths); a later replacement by a process of the same user, or of an account
+  that can write a directory above `deep-diff-forge/`, is not looked for. The repository's object store and
   configuration are only read, and no command of DDF's stages content in its index. Stated: the
   listing of intent-to-add entries (`git diff --name-only`, the index against the working
   tree), run by the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have Git refresh the timestamp cache in
@@ -1618,7 +1635,14 @@ says when it closed:
   as `PATH` finds Git itself: it is inherited and trusted (measured in lane C2.4 of 0.11.2: set to a
   directory of logging wrappers of every program of `git --exec-path`, in a repository without
   submodules no program of it ran; with a checked-out submodule Git starts `git` from it, as it
-  would from PATH); and a filter there such as Git LFS defines what the repository stores:
+  would from PATH); the hooks' own Git (since lane HOOKS-ENV, register KI-365) starts from a
+  cleared environment with a named list (`deep_diff_forge_core::git::HOOKS_KEPT`, the loader's
+  `LD_` and `DYLD_` names, and the caller's `GIT_CONFIG_COUNT` set when well formed: a set that is
+  not is refused by name and no Git is started) and keeps `GIT_EXEC_PATH` and the loader's
+  variables as inherited and trusted as `PATH` is: the hook's own process was started under the
+  loader's variables before it could clear anything, so leaving them out of its Git would protect
+  nothing; `GIT_CONFIG_PARAMETERS` does not reach the hooks' Git; and a filter there such as Git LFS
+  defines what the repository stores:
   turning it off would show an LFS file's raw bytes against its committed pointer, a change
   `git add` would never record. A hostile repository can still choose, through
   `.gitattributes`, which of the user's filters reads which file, as any `git status` in it

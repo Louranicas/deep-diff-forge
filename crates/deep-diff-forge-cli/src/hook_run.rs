@@ -50,10 +50,10 @@ use crate::hook::{
 use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_core::process::{Limits, run_bounded};
 use deep_diff_forge_patch::{
-    CommitAndParent, GitAcquireError, GitAcquireOptions, HeadState, InputGuards, JudgePatchError,
-    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond, dirty_submodules,
-    file_at_commit, has_uncommitted_changes, head_contains, head_state, judge_patch_probed,
-    named_commits, repository_dirs, staged_patch, worktrees,
+    CommitAndParent, GitAcquireError, GitAcquireOptions, GitEnvironment, HeadState, InputGuards,
+    JudgePatchError, Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
+    dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains, head_state,
+    judge_patch_probed, named_commits, repository_dirs, staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -178,24 +178,48 @@ impl Deadline {
         }
     }
 
-    /// Git options whose time limit is the time that is left, and with this deadline's
-    /// ceiling ([`Deadline::with_project`]).
+    /// Git options whose time limit is the time that is left, with this deadline's ceiling
+    /// ([`Deadline::with_project`]), started from the hooks' named environment
+    /// ([`hooks_git_environment`]) and with `LC_ALL=C` (lane HOOKS-ENV: Git's own words, which two
+    /// readings of the hooks look for, are the English ones on every call; before, only the
+    /// repository's discovery set it).
     fn git(self) -> GitAcquireOptions {
+        let mut env: Vec<(OsString, OsString)> = self
+            .ceiling
+            .map(|ceiling| {
+                (
+                    OsString::from("GIT_CEILING_DIRECTORIES"),
+                    ceiling.to_os_string(),
+                )
+            })
+            .into_iter()
+            .collect();
+        env.push((OsString::from("LC_ALL"), OsString::from("C")));
         GitAcquireOptions {
             time_limit: self.left(),
-            env: self
-                .ceiling
-                .map(|ceiling| {
-                    (
-                        OsString::from("GIT_CEILING_DIRECTORIES"),
-                        ceiling.to_os_string(),
-                    )
-                })
-                .into_iter()
-                .collect(),
+            env,
+            environment: hooks_git_environment().clone(),
             ..GitAcquireOptions::default()
         }
     }
+}
+
+/// What the hooks' own Git starts with (lane HOOKS-ENV, register KI-365, ruling 0 of the lane): a
+/// cleared environment with the names of `deep_diff_forge_core::git::hooks_environment` taken from
+/// the hook's own, read once a process; or, where the caller's `GIT_CONFIG_COUNT` set is not well
+/// formed, no Git at all, every call refused with words that name the variable. Before, the hooks'
+/// Git inherited the hook's whole environment less `ENV_REMOVED`, and an inherited variable outside
+/// that list could stop it before the judge (`GIT_CONFIG_PARAMETERS`, `GIT_ALLOC_LIMIT`, the two
+/// glob pathspec flags together; measured) or make it write a trace of its arguments and the
+/// scratch's paths into a file the variable named (`GIT_TRACE`).
+fn hooks_git_environment() -> &'static GitEnvironment {
+    static ONCE: std::sync::OnceLock<GitEnvironment> = std::sync::OnceLock::new();
+    ONCE.get_or_init(
+        || match deep_diff_forge_core::git::hooks_environment(std::env::vars_os()) {
+            Ok(kept) => GitEnvironment::Named(kept),
+            Err(words) => GitEnvironment::Refused(words),
+        },
+    )
 }
 
 /// The `GIT_CEILING_DIRECTORIES` the hook was started with, when it has one.
@@ -582,11 +606,17 @@ fn find(dir: &Path, deadline: Deadline) -> Found {
     if !dir.is_dir() {
         return Found::Gone;
     }
-    let mut options = deadline.git();
-    // Git's words are read below, so they must be the ones it was written with.
-    options
-        .env
-        .push((OsString::from("LC_ALL"), OsString::from("C")));
+    // No Git is started on a caller's `GIT_CONFIG_COUNT` set that is not well formed: its words
+    // are said as they are, without "Git could not say …" (ruling 1 of lane HOOKS-ENV, the
+    // Claude reviewer's finding 5).
+    if let GitEnvironment::Refused(words) = hooks_git_environment() {
+        return Found::Failed {
+            reason: words.clone(),
+            words: words.clone(),
+        };
+    }
+    // Git's words are read below: every hooks' Git call has `LC_ALL=C` ([`Deadline::git`]).
+    let options = deadline.git();
     match repository_dirs(dir, &options) {
         Ok(dirs) => placed(dir, dirs),
         Err(ref error @ GitAcquireError::CommandFailed { ref stderr, .. })
@@ -723,6 +753,40 @@ fn clear_stale(own: &Path) {
     }
 }
 
+/// [`clear_stale`] through the open directory `at` (lane HOOKS-ENV, register KI-366): its entries
+/// are listed, locked and removed through it, never by its name, so what is cleared is cleared in
+/// the directory that was checked, whatever its name names by then.
+fn clear_stale_at(at: &At) {
+    let Ok(names) = at.names(STALE_LOOKED_AT) else {
+        return;
+    };
+    let proc = Path::new("/proc/self").exists();
+    for (name, is_dir) in names {
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("tmp-")) else {
+            continue;
+        };
+        if !is_dir {
+            continue;
+        }
+        let ours = rest.strip_prefix('r').is_some_and(|hex| {
+            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        let name = Path::new(&name);
+        if ours {
+            if let Ok(lock) = at.lock_dir(name) {
+                let _ = at.remove_tree(name);
+                drop(lock);
+            }
+        } else if proc
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && !Path::new("/proc").join(rest).exists()
+        {
+            let _ = at.remove_tree(name);
+        }
+    }
+}
+
 /// Take the lock of the directory at `dir` without waiting, never through a link.
 fn lock_directory(dir: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, nix::errno::Errno> {
     use nix::fcntl::{Flock, FlockArg};
@@ -746,16 +810,20 @@ pub(crate) fn random_hex() -> String {
 
 /// A directory of this process, of mode 0700, removed when the hook is done, and locked while it
 /// is used (the lock, where the file system has locks), in the hooks' scratch directory
-/// ([`scratch_base`]). A hook that was killed leaves its directory behind, unlocked; the next
+/// ([`scratch_base_at`]). A hook that was killed leaves its directory behind, unlocked; the next
 /// hook removes it ([`clear_stale`]), whichever repository it judges.
 struct Scratch(
     PathBuf,
     #[expect(dead_code, reason = "held for its lock")] Option<nix::fcntl::Flock<std::fs::File>>,
+    /// The scratch directory it was made in, held open, and its own name there: it is removed
+    /// through that directory, whatever the name of the directory names by then (lane HOOKS-ENV,
+    /// register KI-366).
+    Option<(At, PathBuf)>,
 );
 
 impl Scratch {
     /// A scratch directory of this process for a hook of the project at `place` (a stop's
-    /// directory `cwd`), in the hooks' scratch directory ([`scratch_base`]). The hooks' own directory under the project's Git
+    /// directory `cwd`), in the hooks' scratch directory ([`scratch_base_at`]). The hooks' own directory under the project's Git
     /// common directory is looked at (and made) as before, though no scratch is made there now:
     /// a symbolic link or a file there still makes the hook refuse with its words, as it did
     /// (nothing that refused before 0.11.2 is let through by the move); and what a build before
@@ -763,44 +831,81 @@ impl Scratch {
     fn new(place: &Place, cwd: Option<&Path>) -> Result<Self, String> {
         own_directory(&place.own)?;
         clear_stale(&place.own);
-        // (an existing scratch directory that is not the user's alone is refused in
-        // [`scratch_base`], before anything is written into it: [`existing_scratch_alone`])
-        let base = scratch_base(place, cwd)?;
-        Self::new_in(&base)
+        let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
+        Self::made(place, cwd, &named, nix::unistd::geteuid().as_raw(), || {})
+    }
+
+    /// [`Scratch::new`] for the scratch directory `named`, the effective user `euid`, and
+    /// `between` run once the scratch directory and its parent are open and checked and before
+    /// anything is written into it (a test's seam: [`scratch_base_at`]). The `.gitignore`, the
+    /// clearing of stale entries and the making of this process's directory are done through the
+    /// one handle the checks were made on (lane HOOKS-ENV, register KI-366); where the scratch
+    /// directory's name no longer names that directory once this process's directory is made in
+    /// it, that directory is removed again and the hook refuses.
+    fn made(
+        place: &Place,
+        cwd: Option<&Path>,
+        named: &Path,
+        euid: u32,
+        between: impl FnOnce(),
+    ) -> Result<Self, String> {
+        let at = scratch_base_at(place, cwd, named, euid, between)?;
+        let made = Self::new_at(at)?;
+        let replaced = made.2.as_ref().is_some_and(|(at, _)| !at.still_named());
+        if replaced {
+            let shown_at = made.2.as_ref().map(|(at, _)| shown(&at.name));
+            drop(made);
+            return Err(format!(
+                "the hooks' scratch directory {} was replaced while it was being made ready (another process moved it or put another at its name); nothing was judged in the one now there. Retry; if it happens again, find what replaces it",
+                shown_at.unwrap_or_default()
+            ));
+        }
+        Ok(made)
     }
 
     /// A scratch directory of this process directly in `own`, a directory of the hooks' own.
+    #[cfg(test)]
     fn new_in(own: &Path) -> Result<Self, String> {
-        use nix::errno::Errno;
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
         own_directory(own)?;
-        clear_stale(own);
+        let at = At::open(own, false)
+            .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+        Self::new_at(at)
+    }
+
+    /// A scratch directory of this process in the open directory `at`: the stale entries of
+    /// killed hooks cleared ([`clear_stale_at`]) and the new directory made, locked and
+    /// checked, all through `at`.
+    fn new_at(at: At) -> Result<Self, String> {
+        use nix::errno::Errno;
+        use std::os::unix::fs::MetadataExt as _;
+        clear_stale_at(&at);
         let made =
             |e: &dyn std::fmt::Display| format!("its scratch directory could not be made: {e}");
         for _ in 0..8 {
-            let dir = own.join(format!("{SCRATCH_PREFIX}{}", random_hex()));
-            // `create`, not `create_dir_all`: a name that is taken is never used again, and a
+            let name = PathBuf::from(format!("{SCRATCH_PREFIX}{}", random_hex()));
+            // `mkdirat`, not `create_dir_all`: a name that is taken is never used again, and a
             // link standing there is not followed. Mode 0700: the user's alone.
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            match at.make_dir(&name) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(made(&e)),
             }
-            match lock_directory(&dir) {
+            let dir = at.path(&name);
+            match at.lock_dir(&name) {
                 // The directory locked must be the one at the name: a hook clearing what was
-                // left may have taken the lock between `create_dir` and here, and removed it.
+                // left may have taken the lock between the making and here, and removed it.
                 Ok(lock)
-                    if std::fs::symlink_metadata(&dir).is_ok_and(|there| {
+                    if at.identity_of(&name).is_ok_and(|there| {
                         lock.metadata().is_ok_and(|held| {
-                            held.ino() == there.ino() && held.dev() == there.dev()
+                            (i128::from(held.dev()), i128::from(held.ino())) == there
                         })
                     }) =>
                 {
-                    return Ok(Self(dir, Some(lock)));
+                    return Ok(Self(dir, Some(lock), Some((at, name))));
                 }
                 Ok(_) | Err(Errno::EWOULDBLOCK | Errno::ENOENT) => {}
                 // a file system with no locks: as before 0.11.0, with no owner to tell
-                Err(errno) if no_locks_here(errno) => return Ok(Self(dir, None)),
+                Err(errno) if no_locks_here(errno) => return Ok(Self(dir, None, Some((at, name)))),
                 Err(errno) => return Err(made(&errno)),
             }
         }
@@ -818,7 +923,14 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        match &self.2 {
+            Some((at, name)) => {
+                let _ = at.remove_tree(name);
+            }
+            None => {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
     }
 }
 
@@ -846,21 +958,24 @@ const SCRATCH_DIR: &str = "scratch";
 /// it. A process of the same user can still write it: it is out of an
 /// agent's reach only where the agent cannot write the user's state directory. The scratch
 /// repository still borrows the judged repository's object store (its alternates file).
-fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
-    let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
-    scratch_base_at(place, cwd, &named, nix::unistd::geteuid().as_raw())
-}
-
-/// [`scratch_base`] for the scratch directory `named` (in the user's state directory) and the
-/// effective user `euid`: the whole of it but where those two come from, so that a test can give
-/// it a directory of its own that looks like another account's (ruling 2 of lane C2.4: the order,
-/// the owner asked before anything is written into the directory).
+///
+/// The scratch directory is `named` (in the user's state directory) and the effective user
+/// `euid` ([`Scratch::new`] gives both; a test can give it a directory of its own that looks like
+/// another account's: ruling 2 of lane C2.4, the order, the owner asked before anything is
+/// written into the directory). The scratch directory comes
+/// back open: its parent `deep-diff-forge/` is opened and checked (owned by `euid`, and, where it
+/// was there before this hook, writable by neither its group nor others), the scratch directory
+/// is opened through it, no link followed at either name, and checked the same way from that
+/// handle; then `between` runs (a test's seam); then the `.gitignore` is made through the handle
+/// (lane HOOKS-ENV, register KI-366: before, owner and mode were read by name and the directory
+/// was opened and written by name again, and its parent was not checked).
 fn scratch_base_at(
     place: &Place,
     cwd: Option<&Path>,
     named: &Path,
     euid: u32,
-) -> Result<PathBuf, String> {
+    between: impl FnOnce(),
+) -> Result<At, String> {
     let named = named.to_path_buf();
     // (the project's directories are as Git named them, resolved: `repository_dirs`; the linked
     // trees as the repository records them, resolved as far as they exist: `linked_instances`)
@@ -945,54 +1060,129 @@ fn scratch_base_at(
     {
         return Err(words);
     }
-    let base = match state_dir_at(Ok(named.clone()), true) {
-        StateDir::Own(dir) => dir,
-        StateDir::NotOwn { dir, .. } => return Err(not_own_words(&dir)),
-        StateDir::None(why) => return Err(why.kept_words()),
-    };
+    let at = opened_scratch(&named, euid)?;
     // And as it resolves once it is there (a link put on the way in the meantime).
-    if let Some(words) = inside(&resolved(&base)) {
+    if let Some(words) = inside(&resolved(&named)) {
         return Err(words);
     }
-    // An existing scratch directory that is not the user's alone is refused before anything is
-    // written into it, its `.gitignore` and the clearing of stale entries included.
-    existing_scratch_alone(&base, euid)?;
-    // The sessions' `.gitignore`, made the same way (ruling 1 of the lane, C-M1): where the state
-    // directory lies in a working tree that no hook of this session judges (a home directory that
-    // is a dotfiles repository, or another tree of the project: [`ignore_everything_at`]), Git
-    // leaves the scratch repositories, the patches given to the judge and the policies out of
-    // `git status` and `git add --all` of that tree. A directory that holds a `.git` gets none.
-    if let Ok(at) = At::open(&base, false) {
-        ignore_everything_at(&at);
-    }
-    Ok(base)
+    between();
+    // The scratch directory's own `.gitignore` (ruling 1 of lane C2.4, C-M1; its words name the
+    // scratch since lane HOOKS-ENV): where the state directory lies in a working tree that no
+    // hook of this session judges (a home directory that is a dotfiles repository, or another
+    // tree of the project), Git leaves the scratch repositories, the patches given to the judge
+    // and the policies out of `git status` and `git add --all` of that tree. A directory that
+    // holds a `.git` gets none. One that cannot be made is said: the hook refuses.
+    ignore_scratch_at(&at).map_err(|e| {
+        format!(
+            "the hooks' scratch directory {} could not be given its .gitignore ({e}), which keeps the scratch repositories and the patches given to the judge out of a Git working tree it may lie in: make the directory writable, or set XDG_STATE_HOME to a writable absolute directory of the user's",
+            shown(&named)
+        )
+    })?;
+    Ok(at)
 }
 
-/// Whether the hooks' scratch directory `base`, which exists, is the user's alone: owned by `euid`
-/// (the effective user) and writable by neither its group nor others; `Err` with the words where
-/// it is not. Asked in [`scratch_base`] before anything is written into it (ruling 1 of lane C2.4
-/// for the mode; ruling 2, the Claude reviewer measured in a user namespace that a directory
-/// another account owns was refused only after its `.gitignore` was written and that account's
-/// stale entry cleared, when the owner was asked after the making).
-fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let found = std::fs::symlink_metadata(base)
-        .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
-    if found.mode() & 0o022 != 0 {
-        return Err(scratch_not_alone(base));
+/// The hooks' scratch directory `base`, opened for [`scratch_base_at`]: its parent made where
+/// nothing stands at its name, opened with no link followed and checked from its handle (owned
+/// by `euid`; with its mode asked where it was there before), then the scratch directory made and
+/// opened through that handle, no link followed, and checked the same way; nothing is written
+/// into either.
+fn opened_scratch(base: &Path, euid: u32) -> Result<At, String> {
+    let parent = base
+        .parent()
+        .ok_or_else(|| "the hooks' scratch directory has no parent".to_owned())?;
+    // The parent is made (with what is missing above it) only where nothing stands at its name;
+    // whether it was there decides whether its mode is asked (one this hook makes now is the
+    // user's, made 0700 as requested).
+    let parent_was_there = std::fs::symlink_metadata(parent).is_ok();
+    if !parent_was_there {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Err(error) = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+        {
+            return Err(format!("its state directory could not be made: {error}"));
+        }
     }
+    // The parent opened once with no link followed and checked from its handle before anything
+    // is made or written in it (ruling 1 of lane HOOKS-ENV, the Claude reviewer's finding 1:
+    // the scratch directory was made by its name, through a link at the parent, before the
+    // parent was refused); then the scratch directory made and opened through that handle and
+    // checked the same way, before anything is written into it (the `.gitignore` and the
+    // clearing of stale entries included).
+    let parent = At::open(parent, false)
+        .map_err(|e| not_own_dir_words("the hooks' state directory", parent, &e))?;
+    alone_at(
+        &parent,
+        euid,
+        parent_was_there,
+        "the hooks' state directory",
+    )?;
+    match parent.make_dir(Path::new(SCRATCH_DIR)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("its scratch directory could not be made: {e}")),
+    }
+    let at = parent
+        .open_in(Path::new(SCRATCH_DIR))
+        .map_err(|e| not_own_dir_words("the hooks' scratch directory", base, &e))?;
+    alone_at(&at, euid, true, "the hooks' scratch directory")?;
+    Ok(at)
+}
+
+/// What is said where the directory `dir` (`what`) cannot be opened as a directory of its own.
+fn not_own_dir_words(what: &str, dir: &Path, error: &std::io::Error) -> String {
+    format!(
+        "{what} {} could not be opened as a directory of its own (a symbolic link or a file stands there, or it cannot be read: {error}): {}",
+        shown(dir),
+        FRESH_STATE_REMEDY
+    )
+}
+
+/// The remedy for a hooks' directory that is a link, another account's, or not to be trusted
+/// (ruling 1 of lane HOOKS-ENV, Astra's finding 4: `chmod go-w` repairs the mode alone).
+const FRESH_STATE_REMEDY: &str = "use a fresh private absolute XDG_STATE_HOME outside the judged worktrees and Git directories, or have the owner replace the entry with a private directory owned by the hook user";
+
+/// The remedy for a real directory of the user's whose group or others can write it.
+const CHMOD_REMEDY: &str = "if this is a real directory you own and trust, remove group and other write access with `chmod go-w` on that directory; for contents you cannot trust, use a fresh private absolute XDG_STATE_HOME outside the judged worktrees and Git directories";
+
+/// Whether the open directory `at` (the hooks' state directory or their scratch directory,
+/// `what`) is the user's alone, from its handle: owned by `euid` (the effective user) and, with
+/// `mode`, writable by neither its group nor others; `Err` with the words where it is not (lane
+/// HOOKS-ENV, register KI-366: read from the handle that is then written through, not by name).
+fn alone_at(at: &At, euid: u32, mode: bool, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = at
+        .dir
+        .metadata()
+        .map_err(|e| format!("{what} {} could not be read: {e}", shown(&at.name)))?;
+    // (another account owns it: `chmod go-w` cannot give it to the hook user)
     if found.uid() != euid {
-        return Err(scratch_not_alone(base));
+        return Err(format!(
+            "{what} {} is not the user's alone (another account owns it, so it could put another scratch directory in it): {FRESH_STATE_REMEDY}",
+            shown(&at.name)
+        ));
+    }
+    if mode && found.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{what} {} is not the user's alone (its group or others can write it, so another account could put another scratch directory in it): {CHMOD_REMEDY}",
+            shown(&at.name)
+        ));
     }
     Ok(())
 }
 
-/// What is said where the hooks' scratch directory `base` exists and is not the user's alone.
-fn scratch_not_alone(base: &Path) -> String {
-    format!(
-        "the hooks' scratch directory {} is not the user's alone (another account owns it, or its group or others can write it): make it the user's alone (chmod 0700) or set XDG_STATE_HOME to a writable absolute directory of the user's",
-        shown(base)
-    )
+/// Whether the hooks' scratch directory `base`, which exists, is the user's alone: owned by `euid`
+/// (the effective user) and writable by neither its group nor others; `Err` with the words where
+/// it is not. Asked in [`scratch_base_at`] before anything is written into it (ruling 1 of lane C2.4
+/// for the mode; ruling 2, the Claude reviewer measured in a user namespace that a directory
+/// another account owns was refused only after its `.gitignore` was written and that account's
+/// stale entry cleared, when the owner was asked after the making).
+#[cfg(test)]
+fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
+    let at = At::open(base, false)
+        .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+    alone_at(&at, euid, true, "the hooks' scratch directory")
 }
 
 /// What is said where the hooks' scratch directory `base` lies inside the project's `what` at
@@ -1336,8 +1526,18 @@ fn state_dir_at(named: Result<PathBuf, String>, make: bool) -> StateDir {
         Err(_) if !make => return StateDir::Own(dir),
         Err(_) => {}
     }
+    // The directories above are made with mode 0700 too (lane HOOKS-ENV, register KI-366): the
+    // hooks' `deep-diff-forge/` above the state and the scratch directory is checked to be
+    // writable by neither its group nor others once it is there, so it is not made by the umask
+    // (a umask of 002 made it 0775, and every later hook would refuse it).
     if let Some(parent) = dir.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
+        && let Err(error) = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+        }
     {
         return StateDir::None(Unmade::Above(error.to_string()));
     }
@@ -1669,6 +1869,11 @@ const IGNORE_FILE: &str = ".gitignore";
 const IGNORE_TEXT: &[u8] =
     b"# deep-diff-forge: the hooks' state of this user's sessions; no part of any commit.\n*\n";
 
+/// What that file holds in the hooks' scratch directory (since lane HOOKS-ENV: before, the
+/// sessions' words, which name another directory).
+const SCRATCH_IGNORE_TEXT: &[u8] =
+    b"# deep-diff-forge: the hooks' scratch directory (scratch repositories and the patches given to the judge); no part of any commit.\n*\n";
+
 /// Make the hooks' `.gitignore` ([`IGNORE_TEXT`]) in the open state directory `at` when none is
 /// there (release 0.11.1, P5d). Where the directory lies inside a Git working tree (a home
 /// directory that is a dotfiles repository, or another working tree of the session's own
@@ -1678,20 +1883,26 @@ const IGNORE_TEXT: &[u8] =
 /// the agent's. Files the tree's index lists are judged whatever it says
 /// ([`judge_patch_probed`]). [`Session::keep`] calls it, through the directory the session's
 /// lock was taken in, before it writes the key and the state ([`publish_ignore`]); and
-/// [`scratch_base`] for the hooks' scratch directory beside it (lane C2.4 of 0.11.2).
+/// [`scratch_base_at`] for the hooks' scratch directory beside it (lane C2.4 of 0.11.2).
 fn ignore_everything_at(at: &At) {
+    let _ = publish_ignore(at, || {}, write_ignore);
+}
+
+/// [`ignore_everything_at`] for the hooks' scratch directory, with its own words
+/// ([`SCRATCH_IGNORE_TEXT`]), and its failure given back (lane HOOKS-ENV: it was silent).
+fn ignore_scratch_at(at: &At) -> std::io::Result<()> {
+    publish_ignore_text(at, SCRATCH_IGNORE_TEXT, || {}, write_ignore)
+}
+
+/// The write of [`ignore_everything_at`] and [`ignore_scratch_at`]: the bytes, or the test's
+/// failure.
+fn write_ignore(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let _ = publish_ignore(
-        at,
-        || {},
-        |file, bytes| {
-            #[cfg(test)]
-            if IGNORE_WRITE_FAILS.get() {
-                return Err(std::io::Error::other("a write of the test that fails"));
-            }
-            file.write_all(bytes)
-        },
-    );
+    #[cfg(test)]
+    if IGNORE_WRITE_FAILS.get() {
+        return Err(std::io::Error::other("a write of the test that fails"));
+    }
+    file.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -1720,6 +1931,16 @@ fn publish_ignore(
     between: impl FnOnce(),
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    publish_ignore_text(at, IGNORE_TEXT, between, write)
+}
+
+/// [`publish_ignore`] with the words `text`.
+fn publish_ignore_text(
+    at: &At,
+    text: &[u8],
+    between: impl FnOnce(),
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let name = Path::new(IGNORE_FILE);
     if at.has(name) || at.has(Path::new(".git")) {
         return Ok(());
@@ -1728,9 +1949,9 @@ fn publish_ignore(
     let published = at
         .file(&partial, At::NEW)
         .and_then(|mut file| {
-            write(&mut file, IGNORE_TEXT)?;
+            write(&mut file, text)?;
             let written = file.metadata()?.len();
-            if u64::try_from(IGNORE_TEXT.len()).ok() == Some(written) {
+            if u64::try_from(text.len()).ok() == Some(written) {
                 Ok(())
             } else {
                 Err(std::io::Error::other(format!(
@@ -1780,6 +2001,7 @@ fn clear_stale_ignores(at: &At) {
 /// moves the state directory away and puts another at its name while a hook holds the lock
 /// gets nothing written into the other. (The writes went by the directory's name, so they
 /// went into the other, while the lock stayed in the one moved away.)
+#[derive(Debug)]
 pub(crate) struct At {
     dir: std::fs::File,
     /// The name it was opened by: for what is said, and for [`At::still_named`].
@@ -1830,6 +2052,92 @@ impl At {
     /// The path of `file` in it, as it was named: for what is said.
     fn path(&self, file: &Path) -> PathBuf {
         self.name.join(file)
+    }
+
+    /// Open the directory `name` in it, no link followed at `name` (lane HOOKS-ENV).
+    fn open_in(&self, name: &Path) -> std::io::Result<Self> {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::fs::File::from(nix::fcntl::openat(
+            &self.dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?);
+        let found = dir.metadata()?;
+        Ok(Self {
+            dir,
+            name: self.name.join(name),
+            follow: false,
+            id: (found.dev(), found.ino()),
+        })
+    }
+
+    /// Make the directory `name` in it, mode 0700; refused where any name stands.
+    fn make_dir(&self, name: &Path) -> std::io::Result<()> {
+        Ok(nix::sys::stat::mkdirat(
+            &self.dir,
+            name,
+            nix::sys::stat::Mode::S_IRWXU,
+        )?)
+    }
+
+    /// Take the lock of the directory `name` in it without waiting, no link followed.
+    fn lock_dir(&self, name: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, nix::errno::Errno> {
+        use nix::fcntl::{Flock, FlockArg, OFlag};
+        let file = std::fs::File::from(nix::fcntl::openat(
+            &self.dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?);
+        Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| errno)
+    }
+
+    /// Its entries (at most `most`), each with whether it is a directory (a link is not), listed
+    /// through it.
+    fn names(&self, most: usize) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
+        use nix::fcntl::OFlag;
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut dir = nix::dir::Dir::openat(
+            &self.dir,
+            ".",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        let mut names = Vec::new();
+        for entry in dir.iter().take(most.saturating_add(2)) {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let name = std::ffi::OsStr::from_bytes(name).to_os_string();
+            let is_dir = match entry.file_type() {
+                Some(kind) => kind == nix::dir::Type::Directory,
+                None => self.is_dir(Path::new(&name)),
+            };
+            names.push((name, is_dir));
+            if names.len() == most {
+                break;
+            }
+        }
+        Ok(names)
+    }
+
+    /// Whether `name` in it is a directory (a link is not).
+    fn is_dir(&self, name: &Path) -> bool {
+        nix::sys::stat::fstatat(&self.dir, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|found| {
+                nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
+                    .contains(nix::sys::stat::SFlag::S_IFDIR)
+            })
+    }
+
+    /// Remove the directory `name` in it with all it holds, through it and the directories
+    /// opened under it (no link followed; [`remove_tree_at`]).
+    fn remove_tree(&self, name: &Path) -> std::io::Result<()> {
+        remove_tree_at(&self.dir, name)
     }
 
     /// Whether its name still names it.
@@ -1946,6 +2254,87 @@ impl At {
             Err(nix::errno::Errno::ENOENT)
         )
     }
+}
+
+/// One directory of a tree being removed by [`remove_tree_at`]: its handle, its name in the one
+/// above it, and the entries of it not yet removed.
+struct Level {
+    dir: std::fs::File,
+    name: std::ffi::OsString,
+    left: Vec<(std::ffi::OsString, bool)>,
+}
+
+/// Open the directory `name` in `parent` (no link followed) and list its entries, each with
+/// whether it is a directory (a link is not).
+fn level_at(parent: &impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> std::io::Result<Level> {
+    use nix::fcntl::OFlag;
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = std::fs::File::from(nix::fcntl::openat(
+        parent,
+        Path::new(name),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?);
+    let mut listing = nix::dir::Dir::openat(
+        &dir,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    let mut left = Vec::new();
+    for entry in listing.iter() {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let entry_name = std::ffi::OsStr::from_bytes(bytes).to_os_string();
+        let is_dir = match entry.file_type() {
+            Some(kind) => kind == nix::dir::Type::Directory,
+            None => nix::sys::stat::fstatat(
+                &dir,
+                Path::new(&entry_name),
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .is_ok_and(|found| {
+                nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
+                    .contains(nix::sys::stat::SFlag::S_IFDIR)
+            }),
+        };
+        left.push((entry_name, is_dir));
+    }
+    Ok(Level {
+        dir,
+        name: name.to_os_string(),
+        left,
+    })
+}
+
+/// Remove the directory `name` in the open directory `parent`, with all it holds: each entry
+/// through the directory opened above it, no link followed (a link is removed as a file), with no
+/// bound on the depth (ruling 1 of lane HOOKS-ENV, the Claude reviewer's finding 7: a bound of 64
+/// left a deeper stale entry for good). It walks down holding one handle per level it is in,
+/// iteratively, and removes each directory once it is empty.
+fn remove_tree_at(parent: &std::fs::File, name: &Path) -> std::io::Result<()> {
+    use nix::unistd::UnlinkatFlags;
+    let mut levels = vec![level_at(parent, name.as_os_str())?];
+    while let Some(top) = levels.last_mut() {
+        match top.left.pop() {
+            Some((entry, true)) => {
+                let below = level_at(&top.dir, &entry)?;
+                levels.push(below);
+            }
+            Some((entry, false)) => {
+                nix::unistd::unlinkat(&top.dir, Path::new(&entry), UnlinkatFlags::NoRemoveDir)?;
+            }
+            None => {
+                let done = levels.pop().expect("a level is there");
+                let above: &std::fs::File = levels.last().map_or(parent, |level| &level.dir);
+                nix::unistd::unlinkat(above, Path::new(&done.name), UnlinkatFlags::RemoveDir)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The member `trees` of a state ([`State::trees`]): an object whose keys are trees as
@@ -4030,20 +4419,30 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 /// 1 of lane C2.4, Vesper's V-M2): `GIT_TEMPLATE_DIR`, with which a judge's own `git init` copied
 /// an outside template (measured).
 ///
-/// Every other variable is left in the judge command's environment if that command is reached.
-/// Those variables also reach the hook's earlier Git calls: measured on an ordinary existing
-/// repository (lane ENV-2 of 0.11.2), `GIT_CONFIG_COUNT=1` with no `GIT_CONFIG_KEY_0`, a malformed
-/// `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, and
-/// `GIT_ALLOC_LIMIT=1` each made a Git call of the hook fail, so no judge started; `GIT_TRACE` or
-/// `GIT_TRACE2_EVENT` naming a file made the hook's Git write its arguments and the paths of its
-/// scratch repositories into that file; `GIT_CEILING_DIRECTORIES` reached the judge as the hook was
-/// given it. An operator who runs the hooks from an environment an agent can set trusts these
-/// variables as `PATH` is trusted (register KI-365: the hooks' Git started from a named environment
-/// is the open repair). `GIT_CONFIG`, `GIT_REFERENCE_BACKEND` and `GIT_QUARANTINE_PATH` reach
-/// neither the hook's Git nor the judge: since lane ENV-2 they are among the variables the product
-/// removes from its own Git calls (before, `GIT_REFERENCE_BACKEND=reftable` made the hook report
-/// that `HEAD` names no commit and `GIT_QUARANTINE_PATH` made preparation of its scratch repository
-/// fail on the measured stop and `agent check`).
+/// Every other variable is left in the judge command's environment if that command is reached;
+/// `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. The hook's own Git calls
+/// start from a cleared environment (since lane HOOKS-ENV, register KI-365) and get, as inherited,
+/// only `PATH`, `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+/// `GIT_CONFIG_NOSYSTEM`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_CEILING_DIRECTORIES` (replaced on
+/// the calls made for a found project, as below), `TMPDIR`, `GIT_EXEC_PATH`, every name beginning
+/// `LD_` or `DYLD_`, and the caller's `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and
+/// `GIT_CONFIG_VALUE_<n>` when that set is well formed; then what the product sets, `LC_ALL=C` on
+/// every call among it. A set that is not well formed (the count not unsigned decimal digits that
+/// fit the platform count, a pair below it not set, or another name beginning `GIT_CONFIG_KEY_` or
+/// `GIT_CONFIG_VALUE_` set) is refused. A malformed set starts no Git. The refusal may name
+/// environment variables and the numeric count. It does not echo the configuration key or its
+/// value. Measured with
+/// `agent check` on an ordinary repository (`each_measured_form_alone_leaves_the_judge_its_patch`,
+/// `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
+/// `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed
+/// `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`,
+/// `GIT_ALLOC_LIMIT=1`, or every `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does
+/// not keep, set at once, the judge received the patch it receives without them, and `GIT_TRACE`
+/// and `GIT_TRACE2_EVENT`
+/// wrote no trace; in 0.11.2 the first three stopped the hook before its judge and the trace
+/// variables made its Git write its arguments and the paths of its scratch repositories into the
+/// file they named. An operator who runs the hooks from an environment an agent can set trusts the
+/// kept names as `PATH` is trusted.
 const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
 
 /// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of
@@ -12952,7 +13351,7 @@ pub(crate) fn check_units(
 pub(crate) enum CheckFailed {
     /// A reason the check's document reports (`unjudged`).
     Unjudged(String),
-    /// The hooks' scratch directory cannot be had ([`scratch_base`]): `agent check` refuses with
+    /// The hooks' scratch directory cannot be had ([`scratch_base_at`]): `agent check` refuses with
     /// it, on stderr and with exit 3 (lane C2.4 of 0.11.2), never as a check that judged nothing.
     Scratch(String),
 }
@@ -20191,7 +20590,7 @@ mod tests {
         std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
         std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
         let owner = std::fs::metadata(&named).unwrap().uid();
-        let refused = scratch_base_at(&place, None, &named, owner.wrapping_add(1));
+        let refused = scratch_base_at(&place, None, &named, owner.wrapping_add(1), || {});
         assert!(
             !named.join(".gitignore").exists(),
             "the scratch directory's .gitignore was written before its owner was asked"
@@ -20206,12 +20605,240 @@ mod tests {
                 .is_err_and(|words| words.contains("is not the user's alone")),
             "a scratch directory another account owns was taken: {refused:?}"
         );
-        let taken = scratch_base_at(&place, None, &named, owner);
+        let taken = scratch_base_at(&place, None, &named, owner, || {});
         assert!(taken.is_ok(), "(control) {taken:?}");
         assert!(
             named.join(".gitignore").exists(),
             "(control) the owner's scratch directory got no .gitignore"
         );
+    }
+
+    /// A repository's place and a scratch directory `named` (`state/deep-diff-forge/scratch` in
+    /// `scratch`) made with mode 0700 under a parent of mode 0700, holding a stale entry, and the
+    /// effective user that owns them.
+    fn scratch_fixture(scratch: &deep_diff_forge_testkit::Scratch) -> (Place, PathBuf, u32) {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let place = Place {
+            top: repo.clone(),
+            own: repo.join(".git/deep-diff-forge"),
+            common: repo.join(".git"),
+            git_dir: repo.join(".git"),
+            id: "1".to_owned(),
+        };
+        let named = scratch.join("state/deep-diff-forge/scratch");
+        std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
+        for dir in [&named, &named.parent().unwrap().to_path_buf()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let owner = std::fs::metadata(&named).unwrap().uid();
+        (place, named, owner)
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Lane HOOKS-ENV (register KI-366): the scratch directory is opened once and checked from
+    /// that handle, and the `.gitignore`, the clearing of stale entries and the making of this
+    /// process's directory are done through it. Here the directory is moved away and another put
+    /// at its name between the check and the first write (the seam of [`scratch_base_at`]): the
+    /// one now at the name gets nothing (no `.gitignore`, its stale entry kept, no directory of
+    /// this process), the checked one gets what was done through the handle and loses again what
+    /// this process made in it, and the hook refuses. Before, the writes went by the name, into
+    /// the directory put there.
+    #[test]
+    fn a_scratch_directory_replaced_after_its_check_gets_nothing_and_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-replaced");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        let moved = named.with_file_name("scratch-moved");
+        let made = Scratch::made(&place, None, &named, owner, || {
+            std::fs::rename(&named, &moved).unwrap();
+            std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
+            std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
+        });
+        assert_eq!(
+            names_in(&named),
+            ["tmp-r0123456789abcdef"],
+            "the directory put at the scratch directory's name was written into or cleared"
+        );
+        assert!(named.join("tmp-r0123456789abcdef/work").is_dir());
+        assert_eq!(
+            names_in(&moved),
+            [".gitignore"],
+            "the checked scratch directory did not get what was done through its handle, or kept what this process made"
+        );
+        assert!(
+            made.as_ref()
+                .is_err_and(|words| words.contains("was replaced while it was being made ready")),
+            "a scratch directory replaced after its check was used: {:?}",
+            made.as_ref().map(|made| made.0.clone())
+        );
+        // (control) with nothing replaced: made, in the directory at the name, and removed again
+        let (place, named, owner) = scratch_fixture(&deep_diff_forge_testkit::Scratch::new(
+            "hook-scratch-replaced-control",
+        ));
+        let made = Scratch::made(&place, None, &named, owner, || {}).unwrap();
+        assert_eq!(made.0.parent(), Some(named.as_path()));
+        assert!(made.0.is_dir());
+        let mine = made.0.clone();
+        drop(made);
+        assert!(!mine.exists());
+        assert_eq!(names_in(&named), [".gitignore"]);
+    }
+
+    /// Lane HOOKS-ENV (register KI-366): the scratch directory's parent `deep-diff-forge/` is
+    /// opened (no link followed) and checked from its handle before anything is written: one its
+    /// group or others can write (mode 0770, 0707), one another account owns (here: an owner
+    /// other than the uid asked about), and a link there are refused with words that name it,
+    /// and nothing is written into the scratch directory (no `.gitignore`, the stale entry kept).
+    /// Before, the parent was not checked and a link there was followed.
+    #[test]
+    fn a_state_directory_another_account_could_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (case, mode, other_owner) in [
+            ("group-writable", 0o770, false),
+            ("others-writable", 0o707, false),
+            ("another-owner", 0o700, true),
+        ] {
+            let scratch =
+                deep_diff_forge_testkit::Scratch::new(&format!("hook-scratch-parent-{case}"));
+            let (place, named, owner) = scratch_fixture(&scratch);
+            let parent = named.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+            let euid = if other_owner {
+                owner.wrapping_add(1)
+            } else {
+                owner
+            };
+            let refused = Scratch::made(&place, None, &named, euid, || {});
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|words| words.contains("the hooks' state directory")
+                        && words.contains("is not the user's alone")),
+                "{case}: a hooks' state directory another account could write was taken: {:?}",
+                refused.as_ref().map(|made| made.0.clone())
+            );
+            assert_eq!(
+                names_in(&named),
+                ["tmp-r0123456789abcdef"],
+                "{case}: the scratch directory was written into before its parent was refused"
+            );
+        }
+        // a link at the parent's name
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-parent-link");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        let parent = named.parent().unwrap().to_path_buf();
+        let real = scratch.join("elsewhere");
+        std::fs::rename(&parent, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &parent).unwrap();
+        let refused = Scratch::made(&place, None, &named, owner, || {});
+        assert!(
+            refused.as_ref().is_err_and(|words| words
+                .contains("could not be opened as a directory of its own")),
+            "a link at the hooks' state directory was followed: {:?}",
+            refused.as_ref().map(|made| made.0.clone())
+        );
+        assert_eq!(names_in(&real.join("scratch")), ["tmp-r0123456789abcdef"]);
+    }
+
+    /// Ruling 1 of lane HOOKS-ENV (the Claude reviewer's finding 1): the parent is opened and
+    /// checked before the scratch directory is made, and the scratch directory is made through
+    /// the parent's handle: with a link at `deep-diff-forge/` to an empty directory outside, the
+    /// hook refuses with the words, and nothing is made at the link's target. Before, an empty
+    /// `scratch/` was made there by its name before the refusal.
+    #[test]
+    fn a_link_at_the_state_directory_gets_nothing_made_through_it() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-parent-link-empty");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        let parent = named.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&parent).unwrap();
+        let target = scratch.join("outside");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &parent).unwrap();
+        let refused = Scratch::made(&place, None, &named, owner, || {});
+        assert!(
+            refused.as_ref().is_err_and(|words| words
+                .contains("could not be opened as a directory of its own")),
+            "a link at the hooks' state directory was followed: {:?}",
+            refused.as_ref().map(|made| made.0.clone())
+        );
+        assert_eq!(
+            names_in(&target),
+            Vec::<String>::new(),
+            "something was made through the link at the hooks' state directory before the refusal"
+        );
+    }
+
+    /// Ruling 1 of lane HOOKS-ENV (the Claude reviewer's finding 7): a stale scratch entry of a
+    /// killed hook is removed whatever its depth (here 70 levels; a bound of 64 left it for
+    /// good), through handles, no link followed: a link deep inside it to a file outside is
+    /// removed as a link and the file stays.
+    #[test]
+    fn a_stale_scratch_entry_of_any_depth_is_removed_and_no_link_in_it_is_followed() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-deep-stale");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        let outside = scratch.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "kept\n").unwrap();
+        let stale = own.join(format!("{SCRATCH_PREFIX}00000000000000aa"));
+        let mut deep = stale.clone();
+        for _ in 0..70 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f"), "f\n").unwrap();
+        std::os::unix::fs::symlink(&outside, deep.join("link")).unwrap();
+        let made = Scratch::new_in(&own).unwrap();
+        assert!(
+            !stale.exists(),
+            "a stale scratch entry 70 levels deep was not removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("kept"))
+                .ok()
+                .as_deref(),
+            Some("kept\n"),
+            "a link inside a stale scratch entry was followed"
+        );
+        drop(made);
+    }
+
+    /// Lane HOOKS-ENV (register KI-366): a scratch directory's `.gitignore` that cannot be made is
+    /// said (the hook refuses with words that name it), not silent; and the one made names the
+    /// scratch directory, not the sessions' state.
+    #[test]
+    fn a_scratch_gitignore_is_said_when_it_cannot_be_made_and_names_the_scratch() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-gitignore");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        IGNORE_WRITE_FAILS.set(true);
+        let refused = Scratch::made(&place, None, &named, owner, || {});
+        IGNORE_WRITE_FAILS.set(false);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("could not be given its .gitignore")),
+            "a scratch .gitignore that could not be made was silent: {:?}",
+            refused.as_ref().map(|made| made.0.clone())
+        );
+        assert!(!named.join(".gitignore").exists());
+        let made = Scratch::made(&place, None, &named, owner, || {}).unwrap();
+        let text = std::fs::read_to_string(named.join(".gitignore")).unwrap();
+        assert!(
+            text.contains("the hooks' scratch directory") && !text.contains("sessions"),
+            "{text}"
+        );
+        drop(made);
     }
 
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with

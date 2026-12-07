@@ -164,6 +164,26 @@ pub struct GitAcquireOptions {
     /// still running at the deadline is killed and the acquisition fails with
     /// [`GitAcquireError::TimedOut`]: a stalled filesystem or a hung hook cannot hang the caller.
     pub time_limit: std::time::Duration,
+    /// What of the caller's environment every Git call starts with (since lane HOOKS-ENV;
+    /// [`GitEnvironment::Inherited`] by default, as before).
+    pub environment: GitEnvironment,
+}
+
+/// What of the caller's environment a Git call starts with, before
+/// [`deep_diff_forge_core::git::ENV_SET`], [`GitAcquireOptions::env`] and the call's own variables
+/// are set on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GitEnvironment {
+    /// The caller's environment less [`deep_diff_forge_core::git::ENV_REMOVED`] (`review_change`'s
+    /// Git, the command line's, the daemon's).
+    #[default]
+    Inherited,
+    /// A cleared environment with exactly these variables (the hooks' Git since lane HOOKS-ENV:
+    /// [`deep_diff_forge_core::git::hooks_environment`]).
+    Named(Vec<(OsString, OsString)>),
+    /// No Git is started: every call fails with [`GitAcquireError::InvalidSelection`] and these
+    /// words (the hooks, when the caller's `GIT_CONFIG_COUNT` set is not well formed).
+    Refused(String),
 }
 
 /// The default [`GitAcquireOptions::time_limit`].
@@ -177,6 +197,7 @@ impl Default for GitAcquireOptions {
             git_program: OsString::from("git"),
             env: Vec::new(),
             time_limit: DEFAULT_GIT_TIME_LIMIT,
+            environment: GitEnvironment::Inherited,
         }
     }
 }
@@ -347,7 +368,8 @@ fn filter_key(name: &[u8], key: &str) -> Result<OsString, GitAcquireError> {
 }
 
 /// How many `GIT_CONFIG_KEY_<n>` entries the caller already passes: the `GIT_CONFIG_COUNT` in
-/// [`GitAcquireOptions::env`], else the inherited one, else none. DDF's entries are numbered
+/// [`GitAcquireOptions::env`], else the one its Git starts with (the inherited one, or the one of
+/// a [`GitEnvironment::Named`] list), else none. DDF's entries are numbered
 /// after them; before, they started at 0 and replaced the caller's. A count Git reads but this
 /// does not (Git's `strtoul` takes leading white space) is refused rather than guessed.
 #[expect(
@@ -361,7 +383,14 @@ fn caller_config_count(options: &GitAcquireOptions) -> Result<usize, GitAcquireE
         .rev()
         .find(|(name, _)| name == "GIT_CONFIG_COUNT")
         .map(|(_, value)| value.clone())
-        .or_else(|| std::env::var_os("GIT_CONFIG_COUNT"));
+        .or_else(|| match &options.environment {
+            GitEnvironment::Inherited => std::env::var_os("GIT_CONFIG_COUNT"),
+            GitEnvironment::Named(kept) => kept
+                .iter()
+                .find(|(name, _)| name == "GIT_CONFIG_COUNT")
+                .map(|(_, value)| value.clone()),
+            GitEnvironment::Refused(_) => None,
+        });
     match count.as_ref().map(|count| count.to_str()) {
         None | Some(Some("")) => Ok(0),
         Some(text) => text.and_then(|text| text.parse().ok()).ok_or_else(|| {
@@ -504,26 +533,39 @@ impl Runner<'_> {
     }
 
     /// Git with `args`, as every call of an acquisition runs it: from `cwd`, the hardening prefix
-    /// of [`deep_diff_forge_core::git::ARGS`] and [`GLOBAL_ARGS`], the redirecting variables
-    /// removed, then the options' and the call's own environment. Its standard streams are the
-    /// caller's to set.
+    /// of [`deep_diff_forge_core::git::ARGS`] and [`GLOBAL_ARGS`], the environment
+    /// [`GitAcquireOptions::environment`] names (the caller's less the redirecting variables, or a
+    /// cleared one with a named list), then the options' and the call's own environment. Its
+    /// standard streams are the caller's to set. A [`GitEnvironment::Refused`] starts nothing.
     #[expect(
         clippy::disallowed_methods,
         reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
     )]
-    fn command(&self, args: &[&OsStr]) -> Command {
+    fn command(&self, args: &[&OsStr]) -> Result<Command, GitAcquireError> {
         let mut cmd = Command::new(&self.options.git_program);
         cmd.current_dir(&self.cwd)
             .args(deep_diff_forge_core::git::ARGS)
             .args(GLOBAL_ARGS)
             .args(args);
-        for name in deep_diff_forge_core::git::ENV_REMOVED {
-            cmd.env_remove(name);
+        match &self.options.environment {
+            GitEnvironment::Inherited => {
+                for name in deep_diff_forge_core::git::ENV_REMOVED {
+                    cmd.env_remove(name);
+                }
+            }
+            GitEnvironment::Named(kept) => {
+                cmd.env_clear().envs(kept.iter().map(|(k, v)| (k, v)));
+            }
+            GitEnvironment::Refused(words) => {
+                return Err(GitAcquireError::InvalidSelection {
+                    detail: words.clone(),
+                });
+            }
         }
         cmd.envs(deep_diff_forge_core::git::ENV_SET.iter().copied());
         cmd.envs(self.options.env.iter().map(|(k, v)| (k, v)));
         cmd.envs(self.config_env.iter().map(|(k, v)| (k, v)));
-        cmd
+        Ok(cmd)
     }
 
     /// [`Self::run`], keeping the exit code and the first [`STDERR_CAP`] bytes of stderr for a
@@ -552,7 +594,7 @@ impl Runner<'_> {
             }
             None => Stdio::null(),
         };
-        let mut cmd = self.command(args);
+        let mut cmd = self.command(args)?;
         cmd.stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -718,7 +760,7 @@ impl Runner<'_> {
             OsStr::new("ls-files"),
             OsStr::new("--stage"),
             OsStr::new("-z"),
-        ]);
+        ])?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2450,7 +2492,7 @@ impl CheckIgnore {
                 OsStr::new("-z"),
                 OsStr::new("-v"),
                 OsStr::new("--non-matching"),
-            ])
+            ])?
             .env("GIT_FLUSH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
