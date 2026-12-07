@@ -18303,24 +18303,186 @@ fn unit_test_text(crates: &Path, path: &str, function: &str) -> Option<String> {
 
 /// Why the test `name` that `LOAD_SENSITIVE` marks `linux: ` does not agree with its marker, or
 /// `None`: it is a test function of `sources` (this directory) by its name, or a unit test of a
-/// library under `crates` by its path (`module::tests::name`), as the list's other entries are
-/// found, and its own attributes ignore it off Linux (`cfg_attr(not(target_os = "linux"),
-/// ignore …)`), the step's rule for a marked name (lane LIST, rulings 1 and 2).
+/// library under `crates` by its path (`module::tests::name`), found as an item of that very
+/// module (not the first function of that name in the file: Astra's R2-A-M1 of lane LIST), and
+/// its own outer attributes, in whatever order they stand, ignore it off Linux
+/// (`cfg_attr(not(target_os = "linux"), ignore …)`), the step's rule for a marked name (lane
+/// LIST, rulings 1 to 3).
 fn marked_test_disagrees(crates: &Path, sources: &str, name: &str) -> Option<String> {
-    let (text, function) = match name.rsplit_once("::") {
-        None => (sources.to_owned(), name),
-        Some((path, function)) => match unit_test_text(crates, path, function) {
-            Some(text) => (text, function),
-            None => return Some(format!("{name} is not here")),
-        },
+    let found = match name.rsplit_once("::") {
+        None => sources
+            .find(&format!("fn {name}()"))
+            .map(|at| (sources.to_owned(), at)),
+        Some((path, function)) => unit_test_item(crates, path, function),
     };
-    let Some(at) = text.find(&format!("fn {function}()")) else {
+    let Some((text, at)) = found else {
         return Some(format!("{name} is not here"));
     };
-    let attributes = &text[text[..at].rfind("#[test]").unwrap_or(at)..at];
+    let attributes = outer_attributes(&text, at);
     let ignored =
         attributes.contains("not(target_os = \"linux\")") && attributes.contains("ignore");
     (!ignored).then(|| format!("{name} is not ignored off Linux by its own attribute"))
+}
+
+/// The unit test `function` of the module path `path` in a library under `crates`, as the text of
+/// its file and the place of its `fn` there: the file found as [`unit_test_text`] finds it, the
+/// modules after the file's own path entered one inside another (`mod <name> {`), and `function`
+/// an item of the innermost one, not of a module nested in it.
+fn unit_test_item(crates: &Path, path: &str, function: &str) -> Option<(String, usize)> {
+    let modules: Vec<&str> = path.split("::").collect();
+    std::fs::read_dir(crates).unwrap().find_map(|entry| {
+        let src = entry.unwrap().path().join("src");
+        (0..=modules.len()).rev().find_map(|file_part| {
+            let stem = modules[..file_part].join("/");
+            let files = if file_part == 0 {
+                ["lib.rs".to_owned(), "main.rs".to_owned()]
+            } else {
+                [format!("{stem}.rs"), format!("{stem}/mod.rs")]
+            };
+            files.iter().find_map(|file| {
+                let text = std::fs::read_to_string(src.join(file)).ok()?;
+                let mut block = (0, text.len());
+                for module in &modules[file_part..] {
+                    let at = item_at_depth_zero(&text, block, &format!("mod {module} {{"))?;
+                    let open = at + text[at..].find('{')?;
+                    block = (open + 1, closing_brace(&text, open)?);
+                }
+                let at = item_at_depth_zero(&text, block, &format!("fn {function}()"))?;
+                Some((text, at))
+            })
+        })
+    })
+}
+
+/// The bytes of `text` from `from` on with what is code marked: string, raw string and character
+/// literals and comments are passed over, so a brace in them is not counted. A reader for this
+/// test's lookups, not a parser of Rust.
+fn code_positions(text: &str, from: usize, to: usize) -> Vec<(usize, u8)> {
+    let bytes = text.as_bytes();
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut out = Vec::new();
+    let mut i = from;
+    while i < to {
+        let byte = bytes[i];
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = text[i..].find('\n').map_or(to, |n| i + n);
+            continue;
+        }
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = text[i + 2..].find("*/").map_or(to, |n| i + 2 + n + 2);
+            continue;
+        }
+        if byte == b'r'
+            && (i == 0
+                || !ident(bytes[i - 1])
+                || (bytes[i - 1] == b'b' && (i < 2 || !ident(bytes[i - 2]))))
+        {
+            let hashes = bytes[i + 1..].iter().take_while(|b| **b == b'#').count();
+            if bytes.get(i + 1 + hashes) == Some(&b'"') {
+                let close = format!("\"{}", "#".repeat(hashes));
+                i = text[i + 2 + hashes..]
+                    .find(&close)
+                    .map_or(to, |n| i + 2 + hashes + n + close.len());
+                continue;
+            }
+        }
+        if byte == b'"' {
+            let mut j = i + 1;
+            while j < to && bytes[j] != b'"' {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            i = j + 1;
+            continue;
+        }
+        if byte == b'\'' {
+            // a character literal ('x', '\n', '{'), not a lifetime ('a)
+            if bytes.get(i + 1) == Some(&b'\\') {
+                i = text[i + 2..].find('\'').map_or(to, |n| i + 2 + n + 1);
+                continue;
+            }
+            let width = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+            if bytes.get(i + 1 + width) == Some(&b'\'') {
+                i += width + 2;
+                continue;
+            }
+        }
+        out.push((i, byte));
+        i += 1;
+    }
+    out
+}
+
+/// Where `needle` begins in `text` within `block` (start, end) outside any brace nested in it.
+fn item_at_depth_zero(text: &str, (from, to): (usize, usize), needle: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (at, byte) in code_positions(text, from, to) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && text[at..].starts_with(needle) => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The place of the `}` that closes the `{` at `open`.
+fn closing_brace(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (at, byte) in code_positions(text, open, text.len()) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The outer attributes of the item whose keyword stands at `item` in `text`, whatever their
+/// order: each `#[…]` before it, over white space and line comments (doc comments among them),
+/// up to anything else.
+fn outer_attributes(text: &str, item: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = item;
+    loop {
+        let mut at = start;
+        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        }
+        let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
+        if at > 0 && text[line..at].trim_start().starts_with("//") {
+            start = line;
+            continue;
+        }
+        if at > 0 && bytes[at - 1] == b']' {
+            let mut depth = 0_usize;
+            let mut i = at;
+            while i > 0 {
+                i -= 1;
+                match bytes[i] {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if i > 0 && bytes[i - 1] == b'#' {
+                start = i - 1;
+                continue;
+            }
+        }
+        return &text[start..item];
+    }
 }
 
 /// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
@@ -18361,31 +18523,6 @@ fn the_load_sensitive_list_names_tests_that_exist() {
             );
         }
     }
-    // (Astra's L1 of lane LIST: a marked unit test by its module path is found as the list's
-    // other entries are; a positive and its negative on a library made here)
-    let made = Scratch::new("load-sensitive-marked-unit");
-    let src = made.join("lib-x/src");
-    std::fs::create_dir_all(&src).unwrap();
-    let library = |attribute: &str| {
-        format!(
-            "mod m {{\n    mod tests {{\n        #[test]\n{attribute}        fn three() {{}}\n    }}\n}}\n"
-        )
-    };
-    std::fs::write(
-        src.join("lib.rs"),
-        library("        #[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n"),
-    )
-    .unwrap();
-    assert_eq!(
-        marked_test_disagrees(made.path(), "", "m::tests::three"),
-        None,
-        "a marked unit test by its module path, ignored off Linux, was refused"
-    );
-    std::fs::write(src.join("lib.rs"), library("")).unwrap();
-    assert!(
-        marked_test_disagrees(made.path(), "", "m::tests::three").is_some(),
-        "a marked unit test that is not ignored off Linux was taken"
-    );
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
@@ -18423,6 +18560,69 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     once.sort_unstable();
     once.dedup();
     assert_eq!(once.len(), names.len(), "LOAD_SENSITIVE names a test twice");
+}
+
+/// The reading of a marked entry of `LOAD_SENSITIVE` (`marked_test_disagrees`), on a library made
+/// here: a unit test by its module path is found as the list's other entries are (Astra's L1 of
+/// lane LIST), as an item of its own module and not by the first function of its name in the file
+/// (her R2-A-M1: two siblings of one leaf name, the mark on one and then on the other), and its
+/// attributes are read in whatever order they stand (the attribute before `#[test]`).
+#[test]
+fn a_marked_unit_test_is_read_in_its_own_module_with_its_own_attributes() {
+    // (Astra's L1 of lane LIST: a marked unit test by its module path is found as the list's
+    // other entries are; a positive and its negative on a library made here)
+    let made = Scratch::new("load-sensitive-marked-unit");
+    let src = made.join("lib-x/src");
+    std::fs::create_dir_all(&src).unwrap();
+    let library = |attribute: &str| {
+        format!(
+            "mod m {{\n    mod tests {{\n        #[test]\n{attribute}        fn three() {{}}\n    }}\n}}\n"
+        )
+    };
+    std::fs::write(
+        src.join("lib.rs"),
+        library("        #[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        marked_test_disagrees(made.path(), "", "m::tests::three"),
+        None,
+        "a marked unit test by its module path, ignored off Linux, was refused"
+    );
+    std::fs::write(src.join("lib.rs"), library("")).unwrap();
+    assert!(
+        marked_test_disagrees(made.path(), "", "m::tests::three").is_some(),
+        "a marked unit test that is not ignored off Linux was taken"
+    );
+    // (Astra's R2-A-M1: two siblings of one leaf name, the mark on one and then on the other; and
+    // the attribute before `#[test]`)
+    let mark = "#[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n";
+    let siblings = |other: &str, tests: &str| {
+        format!(
+            "mod m {{\n    mod other {{\n        #[test]\n        {other}fn three() {{}}\n    }}\n    mod tests {{\n        #[test]\n        {tests}fn three() {{}}\n    }}\n}}\n"
+        )
+    };
+    std::fs::write(src.join("lib.rs"), siblings("", mark)).unwrap();
+    assert_eq!(
+        marked_test_disagrees(made.path(), "", "m::tests::three"),
+        None,
+        "with a sibling of its name, the marked test was refused"
+    );
+    std::fs::write(src.join("lib.rs"), siblings(mark, "")).unwrap();
+    assert!(
+        marked_test_disagrees(made.path(), "", "m::tests::three").is_some(),
+        "with a marked sibling of its name, the unmarked test was taken"
+    );
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("mod m {{\n    mod tests {{\n        {mark}        #[test]\n        fn three() {{}}\n    }}\n}}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        marked_test_disagrees(made.path(), "", "m::tests::three"),
+        None,
+        "a marked test whose attribute stands before #[test] was refused"
+    );
 }
 
 // ---- Release 0.11.1, P5c: the session's lock is taken wherever the state is written ----
