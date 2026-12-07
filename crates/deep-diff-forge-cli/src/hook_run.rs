@@ -10515,19 +10515,110 @@ const SEAL_WORD: &str = "seal-rankers";
 /// end it: listing a directory and reading a file can block for as long as a file system
 /// likes, and a deadline that is only looked at between two reads does not bound that (review
 /// V4 round 5, on VD4R4-M-2).
+///
+/// Its deadline is the one its parent gives it on standard input ([`helper_deadline`]), on the
+/// clock both processes read, [`SEAL_MARGIN`] before the parent's kill. Before, it took its own
+/// eight seconds from its own start, later than its parent's kill by the time it took to start:
+/// a candidate past the time then lost the whole list, and the stop was UNJUDGED although this
+/// binary, offered first, had been hashed, instead of that candidate being refused by its name
+/// (register KI-387; measured with seven 200 MiB candidates: judged or UNJUDGED by which clock
+/// came first). With no deadline given (the helper run by hand) it has its own eight seconds,
+/// as before.
 fn seal_rankers(args: &[String]) {
-    let deadline = now() + RANKER_SEAL_LIMIT;
-    let list: Vec<Value> = rankers(args)
+    let own = now() + RANKER_SEAL_LIMIT;
+    let deadline = helper_deadline().map_or(own, |given| given.min(own));
+    let list = sealed_list(&rankers(args), deadline, &file_sha256, &now);
+    emitln!("{}", Value::Array(list));
+}
+
+/// The helper's list ([`seal_rankers`]): `hash` of each of `rankers` while `deadline` (on
+/// `clock`) has not passed. One that is not started before it has passed is refused with the
+/// words of a hash the deadline cut ([`NOT_HASHED_IN_TIME`]) and is not opened.
+fn sealed_list(
+    rankers: &[PathBuf],
+    deadline: std::time::Instant,
+    hash: &dyn Fn(&Path, std::time::Instant) -> Result<String, &'static str>,
+    clock: &dyn Fn() -> std::time::Instant,
+) -> Vec<Value> {
+    rankers
         .iter()
         .map(|ranker| {
             let path = ranker.to_str();
-            match file_sha256(ranker, deadline) {
+            let hashed = if clock() >= deadline {
+                Err(NOT_HASHED_IN_TIME)
+            } else {
+                hash(ranker, deadline)
+            };
+            match hashed {
                 Ok(digest) => json!({"path": path, "sha256": digest}),
                 Err(why) => json!({"path": path, "refused": why}),
             }
         })
-        .collect();
-    emitln!("{}", Value::Array(list));
+        .collect()
+}
+
+/// Why a candidate has no digest when the helper's time ran out before or while it was hashed.
+const NOT_HASHED_IN_TIME: &str = "could not be hashed in the time a hook has";
+
+/// How much earlier than its parent's kill the helper stops hashing, so that it can still print
+/// its list and be read (register KI-387): the list is a few hundred bytes, the helper looks at
+/// its deadline after every 64 KiB it hashes, and the parent looks at the helper every 5 ms
+/// (`core::process::run_bounded`). The parent's kill itself is unchanged.
+const SEAL_MARGIN: Duration = Duration::from_millis(500);
+
+/// The most bytes of standard input the helper reads for its deadline.
+const SEAL_INPUT: u64 = 64;
+
+/// The machine's monotonic clock in nanoseconds: the one clock the stop hook and its helper, two
+/// processes, both read (register KI-387). `None` when it cannot be read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the seal's shared clock door: the stop hook and its helper read one monotonic clock"
+)]
+fn shared_clock_ns() -> Option<u128> {
+    let read = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).ok()?;
+    let seconds = u128::try_from(read.tv_sec()).ok()?;
+    let nanos = u128::try_from(read.tv_nsec()).ok()?;
+    Some(seconds * 1_000_000_000 + nanos)
+}
+
+/// What the parent writes on the helper's standard input: the moment on the shared clock at
+/// which the helper stops hashing, [`SEAL_MARGIN`] before the parent's own kill at `limit`.
+/// Empty when the clock cannot be read (the helper then has its own eight seconds).
+fn helper_input(limit: Duration) -> Vec<u8> {
+    let Some(at) = shared_clock_ns() else {
+        return Vec::new();
+    };
+    let until = at + limit.saturating_sub(SEAL_MARGIN).as_nanos();
+    format!("{until}\n").into_bytes()
+}
+
+/// The deadline the parent gave on standard input ([`helper_input`]), on this process's clock;
+/// `None` when none was given or it is not one.
+fn helper_deadline() -> Option<std::time::Instant> {
+    let mut given = Vec::new();
+    std::io::stdin()
+        .take(SEAL_INPUT)
+        .read_to_end(&mut given)
+        .ok()?;
+    deadline_from(&given, shared_clock_ns()?, now())
+}
+
+/// [`helper_deadline`] from the bytes `given` (decimal digits and a newline), with the shared
+/// clock at `clock_ns` while this process's clock is at `here`. A deadline already past is
+/// `here`.
+fn deadline_from(
+    given: &[u8],
+    clock_ns: u128,
+    here: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let text = std::str::from_utf8(given).ok()?.strip_suffix('\n')?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let until: u128 = text.parse().ok()?;
+    let left = u64::try_from(until.saturating_sub(clock_ns)).ok()?;
+    Some(here + Duration::from_nanos(left))
 }
 
 /// The candidate rankers with the SHA-256 of each, or why one has none, in the order they are
@@ -10565,7 +10656,8 @@ fn sealed_rankers_by(
         stdout_bytes: 256 * 1024,
         stderr_bytes: 4 * 1024,
     };
-    let done = run_bounded(&mut command, b"", limits).map_err(|stopped| {
+    // (the helper's own deadline, [`SEAL_MARGIN`] before this kill: register KI-387)
+    let done = run_bounded(&mut command, &helper_input(limit), limits).map_err(|stopped| {
         format!("the rankers could not be listed and hashed in the time a hook has ({stopped})")
     })?;
     let list: Value = serde_json::from_slice(&done.stdout).unwrap_or(Value::Null);
@@ -10630,7 +10722,7 @@ fn file_sha256(path: &Path, deadline: std::time::Instant) -> Result<String, &'st
     let mut left = RANKER_BYTES_CAP;
     loop {
         if now() >= deadline {
-            return Err("could not be hashed in the time a hook has");
+            return Err(NOT_HASHED_IN_TIME);
         }
         let read = file.read(&mut piece).map_err(|_| "could not be read")?;
         if read == 0 {
@@ -19051,6 +19143,245 @@ mod tests {
         assert_eq!(
             sealed_rankers_by(&other, &[], Duration::from_secs(20)),
             Err("the rankers could not be listed and hashed".to_owned())
+        );
+    }
+
+    // ---- Lane HOOKS of 0.11.3, register KI-387: one clock for the seal ----
+
+    /// KI-387, properties 1 and 4 of ruling 0, row 2: the parent gives its helper a deadline on
+    /// the shared clock [`SEAL_MARGIN`] before its own kill, and its own kill is the limit it
+    /// was given, no later: a helper that never prints is still ended at that limit and the
+    /// stop says so (the words of `the_helper_that_hashes_rankers_is_ended_at_the_deadline`).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the stand-in helpers are written by a child process, as executables must be"
+    )]
+    fn the_helper_is_given_a_deadline_before_its_parents_kill() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("seal-helper-clock");
+        let program = |name: &str, body: &str| {
+            let path = scratch.join(name);
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(&path)
+                .arg(body)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path
+        };
+        // it keeps what it was given on its input, and lists nothing
+        let given = scratch.join("given");
+        let keeps = program(
+            "keeps",
+            &format!("#!/bin/sh\ncat > '{}'\necho '[]'\n", given.display()),
+        );
+        let limit = Duration::from_secs(2);
+        let before = shared_clock_ns().expect("the shared clock can be read here");
+        assert_eq!(sealed_rankers_by(&keeps, &[], limit), Ok(Vec::new()));
+        let after = shared_clock_ns().unwrap();
+        let text = std::fs::read_to_string(&given).unwrap();
+        let until: u128 = text
+            .strip_suffix('\n')
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_else(|| panic!("the helper was given {text:?}"));
+        let ahead = limit.saturating_sub(SEAL_MARGIN).as_nanos();
+        assert!(
+            before + ahead <= until && until <= after + ahead,
+            "the helper's deadline is not the parent's limit less the margin: {} ns after the call began, {} ns after it ended (the margin leaves {ahead} ns)",
+            until.saturating_sub(before),
+            until.saturating_sub(after)
+        );
+        // the kill is the limit: a helper that never prints is ended there, not later, and the
+        // stop gets no list
+        let stalled = program("stalled", "#!/bin/sh\ncat > /dev/null\nsleep 30\n");
+        let started = now();
+        let ended = sealed_rankers_by(&stalled, &[], Duration::from_millis(300));
+        let waited = started.elapsed();
+        assert!(
+            ended.as_ref().is_err_and(|why| why.starts_with(
+                "the rankers could not be listed and hashed in the time a hook has ("
+            )),
+            "{ended:?}"
+        );
+        assert!(
+            waited >= Duration::from_millis(300) && waited < Duration::from_secs(10),
+            "the helper was ended after {waited:?}, not at its 300 ms"
+        );
+    }
+
+    /// KI-387, properties 2, 3 and 5 of ruling 0, row 2, on the helper's side: a candidate the
+    /// helper has no time left to start is refused by its name with the words of a hash the
+    /// deadline cut, and it is not opened (`hash` is not asked of it); the candidates hashed
+    /// before keep their digests, as `hash` gave them, and a refusal `hash` gives (not a regular
+    /// file, over the cap, not opened, cut by the deadline) is kept as it is. The clock here is
+    /// the test's own: no member depends on the host's load.
+    #[test]
+    fn a_ranker_the_helper_has_no_time_for_is_refused_by_name_and_not_opened() {
+        let start = now();
+        let deadline = start + Duration::from_secs(10);
+        let at = std::cell::Cell::new(start);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let clock = || at.get();
+        let hash = |path: &Path, given: std::time::Instant| -> Result<String, &'static str> {
+            assert_eq!(
+                given, deadline,
+                "a candidate was hashed under another deadline"
+            );
+            asked.borrow_mut().push(path.to_path_buf());
+            match path.to_str() {
+                // this one uses the rest of the time
+                Some("/b-slow") => {
+                    at.set(deadline);
+                    Err(NOT_HASHED_IN_TIME)
+                }
+                Some("/c-large") => Err("is over 256 MiB"),
+                Some(other) => Ok(format!("digest of {other}")),
+                None => Err("could not be opened"),
+            }
+        };
+        let rankers: Vec<PathBuf> = ["/a-this", "/c-large", "/b-slow", "/d-later", "/e-later"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let list = sealed_list(&rankers, deadline, &hash, &clock);
+        assert_eq!(
+            Value::Array(list),
+            json!([
+                {"path": "/a-this", "sha256": "digest of /a-this"},
+                {"path": "/c-large", "refused": "is over 256 MiB"},
+                {"path": "/b-slow", "refused": "could not be hashed in the time a hook has"},
+                {"path": "/d-later", "refused": "could not be hashed in the time a hook has"},
+                {"path": "/e-later", "refused": "could not be hashed in the time a hook has"},
+            ])
+        );
+        assert_eq!(
+            *asked.borrow(),
+            [
+                PathBuf::from("/a-this"),
+                PathBuf::from("/c-large"),
+                PathBuf::from("/b-slow")
+            ],
+            "a candidate was opened after the helper's time had run out"
+        );
+        // a deadline already past at the start: nothing is opened, everything is named
+        asked.borrow_mut().clear();
+        at.set(deadline);
+        let none = sealed_list(&rankers[..1], deadline, &hash, &clock);
+        assert_eq!(
+            Value::Array(none),
+            json!([{"path": "/a-this", "refused": "could not be hashed in the time a hook has"}])
+        );
+        assert!(asked.borrow().is_empty());
+    }
+
+    /// KI-387: the helper reads its deadline only in the form its parent writes it (decimal
+    /// digits and one newline, a moment on the shared clock); anything else is no deadline, and
+    /// the helper keeps its own eight seconds. A moment already past is now.
+    #[test]
+    fn the_helpers_deadline_is_read_only_in_the_form_its_parent_writes() {
+        let here = now();
+        let clock: u128 = 5_000_000_000;
+        assert_eq!(
+            deadline_from(b"5250000000\n", clock, here),
+            Some(here + Duration::from_millis(250))
+        );
+        assert_eq!(deadline_from(b"4000000000\n", clock, here), Some(here));
+        assert_eq!(deadline_from(b"5000000000\n", clock, here), Some(here));
+        for refused in [
+            &b""[..],
+            b"\n",
+            b"5250000000",
+            b"5250000000\n\n",
+            b" 5250000000\n",
+            b"+5250000000\n",
+            b"-1\n",
+            b"52500x0000\n",
+            b"5250000000\r\n",
+            b"\xff\n",
+            // past what a duration in nanoseconds holds
+            b"340282366920938463463374607431768211455\n",
+        ] {
+            assert_eq!(deadline_from(refused, clock, here), None, "{refused:?}");
+        }
+        // the parent's own input has that form, with the margin taken off
+        let input = helper_input(Duration::from_secs(8));
+        let text = std::str::from_utf8(&input).unwrap();
+        assert!(
+            text.ends_with('\n') && text.trim_end().bytes().all(|b| b.is_ascii_digit()),
+            "{text:?}"
+        );
+        // a limit under the margin gives a moment that is already past, never a later one
+        let short = helper_input(Duration::from_millis(100));
+        let given = deadline_from(&short, shared_clock_ns().unwrap(), here);
+        assert_eq!(given, Some(here), "{short:?}");
+    }
+
+    /// KI-387, property 3 of ruling 0, row 2, on the judge's side: a ranker the helper refused
+    /// (here, not hashed in its time) is not offered to the judge; the one after it, which has
+    /// its digest, is, and the judge is told that ranker alone. The rule by which a verdict is
+    /// accepted is not touched (`not_a_verdict`).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the stand-in judge is written by a child process, as executables must be"
+    )]
+    fn a_ranker_the_helper_refused_is_not_offered_to_the_judge() {
+        let dir = deep_diff_forge_testkit::Scratch::new("seal-not-offered");
+        let log = dir.join("judge.log");
+        let judge = dir.join("judge");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nprintf 'ARGS %s\\n' \"$*\" >> '{}'\nexit 3\n",
+            log.display()
+        );
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&judge)
+            .arg(&body)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let own = dir.join("own");
+        let scratch = Scratch::new_in(&own).unwrap();
+        let known: Candidates = vec![
+            (
+                PathBuf::from("/late-ranker"),
+                Err(NOT_HASHED_IN_TIME.to_owned()),
+            ),
+            (PathBuf::from("/hashed-ranker"), Ok("a".repeat(64))),
+        ];
+        let args = vec!["--judge".to_owned(), judge.to_str().unwrap().to_owned()];
+        let bench = Bench::with_policy(
+            "warden.toml",
+            b"# a policy\n",
+            &scratch,
+            &args,
+            &[],
+            (Deadline::after(Duration::from_secs(30)), Some(known)),
+        )
+        .unwrap_or_else(|why| panic!("{}", why.text));
+        let (_, ran) = bench.judge(
+            b"diff --git a/x.rs b/x.rs\n",
+            "x.patch",
+            (After::Trees(Duration::ZERO), Part::Alone),
+            None,
+        );
+        assert!(
+            ran,
+            "the judge was not run for the ranker that has its digest"
+        );
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            asked.contains("--ranker /hashed-ranker") && !asked.contains("/late-ranker"),
+            "the judge was offered: {asked}"
         );
     }
 

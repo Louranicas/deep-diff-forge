@@ -6,6 +6,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane HOOKS: the hooks' time bounds, the seal of the rankers, and unread files)
+
+- **One clock for the seal of the rankers** (register KI-387). The helper a stop starts to list and
+  hash the rankers (`agent hook seal-rankers`) now stops hashing at a moment its parent gives it on
+  the machine's monotonic clock, 0.5 s before the parent ends it; the parent's own limit is
+  unchanged (8 s, or the time the hook has left when that is less). Before, the helper took its own
+  8 s from its own start, later than its parent's limit by the time it took to start, so a
+  candidate that could not be hashed in time lost the whole list. Measured on the 0.11.2 candidate
+  binary with seven files of 200 MiB in `--ranker-dir`: beside 64 busy loops the stop was UNJUDGED
+  ("the rankers could not be listed and hashed in the time a hook has (the command ran past its 8 s
+  time limit)") although this binary, offered first, had been hashed; on a quiet machine the same
+  stop was judged.
+- **Refuses or reports less than 0.11.2.** Such a stop is judged with the candidates that were
+  hashed in time. A candidate not hashed in the helper's time is not offered to the judge; where no
+  other candidate gives a verdict, the stop names it ("the ranker … could not be hashed in the time
+  a hook has, so no verdict could be sealed to it"). Remedy, to have every candidate offered: fewer
+  or smaller files in the ranker directory. Nothing else of the seal changes: the same candidates in
+  the same order, the same digests, and the same rule by which a verdict is accepted.
+
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 
 - **A token that a Rust identifier continues past ASCII is part of that identifier** (register

@@ -19984,3 +19984,70 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
         "a scratch directory was made in the tree the stop judges"
     );
 }
+
+// ---- Lane HOOKS of 0.11.3 (register KI-367, KI-387, KI-331, KI-386, KI-353): its members, kept
+// together here ----
+
+/// The stop hook's helper run with `stdin` on its standard input, as its parent runs it: its list.
+fn seal_helper_with_input(dir: &Path, stdin: &[u8]) -> Vec<Value> {
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["agent", "hook", "seal-rankers", "--ranker-dir"])
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    helper.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = helper.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Register KI-387 (lane HOOKS, ruling 0, row 2): the helper takes its deadline from its
+/// parent, on its standard input, as a moment on the machine's monotonic clock. Given a moment
+/// already past, it opens no candidate and names each, this binary first, as not hashed in the
+/// time a hook has; given one far ahead (the control, in the same test), it lists what it lists
+/// with no deadline at all: this binary and the small file hashed, the file over the cap refused
+/// by its own reason (the directory is no candidate). Before, the helper read nothing and took its own
+/// eight seconds from its own start, later than its parent's kill.
+#[test]
+fn the_seal_helper_keeps_the_deadline_its_parent_gives() {
+    let scratch = Scratch::new("hook-seal-deadline");
+    let dir = scratch.join("rankers");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("a-small"), "abc").unwrap();
+    std::fs::File::create(dir.join("b-huge"))
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    std::fs::create_dir(dir.join("c-directory")).unwrap();
+    let late = "could not be hashed in the time a hook has";
+    let past = seal_helper_with_input(&dir, b"0\n");
+    assert_eq!(past.len(), 3, "{past:?}");
+    for entry in &past {
+        assert_eq!(entry["refused"], late, "{entry}");
+        assert!(entry.get("sha256").is_none(), "{entry}");
+    }
+    assert_eq!(past[0]["path"], this_binary().to_str().unwrap());
+    // (the control: a moment far ahead, and no moment at all, give the same list)
+    let ahead = seal_helper_with_input(&dir, b"18000000000000000000\n");
+    let none = seal_helper_with_input(&dir, b"");
+    assert_eq!(ahead, none);
+    assert_eq!(ahead.len(), 3, "{ahead:?}");
+    assert_eq!(ahead[0]["sha256"].as_str().map(str::len), Some(64));
+    assert_eq!(
+        ahead[1]["sha256"],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(ahead[2]["refused"], "is over 256 MiB");
+}

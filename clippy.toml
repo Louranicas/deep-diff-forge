@@ -8,6 +8,7 @@ disallowed-methods = [
     { path = "std::env::var_os", reason = "read the environment only through a named door" },
     { path = "std::time::Instant::now", reason = "read a clock only through a named door" },
     { path = "std::time::SystemTime::now", reason = "read a clock only through a named door" },
+    { path = "nix::time::clock_gettime", reason = "read a clock only through a named door" },
     { path = "std::thread::sleep", reason = "sleep only through a named door" },
     # Scratch files: a hand-built temp path is a leak waiting to happen (DDF-TEST-TMPLEAK-001).
     { path = "std::env::temp_dir", reason = "take a self-removing directory: deep_diff_forge_testkit::Scratch" },
