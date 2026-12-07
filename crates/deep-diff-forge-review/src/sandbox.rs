@@ -201,9 +201,16 @@ impl Sandbox {
         }
     }
     /// One runtime control command that must succeed in time: its standard output, or a refusal
-    /// that names the step and the container.
+    /// that names the step and the container. An answer that reached [`CONTROL_CAP`] is refused
+    /// for its size whatever status the command then exits with: the stopped read is the cause of
+    /// that status (a writer that cannot flush exits non-zero, at a moment that depends on timing;
+    /// measured on CI's arm64 runner, ruling 2, row 5).
     fn answered(&self, args: &[&str], name: &str) -> Result<Vec<u8>> {
         match self.control(args)? {
+            Some((_, out)) if out.len() >= CONTROL_CAP => Err(ReviewFailure(format!(
+                "gate sandbox refused: the answer of `podman {}` for the container {name} is larger than the controller reads ({CONTROL_CAP} bytes)",
+                args[0]
+            ))),
             Some((status, out)) if status.success() => Ok(out),
             Some((status, _)) => Err(ReviewFailure(format!(
                 "gate sandbox unavailable: `podman {}` of the container {name} exited with {}",
@@ -329,12 +336,7 @@ impl Sandbox {
             ],
             name,
         )?;
-        require(
-            table.len() < CONTROL_CAP,
-            format!(
-                "gate sandbox refused: the mount table of the container {name} is larger than the controller reads ({CONTROL_CAP} bytes)"
-            ),
-        )?;
+        // `answered` refuses a table that reached the cap, whatever `head` then exits with.
         let table = String::from_utf8_lossy(&table).into_owned();
         let section = |file: &str| {
             probe_section(&table, file)
@@ -1794,6 +1796,42 @@ mod tests {
         assert_eq!(bytes.len(), 60_000);
         let (_, bytes) = printing(200_000).control(&[]).unwrap().unwrap();
         assert_eq!(bytes.len(), 64 * 1024);
+    }
+
+    /// Ruling 2, row 5: an answer that reached the cap is refused for its size whatever the command
+    /// then exits with; a failed status is reported as such only below the cap.
+    #[test]
+    fn an_answer_over_the_cap_is_refused_for_its_size_whatever_its_status() {
+        let runtime = |script: &str| Sandbox {
+            runtime: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+                "fake-runtime".into(),
+            ],
+            image: "unused".into(),
+            store: std::cell::OnceCell::new(),
+        };
+        let words = |script: &str| {
+            runtime(script).answered(&["unshare"], "n").map_or_else(
+                |e| e.to_string(),
+                |out| format!("answered {} bytes", out.len()),
+            )
+        };
+        for script in [
+            "head -c 200000 /dev/zero",
+            "head -c 200000 /dev/zero; exit 3",
+            "head -c 200000 /dev/zero; kill -PIPE $$",
+        ] {
+            let said = words(script);
+            assert!(
+                said.contains("is larger than the controller reads"),
+                "{script}: not refused for its size: {said}"
+            );
+        }
+        let said = words("head -c 60000 /dev/zero; exit 3");
+        assert!(said.contains("exited with status 3"), "{said}");
+        assert_eq!(words("head -c 60000 /dev/zero"), "answered 60000 bytes");
     }
 
     /// KI-020: the container's environment is exactly what `environment.json` lists. Every source

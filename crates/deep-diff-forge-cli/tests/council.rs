@@ -723,7 +723,8 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// table, (`suffix_hostname`) a host file ending `/userdata/hostname` at `/etc/hostname`,
 /// (`other_passwd`) another container's own `passwd`; a gate's but not the probe's
 /// (`gate_changed`) a host bind at `/ddf-gm-changed`; (`hooks`) a declared OCI hook;
-/// (`netns_host`) the networked container in the caller's network namespace; (`job_create_fails`)
+/// (`netns_host`) the networked container in the caller's network namespace; (`big_table`) a mount
+/// table over the controller's cap (`+exits_after`: then a non-zero exit); (`job_create_fails`)
 /// a job's `create` exits 125 after a passed probe; and `other_image`
 /// resolves the tag to another image ID. The first two words of every call go to
 /// `fake-bin/runtime-calls.log` (one JSON line each).
@@ -858,7 +859,13 @@ if args[:2]==['unshare','/usr/bin/head']:
     cid='0c68ad57'*8 if 'cgroup_other' in modes else st['id']
     if 'cgroup_other' in modes:lines=[l.replace('libpod-'+st['id'],'libpod-'+cid) for l in lines]
     if 'big_table' in modes:lines+=['%d 1 0:99999 / /ddf-big-%d ro - tmpfs tmpfs rw'%(i,i) for i in range(2000)]
-    print('==> /proc/%s/mountinfo <==\n%s\n\n==> /proc/%s/cgroup <==\n0::/fake.slice/libpod-%s.scope/container'%(pid,'\n'.join(lines),pid,cid));sys.exit(0)
+    print('==> /proc/%s/mountinfo <==\n%s\n\n==> /proc/%s/cgroup <==\n0::/fake.slice/libpod-%s.scope/container'%(pid,'\n'.join(lines),pid,cid))
+    if 'exits_after' in modes:
+        # The arm64 schedule, on purpose: the writer exits non-zero after a table over the cap.
+        try:sys.stdout.flush()
+        except Exception:pass
+        os._exit(120)
+    sys.exit(0)
 assert args[:2]==['start','--attach'],args
 st=by_id(args[-1])
 if st is None:
