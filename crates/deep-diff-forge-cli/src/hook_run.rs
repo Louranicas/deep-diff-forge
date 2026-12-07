@@ -10706,10 +10706,19 @@ const SEAL_WORD: &str = "seal-rankers";
 /// came first). With no deadline given (the helper run by hand) it has its own eight seconds,
 /// as before.
 fn seal_rankers(args: &[String]) {
-    let own = now() + RANKER_SEAL_LIMIT;
-    let deadline = helper_deadline().map_or(own, |given| given.min(own));
+    let deadline = helper_bound(helper_deadline(), now());
     let list = sealed_list(&rankers(args), deadline, &file_sha256, &now);
     emitln!("{}", Value::Array(list));
+}
+
+/// The moment the helper stops hashing: the moment its parent `given` ([`helper_deadline`]), never
+/// later than its own [`RANKER_SEAL_LIMIT`] from its start at `started`; its own when none is given.
+fn helper_bound(
+    given: Option<std::time::Instant>,
+    started: std::time::Instant,
+) -> std::time::Instant {
+    let own = started + RANKER_SEAL_LIMIT;
+    given.map_or(own, |given| given.min(own))
 }
 
 /// The helper's list ([`seal_rankers`]): `hash` of each of `rankers` while `deadline` (on
@@ -19408,6 +19417,41 @@ mod tests {
         assert!(
             waited >= Duration::from_millis(300) && waited < Duration::from_secs(10),
             "the helper was ended after {waited:?}, not at its 300 ms"
+        );
+    }
+
+    /// KI-387, ruling 2 row 6 of lane HOOKS (the Claude reviewer, "not checked"): the helper's
+    /// deadline is the moment its parent gives, never later than its own eight seconds: a moment
+    /// far ahead is bounded by them, a moment already past is now, none is its own. On the seam
+    /// ([`helper_bound`], the moments read as the helper reads them, [`deadline_from`]): no
+    /// machine time.
+    #[test]
+    fn a_far_moment_is_bounded_by_the_helpers_own_time_and_a_past_one_is_now() {
+        let here = now();
+        let clock = 5_000_000_000_u128;
+        let far = deadline_from(b"18000000000000000000\n", clock, here);
+        assert!(
+            far.is_some_and(|far| far > here + RANKER_SEAL_LIMIT),
+            "{far:?}"
+        );
+        assert_eq!(
+            helper_bound(far, here),
+            here + RANKER_SEAL_LIMIT,
+            "a moment far ahead is not bounded by the helper's own time"
+        );
+        let past = deadline_from(b"0\n", clock, here);
+        assert_eq!(past, Some(here));
+        assert_eq!(
+            helper_bound(past, here),
+            here,
+            "a moment already past is not now"
+        );
+        let near = here + Duration::from_secs(2);
+        assert_eq!(helper_bound(Some(near), here), near);
+        assert_eq!(
+            helper_bound(None, here),
+            here + RANKER_SEAL_LIMIT,
+            "with no moment the helper does not keep its own time"
         );
     }
 

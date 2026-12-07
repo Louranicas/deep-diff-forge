@@ -20686,9 +20686,25 @@ fn the_hooks_name_as_unread_exactly_what_fail_on_refuses() {
                 .unwrap();
             child.stdin.take().unwrap().write_all(&patch).unwrap();
             let out = child.wait_with_output().unwrap();
-            refused.extend(named(&String::from_utf8_lossy(&out.stderr), ""));
+            let this = named(&String::from_utf8_lossy(&out.stderr), "");
+            // (the command line read the patch: exit 0 with no file refused, 7 with some; never
+            // a refusal of the whole patch, which no line names: ruling 2 row 3)
+            assert_eq!(
+                out.status.code(),
+                Some(if this.is_empty() { 0 } else { 7 }),
+                "{case}: --stdin-patch --fail-on security did not read the patch as the stop did: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            refused.extend(this);
         }
         assert!(patches > 0, "{case}: the judge was given no patch");
+        // (under the judge that passes, a stop holds if and only if it names a file: a hold with
+        // no file named, the reading refused, is not what this member compares)
+        assert_eq!(
+            decision.is_null(),
+            hooks.is_empty(),
+            "{case}: the stop holds with no file named, or names one and is silent: {decision}"
+        );
         assert_eq!(
             hooks, refused,
             "{case}: the hooks' unread files differ from what --fail-on refuses"
@@ -20708,88 +20724,143 @@ fn the_hooks_name_as_unread_exactly_what_fail_on_refuses() {
     }
 }
 
-/// Ruling 1 row 3 (lane HOOKS, register KI-353): a patch the command line's reading refuses (here
-/// a file whose name is not UTF-8: "invalid, non-UTF-8 or unsafe Git path", which `--stdin-patch`
-/// refuses too) is said so, in deep-diff-forge's own words, and a pass of it is held; no file is
-/// named or counted: the ledger has no `unread_files`, `agent check` lists none in `unread_files`
-/// and says why in `unread_unknown`. Built at `2a8ae3b6`, the sentence was listed and counted as
-/// a file (`unread_files: 1`).
+/// What a first stop of a change whose patch the command line's reading refuses says, and what
+/// the ledger keeps (ruling 1 row 3 and ruling 2 row 1 of lane HOOKS): the heading of a coverage
+/// that is not known, the reason, no file named, no count.
+fn held_for_coverage(said: &str, root: &Path, what: &str) {
+    assert!(
+        said.starts_with("deep-diff-forge: HOLD. This change (")
+            && said.contains(") needs a person to check file coverage.\n")
+            && said.contains("deep-diff-forge itself names this, not the judge: the change could not be read again by the command line's reading (patch parse failed: invalid, non-UTF-8 or unsafe Git path at line ")
+            && said.contains("so which of its files were not read is not known; a person reads the change.")
+            && !said.contains("\n- ")
+            && !said.contains("has files whose content was not read"),
+        "{what}: {said}"
+    );
+    let entries = ledger(root);
+    assert!(
+        entries
+            .iter()
+            .any(|record| record["outcome"] == "hold" && record["class"] == "hold.unread")
+            && entries
+                .iter()
+                .all(|record| record.get("unread_files").is_none()),
+        "{what}: the unknown count is recorded as a number: {entries:?}"
+    );
+}
+
+/// Ruling 1 row 3 and ruling 2 rows 1 and 2 (lane HOOKS, register KI-353): a patch the command
+/// line's reading refuses (here commits that add and then remove a file whose name is not UTF-8:
+/// "invalid, non-UTF-8 or unsafe Git path", which `--stdin-patch` refuses too) is said so, in
+/// deep-diff-forge's own words, and a pass of it is held: "needs a person to check file
+/// coverage"; no file is named or counted (the ledger has no `unread_files`). At the next stop
+/// the commits are "held by deep-diff-forge for a file coverage check", never said as files not
+/// read. The name is made in Git's objects alone (`git update-index --cacheinfo`), so the member
+/// runs where the file system refuses such a name (macOS, KI-330). Built at `2a8ae3b6`, the
+/// sentence was listed and counted as a file (`unread_files: 1`); at `2949c0f8` the heading and
+/// the saved class still said "files whose content was not read".
 #[test]
 fn a_patch_the_command_line_cannot_read_is_held_with_no_file_counted() {
-    for committed in [true, false] {
-        let form = if committed { "commit" } else { "tree" };
-        let (decision, root, kept) = unread_case("name-latin1", committed);
-        let said = allowed(&decision).to_owned();
-        assert!(
-            said.starts_with("deep-diff-forge: HOLD. This change (")
-                && said.contains(") needs a person to check file coverage.\n")
-                && said.contains("deep-diff-forge itself names this, not the judge: the change could not be read again by the command line's reading (patch parse failed: invalid, non-UTF-8 or unsafe Git path at line ")
-                && said.contains("so which of its files were not read is not known; a person reads the change.")
-                && !said.contains("\n- "),
-            "name-latin1 ({form}): {said}"
-        );
-        let entries = ledger(&root);
-        assert!(
-            entries
-                .iter()
-                .any(|record| record["outcome"] == "hold" && record["class"] == "hold.unread")
-                && entries
-                    .iter()
-                    .all(|record| record.get("unread_files").is_none()),
-            "name-latin1 ({form}): the unknown count is recorded as a number: {entries:?}"
-        );
-        // a second stop: the heading is true of a coverage that is not known, and a commit held
-        // before is never said again as files not read (ruling 2 row 1, Astra)
-        let again = allowed(&stop_with(
+    use std::os::unix::ffi::OsStrExt as _;
+    let scratch = Scratch::new("hook-unread-unknown-commit");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    start(&root, "s");
+    let name = OsStr::from_bytes(b"caf\xe9.rs");
+    std::fs::write(scratch.join("n"), "fn c() {}\n").unwrap();
+    let blob = git(&root, &["hash-object", "-w", "../n"]);
+    let by_name = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .envs(ISOLATE)
+            .args(args)
+            .arg(name)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let commit = |message: &str| {
+        let tree = git(&root, &["write-tree"]);
+        let id = git(
             &root,
-            "s",
-            &["--judge", kept.join("judge").to_str().unwrap()],
-        ))
-        .to_owned();
-        assert!(
-            again.starts_with("deep-diff-forge: HOLD. This change (")
-                && again.contains(") needs a person to check file coverage.\n")
-                && !again.contains("has files whose content was not read")
-                && !again.contains("for files whose content was not read"),
-            "name-latin1 ({form}), the second stop: {again}"
+            &["commit-tree", tree.trim(), "-p", "HEAD", "-m", message],
         );
-        if committed {
-            assert!(
-                again.contains("1 held by deep-diff-forge for a file coverage check, for a person: Commit ")
-                    && again.contains("(held: the judge passed the unit, and deep-diff-forge held it for a person to check file coverage)")
-                    && !again.contains("were not read"),
-                "name-latin1 (commit), the second stop says a coverage not known as files not read: {again}"
-            );
-        } else {
-            assert!(
-                again.contains("so which of its files were not read is not known"),
-                "name-latin1 (tree), the second stop's fresh detail: {again}"
-            );
-        }
-        if !committed {
-            let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
-                .envs(ISOLATE)
-                .env("HOME", home())
-                .current_dir(&root)
-                .args(["agent", "check", "--json", "--judge"])
-                .arg(kept.join("judge"))
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            let doc: Value = serde_json::from_slice(&out.stdout)
-                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
-            assert!(
-                doc["units"]
-                    .as_array()
-                    .is_some_and(|units| units.iter().any(|unit| unit["outcome"] == "hold"
-                        && unit["unread_files"] == json!([])
-                        && unit["unread_unknown"]
-                            .as_str()
-                            .is_some_and(|why| why.contains("could not be read again")))),
-                "agent check counts the sentence as a file: {doc:#}"
-            );
-        }
-    }
+        git(&root, &["update-ref", "HEAD", id.trim()]);
+    };
+    // the name added, then removed: two commits of the session, and nothing left uncommitted
+    by_name(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "100644",
+        blob.trim(),
+    ]);
+    commit("a name that is not UTF-8");
+    by_name(&["update-index", "--force-remove", "--"]);
+    commit("and removed");
+    assert_eq!(git(&root, &["status", "--porcelain=v1"]), "");
+    let judge = ["--judge", script.to_str().unwrap()];
+    let said = allowed(&stop_with(&root, "s", &judge)).to_owned();
+    held_for_coverage(&said, &root, "the commits");
+    // a second stop: the commits held before, said as a coverage check, never as files not read
+    let again = allowed(&stop_with(&root, "s", &judge)).to_owned();
+    assert!(
+        again.starts_with("deep-diff-forge: HOLD. This change (")
+            && again.contains(") needs a person to check file coverage.\n")
+            && again.contains(" held by deep-diff-forge for a file coverage check, for a person: Commit ")
+            && again.contains("(held: the judge passed the unit, and deep-diff-forge held it for a person to check file coverage)")
+            && !again.contains("were not read")
+            && !again.contains("whose content was not read"),
+        "the second stop says a coverage not known as files not read: {again}"
+    );
+}
+
+/// [`a_patch_the_command_line_cannot_read_is_held_with_no_file_counted`] for a change that is not
+/// committed: the file is on disk, so this member is for Linux alone: on macOS such a name cannot
+/// exist, the file system refuses it (EILSEQ, lane C2.8m, KI-330). Each stop judges the change
+/// afresh and says its reason again; `agent check --json` lists no file in `unread_files` and says
+/// why in `unread_unknown`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_on_disk_whose_name_the_command_line_cannot_read_is_held_with_no_file_counted() {
+    let (decision, root, kept) = unread_case("name-latin1", false);
+    let said = allowed(&decision).to_owned();
+    held_for_coverage(&said, &root, "the tree");
+    let judge = kept.join("judge");
+    let again = allowed(&stop_with(
+        &root,
+        "s",
+        &["--judge", judge.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert!(
+        again.starts_with("deep-diff-forge: HOLD. This change (")
+            && again.contains(") needs a person to check file coverage.\n")
+            && again.contains("so which of its files were not read is not known")
+            && !again.contains("has files whose content was not read"),
+        "the tree, the second stop: {again}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .envs(ISOLATE)
+        .env("HOME", home())
+        .current_dir(&root)
+        .args(["agent", "check", "--json", "--judge"])
+        .arg(&judge)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert!(
+        doc["units"]
+            .as_array()
+            .is_some_and(|units| units.iter().any(|unit| unit["outcome"] == "hold"
+                && unit["unread_files"] == json!([])
+                && unit["unread_unknown"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("could not be read again")))),
+        "agent check counts the sentence as a file: {doc:#}"
+    );
 }
 
 /// Ruling 1 row 2 (lane HOOKS, register KI-353; Astra's finding 1 and the Claude reviewer's
