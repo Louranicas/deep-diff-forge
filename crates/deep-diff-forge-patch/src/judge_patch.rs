@@ -48,10 +48,12 @@
 
 use crate::git_acquire::{
     INDEX_KEPT_MOST, INDEX_RECORD_MOST, KeepRaw, KeepRecords, ListingStop, Runner, deadline_after,
-    neutral_filters, path_from_bytes, repository_filters_off, unprotected_filter_names,
+    neutral_filters, path_from_bytes, path_git_writes, repository_filters_off,
+    unprotected_filter_names,
 };
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead as _, Read as _, Seek as _, Write as _};
 use std::path::Path;
 
 /// A working tree as one patch against a base commit, in the form a judge reads.
@@ -131,6 +133,16 @@ impl From<GitAcquireError> for JudgePatchError {
 /// with a bound on what is kept of each.
 const INDEX_LISTING_CAP: usize = 64 * 1024 * 1024;
 
+/// The most bytes a hook writes of one listing into its scratch directory ([`Spill`]): 1 GiB.
+/// A listing the hook passes on whole (the index's paths, the index's entries, the untracked
+/// paths) is written there instead of held in memory (lane LIST, KI-344). 1 GiB is about fifteen
+/// times the 65 MB listing of the 70,000-file repository of long paths measured for KI-344, a
+/// million paths of a thousand bytes; it is what a stop may take of the disk of the user's state
+/// directory for one listing, for as long as the stop runs (a spill has no name, so the system
+/// frees it when the stop ends, killed or not). Over it, the stop says that the repository's
+/// index is too large for the hooks' Git reading.
+const SPILL_MOST: u64 = 1 << 30;
+
 /// The words for the listing `listing` that stopped for `why`, as an error of the Git reading.
 /// `kept` says what passed the bound a reader keeps ([`ListingStop::Kept`]).
 fn listing_stopped(
@@ -162,6 +174,164 @@ fn listing_stopped(
         ListingStop::Form | ListingStop::Mode | ListingStop::Unlooked => refused(format!(
             "{listing} listed a record that is not in the form Git writes"
         )),
+    }
+}
+
+/// A file of the hook's scratch directory that holds what a listing passes on, one NUL-ended
+/// record after another (lane LIST, KI-344): made exclusively (`O_CREAT | O_EXCL`, so a link at
+/// its name is not followed and nothing there is reused), of mode 0600, and its name removed at
+/// once: what is written is read back only through the descriptor it was written with, and the
+/// system frees it when the last descriptor closes, on every exit, a killed process's included.
+/// At most `most` bytes ([`SPILL_MOST`]); a record past them stops the listing
+/// ([`ListingStop::Kept`]), and a write that fails or is short stops it too
+/// ([`ListingStop::Spill`]): a listing is never passed on cut.
+struct Spill {
+    out: std::io::BufWriter<std::fs::File>,
+    written: u64,
+    most: u64,
+}
+
+impl Spill {
+    /// A new spill named `name` in the directory `scratch`, at most [`SPILL_MOST`] bytes.
+    fn new(scratch: &Path, name: &str) -> Result<Self, GitAcquireError> {
+        Self::within(scratch, name, SPILL_MOST)
+    }
+
+    /// [`Self::new`] with the bound `most`.
+    fn within(scratch: &Path, name: &str, most: u64) -> Result<Self, GitAcquireError> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let at = scratch.join(name);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&at)
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+        std::fs::remove_file(&at)
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+        Ok(Self::of(file, most))
+    }
+
+    /// A spill writing to `file` (a test gives one that cannot be written).
+    fn of(file: std::fs::File, most: u64) -> Self {
+        Self {
+            out: std::io::BufWriter::with_capacity(64 * 1024, file),
+            written: 0,
+            most,
+        }
+    }
+
+    /// One record, and its NUL.
+    fn push(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        let more = u64::try_from(record.len())
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .ok_or(ListingStop::Kept)?;
+        if self.written.saturating_add(more) > self.most {
+            return Err(ListingStop::Kept);
+        }
+        self.out
+            .write_all(record)
+            .and_then(|()| self.out.write_all(&[0]))
+            .map_err(|_| ListingStop::Spill)?;
+        self.written += more;
+        Ok(())
+    }
+
+    /// The spill written whole: every record is in the file, or this is
+    /// [`ListingStop::Spill`].
+    fn done(self) -> Result<Spilled, ListingStop> {
+        let file = self.out.into_inner().map_err(|_| ListingStop::Spill)?;
+        Ok(Spilled {
+            file,
+            written: self.written,
+        })
+    }
+}
+
+/// A [`Spill`] written whole, read back through the descriptor it was written with.
+struct Spilled {
+    file: std::fs::File,
+    written: u64,
+}
+
+impl Spilled {
+    /// Its records from the first, through a duplicate of the descriptor (one reader at a time:
+    /// the duplicate shares the file's offset).
+    fn records(&self) -> std::io::Result<SpillRecords> {
+        let mut file = self.file.try_clone()?;
+        file.rewind()?;
+        Ok(SpillRecords {
+            from: std::io::BufReader::with_capacity(64 * 1024, file),
+            left: self.written,
+            record: Vec::new(),
+        })
+    }
+
+    /// The file, for Git to read as its standard input ([`Runner::run_from`] reads it from its
+    /// start).
+    fn file(&self) -> std::io::Result<std::fs::File> {
+        self.file.try_clone()
+    }
+}
+
+/// The records of a [`Spilled`], one at a time.
+struct SpillRecords {
+    from: std::io::BufReader<std::fs::File>,
+    /// The bytes written and not yet read back: the read ends exactly there.
+    left: u64,
+    record: Vec<u8>,
+}
+
+impl SpillRecords {
+    /// The next record without its NUL, or `None` at the end of what was written. A record cut
+    /// short, or a file that ends before what was written, is an error.
+    fn next_record(&mut self) -> std::io::Result<Option<&[u8]>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.record.clear();
+        let read = (&mut self.from)
+            .take(self.left)
+            .read_until(0, &mut self.record)?;
+        if read == 0 || self.record.last() != Some(&0) {
+            return Err(std::io::Error::other(
+                "the scratch file ended inside a record",
+            ));
+        }
+        self.left -= read as u64;
+        self.record.pop();
+        Ok(Some(&self.record))
+    }
+}
+
+/// The records of spills, one after another, as owned paths, for [`unreadable_among`]; a spill
+/// that cannot be read back ends them and is remembered (`failed`).
+struct SpillPaths {
+    spills: std::vec::IntoIter<SpillRecords>,
+    now: Option<SpillRecords>,
+    failed: bool,
+}
+
+impl Iterator for SpillPaths {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if self.failed {
+                return None;
+            }
+            if self.now.is_none() {
+                self.now = Some(self.spills.next()?);
+            }
+            let now = self.now.as_mut()?;
+            match now.next_record() {
+                Ok(Some(record)) => return Some(record.to_vec()),
+                Ok(None) => self.now = None,
+                Err(_) => self.failed = true,
+            }
+        }
     }
 }
 
@@ -286,8 +456,10 @@ struct Source {
     /// The base commit, resolved.
     base: String,
     store: Store,
-    /// The paths the repository's own index lists, as Git wrote them.
-    indexed: Vec<Vec<u8>>,
+    /// The paths the repository's own index lists, as Git wrote them, in its order, in a spill of
+    /// the scratch directory ([`indexed_paths`]); `None` where only the skip-worktree marks were
+    /// asked for (`staged_patch`).
+    indexed: Option<Spilled>,
     /// The user's own ignore file (`core.excludesFile` in the user's configuration), when it is
     /// set to an absolute path.
     user_excludes: Option<std::path::PathBuf>,
@@ -324,34 +496,95 @@ fn git_path(inside: &Runner, name: &str) -> Result<std::path::PathBuf, GitAcquir
     )
 }
 
-/// The paths the index of the repository `inside` runs in lists, or
-/// [`JudgePatchError::SkipWorktree`] when it marks any of them skip-worktree.
-fn indexed_paths(inside: &Runner) -> Result<Vec<Vec<u8>>, JudgePatchError> {
+/// What [`indexed_paths`] keeps of `git ls-files -t -z --sparse`: whether a record is tagged
+/// skip-worktree; whether a record is not in the listing's form (a tag `H`, `M` or `S`, a space,
+/// a path Git writes: [`path_git_writes`]) or comes before the one ahead of it (the index's order,
+/// byte by byte); and the paths, in a spill. The listing is read to its end: a skip-worktree
+/// record anywhere answers before a record not in the listing's form, as when the listing was
+/// read whole and such a record was refused afterwards by the gitlinks' listing (lane LIST).
+struct Indexed {
+    skip_worktree: bool,
+    unformed: bool,
+    unordered: bool,
+    last: Vec<u8>,
+    spill: Option<Spill>,
+}
+
+impl KeepRaw for Indexed {
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        if self.skip_worktree {
+            return Ok(());
+        }
+        let (tag, path) = record.split_at_checked(2).unwrap_or((record, &[]));
+        if tag == b"S " {
+            self.skip_worktree = true;
+            return Ok(());
+        }
+        if !matches!(tag, b"H " | b"M ") || !path_git_writes(path) {
+            self.unformed = true;
+            return Ok(());
+        }
+        if path < self.last.as_slice() {
+            self.unordered = true;
+        }
+        self.last.clear();
+        self.last.extend_from_slice(path);
+        match &mut self.spill {
+            Some(spill) => spill.push(path),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether the index of the repository `inside` runs in marks any path skip-worktree
+/// ([`JudgePatchError::SkipWorktree`]); and, given a spill, the paths it lists, as Git wrote
+/// them, in its order, written to the spill (lane LIST of 0.11.3, KI-344: the listing was read
+/// whole under 64 MiB, and an index over it left a stop UNJUDGED). What is held is one record and
+/// the path before it; the spill is at most [`SPILL_MOST`].
+fn indexed_paths(
+    inside: &Runner,
+    spill: Option<Spill>,
+) -> Result<Option<Spilled>, JudgePatchError> {
     // `-t` tags each path; `S` is skip-worktree. `--sparse` keeps a sparse index as it is.
-    let listing = inside.run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("-t"),
-            OsStr::new("-z"),
-            OsStr::new("--sparse"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    if listing
-        .split(|byte| *byte == 0)
-        .any(|entry| entry.starts_with(b"S "))
-    {
+    let keep = Indexed {
+        skip_worktree: false,
+        unformed: false,
+        unordered: false,
+        last: Vec::new(),
+        spill,
+    };
+    let stopped = |why| {
+        listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            why,
+            "`git ls-files -t` lists more than 1 GiB of paths, the most a hook writes of a listing",
+            inside.options,
+        )
+    };
+    let keep = inside
+        .listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("-t"),
+                OsStr::new("-z"),
+                OsStr::new("--sparse"),
+            ],
+            keep,
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(stopped)?;
+    if keep.skip_worktree {
         return Err(JudgePatchError::SkipWorktree);
     }
-    // Each entry is a tag, a space and the path.
-    Ok(listing
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.get(2..))
-        .filter(|path| !path.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect())
+    if keep.unformed {
+        return Err(stopped(ListingStop::Form).into());
+    }
+    if keep.unordered {
+        return Err(stopped(ListingStop::Order).into());
+    }
+    Ok(keep.spill.map(Spill::done).transpose().map_err(stopped)?)
 }
 
 fn source(
@@ -359,6 +592,7 @@ fn source(
     base: &str,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    spill_in: Option<&Path>,
 ) -> Result<Source, JudgePatchError> {
     let probe = Runner {
         options,
@@ -387,7 +621,10 @@ fn source(
         }
         Err(other) => return Err(other.into()),
     };
-    let indexed = indexed_paths(&inside)?;
+    let spill = spill_in
+        .map(|scratch| Spill::new(scratch, "indexed-listing"))
+        .transpose()?;
+    let indexed = indexed_paths(&inside, spill)?;
     // `--global` reads only the user's files; exit 1 says the key is not set.
     let user_excludes = match path_answer(
         &probe,
@@ -549,22 +786,88 @@ fn submodule_filters(
 }
 
 /// The paths the repository's own index lists that the scratch index does not hold although the
-/// working tree has a file there: what `git add --all` left out because an ignore rule names
-/// it. A path the working tree does not have is not one of them: the judged state is the
-/// working tree.
-fn left_out(from: &Source, staged: &[u8]) -> Vec<Vec<u8>> {
-    let staged: std::collections::BTreeSet<&[u8]> = staged
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .collect();
-    from.indexed
-        .iter()
-        .filter(|path| !staged.contains(path.as_slice()))
-        .filter(|path| {
-            std::fs::symlink_metadata(from.root.join(path_from_bytes((*path).clone()))).is_ok()
+/// working tree has a file there (what `git add --all` left out because an ignore rule names it;
+/// a path the working tree does not have is not one of them), found by merging the two listings in the
+/// index's order (lane LIST of 0.11.3, KI-344): the scratch index's `git ls-files -z` comes as a
+/// stream, the repository's paths from the spill [`indexed_paths`] wrote; each indexed path below
+/// the staged one in hand, or every one after the last, is left out when the working tree has
+/// it, and one equal to it is staged. Both inputs are in Git's index order (measured with Git
+/// 2.56.1: byte by byte, a shorter path before a longer one it begins); a staged record out of
+/// that order stops the listing ([`ListingStop::Order`]), never a path dropped or guessed. What
+/// is held is one record of each; the paths left out go to a spill.
+struct LeftOut {
+    root: std::path::PathBuf,
+    indexed: SpillRecords,
+    /// The indexed path not yet passed, or `None` at the end of the spill.
+    next: Option<Vec<u8>>,
+    last: Vec<u8>,
+    out: Spill,
+    found: usize,
+}
+
+impl LeftOut {
+    fn new(
+        root: std::path::PathBuf,
+        indexed: &Spilled,
+        out: Spill,
+    ) -> Result<Self, GitAcquireError> {
+        let spill_error =
+            |e: std::io::Error| refused(format!("cannot read the scratch directory back: {e}"));
+        let mut indexed = indexed.records().map_err(spill_error)?;
+        let next = indexed
+            .next_record()
+            .map_err(spill_error)?
+            .map(<[u8]>::to_vec);
+        Ok(Self {
+            root,
+            indexed,
+            next,
+            last: Vec::new(),
+            out,
+            found: 0,
         })
-        .cloned()
-        .collect()
+    }
+
+    /// Pass every indexed path below `staged` (all of them, for `None`): one the working tree has
+    /// is left out; one equal to `staged` is staged.
+    fn pass_below(&mut self, staged: Option<&[u8]>) -> Result<(), ListingStop> {
+        while let Some(path) = self.next.take() {
+            match staged {
+                Some(staged) if path.as_slice() > staged => {
+                    self.next = Some(path);
+                    return Ok(());
+                }
+                Some(staged) if path.as_slice() == staged => {}
+                _ => {
+                    let full = self.root.join(path_from_bytes(path.clone()));
+                    if std::fs::symlink_metadata(full).is_ok() {
+                        self.out.push(&path)?;
+                        self.found += 1;
+                    }
+                }
+            }
+            self.next = self
+                .indexed
+                .next_record()
+                .map_err(|_| ListingStop::Spill)?
+                .map(<[u8]>::to_vec);
+        }
+        Ok(())
+    }
+}
+
+impl KeepRaw for LeftOut {
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        if !path_git_writes(record) {
+            return Err(ListingStop::Form);
+        }
+        if record < self.last.as_slice() {
+            return Err(ListingStop::Order);
+        }
+        self.last.clear();
+        self.last.extend_from_slice(record);
+        self.pass_below(Some(record))
+    }
 }
 
 /// The tree of the working state, written into `repository` (the scratch one), with the
@@ -590,7 +893,11 @@ fn working_tree(
         &[0],
         4096,
     )?;
-    let nested = leave_nested_out(&staging, repository, &from.indexed)?;
+    let indexed = from
+        .indexed
+        .as_ref()
+        .ok_or_else(|| refused("the index's paths were not kept for the working tree"))?;
+    let nested = leave_nested_out(&staging, repository, indexed)?;
     let added = staging.run(
         "git add",
         &[
@@ -604,7 +911,7 @@ fn working_tree(
     );
     if let Err(error) = added {
         let (paths, whole) = match opens {
-            Some(opens) => unreadable_paths(from, &staging, opens, deadline),
+            Some(opens) => unreadable_paths(from, scratch, &staging, opens, deadline),
             None => (Vec::new(), true),
         };
         return Err(if paths.is_empty() {
@@ -617,36 +924,50 @@ fn working_tree(
             }
         });
     }
-    // What the repository's index holds is in the next commit, whatever an ignore rule says.
-    let staged = staging.run(
-        "git ls-files",
-        &[OsStr::new("ls-files"), OsStr::new("-z")],
-        &[0],
-        INDEX_LISTING_CAP,
+    // What the repository's index holds is in the next commit, whatever an ignore rule says:
+    // the scratch index's listing merged with the repository's, as a stream (lane LIST, KI-344).
+    let keep = LeftOut::new(
+        from.root.clone(),
+        indexed,
+        Spill::new(scratch, "indexed-paths")?,
     )?;
-    let forced = left_out(from, &staged);
-    if !forced.is_empty() {
-        let list = scratch.join("indexed-paths");
-        let mut bytes = Vec::new();
-        for path in &forced {
-            bytes.extend_from_slice(path);
-            bytes.push(0);
-        }
-        std::fs::write(&list, bytes)
-            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
-        let mut from_file = OsString::from("--pathspec-from-file=");
-        from_file.push(list.as_os_str());
-        staging.run(
+    let stopped = |why| {
+        listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            why,
+            "the paths its index holds that `git add --all` left out pass 1 GiB, the most a hook writes of a listing",
+            options,
+        )
+    };
+    let mut keep = staging
+        .listing_within(
+            "git ls-files",
+            &[OsStr::new("ls-files"), OsStr::new("-z")],
+            keep,
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(stopped)?;
+    keep.pass_below(None).map_err(stopped)?;
+    let found = keep.found;
+    let forced = keep.out.done().map_err(stopped)?;
+    if found > 0 {
+        // (the list is given to Git on its standard input, by the descriptor it was written
+        // with: before, it was a file of the scratch directory given by its name)
+        staging.run_from(
             "git add",
             &[
                 OsStr::new("--literal-pathspecs"),
                 OsStr::new("add"),
                 OsStr::new("--force"),
-                from_file.as_os_str(),
+                OsStr::new("--pathspec-from-file=-"),
                 OsStr::new("--pathspec-file-nul"),
             ],
             &[0],
             64 * 1024,
+            forced
+                .file()
+                .map_err(|e| refused(format!("cannot read the scratch directory back: {e}")))?,
         )?;
     }
     let tree = line(staging.run("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
@@ -665,37 +986,73 @@ pub type Opens<'a> = &'a dyn Fn(&std::path::Path) -> bool;
 /// lists, each that is a regular file by `symlink_metadata` and that `opens` refuses.
 fn unreadable_paths(
     from: &Source,
+    scratch: &Path,
     staging: &Runner,
     opens: Opens<'_>,
     deadline: std::time::Instant,
 ) -> (Vec<std::path::PathBuf>, bool) {
-    let others = staging
-        .run(
-            "git ls-files",
-            &[
-                OsStr::new("ls-files"),
-                OsStr::new("--others"),
-                OsStr::new("--exclude-standard"),
-                OsStr::new("-z"),
-            ],
-            &[0],
-            INDEX_LISTING_CAP,
-        )
-        .unwrap_or_default();
-    let untracked = others
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty() && !path.ends_with(b"/"));
-    let paths = from.indexed.iter().map(Vec::as_slice).chain(untracked);
-    unreadable_among(&from.root, paths, opens, UNREADABLE_LOOKED, deadline)
+    // (lane LIST, KI-344: the untracked listing streamed to a spill, the untracked files and not
+    // the nested repositories (`/`). A listing that Git fails, that stops, or whose spill cannot
+    // be made or written whole, is read as none, as a listing Git failed or that was over its
+    // 64 MiB budget was read before: kept as it is (ruling 0 of the lane, row 5). A spill that
+    // cannot be read back makes the search not whole)
+    struct Untracked(Spill);
+    impl KeepRaw for Untracked {
+        fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+            if record.is_empty() || record.ends_with(b"/") {
+                return Ok(());
+            }
+            self.0.push(record)
+        }
+    }
+    let untracked = Spill::new(scratch, "untracked-listing")
+        .ok()
+        .and_then(|spill| {
+            staging
+                .listing_within(
+                    "git ls-files",
+                    &[
+                        OsStr::new("ls-files"),
+                        OsStr::new("--others"),
+                        OsStr::new("--exclude-standard"),
+                        OsStr::new("-z"),
+                    ],
+                    Untracked(spill),
+                    INDEX_RECORD_MOST,
+                )
+                .ok()?
+                .ok()
+        })
+        .and_then(|Untracked(spill)| spill.done().ok());
+    let mut spills = Vec::new();
+    for spilled in from.indexed.iter().chain(untracked.as_ref()) {
+        match spilled.records() {
+            Ok(records) => spills.push(records),
+            Err(_) => return (Vec::new(), false),
+        }
+    }
+    let mut paths = SpillPaths {
+        spills: spills.into_iter(),
+        now: None,
+        failed: false,
+    };
+    let (found, all) = unreadable_among(
+        &from.root,
+        paths.by_ref(),
+        opens,
+        UNREADABLE_LOOKED,
+        deadline,
+    );
+    (found, all && !paths.failed)
 }
 
 /// Of `paths` under `root`, the regular files (by `symlink_metadata`: no link is followed, and
 /// a FIFO, a socket or a device is never opened) that `opens` refuses, and whether every path
 /// was looked at: at most `cap`, and none once `deadline` has passed (checked every 64).
 /// Nothing is read from a file.
-fn unreadable_among<'a>(
+fn unreadable_among<P: AsRef<[u8]>>(
     root: &std::path::Path,
-    paths: impl Iterator<Item = &'a [u8]>,
+    paths: impl Iterator<Item = P>,
     opens: Opens<'_>,
     cap: usize,
     deadline: std::time::Instant,
@@ -705,7 +1062,7 @@ fn unreadable_among<'a>(
         if at >= cap || (at % 64 == 0 && deadline_after(std::time::Duration::ZERO) >= deadline) {
             return (found, false);
         }
-        let path = path_from_bytes(path.to_vec());
+        let path = path_from_bytes(path.as_ref().to_vec());
         let full = root.join(&path);
         let file = std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file());
         if file && !opens(&full) {
@@ -742,25 +1099,72 @@ fn exact_rule(path: &[u8]) -> Option<Vec<u8>> {
 fn leave_nested_out(
     staging: &Runner,
     repository: &Path,
-    indexed: &[Vec<u8>],
+    indexed: &Spilled,
 ) -> Result<Vec<std::path::PathBuf>, GitAcquireError> {
-    use std::io::Write as _;
-    let others = staging.run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("--others"),
-            OsStr::new("--exclude-standard"),
-            OsStr::new("-z"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    let nested: Vec<&[u8]> = others
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.strip_suffix(b"/"))
-        // One the repository's own index holds is the project's: it is staged like any path.
-        .filter(|path| !indexed.iter().any(|held| held == path))
+    // (lane LIST, KI-344: the untracked listing as a stream, keeping only the entries that end in
+    // `/`, at most 64 MiB of them: the whole listing was read under 64 MiB before)
+    struct Nested {
+        paths: Vec<Vec<u8>>,
+        kept: usize,
+    }
+    impl KeepRaw for Nested {
+        fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+            let Some(path) = record.strip_suffix(b"/") else {
+                return Ok(());
+            };
+            self.kept = self
+                .kept
+                .saturating_add(path.len() + std::mem::size_of::<Vec<u8>>());
+            if self.kept > INDEX_KEPT_MOST {
+                return Err(ListingStop::Kept);
+            }
+            self.paths.push(path.to_vec());
+            Ok(())
+        }
+    }
+    let found = staging
+        .listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--others"),
+                OsStr::new("--exclude-standard"),
+                OsStr::new("-z"),
+            ],
+            Nested {
+                paths: Vec::new(),
+                kept: 0,
+            },
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(|why| {
+            listing_stopped(
+                "git ls-files",
+                "git ls-files",
+                why,
+                "its nested repositories' paths pass 64 MiB, the most a hook keeps of them",
+                staging.options,
+            )
+        })?
+        .paths;
+    // One the repository's own index holds is the project's: it is staged like any path (one
+    // pass over the index's paths, only when there is a nested repository).
+    let mut held = std::collections::HashSet::new();
+    if !found.is_empty() {
+        let wanted: std::collections::HashSet<&[u8]> = found.iter().map(Vec::as_slice).collect();
+        let read_back =
+            |e: std::io::Error| refused(format!("cannot read the scratch directory back: {e}"));
+        let mut records = indexed.records().map_err(read_back)?;
+        while let Some(path) = records.next_record().map_err(read_back)? {
+            if let Some(&path) = wanted.get(path) {
+                held.insert(path);
+            }
+        }
+    }
+    let nested: Vec<&[u8]> = found
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|path| !held.contains(path))
         .collect();
     if nested.is_empty() {
         return Ok(Vec::new());
@@ -891,7 +1295,7 @@ fn made(
     opens: Option<Opens<'_>>,
 ) -> Result<JudgePatch, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
+    let from = source(repo, base, options, deadline, Some(scratch))?;
     let repository = empty_repository(&from.store, scratch, options, deadline)?;
     let (tree, nested) = working_tree(&from, scratch, &repository, (options, opens), deadline)?;
     let bytes = diff_outside(&from.base, &tree, scratch, &repository, options, deadline)?;
@@ -928,7 +1332,7 @@ pub fn staged_patch(
     options: &GitAcquireOptions,
 ) -> Result<Vec<u8>, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
+    let from = source(repo, base, options, deadline, None)?;
     let repository = empty_repository(&from.store, scratch, options, deadline)?;
     // The repository's own filters stay off here too: the listing of intent-to-add entries
     // compares the index with the working tree, and Git ran the repository's clean filter on a

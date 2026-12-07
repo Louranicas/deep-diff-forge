@@ -478,6 +478,16 @@ pub(crate) fn deadline_after(limit: std::time::Duration) -> std::time::Instant {
     std::time::Instant::now() + limit
 }
 
+/// What Git reads on its standard input.
+enum Input<'a> {
+    /// Nothing.
+    Null,
+    /// The file at a path, opened for the call.
+    Path(&'a Path),
+    /// A file the caller holds open, from its start.
+    File(std::fs::File),
+}
+
 /// What an accepted Git run left behind.
 struct GitOutput {
     code: i32,
@@ -507,7 +517,22 @@ impl Runner<'_> {
         budget: usize,
         input: &Path,
     ) -> Result<Vec<u8>, GitAcquireError> {
-        self.output_reading(command, args, ok_codes, budget, Some(input))
+        self.output_reading(command, args, ok_codes, budget, Input::Path(input))
+            .map(|done| done.stdout)
+    }
+
+    /// [`Self::run`] with the open file `input` as Git's standard input, read from its start: a
+    /// file the caller wrote and holds, given to Git by its descriptor, never by a name resolved
+    /// again (lane LIST, KI-344).
+    pub(crate) fn run_from(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        ok_codes: &[i32],
+        budget: usize,
+        input: std::fs::File,
+    ) -> Result<Vec<u8>, GitAcquireError> {
+        self.output_reading(command, args, ok_codes, budget, Input::File(input))
             .map(|done| done.stdout)
     }
 
@@ -518,7 +543,7 @@ impl Runner<'_> {
         ok_codes: &[i32],
         budget: usize,
     ) -> Result<GitOutput, GitAcquireError> {
-        self.output_reading(command, args, ok_codes, budget, None)
+        self.output_reading(command, args, ok_codes, budget, Input::Null)
     }
 
     /// Run Git for its exit code alone: one of `ok_codes`. Its output is not kept.
@@ -580,11 +605,12 @@ impl Runner<'_> {
         args: &[&OsStr],
         ok_codes: &[i32],
         budget: usize,
-        input: Option<&Path>,
+        input: Input<'_>,
     ) -> Result<GitOutput, GitAcquireError> {
-        // Git's standard input: nothing, or a file the caller wrote (a list of revisions).
+        // Git's standard input: nothing, or a file the caller wrote (a list of revisions), by its
+        // name or by the descriptor the caller holds (read from its start).
         let stdin = match input {
-            Some(path) => {
+            Input::Path(path) => {
                 Stdio::from(
                     std::fs::File::open(path).map_err(|e| GitAcquireError::Spawn {
                         command,
@@ -592,7 +618,15 @@ impl Runner<'_> {
                     })?,
                 )
             }
-            None => Stdio::null(),
+            Input::File(mut file) => {
+                use std::io::Seek as _;
+                file.rewind().map_err(|e| GitAcquireError::Spawn {
+                    command,
+                    detail: e.to_string(),
+                })?;
+                Stdio::from(file)
+            }
+            Input::Null => Stdio::null(),
         };
         let mut cmd = self.command(args)?;
         cmd.stdin(stdin)
