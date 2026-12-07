@@ -1,0 +1,13 @@
+c := aéexec.Command(y)
+f()
+y := 1
+c := áexec.Command(y)
+f()
+y := 2
+r, e := a٠http.Get(u)
+f()
+y := 3
+c := Ⅰexec.Command(y)
+f()
+y := 4
+r, e := http.Get(u)
