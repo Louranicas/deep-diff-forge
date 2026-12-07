@@ -20131,7 +20131,12 @@ fn gitlinks_not_checked_out_are_judged_and_256_counts_the_checked_out_ones() {
         silence_a_lint(&root);
         let decision = stop_from(&root, "s", &script);
         if judged {
-            blocked(&decision);
+            assert_eq!(
+                decision["decision"],
+                "block",
+                "{count} gitlinks, checked out {checked_out}: not judged ({} bytes said)",
+                decision.to_string().len()
+            );
         } else {
             let said = allowed(&decision);
             assert!(
@@ -20193,7 +20198,7 @@ fn a_record_not_in_gits_form_answers_as_before_with_or_without_a_skip_worktree_m
                 );
             }
             Some(path) => assert!(
-                blocked(&decision).contains("skip-worktree"),
+                decision["decision"] == "block" && stop_words(&decision).contains("skip-worktree"),
                 "a mark on {path}: {decision}"
             ),
         }

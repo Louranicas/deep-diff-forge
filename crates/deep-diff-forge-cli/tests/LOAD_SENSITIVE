@@ -101,3 +101,13 @@ lexical::tests::hostile_rust_lines_scan_in_linear_time
 evidence::tests::long_lines_of_every_trigger_rank_in_bounded_time
 # run 2: one JavaScript word 3.15 (74.6 ms at size 160000, 235.0 ms at 320000)
 lexical::tests::a_long_javascript_word_scans_in_linear_time
+
+# Cause measured (lane LIST of 0.11.3, register KI-344): the test's own work. It builds an index
+# whose listings pass 64 MiB (18,200 entries of 3,764-byte paths) and stops on it with the debug
+# binary. Beside a load of 58, one such stop took 29.1 s, 18.3 s of it Git's own work on that index,
+# and the session start 8.04 s of its 8 s, the seal of the debug binary (register KI-367); probe
+# /var/mnt/storage/ddf-tmp/w113LIST/probes/stop.py with a logging Git. With two other members of
+# the lane beside it and another lane's full gate running, its stop was UNJUDGED ("the rankers
+# could not be listed and hashed in the time a hook has": ~/.cache/ddf-t/w113LIST/logs/
+# checks-plants-1.log); alone, on one thread, at a load of 58 it passed (logs/big-member-1.log).
+a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole
