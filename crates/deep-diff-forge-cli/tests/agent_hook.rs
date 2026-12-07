@@ -17100,6 +17100,46 @@ fn doctor_and_the_start_agree_on_a_chain_whose_only_links_not_ready_are_weak() {
     assert!(allowed(&decision).contains("HOLD"), "{decision}");
 }
 
+/// Register KI-362: the MCP registration `agent setup` prints with no `--allow-repo` reads no
+/// repository, and only standard error said so; the printed form says it now, on the line
+/// before it, for both clients, and not when a repository is allowed.
+#[test]
+fn setup_says_beside_the_mcp_line_that_it_reads_no_repository() {
+    const SAID: &str = "# With no --allow-repo, review_change reads no repository (review_outline and review_hunks still work on a patch): print this again with --allow-repo PATH to name one.\n";
+    let scratch = Scratch::new("cli-setup-allow-repo");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .args(args)
+            .env("HOME", scratch.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let claude = run(&["agent", "setup", "--client", "claude", "--hooks"]);
+    assert!(
+        claude.starts_with(&format!(
+            "# Claude Code: register deep-diff-forge's MCP server for your user (run once):\n{SAID}claude mcp add "
+        )),
+        "{claude}"
+    );
+    let codex = run(&["agent", "setup", "--client", "codex"]);
+    assert!(
+        codex.starts_with(&format!(
+            "# Codex: add to ~/.codex/config.toml\n{SAID}[mcp_servers.deep-diff-forge]\n"
+        )),
+        "{codex}"
+    );
+    let dir = scratch.path().to_str().unwrap();
+    for client in ["claude", "codex"] {
+        let allowed = run(&["agent", "setup", "--client", client, "--allow-repo", dir]);
+        assert!(
+            !allowed.contains("--allow-repo PATH"),
+            "{client}: {allowed}"
+        );
+    }
+}
+
 /// The records of the project's ledger (F11), each line as JSON; none when it is not there.
 fn ledger(root: &Path) -> Vec<Value> {
     std::fs::read_to_string(root.join(".git/deep-diff-forge/ledger.jsonl"))

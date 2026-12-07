@@ -420,6 +420,13 @@ differently.
   claims_verified" (or "some links are weak: …" with each named); otherwise "error: the chain is
   not ready: stops here may be UNJUDGED, or the policy may not hold", as the start says "stops may
   be UNJUDGED". Exit 7 in both, as before.
+- **Reports differently than 0.11.2: `agent setup` says beside the MCP registration that it reads
+  no repository** (register KI-362). With no `--allow-repo` the printed `claude mcp add …` line and
+  the `~/.codex/config.toml` block register a server whose `review_change` reads no repository,
+  and only standard error said so. The printed form now has the comment line "# With no
+  --allow-repo, review_change reads no repository (review_outline and review_hunks still work on a
+  patch): print this again with --allow-repo PATH to name one." before it; standard error and the
+  `--json` document are unchanged.
 - **Reports differently than 0.11.2: the council's size refusal at exactly its limit** (register
   KI-385). A Podman answer of exactly 65,536 bytes is refused, as before, read whole: the read cannot
   tell it from a longer one. It was said to be "larger than the controller reads (65536 bytes)"; the

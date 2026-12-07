@@ -178,6 +178,9 @@ fn not_ready_words(checks: &[Check]) -> String {
     }
 }
 
+/// The comment line `agent setup` prints before an MCP registration with no `--allow-repo`.
+const NO_ALLOW_REPO: &str = "# With no --allow-repo, review_change reads no repository (review_outline and review_hunks still work on a patch): print this again with --allow-repo PATH to name one.\n";
+
 /// Refuses `agent setup`'s command line: the reason, the usage, exit 2.
 fn setup_refused(reason: &str) -> ! {
     eprintln!("error: {reason}");
