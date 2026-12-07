@@ -1274,12 +1274,13 @@ fn package_release_refuses_without_an_epoch() {
 // --- scripts/test_step.sh (the gate's test step) -----------------------------------------
 
 /// The names `LOAD_SENSITIVE` lists, read as `the_load_sensitive_list_names_tests_that_exist`
-/// (in `agent_hook.rs`) reads them: one a line, `#` starts a comment, blank lines are skipped.
+/// (in `agent_hook.rs`) reads them: one a line, `#` starts a comment, blank lines are skipped,
+/// and a name marked `linux: ` is the name (lane LIST, ruling 1).
 fn listed(list: &str) -> Vec<String> {
     list.lines()
         .filter_map(|line| line.split('#').next().map(str::trim))
         .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+        .map(|name| name.strip_prefix("linux: ").unwrap_or(name).to_owned())
         .collect()
 }
 
@@ -1301,11 +1302,23 @@ esac
 exit "${PASS1:-0}"
 "#;
 
-/// Runs `scripts/test_step.sh` in `checkout` with the stand-in `cargo`: (its output, the
-/// calls, each split into words).
+/// Runs `scripts/test_step.sh` in `checkout` with the stand-in `cargo`, on Linux by a stand-in
+/// `uname`: (its output, the calls, each split into words).
 fn test_step(s: &Scratch, checkout: &Path, pass1: u8, drop: &str) -> (Output, Vec<Vec<String>>) {
+    test_step_on(s, checkout, pass1, drop, "Linux")
+}
+
+/// [`test_step`] on the system `system`, as a stand-in `uname -s` says it.
+fn test_step_on(
+    s: &Scratch,
+    checkout: &Path,
+    pass1: u8,
+    drop: &str,
+    system: &str,
+) -> (Output, Vec<Vec<String>>) {
     let bin = s.0.join("bin");
     tool(&bin.join("cargo"), CARGO);
+    tool(&bin.join("uname"), r#"echo "$UNAME_S""#);
     let calls = s.0.join("calls");
     let _ = std::fs::remove_file(&calls);
     let out = run(Command::new("bash")
@@ -1314,7 +1327,8 @@ fn test_step(s: &Scratch, checkout: &Path, pass1: u8, drop: &str) -> (Output, Ve
         .env("PATH", path_with(&bin))
         .env("CALLS", &calls)
         .env("PASS1", pass1.to_string())
-        .env("DROP", drop));
+        .env("DROP", drop)
+        .env("UNAME_S", system));
     let calls = std::fs::read_to_string(&calls)
         .unwrap_or_default()
         .lines()
@@ -1426,6 +1440,97 @@ fn the_test_step_runs_every_load_sensitive_test_alone_after_the_others() {
     std::fs::write(&list, "# none\n").unwrap();
     let (out, calls) = test_step(&s, &checkout, 0, "");
     assert!(!out.status.success() && calls.is_empty(), "{out:?}");
+}
+
+/// Lane LIST, ruling 1: a line `linux: <name>` lists a test that runs on Linux only. On Linux it
+/// is as every other entry (skipped in the first pass, run once alone in the second); on another
+/// system it is skipped in the first pass, named in the second, and must run there 0 times (its
+/// own `cfg_attr` ignores it): one that runs fails the step in its own words, and an unmarked
+/// entry keeps its rule. A line with any other `:` or a space is refused before anything runs.
+#[test]
+fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
+    let s = scratch("test-step-linux-only");
+    let checkout = s.0.join("checkout");
+    let list = checkout.join("crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE");
+    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+    std::fs::write(
+        &list,
+        "one_test\nlinux: two_test  # why\nm::tests::three_test\n",
+    )
+    .unwrap();
+    let words = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    let after = |call: &[String]| -> Vec<String> {
+        call.iter()
+            .skip_while(|word| *word != "--")
+            .skip(1)
+            .cloned()
+            .collect()
+    };
+    let all = ["one_test", "two_test", "m::tests::three_test"];
+    // Linux: every entry skipped, then each run once alone
+    let (out, calls) = test_step_on(&s, &checkout, 0, "", "Linux");
+    assert!(out.status.success(), "on Linux: {}", words(&out));
+    assert_eq!(
+        after(&calls[1])[2..],
+        all,
+        "on Linux the second pass names every entry"
+    );
+    let skipped: Vec<String> = after(&calls[0])[1..]
+        .chunks(2)
+        .map(|pair| pair[1].clone())
+        .collect();
+    assert_eq!(skipped, all, "the first pass skips every entry");
+    // Linux: the marked entry not run is missing, as any entry
+    let (out, _) = test_step_on(&s, &checkout, 0, "two_test", "Linux");
+    assert!(
+        !out.status.success()
+            && words(&out).contains("pass 2 did not run each listed test once: two_test (0 runs)"),
+        "on Linux a marked test not run passed: {}",
+        words(&out)
+    );
+    // another system: the marked entry is named and ignored (0 runs): the step passes
+    let (out, calls) = test_step_on(&s, &checkout, 0, "two_test", "Darwin");
+    assert!(out.status.success(), "on Darwin, ignored: {}", words(&out));
+    assert_eq!(
+        after(&calls[1])[2..],
+        all,
+        "the second pass names the marked entry too"
+    );
+    // another system: a marked entry that runs fails the step by its own words
+    let (out, _) = test_step_on(&s, &checkout, 0, "", "Darwin");
+    assert!(
+        !out.status.success()
+            && words(&out)
+                .contains("pass 2 ran on Darwin a test listed for Linux only: two_test (1 runs)"),
+        "a test listed for Linux only that ran on Darwin passed: {}",
+        words(&out)
+    );
+    // another system: an unmarked entry keeps its rule
+    let (out, _) = test_step_on(&s, &checkout, 0, "one_test", "Darwin");
+    assert!(
+        !out.status.success()
+            && words(&out).contains("pass 2 did not run each listed test once: one_test (0 runs)"),
+        "on Darwin an unmarked test not run passed: {}",
+        words(&out)
+    );
+    // lines that are neither a name nor `linux: ` and a name: refused before anything runs
+    for line in [
+        "macos: two_test",
+        "linux:two_test",
+        "linux:  two_test",
+        "two test",
+        "linux: ",
+    ] {
+        std::fs::write(&list, format!("one_test\n{line}\n")).unwrap();
+        let (out, calls) = test_step_on(&s, &checkout, 0, "", "Linux");
+        assert!(
+            !out.status.success()
+                && calls.is_empty()
+                && words(&out).contains("cannot read the line"),
+            "the line {line:?} was taken: {}",
+            words(&out)
+        );
+    }
 }
 
 // --- release.yml's own checks, run for real (lane T3e of 0.11.1) ----------------------------

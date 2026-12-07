@@ -18171,12 +18171,30 @@ fn the_load_sensitive_list_names_tests_that_exist() {
             sources.push_str(&std::fs::read_to_string(&path).unwrap());
         }
     }
-    let names: Vec<&str> = list
+    let lines: Vec<&str> = list
         .lines()
         .filter_map(|line| line.split('#').next().map(str::trim))
         .filter(|name| !name.is_empty())
         .collect();
+    // (a line is a test's name, or `linux: ` and a test's name: a test that runs on Linux only,
+    // ignored elsewhere by its own `cfg_attr`, which the step requires to run nowhere else)
+    let names: Vec<&str> = lines
+        .iter()
+        .map(|line| line.strip_prefix("linux: ").unwrap_or(line))
+        .collect();
     assert!(!names.is_empty(), "LOAD_SENSITIVE names no test");
+    for line in &lines {
+        if let Some(name) = line.strip_prefix("linux: ") {
+            let at = sources.find(&format!("fn {name}()")).unwrap_or_else(|| {
+                panic!("LOAD_SENSITIVE marks for Linux a test that is not here: {name}")
+            });
+            let attributes = &sources[sources[..at].rfind("#[test]").unwrap_or(at)..at];
+            assert!(
+                attributes.contains("target_os = \"macos\"") && attributes.contains("ignore"),
+                "LOAD_SENSITIVE marks {name} for Linux, and it is not ignored on macOS by its own attribute"
+            );
+        }
+    }
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
@@ -20039,16 +20057,17 @@ fn long_linked_paths(root: &Path, count: usize) {
 /// MiB a listing was read to before (every stop there was UNJUDGED: "Git output exceeds the
 /// 67108864-byte budget") is judged whole: the judge is given the patch and blocks; a gitlink
 /// among the entries is still found, its repository's filter does not run, and its untracked
-/// file is named. Not on macOS, where a path over 1 KiB cannot exist by name (PATH_MAX is
-/// 1,024): the member is named in `tests/LOAD_SENSITIVE`, whose second pass requires each name to
-/// run once, so there it returns at once, saying so, instead of being ignored (CI's macOS job on
-/// `57563b46`: "pass 2 did not run each listed test once: … (0 runs)").
+/// file is named. Linux only (ruling 1 of lane LIST): on macOS an absolute path is at most 1,024
+/// bytes, so the listings pass 64 MiB only with about 82,000 entries, and a session start that
+/// stages them took 7.52 s of its 8 s on the debug binary here, quiet; it is listed in
+/// `tests/LOAD_SENSITIVE` as `linux: …`, so the test step runs it alone on Linux and requires it
+/// to run nowhere else.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux only: a path over 1 KiB cannot exist by name where PATH_MAX is 1,024 (macOS), and the about 82,000 entries a fixture needs there take a start past its 8 s"
+)]
 fn a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole() {
-    if cfg!(target_os = "macos") {
-        eprintln!("not run on macOS: a path over 1 KiB cannot exist by name where PATH_MAX is 1,024");
-        return;
-    }
     let scratch = Scratch::new("hook-list-large");
     let root = repository(&scratch);
     let (script, log, _) = failing_judge(&scratch);

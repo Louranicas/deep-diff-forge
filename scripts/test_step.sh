@@ -12,7 +12,11 @@
 # The list is read here and nowhere else: one name a line, `#` starts a comment, blank lines are
 # skipped (as `the_load_sensitive_list_names_tests_that_exist` reads it). Every listed test runs
 # in every gate: the step fails when the list is empty or names a test twice, and when the second
-# pass did not run each listed test exactly once. Exit status: 0 only when both passes passed.
+# pass did not run each listed test exactly once. A line `linux: <name>` lists a test that runs on
+# Linux only (its own `cfg_attr` ignores it elsewhere; ruling 1 of lane LIST, 0.11.3): on Linux it
+# is as every other entry; on another system (`uname -s`) it is skipped in the first pass and
+# named in the second, which must run it 0 times. Any other line with a `:` that is not a `::` of
+# a module path, or with a space, fails the step before anything runs. Exit status: 0 only when both passes passed.
 # The generated differential (crates/deep-diff-forge-patch/tests/generated_differential.rs) runs
 # its 8 fixed seeds; with DDF_GATE_FULL=1 (the release, scripts/ci_local.sh) it runs seeds 1 to 64,
 # and a DDF_DIFFERENTIAL_SEEDS the caller set is kept. A set smaller than 64 is said in the step's
@@ -39,13 +43,24 @@ trap 'rm -f -- "$log"' EXIT
 list=crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE
 [ -f "$list" ] || { echo "test_step.sh: no $list here"; exit 1; }
 names=()
+linux_only=()
+system=$(uname -s)
 while IFS= read -r line || [ -n "$line" ]; do
   name=$(printf '%s' "${line%%#*}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   [ -n "$name" ] || continue
+  marked=
+  case $name in "linux: "*) name=${name#linux: } marked=1 ;; esac
+  bare=$(printf '%s' "$name" | sed 's/:://g')
+  case $bare in
+  '' | *[!A-Za-z0-9_]*)
+    echo "test_step.sh: $list: cannot read the line \"${line%%#*}\": a test's name, or \`linux: \` and a test's name"
+    exit 1 ;;
+  esac
   for seen in ${names[@]+"${names[@]}"}; do
     [ "$seen" = "$name" ] && { echo "test_step.sh: $list names $name twice"; exit 1; }
   done
   names+=("$name")
+  [ -n "$marked" ] && linux_only+=("$name")
 done <"$list"
 [ "${#names[@]}" -gt 0 ] || { echo "test_step.sh: $list names no test"; exit 1; }
 skips=()
@@ -60,12 +75,23 @@ out=$(cargo test --workspace --locked --no-fail-fast --tests -- --exact --test-t
 second=$?
 printf '%s\n' "$out"
 missing=
+elsewhere=
 for name in "${names[@]}"; do
   ran=$(printf '%s\n' "$out" | grep -c -E "^test $name \.\.\. (ok|FAILED)$")
-  [ "$ran" -eq 1 ] || missing="$missing $name ($ran runs)"
+  only=
+  for marked in ${linux_only[@]+"${linux_only[@]}"}; do [ "$marked" = "$name" ] && only=1; done
+  if [ -n "$only" ] && [ "$system" != Linux ]; then
+    [ "$ran" -eq 0 ] || elsewhere="$elsewhere $name ($ran runs)"
+  else
+    [ "$ran" -eq 1 ] || missing="$missing $name ($ran runs)"
+  fi
 done
 if [ -n "$missing" ]; then
   echo "test step: pass 2 did not run each listed test once:$missing"
+  second=1
+fi
+if [ -n "$elsewhere" ]; then
+  echo "test step: pass 2 ran on $system a test listed for Linux only:$elsewhere"
   second=1
 fi
 echo "test step: pass 1 rc=$first, pass 2 rc=$second"
