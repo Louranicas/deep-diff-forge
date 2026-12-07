@@ -440,6 +440,12 @@ differently.
   tell it from a longer one. It was said to be "larger than the controller reads (65536 bytes)"; the
   refusal now says the answer "reached the controller's read limit (65536 bytes)", for an answer
   over the limit too.
+- **Documents** (register KI-376). The first-run block of the agent hooks reference writes the
+  hooks block with one command (`agent setup --client claude --hooks --json | jq '{hooks}'`), where
+  step 3 had a person cut a JSON block out of mixed output, and has a step for the client's own
+  permissions, walked with Claude Code 2.1.333 headless: the hooks need none; the MCP tools need the
+  rule `mcp__deep-diff-forge`, which allowed the call from `.claude/settings.local.json` or
+  `--allowedTools` and did not from the project's `.claude/settings.json`.
 
 ## [0.11.2] - 2026-12-08
 

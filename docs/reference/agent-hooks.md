@@ -54,12 +54,26 @@ forge-warden was not part of the walk):
    links after it. The policy must admit the executable that `agent setup` names in the hook
    commands (step 3): if you run a copy that is not the first `deep-diff-forge` on `PATH`, hash
    that copy instead, or the judge refuses its rankings.
-3. `deep-diff-forge agent setup --client claude --hooks` (it names the judge it found by its
-   absolute path), and merge the printed `hooks` block into `.claude/settings.json`.
-4. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
+3. `mkdir -p .claude && deep-diff-forge agent setup --client claude --hooks --json | jq '{hooks}' > .claude/settings.json`
+   writes the `hooks` block and nothing else (it names the judge it found by its absolute path;
+   `jq` is a separate program). Where `.claude/settings.json` exists already, merge that block
+   into it instead: the same command without `> .claude/settings.json` prints it. The text form,
+   `agent setup --client claude --hooks`, prints the same block after the MCP registration.
+4. The client's own permissions. The hooks need none: the client runs the hooks the settings
+   name. The MCP server's tools need a rule that allows them: `mcp__deep-diff-forge` (the
+   server's name). Put it in `.claude/settings.local.json`
+   (`{"permissions": {"allow": ["mcp__deep-diff-forge"]}}`) and keep that file out of Git
+   (`.gitignore` or `.git/info/exclude`), or give it for one run (`--allowedTools
+   mcp__deep-diff-forge`). Without it a headless run's call is refused ("Claude requested
+   permissions to use mcp__deep-diff-forge__review_change, but you haven't granted it yet").
+   With Claude Code 2.1.333 the same rule in the project's `.claude/settings.json` did not allow
+   the call. An untracked `.claude/settings.local.json` is part of the uncommitted change, and
+   the starter policy holds it for a person at every stop (rule `ci-is-owned`). What the agent
+   does itself (an edit, a commit) needs the permissions the client asks for in any project.
+5. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
    session's base commit, and the starter policy holds an uncommitted change of the client's
    settings for a person.
-5. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
+6. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
    ready, `claims_verified` ("under this policy only a commit can pass"), and its standard error
    says "error: the chain is not ready: stops here will be judged, but one link is weak:
    claims_verified"; a session's start says "One link is weak: claims_verified" and its stops are
@@ -67,6 +81,12 @@ forge-warden was not part of the walk):
 
 In a session after that, a commit with one parent passed at the next stop (silent, a `pass` in
 the ledger), and an uncommitted file holding a credential was a fail that blocked the stop.
+Steps 3 and 4 were walked on 2026-12-08 on the build of the 0.11.3 branch at `099d4afe` with
+Claude Code 2.1.333, headless (`claude -p`), the project's and local settings only, and the MCP
+server named by `--mcp-config`: the block step 3 writes equals the one the text form prints;
+with no rule the hooks ran and the call to `review_change` was refused; with the rule in
+`.claude/settings.local.json` (excluded from Git) or `--allowedTools` it answered, and the stop
+was silent. The interactive client, which asks, was not walked.
 
 | Event | Command | What the agent gets |
 | --- | --- | --- |
