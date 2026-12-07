@@ -2907,4 +2907,24 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         hooks.contains(&format!("it says \"not checked: {timeout}\"")),
         "hook_timeout's words: agent-hooks.md"
     );
+    // item 4: agent check's reason for a judge named that is no file (setup's words), and the
+    // base line of a check that judged nothing
+    let check = repo_text("crates/deep-diff-forge-cli/src/agent_check.rs");
+    let agent = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
+    let no_file = product_const(&check, "NO_SUCH_FILE");
+    assert!(
+        agent.contains(&format!("\"--judge {{}}: {no_file}\"")),
+        "agent check's words are setup's: agent.rs"
+    );
+    assert!(
+        hooks.contains(&format!(
+            "the reason \"--judge X: {no_file}\", setup's words"
+        )),
+        "agent check's judge words: agent-hooks.md"
+    );
+    let no_base = product_const(&check, "NO_BASE");
+    assert!(
+        hooks.contains(&format!("its text form says \"{no_base}\"")),
+        "agent check's base line: agent-hooks.md"
+    );
 }

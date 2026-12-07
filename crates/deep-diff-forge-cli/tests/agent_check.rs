@@ -2591,3 +2591,136 @@ exit 0
         read("stderr")
     );
 }
+
+// ---- Lane CLI-2 of 0.11.3 (register KI-362, item 4): its members, kept together here ----
+
+/// Lane CLI-2, the ruling on its QUESTION 4: `agent check --judge X` where X is not a regular
+/// file (a name that does not exist, an absolute path that does not exist, a directory, a bare
+/// word that names a program on `PATH`) goes on as before: every unit UNJUDGED, no ledger record
+/// (`ledger: null`), exit 0, and 7 with `--require-pass`. Only the unit's reason changed: it says
+/// setup's words for the same value, "--judge X: no such file", where it said "forge-warden was
+/// not found (install it, or name it with --judge PATH)" to someone who named it. A bare word is
+/// a path from the current directory and is never looked up on `PATH`: the program of that name
+/// on `PATH` does not run. The control: the judge the hook names judges the unit.
+#[test]
+fn a_judge_named_that_is_no_file_is_said_in_setup_s_words() {
+    let scratch = Scratch::new("cli2-judge-no-file");
+    let (home, root) = repository(&scratch);
+    let judge_path = scratch.join("forge-warden");
+    judge(&judge_path, "policy", None);
+    install(&home, &judge_path);
+    silence_a_lint(&root);
+    // a program named forge-warden on PATH, which must not run
+    let on_path = scratch.join("bin");
+    std::fs::create_dir(&on_path).unwrap();
+    let ran = scratch.join("ran-from-path");
+    write_program(
+        &on_path.join("forge-warden"),
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran.display()),
+    );
+    let missing = scratch.join("no-such-judge");
+    let directory = scratch.join("home");
+    for (named, path) in [
+        ("nonexist", None),
+        (missing.to_str().unwrap(), None),
+        (directory.to_str().unwrap(), None),
+        ("forge-warden", Some(on_path.as_path())),
+    ] {
+        let doc = check_json(&home, &root, &["--judge", named], path);
+        assert_eq!(doc["judge"]["program"], named, "{doc:#}");
+        assert_eq!(doc["ledger"], Value::Null, "no ledger record: {named}");
+        assert_eq!(doc["unjudged"], Value::Null, "{named}: {doc:#}");
+        let units = doc["units"].as_array().unwrap();
+        assert!(!units.is_empty(), "{named}: {doc:#}");
+        for unit in units {
+            assert_eq!(unit["outcome"], "unjudged", "{named}: {unit:#}");
+            assert_eq!(
+                unit["reason"],
+                format!("--judge {named}: no such file"),
+                "{named}: the reason"
+            );
+        }
+        let (code, stdout, stderr) = check(&home, &root, &["--judge", named], path);
+        assert_eq!((code, stderr.as_str()), (0, ""), "{named}: {stdout}");
+        assert!(
+            stdout.starts_with(&format!(
+                "The uncommitted change: UNJUDGED: --judge {named}: no such file\n"
+            )),
+            "{named}: the text form: {stdout}"
+        );
+        let (code, _, stderr) = check(&home, &root, &["--require-pass", "--judge", named], path);
+        assert_eq!(code, 7, "{named}: --require-pass: {stderr}");
+    }
+    assert!(!ran.exists(), "the forge-warden on PATH ran");
+    // the control: the judge the Stop hook names
+    let doc = check_json(&home, &root, &[], None);
+    assert_eq!(doc["units"][0]["outcome"], "fail", "the control: {doc:#}");
+}
+
+/// Lane CLI-2, the ruling on its QUESTION 4: the words of a judge that is not found stay as they
+/// were for every caller but `agent check`: a stop whose hook names a judge that is no file is
+/// UNJUDGED with "forge-warden was not found (install it, or name it with --judge PATH)".
+#[test]
+fn a_stop_whose_hook_names_a_missing_judge_keeps_its_words() {
+    let scratch = Scratch::new("cli2-stop-missing-judge");
+    let (home, root) = repository(&scratch);
+    silence_a_lint(&root);
+    let missing = scratch.join("no-such-judge");
+    let (code, stdout, stderr) = hook(
+        &home,
+        "stop",
+        &["--judge", missing.to_str().unwrap()],
+        &input("Stop", &root, "cli2-missing"),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("forge-warden was not found (install it, or name it with --judge PATH)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("no such file"), "{stdout}");
+}
+
+/// Lane CLI-2, item 4's second half: a check that stops before it judges (no judge: the
+/// registered Stop hook names none) said "base: none (none)" in its text form, also with
+/// `--session` and `--base`, as if no base were there. It now says that it named none, and why
+/// is on its first line; the `--json` form keeps `base: null`, and the exit status stays 0.
+#[test]
+fn a_check_that_judges_nothing_says_it_named_no_base() {
+    let scratch = Scratch::new("cli2-no-base");
+    let (home, root) = repository(&scratch);
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let stop = format!(
+        "'{}' agent hook stop --client claude",
+        this_binary().display()
+    );
+    let settings = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": stop}]}]}});
+    std::fs::write(home.join(".claude/settings.json"), settings.to_string()).unwrap();
+    silence_a_lint(&root);
+    let empty = scratch.join("empty-path");
+    std::fs::create_dir(&empty).unwrap();
+    let (code, _, stderr) = hook(
+        &home,
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "cli2-nobase"),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    for args in [&[][..], &["--session", "cli2-nobase"], &["--base", "HEAD"]] {
+        let (code, stdout, stderr) = check(&home, &root, args, Some(&empty));
+        assert_eq!((code, stderr.as_str()), (0, ""), "{args:?}: {stdout}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert!(
+            lines[0].starts_with("UNJUDGED: the registered Stop hook names no --judge"),
+            "{args:?}: {stdout}"
+        );
+        assert!(
+            lines.contains(
+                &"base: not named: the check judged nothing (the UNJUDGED line above says why)"
+            ),
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.contains("base: none (none)"), "{args:?}: {stdout}");
+        let doc = check_json(&home, &root, args, Some(&empty));
+        assert_eq!(doc["base"], Value::Null, "{args:?}: {doc:#}");
+    }
+}

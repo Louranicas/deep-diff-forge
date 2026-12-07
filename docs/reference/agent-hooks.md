@@ -937,11 +937,11 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   session began); with a session a range may hold only those. The judge, the policy and the
   ranker directory are those of the first `Stop` hook in the form `agent setup --hooks`
   prints, in the settings the gate reads (each can be replaced with its option); the judge is
-  never looked up on `PATH`. With `--session ID` (the id Claude Code gives the hooks) the
+  never looked up on `PATH`. A `--judge` that is not a regular file (a word without a `/` is a path from the current directory too, not a name looked up on `PATH`) does not stop the check: every unit is UNJUDGED with the reason "--judge X: no such file", setup's words for the same value (from 0.11.3; before, "forge-warden was not found (install it, or name it with --judge PATH)"), no ledger record is written, and the check exits 0, or 7 with `--require-pass`. With `--session ID` (the id Claude Code gives the hooks) the
   policy is read at the base that session recorded, and its state file, its list of the
   commits there when it began and its list of answered commits are opened for reading only:
   no lock is taken and nothing in the state directory is made or changed. Without a session
-  the policy is read at `--base REV`, else at `HEAD`, and the answer names that base.
+  the policy is read at `--base REV`, else at `HEAD`, and the answer names that base. A check that stops before it judges (no judge, a session with no state or no base, a base or a range that is refused) has `base` null, and its text form says "base: not named: the check judged nothing (the UNJUDGED line above says why)" (from 0.11.3; before, "base: none (none)").
   `--json` prints `deep-diff-forge.agent-check.v0`: `project`, `session` (`state_file`,
   `base_recorded_by`: `session_start` or `first_hook`), `base` (`commit`, `from`: `session`,
   `--base` or `HEAD`), `judge` (`program`, `policy`, `ranker_dir`, `stop_hook`: the settings
