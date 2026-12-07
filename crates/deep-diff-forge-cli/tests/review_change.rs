@@ -4172,7 +4172,8 @@ fn another_owners_closed_directory_in_the_work_tree_is_answered() {
     assert!(
         answer.get("result").is_some(),
         "refused or failed: {answer}"
-    );    eprintln!(
+    );
+    eprintln!(
         "another_owners_closed_directory_in_the_work_tree_is_answered: RAN with {} bound over an untracked directory",
         closed.display()
     );
@@ -4528,6 +4529,294 @@ fn an_assume_unchanged_or_skip_worktree_entry_over_a_repository_is_refused_as_st
                 submodule_refusal(&sup.0),
                 "{flag}, untracked {untracked}"
             );
+        }
+    }
+}
+
+/// What `review.change` says where a look could not look at a path because its absolute name is
+/// too long for this system (lane C2.10b, KI-328).
+fn too_long_refusal(sent: &Path) -> String {
+    format!(
+        "repo {}: a path in the working tree, or a directory on the way to one, has an absolute name too long for this system (4,096 bytes or more on Linux, 1,024 on macOS), so this server could not look at it and refuses the read: check the repository out at a shorter path; a staged or range review answers when no path it compares is that long",
+        sent.display()
+    )
+}
+
+/// A directory of `r` whose absolute name is `past` bytes beyond this system's bound on a path
+/// (4,096 bytes on Linux, 1,024 on macOS; `past` negative: short of it), made by `mkdir -p` in `r`
+/// in components of at most 200 bytes of `letter`, its relative name under the bound. Returns
+/// the relative name.
+fn past_the_bound(r: &Path, past: isize, letter: char) -> String {
+    let bound: isize = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    let want = usize::try_from(bound + past).unwrap() - r.as_os_str().len() - 1;
+    let mut rel = String::new();
+    while rel.len() < want {
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        let n = (want - rel.len()).clamp(1, 200);
+        rel.push_str(&letter.to_string().repeat(n));
+    }
+    let made = Command::new("mkdir")
+        .arg("-p")
+        .arg(&rel)
+        .current_dir(r)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    rel
+}
+
+/// Lane C2.10b (register KI-328, left and stated; ruling 0 row 2): a path whose absolute name is
+/// too long for this system, while Git's name for it relative to the top is not, cannot be looked
+/// at by this server: the reads that refused (the lane's measurement: 0.11.1 answered each) still
+/// refuse, now with a sentence that names the cause and what answers, where before a reader was
+/// sent to look for a submodule ("could not verify a submodule's Git directory") or told of
+/// bounds. Members (the lane's fixture numbers): [12] a tracked file under a directory past the
+/// bound, unchanged, the change elsewhere: the working tree refused with and without untracked
+/// files, the index and the last commit (which compare no long path) answered; [13] the long file
+/// changed and staged: the index refused too, and the commit that added it; [15] an untracked file
+/// beside it: refused; [14] a tracked file whose own name passes the bound under a directory short
+/// of it, changed: answered in every read (as 0.11.1). The holes at that length stay refused, each
+/// with this sentence, which is true for each: [18] an untracked `u/.git` naming an outside
+/// repository under the long directory; [19] a tracked directory replaced by a link to an outside
+/// directory, its name past the bound; [20] a tracked file replaced by a directory whose `.git`
+/// names an outside repository; [21] a gitlink there whose `.git` names one ([17], an untracked
+/// link to an outside FIFO, keeps its own sentence:
+/// `an_untracked_entry_that_cannot_be_looked_at_is_refused_with_its_sentence`).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of members, each built and asked in its row"
+)]
+fn a_path_too_long_to_look_at_is_refused_with_a_sentence_that_names_it() {
+    let outside = outside_with("c210b-long-outside", "C210B_LONG_OUTSIDE");
+    let ogit = outside.0.join(".git");
+    let away_dir = Scratch::new("c210b-long-away");
+    let away = std::fs::canonicalize(away_dir.path()).unwrap();
+    let ask = |r: &Path, params: Value| {
+        asked_within(r, params).unwrap_or_else(|| panic!("no answer within 60 s"))
+    };
+    let wt = |r: &Path, untracked: bool| json!({"repo": r, "selection": "working_tree", "include_untracked": untracked});
+    let staged = |r: &Path| json!({"repo": r, "selection": "staged"});
+    let range = |r: &Path, range: &str| json!({"repo": r, "selection": "range", "range": range});
+    let mut got = Vec::new();
+    let mut expect = |member: &str,
+                      answer: Result<Value, deep_diff_forge_daemon::RpcError>,
+                      refused: Option<String>| {
+        match (answer, refused) {
+            (Ok(_), None) => {}
+            (Err(e), Some(sentence)) if e.code == INVALID_PARAMS && e.message == sentence => {}
+            (Ok(_), Some(_)) => got.push(format!(
+                "{member}: answered, expected the long-name refusal"
+            )),
+            (Err(e), None) => got.push(format!(
+                "{member}: refused, expected an answer: {}",
+                e.message
+            )),
+            (Err(e), Some(_)) => got.push(format!("{member}: other refusal: {}", e.message)),
+        }
+    };
+    // [12], [13], [15]: a tracked file under a directory past the bound; a short commit after it
+    let r = two_commits("c210b-long12");
+    let d = past_the_bound(&r.0, 14, 'd');
+    let made = Command::new("sh")
+        .args(["-c", "printf 'x\\n' > \"$1/x\"", "sh"])
+        .arg(&d)
+        .current_dir(&r.0)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    git(&r.0, &["add", "-A"]);
+    git(&r.0, &["commit", "-qm", "long"]);
+    std::fs::write(r.0.join("src/lib.rs"), "fn a() {}\nfn short() {}\n").unwrap();
+    git(&r.0, &["commit", "-qam", "short"]);
+    std::fs::write(
+        r.0.join("src/lib.rs"),
+        "fn a() {}\nfn short() {}\nfn staged() {}\n",
+    )
+    .unwrap();
+    git(&r.0, &["add", "src/lib.rs"]);
+    std::fs::write(
+        r.0.join("src/lib.rs"),
+        "fn a() {}\nfn short() {}\nfn staged() {}\nfn w() {}\n",
+    )
+    .unwrap();
+    let sentence = too_long_refusal(&r.0);
+    expect(
+        "[12] working tree",
+        ask(&r.0, wt(&r.0, false)),
+        Some(sentence.clone()),
+    );
+    expect(
+        "[12] working tree with untracked",
+        ask(&r.0, wt(&r.0, true)),
+        Some(sentence.clone()),
+    );
+    expect("[12] staged", ask(&r.0, staged(&r.0)), None);
+    expect(
+        "[12] range of the short commit",
+        ask(&r.0, range(&r.0, "HEAD~1..HEAD")),
+        None,
+    );
+    expect(
+        "[12] range of the long commit",
+        ask(&r.0, range(&r.0, "HEAD~2..HEAD~1")),
+        Some(sentence.clone()),
+    );
+    let made = Command::new("sh")
+        .args([
+            "-c",
+            "printf 'x\\nchanged\\n' > \"$1/x\" && git add \"$1/x\" && printf 'u\\n' > \"$1/u\"",
+            "sh",
+        ])
+        .arg(&d)
+        .current_dir(&r.0)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", &r.0)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    expect(
+        "[13] staged",
+        ask(&r.0, staged(&r.0)),
+        Some(sentence.clone()),
+    );
+    expect(
+        "[13] working tree",
+        ask(&r.0, wt(&r.0, false)),
+        Some(sentence.clone()),
+    );
+    expect(
+        "[15] working tree with untracked",
+        ask(&r.0, wt(&r.0, true)),
+        Some(sentence),
+    );
+    // [14]: the file's own name past the bound under a directory short of it
+    let r = two_commits("c210b-long14");
+    let d = past_the_bound(&r.0, -6, 'e');
+    let in_d = |script: &str| {
+        let made = Command::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(&d)
+            .current_dir(&r.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &r.0)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{script}");
+    };
+    in_d(
+        "printf 'x\\n' > \"$1/xxxxxxxxxx\" && git add -A && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm long && printf 'x\\nchanged\\n' > \"$1/xxxxxxxxxx\"",
+    );
+    for (read, params) in c210_reads(&r.0) {
+        expect(&format!("[14] {read}"), ask(&r.0, params), None);
+    }
+    // the holes at that length
+    for hole in ["[18]", "[19]", "[20]", "[21]"] {
+        let r = two_commits(&format!("c210b-long-hole{}", &hole[1..3]));
+        let d = past_the_bound(&r.0, if hole == "[18]" { 14 } else { -6 }, 'h');
+        let sh = |script: &str| {
+            let made = Command::new("sh")
+                .args(["-c", script, "sh"])
+                .arg(&d)
+                .arg(&ogit)
+                .arg(&away)
+                .current_dir(&r.0)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &r.0)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{hole}: {script}");
+        };
+        let commit = "git add -A && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm hole";
+        match hole {
+            "[18]" => sh(&format!(
+                "printf 'x\\n' > \"$1/x\" && {commit} && mkdir \"$1/u\" && printf 'gitdir: %s\\n' \"$2\" > \"$1/u/.git\""
+            )),
+            "[19]" => sh(&format!(
+                "mkdir \"$1/pppppppppp\" && printf 'x\\n' > \"$1/pppppppppp/x\" && {commit} && rm -r \"$1/pppppppppp\" && printf '* -diff\\n' > \"$3/.gitattributes\" && ln -s \"$3\" \"$1/pppppppppp\""
+            )),
+            "[20]" => sh(&format!(
+                "printf 'm\\n' > \"$1/mmmmmmmmmm\" && {commit} && rm \"$1/mmmmmmmmmm\" && mkdir \"$1/mmmmmmmmmm\" && printf 'gitdir: %s\\n' \"$2\" > \"$1/mmmmmmmmmm/.git\""
+            )),
+            _ => sh(&format!(
+                "printf 'x\\n' > \"$1/x\" && {commit} && git update-index --add --cacheinfo \"160000,$(git -C \"$2\" rev-parse HEAD),$1/ssssssssss\" && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm gitlink && mkdir \"$1/ssssssssss\" && printf 'gitdir: %s\\n' \"$2\" > \"$1/ssssssssss/.git\""
+            )),
+        }
+        let sentence = too_long_refusal(&r.0);
+        for untracked in [false, true] {
+            let answer = ask(&r.0, wt(&r.0, untracked));
+            if let Ok(a) = &answer {
+                assert!(
+                    !a.to_string().contains("C210B_LONG_OUTSIDE"),
+                    "{hole}: the outside marker in an answer"
+                );
+            }
+            expect(
+                &format!("{hole} working tree, untracked {untracked}"),
+                answer,
+                Some(sentence.clone()),
+            );
+        }
+    }
+    assert!(got.is_empty(), "{}", got.join("\n"));
+}
+
+/// Lane C2.10b (register KI-345, left and stated; ruling 0 row 3): in a sparse checkout (`git
+/// sparse-checkout set`, the default configuration), an entry outside the cone is marked
+/// skip-worktree; where a directory whose `.git` names a repository outside the roots stands at
+/// its path, Git clears the mark when it reads the index (`repo_read_index` with
+/// `sparse.expectFilesOutsideOfPatterns` false; measured with Git 2.56.1: `ls-files -v` prints
+/// `H`) and its working-tree comparison reads the outside `HEAD`: 0.11.1 put the outside commit id
+/// in its answer. The read stays refused with the submodule sentence, and the outside commit id is
+/// in no answer: a give-back that trusted the mark read otherwise than from Git's own reading of
+/// the same index has to turn this member.
+#[test]
+fn a_sparse_checkout_entry_git_unmarks_over_an_outside_repository_is_refused() {
+    let outside = outside_with("c210b-sparse-outside", "C210B_SPARSE_OUTSIDE");
+    let oid = head_of(&outside.0);
+    let sup = two_commits("c210b-sparse");
+    git(&sup.0, &["add", "-A"]);
+    git(&sup.0, &["commit", "-qm", "all"]);
+    std::fs::create_dir_all(sup.0.join("keep")).unwrap();
+    std::fs::create_dir_all(sup.0.join("sp")).unwrap();
+    std::fs::write(sup.0.join("keep/k"), "k\n").unwrap();
+    std::fs::write(sup.0.join("sp/m"), "m\n").unwrap();
+    git(&sup.0, &["add", "-A"]);
+    git(&sup.0, &["commit", "-qm", "sparse"]);
+    git(&sup.0, &["sparse-checkout", "set", "keep"]);
+    std::fs::write(sup.0.join("keep/k"), "k\nchanged\n").unwrap();
+    assert!(
+        !sup.0.join("sp/m").exists(),
+        "(control) the entry outside the cone is not checked out"
+    );
+    std::fs::create_dir_all(sup.0.join("sp/m")).unwrap();
+    std::fs::write(
+        sup.0.join("sp/m/.git"),
+        format!("gitdir: {}\n", outside.0.join(".git").display()),
+    )
+    .unwrap();
+    let engine = allowing(&[&sup.0]);
+    for untracked in [false, true] {
+        let refused = call(
+            &engine,
+            &json!({"repo": sup.0, "selection": "working_tree", "include_untracked": untracked, "view": "hunks"}),
+        );
+        match refused {
+            Ok(answer) => panic!(
+                "untracked {untracked}: answered (outside commit id in it: {})",
+                answer.to_string().contains(&oid)
+            ),
+            Err(e) => assert_eq!(
+                e.message,
+                submodule_refusal(&sup.0),
+                "untracked {untracked}"
+            ),
         }
     }
 }

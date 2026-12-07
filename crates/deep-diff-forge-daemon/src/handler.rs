@@ -1335,6 +1335,10 @@ fn refuse_foreign_submodules(
         .map_err(|e| acquire_error(e, wording))?
     {
         Ok(()) => Ok(()),
+        Err(deep_diff_forge_patch::Indirection::NameTooLong) => Err(inside_refusal(
+            sent,
+            deep_diff_forge_patch::Indirection::NameTooLong,
+        )),
         Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
     }
 }
@@ -1369,6 +1373,9 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
         ),
         Indirection::NestedUnlooked => format!(
             "repo {sent}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, more than 64 MiB for the index's directory names and lookup tables, an index listing this server does not read, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files"
+        ),
+        Indirection::NameTooLong => format!(
+            "repo {sent}: a path in the working tree, or a directory on the way to one, has an absolute name too long for this system (4,096 bytes or more on Linux, 1,024 on macOS), so this server could not look at it and refuses the read: check the repository out at a shorter path; a staged or range review answers when no path it compares is that long"
         ),
         Indirection::UntrackedUnlooked => format!(
             "repo {sent}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause"

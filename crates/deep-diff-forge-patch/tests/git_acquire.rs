@@ -2698,7 +2698,8 @@ fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
 /// `.git` names a repository outside the roots, its `HEAD` a FIFO with no writer. Round 1's walk
 /// could not open the tracked directory, passed it, and Git's listing probed the nested `.git`
 /// and opened the FIFO. Now a `read_dir` error other than `NotFound` and `PermissionDenied` refuses
-/// as not looked at (`NestedUnlooked`). The `PermissionDenied` pass: the same layout under a tracked
+/// as not looked at (`NestedUnlooked`; a name too long for this system: `NameTooLong`, since lane
+/// C2.10b, KI-328). The `PermissionDenied` pass: the same layout under a tracked
 /// directory of mode 000, which Git, as the same user, cannot open either: answered, the outside
 /// FIFO not opened (a read that opened it would wait for the 5 s limit).
 #[test]
@@ -2738,8 +2739,8 @@ fn a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either(
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
     m.check(
         "long",
-        matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
-        "NestedUnlooked",
+        matches!(answer, Ok(Err(Indirection::NameTooLong))),
+        "NameTooLong",
         || {
             format!(
                 "{:?}",
@@ -2899,15 +2900,17 @@ fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
 
 /// Review of C2.10, ruling row 4: every look of this lane gets a member whose names are past the
 /// system's bound by their absolute path while Git's relative names are not (each look joins the
-/// name to the top; Git names it from the top), and that error refuses as not looked at:
+/// name to the top; Git names it from the top), and that error refuses (since lane C2.10b,
+/// KI-328, with `NameTooLong` where the error is `ENAMETOOLONG`, the cause named; the same reads
+/// refused as before):
 /// - the look on the way (`OnTheWay`): a tracked file under a directory of 4,100 bytes by its
-///   absolute name, changed, staged and committed: `WayUnlooked` in every selection;
+///   absolute name, changed, staged and committed: `NameTooLong` in every selection;
 /// - the look at an untracked entry (`capture_untracked`): F1's member,
 ///   `an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git`;
 /// - the walk's `read_dir`: F2's member,
 ///   `a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either`;
 /// - the walk's look at a `.git` (`nested_git_dir`): an untracked directory of 4,092 bytes whose
-///   `.git` (4,097) its `lstat` cannot reach: `NestedUnlooked`.
+///   `.git` (4,097) its `lstat` cannot reach: `NameTooLong`.
 ///
 /// The lengths are Linux's; on macOS, whose bound is 1,024 bytes, each is 3,072 bytes less
 /// ([`at_bound`]), so every member, F1's and F2's too, runs there at that bound (lane MAC2).
@@ -2945,8 +2948,8 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
         let answer = read_within(&r, &top.join("root"), &selection, untracked);
         m.check(
             &format!("way, {read}"),
-            matches!(answer, Ok(Err(Indirection::WayUnlooked))),
-            "WayUnlooked",
+            matches!(answer, Ok(Err(Indirection::NameTooLong))),
+            "NameTooLong",
             || format!("{:?}", answer.map(|a| a.map(|a| a.diff().changes().len()))),
         );
     }
@@ -2962,8 +2965,8 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
     m.check(
         "nested",
-        matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
-        "NestedUnlooked",
+        matches!(answer, Ok(Err(Indirection::NameTooLong))),
+        "NameTooLong",
         || {
             format!(
                 "{:?}",

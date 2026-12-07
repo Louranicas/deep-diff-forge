@@ -964,6 +964,10 @@ pub(crate) enum ListingStop {
     /// A tracked path's working-tree entry could not be looked at by `lstat` for a reason Git,
     /// looking at the same path by its relative name, need not meet.
     Unlooked,
+    /// As [`Self::Unlooked`], the reason being that the entry's absolute name, or a directory's on
+    /// the way to it, is too long for this system (`ENAMETOOLONG`) while Git's name relative to
+    /// the top is not (lane C2.10b, KI-328: the refusal says so).
+    TooLong,
     /// Git finished within the time limit and the look at what it listed did not.
     Unfinished,
 }
@@ -1136,6 +1140,11 @@ fn read_records<R: std::io::Read, K: KeepRaw>(
 /// untracked listing probes).
 const GITLINK_MODE: u32 = 0o160_000;
 
+/// `ENAMETOOLONG`: 36 on Linux, 63 on the BSDs and macOS. A look that meets it on a name refuses
+/// with [`Indirection::NameTooLong`] (lane C2.10b, KI-328), the refusal it gave before under
+/// another name: what is answered and what is refused do not change.
+const NAME_TOO_LONG: i32 = if cfg!(target_os = "linux") { 36 } else { 63 };
+
 /// The type bits of an index mode (`S_IFMT`).
 const TYPE_BITS: u32 = 0o170_000;
 /// The type bits of a regular file, a symbolic link and a gitlink in an index mode: the types Git
@@ -1181,6 +1190,7 @@ fn entry_is_a_directory(top: &Path, path: &[u8]) -> Result<bool, ListingStop> {
         {
             Ok(false)
         }
+        Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => Err(ListingStop::TooLong),
         Err(_) => Err(ListingStop::Unlooked),
     }
 }
@@ -1334,6 +1344,9 @@ impl DirectoryTypes {
                                         .any(|part| part.len() > 255)) =>
                         {
                             true
+                        }
+                        Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                            return Err(ListingStop::TooLong);
                         }
                         Err(_) => return Err(ListingStop::Unlooked),
                     };
@@ -1806,6 +1819,13 @@ pub enum Indirection {
     /// pipe instead of reviewing the link as a link ([`acquire_within`], lane C2.10 of 0.11.2,
     /// KI-308). (A FIFO already present is not listed by Git: absent from the answer, not opened.)
     UntrackedPipe,
+    /// A path in the working tree, or a directory on the way to one, could not be looked at
+    /// because its absolute name is too long for this system (`ENAMETOOLONG`: 4,096 bytes or more
+    /// on Linux, 1,024 on macOS), in the submodule look, the look on the way or the nested look
+    /// (lane C2.10b, KI-328; before, the same refusal as [`Self::Submodule`],
+    /// [`Self::WayUnlooked`] or [`Self::NestedUnlooked`]). An untracked entry's own name keeps
+    /// [`Self::UntrackedUnlooked`], whose words name that cause.
+    NameTooLong,
     /// With untracked files, a listed untracked entry could not be looked at: its `lstat`, or a
     /// link's `stat`, failed otherwise than by finding nothing there (a name of 4,096 bytes or
     /// more by its absolute path among them), so it is not given to Git ([`acquire_within`],
@@ -2010,15 +2030,19 @@ pub fn look_at_submodules(
     ]);
     // (lane STREAM, KI-045: read as a stream, keeping the gitlinks only; the whole listing was
     // read under a 64 MiB budget before, and a larger index was refused)
-    let Ok(gitlinks) = Runner {
+    let gitlinks = match (Runner {
         options: &pinned,
         cwd: dirs.top.clone(),
         deadline,
         config_env: Vec::new(),
-    }
+    })
     .index_listing(Gitlinks::under(INDEX_KEPT_MOST, &dirs.top))?
-    else {
-        return Ok(Err(Indirection::Submodule));
+    {
+        Ok(gitlinks) => gitlinks,
+        // (lane C2.10b, KI-328: a tracked path too long to look at by its absolute name was
+        // refused with the submodule sentence, also where no submodule is there)
+        Err(ListingStop::TooLong) => return Ok(Err(Indirection::NameTooLong)),
+        Err(_) => return Ok(Err(Indirection::Submodule)),
     };
     let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
     let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
@@ -2053,6 +2077,7 @@ pub fn look_at_submodules(
             // is refused, since Git opens `<component>/.gitattributes` through it, measured)
             Way::Absent | Way::File | Way::Link => continue,
             Way::Refused => return Ok(Err(Indirection::Submodule)),
+            Way::TooLong => return Ok(Err(Indirection::NameTooLong)),
         }
         let at = dirs.top.join(&relative);
         let dotgit = at.join(".git");
@@ -2060,6 +2085,9 @@ pub fn look_at_submodules(
             Ok(found) => found.file_type(),
             // (not checked out: Git reads nothing of it)
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                return Ok(Err(Indirection::NameTooLong));
+            }
             Err(_) => return Ok(Err(Indirection::Submodule)),
         };
         let Some(git_dir) = submodule_git_dir(&at, &dotgit, kind) else {
@@ -2128,6 +2156,9 @@ enum Way {
     /// A component is a symbolic link, is not a directory where one goes on beneath it, or could
     /// not be looked at.
     Refused,
+    /// A component could not be looked at because its absolute name is too long for this system
+    /// (lane C2.10b, KI-328).
+    TooLong,
 }
 
 /// Look at each component from `top` to `top`/`relative` by `lstat`, never following one.
@@ -2141,6 +2172,7 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
         at.push(name);
         match std::fs::symlink_metadata(&at) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Way::Absent,
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => return Way::TooLong,
             Err(_) => return Way::Refused,
             Ok(found) if found.file_type().is_symlink() && parts.peek().is_none() => {
                 return Way::Link;
@@ -2536,6 +2568,9 @@ fn look_at_nested(
             {
                 continue;
             }
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                return Ok(Err(Indirection::NameTooLong));
+            }
             Err(_) => return Ok(Err(Indirection::NestedUnlooked)),
         };
         let mut children = Vec::new();
@@ -2734,6 +2769,9 @@ fn nested_git_dir(
         // (lane C2.10b, KI-327: a directory this process may not search, which Git may not search
         // either; 0.11.1 answered, 0.11.2 refused)
         Err(error) if git_cannot_search(dir, &error) => return Ok(Nested::Unsearchable),
+        Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+            return Err(Indirection::NameTooLong);
+        }
         Err(_) => return Err(Indirection::NestedUnlooked),
         Ok(_) => {}
     }
@@ -3248,6 +3286,9 @@ impl<'a> OnTheWay<'a> {
                 ) =>
             {
                 Ok(false)
+            }
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                Err(Indirection::NameTooLong)
             }
             Err(_) => Err(Indirection::WayUnlooked),
             // (lane MAC2, KI-343: only where the system's reading and the walk agree)
