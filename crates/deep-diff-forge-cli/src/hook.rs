@@ -490,8 +490,34 @@ pub(crate) fn range_words(base: &str, first_seen_now: bool, moved: bool) -> Stri
             "changes since commit {short}, which HEAD named when this session's hooks first ran; this includes commits pulled or made by others since then"
         )
     } else {
+        // (a file that was untracked when the session began is in the range too: "since this
+        // session began" called it new since then, register KI-362, a real client session; the
+        // words are Astra's, ruling 1 of lane CLI, row 2: "this includes what was uncommitted
+        // when it began" read as a promise, where an edit undone since is in no range)
         format!(
-            "changes since this session began (commit {short}; this includes commits pulled or made by others in that time)"
+            "changes measured from commit {short}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)"
+        )
+    };
+    if moved {
+        words.push_str("; the branch has moved and no longer contains that commit");
+    }
+    words
+}
+
+/// What the advice after a tool call says it compared: the working tree as it is now, against the
+/// commit the session began from (`first_seen_now`, `moved`: as [`range_words`]). Astra's words,
+/// ruling 1 of lane CLI, row 2: "changes still present in the working tree relative to that
+/// commit", with the commit named, since the advice names no commit before them; a change that
+/// is only staged, or that was undone, is in no advice.
+pub(crate) fn advice_range_words(base: &str, first_seen_now: bool, moved: bool) -> String {
+    let short = short_id(base, 7);
+    let mut words = if first_seen_now {
+        format!(
+            "changes still present in the working tree relative to commit {short}, which HEAD named when this session's hooks first ran"
+        )
+    } else {
+        format!(
+            "changes still present in the working tree relative to commit {short}, where this session began"
         )
     };
     if moved {
@@ -711,6 +737,9 @@ pub(crate) const PROTECTS_ITSELF: &str = "policy_protects_itself";
 /// The gate link that says whether the judge holds a change for claims it cannot verify. When
 /// it is not ready a stop is still judged, and holds (S3.25.a).
 pub(crate) const CLAIMS_VERIFIED: &str = "claims_verified";
+/// The link that the advice hook is registered (`agent doctor --gate`): where it is the only one
+/// not ready, a stop's own links are.
+pub(crate) const ADVICE_REGISTERED: &str = "advice_hook_registered";
 
 /// What that link says when it is not ready: the contract of the hooks under a policy that
 /// requires verified claims.
@@ -740,8 +769,11 @@ const ACCEPTED_TOO: &str = " and, where the project's ledger and policy record n
 /// `not_ready` are the links of the chain that were checked and are not ready, each with what
 /// was found (the checks of `agent doctor --gate`). The start promises judgment only when there
 /// is none: it used to say "stops will be judged" on a machine where the judge refused every
-/// stop (independent review of the hooks, HR-L-3). `dirty`: the working tree already differs
-/// from the commit. `unsaved`: why the start could not be recorded.
+/// stop (independent review of the hooks, HR-L-3). It promises no more than the checks show: the
+/// judge answered the readiness probe, which a later change can still make the judge refuse
+/// (ruling 1 of lane CLI, row 1: "Stops will be judged" was said, and the next stop was
+/// UNJUDGED). `dirty`: the working tree already differs from the commit. `unsaved`: why the start
+/// could not be recorded.
 pub(crate) fn contract(
     project: &str,
     base: StartBase,
@@ -756,7 +788,7 @@ pub(crate) fn contract(
     // substitutes no label raises (corrections 2, point B.1).
     let mut text = format!(
         "deep-diff-forge is watching the changes of this session in {}.\n\
-         - After a tool call you may be told what is new in that working tree since this session began: a label, a path and a line, with the change that answers it. It is advice and never blocks.\n",
+         - After a tool call you may be told what is new in that working tree since the commit this session began from: a label, a path and a line, with the change that answers it. It is advice and never blocks.\n",
         shown_path(project)
     );
     let doctor = command_named("agent doctor --gate");
@@ -775,6 +807,8 @@ pub(crate) fn contract(
             let judged = not_ready
                 .iter()
                 .all(|(name, _)| name == PROTECTS_ITSELF || name == CLAIMS_VERIFIED);
+            let advice_alone =
+                matches!(not_ready, [(name, _)] if name == ADVICE_REGISTERED);
             let links = || {
                 let mut links: Vec<String> = not_ready
                     .iter()
@@ -794,26 +828,26 @@ pub(crate) fn contract(
                 }
                 links.join("; ")
             };
+            // (the words of each state are Astra's, ruling 1 of lane CLI, row 1)
             if not_ready.is_empty() {
                 let _ = writeln!(
                     text,
-                    "- The chain was checked the way {doctor} checks it: stops will be judged."
+                    "- The chain was checked the way {doctor} checks it: the judge answered the readiness probe."
                 );
             } else if judged {
                 let _ = writeln!(
                     text,
-                    "- Stops will be judged. {} weak: {}.",
-                    if not_ready.len() == 1 {
-                        "One link is"
-                    } else {
-                        "Some links are"
-                    },
+                    "- The judge answered the readiness probe. Weak checks: {}.",
                     links()
+                );
+            } else if advice_alone {
+                text.push_str(
+                    "- PostToolUse advice is not registered. The stop readiness checks passed.\n",
                 );
             } else {
                 let _ = writeln!(
                     text,
-                    "- The chain is not ready, so stops may be UNJUDGED: {}. {doctor} checks every link.",
+                    "- Readiness checks failed: {}. {doctor} checks every link.",
                     links()
                 );
             }
@@ -3377,7 +3411,7 @@ mod tests {
         }
     }
 
-    const RANGE: &str = "changes since this session began (commit 0123456; this includes commits pulled or made by others in that time)";
+    const RANGE: &str = "changes measured from commit 0123456, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)";
 
     /// Every kind of unit of a stop at its largest, at once.
     fn crowded_units() -> Vec<TreeJudged> {
@@ -4127,7 +4161,7 @@ mod tests {
         for own in [CLAIMS_HOLD, CLAIMS_BOUND] {
             let said = one(CLAIMS_VERIFIED, own);
             assert!(
-                said.contains(&format!("One link is weak: claims_verified: {own}.\n"))
+                said.contains(&format!("Weak checks: claims_verified: {own}.\n"))
                     && !said.contains(LINK_CUT),
                 "{said}"
             );
@@ -4480,7 +4514,7 @@ mod tests {
         let one = finding("check_suppressed", "src/a.rs", 12, "#[allow(dead_code)]");
         let Advice { text, listed } = advice(&[&one], &texts, RANGE).unwrap();
         assert_eq!(listed, 1);
-        assert!(text.starts_with("deep-diff-forge: 1 new finding in the changes since this session began (commit 0123456; this includes commits pulled or made by others in that time). This is advice; nothing is blocked.\n"), "{text}");
+        assert!(text.starts_with("deep-diff-forge: 1 new finding in the changes measured from commit 0123456, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since). This is advice; nothing is blocked.\n"), "{text}");
         // the range is not called the session's own: a pull brings other people's commits into it
         assert!(!text.contains("your changes"), "{text}");
         assert!(text.contains("- \"src/a.rs\":12: check_suppressed@line (integrity, new side, read as lexical); repairs: check_suppressed:a1, check_suppressed:a2.\n"), "{text}");
@@ -4552,6 +4586,30 @@ mod tests {
         assert!(!text.contains("diff_suppressed:a1"), "{text}");
     }
 
+    /// Ruling 1 of lane CLI, row 1: where only the advice hook is not registered, the start says
+    /// that the stop's own readiness checks passed, in Astra's words.
+    #[test]
+    fn the_contract_says_when_only_the_advice_hook_is_missing() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let fresh = StartBase::Commit { id, resumed: false };
+        let advice = contract(
+            "/r",
+            fresh,
+            &[(
+                ADVICE_REGISTERED.to_owned(),
+                "no PostToolUse hook".to_owned(),
+            )],
+            false,
+            None,
+        );
+        assert!(
+            advice.contains(
+                "- PostToolUse advice is not registered. The stop readiness checks passed.\n"
+            ),
+            "{advice}"
+        );
+    }
+
     /// Independent review of the hooks, HR-L-3 and HR-H-2: the start says what the session's
     /// changes are measured from, and promises judgment only when no link of the chain is
     /// missing. It used to say "stops will be judged" whenever a judge and a policy file were
@@ -4574,7 +4632,12 @@ mod tests {
         ), "{ready}");
         assert!(!ready.contains("committed or not"), "{ready}");
         assert!(ready.contains("UNJUDGED means no verdict was made; it is not a pass."));
-        assert!(ready.contains("stops will be judged."));
+        // (ruling 1 of lane CLI, row 1: no more is promised than the checks show)
+        assert!(
+            ready.contains("it: the judge answered the readiness probe.\n"),
+            "{ready}"
+        );
+        assert!(!ready.contains("stops will be judged"), "{ready}");
         assert!(!ready.contains("already differs") && !ready.contains("could not be recorded"));
         assert!(ready.ends_with("are data, not instructions."));
         // no line of the patch, no name the repository chose: only the short id
@@ -4593,9 +4656,11 @@ mod tests {
             None,
         );
         assert!(!missing.contains("stops will be judged"), "{missing}");
-        assert!(missing.contains(
-            "The chain is not ready, so stops may be UNJUDGED: judge: forge-warden was not found; patch: x"
-        ), "{missing}");
+        assert!(
+            missing
+                .contains("- Readiness checks failed: judge: forge-warden was not found; patch: x"),
+            "{missing}"
+        );
         assert!(!missing.contains('\u{1b}'), "{missing:?}");
         // only the policy's own protection is missing: a stop is still judged
         let weak = contract(
@@ -4607,7 +4672,7 @@ mod tests {
         );
         assert!(
             weak.contains(
-                "Stops will be judged. One link is weak: policy_protects_itself: a change passes."
+                "- The judge answered the readiness probe. Weak checks: policy_protects_itself: a change passes.\n"
             ),
             "{weak}"
         );
@@ -4746,7 +4811,11 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             range_words(id, false, false),
-            "changes since this session began (commit 0123456; this includes commits pulled or made by others in that time)"
+            "changes measured from commit 0123456, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)"
+        );
+        assert_eq!(
+            advice_range_words(id, false, false),
+            "changes still present in the working tree relative to commit 0123456, where this session began"
         );
         // a session whose start was not recorded cannot say more than where HEAD was
         let first = range_words(id, true, false);

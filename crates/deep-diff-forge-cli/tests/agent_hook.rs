@@ -946,9 +946,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
         "{stdout}"
     );
     assert!(
-        stdout.contains(
-            "The chain is not ready, so stops may be UNJUDGED: judge: forge-warden was not found"
-        ),
+        stdout.contains("- Readiness checks failed: judge: forge-warden was not found"),
         "{stdout}"
     );
     assert!(!stdout.contains("stops will be judged"), "{stdout}");
@@ -958,7 +956,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     let judge_arg = ["--judge", script.to_str().unwrap()];
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("The chain is not ready, so stops may be UNJUDGED: hooks_registered: no Claude Code settings file registers a stop hook"),
+        stdout.contains("- Readiness checks failed: hooks_registered: no Claude Code settings file registers a stop hook"),
         "{stdout}"
     );
     std::fs::create_dir(home.join(".claude")).unwrap();
@@ -970,8 +968,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "3").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("The chain is not ready, so stops may be UNJUDGED: chain: ")
-            && stdout.contains("(exit 3)"),
+        stdout.contains("- Readiness checks failed: chain: ") && stdout.contains("(exit 3)"),
         "{stdout}"
     );
     assert!(!stdout.contains("stops will be judged"), "{stdout}");
@@ -980,7 +977,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "8").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains(&format!("- The chain was checked the way `{} agent doctor --gate` checks it: stops will be judged.\n", this_binary().display())),
+        stdout.contains(&format!("- The chain was checked the way `{} agent doctor --gate` checks it: the judge answered the readiness probe.\n", this_binary().display())),
         "{stdout}"
     );
     assert!(
@@ -994,7 +991,9 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "0").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("- Stops will be judged. One link is weak: policy_protects_itself: "),
+        stdout.contains(
+            "- The judge answered the readiness probe. Weak checks: policy_protects_itself: "
+        ),
         "{stdout}"
     );
     // another policy name: the link that is missing is named
@@ -2840,7 +2839,7 @@ fn work_and_policy_the_session_committed_are_judged_from_where_it_began() {
     let (script, log, _) = failing_judge(&scratch);
     let base = git(&root, &["rev-parse", "HEAD"]);
     let since = format!(
-        "changes since this session began (commit {}; this includes commits pulled or made by others in that time)",
+        "changes measured from commit {}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)",
         &base[..7]
     );
 
@@ -2868,7 +2867,11 @@ fn work_and_policy_the_session_committed_are_judged_from_where_it_began() {
     // advice is about the same range: a finding in committed work is said
     let (_, stdout, _) = hook("post-tool", &[], &input("PostToolUse", &root, "s", false));
     assert!(
-        stdout.contains("\\\"a.rs\\\":2: check_suppressed@line") && stdout.contains(&since),
+        stdout.contains("\\\"a.rs\\\":2: check_suppressed@line")
+            && stdout.contains(&format!(
+                "changes still present in the working tree relative to commit {}, where this session began; ",
+                &base[..7]
+            )),
         "{stdout}"
     );
 
@@ -2961,7 +2964,7 @@ fn a_base_the_branch_left_is_still_judged_and_one_that_is_gone_is_unjudged() {
     let reason = blocked(&decision);
     assert!(
         reason.contains(&format!(
-            "changes since this session began (commit {}; this includes commits pulled or made by others in that time); the branch has moved and no longer contains that commit",
+            "changes measured from commit {}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since); the branch has moved and no longer contains that commit",
             &second[..7]
         )),
         "{reason}"
@@ -4763,7 +4766,7 @@ fn a_failure_blocks_once_in_a_session_also_over_later_turns() {
         assert!(!reason.contains(unfit), "{unfit}: {reason}");
     }
     assert!(
-        reason.contains("this includes commits pulled or made by others in that time")
+        reason.contains("and commits pulled or made by others since)")
             && reason.contains("what they name in work it did not make is for a person"),
         "{reason}"
     );
@@ -4791,8 +4794,9 @@ fn a_failure_blocks_once_in_a_session_also_over_later_turns() {
     std::fs::write(root.join("new.rs"), "#[allow(unused)]\nfn n() {}\n").unwrap();
     let advice = hook("post-tool", &[], &input("PostToolUse", &root, "s", false)).1;
     assert!(
-        advice.contains("new findings in the changes since this session began")
-            && !advice.contains("your changes"),
+        advice.contains(
+            "new findings in the changes still present in the working tree relative to commit "
+        ) && !advice.contains("your changes"),
         "{advice}"
     );
     blocked(&stop(false));
@@ -16895,8 +16899,9 @@ fn doctor_gate_says_stops_hold_when_the_policy_requires_verified_claims() {
         &input("SessionStart", &root, "s1", false),
     );
     assert!(
-        stdout.contains("- Stops will be judged. Some links are weak: policy_protects_itself: ")
-            && stdout.contains("claims_verified: stops here will hold, never pass: "),
+        stdout.contains(
+            "- The judge answered the readiness probe. Weak checks: policy_protects_itself: "
+        ) && stdout.contains("claims_verified: stops here will hold, never pass: "),
         "{stdout}"
     );
 }
@@ -16925,6 +16930,453 @@ fn a_hold_for_unverified_claims_is_said_at_every_stop_and_never_passes() {
             "{said}"
         );
     }
+}
+
+// Lane CLI of 0.11.3: messages that said something untrue (registers KI-391, KI-377, KI-362).
+// Its members stand together here.
+
+/// A stand-in judge that answers `check --help` and otherwise prints `bytes` blanks on its
+/// standard output and exits 0, written as [`write_program`] writes one.
+fn blank_judge(path: &Path, bytes: u64) {
+    write_program(
+        path,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nhead -c {bytes} /dev/zero | tr '\\000' ' '\nexit 0\n"
+        ),
+    );
+}
+
+/// Register KI-391: a judge stopped because its standard output passed the 4 MiB one run may
+/// write was said to have been stopped by time ("this run had 30.0 seconds, the most one run of
+/// the judge has") after about a second, and a judge that could not be started was said to have
+/// been stopped too, and so was a judge a signal ended (ruling 1 of lane CLI, row 5). Each says
+/// its own cause now; the unit is UNJUDGED and never blocks, and the ledger's class is
+/// `time.judge_stopped`, as before. The control: exactly 4 MiB is read (and is no verdict). A run
+/// stopped by its time keeps its words (`…the most one run of the judge has`, held by the members
+/// of the time a run had).
+#[test]
+fn a_judge_stopped_by_its_output_limit_or_never_started_says_its_cause() {
+    let scratch = Scratch::new("cli-judge-cause");
+    let root = repository(&scratch);
+    std::fs::write(root.join("a.rs"), "fn a() { let x = 1; }\nfn b() {}\n").unwrap();
+    let (at_limit, over, unstarted, killed) = (
+        scratch.join("judge-at-limit"),
+        scratch.join("judge-over"),
+        scratch.join("judge-unstarted"),
+        scratch.join("judge-killed"),
+    );
+    blank_judge(&at_limit, 4_194_304);
+    blank_judge(&over, 4_194_305);
+    write_program(&unstarted, "#!/nonexistent/interpreter\nexit 0\n");
+    write_program(
+        &killed,
+        "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nkill -KILL $$\n",
+    );
+    for (session, judge, opening, cause) in [
+        (
+            "at-limit",
+            &at_limit,
+            "the judge exited 0 (pass) but that is not a verdict: ",
+            "",
+        ),
+        (
+            "over",
+            &over,
+            "the judge was stopped before it gave a verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard output)",
+            "time.judge_stopped",
+        ),
+        (
+            "unstarted",
+            &unstarted,
+            "the judge could not be started (",
+            "time.judge_stopped",
+        ),
+        (
+            "killed",
+            &killed,
+            "the judge was ended by signal 9 before it gave a verdict",
+            "time.judge_stopped",
+        ),
+    ] {
+        let decision = stop_from(&root, session, judge);
+        let said = allowed(&decision);
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED.")
+                && said.contains(&format!("not judged: {opening}"))
+                && !said.contains("this run had"),
+            "{session}: {said}"
+        );
+        let stops = stops_of(&root, session);
+        assert_eq!(stops.len(), 1, "{session}: {stops:?}");
+        assert_eq!(stops[0]["outcome"], "unjudged", "{session}");
+        if !cause.is_empty() {
+            assert_eq!(stops[0]["class"], cause, "{session}");
+        }
+    }
+}
+
+/// `agent doctor --gate` in `root` with `home` and the extra environment `env`: its exit code,
+/// its document and its standard error.
+fn doctor_gate_in(root: &Path, home: &Path, env: &[(&str, &str)]) -> (i32, Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .current_dir(root)
+        .envs(ISOLATE)
+        .env("HOME", home)
+        .envs(env.iter().copied())
+        .args(["agent", "doctor", "--gate", "--json"])
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// Register KI-377: where the hooks' Git cannot run (here a `GIT_CONFIG_COUNT` with no key,
+/// which the hooks refuse) the link `policy` said "HEAD has no policy file" although HEAD holds
+/// it; it is not checked, as the other links that need the repository say. Where Git cannot read
+/// the commit's tree, or the commit itself, it says so; a repository with no commit yet keeps its
+/// words. The control: the same repository with Git able to run. The exit code is 7 in each (a
+/// link is not ready), as before.
+#[test]
+fn doctor_says_the_policy_was_not_checked_where_git_could_not_read_it() {
+    let scratch = Scratch::new("cli-doctor-policy");
+    let root = repository(&scratch);
+    let home = home();
+    let (code, doc, _) = doctor_gate_in(&root, &home, &[]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (7, "\"warden.toml\" at HEAD"),
+        "control"
+    );
+    let (code, doc, _) = doctor_gate_in(&root, &home, &[("GIT_CONFIG_COUNT", "1")]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (7, "not checked: it needs the repository"),
+        "count without key"
+    );
+    assert!(
+        detail(&doc, "repository")
+            .starts_with("GIT_CONFIG_COUNT=1 and GIT_CONFIG_KEY_0 is not set"),
+        "{doc:#}"
+    );
+    let tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+    let tree = tree.trim();
+    std::fs::remove_file(root.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+    let (code, doc, _) = doctor_gate_in(&root, &home, &[]);
+    let said = detail(&doc, "policy");
+    assert_eq!(code, 7, "tree object gone");
+    assert!(
+        said.starts_with(
+            "the policy file \"warden.toml\" at HEAD could not be read from Git: `git ls-tree` exited with status "
+        ),
+        "{said}"
+    );
+    // ruling 1 of lane CLI, row 9: HEAD's commit object gone is Git's refusal, not "no policy
+    // file"; a repository with no commit yet keeps today's words
+    let other = scratch.join("commit-gone");
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "--quiet"]);
+    std::fs::write(other.join("warden.toml"), "# the policy\n").unwrap();
+    git(&other, &["add", "--all"]);
+    git(&other, &["commit", "--quiet", "-m", "base"]);
+    let commit = git(&other, &["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    std::fs::remove_file(
+        other
+            .join(".git/objects")
+            .join(&commit[..2])
+            .join(&commit[2..]),
+    )
+    .unwrap();
+    let (code, doc, _) = doctor_gate_in(&other, &home, &[]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (
+            7,
+            "the policy file \"warden.toml\" at HEAD could not be read from Git: `HEAD` does not name a commit"
+        ),
+        "commit gone"
+    );
+    let unborn = scratch.join("unborn");
+    std::fs::create_dir(&unborn).unwrap();
+    git(&unborn, &["init", "--quiet"]);
+    let (code, doc, _) = doctor_gate_in(&unborn, &home, &[]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (7, "HEAD has no policy file \"warden.toml\""),
+        "no commit yet"
+    );
+}
+
+/// Register KI-362 (a client session of 0.11.2) and ruling 1 of lane CLI, row 1: under a policy
+/// whose only links not ready are the weak ones (`policy_protects_itself`, `claims_verified`) the
+/// start said "Stops will be judged" and `agent doctor --gate` "a stop here would not be judged, or
+/// the policy would not hold"; then (round 0 of this lane) "stops here will be judged", and the next
+/// stop could be UNJUDGED (Astra). Both say now, in Astra's words for each state, no more than the
+/// checks show: the judge answered the readiness probe; the advice hook alone is not registered and
+/// the stop's own links passed; which checks failed. The contradiction fixture: the doctor's line
+/// for weak links, then a stop the judge refuses (a stand-in told to refuse after the probe): the
+/// line is true beside the UNJUDGED stop. Exit 7 in each state, as before.
+#[test]
+fn doctor_and_the_start_say_no_more_than_the_readiness_checks_show() {
+    let (scratch, root, home, script, _log, exit_file) = gate_fixture("cli-doctor-weak");
+    let judge_arg = ["--judge", script.to_str().unwrap()];
+    let error = |stderr: &str| {
+        stderr
+            .lines()
+            .find(|line| line.starts_with("error: "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let start = |session: &str| {
+        hook(
+            "session-start",
+            &judge_arg,
+            &input("SessionStart", &root, session, false),
+        )
+        .1
+    };
+    // the advice hook alone not registered (the judge protects the policy: exit 8 on a rule)
+    std::fs::create_dir(root.join(".claude")).unwrap();
+    let mut settings: Value = serde_json::from_str(&stop_hook_settings(&script)).unwrap();
+    settings["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PostToolUse");
+    std::fs::write(
+        root.join(".claude/settings.local.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+    let (code, doc, stderr) = doctor_gate(&root, &home, &judge_arg);
+    assert_eq!(
+        (code, error(&stderr).as_str()),
+        (
+            7,
+            "error: the chain is not ready: PostToolUse advice is not registered. The stop readiness checks passed."
+        ),
+        "advice alone: {doc:#}"
+    );
+    let said = start("advice");
+    assert!(
+        said.contains(
+            "- PostToolUse advice is not registered. The stop readiness checks passed.\n"
+        ),
+        "start, advice alone: {said}"
+    );
+    // the weak links alone (a judge that holds for claims it cannot verify)
+    std::fs::write(
+        root.join(".claude/settings.local.json"),
+        stop_hook_settings(&script),
+    )
+    .unwrap();
+    let (again, _, _) = judge(&scratch, &unverified_hold());
+    assert_eq!(again, script);
+    std::fs::write(&exit_file, "8").unwrap();
+    let (code, doc, stderr) = doctor_gate(&root, &home, &judge_arg);
+    assert_eq!(
+        (code, error(&stderr).as_str()),
+        (
+            7,
+            "error: the chain is not ready: the judge answered the readiness probe. Weak checks: policy_protects_itself, claims_verified."
+        ),
+        "weak: {doc:#}"
+    );
+    let said = start("weak");
+    assert!(
+        said.contains(
+            "- The judge answered the readiness probe. Weak checks: policy_protects_itself: "
+        ) && !said.contains("will be judged"),
+        "start, weak: {said}"
+    );
+    // the contradiction fixture: that line, and then a stop the judge refuses: UNJUDGED
+    std::fs::write(&exit_file, "4").unwrap();
+    let decision = stop_from(&root, "weak", &script);
+    assert!(
+        allowed(&decision).starts_with("deep-diff-forge: UNJUDGED."),
+        "{decision}"
+    );
+    let stops = stops_of(&root, "weak");
+    assert_eq!(
+        stops.last().map(|stop| stop["class"].clone()),
+        Some(json!("chain.judge_refused")),
+        "{stops:?}"
+    );
+    // other links failed: they are named
+    std::fs::remove_file(root.join(".claude/settings.local.json")).unwrap();
+    std::fs::write(&exit_file, "8").unwrap();
+    let (code, _, stderr) = doctor_gate(&root, &home, &judge_arg);
+    assert_eq!(
+        (code, error(&stderr).as_str()),
+        (
+            7,
+            "error: the chain is not ready: Readiness checks failed: policy_protects_itself, claims_verified, hooks_registered, hook_timeout, start_hook_registered, advice_hook_registered. See each check's detail."
+        ),
+        "others"
+    );
+    let said = start("others");
+    assert!(
+        said.contains("- Readiness checks failed: policy_protects_itself: "),
+        "start, others: {said}"
+    );
+}
+
+/// Register KI-362: the MCP registration `agent setup` prints with no `--allow-repo` reads no
+/// repository, and only standard error said so; the printed form says it now, on the line
+/// before it, for both clients, and not when a repository is allowed.
+#[test]
+fn setup_says_beside_the_mcp_line_that_it_reads_no_repository() {
+    const SAID: &str = "# With no --allow-repo, review_change reads no repository (review_outline and review_hunks still work on a patch): print this again with --allow-repo PATH to name one.\n";
+    let scratch = Scratch::new("cli-setup-allow-repo");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .args(args)
+            .env("HOME", scratch.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let claude = run(&["agent", "setup", "--client", "claude", "--hooks"]);
+    assert!(
+        claude.starts_with(&format!(
+            "# Claude Code: register deep-diff-forge's MCP server for your user (run once):\n{SAID}claude mcp add "
+        )),
+        "{claude}"
+    );
+    let codex = run(&["agent", "setup", "--client", "codex"]);
+    assert!(
+        codex.starts_with(&format!(
+            "# Codex: add to ~/.codex/config.toml\n{SAID}[mcp_servers.deep-diff-forge]\n"
+        )),
+        "{codex}"
+    );
+    let dir = scratch.path().to_str().unwrap();
+    for client in ["claude", "codex"] {
+        let allowed = run(&["agent", "setup", "--client", client, "--allow-repo", dir]);
+        assert!(
+            !allowed.contains("--allow-repo PATH"),
+            "{client}: {allowed}"
+        );
+    }
+}
+
+/// Register KI-362 (a client session of 0.11.2): a file that was untracked before the session
+/// began was called new "in the changes since this session began" by the advice and the stop;
+/// both name the commit they measure from now, and (ruling 1 of lane CLI, row 2, Astra's words)
+/// promise nothing of what was uncommitted then: the stop's range "may include earlier
+/// uncommitted changes", and the advice speaks of "changes still present in the working tree".
+/// The words are true of a file made during the session too (the second file).
+#[test]
+fn a_file_untracked_before_the_session_is_not_said_to_be_new_since_it_began() {
+    let scratch = Scratch::new("cli-untracked-before");
+    let root = repository(&scratch);
+    let base = git(&root, &["rev-parse", "--short=7", "HEAD"]);
+    let base = base.trim();
+    let range = format!(
+        "changes measured from commit {base}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)"
+    );
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/app.env"),
+        format!("API_TOKEN={}\n", token()),
+    )
+    .unwrap();
+    let begun = start(&root, "s1");
+    assert!(
+        begun.contains(
+            "- After a tool call you may be told what is new in that working tree since the commit this session began from: "
+        ),
+        "start: {} bytes",
+        begun.len()
+    );
+    std::fs::write(root.join("made-now.rs"), "fn made() {}\n").unwrap();
+    let advice = advice_in(&root, "s1");
+    assert!(
+        advice.starts_with(&format!(
+            "deep-diff-forge: 1 new finding in the changes still present in the working tree relative to commit {base}, where this session began; a commit that was already in the repository "
+        )) && !advice.contains("since this session began"),
+        "advice: {} bytes",
+        advice.len()
+    );
+    let (script, _, exit_file) = judge(
+        &scratch,
+        &verdict("fail", "no-secrets", "secret_like", "config/app.env"),
+    );
+    std::fs::write(&exit_file, "7").unwrap();
+    let decision = stop_from(&root, "s1", &script);
+    let reason = blocked(&decision);
+    assert!(
+        reason.contains(&format!("({range}; ")) && !reason.contains("since this session began"),
+        "stop: {} bytes",
+        reason.len()
+    );
+}
+
+/// A credential-shaped value, built here from parts.
+fn token() -> String {
+    ["gh", "p_", "a1B2c3D4e5F6g7H8i9J0", "k1L2m3N4o5P6q7R8"].concat()
+}
+
+/// The advice the hook after a tool call gives in `session`, or "" when it says nothing.
+fn advice_in(root: &Path, session: &str) -> String {
+    let (code, stdout, _) = hook(
+        "post-tool",
+        &[],
+        &input("PostToolUse", root, session, false),
+    );
+    assert_eq!(code, 0, "post-tool: {} bytes", stdout.len());
+    let advice: Value = serde_json::from_str(&stdout).unwrap_or_default();
+    advice["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Ruling 1 of lane CLI, row 2, Astra's two fixtures: what was uncommitted when the session began
+/// is in no range once it is undone, and a change that is only staged is in no advice. (a) A
+/// tracked file edited before the start and restored after it: the advice and the stop are
+/// silent. (b) An edit staged before the start, with the working file restored: the advice is
+/// silent (the working tree equals the commit) and the stop judges what is staged.
+#[test]
+fn earlier_uncommitted_changes_are_measured_only_while_they_are_there() {
+    let scratch = Scratch::new("cli-earlier-uncommitted");
+    let root = repository(&scratch);
+    let (script, _, exit_file) = judge(
+        &scratch,
+        &verdict("fail", "no-secrets", "secret_like", "a.rs"),
+    );
+    std::fs::write(&exit_file, "7").unwrap();
+    let committed = std::fs::read_to_string(root.join("a.rs")).unwrap();
+    let edited = format!("{committed}const KEY: &str = \"{}\";\n", token());
+    // (a) edited before the start, restored after it
+    std::fs::write(root.join("a.rs"), &edited).unwrap();
+    start(&root, "undone");
+    std::fs::write(root.join("a.rs"), &committed).unwrap();
+    let advice = advice_in(&root, "undone");
+    assert_eq!(advice.len(), 0, "undone: advice");
+    let decision = stop_from(&root, "undone", &script);
+    assert!(decision.is_null(), "undone: the stop said something");
+    // (b) staged before the start, the working file restored: advice silent, the stop judges it
+    std::fs::write(root.join("a.rs"), &edited).unwrap();
+    git(&root, &["add", "a.rs"]);
+    std::fs::write(root.join("a.rs"), &committed).unwrap();
+    start(&root, "staged");
+    let advice = advice_in(&root, "staged");
+    assert_eq!(advice.len(), 0, "staged: advice");
+    let decision = stop_from(&root, "staged", &script);
+    assert_eq!(
+        decision["decision"], "block",
+        "staged: the stop did not block"
+    );
+    let reason = decision["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("Staged changes in ") && reason.contains("FAIL"),
+        "staged: stop of {} bytes",
+        reason.len()
+    );
 }
 
 /// The records of the project's ledger (F11), each line as JSON; none when it is not there.
