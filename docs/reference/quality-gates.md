@@ -195,12 +195,13 @@ per-round history. This section is a map, not a copy.
     any job slot and each gate container's before its command starts; Podman's own files are
     accepted only as that container's own under Podman's graph or run root, the controller's
     volumes only at their own device and source root, and a container in the controller's network
-    namespace, or with a declared OCI hook, is refused; `--no-hosts`, an empty default-mounts file
-    and, for the vendoring job, `--network=private` keep an operator's `base_hosts_file`,
-    `mounts.conf` and `netns = "host"` out (measured on Podman 6.2.1). A gate refused at its own
-    container (the configuration changed after the probe) says so in
-    `jobs/<job>/sandbox-refusal.txt`; its command never started. The record's `container` object
-    holds the judged state.
+    namespace, with a cgroup that does not name it, or with a declared OCI hook, is refused;
+    `--no-hosts`, an empty default-mounts file and, for the vendoring job, `--network=private`
+    keep an operator's `base_hosts_file`, `mounts.conf` and `netns = "host"` out (measured on
+    Podman 6.2.1). The judged container is started by its id. When a job's container fails that
+    check: "The probe passed. This job's container failed its own sandbox check before its command
+    started. Its slot is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt, correct the
+    setup and prepare a new run." The record's `container` object holds the judged state.
 
   Twelve planted-breach probes run in CI.
 - **Diff-scoped mutation.** cargo-mutants runs `--in-diff` against a scope built from the

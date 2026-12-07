@@ -141,47 +141,66 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   KI-307, KI-380, KI-381, KI-382). Every council container, the rootless probe and each gate
   container (the vendoring and exemption-oracle jobs included), is now created and initialised, and
   before anything of its image runs the controller reads its own mount table, cgroup and network
-  namespace (through `podman unshare`) and its OCI configuration, and judges them: the probe before
-  any job slot, each gate container after its slot exists and before its command starts. Podman's
-  own files (`/etc/passwd`, `/etc/group`, `/etc/hostname`, `/run/.containerenv`, and
-  `/etc/resolv.conf` in the vendoring container) are accepted only as this container's own file
-  under the graph root or the run root `podman info` reports, by device and source root, with the
-  id `podman create` printed; the controller's volumes only at exactly the device and source root
-  of the host path it passed. In 0.11.2 a configuration's `volumes` entry whose host path ended as
-  Podman's own did (`…/userdata/<name>`), or that named another container's own file, passed at all
-  six of Podman's file points and reached the gate container (measured on Podman 6.2.1:
-  `podmans_own_files_are_bound_to_this_container`); and a configuration changed after the probe
-  reached the gate unjudged (measured: `configuration_switch_probe` in the real-Podman suite).
-  The containers are also created with `--no-hosts` (KI-382: an operator's `base_hosts_file` was
-  copied into Podman's `/etc/hosts`, and Podman wrote the host's address there as
-  `host.containers.internal`), with Podman's global flag `--default-mounts-file=/dev/null` last on
-  every call (KI-381: a `mounts.conf` entry for `/run/secrets` copied host files into the gate,
-  past every mount rule; measured on Podman 6.2.1 with `--default-mounts-file`; the system's and the
-  user's `mounts.conf` by reading), and the vendoring container with `--network=private` (KI-380: an
-  operator's `netns = "host"` put it in the controller's network namespace with the host's sysfs,
-  debugfs and tracefs mounted; measured on Podman 6.2.1). A container in the controller's own
-  network namespace, or whose OCI configuration declares a hook, is refused.
+  namespace (through `podman unshare head` and `podman unshare readlink`, both found in absolute
+  `PATH` entries) and its OCI configuration, and judges them: the probe before any job slot, each
+  gate container after its slot exists and before its command starts; the judged container is then
+  started by the id it was judged under. Podman's own files (`/etc/passwd`, `/etc/group`,
+  `/etc/hostname`, `/run/.containerenv`, and `/etc/resolv.conf` in the vendoring container) are
+  accepted only as this container's own file under the graph root or the run root `podman info`
+  reports, by device and source root, with the id `podman create` printed; `/sys/fs/cgroup` only as
+  this container's own cgroup, whose path must name it (`libpod-<id>`); the controller's volumes
+  only at exactly the device and source root of the host path it passed; the network namespace
+  must read `net:[<inode>]` and differ from the controller's. On Podman 6.2.1, 0.11.2 already
+  refused the extra-point and host-instance controls. The measured gap concerned host sources at
+  six accepted file points, another container's hostname and passwd at two points, and a gate whose
+  configuration changed after the probe. The build refused these cases. The host-/run refusal now
+  names /run. (Measured on Podman 6.2.1 with the 0.11.2 binary, the lane's matrix; held by
+  `hostile_mount_probes` in the real-Podman suite and the unit member
+  `podmans_own_files_are_bound_to_this_container`.) The containers are also created with
+  `--no-hosts` (KI-382: an operator's `base_hosts_file` was copied into Podman's `/etc/hosts`, and
+  Podman wrote the host's address there as `host.containers.internal`), with Podman's global flag
+  `--default-mounts-file=/dev/null` last on every call (KI-381: a `mounts.conf` entry for
+  `/run/secrets` copied host files into the gate, past every mount rule; measured on Podman 6.2.1
+  with `--default-mounts-file`; the system's and the user's `mounts.conf` by reading), and the
+  vendoring container with `--network=private` (KI-380: an operator's `netns = "host"` put it in
+  the controller's network namespace with the host's sysfs, debugfs and tracefs mounted; measured
+  on Podman 6.2.1). A container whose `config.json` declares a hook is refused before it starts;
+  hooks of the create stages (`prestart`, `createRuntime`, `createContainer`) have already run at
+  `podman init` by then.
 - **Refuses or reports less than 0.11.2:**
+  - All ten pre-slot refusals in the 6.2.1 comparison matrix remain refused. A runtime setting that
+    the council now overrides can stop causing a setup failure. With a missing `base_hosts_file`,
+    the 0.11.2 probe failed; the new antipatterns gate passed using the image's hosts configuration.
   - A configuration's mount at one of Podman's own file points that is not this container's own file
     (a host file or directory, another container's file) is refused before any slot, by the point
     (`/etc/hostname (tmpfs, not this container's own file in Podman's storage)`). Remedy: remove the
     `volumes`/`mounts` entry from `containers.conf` (`CONTAINERS_CONF*`, the user's, the system's).
   - A mount at `/etc/hosts` or `/run/secrets` is refused wherever it comes from: Podman mounts
-    neither now. Remedy: remove the entry; a gate's code that needs a name resolved reads the image's
-    own `/etc/hosts`.
+    neither now. Remedy: remove the entry. The council no longer imports Podman's generated hosts
+    entries. For offline gates, provide required static names in the admitted image or configure
+    the command to use the intended address. Verify resolution inside that image. Localhost resolved
+    in the measured gate image.
   - `DDF_COUNCIL_PODMAN` holding `--default-mounts-file` is refused by name before any slot
     ("DDF_COUNCIL_PODMAN holds --default-mounts-file…: remove it"). Remedy: remove the flag; the
     council passes its own empty one, so no `mounts.conf` is read for a gate.
-  - A configuration that changes between the probe and a gate is refused at the gate's own container
-    ("this gate's own container differs from the probe's (the configuration changed after the
-    probe); its command never started"), its words in `jobs/<job>/sandbox-refusal.txt`; that job's
-    slot is spent and has no receipt, and the run cannot pass. Remedy: keep the configuration
-    unchanged while a gate command runs, and prepare a new run.
+  - A job's container that fails its own check after its slot exists is refused with: "The probe
+    passed. This job's container failed its own sandbox check before its command started. Its slot
+    is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt, correct the setup and prepare a
+    new run." The offending point or cause follows on the next line; the job has no receipt, and the
+    run cannot pass. When the container's removal is not proved, the refusal also says "gate
+    container was not provably removed: <its name>" and keeps the first cause.
   - A container whose OCI configuration declares a hook (`hooks_dir` of `containers.conf`, the OCI
     hooks directories) is refused, naming the hook kinds. Remedy: no hooks for the user that runs
     the council.
-  - A container in the controller's own network namespace is refused by name. Remedy: none needed
-    for `netns = "host"`, which the council's flags override; the refusal is a second line.
+  - A container in the controller's own network namespace, or whose namespace does not read
+    `net:[<inode>]`, is refused by name. Remedy: none needed for `netns = "host"`, which the
+    council's flags override; the refusal is a second line.
+  - A container whose cgroup path does not name it (`libpod-<id>`) is refused; an operator's
+    `cgroups = "disabled"` leaves a container in its caller's cgroup (measured on Podman 6.2.1) and
+    is refused so. Remedy: remove `cgroups = "disabled"`; the council's memory, CPU and process
+    bounds need the container's own cgroup.
+  - A `PATH` without `head` or `readlink` in an absolute entry refuses every gate, naming the
+    program. Remedy: an absolute `PATH` entry holding both.
   - A host `/run` volume: `podman init` fails, and the refusal now names `/run` from the container's
     OCI configuration (before: "the rootless probe container exited with status 127").
   - A Podman whose storage `podman info` cannot report (graph root, run root, driver), or whose
@@ -192,15 +211,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     not on a tmpfs) refuse every gate, as in 0.11.2 (measured on Podman 6.2.1). Remedy: the overlay
     driver and a run root on a tmpfs, Podman's rootless defaults.
 - **Reports differently:** each gate's `environment.json` gains `container` (its id, its judged
-  mounts, the `graph_root`, `run_root` and `storage_driver` the binding used, its
-  `network_namespace`, `hooks`, and for the vendoring job a `resolv_conf` note: Podman's own,
-  generated from the host's resolver configuration), `hosts_file` ("the image's own") and
-  `default_mounts_file` ("empty"); `network` is "private" for the vendoring job (was "default");
+  mounts, the `graph_root`, `run_root` and `storage_driver` the binding used, its measured
+  `network_namespace` beside the `controller_network_namespace`, the `hooks` read (a list), and for
+  the vendoring job a `resolv_conf` note: Podman's own, generated from the host's resolver
+  configuration), `hosts_file` ("the image's own") and `default_mounts_file` ("empty"); `network`
+  is "private" for the vendoring job (was "default"); in this local configuration
   `rootless.probe_mounts` lists 38 mounts on Podman 6.2.1 (was 40: no `/etc/hosts`, no
   `/run/secrets`) and 35 on Podman 5.7.0 on CI's Ubuntu (no `/proc/asound`,
-  `/sys/devices/virtual/powercap`, `/sys/fs/selinux` there). The council's containers are no longer created with `--rm`: the controller
-  removes each by name and proves it gone, as before; one left by a controller that was killed
-  stays until removed by name (`ddf-council-…`).
+  `/sys/devices/virtual/powercap`, `/sys/fs/selinux` there). Neither count is an admission
+  threshold: each entry is checked against the rules for that container's role; a refused probe
+  prevents all jobs of that invocation, and an extra disallowed point specific to one job refuses
+  that job at its own check. Read the job's `container.mounts` for accepted destination/type entries
+  and `rootless.probe_mounts` for the earlier probe. Accept previous records without `container`,
+  `hosts_file` or `default_mounts_file`. For vendoring, accept historical `default` and current
+  `private`; offline jobs retain `none`. A refused pre-start slot may have only a refusal marker
+  and no JSON record. The council's containers are no longer created with `--rm`: the controller
+  explicitly removes the named container. After an interrupted controller, inspect the run's named
+  container before removing that container. A controller killed before cleanup cannot perform that
+  proof; a started gate can remain until its conmon deadline plus 60 seconds, and an initialized
+  container can remain for operator cleanup.
 - **Stated, not judged:** what Podman writes into its own files; mount propagation after the
   check (a configuration's `devices` entry makes Podman's own device-node mounts slaves of the
   host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image
