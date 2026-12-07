@@ -390,16 +390,21 @@ fn runtime_output(args: &[&str]) -> Output {
 
 /// Wraps the real runtime: after the vendoring job's container has exited (its `start`), plant a
 /// symlink to a host directory (the fixture root, never the real home, in case it were relabelled)
-/// inside its output, as a hostile vendoring step could have. Its `/work` is read from its
-/// `create` and kept beside the wrapper.
+/// inside its output, as a hostile vendoring step could have. Its id (printed by `create`; the
+/// container is started by it) and its `/work` are kept beside the wrapper.
 const PLANT_VENDOR_SYMLINK: &str = r"import os,re,subprocess,sys
 args=sys.argv[1:]
-code=subprocess.run(args).returncode
 kept=sys.argv[0]+'.work'
-if 'create' in args and any(re.match(r'--name=.*-sandbox-vendor-',a) for a in args):
-    open(kept,'w').write(next(a.split('=',1)[1].split(':')[0] for a in args if a.startswith('--volume=') and a.endswith(':/work:Z')))
-if 'start' in args and '-sandbox-vendor-' in args[-1] and os.path.exists(kept):
-    work=open(kept).read()
+vendor='create' in args and any(re.match(r'--name=.*-sandbox-vendor-',a) for a in args)
+done=subprocess.run(args,stdout=subprocess.PIPE if vendor else None)
+code=done.returncode
+if vendor:
+    sys.stdout.buffer.write(done.stdout);sys.stdout.flush()
+if vendor and code==0:
+    work=next(a.split('=',1)[1].split(':')[0] for a in args if a.startswith('--volume=') and a.endswith(':/work:Z'))
+    open(kept,'w').write(done.stdout.decode().split()[-1]+' '+work)
+if 'start' in args and os.path.exists(kept) and args[-1]==open(kept).read().split(' ',1)[0]:
+    work=open(kept).read().split(' ',1)[1]
     os.makedirs(os.path.join(work,'vendor'),exist_ok=True)
     os.symlink(sys.argv[0].rsplit('/',1)[0],os.path.join(work,'vendor','escape'))
 sys.exit(code)
