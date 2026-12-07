@@ -488,6 +488,26 @@ enum Input<'a> {
     File(std::fs::File),
 }
 
+impl Input<'_> {
+    /// Git's standard input: nothing, or a file the caller wrote (a list of revisions), by its
+    /// name or by the descriptor the caller holds (read from its start).
+    fn stdio(self, command: &'static str) -> Result<Stdio, GitAcquireError> {
+        let failed = |e: std::io::Error| GitAcquireError::Spawn {
+            command,
+            detail: e.to_string(),
+        };
+        Ok(match self {
+            Self::Path(path) => Stdio::from(std::fs::File::open(path).map_err(failed)?),
+            Self::File(mut file) => {
+                use std::io::Seek as _;
+                file.rewind().map_err(failed)?;
+                Stdio::from(file)
+            }
+            Self::Null => Stdio::null(),
+        })
+    }
+}
+
 /// What an accepted Git run left behind.
 struct GitOutput {
     code: i32,
@@ -607,27 +627,7 @@ impl Runner<'_> {
         budget: usize,
         input: Input<'_>,
     ) -> Result<GitOutput, GitAcquireError> {
-        // Git's standard input: nothing, or a file the caller wrote (a list of revisions), by its
-        // name or by the descriptor the caller holds (read from its start).
-        let stdin = match input {
-            Input::Path(path) => {
-                Stdio::from(
-                    std::fs::File::open(path).map_err(|e| GitAcquireError::Spawn {
-                        command,
-                        detail: e.to_string(),
-                    })?,
-                )
-            }
-            Input::File(mut file) => {
-                use std::io::Seek as _;
-                file.rewind().map_err(|e| GitAcquireError::Spawn {
-                    command,
-                    detail: e.to_string(),
-                })?;
-                Stdio::from(file)
-            }
-            Input::Null => Stdio::null(),
-        };
+        let stdin = input.stdio(command)?;
         let mut cmd = self.command(args)?;
         cmd.stdin(stdin)
             .stdout(Stdio::piped())

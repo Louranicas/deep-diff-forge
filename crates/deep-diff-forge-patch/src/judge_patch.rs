@@ -2219,6 +2219,16 @@ fn gitlinks_whole(
     Ok(paths)
 }
 
+/// Whether a listing lists anything ([`SubmoduleLook::changed`]): nothing of it is kept.
+struct ListsAnything(bool);
+
+impl KeepRaw for ListsAnything {
+    fn raw(&mut self, _record: &[u8]) -> Result<(), ListingStop> {
+        self.0 = true;
+        Ok(())
+    }
+}
+
 /// What is left of [`dirty_submodules`]'s bounds.
 struct SubmoduleLook<'a> {
     options: &'a GitAcquireOptions,
@@ -2328,14 +2338,7 @@ impl SubmoduleLook<'_> {
         // (lane LIST of 0.11.3, KI-344: whether Git lists anything is all that is asked, so
         // nothing of the listing is kept: it was read whole under 64 MiB, and a submodule with a
         // larger status was not found out)
-        struct Any(bool);
-        impl KeepRaw for Any {
-            fn raw(&mut self, _record: &[u8]) -> Result<(), ListingStop> {
-                self.0 = true;
-                Ok(())
-            }
-        }
-        let Any(listed) = Runner {
+        let ListsAnything(listed) = Runner {
             options: self.options,
             cwd: dir.to_path_buf(),
             deadline: self.deadline,
@@ -2351,7 +2354,7 @@ impl SubmoduleLook<'_> {
                 OsStr::new("--ignore-submodules=dirty"),
                 OsStr::new("--untracked-files=normal"),
             ],
-            Any(false),
+            ListsAnything(false),
             INDEX_RECORD_MOST,
         )?
         .map_err(|why| listing_stopped("git status", "git status", why, "", self.options))?;
@@ -2845,6 +2848,10 @@ mod listing_stream_tests {
     /// 160755 in some cases), unmerged entries of stages 1 to 3, files present in the working
     /// tree or not, an ignore rule some present files fall under, in some cases a skip-worktree
     /// mark, and in some cases a nested repository (in the index or not).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one generator: each kind of entry made in its own step, in order"
+    )]
     fn generated(top: &Path, seed: u64, kinds: &mut Kinds) -> Vec<Entry> {
         let mut rng = Seeded(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         std::fs::create_dir_all(top).unwrap();
@@ -2968,6 +2975,10 @@ mod listing_stream_tests {
     /// The facts the stream readers give for the generated repository of `seed`, beside those
     /// of the whole reads, and the number of index entries; panics naming the seed and the fact
     /// that differs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one case: each fact read by the stream and by the reference, and compared, in order"
+    )]
     fn same_facts(dir: &Scratch, seed: u64, kinds: &mut Kinds) -> usize {
         let top = dir.join(format!("case-{seed}"));
         let entries = generated(&top, seed, kinds);
