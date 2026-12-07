@@ -389,8 +389,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Changed (lane CLI: messages and first-run steps that said something untrue)
 
-Nothing refuses more or less than 0.11.2, and no exit status changes; each entry below reports
-differently.
+These seven CLI changes preserve their integration base's decisions and exit statuses.
 
 - **Reports differently than 0.11.2: a judge stopped by its output limit, never started, or ended
   by a signal says so** (register KI-391). A judge whose standard output passed the 4 MiB one run
@@ -443,11 +442,12 @@ differently.
   They say "changes since commit 0123456, where this session began (this includes what was
   uncommitted when it began, and commits pulled or made by others in that time)" and "since the
   commit this session began from". What is measured is unchanged.
-- **Reports differently than 0.11.2: the council's size refusal at exactly its limit** (register
-  KI-385). A Podman answer of exactly 65,536 bytes is refused, as before, read whole: the read cannot
-  tell it from a longer one. It was said to be "larger than the controller reads (65536 bytes)"; the
-  refusal now says the answer "reached the controller's read limit (65536 bytes)", for an answer
-  over the limit too.
+- **Reports differently than the 0.11.3 integration base: the council's size refusal at exactly
+  its limit** (register KI-385; the check and its message came after 0.11.2, with lane
+  GATE-MOUNTS). Compared with the 0.11.3 integration base after GATE-MOUNTS, a mount-table answer
+  of exactly 65,536 bytes or more still refuses. The message now says it reached the controller's
+  read limit. It said the answer "is larger than the controller reads (65536 bytes)"; it says the
+  answer "reached the controller's read limit (65536 bytes)".
 - **Documents** (register KI-376). The first-run block of the agent hooks reference writes the
   hooks block with one command (`agent setup --client claude --hooks --json | jq '{hooks}'`), where
   step 3 had a person cut a JSON block out of mixed output, and has a step for the client's own
