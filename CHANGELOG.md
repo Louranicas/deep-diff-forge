@@ -134,6 +134,77 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     `.gitignore` that cannot be made, are refused with words (before: the replaced directory was
     used; the failed `.gitignore` was silent). Remedy: retry; make the scratch directory writable.
 
+### Security (lane GATE-MOUNTS: the review council judges each container's own mounts)
+
+- **No file or directory of the host that a gate's record does not name reaches a gate container
+  through an operator's Podman configuration; 0.11.3 repairs KI-307** (lane GATE-MOUNTS, register
+  KI-307, KI-380, KI-381, KI-382). Every council container, the rootless probe and each gate
+  container (the vendoring and exemption-oracle jobs included), is now created and initialised, and
+  before anything of its image runs the controller reads its own mount table, cgroup and network
+  namespace (through `podman unshare`) and its OCI configuration, and judges them: the probe before
+  any job slot, each gate container after its slot exists and before its command starts. Podman's
+  own files (`/etc/passwd`, `/etc/group`, `/etc/hostname`, `/run/.containerenv`, and
+  `/etc/resolv.conf` in the vendoring container) are accepted only as this container's own file
+  under the graph root or the run root `podman info` reports, by device and source root, with the
+  id `podman create` printed; the controller's volumes only at exactly the device and source root
+  of the host path it passed. In 0.11.2 a configuration's `volumes` entry whose host path ended as
+  Podman's own did (`…/userdata/<name>`), or that named another container's own file, passed at all
+  six of Podman's file points and reached the gate container (measured on Podman 6.2.1:
+  `podmans_own_files_are_bound_to_this_container`); and a configuration changed after the probe
+  reached the gate unjudged (measured: `configuration_switch_probe` in the real-Podman suite).
+  The containers are also created with `--no-hosts` (KI-382: an operator's `base_hosts_file` was
+  copied into Podman's `/etc/hosts`, and Podman wrote the host's address there as
+  `host.containers.internal`), with Podman's global flag `--default-mounts-file=/dev/null` last on
+  every call (KI-381: a `mounts.conf` entry for `/run/secrets` copied host files into the gate,
+  past every mount rule; measured on Podman 6.2.1 with `--default-mounts-file`; the system's and the
+  user's `mounts.conf` by reading), and the vendoring container with `--network=private` (KI-380: an
+  operator's `netns = "host"` put it in the controller's network namespace with the host's sysfs,
+  debugfs and tracefs mounted; measured on Podman 6.2.1). A container in the controller's own
+  network namespace, or whose OCI configuration declares a hook, is refused.
+- **Refuses or reports less than 0.11.2:**
+  - A configuration's mount at one of Podman's own file points that is not this container's own file
+    (a host file or directory, another container's file) is refused before any slot, by the point
+    (`/etc/hostname (tmpfs, not this container's own file in Podman's storage)`). Remedy: remove the
+    `volumes`/`mounts` entry from `containers.conf` (`CONTAINERS_CONF*`, the user's, the system's).
+  - A mount at `/etc/hosts` or `/run/secrets` is refused wherever it comes from: Podman mounts
+    neither now. Remedy: remove the entry; a gate's code that needs a name resolved reads the image's
+    own `/etc/hosts`.
+  - `DDF_COUNCIL_PODMAN` holding `--default-mounts-file` is refused by name before any slot
+    ("DDF_COUNCIL_PODMAN holds --default-mounts-file…: remove it"). Remedy: remove the flag; the
+    council passes its own empty one, so no `mounts.conf` is read for a gate.
+  - A configuration that changes between the probe and a gate is refused at the gate's own container
+    ("this gate's own container differs from the probe's (the configuration changed after the
+    probe); its command never started"), its words in `jobs/<job>/sandbox-refusal.txt`; that job's
+    slot is spent and has no receipt, and the run cannot pass. Remedy: keep the configuration
+    unchanged while a gate command runs, and prepare a new run.
+  - A container whose OCI configuration declares a hook (`hooks_dir` of `containers.conf`, the OCI
+    hooks directories) is refused, naming the hook kinds. Remedy: no hooks for the user that runs
+    the council.
+  - A container in the controller's own network namespace is refused by name. Remedy: none needed
+    for `netns = "host"`, which the council's flags override; the refusal is a second line.
+  - A host `/run` volume: `podman init` fails, and the refusal now names `/run` from the container's
+    OCI configuration (before: "the rootless probe container exited with status 127").
+  - A Podman whose storage `podman info` cannot report (graph root, run root, driver), or whose
+    roots do not exist on the controller, refuses every gate by name. Remedy: a local rootless
+    Podman whose storage the controller's account can see.
+  - Unchanged refusals of correct setups, now stated: the vfs storage driver (Podman's root is then
+    a bind of a host directory) and a run root that is not a tmpfs (Podman's own files there are
+    not on a tmpfs) refuse every gate, as in 0.11.2 (measured on Podman 6.2.1). Remedy: the overlay
+    driver and a run root on a tmpfs, Podman's rootless defaults.
+- **Reports differently:** each gate's `environment.json` gains `container` (its id, its judged
+  mounts, the `graph_root`, `run_root` and `storage_driver` the binding used, its
+  `network_namespace`, `hooks`, and for the vendoring job a `resolv_conf` note: Podman's own,
+  generated from the host's resolver configuration), `hosts_file` ("the image's own") and
+  `default_mounts_file` ("empty"); `network` is "private" for the vendoring job (was "default");
+  `rootless.probe_mounts` lists 38 mounts on Podman 6.2.1 (was 40: no `/etc/hosts`, no
+  `/run/secrets`). The council's containers are no longer created with `--rm`: the controller
+  removes each by name and proves it gone, as before; one left by a controller that was killed
+  stays until removed by name (`ddf-council-…`).
+- **Stated, not judged:** what Podman writes into its own files; mount propagation after the
+  check (a configuration's `devices` entry makes Podman's own device-node mounts slaves of the
+  host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image
+  stores (not measured).
+
 ## [0.11.2] - 2026-12-07
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,

@@ -553,23 +553,42 @@ the `environment` list of `environment.json`: Podman adds none of the host's
 the controller passes every variable, the image's declared ones included, with
 `--env`. The candidate source, the
 vendored dependencies and the Cargo home are mounted read-only; only the job's
-scratch directory is writable. The rootless probe and every gate are started
-from one argument builder. Except for the explicitly named Podman
-`/etc/resolv.conf` mount of the networked dependency-vendoring container, the
-no-network probe judges the Podman and configuration mounts shared with the
-gates; it does not inspect each gate's live mount table. Before any job slot
-the probe's `/proc/self/mountinfo` is judged by two rules: every mount is one
-Podman itself makes (by point, filesystem type and source root; the set is
-measured on Podman 6.2.1 on Fedora and Podman 5.7.0 on CI's Ubuntu, and on any
-other release a mount outside it refuses every gate), and no mount on a device
-of the controller's own mount table except at the nineteen points where Podman
-itself binds from the host. An entry at a point Podman does not mount, or a
-host instance of `/dev/shm`, `/tmp` or `/sys` where Podman mounts its own, is
-refused (measured: such an entry reached the gate container, and code there
-read a host file); an entry at one of Podman's own file points whose source
-path ends as Podman's own does is not (KI-307, open). The init program (`--init`)
-is the trusted runtime's configuration: recorded, not verified. The
-configuration can change in the seconds between the probe and the gate. The
+scratch directory is writable. The rootless probe and every gate container are
+created from one argument builder, which also passes `--no-hosts` (no Podman
+`/etc/hosts`) and the global flag `--default-mounts-file=/dev/null` last on every
+Podman call (no `mounts.conf` content in `/run/secrets`; an operator's own such
+flag in `DDF_COUNCIL_PODMAN` is refused by name); the networked
+dependency-vendoring container gets `--network=private`, which overrides an
+operator's `netns = "host"` (measured on Podman 6.2.1). Each container is
+created and initialised, and its own mount table, cgroup and network namespace
+are read through `podman unshare` and judged before anything of its image runs:
+the probe before any job slot, each gate container after its slot exists and
+before its command starts. A gate container refused there is a configuration
+that changed after the probe: its command never starts and the job says so. The
+rules: every mount is either one of the controller's own volumes at exactly the
+device and source root of the host path it passed, or one Podman itself makes
+(by point, filesystem type and source root; the set is measured on Podman 6.2.1
+on Fedora, and on any other release a mount outside it refuses every gate);
+Podman's own files (`/etc/passwd`, `/etc/group`, `/etc/hostname`,
+`/run/.containerenv`, and `/etc/resolv.conf` in the vendoring container) only
+as THIS container's own file under Podman's graph or run root (`podman info`),
+so a host file whose path ends as Podman's does, or another container's file, is
+refused (measured on Podman 6.2.1 at all six points of 0.11.2, KI-307); no other
+mount on a device of the controller's own mount table except the device nodes,
+the `/proc` masks and the init program; the container's network namespace is
+not the controller's; its OCI configuration declares no hook. An entry at a
+point Podman does not mount, or a host instance of `/dev/shm`, `/tmp`, `/sys` or
+`/run` where Podman mounts its own, is refused (measured: such an entry reached
+the gate container in 0.11.2, and code there read a host file). The init
+program (`--init`) is the trusted runtime's configuration: recorded, not
+verified. Not judged (stated): what Podman writes into its own files (the
+vendoring container's `/etc/resolv.conf` is generated from the host's resolver
+configuration), mount propagation after the check (a configuration's `devices`
+entry makes Podman's own device-node mounts slaves of the host's, measured on
+Podman 6.2.1), and anything an OCI hook would do (none may be declared). The
+vfs storage driver and a run root that is not a tmpfs are refused (measured on
+Podman 6.2.1: their files are on a disk where 0.11.2 measured a tmpfs); use the
+overlay driver and a run root on a tmpfs. The
 controller removes the container by name and proves it gone before reading
 anything it wrote.
 
