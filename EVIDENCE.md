@@ -2210,6 +2210,40 @@ with a build of forge-warden's released 0.2.1 (the `0.2.1-build` of `scripts/con
 gave a v0 starter policy, `agent doctor --gate` exit 0, a commit passed and a credential blocked
 (measured by the tree review's Claude reader on 2026-12-07, `rel0112-review/claude-tree-3.md`).
 
-**Not measured for 0.11.2:** an independent rescore; the fuzz campaign at the release tip; a real
-client session of Claude Code or Codex on the release candidate; a release build by the owner's
-tool (the lane froze a build of its tip for the tree review).
+**Measured on the release tree after the lane** (the merge `2c002adf` on `integrate/0.11.2`, whose
+tree is the lane's `09b45b98`; by the orchestrator on 2026-12-07; the commit that adds this
+paragraph changes documents only):
+
+- **Gate and CI.** `scripts/ci_local.sh` on `2c002adf`, run alone: 37 steps, 0 failed. CI on that
+  exact tree (run 47707160342): Linux arm64 tests, macOS tests, macOS launchd agent, deploy
+  gate-feature, review controller mutation and fuzz evidence, bench, declared Rust 1.88
+  compatibility, supply chain audit and secret scan, all green; the diff-mutation shards were
+  cancelled and did not run at this tip.
+- **Release build, dry run.** `scripts/release_local.sh build` on `2c002adf`: two builds from two
+  exports, one SHA-256 (`8cea4ffb…`); the receipt names that gate run (37 steps, 0 failed, no
+  uncommitted changes) and the manifest's `binary_sha256` is the digest of the binary in the
+  archive; its `scorer_sha256` is `563482a6…`, the value the release notes state; `sha256sum -c
+  SHA256SUMS`: five files OK. Receipt and manifest were read field by field. This is not the
+  owner's release run: that run builds again from the release commit.
+- **Fuzzing.** `scripts/campaign_local.sh 300` on `2c002adf`, in a clean clone: 21 targets, 300 s
+  each from the committed seeds, all clean (22:26Z on 2026-12-06 to 00:12Z on 2026-12-07,
+  toolchain nightly-2026-10-25; the receipt names the commit, the toolchain and one line per
+  target; no file under `fuzz/artifacts`).
+- **A real client session.** Claude Code 2.1.333, headless (`claude -p`), in a new repository,
+  with project-level settings only and the product's state in a private directory. The client
+  started the three hooks from the block `agent setup --client claude --hooks` printed (it names
+  the lane's frozen binary, SHA-256 `408374c1…`), and forge-warden 0.2.2 judged the stops, as the
+  ledger records: a commit, `pass`; an uncommitted credential-shaped line, `fail` (the client was
+  blocked once, repaired nothing and told its user why), then `fail_stands`; an uncommitted edit,
+  `hold` (`claims_unverified`). In a third session the client loaded the MCP server from a
+  `--mcp-config` file, saw nine tools and called `review_change`; a raw stdio session gave the
+  same nine names and the same `input_sha256`. Not exercised: the interactive client, a user's
+  own global hooks beside the product's, a session resumed or compacted, Codex. What that session
+  found is in documents and product words, none in a verdict: the first-run block's step 2 hashed
+  whichever `deep-diff-forge` stood first on `PATH` (one sentence added to that step in this
+  commit); its step 3 is a hand extraction of a JSON block from mixed output, `agent doctor
+  --gate`'s good state under the starter policy ends with a line that begins "error:", and the
+  MCP line `agent setup --hooks` prints has no `--allow-repo` (open: register KI-376 and KI-362).
+
+**Not measured for 0.11.2:** an independent rescore; a release build by the owner's tool; the
+diff-mutation shards at the release tip; a client session of Codex.

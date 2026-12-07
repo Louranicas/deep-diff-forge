@@ -51,7 +51,9 @@ forge-warden was not part of the walk):
    `printf '\n[producer]\nsha256 = ["%s"]\n' "$(sha256sum "$(command -v deep-diff-forge)" | cut -d' ' -f1)" >> warden.toml`,
    then `forge-warden lint warden.toml`. Without the table the judge refuses every ranking ("the
    policy has no [producer] sha256 allowlist"), and `agent doctor --gate` fails `chain` and the two
-   links after it.
+   links after it. The policy must admit the executable that `agent setup` names in the hook
+   commands (step 3): if you run a copy that is not the first `deep-diff-forge` on `PATH`, hash
+   that copy instead, or the judge refuses its rankings.
 3. `deep-diff-forge agent setup --client claude --hooks` (it names the judge it found by its
    absolute path), and merge the printed `hooks` block into `.claude/settings.json`.
 4. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
