@@ -1115,23 +1115,113 @@ pub fn starts_rust_name(c: char) -> bool {
     rust::id_start(c)
 }
 
-/// Whether the characters that end just before byte `at` of `text` end a Rust name that a
-/// character able to start one began (KI-368, lane UNI round 2): the walk goes back over the
-/// characters that go on a name but cannot start one (combining marks, joiners, digits,
-/// connectors: U+0301, U+200D, U+0660, U+203F, U+00B7) to a character that can start a name
-/// (then they are one identifier) or to one that is no part of a name, or the start of the text
-/// (then they begin no name: the compiler refuses such a character there, and a generator that
-/// takes it away leaves the token standing alone). It never goes back past byte `settled`, the
-/// end of an earlier match of the same token on the line: the character before it ends that
-/// token, and a token that ends with a name character ends with a name an ASCII letter or `_`
-/// began (a test holds it for the Rust rules' tokens). So the walks of one line read each of
-/// its characters at most once.
-fn rust_name_before(text: &str, at: usize, settled: usize) -> bool {
+/// Which characters make a name for the line matchers of a language (KI-368 for Rust, KI-379
+/// for the others). A token that begins with a name character is none after a character past
+/// ASCII that goes on a name a character able to start one began, and one that ends with a name
+/// character is none before a character past ASCII that goes on a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names {
+    /// Rust, Python, JavaScript and TypeScript: a name starts with `_`, an ASCII letter or a
+    /// character of `XID_Start`, and goes on with an ASCII letter, digit or `_` or a character of
+    /// `XID_Continue`, by the crate's own table (Unicode 18.0.0). This is Rust's rule (the
+    /// Reference, "Identifiers") and Python's (the Language Reference 2.3, "Identifiers and
+    /// keywords", PEP 3131). For JavaScript (ECMA-262 12.7, "Names and Keywords": `ID_Start`,
+    /// `ID_Continue`, `$`, `_`, ZWNJ, ZWJ) it is a reading that joins less: by the Unicode
+    /// Character Database 18.0.0, `XID_Start` and `XID_Continue` lie inside `ID_Start` and
+    /// `ID_Continue`, and ZWNJ and ZWJ are in `XID_Continue`; the characters of `ID_Continue`
+    /// outside `XID_Continue` (U+037A, U+309B, U+309C, U+FC5E to U+FC63, U+FDFA, U+FDFB and the
+    /// Arabic presentation forms U+FE70 to U+FE7E) end a token here, so a false item beside one
+    /// stays and no true one is hidden. JavaScript's white space past ASCII (U+FEFF, U+00A0,
+    /// U+2003 and the rest of Zs) is outside `XID_Continue` and ends a token, as in JavaScript.
+    Xid,
+    /// Go, by its specification ("Identifiers", "Letters and digits"; no Go compiler was run):
+    /// a name is letters (the general categories Lu, Ll, Lt, Lm, Lo, and `_`) and decimal
+    /// digits. Past ASCII only letters are read, as `XID_Start` less [`GO_NOT_LETTERS`] (Nl and
+    /// four characters of `Other_ID_Start`, which Go refuses in a name); a letter starts a Go
+    /// name, so nothing is walked back over. A digit past ASCII (Nd) and the 22 letters outside
+    /// `XID_Start` (U+037A, U+0E33, U+0EB3, U+2E2F and the Arabic presentation forms) end a token
+    /// here: a false item beside one stays, and no true one is hidden. A mark, a joiner, a
+    /// connector or a letter number (U+0301, U+200D, U+203F, U+2160), which Go refuses in a name,
+    /// ends a token: a generator that takes it away leaves the token.
+    GoLetters,
+}
+
+impl Names {
+    /// Whether a name of these rules can start with `c`.
+    #[must_use]
+    pub fn starts(self, c: char) -> bool {
+        match self {
+            Self::Xid => rust::id_start(c),
+            Self::GoLetters => go_letter(c),
+        }
+    }
+
+    /// Whether a name of these rules goes on with `c`.
+    #[must_use]
+    pub fn continues(self, c: char) -> bool {
+        match self {
+            Self::Xid => rust::id_continue(c),
+            Self::GoLetters => go_letter(c) || c.is_ascii_digit(),
+        }
+    }
+}
+
+/// Whether `c` is a letter to Go's specification as the line matchers read it: `_`, an ASCII
+/// letter, or past ASCII a character of `XID_Start` (the crate's table) that is not in
+/// [`GO_NOT_LETTERS`].
+#[must_use]
+pub fn go_letter(c: char) -> bool {
+    c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && rust::id_start(c) && !go_not_letter(c))
+}
+
+/// Whether `c` is in [`GO_NOT_LETTERS`].
+fn go_not_letter(c: char) -> bool {
+    let c = u32::from(c);
+    GO_NOT_LETTERS
+        .binary_search_by(|&(first, last)| {
+            if last < c {
+                std::cmp::Ordering::Less
+            } else if first > c {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// The characters of `XID_Start` that are no letter to Go (KI-379): the general category Nl and
+/// U+1885, U+1886, U+2118, U+212E. Printed by `scripts/go_letters_table.py` from the Unicode
+/// Character Database, never typed by hand; a test holds it to the general categories.
+#[rustfmt::skip]
+pub const GO_NOT_LETTERS: &[(u32, u32)] = &[
+    // DerivedCoreProperties-18.0.0.txt: XID_Start less the general categories Lu, Ll, Lt, Lm, Lo
+    // (566 code points: Nl and U+1885, U+1886, U+2118, U+212E).
+    (0x16EE, 0x16F0), (0x1885, 0x1886), (0x2118, 0x2118), (0x212E, 0x212E),
+    (0x2160, 0x2182), (0x2185, 0x2188), (0x3007, 0x3007), (0x3021, 0x3029),
+    (0x3038, 0x303A), (0xA6E6, 0xA6EF), (0x10140, 0x10174), (0x10341, 0x10341),
+    (0x1034A, 0x1034A), (0x103D1, 0x103D5), (0x12400, 0x1246F), (0x12475, 0x1247F),
+    (0x12550, 0x12686), (0x16FF4, 0x16FF6),
+];
+
+/// Whether the characters that end just before byte `at` of `text` end a name that a character
+/// able to start one began, by `names` (KI-368, lane UNI round 2; KI-379): the walk goes back
+/// over the characters that go on a name but cannot start one (combining marks, joiners,
+/// digits, connectors: U+0301, U+200D, U+0660, U+203F, U+00B7) to a character that can start a
+/// name (then they are one identifier) or to one that is no part of a name, or the start of the
+/// text (then they begin no name: the compiler or interpreter refuses such a character there,
+/// and a generator that takes it away leaves the token standing alone). It never goes back past
+/// byte `settled`, the end of an earlier match of the same token on the line: the character
+/// before it ends that token, and a token that ends with a name character ends with a name an
+/// ASCII letter or `_` began (a test holds it for the rules' tokens). So the walks of one line
+/// read each of its characters at most once.
+#[must_use]
+pub fn name_before(text: &str, at: usize, settled: usize, names: Names) -> bool {
     for c in text.get(settled..at).unwrap_or_default().chars().rev() {
-        if starts_rust_name(c) {
+        if names.starts(c) {
             return true;
         }
-        if !continues_rust_name(c) {
+        if !names.continues(c) {
             return false;
         }
     }
@@ -1139,44 +1229,72 @@ fn rust_name_before(text: &str, at: usize, settled: usize) -> bool {
         && text
             .get(..settled)
             .and_then(|before| before.chars().next_back())
-            .is_some_and(continues_rust_name)
+            .is_some_and(|c| names.continues(c))
 }
 
 /// Whether the character that starts at byte `at` of `text` goes on a Rust name
 /// ([`continues_rust_name`]). At most four bytes are read.
 #[must_use]
 pub fn rust_name_at(text: &str, at: usize) -> bool {
-    text.get(at..)
-        .and_then(|after| after.chars().next())
-        .is_some_and(continues_rust_name)
+    name_at(text, at, Names::Xid)
 }
 
-/// [`has_token`] as the Rust rules read it (KI-368): a Rust name that goes on past ASCII is one
-/// name, so a token that begins with a name character is none after a character past ASCII
-/// that goes on a name begun by a character that can start one (`éunsafe`, `e\u{301}unsafe`;
-/// `rust_name_before`), and one that ends with a name character is none before a character
-/// that goes on a name (`unsafeé`, `unsafe\u{301}`: one name to the compiler). A character that
-/// goes on a name but begins none (`x; \u{301}unsafe`) leaves the token standing. A token that
-/// begins with punctuation (`#[allow(`) keeps the ASCII test before it. A non-ASCII character
-/// outside `XID_Continue` remains a boundary for this name check. The existing ASCII boundary
-/// rules are unchanged. A line costs what it is long: each match reads at most four bytes after
-/// it, and the walks back before the matches read each character of the line at most once.
+/// Whether the character that starts at byte `at` of `text` goes on a name by `names`. At most
+/// four bytes are read.
 #[must_use]
-pub fn has_rust_token(text: &str, token: &str) -> bool {
+pub fn name_at(text: &str, at: usize, names: Names) -> bool {
+    text.get(at..)
+        .and_then(|after| after.chars().next())
+        .is_some_and(|c| names.continues(c))
+}
+
+/// Each byte at which `token` starts in `text` with nothing before it that makes it part of
+/// something else: no [`is_boundary_blocker`] byte, and with `names`, when the token begins with
+/// a name character, no character past ASCII that goes on a name a character able to start one
+/// began (`éunsafe`, `e\u{301}unsafe`; `x; \u{301}unsafe` keeps its token). The walks back stop at
+/// the end of the token's previous match, so a line costs what it is long. What comes after
+/// the token is the caller's to test.
+pub fn name_token_starts<'t>(
+    text: &'t str,
+    token: &'t str,
+    names: Option<Names>,
+) -> impl Iterator<Item = usize> + 't {
     let bytes = text.as_bytes();
-    let starts_in_name = token.chars().next().is_some_and(continues_rust_name);
-    let ends_in_ident = token.as_bytes().last().copied().is_some_and(is_ident);
+    let starts_in_name =
+        names.filter(|names| token.chars().next().is_some_and(|c| names.continues(c)));
     let mut settled = 0;
-    text.match_indices(token).any(|(start, _)| {
+    text.match_indices(token).filter_map(move |(start, _)| {
         let before_ok = start == 0
             || (!is_boundary_blocker(bytes[start - 1])
-                && (!starts_in_name
-                    || bytes[start - 1].is_ascii()
-                    || !rust_name_before(text, start, settled)));
+                && starts_in_name.is_none_or(|names| {
+                    bytes[start - 1].is_ascii() || !name_before(text, start, settled, names)
+                }));
         settled = start + token.len();
-        let after_ok = !ends_in_ident || !rust_name_at(text, settled);
-        before_ok && after_ok
+        before_ok.then_some(start)
     })
+}
+
+/// [`has_token`] as the rules of a language read it (KI-368 for Rust, KI-379 for Python,
+/// JavaScript, TypeScript and Go): a name that goes on past ASCII is one name, so a token that
+/// begins with a name character is none after a character past ASCII that goes on a name begun
+/// by a character that can start one ([`name_token_starts`]), and one that ends with a name
+/// character is none before a character that goes on a name (`unsafeé`, `unsafe\u{301}`: one
+/// name to the compiler). A token that begins with punctuation (`#[allow(`) keeps the ASCII
+/// test before it. A non-ASCII character outside the name rule remains a boundary for this
+/// name check. The existing ASCII boundary rules are unchanged. A line costs what it is long:
+/// each match reads at most four bytes after it, and the walks back before the matches read
+/// each character of the line at most once.
+#[must_use]
+pub fn has_name_token(text: &str, token: &str, names: Names) -> bool {
+    let ends_in_ident = token.as_bytes().last().copied().is_some_and(is_ident);
+    name_token_starts(text, token, Some(names))
+        .any(|start| !ends_in_ident || !name_at(text, start + token.len(), names))
+}
+
+/// [`has_name_token`] by Rust's rule ([`Names::Xid`], KI-368).
+#[must_use]
+pub fn has_rust_token(text: &str, token: &str) -> bool {
+    has_name_token(text, token, Names::Xid)
 }
 
 /// A YAML line's code view as YAML reads a key and its value: a quoted scalar is its content
@@ -3641,6 +3759,140 @@ mod tests {
         assert!(
             has_rust_token("a\u{e9}unsafe unsafe {", "unsafe"),
             "KI-368: the keyword after a joined name"
+        );
+    }
+
+    /// KI-379: the name rules of the other languages. Python's, JavaScript's and TypeScript's
+    /// tokens are read by Rust's rule ([`Names::Xid`]); Go's by its letters
+    /// ([`Names::GoLetters`]: by its specification; no Go compiler was run), which join only a
+    /// letter past ASCII, never a mark, a joiner, a connector, a middle dot, a letter number or a
+    /// digit past ASCII.
+    #[test]
+    fn go_names_are_letters_and_python_and_js_names_follow_rust() {
+        for joined in ['\u{e9}', '\u{3bb}', '\u{43f}', '\u{5909}', '\u{30ad}'] {
+            assert!(go_letter(joined), "KI-379: {joined:?} is a Go letter");
+            assert!(
+                !has_name_token(
+                    &format!("a{joined}exec.Command(y)"),
+                    "exec.Command(",
+                    Names::GoLetters
+                ),
+                "KI-379: {joined:?} before a Go token goes on its name"
+            );
+            assert!(
+                !has_name_token(&format!("_ = err{joined}"), "_ = err", Names::GoLetters),
+                "KI-379: {joined:?} after a Go token goes on its name"
+            );
+            assert!(
+                !has_name_token(&format!("x = a{joined}eval(y)"), "eval(", Names::Xid),
+                "KI-379: {joined:?} before a Python token goes on its name"
+            );
+        }
+        for ends in [
+            '\u{301}', '\u{203f}', '\u{200d}', '\u{b7}', '\u{2160}', '\u{660}', '\u{2e2f}',
+            '\u{37a}', '\u{2003}', '\u{feff}',
+        ] {
+            assert!(!go_letter(ends), "KI-379: {ends:?} is no Go letter here");
+            assert!(
+                has_name_token(
+                    &format!("a{ends}exec.Command(y)"),
+                    "exec.Command(",
+                    Names::GoLetters
+                ),
+                "KI-379: {ends:?} ends the name before a Go token"
+            );
+            assert!(
+                has_name_token(&format!("_ = err{ends}"), "_ = err", Names::GoLetters),
+                "KI-379: {ends:?} ends a Go token"
+            );
+        }
+        // JavaScript's white space past ASCII ends a name; a run of continuing characters with
+        // no start before it begins none.
+        for (text, found) in [
+            ("x = \u{feff}eval(y);", true),
+            ("x =\u{a0}eval(y);", true),
+            ("x = \u{2003}eval(y);", true),
+            ("x = \u{301}eval(y);", true),
+            ("x = a\u{301}eval(y);", false),
+            ("x = a\u{37a}eval(y);", true),
+        ] {
+            assert_eq!(
+                has_name_token(text, "eval(", Names::Xid),
+                found,
+                "KI-379: the JavaScript reading of {text:?}"
+            );
+        }
+        // The ASCII rules are the ASCII ones for every name rule.
+        for text in [
+            "x = eval(y)",
+            "x = aeval(y)",
+            "x = a.eval(y)",
+            "x = $eval(y)",
+            "x = _eval(y)",
+        ] {
+            for names in [Names::Xid, Names::GoLetters] {
+                assert_eq!(
+                    has_name_token(text, "eval(", names),
+                    has_token(text, "eval("),
+                    "KI-379: the ASCII reading of {text:?} ({names:?})"
+                );
+            }
+        }
+    }
+
+    /// [`GO_NOT_LETTERS`] is what `scripts/go_letters_table.py` printed from the Unicode Character
+    /// Database 18.0.0 (566 code points), held to the general categories here by the standard
+    /// library's own tables (Unicode `char::UNICODE_VERSION`): no character of `XID_Start` that
+    /// the standard library counts as a number (general category Nl, the numbers that start a
+    /// name) is read as a Go letter, and every character the table takes out is such a number,
+    /// one of the four characters of `Other_ID_Start` outside the letters (U+1885, U+1886, U+2118,
+    /// U+212E), or one the standard library does not know as a letter (a character newer than
+    /// its tables). Its ranges ascend, do not meet, and lie inside `XID_Start`.
+    #[test]
+    fn go_not_letters_are_the_starts_go_reads_as_no_letter() {
+        const FOUR: [char; 4] = ['\u{1885}', '\u{1886}', '\u{2118}', '\u{212e}'];
+        assert!(
+            GO_NOT_LETTERS.windows(2).all(|pair| pair[0].1 < pair[1].0)
+                && GO_NOT_LETTERS
+                    .iter()
+                    .all(|(first, last)| *first > 0x7F && first <= last),
+            "KI-379: the ranges ascend and do not meet"
+        );
+        let mut excluded = 0;
+        for c in (0x80..=0x0010_FFFF_u32).filter_map(char::from_u32) {
+            let start = rust::id_start(c);
+            let out = go_not_letter(c);
+            assert!(
+                !out || start,
+                "KI-379: U+{:04X} is taken out but is no start",
+                u32::from(c)
+            );
+            if !start {
+                continue;
+            }
+            if out {
+                excluded += 1;
+                assert!(
+                    c.is_numeric() || !c.is_alphabetic() || FOUR.contains(&c),
+                    "KI-379: U+{:04X}, a letter by the standard library's tables (Unicode {:?}), \
+                     is taken out",
+                    u32::from(c),
+                    char::UNICODE_VERSION
+                );
+            } else {
+                assert!(
+                    !c.is_numeric(),
+                    "KI-379: U+{:04X}, a number by the standard library's tables (Unicode {:?}), \
+                     is read as a Go letter",
+                    u32::from(c),
+                    char::UNICODE_VERSION
+                );
+            }
+        }
+        assert_eq!(excluded, 566, "KI-379: the table's count");
+        assert!(
+            FOUR.iter().all(|c| go_not_letter(*c)),
+            "KI-379: the four of Other_ID_Start"
         );
     }
 

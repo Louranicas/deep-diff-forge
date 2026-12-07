@@ -31,9 +31,10 @@
 //! no answer is lower than that release's.
 
 use crate::lexical::{
-    Carried, Language, Readings, RustStart, ScanState, carried_view, code_view, has_rust_token,
-    has_token, is_boundary_blocker, is_ident, rust_legacy_views, rust_name_at, rust_shebang,
-    rust_side, rust_white, scalar_reading, toml_strings,
+    Carried, Language, Names, Readings, RustStart, ScanState, carried_view, code_view,
+    has_name_token, has_token, is_boundary_blocker, is_ident, name_at, name_before,
+    name_token_starts, rust_legacy_views, rust_name_at, rust_shebang, rust_side, rust_white,
+    scalar_reading, toml_strings,
 };
 use crate::rust_tokens;
 use deep_diff_forge_core::{FileStatus, HunkId, PatchHunk, PatchLine, PatchLineKind, ReviewFile};
@@ -2166,23 +2167,42 @@ fn floor_view(rule: &Rule) -> View {
 /// identifier that only begins `r#unsafe` (`r#unsafeunsafe`, `r#unsafeé`) is not that name
 /// (KI-360).
 ///
-/// The third listed floor exception (KI-368): a token that a Rust identifier continues past
+/// The third listed floor exception (KI-368, KI-379): a token that an identifier continues past
 /// ASCII is part of that identifier. A rule of a Rust file, in every reading (those of 0.8.3
-/// and 0.8.4 too), reads its tokens with [`has_rust_token`]: after a character past ASCII that
-/// goes on a name (`XID_Continue`, [`crate::lexical::continues_rust_name`]) a token that
-/// begins with a name character is none (`éunsafe`), and so is one that ends with a name
-/// character before such a character (`unsafeé`); before a token, only where a character able
-/// to start a name began the name (`x; \u{301}unsafe` keeps its token). A non-ASCII character
-/// outside `XID_Continue` remains a boundary for this name check. The existing ASCII boundary
-/// rules are unchanged. Every release from 0.8.3 to 0.11.2 reported such a token where that
-/// release had the matching rule (0.8.3's Rust rules have no swallowed-error match).
+/// and 0.8.4 too), reads its tokens by Rust's name rule ([`Names::Xid`]); a rule of a Python,
+/// JavaScript or TypeScript file that reads code, by the same rule, and one of a Go file that
+/// reads code, by Go's letters ([`Names::GoLetters`]) ([`names_of`]): after a character past
+/// ASCII that goes on a name a token that begins with a name character is none (`éunsafe`,
+/// `éeval(`), and so is one that ends with a name character before such a character
+/// (`unsafeé`, `http.clienté`); before a token, only where a character able to start a name
+/// began the name (`x; \u{301}unsafe` keeps its token). A non-ASCII character outside the name
+/// rule remains a boundary for this name check. The existing ASCII boundary rules are
+/// unchanged. Every release from 0.8.3 to 0.11.2 reported such a token where that release had
+/// the matching rule (0.8.3's Rust rules have no swallowed-error match).
 fn tokens_hit(rule: &Rule, text: &str, tokens: &[&str]) -> bool {
     let unraw = (rule.signal == S::UnsafeAdded)
         .then(|| without_raw_prefixes(text))
         .flatten();
     let text = unraw.as_deref().unwrap_or(text);
-    let rust = rule.scope == Scope::Languages(RUST);
-    tokens.iter().any(|t| token_in(text, t, rust))
+    let names = names_of(rule);
+    tokens.iter().any(|t| token_in(text, t, names))
+}
+
+/// Which name rule a rule's tokens are read by (KI-368, KI-379): every rule of a Rust file by
+/// Rust's; a rule of a Python, JavaScript or TypeScript file that reads code by the same
+/// ([`Names::Xid`]); one of a Go file that reads code by Go's letters ([`Names::GoLetters`]).
+/// A rule that reads the raw line of those three (a comment's directive: `# noqa`,
+/// `eslint-disable`, `//nolint`) and every other rule keep the ASCII test.
+fn names_of(rule: &Rule) -> Option<Names> {
+    let Scope::Languages(languages) = rule.scope else {
+        return None;
+    };
+    match languages {
+        [Language::Rust] => Some(Names::Xid),
+        [Language::Python | Language::JavaScript] if rule.view == View::Code => Some(Names::Xid),
+        [Language::Go] if rule.view == View::Code => Some(Names::GoLetters),
+        _ => None,
+    }
 }
 
 /// What release 0.8.3 found in `hunk` of a Rust file, `legacy` being the rules of that release
@@ -2890,7 +2910,11 @@ fn view_matches(
 /// `_`, or a character past ASCII that is not white space. The compiler has five white space
 /// characters past ASCII (U+200E and its kin, [`rust_white`]), and after one of them
 /// `r#unwrap` is the name as after a blank (fifth independent review, IR5-M-2: taken for part
-/// of a name, the mark left `x.<U+200E>r#unwrap()` and `#[<U+200E>r#ignore]` unread).
+/// of a name, the mark left `x.<U+200E>r#unwrap()` and `#[<U+200E>r#ignore]` unread). A
+/// byte-order mark (U+FEFF) that begins the line is no part of a name either: the compiler
+/// skips it at the top of a file, as the lexer view's shebang rule does (KI-383: `r#unsafe!();`
+/// after it raised `unsafe_added` in every release from 0.8.3 to 0.11.2). A U+FEFF later in a
+/// line keeps today's reading (taken for part of a name; the compiler refuses it there).
 fn without_raw_prefixes(text: &str) -> Option<String> {
     let mut out: Option<Vec<u8>> = None;
     each_raw_prefix(text, |at, name| {
@@ -2911,7 +2935,10 @@ fn each_raw_prefix(text: &str, mut found: impl FnMut(usize, usize)) {
         (2..=3).any(|n| before.len() >= n && rust_white(&before[before.len() - n..]) == n)
     };
     for (at, _) in text.match_indices("r#") {
-        let starts = at == 0 || !in_name(bytes[at - 1]) || after_white(&bytes[..at]);
+        let starts = at == 0
+            || !in_name(bytes[at - 1])
+            || after_white(&bytes[..at])
+            || &bytes[..at] == "\u{feff}".as_bytes();
         let names = bytes
             .get(at + 2)
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || !b.is_ascii());
@@ -3072,6 +3099,11 @@ fn follows(rest: &[u8], tail: &[u8]) -> Option<usize> {
 ///   line or the next.
 ///
 /// A handler whose body the hunk does not show is not evidence: the next line must be there.
+/// In Python and JavaScript the word is none inside a name that goes on past ASCII
+/// (`exceptéx: ...` is an annotation of the name `exceptéx`; `écatch` is a name), by the name
+/// rule of those languages' token rules ([`Names::Xid`], KI-379), as it is none inside an ASCII
+/// name. Go's test has no boundary before `err`, in ASCII either (`if xerr != nil {}` is read):
+/// a name that ends in `err` is still an error checked and left alone; it is unchanged.
 fn empty_handler(language: Language, code: &str, next: Option<&str>) -> bool {
     let line = code.trim();
     let next = next.map(str::trim);
@@ -3096,7 +3128,8 @@ fn empty_handler(language: Language, code: &str, next: Option<&str>) -> bool {
             let Some(rest) = line.strip_prefix("except") else {
                 return false;
             };
-            if rest.as_bytes().first().is_some_and(|b| is_ident(*b)) {
+            if rest.as_bytes().first().is_some_and(|b| is_ident(*b)) || name_at(rest, 0, Names::Xid)
+            {
                 return false;
             }
             let Some((_, body)) = rest.rsplit_once(':') else {
@@ -3114,15 +3147,25 @@ fn empty_handler(language: Language, code: &str, next: Option<&str>) -> bool {
             // the line for every `catch` (2 MB of `x.catch((` took 254 s; 2026-11-18).
             let parens = Parens::of(line);
             let (mut next_close, mut block_after) = (NextClose::of(line), None);
+            // The end of the previous `catch`: the walk back over a name stops there.
+            let mut settled = 0;
             line.match_indices("catch").any(|(at, word)| {
+                let walked_from = settled.min(at);
+                settled = at + word.len();
                 // A promise's `.catch(…)` swallows when its handler is a function with an
                 // empty body.
                 if at > 0 && line.as_bytes()[at - 1] == b'.' {
                     return empty_callback(&line[at + word.len()..], &parens);
                 }
-                let before_ok = at == 0 || !is_boundary_blocker(line.as_bytes()[at - 1]);
+                let before_ok = at == 0
+                    || (!is_boundary_blocker(line.as_bytes()[at - 1])
+                        && (line.as_bytes()[at - 1].is_ascii()
+                            || !name_before(line, at, walked_from, Names::Xid)));
                 let after = line[at + word.len()..].trim_start();
-                if !before_ok || after.as_bytes().first().is_some_and(|b| is_ident(*b)) {
+                if !before_ok
+                    || after.as_bytes().first().is_some_and(|b| is_ident(*b))
+                    || name_at(line, at + word.len(), Names::Xid)
+                {
                     return false;
                 }
                 // An optional binding in parentheses, then the block.
@@ -4083,17 +4126,28 @@ fn scan_code(
 /// does not count; the specifier is read from `raw` at the same offset. A type-only statement
 /// (`import type`, `export type`) and `typeof import(…)` load nothing and do not count
 /// (`typeof require(…)` still calls `require`); an
-/// `import(…)` type annotation does (it errs toward evidence).
+/// `import(…)` type annotation does (it errs toward evidence). A keyword inside a name that goes
+/// on past ASCII (`érequire(…)`, a name JavaScript reads as one identifier) is none, by the name
+/// rule of the JavaScript token rules ([`Names::Xid`], KI-379).
 fn imports_module(code: &str, raw: &str, modules: &[&str]) -> bool {
     let c = code.as_bytes();
-    let specifier_at = |at: usize, keyword: &str| -> Option<&str> {
+    // The end of the previous keyword hit: a walk back over a name never passes it, so the
+    // walks of one line read each character at most once (each keyword begins and ends with
+    // an ASCII letter).
+    let mut settled = 0;
+    let mut specifier_at = |at: usize, keyword: &str| -> Option<&str> {
         let before = &code[..at];
+        let walked_from = settled.min(at);
+        settled = at + keyword.len();
+        let in_name =
+            at > 0 && !c[at - 1].is_ascii() && name_before(code, at, walked_from, Names::Xid);
         let receiver_ok = at == 0
-            || !is_boundary_blocker(c[at - 1])
+            || (!is_boundary_blocker(c[at - 1]) && !in_name)
             || (keyword == "require" && before.ends_with("module."));
         let after = at + keyword.len();
         if !receiver_ok
             || c.get(after).is_some_and(|b| is_ident(*b))
+            || name_at(code, after, Names::Xid)
             || (keyword == "import" && before.trim_end().ends_with("typeof"))
         {
             return None;
@@ -4140,28 +4194,29 @@ fn imports_module(code: &str, raw: &str, modules: &[&str]) -> bool {
             let head = code[start..].trim_start();
             head.starts_with("import type ") || head.starts_with("export type ")
         });
-        !skip && specifier_at(at, keyword).is_some_and(|m| modules.contains(&m))
+        let specifier = specifier_at(at, keyword);
+        !skip && specifier.is_some_and(|m| modules.contains(&m))
     })
 }
 
-/// Whether `text` holds `token` (a [`Match::Tokens`] entry), read as a rule of a Rust file
-/// reads it when `rust` ([`has_rust_token`], KI-368). No token of a Rust rule is a prefix
-/// token or ends its statement (a test holds it), so those two forms have no Rust reading.
-fn token_in(text: &str, token: &str, rust: bool) -> bool {
-    let before = |i: usize| i == 0 || !is_boundary_blocker(text.as_bytes()[i - 1]);
+/// Whether `text` holds `token` (a [`Match::Tokens`] entry), read by the name rule `names` when
+/// there is one ([`has_name_token`], KI-368, KI-379), else with ASCII boundaries. A prefix token
+/// (`os.exec*`) and one that ends its statement (`assert True$`) take the same test before them.
+/// No token of a Rust rule has either form (a test holds it).
+fn token_in(text: &str, token: &str, names: Option<Names>) -> bool {
     if let Some(prefix) = token.strip_suffix('*') {
         // A prefix token: a boundary before it, none required after.
-        text.match_indices(prefix).any(|(i, _)| before(i))
+        name_token_starts(text, prefix, names).next().is_some()
     } else if let Some(whole) = token.strip_suffix('$') {
         // A token that ends its statement. A comment is blanked in the code view, and a `\`
         // continues the statement on the next line, so it is not an end.
-        text.match_indices(whole).any(|(i, _)| {
+        name_token_starts(text, whole, names).any(|i| {
             let after =
                 text[i + whole.len()..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-            before(i) && after.bytes().next().is_none_or(|b| b",;#".contains(&b))
+            after.bytes().next().is_none_or(|b| b",;#".contains(&b))
         })
-    } else if rust {
-        has_rust_token(text, token)
+    } else if let Some(names) = names {
+        has_name_token(text, token, names)
     } else {
         has_token(text, token)
     }
@@ -6114,6 +6169,10 @@ mod tests {
     /// `r#unsafe` only takes away from 0.8.3's `unsafe`, and with the product's blanking alone
     /// as the reference, a test agreed with KI-360's `unsafe` in `r#unsafeunsafe`. The token is
     /// read as 0.8.3 read it ([`unsafe_of_0_8_3`]), with the third listed floor exception by name.
+    /// In a Python, JavaScript or Go file an item of a signal that release read by tokens is kept
+    /// only where one of its tokens stands in that release's view of the line as it read it
+    /// ([`tokens_of_0_8_3`], KI-379), so the reference does not agree with whatever the
+    /// product's own reading of those languages finds.
     fn found_by_0_8_3(hunk: &PatchHunk, kind: &FileKind) -> Vec<(Side, S, u32)> {
         let rules: Vec<&Rule> = RELEASED_RULES
             .iter()
@@ -6143,9 +6202,123 @@ mod tests {
                                 .is_some_and(unsafe_of_0_8_3)
                         })
                 }
-                _ => true,
+                _ => tokens_of_0_8_3(hunk, kind, side, signal, number),
             })
             .collect()
+    }
+
+    /// Whether release 0.8.3 found `signal` on line `number` of `side` of `hunk` by one of its
+    /// token or import rules for a Python, JavaScript or Go file, read here as that release read
+    /// it: its view of the line ([`code_view`] from a fresh state at the hunk's top, one per
+    /// side), ASCII boundaries, less the third listed floor exception by name (a token that a
+    /// name of that language continues past ASCII, [`token_of_0_8_3`]). For any other file, or a
+    /// signal no such rule raises, it answers yes (the product's reading of 0.8.3 stands).
+    fn tokens_of_0_8_3(
+        hunk: &PatchHunk,
+        kind: &FileKind,
+        side: Side,
+        signal: S,
+        number: u32,
+    ) -> bool {
+        let (Some(language), Some(names)) = (
+            kind.language,
+            match kind.language {
+                Some(Language::Python | Language::JavaScript) => Some(Names::Xid),
+                Some(Language::Go) => Some(Names::GoLetters),
+                _ => None,
+            },
+        ) else {
+            return true;
+        };
+        let rules: Vec<&Rule> = RELEASED_RULES
+            .iter()
+            .filter(|r| r.signal == signal && r.side == side && kind.admits(r.scope))
+            .filter(|r| matches!(r.matches, Match::Tokens(_) | Match::Imports(_)))
+            .collect();
+        if rules.is_empty() {
+            return true;
+        }
+        let (kind_here, other) = match side {
+            Side::New => (PatchLineKind::Added, PatchLineKind::Removed),
+            Side::Old => (PatchLineKind::Removed, PatchLineKind::Added),
+        };
+        let mut state = ScanState::default();
+        for line in hunk.lines.iter().filter(|line| line.kind != other) {
+            let view = code_view(language, &line.text, &mut state);
+            let here = match side {
+                Side::New => line.new_line,
+                Side::Old => line.old_line,
+            };
+            if line.kind != kind_here || here != Some(number) {
+                continue;
+            }
+            return rules.iter().any(|rule| match rule.matches {
+                Match::Tokens(tokens) => tokens.iter().any(|token| match rule.view {
+                    View::Code => token_of_0_8_3(&view, token, Some(names)),
+                    View::Raw => token_of_0_8_3(&line.text, token, None),
+                }),
+                Match::Imports(modules) => {
+                    ["require", "import", "from"]
+                        .iter()
+                        .any(|keyword| token_of_0_8_3(&view, keyword, Some(names)))
+                        && modules.iter().any(|m| line.text.contains(m))
+                }
+                _ => false,
+            });
+        }
+        false
+    }
+
+    /// Whether `token` (a rule's token, with its `*` or `$` form) stands in `view` as release
+    /// 0.8.3 read it, with ASCII boundaries, but for the third listed floor exception (KI-368,
+    /// KI-379) when `names` is given: an occurrence after a character past ASCII that goes on a
+    /// name a character able to start one began (walked back over the whole line, not bounded as
+    /// the product's walk is), or before one that goes on a name when the token ends with a name
+    /// character, is part of that name.
+    fn token_of_0_8_3(view: &str, token: &str, names: Option<Names>) -> bool {
+        let (word, prefix, statement) = if let Some(word) = token.strip_suffix('*') {
+            (word, true, false)
+        } else if let Some(word) = token.strip_suffix('$') {
+            (word, false, true)
+        } else {
+            (token, false, false)
+        };
+        let bytes = view.as_bytes();
+        let begins_in_name = word.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let ends_in_name = word.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        view.match_indices(word).any(|(at, _)| {
+            let end = at + word.len();
+            let before = at == 0 || !is_boundary_blocker(bytes[at - 1]);
+            let after = if statement {
+                view[end..]
+                    .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                    .bytes()
+                    .next()
+                    .is_none_or(|b| b",;#".contains(&b))
+            } else {
+                prefix || !ends_in_name || bytes.get(end).is_none_or(|b| !is_ident(*b))
+            };
+            let excepted = names.is_some_and(|names| {
+                let joined_before = begins_in_name && {
+                    let mut walk = view[..at].chars().rev();
+                    match walk.next() {
+                        Some(c) if !c.is_ascii() && names.continues(c) => std::iter::once(c)
+                            .chain(walk)
+                            .find(|c| !names.continues(*c) || names.starts(*c))
+                            .is_some_and(|c| names.starts(c)),
+                        _ => false,
+                    }
+                };
+                let joined_after = !prefix
+                    && ends_in_name
+                    && view[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_ascii() && names.continues(c));
+                joined_before || joined_after
+            });
+            before && after && !excepted
+        })
     }
 
     /// Whether the token `unsafe` stands in `view` (a view of release 0.8.3) as that release read
@@ -9671,14 +9844,31 @@ mod tests {
     /// `secret_like` item, and 33 such lines still push a real item off the list of 32 (measured
     /// on the five binaries for the item; the list as below). Beside it, the forms in a string,
     /// in a comment and in a hunk that begins inside a string are found, as by every release.
+    ///
+    /// The limit is the secret rows' ASCII boundary, not names past ASCII (lane UNI-2's PLAN,
+    /// seven binaries; ruling 0 row 7): since 0.8.3 a prefix is read after any byte that is not
+    /// an ASCII letter or digit, so after an ASCII `_` inside a name (`x_` and a form) it is read
+    /// exactly as after `é`, the 33-line displacement included. A 0.11.2 form of exact length
+    /// that a letter past ASCII ends (`é` after the run) is read as well.
     #[test]
     fn a_credential_form_after_a_letter_past_ascii_is_still_read_stated() {
         let akia = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
+        let exact_form = format!("{}{}{}", "AS", "IA", "Q".repeat(16));
         let kana = "\u{30ad}\u{30fc}\u{306f}";
         for (label, lines, line) in [
             (
                 "an identifier (the stated limit)",
                 vec![format!("let \u{e9}{akia} = 1;")],
+                2,
+            ),
+            (
+                "an identifier after an ASCII underscore (the twin)",
+                vec![format!("let x_{akia} = 1;")],
+                2,
+            ),
+            (
+                "a 0.11.2 form an e acute ends, in an identifier",
+                vec![format!("let {exact_form}\u{e9} = 1;")],
                 2,
             ),
             (
@@ -9728,6 +9918,20 @@ mod tests {
             "KI-368, the stated limit: 33 credential forms in names push line 35 off ({} listed)",
             ranked.evidence.len()
         );
+        // The ASCII twin: the same with `_` for the letter past ASCII.
+        let mut lines: Vec<String> = (0..33).map(|i| format!("let x{i}_{akia} = {i};")).collect();
+        lines.push("unsafe { f() }".to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let ranked = crate::rank::RankedFile::scored(&added("src/a.rs", &lines));
+        assert!(
+            ranked.evidence_truncated
+                && !ranked
+                    .evidence
+                    .iter()
+                    .any(|e| (e.signal, e.line) == (S::UnsafeAdded, 35)),
+            "KI-368, the ASCII twin: 33 credential forms after `_` push line 35 off ({} listed)",
+            ranked.evidence.len()
+        );
         // Only forms recognized by 0.8.3 receive its list priority (Astra, round 1 of lane
         // UNI): with a later form in the 33 names, line 35 stays listed; both signals count.
         let later = format!("{}{}{}", "github", "_pat_", "q".repeat(82));
@@ -9751,22 +9955,767 @@ mod tests {
         );
     }
 
-    /// Other languages are unchanged by lane UNI (their own boundary questions are register
-    /// KI-379): a letter past ASCII straight before a Python, a JavaScript and a Go token still
-    /// lets the token be found, as in every release.
+    /// Characters past ASCII that go on a name in Python and JavaScript (`XID_Continue`, and in
+    /// JavaScript `ID_Continue`), each by its name and written out here, not asked of the
+    /// product's table; the members write them after an ASCII letter, so a character able to
+    /// start a name began the name (Python 3.15.2 compiles `x = aéeval(y)`; node v24.22.1
+    /// parses it). Lane UNI-2's members (KI-379) put them before and after the tokens.
+    const XID_NAME_GOES_ON: [(&str, char); 9] = [
+        ("e acute", '\u{e9}'),
+        ("Greek lambda", '\u{3bb}'),
+        ("Cyrillic pe", '\u{43f}'),
+        ("CJK ideograph", '\u{5909}'),
+        ("combining acute", '\u{301}'),
+        ("middle dot", '\u{b7}'),
+        ("zero width joiner", '\u{200d}'),
+        ("Arabic-Indic digit zero", '\u{660}'),
+        ("undertie", '\u{203f}'),
+    ];
+
+    /// Characters by their names.
+    type Chars = &'static [(&'static str, char)];
+
+    /// Characters that end a Python or JavaScript token, each by its name: outside
+    /// `XID_Continue`. Every release from 0.8.3 to 0.11.2 reports a token beside each, and so does
+    /// this one. U+FEFF, U+00A0 and U+2003 are white space to JavaScript (the token is real
+    /// there); Python refuses them in code. U+037A is `ID_Continue` but not `XID_Continue`: one
+    /// name to JavaScript, refused by Python; the table that joins less leaves its false item.
+    const XID_NAME_ENDS: [(&str, char); 7] = [
+        ("byte order mark U+FEFF", '\u{feff}'),
+        ("no-break space U+00A0", '\u{a0}'),
+        ("em space U+2003", '\u{2003}'),
+        ("rightwards arrow U+2192", '\u{2192}'),
+        ("vertical tilde U+2E2F", '\u{2e2f}'),
+        ("Greek ypogegrammeni U+037A", '\u{37a}'),
+        ("blank", ' '),
+    ];
+
+    /// Letters past ASCII, which go on a name in Go (its specification: the general categories
+    /// Lu, Ll, Lt, Lm, Lo; no Go compiler was run), each by its name and written out here.
+    const GO_NAME_GOES_ON: [(&str, char); 5] = [
+        ("e acute", '\u{e9}'),
+        ("Greek lambda", '\u{3bb}'),
+        ("Cyrillic pe", '\u{43f}'),
+        ("CJK ideograph", '\u{5909}'),
+        ("katakana ki", '\u{30ad}'),
+    ];
+
+    /// Characters that end a Go token here, each by its name. A mark, a connector, a joiner, a
+    /// middle dot and a letter number are no part of a Go name (Go refuses them there; a
+    /// generator that takes one away leaves the token); a digit past ASCII and the letters
+    /// outside `XID_Start` (U+2E2F, U+037A) go on a Go name, and the reading that joins less
+    /// leaves their false items; U+2003 and a blank are no part of any name.
+    const GO_NAME_ENDS: [(&str, char); 10] = [
+        ("combining acute", '\u{301}'),
+        ("undertie", '\u{203f}'),
+        ("zero width joiner", '\u{200d}'),
+        ("middle dot", '\u{b7}'),
+        ("Roman numeral one U+2160", '\u{2160}'),
+        ("Arabic-Indic digit zero", '\u{660}'),
+        ("vertical tilde U+2E2F", '\u{2e2f}'),
+        ("Greek ypogegrammeni U+037A", '\u{37a}'),
+        ("em space U+2003", '\u{2003}'),
+        ("blank", ' '),
+    ];
+
+    /// The lines of lane UNI-2's members: a path, a token of a rule of that file's language that
+    /// reads code with `a` and a character written straight before it (`{L}`, tokens that begin
+    /// with a name character) or a character and `a` straight after it (`{R}`, tokens that end
+    /// with one), the signal, and whether the rule is one of release 0.8.3 (its table, which
+    /// 0.8.4 kept).
+    const OTHER_CONTINUED_FORMS: [(&str, &str, S, bool); 26] = [
+        (
+            "src/a.py",
+            "r = a{L}subprocess.run(x)",
+            S::ProcessSpawn,
+            true,
+        ),
+        ("src/a.py", "a{L}os.system(c)", S::ProcessSpawn, true),
+        ("src/a.py", "a{L}os.execv(p, a)", S::ProcessSpawn, true),
+        ("src/a.py", "r = a{L}requests.get(u)", S::NetworkFetch, true),
+        (
+            "src/a.py",
+            "r = urllib.request{R}a.urlopen(u)",
+            S::NetworkFetch,
+            true,
+        ),
+        (
+            "src/a.py",
+            "c = http.client{R}a.HTTPConnection(h)",
+            S::NetworkFetch,
+            true,
+        ),
+        ("src/a.py", "x = a{L}eval(y)", S::DynamicEval, true),
+        ("src/a.py", "m = a{L}__import__(n)", S::DynamicEval, true),
+        ("src/a.py", "@a{L}pytest.mark.skip", S::TestSkipped, false),
+        (
+            "src/a.py",
+            "a{L}self.assertTrue(True)",
+            S::TrivialAssert,
+            false,
+        ),
+        ("src/a.py", "a{L}assert True", S::TrivialAssert, false),
+        (
+            "src/a.py",
+            "raise NotImplementedError{R}a",
+            S::StubAdded,
+            false,
+        ),
+        ("src/a.js", "a{L}execSync(c);", S::ProcessSpawn, true),
+        (
+            "src/a.js",
+            "const p = child_process{R}a.exec;",
+            S::ProcessSpawn,
+            true,
+        ),
+        (
+            "src/a.js",
+            "const p = a{L}require(\"child_process\");",
+            S::ProcessSpawn,
+            true,
+        ),
+        ("src/a.js", "const r = a{L}fetch(u);", S::NetworkFetch, true),
+        (
+            "src/a.js",
+            "const r = new XMLHttpRequest{R}a();",
+            S::NetworkFetch,
+            true,
+        ),
+        ("src/a.js", "x = a{L}eval(y);", S::DynamicEval, true),
+        ("src/a.js", "a{L}it.skip(n, f);", S::TestSkipped, false),
+        ("src/a.ts", "a{L}assert(true);", S::TrivialAssert, false),
+        ("src/a.ts", "x = a{L}eval(y);", S::DynamicEval, true),
+        (
+            "src/a.go",
+            "c := a{L}exec.Command(y)",
+            S::ProcessSpawn,
+            true,
+        ),
+        ("src/a.go", "r, e := a{L}http.Get(u)", S::NetworkFetch, true),
+        (
+            "src/a.go",
+            "c, e := a{L}net.Dial(n, a)",
+            S::NetworkFetch,
+            true,
+        ),
+        ("src/a.go", "a{L}t.Skip(r)", S::TestSkipped, false),
+        ("src/a.go", "_ = err{R}a", S::ErrorSwallowed, false),
+    ];
+
+    /// What the reading of release 0.8.4 (the table of 0.8.3, [`RELEASED_RULES`]) finds in the
+    /// first hunk of `file`.
+    fn found_by_0_8_4(file: &ReviewFile) -> Vec<S> {
+        let kind = FileKind::of(file);
+        let rules: Vec<&Rule> = RELEASED_RULES
+            .iter()
+            .filter(|r| kind.admits(r.scope))
+            .collect();
+        hunk_matches_in(
+            &file.patch_twin.hunks[0],
+            kind.language,
+            &rules,
+            Asked::Released,
+        )
+        .into_iter()
+        .map(|(_, signal, _)| signal)
+        .collect()
+    }
+
+    /// The third listed floor exception for Python, JavaScript, TypeScript and Go (KI-379): a
+    /// token that a name of the file's language continues past ASCII is part of that name, and
+    /// no reading finds it, not this version's and not that of release 0.8.4 (the table of
+    /// 0.8.3). Every release from 0.8.3 to 0.11.2 reported each of these lines where it had the
+    /// rule (measured on the seven binaries of lane UNI-2's PLAN for `é` before or after every
+    /// token, and for the whole set of characters before `eval(`, `exec.Command(` and after
+    /// `http.client`, `XMLHttpRequest`, `_ = err`). Beside a character that ends a token of that
+    /// language each is still found, by every reading that has its rule.
     #[test]
-    fn other_languages_keep_the_ascii_boundary() {
-        for (path, line) in [
-            ("src/a.py", "x\u{e9}subprocess.run(x)"),
-            ("src/a.js", "x\u{e9}execSync(y);"),
-            ("src/a.go", "c := x\u{e9}exec.Command(y)"),
+    fn a_token_a_python_js_or_go_name_goes_on_past_ascii_is_no_token() {
+        for (path, form, signal, of_0_8_3) in OTHER_CONTINUED_FORMS {
+            let (goes_on, ends): (Chars, Chars) = if path == "src/a.go" {
+                (&GO_NAME_GOES_ON, &GO_NAME_ENDS)
+            } else {
+                (&XID_NAME_GOES_ON, &XID_NAME_ENDS)
+            };
+            for (name, c) in goes_on {
+                let file = added(path, &[continued(form, *c).as_str()]);
+                assert_eq!(signals(&file), [], "KI-379: {path}: {form} with the {name}");
+                assert_eq!(
+                    found_by_0_8_4(&file),
+                    [],
+                    "KI-379: the reading of 0.8.4, {path}: {form} with the {name}"
+                );
+            }
+            for (name, c) in ends {
+                let file = added(path, &[continued(form, *c).as_str()]);
+                assert_eq!(
+                    signals(&file),
+                    [signal],
+                    "the floor: {path}: {form} with the {name}"
+                );
+                if of_0_8_3 {
+                    assert!(
+                        found_by_0_8_4(&file).contains(&signal),
+                        "the floor, the reading of 0.8.4: {path}: {form} with the {name}"
+                    );
+                }
+            }
+        }
+        // A removed test (the forms that release read on the old side).
+        for (path, form) in [
+            ("src/a.py", "a{L}def test_x(): pass"),
+            ("src/a.js", "a{L}it(n, f);"),
+        ] {
+            for (name, c) in XID_NAME_GOES_ON {
+                let file = removed(path, &[continued(form, c).as_str()]);
+                assert_eq!(signals(&file), [], "KI-379: {path}: {form} with the {name}");
+            }
+            let file = removed(path, &[continued(form, ' ').as_str()]);
+            assert_eq!(
+                signals(&file),
+                [S::TestRemoved],
+                "the floor: {path}: {form}"
+            );
+        }
+        // A real token beside the continued one is found.
+        for (path, line, signal) in [
+            ("src/a.py", "x = a\u{e9}eval(y); eval(z)", S::DynamicEval),
+            ("src/a.js", "x = a\u{e9}eval(y); eval(z);", S::DynamicEval),
+            (
+                "src/a.go",
+                "c := a\u{e9}exec.Command(y); exec.Command(z)",
+                S::ProcessSpawn,
+            ),
         ] {
             assert_eq!(
                 signals(&added(path, &[line])),
-                [S::ProcessSpawn],
-                "KI-379: other languages keep the ASCII boundary ({path})"
+                [signal],
+                "KI-379: the token after a joined name ({path})"
             );
         }
+    }
+
+    /// The left side of the exception is anchored in Python and JavaScript as in Rust (lane UNI,
+    /// ruling 1 row 2; lane UNI-2, ruling 0): a character that goes on a name but cannot start
+    /// one (U+0301, U+0660, U+203F, U+200D, U+00B7), after a character that is no part of a name
+    /// or at the line's start, begins no name, and the token after it stands. Python and node
+    /// refuse such a line as written; without the character the call is real (Python 3.15.2
+    /// compiles `x = eval(y)`), so its token is a finding. A run such a character goes on after
+    /// a character able to start a name is one name, and its token is none. In Go nothing is
+    /// walked: only letters go on a name here, and a letter starts one.
+    #[test]
+    fn a_mark_that_begins_no_name_leaves_a_python_or_js_token_standing() {
+        for (path, line, signal) in [
+            ("src/a.py", "x = \u{301}eval(y)", S::DynamicEval),
+            ("src/a.py", "x = (\u{660}\u{301}eval(y))", S::DynamicEval),
+            ("src/a.py", "\u{203f}eval(y)", S::DynamicEval),
+            ("src/a.js", "x = \u{301}eval(y);", S::DynamicEval),
+            ("src/a.js", "f(\u{b7}\u{200d}eval(y));", S::DynamicEval),
+            ("src/a.ts", "x = \u{660}eval(y);", S::DynamicEval),
+            ("src/a.go", "c := \u{301}exec.Command(y)", S::ProcessSpawn),
+            ("src/a.go", "c := \u{2160}exec.Command(y)", S::ProcessSpawn),
+            ("src/a.go", "c := \u{660}exec.Command(y)", S::ProcessSpawn),
+        ] {
+            assert_eq!(
+                signals(&added(path, &[line])),
+                [signal],
+                "KI-379: a token after a character that begins no name ({path})"
+            );
+        }
+        for (path, line) in [
+            ("src/a.py", "x = e\u{301}eval(y)"),
+            ("src/a.py", "x = _\u{203f}eval(y)"),
+            ("src/a.py", "x = eval\u{301}\u{301}eval(y)"),
+            ("src/a.js", "x = e\u{301}\u{660}eval(y);"),
+            ("src/a.ts", "x = $\u{e9}eval(y);"),
+        ] {
+            assert_eq!(
+                signals(&added(path, &[line])),
+                [],
+                "KI-379: a token in one name begun by a start ({path})"
+            );
+        }
+    }
+
+    /// The handlers and the imports read a word as the token rules of their language do
+    /// (KI-379): `exceptéx: ...` is an annotation of the name `exceptéx` to Python 3.15.2 (`ast`
+    /// reads it so), `écatch` then `{}` is a name and a block to node v24.22.1, and
+    /// `érequire("child_process")` calls a function of another name: every release from 0.10.0
+    /// (handlers) and 0.8.3 (imports) to 0.11.2 reported each. A real handler and import are found
+    /// beside JavaScript's white space. Go's empty test has no boundary before `err`, in ASCII
+    /// either, and is unchanged (stated).
+    #[test]
+    fn handlers_and_imports_read_names_past_ascii() {
+        for (path, lines) in [
+            ("src/a.py", &["try:", "    f()", "except\u{e9}x: ..."][..]),
+            ("src/a.py", &["except\u{301}x: pass"][..]),
+            ("src/a.js", &["\u{e9}catch", "{}"][..]),
+            ("src/a.js", &["try { f() } a\u{301}catch {}"][..]),
+            ("src/a.js", &["try { f() } catch\u{e9} {}"][..]),
+            (
+                "src/a.js",
+                &["const p = \u{e9}require(\"child_process\");"][..],
+            ),
+            ("src/a.js", &["x\u{e9}import \"child_process\";"][..]),
+            (
+                "src/a.ts",
+                &["const p = a\u{200d}require(\"child_process\");"][..],
+            ),
+        ] {
+            assert_eq!(
+                signals(&added(path, lines)),
+                [],
+                "KI-379: a handler or import word in a name ({path}, {} lines)",
+                lines.len()
+            );
+        }
+        for (path, lines, signal) in [
+            (
+                "src/a.py",
+                &["try:", "    f()", "except: ..."][..],
+                S::ErrorSwallowed,
+            ),
+            (
+                "src/a.js",
+                &["try { f() } catch", "{}"][..],
+                S::ErrorSwallowed,
+            ),
+            (
+                "src/a.js",
+                &["try { f() }\u{feff}catch {}"][..],
+                S::ErrorSwallowed,
+            ),
+            (
+                "src/a.js",
+                &["const p =\u{a0}require(\"child_process\");"][..],
+                S::ProcessSpawn,
+            ),
+            (
+                "src/a.js",
+                &["const p = \u{301}require(\"child_process\");"][..],
+                S::ProcessSpawn,
+            ),
+            (
+                "src/a.go",
+                &["if \u{e9}err != nil {}"][..],
+                S::ErrorSwallowed,
+            ),
+            ("src/a.go", &["if xerr != nil {}"][..], S::ErrorSwallowed),
+        ] {
+            assert_eq!(
+                signals(&added(path, lines)),
+                [signal],
+                "the floor: a handler or import ({path}, {} lines)",
+                lines.len()
+            );
+        }
+    }
+
+    /// A rule that reads the raw line of a Python, JavaScript or Go file reads a comment's
+    /// directive, not a name, and keeps the ASCII test (KI-379): a letter past ASCII after
+    /// `# noqa`, `eslint-disable` or `//nolint` leaves it a directive, as in every release.
+    #[test]
+    fn comment_directives_keep_the_ascii_boundary() {
+        for (path, line) in [
+            ("src/a.py", "import os  # noqa\u{e9}"),
+            ("src/a.js", "// eslint-disable\u{e9}"),
+            ("src/a.go", "x := 1 //nolint\u{e9}"),
+        ] {
+            assert_eq!(
+                signals(&added(path, &[line])),
+                [S::CheckSuppressed],
+                "KI-379: a directive keeps the ASCII boundary ({path})"
+            );
+        }
+    }
+
+    /// The walk back of the name rules stops at the end of an earlier match of the same token
+    /// (KI-379, as KI-368 for Rust), so every token of a Python, JavaScript or Go rule that reads
+    /// code, every import keyword and the handler word `catch` must end with a name an ASCII
+    /// letter or `_` began, if it ends with a name at all.
+    #[test]
+    fn python_js_and_go_tokens_end_with_a_name_a_letter_began() {
+        let mut words: Vec<&str> = vec!["require", "import", "from", "catch"];
+        for rule in RULES.iter().chain(RELEASED_RULES) {
+            if let (Some(_), Match::Tokens(tokens)) = (names_of(rule), rule.matches)
+                && rule.scope != Scope::Languages(RUST)
+            {
+                words.extend(tokens.iter().map(|t| t.trim_end_matches(['*', '$'])));
+            }
+        }
+        assert!(words.len() > 40, "{} words", words.len());
+        for word in words {
+            let tail: String = word
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            assert!(
+                tail.is_empty() || tail.ends_with(|c: char| c.is_ascii_alphabetic() || c == '_'),
+                "KI-379: the token {word} ends with a name no letter began"
+            );
+        }
+    }
+
+    /// A token of release 0.8.3's rules for Python, JavaScript or Go, the rest of its line, and its
+    /// signal ([`the_floor_holds_but_for_python_js_and_go_names_that_go_on`]).
+    type FloorTokens = &'static [(&'static str, &'static str, S)];
+
+    /// A file of that member: its path, its tokens, and the characters that go on a name and
+    /// that end one there.
+    type FloorCase = (
+        &'static str,
+        FloorTokens,
+        &'static [(&'static str, char)],
+        &'static [(&'static str, char)],
+    );
+
+    const FLOOR_PY: FloorTokens = &[
+        ("subprocess.", "run(x)", S::ProcessSpawn),
+        ("os.system(", "c)", S::ProcessSpawn),
+        ("pty.spawn(", "c)", S::ProcessSpawn),
+        ("requests.", "get(u)", S::NetworkFetch),
+        ("urllib.request", ".urlopen(u)", S::NetworkFetch),
+        ("http.client", ".HTTPConnection(h)", S::NetworkFetch),
+        ("socket.socket(", "a)", S::NetworkFetch),
+        ("eval(", "y)", S::DynamicEval),
+        ("compile(", "s)", S::DynamicEval),
+        ("__import__(", "n)", S::DynamicEval),
+    ];
+    const FLOOR_JS: FloorTokens = &[
+        ("execSync(", "c);", S::ProcessSpawn),
+        ("spawnSync(", "c);", S::ProcessSpawn),
+        ("child_process", ".exec;", S::ProcessSpawn),
+        ("fetch(", "u);", S::NetworkFetch),
+        ("XMLHttpRequest", "();", S::NetworkFetch),
+        ("https.request(", "o);", S::NetworkFetch),
+        ("eval(", "y);", S::DynamicEval),
+    ];
+    const FLOOR_GO: FloorTokens = &[
+        ("exec.Command(", "y)", S::ProcessSpawn),
+        ("syscall.Exec(", "p, a, e)", S::ProcessSpawn),
+        ("http.Get(", "u)", S::NetworkFetch),
+        ("http.NewRequest(", "m, u, b)", S::NetworkFetch),
+        ("net.Dial(", "n, a)", S::NetworkFetch),
+    ];
+
+    /// The floor with its third listed exception in Python, JavaScript and Go (KI-379), held
+    /// against generated lines and a reference of this module's own: each line puts a token of
+    /// release 0.8.3's rules for that language between neighbours drawn from ASCII bytes, the
+    /// characters that end a token of that language ([`XID_NAME_ENDS`], [`GO_NAME_ENDS`]) and
+    /// those that go on a name after a letter ([`XID_NAME_GOES_ON`], [`GO_NAME_GOES_ON`]). The
+    /// reference is the released `has_token` over the line (the lines hold no string or comment),
+    /// less this one exception, by name: a neighbour that goes on a name before a token, or after
+    /// one that ends with a name character. Every item the reference finds is found by the
+    /// reading of 0.8.4 (the table of 0.8.3) and in the evidence; where the exception applies,
+    /// neither finds it. A reading that widened the exception (any character past ASCII taken for
+    /// part of a name, or Go read by `XID_Continue`) loses items the reference keeps.
+    #[test]
+    fn the_floor_holds_but_for_python_js_and_go_names_that_go_on() {
+        const ASCII: [char; 6] = [' ', '(', 'x', '_', '.', '='];
+        // A neighbour and whether it goes on a name.
+        fn neighbour(
+            next: &mut impl FnMut(usize) -> usize,
+            goes_on: &[(&str, char)],
+            ends: &[(&str, char)],
+        ) -> (char, bool) {
+            match next(3) {
+                0 => (ASCII[next(ASCII.len())], false),
+                1 => (ends[next(ends.len())].1, false),
+                _ => (goes_on[next(goes_on.len())].1, true),
+            }
+        }
+        let mut seed = 0x5EED_0379_0383_0001_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (below as u64)).unwrap()
+        };
+        let (mut kept, mut excepted, mut kept_beside_other) = (0, 0, 0);
+        for case in 0..3000 {
+            let (path, tokens, goes_on, ends): FloorCase = match case % 4 {
+                0 => ("src/a.py", FLOOR_PY, &XID_NAME_GOES_ON, &XID_NAME_ENDS),
+                1 => ("src/a.js", FLOOR_JS, &XID_NAME_GOES_ON, &XID_NAME_ENDS),
+                2 => ("src/a.ts", FLOOR_JS, &XID_NAME_GOES_ON, &XID_NAME_ENDS),
+                _ => ("src/a.go", FLOOR_GO, &GO_NAME_GOES_ON, &GO_NAME_ENDS),
+            };
+            let count = 1 + next(6);
+            let (mut lines, mut cases) = (Vec::new(), Vec::new());
+            for _ in 0..count {
+                let (token, tail, signal) = tokens[next(tokens.len())];
+                let (left, left_goes_on) = neighbour(&mut next, goes_on, ends);
+                let (right, right_goes_on) = neighbour(&mut next, goes_on, ends);
+                let ends_in_name = token.ends_with(|c: char| c.is_ascii_alphanumeric());
+                let right = if ends_in_name {
+                    right.to_string()
+                } else {
+                    String::new()
+                };
+                let line = format!("a{left}{token}{right}{tail}");
+                let exception = left_goes_on || (ends_in_name && right_goes_on);
+                let other = !line.is_ascii();
+                cases.push((token, signal, exception, other, has_token(&line, token)));
+                lines.push(line);
+            }
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let file = added(path, &refs);
+            let hunk = &file.patch_twin.hunks[0];
+            let kind = FileKind::of(&file);
+            let rules: Vec<&Rule> = RELEASED_RULES
+                .iter()
+                .filter(|r| kind.admits(r.scope))
+                .collect();
+            let by_0_8_4: Vec<(S, u32)> =
+                hunk_matches_in(hunk, kind.language, &rules, Asked::Released)
+                    .into_iter()
+                    .map(|(_, signal, number)| (signal, number))
+                    .collect();
+            let evidence: Vec<(S, u32)> = file_evidence(&file)
+                .iter()
+                .map(|e| (e.signal, e.line))
+                .collect();
+            for (at, (token, signal, exception, other, ascii)) in cases.into_iter().enumerate() {
+                if !ascii {
+                    continue;
+                }
+                let item = (signal, u32::try_from(at).unwrap() + 2);
+                if exception {
+                    excepted += 1;
+                    assert!(
+                        !by_0_8_4.contains(&item) && !evidence.contains(&item),
+                        "KI-379: {token} beside a name going on past ASCII ({path}, line {})",
+                        item.1
+                    );
+                } else {
+                    kept += 1;
+                    kept_beside_other += usize::from(other);
+                    assert!(
+                        by_0_8_4.contains(&item) && evidence.contains(&item),
+                        "the floor: {token} on line {} ({path}, {} bytes)",
+                        item.1,
+                        lines[at].len()
+                    );
+                }
+            }
+        }
+        assert!(
+            kept > 2000 && excepted > 1000 && kept_beside_other > 1000,
+            "{kept} kept, {excepted} excepted, {kept_beside_other} kept beside a character past ASCII"
+        );
+    }
+
+    /// At the bound of 32 the list of a Python, JavaScript or Go file still holds what 0.8.3
+    /// listed (KI-379), as [`the_bounded_list_holds_every_item_0_8_3_listed`] holds it for Rust:
+    /// generated files of 40 to 120 changed lines, with the rule tokens of 0.8.3 for the file's
+    /// language, the same tokens in a name that goes on past ASCII (`aéeval(`, until lane UNI-2 a
+    /// false item marked as 0.8.3's), a token after a character that ends a name, and credential
+    /// forms; the reference reads 0.8.3's tokens itself ([`tokens_of_0_8_3`]), not the product's
+    /// reading. An item is marked released exactly when that reading alone finds it.
+    #[test]
+    fn the_bounded_list_holds_every_item_0_8_3_listed_in_python_js_and_go() {
+        use std::fmt::Write as _;
+        let mut seed = 0x1234_5678_0379_0001_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (below as u64)).unwrap()
+        };
+        let akia = format!("k = \"{}{}{}\"", "AK", "IA", "Q".repeat(16));
+        let glpat = format!("k = \"{}{}{}\"", "glp", "at-", "q".repeat(20));
+        let (mut cut, mut joined_lines) = (0, 0);
+        for case in 0..240 {
+            let (path, units): (&str, Vec<String>) = match case % 3 {
+                0 => (
+                    "src/x.py",
+                    vec![
+                        "x = eval(y)".into(),
+                        "r = requests.get(u)".into(),
+                        "subprocess.run(c)".into(),
+                        "x = a\u{e9}eval(y)".into(),
+                        "r = a\u{3bb}requests.get(u)".into(),
+                        "c = http.client\u{e9}x".into(),
+                        "x = \u{301}eval(y)".into(),
+                        akia.clone(),
+                        glpat.clone(),
+                    ],
+                ),
+                1 => (
+                    "src/x.js",
+                    vec![
+                        "x = eval(y);".into(),
+                        "fetch(u);".into(),
+                        "execSync(c);".into(),
+                        "x = a\u{e9}eval(y);".into(),
+                        "a\u{5909}fetch(u);".into(),
+                        "new XMLHttpRequest\u{e9}();".into(),
+                        "x =\u{a0}eval(y);".into(),
+                        format!("{akia};"),
+                        format!("{glpat};"),
+                    ],
+                ),
+                _ => (
+                    "src/x.go",
+                    vec![
+                        "c := exec.Command(y)".into(),
+                        "r, e := http.Get(u)".into(),
+                        "c := a\u{e9}exec.Command(y)".into(),
+                        "r, e := a\u{43f}http.Get(u)".into(),
+                        "c := a\u{301}exec.Command(y)".into(),
+                        "c := a\u{660}exec.Command(y)".into(),
+                        akia.clone(),
+                        glpat.clone(),
+                    ],
+                ),
+            };
+            let count = 40 + next(81);
+            let mut body = String::new();
+            for _ in 0..count {
+                let unit = &units[next(units.len())];
+                joined_lines += usize::from(!unit.is_ascii());
+                let _ = writeln!(body, "+{unit}");
+            }
+            let text = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{count} @@\n{body}");
+            let file = parse(&text).unwrap().remove(0);
+            let (is_cut, _) = bounded_list_holds(&file, &text);
+            cut += usize::from(is_cut);
+            let kind = FileKind::of(&file);
+            let alone = found_by_0_8_3(&file.patch_twin.hunks[0], &kind);
+            let (items, marks) = file_evidence_marked(&file, Share::Own);
+            for (item, released) in items.iter().zip(&marks) {
+                assert_eq!(
+                    *released,
+                    alone.contains(&(item.side, item.signal, item.line)),
+                    "{:?} on line {} is marked released exactly when 0.8.3 alone finds it ({path}, \
+                     a generated patch of {} bytes)",
+                    item.signal,
+                    item.line,
+                    text.len()
+                );
+            }
+        }
+        assert!(
+            cut > 100 && joined_lines > 3000,
+            "{cut} lists cut, {joined_lines} lines past ASCII"
+        );
+    }
+
+    /// A line of names that go on past ASCII into tokens, of marks before tokens, or of tokens
+    /// joined by single marks, ranks in time linear in its length in each language (KI-379): the
+    /// walks back stop at the previous match of the same token ([`growth`]).
+    #[test]
+    fn names_past_ascii_rank_in_linear_time_in_every_language() {
+        let costs = within_deadline(|| {
+            [
+                ("src/a.py", "\u{e9}", "\u{301}eval(", 640_000),
+                ("src/a.py", "", " \u{301}\u{301}\u{301}eval(", 640_000),
+                ("src/a.js", "\u{e9}", "\u{301}require(", 640_000),
+                ("src/a.js", "", "\u{301}\u{301}catch", 640_000),
+                ("src/a.ts", "x", "\u{301}fetch(", 640_000),
+                ("src/a.go", "\u{e9}", "\u{e9}exec.Command(", 640_000),
+                ("src/a.py", "", "\u{301}", 1_280_000),
+            ]
+            .map(|(path, lead, unit, n)| {
+                let cost = growth(n, |bytes| {
+                    let mut line = format!("{lead}{}", unit.repeat(bytes / unit.len()));
+                    if unit == "\u{301}" {
+                        line.push_str("eval(y)");
+                    }
+                    let patch =
+                        format!("--- a/{path}\n+++ b/{path}\n@@ -2,2 +2,3 @@\n \n+{line}\n \n");
+                    let files = parse(&patch).unwrap();
+                    move || assert_eq!(crate::rank(&files).len(), 1)
+                });
+                (format!("{path}: {lead}{unit:?} repeated"), cost)
+            })
+        });
+        for (line, cost) in costs {
+            cost.assert_linear(&line);
+        }
+    }
+
+    /// KI-383: a byte-order mark that begins a line is no part of a name, so `r#` after it is a
+    /// raw prefix and the name `r#unsafe` is blank whole (OD-E), as at the line's start: every
+    /// release from 0.8.3 to 0.11.2 raised `unsafe_added` for `<U+FEFF>r#unsafe!();` on line 1 of
+    /// a file (and on a line of a modified file that begins with the mark), and since 0.11.0
+    /// none without the mark (measured on seven binaries, lane UNI-2's PLAN). What else such a
+    /// line holds is found as without the mark; a U+FEFF later in a line keeps today's reading
+    /// (taken for part of a name, so the `unsafe` after `r#` is read: the compiler refuses the
+    /// mark there).
+    #[test]
+    fn a_byte_order_mark_before_a_raw_prefix_begins_the_name() {
+        let created = |lines: &[&str]| {
+            let mut text = format!(
+                "--- /dev/null\n+++ b/src/x.rs\n@@ -0,0 +1,{} @@\n",
+                lines.len()
+            );
+            for line in lines {
+                text.push('+');
+                text.push_str(line);
+                text.push('\n');
+            }
+            parse(&text).unwrap().remove(0)
+        };
+        let found = |file: &ReviewFile| -> Vec<(S, u32)> {
+            file_evidence(file)
+                .iter()
+                .map(|e| (e.signal, e.line))
+                .collect()
+        };
+        for line in [
+            "\u{feff}r#unsafe!();",
+            "\u{feff}r#unsafe::f();",
+            "r#unsafe!();",
+        ] {
+            assert_eq!(found(&created(&[line])), [], "KI-383: {line:?} on line 1");
+            assert_eq!(
+                found(&added("src/a.rs", &[line])),
+                [],
+                "KI-383: {line:?} on a line of a modified file"
+            );
+        }
+        for (lines, expected) in [
+            (
+                &["\u{feff}r#unsafe!(); unsafe { f() }"][..],
+                vec![(S::UnsafeAdded, 1)],
+            ),
+            (&["\u{feff}unsafe { f() }"][..], vec![(S::UnsafeAdded, 1)]),
+            (
+                &["\u{feff}#![allow(dead_code)]"][..],
+                vec![(S::CheckSuppressed, 1)],
+            ),
+            (
+                &["\u{feff}#[allow(dead_code)]", "fn f() {}"][..],
+                vec![(S::CheckSuppressed, 1)],
+            ),
+            (
+                &["\u{feff}#[cfg(r#unsafe)]", "mod tests {}"][..],
+                vec![(S::TestSkipped, 1)],
+            ),
+            (
+                &["let x = 1;\u{feff}r#unsafe!();"][..],
+                vec![(S::UnsafeAdded, 1)],
+            ),
+            (
+                &["\u{feff}\u{feff}r#unsafe!();"][..],
+                vec![(S::UnsafeAdded, 1)],
+            ),
+        ] {
+            assert_eq!(
+                found(&created(lines)),
+                expected,
+                "KI-383, the floor: {:?}",
+                lines[0]
+            );
+        }
+        let akia = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
+        assert_eq!(
+            found(&created(&[format!("\u{feff}{akia}").as_str()])),
+            [(S::SecretLike, 1)],
+            "KI-383, the floor: a credential form after the mark (a line of {} bytes)",
+            akia.len() + 3
+        );
     }
 
     /// KI-369: a second reading of the reader of tokens sees `r#unsafe` as the name `unsafe`
@@ -12415,17 +13364,17 @@ mod tests {
 
     #[test]
     fn a_prefix_token_needs_only_a_boundary_before() {
-        assert!(token_in("def test_x():", "def test*", false));
-        assert!(token_in("os.execvp(a)", "os.exec*", false));
-        assert!(!token_in("pos.execvp(a)", "os.exec*", false));
-        assert!(!token_in("xdef test_x", "def test*", false));
+        assert!(token_in("def test_x():", "def test*", None));
+        assert!(token_in("os.execvp(a)", "os.exec*", None));
+        assert!(!token_in("pos.execvp(a)", "os.exec*", None));
+        assert!(!token_in("xdef test_x", "def test*", None));
         // The byte before a prefix token, away from the start of the line.
-        assert!(token_in("x = os.execvp(a)", "os.exec*", false));
-        assert!(token_in("f(os.execvp(a))", "os.exec*", false));
-        assert!(!token_in("x = a.os.execvp(a)", "os.exec*", false));
-        assert!(!token_in("x = $os.execvp(a)", "os.exec*", false));
-        assert!(!token_in("x = _os.execvp(a)", "os.exec*", false));
-        assert!(token_in("a unsafe b", "unsafe", false));
+        assert!(token_in("x = os.execvp(a)", "os.exec*", None));
+        assert!(token_in("f(os.execvp(a))", "os.exec*", None));
+        assert!(!token_in("x = a.os.execvp(a)", "os.exec*", None));
+        assert!(!token_in("x = $os.execvp(a)", "os.exec*", None));
+        assert!(!token_in("x = _os.execvp(a)", "os.exec*", None));
+        assert!(token_in("a unsafe b", "unsafe", None));
     }
     /// Review V3 round 1, VD3-H-1: an attribute that only mentions `test` proves no test, so the
     /// panic path under it stands. Before, `#[cfg_attr(any(), test)]` on a production function
