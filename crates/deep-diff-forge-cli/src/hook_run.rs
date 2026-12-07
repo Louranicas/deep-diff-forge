@@ -10707,7 +10707,10 @@ const SEAL_WORD: &str = "seal-rankers";
 /// came first). With no deadline given (the helper run by hand) it has its own eight seconds,
 /// as before.
 fn seal_rankers(args: &[String]) {
-    let deadline = helper_bound(helper_deadline(), now());
+    // (its own eight seconds start before it reads its input: a parent that holds standard
+    // input open cannot give it more time; ruling 3 row 1 of lane HOOKS)
+    let started = now();
+    let deadline = helper_bound(helper_deadline(), started);
     let list = sealed_list(&rankers(args), deadline, &file_sha256, &now);
     emitln!("{}", Value::Array(list));
 }
