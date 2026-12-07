@@ -4673,9 +4673,12 @@ fn another_repository_and_a_submodule_with_changes_are_named_at_every_stop() {
     // record takes it out of what later stops judge or name)
     let said = allowed(&decision).to_owned();
     assert!(
-        said.contains("deep-diff-forge itself names this, not the judge: these files of the change were not read")
+        said.starts_with("deep-diff-forge: HOLD. This change (")
+            && said.contains("(not this session's: left or merged since the project was first recorded): HOLD\n")
+            && said.contains("deep-diff-forge itself names this, not the judge: these files of the change were not read")
             && said.contains("- \"vendor/sub\": submodule: not read\n")
-            && said.ends_with(&format!("\n\n{submodule}")),
+            && said.ends_with(&format!("\n\n{submodule}"))
+            && said.matches("\n\n").count() == 1,
         "{said}"
     );
     assert_eq!(
@@ -20187,10 +20190,15 @@ fn seal_helper_with_input(dir: &Path, stdin: &[u8]) -> Vec<Value> {
 /// Register KI-387 (lane HOOKS, ruling 0, row 2): the helper takes its deadline from its
 /// parent, on its standard input, as a moment on the machine's monotonic clock. Given a moment
 /// already past, it opens no candidate and names each, this binary first, as not hashed in the
-/// time a hook has; given one far ahead (the control, in the same test), it lists what it lists
-/// with no deadline at all: this binary and the small file hashed, the file over the cap refused
-/// by its own reason (the directory is no candidate). Before, the helper read nothing and took its own
-/// eight seconds from its own start, later than its parent's kill.
+/// time a hook has. The control, in the same test, given a moment far ahead and given none: the
+/// same three candidates in the same order, each hashed or refused by its own reason (the small
+/// file's digest, the file over the cap "is over 256 MiB"), and a candidate refused by time only
+/// after the helper's own eight seconds have run (at least 7 s of the run): a far-ahead moment
+/// never makes an earlier deadline. It needs no quiet machine: a loaded one can only make the
+/// helper's own eight seconds run out, which the control accepts by its time (ruling 1 row 9:
+/// before, it required this test binary to be hashed within eight seconds). Before row 2, the
+/// helper read nothing and took its own eight seconds from its own start, later than its
+/// parent's kill.
 #[test]
 fn the_seal_helper_keeps_the_deadline_its_parent_gives() {
     let scratch = Scratch::new("hook-seal-deadline");
@@ -20210,17 +20218,31 @@ fn the_seal_helper_keeps_the_deadline_its_parent_gives() {
         assert!(entry.get("sha256").is_none(), "{entry}");
     }
     assert_eq!(past[0]["path"], this_binary().to_str().unwrap());
-    // (the control: a moment far ahead, and no moment at all, give the same list)
-    let ahead = seal_helper_with_input(&dir, b"18000000000000000000\n");
-    let none = seal_helper_with_input(&dir, b"");
-    assert_eq!(ahead, none);
-    assert_eq!(ahead.len(), 3, "{ahead:?}");
-    assert_eq!(ahead[0]["sha256"].as_str().map(str::len), Some(64));
-    assert_eq!(
-        ahead[1]["sha256"],
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    assert_eq!(ahead[2]["refused"], "is over 256 MiB");
+    // (the control: a moment far ahead, and no moment at all)
+    for input in [&b"18000000000000000000\n"[..], b""] {
+        let began = std::time::Instant::now();
+        let list = seal_helper_with_input(&dir, input);
+        let took = began.elapsed();
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0]["path"], this_binary().to_str().unwrap());
+        for entry in &list {
+            assert!(
+                entry["refused"] != late || took >= std::time::Duration::from_secs(7),
+                "refused by time after {took:?}, before the helper's own eight seconds: {list:?}"
+            );
+        }
+        let hashed = |entry: &Value| entry["sha256"].as_str().map(str::len) == Some(64);
+        assert!(hashed(&list[0]) || list[0]["refused"] == late, "{list:?}");
+        assert!(
+            list[1]["sha256"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                || list[1]["refused"] == late,
+            "{list:?}"
+        );
+        assert!(
+            list[2]["refused"] == "is over 256 MiB" || list[2]["refused"] == late,
+            "{list:?}"
+        );
+    }
 }
 
 /// A stop of `session` from `root` with the hook's `extra` arguments in place of `--judge <script>`.
@@ -20270,6 +20292,19 @@ fn a_stop_whose_judge_cannot_be_had_says_why_it_asked_nothing_of_the_commits_it_
             "{case}: {first}"
         );
         let asked = runs(&log);
+        let attempts = || {
+            let state = states_in(&sessions());
+            let lines = std::fs::read_to_string(state[0].with_extension("judged")).unwrap();
+            let Some(count) = lines
+                .lines()
+                .find(|line| line.starts_with(&key))
+                .and_then(|line| line[40..].split(':').nth(1))
+            else {
+                panic!("{case}: {key} has no attempts: {lines}")
+            };
+            count.split('@').next().unwrap_or_default().to_owned()
+        };
+        assert_eq!(attempts(), "n1", "{case}: the first stop's attempt");
         let inside = root.join("judge-copy");
         let (extra, why): (Vec<&str>, String) = match case {
             "judge-gone" | "control-new-commit" => (
@@ -20303,6 +20338,12 @@ fn a_stop_whose_judge_cannot_be_had_says_why_it_asked_nothing_of_the_commits_it_
             "{case}: the stop is not UNJUDGED: {said}"
         );
         assert_eq!(runs(&log), asked, "{case}: the judge was run");
+        // (a stop that asked nothing counts no attempt: ruling 0b, property 2)
+        assert_eq!(
+            attempts(),
+            "n1",
+            "{case}: the stop that asked nothing counted an attempt"
+        );
         let Some(at) = said.find(&format!("{key} (")) else {
             panic!("{case}: the commit is not named: {said}");
         };
