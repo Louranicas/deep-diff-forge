@@ -242,10 +242,7 @@ impl FailOn {
             reasons.push((exit::refusal("fail_on_truncated"), text, named(&cut)));
         }
         if self.reads_content {
-            let unread: Vec<(&str, Unread)> = files
-                .iter()
-                .filter_map(|file| Unread::of(file).map(|kind| (file.path.as_str(), kind)))
-                .collect();
+            let unread = unread_files(files);
             let (noted, refused): (Vec<_>, Vec<_>) = unread
                 .into_iter()
                 .partition(|(_, kind)| !UNREAD_REFUSES || accepted.contains(kind));
@@ -276,6 +273,25 @@ impl FailOn {
     }
 }
 
+/// The files of `files` whose content was not read, each with its kind ([`Unread::of`]), in
+/// their order: what the command line's rule refuses and what a hook's stop holds for a person
+/// (lane HOOKS of 0.11.3, register KI-353): one reader for both.
+pub(crate) fn unread_files(files: &[ReviewFile]) -> Vec<(&str, Unread)> {
+    files
+        .iter()
+        .filter_map(|file| Unread::of(file).map(|kind| (file.path.as_str(), kind)))
+        .collect()
+}
+
+/// What a hook's stop says of the unread files `files` (none of the command line's switches):
+/// one line a file with its kind's words, past [`FILES_NAMED`] the rest counted, then what makes
+/// the product read each kind named ([`Unread::remedy`]).
+pub(crate) fn unread_lines(files: &[(&str, Unread)]) -> Vec<String> {
+    let mut lines = named_unread(files);
+    lines.push(kind_remedies(files));
+    lines
+}
+
 /// [`named`] for unread files: each with its kind's words.
 fn named_unread(files: &[(&str, Unread)]) -> Vec<String> {
     let files: Vec<(&str, String)> = files
@@ -288,17 +304,26 @@ fn named_unread(files: &[(&str, Unread)]) -> Vec<String> {
 /// The closing line of a `fail_on_unread` refusal: what makes the product read each kind named,
 /// and the switch that accepts them.
 fn remedies(files: &[(&str, Unread)]) -> String {
-    let kinds: Vec<Unread> = Unread::ALL
-        .into_iter()
-        .filter(|kind| files.iter().any(|(_, k)| k == kind))
-        .collect();
-    let read: Vec<&str> = kinds.iter().map(|kind| kind.remedy()).collect();
-    let names: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
+    let names: Vec<&str> = kinds_of(files).iter().map(|kind| kind.name()).collect();
     format!(
         "{} Or accept them: --accept-unread {}",
-        read.join(" "),
+        kind_remedies(files),
         names.join(",")
     )
+}
+
+/// The kinds among `files`, in the order `--accept-unread` names them.
+fn kinds_of(files: &[(&str, Unread)]) -> Vec<Unread> {
+    Unread::ALL
+        .into_iter()
+        .filter(|kind| files.iter().any(|(_, k)| k == kind))
+        .collect()
+}
+
+/// What makes the product read each kind among `files` ([`Unread::remedy`]), one sentence each.
+fn kind_remedies(files: &[(&str, Unread)]) -> String {
+    let read: Vec<&str> = kinds_of(files).iter().map(|kind| kind.remedy()).collect();
+    read.join(" ")
 }
 
 /// One line per file, its path as a message shows it (quoted, escaped, cut in the middle), then

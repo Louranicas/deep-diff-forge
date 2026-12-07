@@ -65,6 +65,10 @@ pub(crate) struct Unit {
     pub(crate) class: crate::hook::reason::ReasonClass,
     pub(crate) seals: Option<Seals>,
     pub(crate) blocked: bool,
+    /// How many files of the unit's patch the hook did not read (register KI-353): written as
+    /// `unread_files` when there is one, so that a reader tells a hold of the hook's for them
+    /// (`hold.unread`) and one of the judge's with them beside it from a hold of the judge's alone.
+    pub(crate) unread: usize,
 }
 
 /// What a session is to the ledger: 16 hex digits of the SHA-256 of its id, which the name of
@@ -119,14 +123,19 @@ pub(crate) fn append_stop(
                         "verdict_sha256": if tree { Value::Null } else { json!(s.verdict) },
                     })
                 });
-                json!({
+                let mut record = json!({
                     "v": VERSION, "kind": "stop", "session": key, "worktree": worktree,
                     "unit": name, "outcome": unit.outcome, "class": unit.class.as_str(),
                     "blocked_turns": u8::from(unit.blocked),
                     "agent_checks": {"runs": checks.0, "failed": checks.1},
                     "ignored_elsewhere": null, "seals": seals,
                     "policy_snapshot_sha256": snapshot,
-                })
+                });
+                // (only where there is one: every record of a build before 0.11.3 has none)
+                if unit.unread > 0 {
+                    record["unread_files"] = json!(unit.unread);
+                }
+                record
             })
             .collect()
     })
@@ -1031,6 +1040,7 @@ mod tests {
                 }),
                 blocked: *class == ReasonClass::FailNew
                     || (class.row().2 != "never" && at % 2 == 0),
+                unread: 0,
             })
             .collect();
         units.push(Unit {
@@ -1039,6 +1049,7 @@ mod tests {
             class: ReasonClass::HoldVersionGap,
             seals: None,
             blocked: true,
+            unread: 0,
         });
         append_stop(&own, "session-a", &units, &"5".repeat(64), WAIT).unwrap();
         append_check(&own, "session-a", 3, 1, WAIT).unwrap();
@@ -1507,6 +1518,7 @@ mod tests {
             class,
             seals: sealed(policy),
             blocked: false,
+            unread: 0,
         };
         let (accepted, other) = ("a".repeat(64), "f".repeat(64));
         let units = [

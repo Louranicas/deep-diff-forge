@@ -25,6 +25,7 @@ pub(crate) enum ReasonClass {
     HoldClaimsUnverified,
     HoldNotes,
     HoldVersionGap,
+    HoldUnread,
     WorkUnreadable,
     WorkSkipWorktree,
     ChainJudgeMissing,
@@ -71,7 +72,7 @@ pub(crate) enum ReasonClass {
 
 impl ReasonClass {
     /// Every class, in the order of the table.
-    pub(crate) const ALL: [Self; 50] = [
+    pub(crate) const ALL: [Self; 51] = [
         Self::Pass,
         Self::FailNew,
         Self::FailStands,
@@ -80,6 +81,7 @@ impl ReasonClass {
         Self::HoldClaimsUnverified,
         Self::HoldNotes,
         Self::HoldVersionGap,
+        Self::HoldUnread,
         Self::WorkUnreadable,
         Self::WorkSkipWorktree,
         Self::ChainJudgeMissing,
@@ -205,6 +207,12 @@ impl ReasonClass {
                 "block once, then HOLD",
                 "once for each cause, at most three stops",
                 "the judge holds only for a label it does not know",
+            ),
+            Self::HoldUnread => (
+                "hold.unread",
+                "HOLD",
+                "never",
+                "the judge passed the unit, and deep-diff-forge held it for a person to check file coverage",
             ),
             Self::WorkUnreadable => (
                 "work.unreadable",

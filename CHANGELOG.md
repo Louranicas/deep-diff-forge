@@ -50,6 +50,98 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   with 82,000 entries of 823-byte paths. In three separate runs the hook used 0.28–0.33 s of CPU per start or stop and its waited-for children used 4.28–4.41 s.
   With 70,000 files and 61-byte paths, the elapsed ranges overlapped in five runs per build. Starts took 2.07–2.24 s on the build and 2.14–2.73 s on the base. Stops took 2.08–2.59 s and 2.20–2.55 s respectively. In three separate CPU runs, the hook itself used 0.05–0.07 s on the build and 0.12–0.15 s on the base.
   A stop writes at most 1 GiB a listing to the user's state directory while it runs.
+### Changed (lane HOOKS: the hooks' time bounds, the seal of the rankers, and unread files)
+
+- **One clock for the seal of the rankers** (register KI-387). The helper a stop starts to list and
+  hash the rankers (`agent hook seal-rankers`) is given a moment by its parent on the machine's
+  monotonic clock; the parent's own limit is unchanged (8 s, or the time the hook has left when that
+  is less).
+  When the shared monotonic clock can be read, the helper stops hashing up to half a second before
+  the parent's kill (immediately when less than half a second remains); otherwise the parent's
+  unchanged kill is the bound. The helper records each candidate it could not hash in time. The
+  judge receives only hashed candidates. If the stop gets no verdict, its reason can name the last
+  candidate refusal it reached. If the helper fails to return a usable list, the stop is UNJUDGED. A
+  blocked filesystem read can outlast the requested hashing deadline. Before, the helper took its
+  own 8 s from its own start, later than its parent's limit by the time it took to start, so a
+  candidate that could not be hashed in time lost the whole list. Measured on the 0.11.2 candidate
+  binary with seven files of 200 MiB in `--ranker-dir`: beside 64 busy loops the stop was UNJUDGED
+  ("the rankers could not be listed and hashed in the time a hook has (the command ran past its 8 s
+  time limit)") although this binary, offered first, had been hashed; on a quiet machine the same
+  stop was judged.
+- **Refuses or reports less than 0.11.2.** Such a stop is judged with the candidates that were
+  hashed in time; where no other candidate gives a verdict, its reason can name the last candidate
+  refusal it reached ("the ranker … could not be hashed in the time a hook has, so no verdict could
+  be sealed to it"). Remedy, to have every candidate offered: fewer or smaller files in the
+  ranker directory. Nothing else of the seal changes: the same candidates in
+  the same order, the same digests, and the same rule by which a verdict is accepted.
+- **Reports differently than 0.11.2:** `chain-contract`'s list of the commands that read stdin
+  names the seal helper's read of the moment its stop gives it ("agent hook (the client's event;
+  its seal-rankers helper, the moment its stop gives it)").
+- **Debug builds carry line tables only** (`[profile.dev] debug = "line-tables-only"`; register
+  KI-367). The tests' binary, which every stop of a hook test hashes as its ranker within the
+  seal's 8 s, is 58,366,120 bytes instead of 132,034,456, and its seal took 0.58 s instead of
+  1.26 s on a quiet desktop. Under the measured 64-loop load the old debug seal reached its 8 s
+  limit; the new helper averaged 4.943 s. The test profile inherits line-tables-only debug
+  information. The measured backtrace retained file and line for all seven displayed frames. Two
+  crate function names lost their module path. Use full debug information to inspect crate locals
+  and types. (How: `CONTRIBUTING.md`.) The profile change leaves release-profile settings
+  unchanged.
+- **Two sentences corrected** (register KI-388). The agent hooks reference said a step of a hook
+  "gets the time that is left, never a limit of its own on top"; two steps have a shorter limit
+  of their own inside that time (one run of the judge, 30 s; the seal of the rankers, 8 s), and it
+  now says so with what a stop says when the seal's limit is met. A comment said a debug build is
+  "under a hundred" MB; it was 132,034,456 bytes. `SECURITY.md` states the seal's bound for a
+  debug build of this binary with the measured figures.
+- **Reports differently than 0.11.2: a stop says why it asked nothing of the commits it left**
+  (register KI-390). A stop whose judge cannot be had (forge-warden not found, the judge inside
+  the repository it would judge, the policy file missing at the session's base, the rankers not
+  listed and hashed in time, or a judge that stops answering), and whose only waiting commits
+  were asked about before, named each with its reason from before alone: "2 commits of this
+  session have no verdict: 0123456789ab (no verdict in 5 attempts; it is asked about again in
+  its turn, one such commit at each stop; the last reason: …)". It now says that this stop did
+  not ask and why: "0123456789ab (not asked at this stop (it keeps its turn): forge-warden was
+  not found (install it, or name it with --judge PATH); before: no verdict in 5 attempts; …)".
+  The answer is UNJUDGED as before; a commit not asked about keeps its attempts and its turn, and
+  the ledger records it as before. Where a commit new to the stop is counted with the reason ("1
+  commit of this session: UNJUDGED / not judged: …"), nothing changes.
+
+- **A file whose content was not read is never a silent pass at a stop** (register KI-353). Which
+  files of a unit's patch were not read is decided by the command line's own reading of a patch
+  (the one function `--stdin-patch` reads a patch's bytes through, decoded file by file; then
+  `--fail-on`'s `Unread`: a binary section no text of which was read, a submodule pointer); a pass of the
+  judge's for such a patch is now a HOLD for a person, in deep-diff-forge's own words, never the
+  judge's; a hold or a fail of the judge's stays as it was, with the files named beside the judge's
+  words; no verdict stays no verdict; nothing new blocks. Measured on the 0.11.2 candidate with
+  forge-warden 0.2.2's starter policy: a commit that modifies a binary, also with a credential
+  appended, passed in silence, where `--stdin-patch --rank --fail-on security` refuses the same
+  patch; an added binary and a submodule pointer were held by forge-warden already.
+- **Refuses or reports less than 0.11.2** (here: a pass becomes a hold). A commit or an uncommitted
+  change that modifies a binary is held for a person under the starter policy; under a policy that
+  passes binaries on purpose, every change that adds or modifies a binary or a submodule pointer
+  is held. It is said at every stop while the change or the session's commit is there (measured:
+  a held commit of the session at each later stop, "1 held by deep-diff-forge for a file coverage
+  check, for a person: Commit …"; the stop's heading "deep-diff-forge: HOLD. This change (…) needs a
+  person to check file coverage."; an uncommitted change at each stop with its files named); a commit the
+  session did not make (left or merged since the project was first recorded) is said once, as a
+  hold of the judge's on such a commit is. A patch that reading refuses (measured: a file whose name
+  is not UTF-8, which `--stdin-patch` refuses too) is held the same way, with no file named:
+  deep-diff-forge says that which of its files were not read is not known. Remedy: none in the
+  hooks (they have no `--accept-unread`); a person reads the file.
+- **Reports differently than 0.11.2.** The ledger records a hold of deep-diff-forge's alone (the
+  judge passed) with the new reason class `hold.unread`; a hold of the judge's keeps its class.
+  A freshly judged unit with identified unread files records their count in the ledger’s optional
+  integer `unread_files`. A later stop can repeat a held commit without repeating that count. Each
+  `agent check --json` unit has an `unread_files` array of display lines. An empty array or an
+  absent ledger count does not establish that the files were read.
+  Where the patch could not be read again, `agent check --json` says why in `unread_unknown` and
+  the ledger has no count. Each `agent check --json` unit has `unread_hold_alone`: `true` when its
+  HOLD is deep-diff-forge's alone (the judge passed it), so whose hold it is can be told there as in
+  the ledger; the text says "the judge named no rule and nothing beside its rules" for a hold or a
+  fail of the judge's with no rule and no note, unread files or not. Its text says "deep-diff-forge itself, not the judge, names …". An older build reading a ledger with
+  such a row (measured with the 0.11.2 candidate): its stop answers as before and names the held
+  commit by the meaning it has for a hold with no rule ("the judge holds with no rule held, for its
+  notes"); its `agent check` is unchanged; its `agent verify-branch` refuses the ledger ("line 3 of
+  the ledger … is not a record of this build", UNVERIFIED, exit 7).
 
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 
@@ -339,7 +431,6 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image
   stores (not measured).
 
-## [0.11.2] - 2026-12-07
 ## [0.11.2] - 2026-12-08
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,

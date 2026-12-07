@@ -303,6 +303,13 @@ const SCHEMA: args::Spec = args::Spec {
 struct InputGuards(deep_diff_forge_patch::InputGuards);
 
 impl InputGuards {
+    /// No input contract: how the hooks read a unit's patch to find its unread files
+    /// ([`sealed_review`]).
+    const NONE: Self = Self(deep_diff_forge_patch::InputGuards {
+        files: false,
+        hunks: false,
+    });
+
     fn from_opts(opts: &[String]) -> Self {
         Self(deep_diff_forge_patch::InputGuards {
             files: opts.iter().any(|a| a == "--require-files"),
@@ -516,12 +523,25 @@ pub(crate) fn validate_review_options_or_exit(opts: &[String]) {
     }
 }
 
-/// The one parse → guard → seal path ([`deep_diff_forge_patch::SealedReview`], anchor C-05), with
+/// The command line's one reading of a patch's bytes: decoded per file, parsed, guarded, sealed
+/// ([`deep_diff_forge_patch::SealedReview`], anchor C-05). `--stdin-patch`, a comparison of two
+/// files and `findings verify` read through it, and so do the hooks when they decide which files
+/// of a unit's patch were not read (lane HOOKS of 0.11.3, register KI-353): one function, so that
+/// a later change of this reading cannot leave the hooks behind. The structured Git selections
+/// read Git's capture through `GitDiff::sealed_review` instead.
+fn sealed_review(
+    bytes: &[u8],
+    guards: InputGuards,
+) -> Result<deep_diff_forge_patch::SealedReview, deep_diff_forge_patch::ReviewError> {
+    deep_diff_forge_patch::SealedReview::new(bytes, guards.0, env!("CARGO_PKG_VERSION"))
+}
+
+/// The one parse → guard → seal path ([`sealed_review`], anchor C-05), with
 /// the CLI's exits: the parse error's own code for a parse failure
 /// ([`deep_diff_forge_patch::PatchParseError::exit_code`]), 7 for a refused contract.
 fn sealed_review_or_exit(bytes: &[u8], guards: InputGuards) -> deep_diff_forge_patch::SealedReview {
     use deep_diff_forge_patch::ReviewError;
-    match deep_diff_forge_patch::SealedReview::new(bytes, guards.0, env!("CARGO_PKG_VERSION")) {
+    match sealed_review(bytes, guards) {
         Ok(review) => review,
         Err(ReviewError::Parse(error)) => {
             eprintln!("error: patch parse failed: {error}");
@@ -2608,9 +2628,9 @@ deep-diff-forge chain-contract v0
 GUARANTEES:
   - stdin is read only by --stdin-patch, learn record --stdin, findings verify and
     review (each takes the patch or receipt there), rpc and mcp (their protocol),
-    agent hook (the client's event), agent policy-accept (the typed digest, at a
-    terminal or with --yes-from-pipe), and envelope, which hands it to the command
-    it wraps.
+    agent hook (the client's event; its seal-rankers helper, the moment its stop
+    gives it), agent policy-accept (the typed digest, at a terminal or with
+    --yes-from-pipe), and envelope, which hands it to the command it wraps.
   - stdout carries primary records; stderr carries diagnostics and progress.
   - JSON output is one complete document; JSONL output is one event per line.
   - every JSON document names its schema; every JSONL record names its event.
