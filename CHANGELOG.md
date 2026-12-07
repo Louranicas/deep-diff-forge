@@ -24,6 +24,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   a hook has, so no verdict could be sealed to it"). Remedy, to have every candidate offered: fewer
   or smaller files in the ranker directory. Nothing else of the seal changes: the same candidates in
   the same order, the same digests, and the same rule by which a verdict is accepted.
+- **Debug builds carry line tables only** (`[profile.dev] debug = "line-tables-only"`; register
+  KI-367). The tests' binary, which every stop of a hook test hashes as its ranker within the
+  seal's 8 s, is 58,366,120 bytes instead of 132,034,456, and its seal took 0.58 s instead of
+  1.26 s on a quiet desktop and 4.94 s instead of more than 8 s beside 64 busy loops. A backtrace
+  still names the file and line of every frame; a debugger no longer shows variables or types
+  (`CONTRIBUTING.md`). Release builds are unchanged.
 
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 

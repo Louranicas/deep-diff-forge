@@ -82,6 +82,19 @@ deep-diff-forge-testkit = { path = "crates/deep-diff-forge-testkit" }
 # whose parse_seal bench was 1.27x slower than main's, reproduced locally and in CI; built with
 # one unit each, the two were within 1.01x (measured, 2026-11-04). It also makes the release
 # build more reproducible. Checked by release_workflow.rs.
+# Debug builds (and so the tests' binary) carry line tables, not the whole debug information
+# (lane HOOKS of 0.11.3, register KI-367). Every stop of a hook test hashes this binary as its
+# ranker within the seal's 8 s: with the whole debug information the binary was 132,034,456
+# bytes and took 1.26 s to hash on a quiet desktop (3ee44398, 2026-12-07), and beside 64 busy
+# loops in the build turn it met the 8 s, so those stops were UNJUDGED. With line tables only it
+# is 58,366,120 bytes, and the helper that hashes it took 0.58 s quiet, 2.86 s beside 32 and
+# 4.94 s beside 64 busy loops started in the build turn (hyperfine, ten runs each, 2026-12-07).
+# A backtrace still names the file and line of every frame (a function of this crate that is
+# inlined is named without its module path); a debugger no longer shows variables or types
+# (CONTRIBUTING.md says how to get them back). The release profile is not changed.
+[profile.dev]
+debug = "line-tables-only"
+
 # The hash is optimized in debug builds too. The stop hook seals a verdict to the ranker it
 # gave, which is this binary: unoptimized, hashing a debug binary of 90 MB took seven seconds
 # for every stop, and the hook tests two minutes instead of one second.

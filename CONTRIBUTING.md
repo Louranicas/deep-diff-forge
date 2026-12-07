@@ -50,6 +50,15 @@ cargo test --workspace --locked
 git diff | target/debug/deep-diff-forge review     # see your own change in the cockpit
 ```
 
+Debug builds carry line tables only (`[profile.dev] debug = "line-tables-only"` in `Cargo.toml`):
+a backtrace names the file and line of every frame (an inlined function of the crate is named
+without its module path), but a debugger shows no variables or types.
+The hook tests hash the debug binary at every stop, within the 8 s the stop allows its ranker
+seal, and the whole debug information made it too large for that under load (register KI-367).
+To step through with variables, build with the whole debug information for that session:
+`CARGO_PROFILE_DEV_DEBUG=true cargo build -p deep-diff-forge-cli` (into another
+`CARGO_TARGET_DIR` if you do not want the next ordinary build to rebuild everything).
+
 Start with the [README](README.md), then [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for
 how the 14 crates fit together (plus `deep-diff-forge-testkit`, test-only and never published).
 
