@@ -138,9 +138,8 @@ const INDEX_LISTING_CAP: usize = 64 * 1024 * 1024;
 /// paths) is written there instead of held in memory (lane LIST, KI-344). 1 GiB is about fifteen
 /// times the 65 MB listing of the 70,000-file repository of long paths measured for KI-344, a
 /// million paths of a thousand bytes; it is what a stop may take of the disk of the user's state
-/// directory for one listing, for as long as the stop runs (a spill has no name, so the system
-/// frees it when the stop ends, killed or not). Over it, the stop says that the repository's
-/// index is too large for the hooks' Git reading.
+/// directory for one listing, for as long as the stop runs ([`Spill`]: unlinked right after it
+/// is made). Over it, the stop says that the repository is too large for the hooks' Git reading.
 const SPILL_MOST: u64 = 1 << 30;
 
 /// The words for the listing `listing` that stopped for `why`, as an error of the Git reading.
@@ -163,13 +162,13 @@ fn listing_stopped(
             "{listing} listed a record longer than 64 MiB, more than a hook reads of one record"
         )),
         ListingStop::Kept => refused(format!(
-            "the repository's index is too large for the hooks' Git reading: {kept}"
+            "the repository is too large for the hooks' Git reading: {kept}"
         )),
         ListingStop::Order => refused(format!(
             "{listing} listed its records out of the order Git writes them in"
         )),
         ListingStop::Spill => refused(format!(
-            "what {listing} lists could not be written whole to the hooks' scratch directory"
+            "what {listing} lists could not be written whole to, or read back from, the hooks' scratch directory"
         )),
         ListingStop::Form | ListingStop::Mode | ListingStop::Unlooked => refused(format!(
             "{listing} listed a record that is not in the form Git writes"
@@ -178,11 +177,12 @@ fn listing_stopped(
 }
 
 /// A file of the hook's scratch directory that holds what a listing passes on, one NUL-ended
-/// record after another (lane LIST, KI-344): made exclusively (`O_CREAT | O_EXCL`, so a link at
-/// its name is not followed and nothing there is reused), of mode 0600, and its name removed at
-/// once: what is written is read back only through the descriptor it was written with, and the
-/// system frees it when the last descriptor closes, on every exit, a killed process's included.
-/// At most `most` bytes ([`SPILL_MOST`]); a record past them stops the listing
+/// record after another (lane LIST, KI-344): created exclusively with permissions no broader than
+/// 0600, then unlinked immediately after open; normal exits and kills after that unlink free it
+/// when the last descriptor closes. A kill before unlink can leave the owner-private name for
+/// stale-scratch cleanup; a same-user process is outside this boundary. (`O_CREAT | O_EXCL`: a
+/// link at its name is not followed and nothing there is reused.) What is written is read back
+/// only through the descriptor it was written with. At most `most` bytes ([`SPILL_MOST`]); a record past them stops the listing
 /// ([`ListingStop::Kept`]), and a write that fails or is short stops it too
 /// ([`ListingStop::Spill`]): a listing is never passed on cut.
 struct Spill {
@@ -3362,7 +3362,7 @@ mod listing_stream_tests {
         )
         .to_string();
         assert!(
-            words.contains("the repository's index is too large for the hooks' Git reading"),
+            words.contains("the repository is too large for the hooks' Git reading"),
             "{words}"
         );
         // a write that fails (a file opened for reading only): at the write or when it is
