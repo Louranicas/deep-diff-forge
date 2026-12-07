@@ -17032,6 +17032,74 @@ fn doctor_says_the_policy_was_not_checked_where_git_could_not_read_it() {
     );
 }
 
+/// Register KI-362 (a client session of 0.11.2): under a policy whose only links not ready are
+/// the weak ones a session's start names (`policy_protects_itself`, `claims_verified`), the
+/// start says "Stops will be judged" and `agent doctor --gate` ended with "a stop here would
+/// not be judged, or the policy would not hold". Both say now that stops are judged and name
+/// the weak links; with another link not ready, both say a stop may be UNJUDGED. Exit 7 in both
+/// cases, as before.
+#[test]
+fn doctor_and_the_start_agree_on_a_chain_whose_only_links_not_ready_are_weak() {
+    let (scratch, root, home, script, _log, exit_file) = gate_fixture("cli-doctor-weak");
+    let judge_arg = ["--judge", script.to_str().unwrap()];
+    let (again, _, _) = judge(&scratch, &unverified_hold());
+    assert_eq!(again, script);
+    std::fs::write(&exit_file, "8").unwrap();
+    let error = |stderr: &str| {
+        stderr
+            .lines()
+            .find(|line| line.starts_with("error: "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // no hook registered: a link that is not weak
+    let (code, _, stderr) = doctor_gate(&root, &home, &judge_arg);
+    assert_eq!(
+        (code, error(&stderr).as_str()),
+        (
+            7,
+            "error: the chain is not ready: stops here may be UNJUDGED, or the policy may not hold"
+        ),
+        "not weak"
+    );
+    let (_, stdout, _) = hook(
+        "session-start",
+        &judge_arg,
+        &input("SessionStart", &root, "s1", false),
+    );
+    assert!(
+        stdout.contains("- The chain is not ready, so stops may be UNJUDGED: "),
+        "{stdout}"
+    );
+    std::fs::create_dir(root.join(".claude")).unwrap();
+    std::fs::write(
+        root.join(".claude/settings.local.json"),
+        stop_hook_settings(&script),
+    )
+    .unwrap();
+    let (code, doc, stderr) = doctor_gate(&root, &home, &judge_arg);
+    assert_eq!(
+        (code, error(&stderr).as_str()),
+        (
+            7,
+            "error: the chain is not ready: stops here will be judged, but some links are weak: policy_protects_itself, claims_verified"
+        ),
+        "weak: {doc:#}"
+    );
+    let (_, stdout, _) = hook(
+        "session-start",
+        &judge_arg,
+        &input("SessionStart", &root, "s2", false),
+    );
+    assert!(
+        stdout.contains("- Stops will be judged. Some links are weak: policy_protects_itself: "),
+        "{stdout}"
+    );
+    // and a stop is judged: a verdict (a hold), not UNJUDGED
+    let decision = stop_from(&root, "s2", &script);
+    assert!(allowed(&decision).contains("HOLD"), "{decision}");
+}
+
 /// The records of the project's ledger (F11), each line as JSON; none when it is not there.
 fn ledger(root: &Path) -> Vec<Value> {
     std::fs::read_to_string(root.join(".git/deep-diff-forge/ledger.jsonl"))

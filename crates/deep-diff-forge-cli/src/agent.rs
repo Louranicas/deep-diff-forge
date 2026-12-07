@@ -154,6 +154,30 @@ fn setup(args: &[String]) {
     }
 }
 
+/// What `agent doctor --gate`'s `error:` line says after "the chain is not ready: ", from the
+/// links that are not: where they are only the weak ones a session's start names as weak, stops
+/// are judged, as the start says ("Stops will be judged. One link is weak: …"); otherwise a
+/// stop may be UNJUDGED, as the start says. It said "a stop here would not be judged, or the
+/// policy would not hold" in both cases (register KI-362, a real client session of 0.11.2:
+/// under `forge-warden init`'s starter policy a commit passed and a change was failed).
+fn not_ready_words(checks: &[Check]) -> String {
+    let weak = [crate::hook::PROTECTS_ITSELF, crate::hook::CLAIMS_VERIFIED];
+    let failed: Vec<&str> = checks.iter().filter(|c| !c.ok).map(|c| c.name).collect();
+    if !failed.is_empty() && failed.iter().all(|name| weak.contains(name)) {
+        format!(
+            "stops here will be judged, but {}: {}",
+            if failed.len() == 1 {
+                "one link is weak"
+            } else {
+                "some links are weak"
+            },
+            failed.join(", ")
+        )
+    } else {
+        "stops here may be UNJUDGED, or the policy may not hold".to_owned()
+    }
+}
+
 /// Refuses `agent setup`'s command line: the reason, the usage, exit 2.
 fn setup_refused(reason: &str) -> ! {
     eprintln!("error: {reason}");

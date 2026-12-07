@@ -410,6 +410,16 @@ differently.
   Where Git cannot read the commit's tree, it says `the policy file "warden.toml" at HEAD could not
   be read from Git: …` with Git's command and status. The link is not ready in both cases and the
   exit status is 7, as before.
+- **Reports differently than 0.11.2: `agent doctor --gate`'s `error:` line says what a session's
+  start says** (register KI-362, found in a real client session of 0.11.2). Under the starter
+  policy of `forge-warden init` (one link not ready, `claims_verified`) it ended "error: the chain
+  is not ready: a stop here would not be judged, or the policy would not hold", while the start of
+  a session said "Stops will be judged" and its stops were judged. Where the only links not ready
+  are the weak ones the start names (`policy_protects_itself`, `claims_verified`) it now says
+  "error: the chain is not ready: stops here will be judged, but one link is weak:
+  claims_verified" (or "some links are weak: …" with each named); otherwise "error: the chain is
+  not ready: stops here may be UNJUDGED, or the policy may not hold", as the start says "stops may
+  be UNJUDGED". Exit 7 in both, as before.
 - **Reports differently than 0.11.2: the council's size refusal at exactly its limit** (register
   KI-385). A Podman answer of exactly 65,536 bytes is refused, as before, read whole: the read cannot
   tell it from a longer one. It was said to be "larger than the controller reads (65536 bytes)"; the

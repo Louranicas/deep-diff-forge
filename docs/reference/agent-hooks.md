@@ -60,8 +60,10 @@ forge-warden was not part of the walk):
    session's base commit, and the starter policy holds an uncommitted change of the client's
    settings for a person.
 5. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
-   ready, `claims_verified` ("under this policy only a commit can pass"); a session's start says
-   "One link is weak: claims_verified" and its stops are judged.
+   ready, `claims_verified` ("under this policy only a commit can pass"), and its standard error
+   says "error: the chain is not ready: stops here will be judged, but one link is weak:
+   claims_verified"; a session's start says "One link is weak: claims_verified" and its stops are
+   judged.
 
 In a session after that, a commit with one parent passed at the next stop (silent, a `pass` in
 the ledger), and an uncommitted file holding a credential was a fail that blocked the stop.
