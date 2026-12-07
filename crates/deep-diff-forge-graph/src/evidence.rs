@@ -31,9 +31,9 @@
 //! no answer is lower than that release's.
 
 use crate::lexical::{
-    Carried, Language, Readings, RustStart, ScanState, carried_view, code_view, has_token,
-    is_boundary_blocker, is_ident, rust_legacy_views, rust_shebang, rust_side, rust_white,
-    scalar_reading, toml_strings,
+    Carried, Language, Readings, RustStart, ScanState, carried_view, code_view, has_rust_token,
+    has_token, is_boundary_blocker, is_ident, rust_legacy_views, rust_name_at, rust_shebang,
+    rust_side, rust_white, scalar_reading, toml_strings,
 };
 use crate::rust_tokens;
 use deep_diff_forge_core::{FileStatus, HunkId, PatchHunk, PatchLine, PatchLineKind, ReviewFile};
@@ -2150,7 +2150,7 @@ fn texts_found(
 /// The view a rule reads, with the listed floor exceptions to "nothing scores lower than 0.8.3"
 /// (owner decision OD-E, 2026-11-23; T-08): the Rust rule of `check_suppressed` reads the code in
 /// every reading, its released rows too, so `#[allow(` in a comment or a string, which switches
-/// nothing off, is no suppression. The other exception is in [`tokens_hit`].
+/// nothing off, is no suppression. The other two exceptions are in [`tokens_hit`].
 fn floor_view(rule: &Rule) -> View {
     if rule.signal == S::CheckSuppressed && rule.scope == Scope::Languages(RUST) {
         View::Code
@@ -2162,14 +2162,25 @@ fn floor_view(rule: &Rule) -> View {
 /// Whether `text` holds one of a rule's `tokens`, with the second listed floor exception (OD-E):
 /// `r#unsafe` is an identifier named `unsafe`, not the keyword, so `unsafe_added` reads the text
 /// with each such name blanked ([`without_raw_prefixes`], which the views of this version are
-/// read through already; the readings of 0.8.3 and 0.8.4 have their own views). A raw
-/// identifier that only begins `r#unsafe` (`r#unsafeunsafe`) is not that name (KI-360).
+/// read through already, but for this name: [`od_e_view`]; the readings of 0.8.3 and 0.8.4 have
+/// their own views). A raw identifier that only begins `r#unsafe` (`r#unsafeunsafe`,
+/// `r#unsafeé`) is not that name (KI-360).
+///
+/// The third listed floor exception (KI-368): a token that a Rust identifier continues past
+/// ASCII is part of that identifier. A rule of a Rust file, in every reading (those of 0.8.3
+/// and 0.8.4 too), reads its tokens with [`has_rust_token`]: after a character past ASCII that
+/// goes on a name (`XID_Continue`, [`crate::lexical::continues_rust_name`]) a token that
+/// begins with a name character is none (`éunsafe`), and so is one that ends with a name
+/// character before such a character (`unsafeé`). The compiler's white space past ASCII, and
+/// every character outside `XID_Continue`, still ends a token there. Every release from 0.8.3
+/// to 0.11.2 reported such a token.
 fn tokens_hit(rule: &Rule, text: &str, tokens: &[&str]) -> bool {
     let unraw = (rule.signal == S::UnsafeAdded)
         .then(|| without_raw_prefixes(text))
         .flatten();
     let text = unraw.as_deref().unwrap_or(text);
-    tokens.iter().any(|t| token_in(text, t))
+    let rust = rule.scope == Scope::Languages(RUST);
+    tokens.iter().any(|t| token_in(text, t, rust))
 }
 
 /// What release 0.8.3 found in `hunk` of a Rust file, `legacy` being the rules of that release
@@ -2411,8 +2422,9 @@ impl<'a> RustText<'a> {
 
 /// One reading of a Rust text: each side that has a start read whole from it, exactly as the
 /// compiler would read that text from there, and never mixed with another reading. A raw
-/// identifier reads as the identifier it is ([`without_raw_prefixes`]). With the views, what
-/// each side's reading says of its strings (`None` for a side with no start).
+/// identifier reads as the identifier it is, `r#unsafe` as the name `unsafe` too
+/// ([`blank_raw_prefixes`]; the rule of `unsafe_added` reads it blanked, [`od_e_view`]). With
+/// the views, what each side's reading says of its strings (`None` for a side with no start).
 fn rust_reading(
     length: usize,
     old: &RustText,
@@ -2427,7 +2439,7 @@ fn rust_reading(
         };
         let read = rust_side(&side.texts, start);
         for (at, code) in side.places.iter().zip(read.views) {
-            let code = without_raw_prefixes(&code).unwrap_or(code);
+            let code = blank_raw_prefixes(&code, false).unwrap_or(code);
             if new_side {
                 lines[*at].1 = Some(code);
             } else {
@@ -2790,12 +2802,11 @@ fn view_matches(
             None
         };
         let raw = raw.as_deref().unwrap_or(line.text.as_str());
+        let unsafe_view = (language == Some(Language::Rust))
+            .then(|| view.and_then(|code| od_e_view(code, &line.text)))
+            .flatten();
         let hits = |rule: &Rule| {
-            let text = match rule.view {
-                View::Raw => raw,
-                // A rule that reads code needs a language; `Scope::Any` code rules have none.
-                View::Code => view.unwrap_or(line.text.as_str()),
-            };
+            let text = rule_text(rule, raw, view, unsafe_view.as_deref(), &line.text);
             match rule.matches {
                 Match::Tokens(tokens) => tokens_hit(rule, text, tokens),
                 Match::AnyCode => !text.trim().is_empty(),
@@ -2852,6 +2863,25 @@ fn view_matches(
     found
 }
 
+/// The text `rule` reads on a line of [`view_matches`]: the line as written (`raw`, its raw
+/// identifiers' prefixes blanked for Rust), or its code view, which a rule that reads code needs
+/// a language for (`Scope::Any` code rules have none: they read `line`). The view of a Rust
+/// reading keeps the name of `r#unsafe` for the reader of tokens (KI-369); the rule of
+/// `unsafe_added` reads it blanked (`unsafe_view`, OD-E, [`od_e_view`]).
+fn rule_text<'a>(
+    rule: &Rule,
+    raw: &'a str,
+    view: Option<&'a str>,
+    unsafe_view: Option<&'a str>,
+    line: &'a str,
+) -> &'a str {
+    match rule.view {
+        View::Raw => raw,
+        View::Code if rule.signal == S::UnsafeAdded => unsafe_view.or(view).unwrap_or(line),
+        View::Code => view.unwrap_or(line),
+    }
+}
+
 /// `text` with the prefix of each raw identifier blanked (`x.r#unwrap()` reads `x.  unwrap()`),
 /// or `None` when it holds none. To the compiler `r#unwrap` is the identifier `unwrap`, so a
 /// rule that reads a name has to read it the same way; the rules pass over whitespace, and the
@@ -2865,42 +2895,73 @@ fn view_matches(
 /// `r#unwrap` is the name as after a blank (fifth independent review, IR5-M-2: taken for part
 /// of a name, the mark left `x.<U+200E>r#unwrap()` and `#[<U+200E>r#ignore]` unread).
 fn without_raw_prefixes(text: &str) -> Option<String> {
+    blank_raw_prefixes(text, true)
+}
+
+/// `text` with the prefix of each raw identifier blanked as [`without_raw_prefixes`] does, but
+/// the name `unsafe` kept when `od_e` is false: the views of a Rust reading ([`rust_reading`])
+/// are read so, and the reader of tokens reads `r#unsafe` as the name `unsafe`, as it reads
+/// `r#foo` as `foo` (KI-369: `#[cfg(r#unsafe)]` over a test is a skip). The rule of
+/// `unsafe_added` still reads such a view with the name blanked ([`od_e_view`]).
+fn blank_raw_prefixes(text: &str, od_e: bool) -> Option<String> {
+    let mut out: Option<Vec<u8>> = None;
+    each_raw_prefix(text, |at, name| {
+        let out = out.get_or_insert_with(|| text.as_bytes().to_vec());
+        let name = if od_e { name } else { 2 };
+        out[at..at + name].fill(b' ');
+    });
+    // Only ASCII bytes (two or eight) were replaced by ASCII blanks: still UTF-8.
+    out.and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+/// Each raw identifier of `text`, in order, as the byte it starts at and how many of its bytes
+/// [`without_raw_prefixes`] blanks: eight for the name `unsafe` (OD-E), two (its `r#`) for any
+/// other.
+fn each_raw_prefix(text: &str, mut found: impl FnMut(usize, usize)) {
     let bytes = text.as_bytes();
     let in_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii();
     // Whether `before` ends in a white space character past ASCII (they are 2 or 3 bytes).
     let after_white = |before: &[u8]| {
         (2..=3).any(|n| before.len() >= n && rust_white(&before[before.len() - n..]) == n)
     };
-    let mut out: Option<Vec<u8>> = None;
     for (at, _) in text.match_indices("r#") {
         let starts = at == 0 || !in_name(bytes[at - 1]) || after_white(&bytes[..at]);
         let names = bytes
             .get(at + 2)
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || !b.is_ascii());
         if starts && names {
-            let out = out.get_or_insert_with(|| bytes.to_vec());
             // `r#unsafe` is the identifier `unsafe`, never the keyword: blanked whole (a listed
-            // floor exception, [`tokens_hit`]). A name that goes on with an ASCII letter, digit
-            // or `_` (`r#unsafe_x`, `r#unsafeunsafe`, `r#unsafereqwest`) is another name, and
-            // only its `r#` is blanked, as of any other: blanked whole, its rest stood alone and
-            // read as a word (KI-360: `r#unsafeunsafe` was unsafe code, `r#unsafereqwest::x` a
-            // fetch). After a byte past ASCII the eight stay blanked, as before: the token rules
-            // (`has_token`), the secret rows and `spaced` take such a byte for a boundary, so
-            // `unsafe` before it would read as the keyword (the token reader counts it as a name
-            // byte), and the compiler's white space past ASCII ends the name `unsafe` there.
-            // A limit retained (KI-368): Non-ASCII Rust identifier continuations after
-            // `r#unsafe` are treated as boundaries by signal matchers. Suffixes can become false
-            // findings, inflate score, and fill the 32-item evidence list.
-            let goes_on = bytes.get(at + 8).is_some_and(|b| is_ident(*b));
-            let name = if text[at + 2..].starts_with("unsafe") && !goes_on {
-                8
-            } else {
-                2
-            };
-            out[at..at + name].fill(b' ');
+            // floor exception, [`tokens_hit`]). A name that goes on (`r#unsafe_x`,
+            // `r#unsafeunsafe`, `r#unsafereqwest`, `r#unsafeé`) is another name, and only its
+            // `r#` is blanked, as of any other: blanked whole, its rest stood alone and read as
+            // a word (KI-360: `r#unsafeunsafe` was unsafe code, `r#unsafereqwest::x` a fetch).
+            // What goes on a name is the one definition the Rust token rules read
+            // (`continues_rust_name`, KI-368): an ASCII letter, digit or `_`, or a character
+            // of `XID_Continue` past ASCII (`r#unsafeé` is the name `unsafeé`, which raises no
+            // `unsafe_added`: the token rules read `unsafeé` as one name). The compiler's white
+            // space past ASCII (U+200E) and every other character outside `XID_Continue` end the
+            // name `unsafe`, and the eight stay blanked.
+            let unsafe_name = text[at + 2..].starts_with("unsafe") && !rust_name_at(text, at + 8);
+            found(at, if unsafe_name { 8 } else { 2 });
         }
     }
-    // Only ASCII bytes (two or eight) were replaced by ASCII blanks: still UTF-8.
+}
+
+/// `view`, a view of a Rust reading whose raw identifiers keep their names
+/// ([`blank_raw_prefixes`]), with the name `unsafe` blanked where `raw`, the line as written,
+/// holds `r#unsafe` and the view shows that name at the same bytes (a view blanks byte for
+/// byte): what the rule of `unsafe_added` reads (OD-E). `None` when nothing is blanked; only a
+/// line that holds `r#unsafe` is copied.
+fn od_e_view(view: &str, raw: &str) -> Option<String> {
+    if !raw.contains("r#unsafe") {
+        return None;
+    }
+    let mut out: Option<Vec<u8>> = None;
+    each_raw_prefix(raw, |at, name| {
+        if name == 8 && view.as_bytes().get(at..at + 8) == Some(b"  unsafe") {
+            out.get_or_insert_with(|| view.as_bytes().to_vec())[at + 2..at + 8].fill(b' ');
+        }
+    });
     out.and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
@@ -4058,7 +4119,10 @@ fn imports_module(code: &str, raw: &str, modules: &[&str]) -> bool {
     })
 }
 
-fn token_in(text: &str, token: &str) -> bool {
+/// Whether `text` holds `token` (a [`Match::Tokens`] entry), read as a rule of a Rust file
+/// reads it when `rust` ([`has_rust_token`], KI-368). No token of a Rust rule is a prefix
+/// token or ends its statement (a test holds it), so those two forms have no Rust reading.
+fn token_in(text: &str, token: &str, rust: bool) -> bool {
     let before = |i: usize| i == 0 || !is_boundary_blocker(text.as_bytes()[i - 1]);
     if let Some(prefix) = token.strip_suffix('*') {
         // A prefix token: a boundary before it, none required after.
@@ -4071,6 +4135,8 @@ fn token_in(text: &str, token: &str) -> bool {
                 text[i + whole.len()..].trim_start_matches(|c: char| c.is_ascii_whitespace());
             before(i) && after.bytes().next().is_none_or(|b| b",;#".contains(&b))
         })
+    } else if rust {
+        has_rust_token(text, token)
     } else {
         has_token(text, token)
     }
@@ -6021,7 +6087,8 @@ mod tests {
     /// view of the line ([`legacy_views`]) as it is, without the blanking of raw identifiers
     /// ([`without_raw_prefixes`]) that this version reads it through: OD-E's exception
     /// `r#unsafe` only takes away from 0.8.3's `unsafe`, and with the product's blanking alone
-    /// as the reference, a test agreed with KI-360's `unsafe` in `r#unsafeunsafe`.
+    /// as the reference, a test agreed with KI-360's `unsafe` in `r#unsafeunsafe`. The token is
+    /// read as 0.8.3 read it ([`unsafe_of_0_8_3`]), with the third listed floor exception by name.
     fn found_by_0_8_3(hunk: &PatchHunk, kind: &FileKind) -> Vec<(Side, S, u32)> {
         let rules: Vec<&Rule> = RELEASED_RULES
             .iter()
@@ -6048,12 +6115,32 @@ mod tests {
                             views
                                 .as_ref()
                                 .and_then(|views| views.lines[at].1.as_deref())
-                                .is_some_and(|view| has_token(view, "unsafe"))
+                                .is_some_and(unsafe_of_0_8_3)
                         })
                 }
                 _ => true,
             })
             .collect()
+    }
+
+    /// Whether the token `unsafe` stands in `view` (a view of release 0.8.3) as that release read
+    /// it, with ASCII boundaries, but for the third listed floor exception (KI-368): an
+    /// occurrence that a Rust name goes on past ASCII before or after (a character of
+    /// `XID_Continue` past ASCII, [`continues_rust_name`](crate::lexical::continues_rust_name))
+    /// is part of that name.
+    fn unsafe_of_0_8_3(view: &str) -> bool {
+        let bytes = view.as_bytes();
+        let continued = |c: Option<char>| {
+            c.is_some_and(|c| !c.is_ascii() && crate::lexical::continues_rust_name(c))
+        };
+        view.match_indices("unsafe").any(|(at, word)| {
+            let end = at + word.len();
+            let ascii = (at == 0 || !is_boundary_blocker(bytes[at - 1]))
+                && bytes.get(end).is_none_or(|b| !is_ident(*b));
+            ascii
+                && !continued(view[..at].chars().next_back())
+                && !continued(view[end..].chars().next())
+        })
     }
 
     /// The list 0.8.3 would print for `file`: what its reading alone finds in each hunk
@@ -6116,7 +6203,7 @@ mod tests {
     /// are cut, and in many a cut after the first 32 items of all readings would have dropped
     /// an item 0.8.3 listed.
     ///
-    /// Four lines in nine hold a token form: 0.8.3's own (`AKIA`), two of the seven 0.10.0
+    /// Four lines in ten hold a token form: 0.8.3's own (`AKIA`), two of the seven 0.10.0
     /// added and one of the six of 0.11.2, each built here at run time. What 0.8.3 lists and
     /// finds is read with its own eleven forms ([`found_by_0_8_3`]), not the product's table.
     /// Until KI-337 the lines held no token and the reference asked the product's own secret
@@ -6129,9 +6216,12 @@ mod tests {
     /// The reference cannot mark as 0.8.3's a `secret_like` or `unsafe_added` item that 0.8.3's
     /// own forms, or the token `unsafe` in 0.8.3's own view, do not find; it filters the
     /// product's reading of 0.8.3 and cannot add an item that reading loses, so for no signal
-    /// does it hold the property against such a loss. One line in nine is `r#unsafeunsafe`, a
+    /// does it hold the property against such a loss. One line in ten is `r#unsafeunsafe`, a
     /// raw identifier that only begins `r#unsafe` (KI-360): until package RAW-UNSAFE it was a
     /// false `unsafe_added` marked as 0.8.3's, and 32 of them pushed out an item 0.8.3 listed.
+    /// One line in ten holds names that go on past ASCII before and after `unsafe` (`xéunsafe`,
+    /// `unsafeλ`; KI-368, the third listed floor exception): until lane UNI each was a false
+    /// `unsafe_added` marked as 0.8.3's.
     #[test]
     fn the_bounded_list_holds_every_item_0_8_3_listed() {
         use std::fmt::Write as _;
@@ -6158,10 +6248,12 @@ mod tests {
             seed ^= seed << 17;
             usize::try_from(seed % (below as u64)).unwrap()
         };
-        // A rule token, a raw identifier that only begins `r#unsafe` (KI-360), or a token
-        // form: 0.8.3's, two of 0.10.0's, one of 0.11.2's.
+        // A rule token, a raw identifier that only begins `r#unsafe` (KI-360), names going on
+        // past ASCII into `unsafe` (KI-368), or a token form: 0.8.3's, two of 0.10.0's, one of
+        // 0.11.2's.
         let mut tokens: Vec<String> = ATOMS[..4].iter().map(|t| (*t).to_owned()).collect();
         tokens.push("r#unsafeunsafe".to_owned());
+        tokens.push("let x\u{e9}unsafe = unsafe\u{3bb};".to_owned());
         tokens.extend([
             format!("k = \"{}{}{}\";", "AK", "IA", "Q".repeat(16)),
             format!("k = \"{}{}{}\";", "glp", "at-", "q".repeat(20)),
@@ -9236,12 +9328,11 @@ mod tests {
     }
 
     /// OD-E with KI-360's repair: `r#unsafe` followed by anything else (punctuation, white space,
-    /// the end of the line) is the name `unsafe` and is still blanked whole; so is `r#unsafe`
-    /// followed by a character past ASCII, also where that character continues the name
-    /// (`r#unsafeé`, the identifier `unsafeé`), which raises no `unsafe_added` as since 0.11.0
-    /// (0.8.3 and 0.10.0 raise one). The compiler's white space past ASCII (U+200E, U+0085,
-    /// U+2028) ends the name there; a letter past ASCII (U+00E9) continues it, and
-    /// `has_token` takes it for a boundary (KI-368).
+    /// the end of the line) is the name `unsafe` and is still blanked whole. The compiler's white
+    /// space past ASCII (U+200E, U+0085, U+2028) ends the name there. A letter past ASCII
+    /// (U+00E9) continues it: `r#unsafeé` is the identifier `unsafeé`, whose `r#` alone is
+    /// blanked since lane UNI (KI-368), and which raises no `unsafe_added` as since 0.11.0
+    /// (0.8.3 and 0.10.0 raise one): the Rust token rules read `unsafeé` as one name.
     #[test]
     fn the_name_r_unsafe_is_blank_whole_whatever_else_follows_it() {
         for after in [
@@ -9290,6 +9381,467 @@ mod tests {
                 "OD-E: the name unsafe is not unsafe code: {line:?}"
             );
         }
+    }
+
+    /// Characters past ASCII that go on a Rust name (`XID_Continue`), each by its name and
+    /// written out here, not asked of the product's table: beside a token they make one
+    /// identifier of it to the compiler (rustc 1.99.1 compiles `let éunsafe`, `let unsafeé`,
+    /// `let a·unsafe`, `let unsafe\u{301}x`). Lane UNI's members (KI-368) put them before and
+    /// after the tokens of the Rust rules.
+    const NAME_GOES_ON: [(&str, char); 8] = [
+        ("e acute", '\u{e9}'),
+        ("Greek lambda", '\u{3bb}'),
+        ("Cyrillic pe", '\u{43f}'),
+        ("CJK ideograph", '\u{5909}'),
+        ("katakana ki", '\u{30ad}'),
+        ("combining acute", '\u{301}'),
+        ("middle dot", '\u{b7}'),
+        ("zero width joiner", '\u{200d}'),
+    ];
+
+    /// Characters that end a Rust token, each by its name: the compiler's five white space
+    /// characters past ASCII, characters outside `XID_Continue` that the compiler refuses there
+    /// (U+2003, U+00A0, U+2192) or skips at the top of a file (U+FEFF), and an ASCII blank.
+    /// Every release from 0.8.3 to 0.11.2 reports a token beside each, and so does this one
+    /// (the floor; a reading that took any character past ASCII for part of a name would not).
+    const NAME_ENDS: [(&str, char); 10] = [
+        ("next line U+0085", '\u{85}'),
+        ("left-to-right mark U+200E", '\u{200e}'),
+        ("right-to-left mark U+200F", '\u{200f}'),
+        ("line separator U+2028", '\u{2028}'),
+        ("paragraph separator U+2029", '\u{2029}'),
+        ("em space U+2003", '\u{2003}'),
+        ("no-break space U+00A0", '\u{a0}'),
+        ("rightwards arrow U+2192", '\u{2192}'),
+        ("byte order mark U+FEFF", '\u{feff}'),
+        ("blank", ' '),
+    ];
+
+    /// The lines of lane UNI's members: a token of a Rust rule with a character written straight
+    /// before it (`{L}`, the forms of tokens that begin with a name character) or straight after
+    /// it (`{R}`, the forms of tokens that end with one), and the signal of the rule.
+    const CONTINUED_FORMS: [(&str, S); 13] = [
+        ("let v = a{L}unsafe;", S::UnsafeAdded),
+        ("let c = a{L}Command::new(x);", S::ProcessSpawn),
+        ("use a{L}process::Command;", S::ProcessSpawn),
+        ("let r = a{L}reqwest::get(u);", S::NetworkFetch),
+        ("let r = a{L}ureq::get(u);", S::NetworkFetch),
+        ("let s = a{L}TcpStream::connect(a);", S::NetworkFetch),
+        ("let s = a{L}UdpSocket::bind(a);", S::NetworkFetch),
+        ("match r { a{L}Err(_) => {} }", S::ErrorSwallowed),
+        ("let v = unsafe{R}a;", S::UnsafeAdded),
+        ("let c = Command::new{R}a(x);", S::ProcessSpawn),
+        ("use std::process::Command{R}a;", S::ProcessSpawn),
+        ("let s = TcpStream::connect{R}a(a);", S::NetworkFetch),
+        ("let s = UdpSocket::bind{R}a(a);", S::NetworkFetch),
+    ];
+
+    /// The line of `form` with `c` written where it says.
+    fn continued(form: &str, c: char) -> String {
+        form.replace("{L}", &c.to_string())
+            .replace("{R}", &c.to_string())
+    }
+
+    /// The third listed floor exception (KI-368): a token that a Rust identifier continues past
+    /// ASCII is part of that identifier, and no reading finds it: not this version's, not that
+    /// of release 0.8.3 (`legacy_hits`), not that of 0.8.4 (`Asked::Released`). Every release
+    /// from 0.8.3 to 0.11.2 reported each of these lines (measured for `é`, Cyrillic, CJK, a
+    /// combining mark and the middle dot on the five binaries, lane UNI's PLAN). Beside a
+    /// character that ends a Rust token each is still found, by every reading that has its rule.
+    #[test]
+    fn a_token_a_rust_name_goes_on_past_ascii_is_no_token() {
+        let released = |file: &ReviewFile| -> Vec<S> {
+            let kind = FileKind::of(file);
+            let hunk = &file.patch_twin.hunks[0];
+            let rules: Vec<&Rule> = RELEASED_RULES
+                .iter()
+                .filter(|r| kind.admits(r.scope))
+                .collect();
+            let mut found: Vec<S> = released_hits(hunk, &kind.legacy_rules())
+                .iter()
+                .map(|hit| hit.signal)
+                .collect();
+            found.extend(
+                hunk_matches_in(hunk, kind.language, &rules, Asked::Released)
+                    .into_iter()
+                    .map(|(_, signal, _)| signal),
+            );
+            found
+        };
+        for (form, signal) in CONTINUED_FORMS {
+            for (name, c) in NAME_GOES_ON {
+                let file = added("src/a.rs", &[continued(form, c).as_str()]);
+                assert_eq!(signals(&file), [], "KI-368: {form} with the {name}");
+                assert_eq!(
+                    released(&file),
+                    [],
+                    "KI-368: the readings of 0.8.3 and 0.8.4, {form} with the {name}"
+                );
+            }
+            for (name, c) in NAME_ENDS {
+                let file = added("src/a.rs", &[continued(form, c).as_str()]);
+                assert_eq!(
+                    signals(&file),
+                    [signal],
+                    "the floor: {form} with the {name}"
+                );
+                // The releases' rules for Rust had no `error_swallowed`.
+                if signal != S::ErrorSwallowed {
+                    assert!(
+                        released(&file).contains(&signal),
+                        "the floor, the readings of 0.8.3 and 0.8.4: {form} with the {name}"
+                    );
+                }
+            }
+        }
+        // A real token beside the continued one is found.
+        for (name, c) in NAME_GOES_ON {
+            let line = format!("let a{c}unsafe = 1; unsafe {{ f() }}");
+            assert_eq!(
+                signals(&added("src/a.rs", &[line.as_str()])),
+                [S::UnsafeAdded],
+                "KI-368: the keyword after a name with the {name}"
+            );
+        }
+        // A token that begins with punctuation keeps the ASCII test before it: an attribute
+        // after a byte order mark on the first line of a file (the comparison corpus's BOM
+        // cases) is a suppression.
+        let file = parse("--- /dev/null\n+++ b/src/x.rs\n@@ -0,0 +1,2 @@\n+\u{feff}#[allow(dead_code)]\n+fn f() {}\n")
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            file_evidence(&file)
+                .iter()
+                .map(|e| (e.signal, e.line))
+                .collect::<Vec<_>>(),
+            [(S::CheckSuppressed, 1)],
+            "the floor: #[allow( after a byte order mark"
+        );
+        // OD-E's white space past ASCII ends the name `unsafe`; the keyword after it is found.
+        assert_eq!(
+            signals(&added(
+                "src/a.rs",
+                &["let r#unsafe\u{200e}= 1; unsafe { f() }"]
+            )),
+            [S::UnsafeAdded],
+            "the floor: the keyword after r#unsafe and a left-to-right mark"
+        );
+    }
+
+    /// A limit of the third floor exception, stated and pinned (lane UNI, ruling 0 row 3): a
+    /// character that goes on a name but cannot start one (the combining acute, U+0301), written
+    /// after a character that is no part of a name and straight before a token, makes the token
+    /// read as the end of a name, and it is not found. The compiler refuses that text: rustc
+    /// 1.99.1, `x; \u{301}unsafe { }`, "unknown start of token: \u{301}". Releases 0.8.3, 0.10.0,
+    /// 0.11.0, 0.11.1 and the 0.11.2 release candidate report `unsafe_added` for each line below
+    /// (measured, lane UNI `probe3.py`). One character more of look-back would keep the first
+    /// line and still drop the second (two marks), so the limit stays stated either way.
+    #[test]
+    fn a_mark_that_starts_no_name_before_a_token_is_read_as_a_name_stated() {
+        for line in [
+            "x; \u{301}unsafe { f() }",
+            "x; \u{301}\u{301}unsafe { f() }",
+            "let c = \u{301}Command::new(x);",
+        ] {
+            assert_eq!(
+                signals(&added("src/a.rs", &[line])),
+                [],
+                "KI-368, the stated limit: a line of {} bytes",
+                line.len()
+            );
+        }
+    }
+
+    /// Lane UNI's evidence list (KI-368): 33 added lines that each hold a name going on past
+    /// ASCII into `unsafe` (`x0éunsafe`), then a real unsafe block on line 35. Every release from
+    /// 0.8.3 to 0.11.2 lists 32 false items and leaves line 35 out (measured on the five
+    /// binaries); now line 35 is the one item, and the list is whole.
+    #[test]
+    fn names_that_go_on_past_ascii_push_no_real_item_off_the_list() {
+        let mut lines: Vec<String> = (0..33)
+            .map(|i| format!("let x{i}\u{e9}unsafe = {i};"))
+            .collect();
+        lines.push("unsafe { f() }".to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let ranked = crate::rank::RankedFile::scored(&added("src/a.rs", &lines));
+        let listed: Vec<(S, u32)> = ranked.evidence.iter().map(|e| (e.signal, e.line)).collect();
+        assert_eq!(listed, [(S::UnsafeAdded, 35)], "KI-368: the list");
+        assert!(!ranked.evidence_truncated, "KI-368: {listed:?}");
+    }
+
+    /// What stays of KI-368, stated and pinned (lane UNI, ruling 0 row 5): the secret rows read the
+    /// line as written, strings and comments too, and keep their ASCII boundary, because a
+    /// credential written straight after a letter past ASCII in a string or a comment is
+    /// plausibly real (prose in Japanese or Chinese has no spaces), and a hunk can begin inside a
+    /// string. So a credential form inside a Rust identifier that goes on past ASCII is a
+    /// `secret_like` item, and 33 such lines still push a real item off the list of 32 (measured
+    /// on the five binaries for the item; the list as below). Beside it, the forms in a string,
+    /// in a comment and in a hunk that begins inside a string are found, as by every release.
+    #[test]
+    fn a_credential_form_after_a_letter_past_ascii_is_still_read_stated() {
+        let akia = format!("{}{}{}", "AK", "IA", "Q".repeat(16));
+        let kana = "\u{30ad}\u{30fc}\u{306f}";
+        for (label, lines, line) in [
+            (
+                "an identifier (the stated limit)",
+                vec![format!("let \u{e9}{akia} = 1;")],
+                2,
+            ),
+            (
+                "a string after kana",
+                vec![format!("let k = \"{kana}{akia}\";")],
+                2,
+            ),
+            (
+                "a comment after ideographs",
+                vec![format!("// \u{5909}\u{6570}{akia}")],
+                2,
+            ),
+            (
+                "a string after e acute",
+                vec![format!("let k = \"\u{e9}{akia}\";")],
+                2,
+            ),
+            (
+                "a hunk that begins inside a string",
+                vec![format!("{kana}{akia} text"), "\";".to_owned()],
+                2,
+            ),
+        ] {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let found: Vec<(S, u32)> = file_evidence(&added("src/a.rs", &lines))
+                .iter()
+                .map(|e| (e.signal, e.line))
+                .collect();
+            assert!(
+                found.contains(&(S::SecretLike, line)),
+                "KI-368: {label}: {found:?} (lines of {} bytes)",
+                lines.iter().map(|l| l.len()).sum::<usize>()
+            );
+        }
+        let mut lines: Vec<String> = (0..33)
+            .map(|i| format!("let x{i}\u{e9}{akia} = {i};"))
+            .collect();
+        lines.push("unsafe { f() }".to_owned());
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let ranked = crate::rank::RankedFile::scored(&added("src/a.rs", &lines));
+        assert!(
+            ranked.evidence_truncated
+                && !ranked
+                    .evidence
+                    .iter()
+                    .any(|e| (e.signal, e.line) == (S::UnsafeAdded, 35)),
+            "KI-368, the stated limit: 33 credential forms in names push line 35 off ({} listed)",
+            ranked.evidence.len()
+        );
+    }
+
+    /// KI-369: the views of a Rust reading keep the name of `r#unsafe` for the reader of tokens,
+    /// so `#[cfg(r#unsafe)]` is a custom predicate as `#[cfg(r#foo)]` is (rustc 1.99.1: unset by
+    /// default, set by `--cfg 'r#unsafe'`), and `r#unsafe` compared with itself is a trivial
+    /// assertion. Releases 0.11.0 to 0.11.2 report nothing for these lines, 0.8.3 and 0.10.0 a
+    /// false `unsafe_added`. The rule of `unsafe_added` still reads the name blanked (OD-E).
+    #[test]
+    fn r_unsafe_is_the_name_unsafe_to_the_reader_of_tokens() {
+        for (raw, foo) in [
+            (
+                ["#[cfg(r#unsafe)]", "mod tests {}"],
+                ["#[cfg(r#foo)]", "mod tests {}"],
+            ),
+            (
+                ["#[cfg(all(test, r#unsafe))]", "mod tests {}"],
+                ["#[cfg(all(test, r#foo))]", "mod tests {}"],
+            ),
+            (
+                ["#[cfg(r#unsafe)]", "#[test] fn t() {}"],
+                ["#[cfg(r#foo)]", "#[test] fn t() {}"],
+            ),
+        ] {
+            let found = signals(&added("src/a.rs", &raw));
+            assert_eq!(found, signals(&added("src/a.rs", &foo)), "KI-369: {raw:?}");
+            assert_eq!(found, [S::TestSkipped], "KI-369: {raw:?}");
+        }
+        for line in [
+            "fn t() { assert_eq!(r#unsafe, r#unsafe); }",
+            "fn t() { assert!(r#unsafe == r#unsafe); }",
+        ] {
+            assert_eq!(
+                signals(&added("src/a.rs", &[line])),
+                [S::TrivialAssert],
+                "KI-369: {line}"
+            );
+        }
+        for line in ["let r#unsafe = 1;", "f(r#unsafe);", "r#unsafe { f() }"] {
+            assert_eq!(signals(&added("src/a.rs", &[line])), [], "OD-E: {line}");
+        }
+        assert_eq!(
+            od_e_view("#[cfg(  unsafe)]", "#[cfg(r#unsafe)]").as_deref(),
+            Some("#[cfg(        )]"),
+            "OD-E: the rule of unsafe_added reads the name blanked"
+        );
+        assert_eq!(
+            od_e_view("let s = \"        \";", "let s = \"r#unsafe\";"),
+            None,
+            "OD-E: a view that blanked a string is not copied"
+        );
+        assert_eq!(
+            od_e_view("  unsafe_x", "r#unsafe_x"),
+            None,
+            "KI-360: a name that goes on is not the name unsafe"
+        );
+    }
+
+    /// Lane UNI, `goes_on` (ruling 0 row 4): `r#unsafeé` is the name `unsafeé`, whose `r#` alone
+    /// is blanked; it raises nothing, nor does a suffix after it (KI-368 as registered: before
+    /// lane UNI each of these raised the suffix's signal on 0.8.3 to 0.11.2), and compared with
+    /// `unsafeé` it is a name compared with itself.
+    #[test]
+    fn r_unsafe_going_on_past_ascii_is_the_longer_name() {
+        assert_eq!(
+            without_raw_prefixes("r#unsafe\u{e9}").as_deref(),
+            Some("  unsafe\u{e9}"),
+            "KI-368: r#unsafe and e acute is the name unsafe and e acute"
+        );
+        assert_eq!(
+            without_raw_prefixes("r#unsafe\u{200e}").as_deref(),
+            Some("        \u{200e}"),
+            "OD-E: a left-to-right mark ends the name unsafe"
+        );
+        for line in [
+            "let r#unsafe\u{e9} = 1;",
+            "let r#unsafe\u{e9}unsafe = 1;",
+            "let x = r#unsafe\u{e9}reqwest::get(u);",
+            "let x = r#unsafe\u{e9}Command::new(u);",
+        ] {
+            assert_eq!(signals(&added("src/a.rs", &[line])), [], "KI-368: {line}");
+        }
+        assert_eq!(
+            signals(&added(
+                "src/a.rs",
+                &["fn t() { assert_eq!(r#unsafe\u{e9}, unsafe\u{e9}); }"]
+            )),
+            [S::TrivialAssert],
+            "a name past ASCII compared with itself"
+        );
+    }
+
+    /// No token of a rule of a Rust file is a prefix token or one that ends its statement, so
+    /// those two forms of [`token_in`] have no Rust reading (KI-368).
+    #[test]
+    fn no_rust_token_is_a_prefix_or_ends_its_statement() {
+        for rule in RULES.iter().chain(LEGACY_RUST_RULES).chain(RELEASED_RULES) {
+            if let (Scope::Languages(RUST), Match::Tokens(tokens)) = (rule.scope, rule.matches) {
+                for token in tokens {
+                    assert!(!token.ends_with(['*', '$']), "{token}");
+                }
+            }
+        }
+    }
+
+    /// The floor with its third listed exception (KI-368), held against generated lines and a
+    /// reference of this module's own: each line puts a token of the rules of 0.8.3 for Rust
+    /// between two neighbours drawn from ASCII bytes, the characters that end a Rust token
+    /// ([`NAME_ENDS`]) and those that go on a name ([`NAME_GOES_ON`]). The reference is the
+    /// released `has_token` over the view of release 0.8.3 ([`legacy_views`]), less this one
+    /// exception, by name: a neighbour from `NAME_GOES_ON` before a token (all of them begin with
+    /// a name character), or after one that ends with a name character. Every item the reference
+    /// finds is found by the reading of 0.8.3 and in the evidence; where the exception applies,
+    /// neither finds it. A reading that widened the exception (any character past ASCII taken for
+    /// part of a name) loses items beside U+2003, U+00A0, U+2192 and U+FEFF, which the reference
+    /// keeps.
+    #[test]
+    fn the_floor_holds_but_for_names_that_go_on_past_ascii() {
+        const ASCII: [char; 6] = [' ', '(', 'x', '_', '.', '='];
+        // A neighbour, whether it goes on a name, and whether it is a character past ASCII that is
+        // no white space (U+2003, U+00A0, U+2192, U+FEFF).
+        fn neighbour(next: &mut impl FnMut(usize) -> usize) -> (char, bool, bool) {
+            match next(3) {
+                0 => (ASCII[next(ASCII.len())], false, false),
+                1 => {
+                    let (_, c) = NAME_ENDS[next(NAME_ENDS.len())];
+                    let white = rust_white(c.to_string().as_bytes()) > 0;
+                    (c, false, !c.is_ascii() && !white)
+                }
+                _ => (NAME_GOES_ON[next(NAME_GOES_ON.len())].1, true, false),
+            }
+        }
+        const TOKENS: [(&str, &str, S); 7] = [
+            ("unsafe", " { f() }", S::UnsafeAdded),
+            ("Command::new", "(x);", S::ProcessSpawn),
+            ("process::Command", ";", S::ProcessSpawn),
+            ("reqwest::", "get(u);", S::NetworkFetch),
+            ("ureq::", "get(u);", S::NetworkFetch),
+            ("TcpStream::connect", "(a);", S::NetworkFetch),
+            ("UdpSocket::bind", "(a);", S::NetworkFetch),
+        ];
+        let mut seed = 0x5EED_0368_0369_0001_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (below as u64)).unwrap()
+        };
+        let (mut kept, mut excepted, mut kept_beside_other) = (0, 0, 0);
+        for _ in 0..3000 {
+            let count = 1 + next(6);
+            let mut lines = Vec::new();
+            let mut cases = Vec::new();
+            for _ in 0..count {
+                let (token, tail, signal) = TOKENS[next(TOKENS.len())];
+                let (left, left_goes_on, left_other) = neighbour(&mut next);
+                let (right, right_goes_on, right_other) = neighbour(&mut next);
+                let ends_in_name = token.ends_with(|c: char| c.is_ascii_alphanumeric());
+                let right = if ends_in_name {
+                    right.to_string()
+                } else {
+                    String::new()
+                };
+                lines.push(format!("a{left}{token}{right}{tail}"));
+                let exception = left_goes_on || (ends_in_name && right_goes_on);
+                let other = left_other || (ends_in_name && right_other);
+                cases.push((token, signal, exception, other));
+            }
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let file = added("src/a.rs", &refs);
+            let hunk = &file.patch_twin.hunks[0];
+            let views = legacy_views(hunk);
+            let kind = FileKind::of(&file);
+            let by_0_8_3: Vec<(S, u32)> = released_hits(hunk, &kind.legacy_rules())
+                .iter()
+                .map(|hit| (hit.signal, hit.number))
+                .collect();
+            let evidence: Vec<(S, u32)> = file_evidence(&file)
+                .iter()
+                .map(|e| (e.signal, e.line))
+                .collect();
+            for (at, (token, signal, exception, other)) in cases.into_iter().enumerate() {
+                let number = u32::try_from(at).unwrap() + 2;
+                let view = views.lines[at + 1].1.as_deref().unwrap();
+                if !has_token(view, token) {
+                    continue;
+                }
+                let item = (signal, number);
+                if exception {
+                    excepted += 1;
+                    assert!(
+                        !by_0_8_3.contains(&item) && !evidence.contains(&item),
+                        "KI-368: {token} beside a name going on past ASCII (line {number})"
+                    );
+                } else {
+                    kept += 1;
+                    kept_beside_other += usize::from(other);
+                    assert!(
+                        by_0_8_3.contains(&item) && evidence.contains(&item),
+                        "the floor: {token} on line {number} ({} bytes)",
+                        lines[at].len()
+                    );
+                }
+            }
+        }
+        assert!(
+            kept > 2000 && excepted > 1000 && kept_beside_other > 300,
+            "{kept} kept, {excepted} excepted, {kept_beside_other} kept beside a character outside XID_Continue"
+        );
     }
 
     /// The rows [`secret_of_0_8_3`] reads are release 0.8.3's eleven forms, row for row, as its
@@ -11697,17 +12249,17 @@ mod tests {
 
     #[test]
     fn a_prefix_token_needs_only_a_boundary_before() {
-        assert!(token_in("def test_x():", "def test*"));
-        assert!(token_in("os.execvp(a)", "os.exec*"));
-        assert!(!token_in("pos.execvp(a)", "os.exec*"));
-        assert!(!token_in("xdef test_x", "def test*"));
+        assert!(token_in("def test_x():", "def test*", false));
+        assert!(token_in("os.execvp(a)", "os.exec*", false));
+        assert!(!token_in("pos.execvp(a)", "os.exec*", false));
+        assert!(!token_in("xdef test_x", "def test*", false));
         // The byte before a prefix token, away from the start of the line.
-        assert!(token_in("x = os.execvp(a)", "os.exec*"));
-        assert!(token_in("f(os.execvp(a))", "os.exec*"));
-        assert!(!token_in("x = a.os.execvp(a)", "os.exec*"));
-        assert!(!token_in("x = $os.execvp(a)", "os.exec*"));
-        assert!(!token_in("x = _os.execvp(a)", "os.exec*"));
-        assert!(token_in("a unsafe b", "unsafe"));
+        assert!(token_in("x = os.execvp(a)", "os.exec*", false));
+        assert!(token_in("f(os.execvp(a))", "os.exec*", false));
+        assert!(!token_in("x = a.os.execvp(a)", "os.exec*", false));
+        assert!(!token_in("x = $os.execvp(a)", "os.exec*", false));
+        assert!(!token_in("x = _os.execvp(a)", "os.exec*", false));
+        assert!(token_in("a unsafe b", "unsafe", false));
     }
     /// Review V3 round 1, VD3-H-1: an attribute that only mentions `test` proves no test, so the
     /// panic path under it stands. Before, `#[cfg_attr(any(), test)]` on a production function

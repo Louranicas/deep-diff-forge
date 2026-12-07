@@ -1098,6 +1098,60 @@ pub fn has_token(text: &str, token: &str) -> bool {
     })
 }
 
+/// Whether `c` goes on a Rust name: an ASCII letter, digit or `_`, or past ASCII a character
+/// of `XID_Continue` by the table the lexer view reads names with (Unicode 18.0.0). The
+/// compiler's white space past ASCII is none, nor is any other character outside that table
+/// (U+00A0, U+2003, U+FEFF): a Rust token ends there. The one definition for the Rust line
+/// matchers ([`has_rust_token`], and what goes on after `r#unsafe` in `evidence`) (KI-368).
+#[must_use]
+pub fn continues_rust_name(c: char) -> bool {
+    rust::id_continue(c)
+}
+
+/// Whether the character that ends just before byte `at` of `text` goes on a Rust name
+/// ([`continues_rust_name`]). At most four bytes are read.
+fn rust_name_before(text: &str, at: usize) -> bool {
+    text.get(..at)
+        .and_then(|before| before.chars().next_back())
+        .is_some_and(continues_rust_name)
+}
+
+/// Whether the character that starts at byte `at` of `text` goes on a Rust name
+/// ([`continues_rust_name`]). At most four bytes are read.
+#[must_use]
+pub fn rust_name_at(text: &str, at: usize) -> bool {
+    text.get(at..)
+        .and_then(|after| after.chars().next())
+        .is_some_and(continues_rust_name)
+}
+
+/// [`has_token`] as the Rust rules read it (KI-368): a Rust name that goes on past ASCII is one
+/// name, so a token that begins with a name character is none after a character past ASCII
+/// that goes on a name (`éunsafe`), and one that ends with a name character is none before
+/// such a character (`unsafeé`). A token that begins with punctuation (`#[allow(`) keeps the
+/// ASCII test before it. Each match reads at most four bytes on each side and searches the
+/// table once or twice: a line costs what it is long.
+///
+/// A limit of this test (stated, not repaired): a character that goes on a name but cannot
+/// start one (a combining mark, U+0301), standing after a character that is no part of a name,
+/// is taken for the end of a name, so `x; \u{301}unsafe { f() }` has no token. The compiler
+/// refuses that text ("unknown start of token"); releases 0.8.3 to 0.11.2 report the token.
+#[must_use]
+pub fn has_rust_token(text: &str, token: &str) -> bool {
+    let bytes = text.as_bytes();
+    let starts_in_name = token.chars().next().is_some_and(continues_rust_name);
+    let ends_in_ident = token.as_bytes().last().copied().is_some_and(is_ident);
+    text.match_indices(token).any(|(start, _)| {
+        let before_ok = start == 0
+            || (!is_boundary_blocker(bytes[start - 1])
+                && (!starts_in_name
+                    || bytes[start - 1].is_ascii()
+                    || !rust_name_before(text, start)));
+        let after_ok = !ends_in_ident || !rust_name_at(text, start + token.len());
+        before_ok && after_ok
+    })
+}
+
 /// A YAML line's code view as YAML reads a key and its value: a quoted scalar is its content
 /// (`contents: 'write'` and `"contents": "write"` read `contents: write`), and the blanks
 /// around the `:` that ends a key are one space after it (`contents : write`). `None` when it
@@ -3464,6 +3518,73 @@ mod tests {
         assert!(!has_token("a unsafe9", "unsafe"));
         // A token ending in punctuation needs no boundary after it.
         assert!(has_token("a eval(x", "eval("));
+    }
+
+    /// KI-368: the Rust reading of a token agrees with [`has_token`] on ASCII text, and past ASCII
+    /// a character of `XID_Continue` goes on the name the token stands in, before it (when the
+    /// token begins with a name character) or after it (when it ends with one). The compiler's
+    /// white space past ASCII, and characters outside `XID_Continue`, end it.
+    #[test]
+    fn rust_tokens_end_where_a_rust_name_ends() {
+        for text in [
+            "unsafe {",
+            "unsafely",
+            "not_unsafe",
+            "a unsafe",
+            "a x.unsafe",
+            "a $unsafe",
+            "a _unsafe",
+            "a 9unsafe",
+            "a unsafe_x",
+            "a unsafe9",
+            "aunsafe unsafe",
+            "",
+            "#[allow(x)]",
+            "x#[allow(x)]",
+            ".#[allow(x)]",
+        ] {
+            for token in ["unsafe", "#[allow("] {
+                assert_eq!(
+                    has_rust_token(text, token),
+                    has_token(text, token),
+                    "{text:?} {token}"
+                );
+            }
+        }
+        for joined in [
+            '\u{e9}', '\u{3bb}', '\u{43f}', '\u{5909}', '\u{301}', '\u{b7}', '\u{200d}',
+        ] {
+            assert!(continues_rust_name(joined), "{joined:?}");
+            assert!(
+                !has_rust_token(&format!("a{joined}unsafe {{"), "unsafe"),
+                "{joined:?}"
+            );
+            assert!(
+                !has_rust_token(&format!("unsafe{joined}"), "unsafe"),
+                "{joined:?}"
+            );
+            // Punctuation first: the ASCII test before it.
+            assert!(
+                has_rust_token(&format!("a{joined}#[allow(x)]"), "#[allow("),
+                "{joined:?}"
+            );
+        }
+        for ends in [
+            '\u{85}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{2003}', '\u{a0}',
+            '\u{2192}', '\u{feff}', '\u{200b}',
+        ] {
+            assert!(!continues_rust_name(ends), "{ends:?}");
+            assert!(
+                has_rust_token(&format!("a{ends}unsafe {{"), "unsafe"),
+                "{ends:?}"
+            );
+            assert!(
+                has_rust_token(&format!("unsafe{ends}{{"), "unsafe"),
+                "{ends:?}"
+            );
+        }
+        assert!(has_rust_token("\u{e9} unsafe", "unsafe"));
+        assert!(has_rust_token("a\u{e9}unsafe unsafe {", "unsafe"));
     }
     /// The views of Rust `lines`, read in order from a fresh state, and the state after them.
     fn lexer_lines(lines: &[&str]) -> (Vec<String>, RustLexerState) {
