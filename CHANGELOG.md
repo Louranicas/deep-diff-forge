@@ -554,6 +554,11 @@ changes (register KI-362, its six items of 2026-12-06).
   check` stops before it judges (no judge, among others), its text form said "base: none (none)",
   also with `--session` and `--base`; it now says "base: not named: the check judged nothing (the
   UNJUDGED line above says why)". The `--json` form keeps `base: null`.
+- **Reports differently than 0.11.2: an `eval` that fails names its corpus.** Outside a clone it
+  said only "error: eval: MANIFEST.json: No such file or directory (os error 2)". The error is now
+  followed by "note: the default corpus is fixtures/eval under the current directory: run eval
+  from a clone's root or give --corpus DIR", or, with `--corpus`, "note: the corpus is the
+  directory --corpus names: DIR". The error line and the exit status stay.
 
 ## [0.11.2] - 2026-12-08
 

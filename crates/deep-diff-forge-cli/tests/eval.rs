@@ -1050,3 +1050,55 @@ fn the_figures_in_the_documents_are_the_measured_ones() {
     let cases = format!("`fixtures/eval` ({} cases,", receipt["cases"]);
     assert!(gate.contains(&cases), "{cases} in: {gate}");
 }
+
+/// Register KI-362, lane CLI-2, item 5: `eval` outside a clone said only "error: eval:
+/// MANIFEST.json: No such file or directory (os error 2)", naming neither the corpus nor
+/// `--corpus`. Its error now has a note after it: without `--corpus`, the default corpus and how
+/// to reach it; with it, the directory it named. The error line and the exit status (3) stay.
+/// The control: the corpus of the repository is scored from its root.
+#[test]
+fn an_eval_that_fails_names_its_corpus() {
+    let empty = Scratch::new("eval-no-corpus");
+    let missing = empty.join("nowhere");
+    for (args, note) in [
+        (
+            &["eval"][..],
+            "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR".to_owned(),
+        ),
+        (
+            &["eval", "--corpus", missing.to_str().unwrap()],
+            format!(
+                "note: the corpus is the directory --corpus names: {}",
+                missing.display()
+            ),
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .current_dir(empty.path())
+            .args(args)
+            .output()
+            .expect("run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            stderr,
+            format!(
+                "error: eval: MANIFEST.json: No such file or directory (os error 2)\n{note}\n"
+            ),
+            "{args:?}: the note"
+        );
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .current_dir(&root)
+        .args(["eval", "--json"])
+        .output()
+        .expect("run");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the control: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

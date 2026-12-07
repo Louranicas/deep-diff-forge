@@ -204,7 +204,7 @@ deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-
 ```bash
 deep-diff-forge findings verify --findings FILE [--require-all] [--require-findings] [--require-files] [--require-hunks]  # verified-agent-findings.md
 deep-diff-forge bench [--quick] [--workload NAME]... [--json]   # evaluation.md (deep-diff-forge.bench.v0)
-deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure); the default corpus is fixtures/eval under the current directory: run it from a clone's root or give --corpus DIR (else exit 3, MANIFEST.json not found)
+deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure); the default corpus is fixtures/eval under the current directory: run it from a clone's root or give --corpus DIR (else exit 3, MANIFEST.json not found; from 0.11.3 the error is followed by "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR", or with --corpus by the directory it names)
 deep-diff-forge learn status [--json]                 # local receipts, scores, trust verdict
 echo '<receipt>' | deep-diff-forge learn record --stdin
 deep-diff-forge analyze <patch-file> <base-dir> <candidate-dir>   # deep-diff-forge.analysis.v1

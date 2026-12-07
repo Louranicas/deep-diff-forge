@@ -1658,6 +1658,8 @@ fn bench_cmd(opts: &[String]) {
 }
 
 const EVAL_USAGE: &str = "deep-diff-forge eval [--corpus DIR] [--json]";
+/// What an `eval` that failed without `--corpus` says after its error: which corpus it read.
+const EVAL_DEFAULT_CORPUS: &str = "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR";
 
 /// `eval`: score the engine against the labelled corpus in DIR (default `fixtures/eval`) and
 /// print `deep-diff-forge.eval.v0` (`--json`) or a summary, which lists each declared miss. Exit 0
@@ -1673,11 +1675,21 @@ fn eval_cmd(opts: &[String]) {
         },
         EVAL_USAGE,
     );
-    let dir = flag_value(opts, "--corpus").unwrap_or_else(|| "fixtures/eval".to_owned());
-    let receipt = match eval::run(std::path::Path::new(&dir)) {
+    let named = flag_value(opts, "--corpus");
+    let dir = named.as_deref().unwrap_or("fixtures/eval");
+    let receipt = match eval::run(std::path::Path::new(dir)) {
         Ok(receipt) => receipt,
         Err(err) => {
             eprintln!("error: eval: {}", display_safe(&err.to_string()));
+            // (which corpus that was: the error names a file of it only; register KI-362)
+            if let Some(dir) = &named {
+                eprintln!(
+                    "note: the corpus is the directory --corpus names: {}",
+                    display_safe(dir)
+                );
+            } else {
+                eprintln!("{EVAL_DEFAULT_CORPUS}");
+            }
             std::process::exit(match err {
                 eval::EvalError::Read(_) | eval::EvalError::Encoding(_) => exit::IO,
                 eval::EvalError::Corpus(_) => exit::INVALID_INPUT,

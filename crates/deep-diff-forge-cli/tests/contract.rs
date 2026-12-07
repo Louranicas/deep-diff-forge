@@ -2927,4 +2927,11 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         hooks.contains(&format!("its text form says \"{no_base}\"")),
         "agent check's base line: agent-hooks.md"
     );
+    // item 5: what eval says after its error without --corpus
+    let main = repo_text("crates/deep-diff-forge-cli/src/main.rs");
+    let corpus = product_const(&main, "EVAL_DEFAULT_CORPUS");
+    assert!(
+        commands.contains(&format!("the error is followed by \"{corpus}\"")),
+        "eval's note: commands.md"
+    );
 }
