@@ -208,6 +208,7 @@ fn hook_in_owned(
         let above = git_above(&dir);
         (dir, above)
     });
+    let ran = Ran::begin(event, extra, input);
     let mut child = command.spawn().unwrap();
     let out = if let Some(owner) = owner {
         owned_output(owner, child, input.to_string().as_bytes())
@@ -220,6 +221,7 @@ fn hook_in_owned(
             .unwrap();
         child.wait_with_output().unwrap()
     };
+    ran.end(&out);
     if let Some((dir, above)) = made {
         let above = above.or_else(|| git_above(&dir));
         note_what_a_hook_met(event, input, &dir, above);
@@ -2528,17 +2530,29 @@ fn stop_from_owned(cwd: &Path, session: &str, judge: &Path, owner: Option<&Stops
         |_| {},
         owner,
     );
-    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "{stdout}{}",
+        what_the_hooks_did()
+    );
     if stdout.is_empty() {
         Value::Null
     } else {
-        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"))
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{e}: {stdout:?}{}", what_the_hooks_did()))
     }
 }
 
-/// The reason a stop was blocked with; panics when it was not blocked.
+/// The reason a stop was blocked with; panics when it was not blocked, with what the hooks of
+/// the test did ([`what_the_hooks_did`]).
 fn blocked(decision: &Value) -> &str {
-    assert_eq!(decision["decision"], "block", "{decision}");
+    assert_eq!(
+        decision["decision"],
+        "block",
+        "{decision}{}",
+        what_the_hooks_did()
+    );
     decision["reason"].as_str().unwrap()
 }
 
@@ -2547,15 +2561,19 @@ fn stop_words(decision: &Value) -> &str {
     decision["reason"]
         .as_str()
         .or_else(|| decision["systemMessage"].as_str())
-        .unwrap_or_else(|| panic!("the stop said nothing: {decision}"))
+        .unwrap_or_else(|| panic!("the stop said nothing: {decision}{}", what_the_hooks_did()))
 }
 
 /// The message of a stop that was allowed with something said; panics on a block or silence.
 fn allowed(decision: &Value) -> &str {
-    assert!(decision.get("decision").is_none(), "{decision}");
+    assert!(
+        decision.get("decision").is_none(),
+        "{decision}{}",
+        what_the_hooks_did()
+    );
     decision["systemMessage"]
         .as_str()
-        .unwrap_or_else(|| panic!("the stop said nothing: {decision}"))
+        .unwrap_or_else(|| panic!("the stop said nothing: {decision}{}", what_the_hooks_did()))
 }
 
 /// Independent review of the hooks, HR-H-1. The repository that was judged was the one the
@@ -21437,4 +21455,249 @@ fn more_unread_files_than_are_named_are_counted_whole() {
         lines.len() == 33 && lines[32] == "and 2 more files",
         "agent check: {doc:#}"
     );
+}
+
+// ---- Lane HOOKS-2 of 0.11.3 (register KI-398): what the hooks of a test did, said when a member
+// that wants an answer from a stop gets none ----
+
+/// The most hooks of one test thread [`RAN`] keeps, the latest.
+const RAN_KEPT: usize = 24;
+
+/// The most characters [`what_the_hooks_did`] shows of one output or file: its end.
+const SHOWN_CHARS: usize = 6_000;
+
+thread_local! {
+    /// The hooks this test's thread ran ([`hook_in_owned`]), the latest [`RAN_KEPT`].
+    static RAN: std::cell::RefCell<std::collections::VecDeque<Kept>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// One hook a test ran, as [`what_the_hooks_did`] says it: the event, the session (a member's
+/// case is its session), the directory, the arguments, when it began by the wall clock, how long
+/// it took by the monotonic clock and by the wall clock (two that differ much say the wall clock
+/// was stepped), its exit and its whole output.
+struct Ran {
+    event: String,
+    session: String,
+    cwd: String,
+    extra: Vec<String>,
+    wall: std::time::SystemTime,
+    began: std::time::Instant,
+}
+
+impl Ran {
+    fn begin(event: &str, extra: &[&str], input: &Value) -> Self {
+        Self {
+            event: event.to_owned(),
+            session: input["session_id"].as_str().unwrap_or_default().to_owned(),
+            cwd: input["cwd"].as_str().unwrap_or_default().to_owned(),
+            extra: extra.iter().map(|word| (*word).to_owned()).collect(),
+            wall: std::time::SystemTime::now(),
+            began: std::time::Instant::now(),
+        }
+    }
+
+    /// Kept, with what the hook's process gave: only its words, nothing read or run.
+    fn end(self, out: &std::process::Output) {
+        let took = self.began.elapsed();
+        let by_wall = std::time::SystemTime::now()
+            .duration_since(self.wall)
+            .map_or_else(
+                |e| format!("-{:.3}", e.duration().as_secs_f64()),
+                |d| format!("{:.3}", d.as_secs_f64()),
+            );
+        let at = self
+            .wall
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let line = format!(
+            "{} of session {:?} in {}, arguments {:?}: began at {at:.3} (wall clock, seconds since 1970), took {:.3} s (monotonic) and {by_wall} s (wall clock); exit {:?}\n  stdout ({} bytes): {:?}\n  stderr ({} bytes): {:?}",
+            self.event,
+            self.session,
+            self.cwd,
+            self.extra,
+            took.as_secs_f64(),
+            out.status.code(),
+            out.stdout.len(),
+            end_of(&String::from_utf8_lossy(&out.stdout)),
+            out.stderr.len(),
+            end_of(&String::from_utf8_lossy(&out.stderr)),
+        );
+        RAN.with(|ran| {
+            let mut ran = ran.borrow_mut();
+            if ran.len() == RAN_KEPT {
+                ran.pop_front();
+            }
+            ran.push_back(Kept {
+                line,
+                event: self.event,
+                session: self.session,
+                cwd: self.cwd,
+                extra: self.extra,
+            });
+        });
+    }
+}
+
+/// What [`RAN`] keeps of a hook.
+struct Kept {
+    line: String,
+    event: String,
+    session: String,
+    cwd: String,
+    extra: Vec<String>,
+}
+
+/// The last [`SHOWN_CHARS`] characters of `text`, said to be cut where they are.
+fn end_of(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= SHOWN_CHARS {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().skip(count - SHOWN_CHARS).collect();
+    format!(
+        "(the first {} characters are left out) {kept}",
+        count - SHOWN_CHARS
+    )
+}
+
+/// What the hooks of this test's thread did, for the words of a member that wanted an answer
+/// from a stop and did not get it ([`blocked`], [`stop_words`], [`allowed`], [`stop_from`]).
+/// Register KI-398: once, on CI, a stop printed nothing where a block was owed, and the failure
+/// named neither the case nor anything the stop did. Made only when such a member fails: the
+/// hooks the thread ran (their cases, times, exits and whole outputs), and for the last stop
+/// the judge's log beside its program, the session states, the files of the project's own
+/// directory (its ledger) and Git's refs, reflogs and commits with their times. What it shows
+/// is the hooks' own words, the judge stand-in's log, file names, ids and times: no file of a
+/// working tree is read.
+fn what_the_hooks_did() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("\n---- what the hooks of this test did (register KI-398) ----\n");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let _ = writeln!(out, "said at {now:.3} (wall clock)");
+    let last_stop = RAN.with(|ran| {
+        let ran = ran.borrow();
+        if ran.is_empty() {
+            out.push_str("(no hook was run on this thread)\n");
+        }
+        for kept in ran.iter() {
+            let _ = writeln!(out, "- {}", kept.line);
+        }
+        ran.iter()
+            .rev()
+            .find(|kept| kept.event == "stop")
+            .map(|kept| (kept.session.clone(), kept.cwd.clone(), kept.extra.clone()))
+    });
+    let Some((session, cwd, extra)) = last_stop else {
+        return out;
+    };
+    let _ = writeln!(out, "the last stop: session (case) {session:?}");
+    if let Some(judge) = extra
+        .iter()
+        .position(|word| word == "--judge")
+        .and_then(|at| extra.get(at + 1))
+    {
+        out.push_str("the judge's log:\n");
+        shown_file(&mut out, &Path::new(judge).with_file_name("judge.log"));
+    }
+    if let Some(home) = HOME.with(|slot| slot.borrow().clone()) {
+        out.push_str("the session states:\n");
+        shown_dir(&mut out, &home.join(".local/state/deep-diff-forge/hooks"));
+    }
+    let cwd = Path::new(&cwd);
+    let common = git_says(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let common = Path::new(common.trim());
+    if common.is_absolute() && common.is_dir() {
+        out.push_str("the project's own directory:\n");
+        shown_dir(&mut out, &common.join("deep-diff-forge"));
+    } else {
+        let _ = writeln!(
+            out,
+            "no Git directory found from {}: {}",
+            cwd.display(),
+            common.display()
+        );
+    }
+    for args in [
+        &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+        &[
+            "reflog",
+            "show",
+            "--all",
+            "--date=raw",
+            "--format=%gd %H %gs",
+        ][..],
+        &[
+            "log",
+            "--all",
+            "--reflog",
+            "--format=%H %P committed %ct authored %at %s",
+        ][..],
+    ] {
+        let _ = write!(out, "git {}:\n{}", args.join(" "), git_says(cwd, args));
+    }
+    out
+}
+
+/// `path` for [`what_the_hooks_did`]: its name, its length and its end ([`end_of`]).
+fn shown_file(out: &mut String, path: &Path) {
+    use std::fmt::Write as _;
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let _ = writeln!(
+                out,
+                "{} ({} bytes):\n{}",
+                path.display(),
+                bytes.len(),
+                end_of(&String::from_utf8_lossy(&bytes))
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(out, "{}: {e}", path.display());
+        }
+    }
+}
+
+/// Every file in `dir` for [`what_the_hooks_did`] ([`shown_file`]), by name; a directory is named.
+fn shown_dir(out: &mut String, dir: &Path) {
+    use std::fmt::Write as _;
+    let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+        Err(e) => {
+            let _ = writeln!(out, "{}: {e}", dir.display());
+            return;
+        }
+    };
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            let _ = writeln!(out, "{} (a directory)", path.display());
+        } else {
+            shown_file(out, &path);
+        }
+    }
+}
+
+/// What `git ARGS` prints in `cwd` (with [`ISOLATE`]), its standard output then its errors, each
+/// cut to its end ([`end_of`]).
+fn git_says(cwd: &Path, args: &[&str]) -> String {
+    match Command::new("git")
+        .current_dir(cwd)
+        .envs(ISOLATE)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(said) => format!(
+            "{}{}",
+            end_of(&String::from_utf8_lossy(&said.stdout)),
+            end_of(&String::from_utf8_lossy(&said.stderr))
+        ),
+        Err(e) => format!("(git could not be run: {e})\n"),
+    }
 }
