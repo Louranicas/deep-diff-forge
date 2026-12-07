@@ -13838,6 +13838,47 @@ fn two_first_stops(
     session: &str,
     home: impl Fn() + Sync,
 ) -> Vec<Value> {
+    two_first_stops_timed(scratch, root, script, session, home).0
+}
+
+/// What the test saw of [`two_first_stops`] on its own monotonic clock, from just before the two
+/// stops were started (lane HOOKS of 0.11.3, register KI-386): when each stop's process was
+/// registered with its owner (right after it was started), when the first and the second new
+/// run of the judge were first seen in its log (looked at every 10 ms), and when each answer
+/// came back, in that order.
+#[derive(Debug, Default)]
+struct RaceTimes {
+    registered: Vec<std::time::Duration>,
+    first_run: Option<std::time::Duration>,
+    second_run: Option<std::time::Duration>,
+    answered: Vec<std::time::Duration>,
+}
+
+impl RaceTimes {
+    /// Whether the two stops were both running before the first stop's judge run began: only
+    /// then were they "two first stops at once". Decided from these times alone, before an
+    /// answer is read (register KI-386: in the one red run on macOS the second stop came to the
+    /// session's lock only after the first stop's 30 s of judging; whether its process had even
+    /// started by then was not recorded).
+    fn at_once(&self) -> bool {
+        match (self.registered.as_slice(), self.first_run) {
+            ([_, _], None) => true,
+            ([a, b], Some(run)) => *a.max(b) < run,
+            _ => false,
+        }
+    }
+}
+
+/// [`two_first_stops`] with what the test saw of it ([`RaceTimes`]).
+fn two_first_stops_timed(
+    scratch: &Scratch,
+    root: &Path,
+    script: &Path,
+    session: &str,
+    home: impl Fn() + Sync,
+) -> (Vec<Value>, RaceTimes) {
+    let began = std::time::Instant::now();
+    let mut times = RaceTimes::default();
     let (log, hold_marker, held) = (
         scratch.join("judge.log"),
         scratch.join("judge.hold"),
@@ -13863,13 +13904,21 @@ fn two_first_stops(
         drop(done);
         let mut said = Vec::new();
         while said.len() < 2 {
+            let seen = runs(&log);
+            if times.first_run.is_none() && seen > before {
+                times.first_run = Some(began.elapsed());
+            }
+            if times.second_run.is_none() && seen > before + 1 {
+                times.second_run = Some(began.elapsed());
+            }
             // `judge.held` is made after the holding run's line in the log, so with it there a
             // second new line is the other run's
-            if said.is_empty() && held.exists() && runs(&log) >= before + 2 {
+            if said.is_empty() && held.exists() && seen >= before + 2 {
                 let _ = std::fs::remove_file(&held);
             }
             match ended.recv_timeout(std::time::Duration::from_millis(10)) {
                 Ok(one) => {
+                    times.answered.push(began.elapsed());
                     if said.is_empty() {
                         let _ = std::fs::remove_file(&hold_marker);
                         let _ = std::fs::remove_file(&held);
@@ -13884,7 +13933,7 @@ fn two_first_stops(
                     let _ = std::fs::remove_file(&held);
                     let cleanup = stops.end_all();
                     panic!(
-                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}; the stops' processes registered at that point, with the observed cleanup result of each (process id, result): {cleanup:?}",
+                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}; the stops' processes registered at that point, with the observed cleanup result of each (process id, result): {cleanup:?}; what the test saw: {times:?}",
                         TWO_STOPS_LIMIT.as_secs(),
                         said.len(),
                         runs(&log) - before
@@ -13895,12 +13944,21 @@ fn two_first_stops(
         said
     });
     let _ = std::fs::remove_file(&hold_marker);
-    both
+    times.registered = stops
+        .registered()
+        .into_iter()
+        .map(|at| at.saturating_duration_since(began))
+        .collect();
+    (both, times)
 }
 
 /// How long [`two_first_stops`] waits for both stops: each has 45 s, and the held judge run at
 /// most the 30 s of one run; past this a stop is taken to hang.
 const TWO_STOPS_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How many attempts of [`two_first_stops_take_turns`] are made at most before its inconclusive
+/// attempts fail it (register KI-386).
+const RACE_ATTEMPTS: usize = 3;
 
 /// The one owner of the processes of [`two_first_stops`]'s stops (register KI-371). It holds each
 /// stop's child handle from the moment the stop is registered, right after its start, until it
@@ -13919,6 +13977,8 @@ struct Owned {
     ended: bool,
     /// Each registered stop's process id and its process.
     stops: Vec<(u32, Held)>,
+    /// When each was registered, in the same order (register KI-386: [`RaceTimes`]).
+    registered: Vec<std::time::Instant>,
 }
 
 /// One registered stop's process.
@@ -13954,6 +14014,7 @@ impl Stops {
     fn register(&self, child: std::process::Child) -> Result<usize, (u32, Cleanup)> {
         let mut owned = self.owned();
         let id = child.id();
+        owned.registered.push(std::time::Instant::now());
         owned.stops.push((id, Held::Running(child)));
         let index = owned.stops.len() - 1;
         if owned.ended {
@@ -13981,6 +14042,11 @@ impl Stops {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// When each stop was registered, in the order they were.
+    fn registered(&self) -> Vec<std::time::Instant> {
+        self.owned().registered.clone()
     }
 
     /// End the stops: for each that runs a kill is requested through its handle and the child is
@@ -18428,10 +18494,38 @@ fn a_git_directory_above_the_state_directory_changes_nothing_of_the_lock() {
 /// the state and the other finds the lock held (both block, as a failing tree blocks every
 /// stop); the client's continuing stop is then let through; and the state names the hooks' key
 /// (test T1, [`a_git_directory_above_the_state_directory_changes_nothing_of_the_lock`]).
+///
+/// The pair is "at once" only when the test saw both stops' processes started before the first
+/// run of the judge began ([`RaceTimes::at_once`], decided before an answer is read). An attempt
+/// that was not is inconclusive: it is printed with its times and made again in a fresh home, at
+/// most [`RACE_ATTEMPTS`] in all; that many inconclusive attempts fail the test with their times,
+/// they never pass it. The assertion of a conclusive attempt is the one it was (lane HOOKS of
+/// 0.11.3, register KI-386: red once on macOS, CI run 47759649087, not reproduced in 90 tries
+/// here; the times are what that run's failure did not say).
 fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, above: Above) {
-    fresh_home(scratch, "race-home", above);
-    let race_home = home();
-    let both = two_first_stops(scratch, root, script, "first", || home_is(&race_home));
+    let mut inconclusive = Vec::new();
+    let (both, times) = loop {
+        let name = match inconclusive.len() {
+            0 => "race-home".to_owned(),
+            n => format!("race-home-{}", n + 1),
+        };
+        fresh_home(scratch, &name, above);
+        let race_home = home();
+        let (both, times) =
+            two_first_stops_timed(scratch, root, script, "first", || home_is(&race_home));
+        if times.at_once() {
+            break (both, times);
+        }
+        eprintln!(
+            "{above:?}: attempt {} of two first stops is inconclusive, the second stop was not started before the first run of the judge began: {times:?}",
+            inconclusive.len() + 1
+        );
+        inconclusive.push(times);
+        assert!(
+            inconclusive.len() < RACE_ATTEMPTS,
+            "{above:?}: {RACE_ATTEMPTS} attempts of two first stops, none with both stops started before the first run of the judge began (no conclusive attempt is no pass): {inconclusive:?}"
+        );
+    };
     let blocks = both
         .iter()
         .filter(|said| said["decision"] == "block")
@@ -18447,7 +18541,8 @@ fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, abo
     assert_eq!(
         (blocks, waited),
         (2, 1),
-        "{above:?}: two first stops of a session ran at once: {both:?}"
+        "{above:?}: two first stops of a session ran at once: {both:?}; what the test saw (after {} inconclusive attempts): {times:?}",
+        inconclusive.len()
     );
     let (code, stdout, stderr) = hook(
         "stop",
