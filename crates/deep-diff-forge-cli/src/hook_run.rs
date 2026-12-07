@@ -4427,9 +4427,11 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 /// the calls made for a found project, as below), `TMPDIR`, `GIT_EXEC_PATH`, every name beginning
 /// `LD_` or `DYLD_`, and the caller's `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and
 /// `GIT_CONFIG_VALUE_<n>` when that set is well formed; then what the product sets, `LC_ALL=C` on
-/// every call among it. A set that is not well formed (the count not a decimal number, a pair below
-/// it not set, or another name beginning `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_` set) is refused:
-/// the hook starts no Git and says which variable and what is wrong, never a value. Measured with
+/// every call among it. A set that is not well formed (the count not unsigned decimal digits that
+/// fit the platform count, a pair below it not set, or another name beginning `GIT_CONFIG_KEY_` or
+/// `GIT_CONFIG_VALUE_` set) is refused. A malformed set starts no Git. The refusal may name
+/// environment variables and the numeric count. It does not echo the configuration key or its
+/// value. Measured with
 /// `agent check` on an ordinary repository (`each_measured_form_alone_leaves_the_judge_its_patch`,
 /// `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
 /// `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed

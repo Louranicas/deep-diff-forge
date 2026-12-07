@@ -436,7 +436,8 @@ fn each_measured_form_alone_leaves_the_judge_its_patch() {
 /// Ruling 0 of lane HOOKS-ENV, row 4: the caller's `GIT_CONFIG_COUNT` with its pairs is the
 /// operator's command-scope configuration, kept when well formed (here a key no Git reads,
 /// recorded on the hooks' Git calls; the judge receives the control's patch), and refused by name
-/// when not: the hook says which variable and what is wrong, never a value, and starts no Git.
+/// when not: the hook says which variable and what is wrong, starts no Git, and does not echo the
+/// configuration key or its value.
 #[test]
 fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
     let p = Probe::new("config-count");
@@ -494,14 +495,16 @@ fn a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not() {
     }
 }
 
-/// What `said` says, comparable across two probes: the probe's own path written `<P>`, and a line
-/// in which a path was cut to fit (with `…`) kept up to its first quote (the cut falls elsewhere
-/// for paths of another length).
+/// What `said` says, comparable across two probes: the probe's own path written `<P>`, and every
+/// line that holds a probe's path (`<P>`) or a path cut to fit (`…`) kept up to its first quote:
+/// a path's length differs between the probes (the process's directory counter can cross 9 to
+/// 10 between them), so one probe's line can be cut where the other's is not (the Claude
+/// reviewer's register item B of the confirming read).
 fn comparable(said: &str, p: &Probe) -> String {
     said.replace(p.base.to_str().unwrap(), "<P>")
         .lines()
         .map(|line| {
-            if line.contains('…') {
+            if line.contains('…') || line.contains("<P>") {
                 line.split('"').next().unwrap_or(line).to_owned()
             } else {
                 line.to_owned()
