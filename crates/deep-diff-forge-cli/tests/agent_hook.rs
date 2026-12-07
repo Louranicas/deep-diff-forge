@@ -16919,23 +16919,29 @@ fn blank_judge(path: &Path, bytes: u64) {
 /// Register KI-391: a judge stopped because its standard output passed the 4 MiB one run may
 /// write was said to have been stopped by time ("this run had 30.0 seconds, the most one run of
 /// the judge has") after about a second, and a judge that could not be started was said to have
-/// been stopped too. Each says its own cause now; the unit is UNJUDGED and never blocks, and the
-/// ledger's class is `time.judge_stopped`, as before. The control: exactly 4 MiB is read (and is
-/// no verdict). A run stopped by its time keeps its words (`…the most one run of the judge has`,
-/// held by the members of the time a run had).
+/// been stopped too, and so was a judge a signal ended (ruling 1 of lane CLI, row 5). Each says
+/// its own cause now; the unit is UNJUDGED and never blocks, and the ledger's class is
+/// `time.judge_stopped`, as before. The control: exactly 4 MiB is read (and is no verdict). A run
+/// stopped by its time keeps its words (`…the most one run of the judge has`, held by the members
+/// of the time a run had).
 #[test]
 fn a_judge_stopped_by_its_output_limit_or_never_started_says_its_cause() {
     let scratch = Scratch::new("cli-judge-cause");
     let root = repository(&scratch);
     std::fs::write(root.join("a.rs"), "fn a() { let x = 1; }\nfn b() {}\n").unwrap();
-    let (at_limit, over, unstarted) = (
+    let (at_limit, over, unstarted, killed) = (
         scratch.join("judge-at-limit"),
         scratch.join("judge-over"),
         scratch.join("judge-unstarted"),
+        scratch.join("judge-killed"),
     );
     blank_judge(&at_limit, 4_194_304);
     blank_judge(&over, 4_194_305);
     write_program(&unstarted, "#!/nonexistent/interpreter\nexit 0\n");
+    write_program(
+        &killed,
+        "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nkill -KILL $$\n",
+    );
     for (session, judge, opening, cause) in [
         (
             "at-limit",
@@ -16953,6 +16959,12 @@ fn a_judge_stopped_by_its_output_limit_or_never_started_says_its_cause() {
             "unstarted",
             &unstarted,
             "the judge could not be started (",
+            "time.judge_stopped",
+        ),
+        (
+            "killed",
+            &killed,
+            "the judge was ended by signal 9 before it gave a verdict",
             "time.judge_stopped",
         ),
     ] {

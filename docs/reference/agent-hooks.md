@@ -1177,7 +1177,10 @@ was silent. The interactive client, which asks, was not walked.
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left and never more. Two
   steps also have a shorter limit of their own inside it: one run of the judge has at most 30
-  seconds, and the helper that lists and hashes the rankers at most 8 seconds.
+  seconds, and the helper that lists and hashes the rankers at most 8 seconds. A judge that
+  exited in time while a process outside its process group still held its output at the end of
+  its run's time is said to have had that time, as a judge stopped by it is: the bounded run
+  gives the two one answer, and the hook cannot tell them apart.
   When the shared monotonic clock can be read, the helper stops hashing up to half a second before
   the parent's kill (immediately when less than half a second remains); otherwise the parent's
   unchanged kill is the bound. The helper records each candidate it could not hash in time. The

@@ -4520,21 +4520,27 @@ type Run = (
 /// [`ReasonClass::TimeJudgeStopped`].
 const JUDGE_STOPPED: &str = "the judge was stopped before it gave a verdict";
 
-/// Why a run of the judge gave no exit code: each way `run_bounded` ends a run without one
-/// (register KI-391: a judge stopped at its output limit was said to have been stopped by time,
-/// "this run had 30.0 seconds", after about a second). Each has its own words ([`Halt::words`]);
-/// the unit is UNJUDGED in every case, and its class stays [`ReasonClass::TimeJudgeStopped`].
+/// Why a run of the judge gave no exit code: each way `run_bounded` ends a run without one, and a
+/// judge that a signal ended, which `run_bounded` returns as finished (register KI-391: a judge
+/// stopped at its output limit was said to have been stopped by time, "this run had 30.0
+/// seconds", after about a second; ruling 1 of lane CLI, row 5: so was a judge a signal ended).
+/// Each has its own words ([`Halt::words`]); the unit is UNJUDGED in every case, and its class
+/// stays [`ReasonClass::TimeJudgeStopped`] (register KI-397 is where the classes change).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Halt {
-    /// It ran past the time it had (or exited in time while a process outside its group still
-    /// held its output at the deadline): the words of the time it had are the caller's.
+    /// It ran past the time it had, or exited in time while a process outside its group still
+    /// held its output at the deadline: `run_bounded` gives both as one `TimedOut`, so the words
+    /// of the time it had, the caller's, cover both.
     Time,
     /// It wrote more than this many bytes on its standard output.
     Output(u64),
     /// It could not be started: the system's words.
     Start(String),
-    /// Waiting for it or reading its output failed: the system's words.
-    Read(String),
+    /// Waiting for it or reading its output failed (`run_bounded` gives both as one `Io`): the
+    /// system's words.
+    Incomplete(String),
+    /// A signal ended it: the signal's number.
+    Signal(i32),
 }
 
 impl Halt {
@@ -4543,7 +4549,7 @@ impl Halt {
             Stopped::TimedOut { .. } => Self::Time,
             Stopped::OutputLimit { limit_bytes } => Self::Output(*limit_bytes),
             Stopped::Spawn(e) => Self::Start(e.to_string()),
-            Stopped::Io(e) => Self::Read(e.to_string()),
+            Stopped::Io(e) => Self::Incomplete(e.to_string()),
         }
     }
 
@@ -4560,10 +4566,13 @@ impl Halt {
                 "the judge could not be started ({})",
                 deep_diff_forge_core::display_safe(why)
             ),
-            Self::Read(why) => format!(
-                "the judge's output could not be read ({})",
+            Self::Incomplete(why) => format!(
+                "the judge run could not be completed ({})",
                 deep_diff_forge_core::display_safe(why)
             ),
+            Self::Signal(signal) => {
+                format!("the judge was ended by signal {signal} before it gave a verdict")
+            }
         };
         Some(format!("{opening}{rest}"))
     }
@@ -4622,12 +4631,19 @@ fn run_judge(
             let digest = verdict
                 .is_some()
                 .then(|| deep_diff_forge_core::sha256_hex(&done.stdout));
+            // (a judge a signal ended has no exit code: it said so by the time words, ruling 1
+            // of lane CLI, row 5)
+            let halt = done.status.code().is_none().then(|| {
+                Halt::Signal(
+                    std::os::unix::process::ExitStatusExt::signal(&done.status).unwrap_or(0),
+                )
+            });
             (
                 done.status.code(),
                 verdict,
                 judge_words(&done.stderr),
                 digest,
-                None,
+                halt,
             )
         }
         Err(stopped) => (
@@ -14926,7 +14942,11 @@ mod tests {
                 ReasonClass::TimeJudgeStopped,
             ),
             (
-                "the judge's output could not be read (x)".to_owned(),
+                "the judge run could not be completed (x)".to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
+                "the judge was ended by signal 9 before it gave a verdict".to_owned(),
                 ReasonClass::TimeJudgeStopped,
             ),
             (
@@ -14983,7 +15003,10 @@ mod tests {
             Halt::Output(4_194_304)
         );
         assert_eq!(Halt::of(&Stopped::Spawn(io("s"))), Halt::Start("s".into()));
-        assert_eq!(Halt::of(&Stopped::Io(io("r"))), Halt::Read("r".into()));
+        assert_eq!(
+            Halt::of(&Stopped::Io(io("r"))),
+            Halt::Incomplete("r".into())
+        );
         assert_eq!(Halt::Time.words(JUDGE_STOPPED), None);
         for (halt, said) in [
             (
@@ -14995,8 +15018,12 @@ mod tests {
                 "the judge could not be started (No such file or directory (os error 2)); after",
             ),
             (
-                Halt::Read("a\u{1b}b".into()),
-                "the judge's output could not be read (a\\x1bb); after",
+                Halt::Incomplete("a\u{1b}b".into()),
+                "the judge run could not be completed (a\\x1bb); after",
+            ),
+            (
+                Halt::Signal(9),
+                "the judge was ended by signal 9 before it gave a verdict; after",
             ),
         ] {
             let words = halt.words(&format!("{JUDGE_STOPPED}; after"));

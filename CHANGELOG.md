@@ -392,17 +392,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 Nothing refuses more or less than 0.11.2, and no exit status changes; each entry below reports
 differently.
 
-- **Reports differently than 0.11.2: a judge stopped by its output limit, or never started, says
-  so** (register KI-391). A judge whose standard output passed the 4 MiB one run of the judge may
-  write (4,194,304 bytes; exactly that much is read) was said to have been stopped by time, "the
-  judge was stopped before it gave a verdict (this run had 30.0 seconds, the most one run of the
-  judge has)", after about a second; it now says "the judge was stopped before it gave a verdict
-  (it wrote more than the 4194304 bytes one run of the judge may write on its standard output)".
-  A judge that could not be started (an interpreter that is not there) had the same words about
-  time; it now says "the judge could not be started (…)" with the system's words, and a failure to
-  read the judge's output "the judge's output could not be read (…)". A judge stopped by its time
-  keeps its words. The unit is UNJUDGED in every case, as before, at a stop, in `agent check` and in
-  `agent doctor --gate`'s `chain`, and the ledger's class stays `time.judge_stopped`.
+- **Reports differently than 0.11.2: a judge stopped by its output limit, never started, or ended
+  by a signal says so** (register KI-391). A judge whose standard output passed the 4 MiB one run
+  of the judge may write (4,194,304 bytes; exactly that much is read) was said to have been stopped
+  by time, "the judge was stopped before it gave a verdict (this run had 30.0 seconds, the most one
+  run of the judge has)", after about a second; it now says "the judge was stopped before it gave a
+  verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard
+  output)". A judge that could not be started (an interpreter that is not there) had the same words
+  about time; it now says "the judge could not be started (…)" with the system's words. A judge
+  ended by a signal (an out-of-memory kill, a crash) had them too; it now says "the judge was ended
+  by signal 9 before it gave a verdict" with the signal's number. A run whose waiting or reading
+  failed says "the judge run could not be completed (…)". A judge stopped by its time keeps its
+  words, and so does a judge that exited in time while a process outside its process group held
+  its output to the end of its time: the bounded run gives the two one answer. The unit is
+  UNJUDGED in every case, as before, at a stop, in `agent check` and in `agent doctor --gate`'s
+  `chain`, and the ledger's class stays `time.judge_stopped`; a later stop that names such a
+  commit by its class still says "the judge was stopped before it gave a verdict", the class's
+  meaning, which changes with the classes (register KI-397).
 - **Reports differently than 0.11.2: `agent doctor --gate`'s `policy` where Git could not read
   it** (register KI-377). Where the hooks' Git cannot run (a `GIT_CONFIG_COUNT` with no key, which
   the hooks refuse), the link said `HEAD has no policy file "warden.toml"` although HEAD holds it;
