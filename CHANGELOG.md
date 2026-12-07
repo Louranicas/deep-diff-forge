@@ -175,8 +175,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
     (a host file or directory, another container's file) is refused before any slot, by the point
     (`/etc/hostname (tmpfs, not this container's own file in Podman's storage)`). Remedy: remove the
     `volumes`/`mounts` entry from `containers.conf` (`CONTAINERS_CONF*`, the user's, the system's).
-  - A mount at `/etc/hosts` or `/run/secrets` is refused wherever it comes from: Podman mounts
-    neither now. Remedy: remove the entry. The council no longer imports Podman's generated hosts
+  - Podman supplies no default mount at /run/secrets or /etc/hosts; a mount at either point is
+    refused. Remedy: remove the entry. The council no longer imports Podman's generated hosts
     entries. For offline gates, provide required static names in the admitted image or configure
     the command to use the intended address. Verify resolution inside that image. Localhost resolved
     in the measured gate image.
@@ -230,8 +230,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   and no JSON record. The council's containers are no longer created with `--rm`: the controller
   explicitly removes the named container. After an interrupted controller, inspect the run's named
   container before removing that container. A controller killed before cleanup cannot perform that
-  proof; a started gate can remain until its conmon deadline plus 60 seconds, and an initialized
-  container can remain for operator cleanup.
+  proof; a started gate can remain until its conmon deadline, set to the requested job timeout plus
+  60 seconds, and an initialized container can remain for operator cleanup.
 - **Stated, not judged:** what Podman writes into its own files; mount propagation after the
   check (a configuration's `devices` entry makes Podman's own device-node mounts slaves of the
   host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image

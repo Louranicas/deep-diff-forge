@@ -549,7 +549,7 @@ with `--pull=never --read-only --cap-drop=all --security-opt=no-new-privileges
 --unsetenv-all --init --image-volume=ignore --no-hosts --pids-limit=8192
 --memory=32g --memory-swap=32g --hostname=ddf-council-gate`, all host CPUs but
 one, `--network=none` (`--network=private` for dependency vendoring) and a
-conmon `--timeout` of the job's deadline plus 60 seconds; it is started with
+conmon `--timeout` set to the requested job timeout plus 60 seconds; it is started with
 `start --attach` after its own mount table is judged. Its environment is exactly
 the `environment` list of `environment.json`: Podman adds none of the host's
 (its default would pass the host's proxy variables, credentials included), and
@@ -655,8 +655,9 @@ the host's, measured on Podman 6.2.1). The vfs storage driver and a run root
 that is not a tmpfs stay refused, as in 0.11.2; use the overlay driver and a
 run root on a tmpfs. The controller removes the container by name and proves it
 gone before reading anything it wrote. A controller killed before cleanup
-cannot perform that proof; a started gate can remain until its conmon deadline
-plus 60 seconds, and an initialized container can remain for operator cleanup.
+cannot perform that proof; a started gate can remain until its conmon deadline,
+set to the requested job timeout plus 60 seconds, and an initialized container
+can remain for operator cleanup.
 
 The container runs as the controller's own `uid:gid`, taken from
 `geteuid()`/`getegid()` (`operator()` in `sandbox.rs`). Before 2026-10-28 it was
