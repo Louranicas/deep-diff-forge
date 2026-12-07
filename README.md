@@ -194,7 +194,7 @@ refuses each whole.
 **Prebuilt binaries.** From 0.8.4 a release ships one binary, for Linux x86_64, built and
 tested on the owner's machine; Linux arm64 and macOS are not built for this release, and v0.8.3
 is the last release with binaries for them ([supported platforms](#supported-platforms)).
-GitLab is the place of release. The owner's release run signs tag **v0.11.2** (2026-12-07); the steps that follow it publish its files on the GitLab releases page. **0.11.1** (`v0.11.1`, 2026-11-30), **0.11.0**
+GitLab is the place of release. The owner's release run signs tag **v0.11.2** (2026-12-08); the steps that follow it publish its files on the GitLab releases page. **0.11.1** (`v0.11.1`, 2026-11-30), **0.11.0**
 (`v0.11.0`, 2026-11-25), **0.10.0** (`v0.10.0`, 2026-11-23), **0.9.0** (`v0.9.0`, 2026-11-18) and **0.8.4** (`v0.8.4`, 2026-11-17) are on its [releases page](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases)
 with the archive and its `.sha256`, the SBOM, the build receipt, `SHA256SUMS` and the owner's
 signature of it, `SHA256SUMS.sig`, and from 0.11.0 `RELEASE-MANIFEST.json` with the owner's
@@ -351,7 +351,7 @@ moved from this page. The release archive ships this README alone: read them in 
 
 ## Project status
 
-- **Release 0.11.2** (2026-12-07). The owner's release run signs and pushes the tag to GitLab, Gitea and Forgejo. Subsequent steps attach the release files on GitLab, mirror the release page on GitHub and publish the crates on crates.io (0.9.0's since
+- **Release 0.11.2** (2026-12-08). The owner's release run signs and pushes the tag to GitLab, Gitea and Forgejo. Subsequent steps attach the release files on GitLab, mirror the release page on GitHub and publish the crates on crates.io (0.9.0's since
   2026-11-23). From 0.8.4 a release is built only for `x86_64-unknown-linux-gnu`
   ([supported platforms](#supported-platforms)). With forge-warden as the judge, upgrade in the
   [cutover order](docs/release-notes/0.11.0.md#cutover-with-forge-warden).
