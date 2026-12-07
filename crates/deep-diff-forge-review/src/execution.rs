@@ -230,8 +230,8 @@ fn launch_argv(
         mutation: gate.mutation,
         fuzz: gate.fuzz,
     };
-    // The gate's own container is created, initialised and judged before its command starts
-    // (lane GATE-MOUNTS); a refusal here is said in the job and nothing of the image ran.
+    // The job slot already exists. A failed check prevents the job command from starting. Its
+    // cause is said in the job (lane GATE-MOUNTS).
     let (start, container) = gate.sandbox.launch(&spec).inspect_err(|error| {
         let _ = storage::write_new(
             &jobdir.join(SANDBOX_REFUSAL),

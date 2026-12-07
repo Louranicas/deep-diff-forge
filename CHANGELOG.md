@@ -183,11 +183,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   - `DDF_COUNCIL_PODMAN` holding `--default-mounts-file` is refused by name before any slot
     ("DDF_COUNCIL_PODMAN holds --default-mounts-file…: remove it"). Remedy: remove the flag; the
     council passes its own empty one, so no `mounts.conf` is read for a gate.
-  - A job's container that fails its own check after its slot exists is refused with: "The probe
-    passed. This job's container failed its own sandbox check before its command started. Its slot
-    is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt, correct the setup and prepare a
-    new run." The offending point or cause follows on the next line; the job has no receipt, and the
-    run cannot pass. When the container's removal is not proved, the refusal also says "gate
+  - A job's container that its sandbox judge rejects after the job's slot exists is refused with:
+    "The probe passed. This job's container failed its own sandbox check before its command started.
+    Its slot is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt, correct the setup and
+    prepare a new run." The offending point or cause follows on the next line; the job has no
+    receipt, and the run cannot pass. The two-line diagnostic prefixes rejection by the job's
+    sandbox judge. A failed create, init or read of the job's container is refused in its own words,
+    written to the same `jobs/<job>/sandbox-refusal.txt`; its slot is spent too. When the container's removal is not proved, the refusal also says "gate
     container was not provably removed: <its name>" and keeps the first cause.
   - A container whose OCI configuration declares a hook (`hooks_dir` of `containers.conf`, the OCI
     hooks directories) is refused, naming the hook kinds. Remedy: no hooks for the user that runs

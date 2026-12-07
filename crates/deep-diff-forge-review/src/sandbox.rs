@@ -363,8 +363,8 @@ impl Sandbox {
         })
     }
     /// Create, initialise and judge a gate's own container before its command starts (lane
-    /// GATE-MOUNTS). It runs after the gate's slot exists, so a refusal here is a configuration
-    /// that changed after the probe: the container is removed and its command never starts.
+    /// GATE-MOUNTS). The job slot already exists. A failed check prevents the job command from
+    /// starting. The two-line diagnostic prefixes rejection by the job's sandbox judge.
     /// Returns the command line that starts it and the record of what was judged.
     pub(crate) fn launch(&self, spec: &Spec<'_>) -> Result<(Vec<String>, serde_json::Value)> {
         let args = create_args(spec)?;
@@ -404,9 +404,7 @@ impl Sandbox {
             .map(|(point, _)| point.as_str())
             .collect::<Vec<_>>();
         let my_netns = own_netns()?;
-        let own = self
-            .create_and_read(spec.name, &args, &store, &points)
-            .map_err(|error| ReviewFailure(format!("{GATE_CHANGED}\n{error}")))?;
+        let own = self.create_and_read(spec.name, &args, &store, &points)?;
         let judged = judge_container(&own, &store, &mine, &my_netns, &expect).map_err(|error| {
             self.removed_after(spec.name, ReviewFailure(format!("{GATE_CHANGED}\n{error}")))
         })?;
@@ -1388,9 +1386,11 @@ fn container_record(
 /// The mount refusal's first line (lane CN closing, row 4): what is refused and where to look, short
 /// enough for the CLI to show whole; the set Podman makes is named with its release in the documents.
 pub(crate) const MOUNT_REFUSAL: &str = "gate sandbox refused: mounts neither the controller nor Podman makes (the lines above); look in CONTAINERS_CONF*, containers.conf, or report one of Podman's own";
-/// The first two lines of a refusal of a job's own container, after its slot exists (lane
-/// GATE-MOUNTS; Astra's words, ruling 1, row 9): the controller cannot establish why the job's
-/// container failed its own check, only that it did. The offending point or cause follows.
+/// The first two lines of a rejection by a job's sandbox judge, after the job's slot exists (lane
+/// GATE-MOUNTS; Astra's words, ruling 1, row 9, and ruling 2, row 1): the controller cannot
+/// establish why the job's container failed its own check, only that it did. The offending point
+/// or cause follows. The two-line diagnostic prefixes rejection by the job's sandbox judge; a
+/// failed create, init or read of the job's container keeps its own words.
 pub(crate) const GATE_CHANGED: &str = "gate sandbox refused: The probe passed. This job's container failed its own sandbox check before its command started. Its slot is spent.\nInspect the reason in jobs/<job>/sandbox-refusal.txt, correct the setup and prepare a new run.";
 /// How many mount points a refusal names, the rest counted ("and N more").
 const SHOWN_MOUNTS: usize = 10;

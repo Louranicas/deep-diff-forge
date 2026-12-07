@@ -610,10 +610,11 @@ Each container is created and initialised, and its own mount table, cgroup and
 network namespace are read through `podman unshare` (`head` and `readlink`
 found in absolute `PATH` entries) and judged before anything of its image runs:
 the probe before any job slot, each gate container after its slot exists and
-before its command starts. When a job's container fails that check: "The probe
-passed. This job's container failed its own sandbox check before its command
-started. Its slot is spent. Inspect the reason in
+before its command starts. When the job's sandbox judge rejects its container:
+"The probe passed. This job's container failed its own sandbox check before its
+command started. Its slot is spent. Inspect the reason in
 jobs/<job>/sandbox-refusal.txt, correct the setup and prepare a new run." The
+two-line diagnostic prefixes rejection by the job's sandbox judge. The
 rules: every mount is either one of the controller's own volumes at exactly the
 device and source root of the host path it passed, or one Podman itself makes
 (by point, filesystem type and source root; measured on Podman 6.2.1 on

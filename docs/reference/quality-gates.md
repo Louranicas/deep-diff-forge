@@ -198,10 +198,11 @@ per-round history. This section is a map, not a copy.
     namespace, with a cgroup that does not name it, or with a declared OCI hook, is refused;
     `--no-hosts`, an empty default-mounts file and, for the vendoring job, `--network=private`
     keep an operator's `base_hosts_file`, `mounts.conf` and `netns = "host"` out (measured on
-    Podman 6.2.1). The judged container is started by its id. When a job's container fails that
-    check: "The probe passed. This job's container failed its own sandbox check before its command
-    started. Its slot is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt, correct the
-    setup and prepare a new run." The record's `container` object holds the judged state.
+    Podman 6.2.1). The judged container is started by its id. When the job's sandbox judge rejects its
+    container: "The probe passed. This job's container failed its own sandbox check before its
+    command started. Its slot is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt,
+    correct the setup and prepare a new run." The two-line diagnostic prefixes rejection by the
+    job's sandbox judge. The record's `container` object holds the judged state.
 
   Twelve planted-breach probes run in CI.
 - **Diff-scoped mutation.** cargo-mutants runs `--in-diff` against a scope built from the

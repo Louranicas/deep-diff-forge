@@ -723,7 +723,8 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// table, (`suffix_hostname`) a host file ending `/userdata/hostname` at `/etc/hostname`,
 /// (`other_passwd`) another container's own `passwd`; a gate's but not the probe's
 /// (`gate_changed`) a host bind at `/ddf-gm-changed`; (`hooks`) a declared OCI hook;
-/// (`netns_host`) the networked container in the caller's network namespace; and `other_image`
+/// (`netns_host`) the networked container in the caller's network namespace; (`job_create_fails`)
+/// a job's `create` exits 125 after a passed probe; and `other_image`
 /// resolves the tag to another image ID. The first two words of every call go to
 /// `fake-bin/runtime-calls.log` (one JSON line each).
 const FAKE_RUNTIME: &str = r"#!/usr/bin/python3
@@ -796,6 +797,8 @@ if args[:2]==['container','exists']:
     if 'hang_exists' in modes:time.sleep(120)
     sys.exit(0 if 'linger' in modes else 1)
 if args[:1]==['create']:
+    if 'job_create_fails' in modes and not any('-rootless-probe-' in x for x in args):
+        print('Error: planted create failure',file=sys.stderr);sys.exit(125)
     mounts={};env={};workdir=None;name=None;tmpfs=[];network=None;i=1
     while args[i].startswith('--'):
         flag,_,value=args[i].partition('=')
@@ -3329,6 +3332,37 @@ fn a_refused_job_container_that_was_not_removed_is_named() {
             "{mode}"
         );
     }
+}
+
+/// Ruling 2, row 1 (Astra's control): after a passed probe, a job's `podman create` exits 125.
+/// No container existed to judge, so the refusal and the job's marker keep the create's own words
+/// and make no judgment claim; the two-line diagnostic prefixes rejection by the job's sandbox
+/// judge only.
+#[test]
+fn a_failed_job_create_keeps_its_own_words() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let result = ran!(
+        &f,
+        f.gate_with("tests", "job_create_fails"),
+        "create",
+        return
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let marker = fs::read_to_string(f.run.join("jobs/sandbox-vendor/sandbox-refusal.txt"))
+        .unwrap_or_default();
+    assert!(
+        !stderr.contains("failed its own sandbox check")
+            && !marker.contains("failed its own sandbox check"),
+        "a failed create was called a sandbox check: {stderr} / {marker}"
+    );
+    assert!(
+        marker.contains("`podman create` of the container ddf-council-")
+            && marker.contains("exited with status 125"),
+        "the create's cause did not survive in the marker: {marker}"
+    );
+    assert_eq!(result.status.code(), Some(4), "{stderr}");
 }
 
 /// Ruling 1, row 2: the judged container is started by the id it was judged under. The fake's
