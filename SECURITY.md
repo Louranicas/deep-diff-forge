@@ -1406,6 +1406,24 @@ judges nor names is listed under "What the hooks do not judge, and what they nam
 - **The patch given to the judge has forge-warden's patch-maker options** (full index lines,
   `--submodule=short`, `--ignore-submodules=none`, the store's commit-graph and multi-pack
   index not read), held byte for byte by a test that runs a recorded copy of `make_patch.sh`.
+- **A stop reads Git's listings of the index as streams, with stated bounds** (since 0.11.3,
+  register KI-344). Each listing is read one record at a time, a record of a listing of an index
+  checked against the form Git writes; a record over 64 MiB, or a record of an index's listing not
+  in that form, makes the stop UNJUDGED as before (the search for unreadable files after a failed
+  staging then reads the untracked listing as none, as before). A stop holds in memory a few records of a listing (at most 64 MiB each) and, at most 64 MiB each, the gitlinks' paths, the nested repositories' paths and the intent-to-add paths.
+  What it passes on whole (the index's paths, the paths an ignore rule left out, the untracked
+  paths after a failed staging, the staged entries) it writes to files of its scratch directory in
+  the user's state directory, at most 1 GiB each, read back or given to Git only through their
+  descriptors: created exclusively with permissions no broader than 0600, then unlinked immediately
+  after open; normal exits and kills after that unlink free it when the last descriptor closes. A
+  kill before unlink can leave the owner-private name for stale-scratch cleanup; a same-user process
+  is outside this boundary. When a required listing exceeds its spill or retained-path bound, the
+  uncommitted change is UNJUDGED and the error names the listing ("the repository is too large for
+  the hooks' Git reading: …"), never a pass. During the search for unreadable files after staging
+  fails, an untracked listing that cannot be collected or spilled within its bounds contributes no
+  paths and produces no separate listing-limit message. On the measured 70,000-file repository,
+  0.11.2 reported the uncommitted change as UNJUDGED because the listing exceeded 67,108,864 bytes.
+  A failing commit in the same stop still blocked.
 - **Not a boundary: work hidden with Git's own rules.** A judged agent can hide work from the
   hooks with a directory of mode 000, an untracked `.gitignore` that ignores itself, a
   directory named `.git` below the top, or a plain directory at a path the base records as a
