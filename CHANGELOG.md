@@ -36,6 +36,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   now says so with what a stop says when the seal's limit is met. A comment said a debug build is
   "under a hundred" MB; it was 132,034,456 bytes. `SECURITY.md` states the seal's bound for a
   debug build of this binary with the measured figures.
+- **Reports differently than 0.11.2: a stop says why it asked nothing of the commits it left**
+  (register KI-390). A stop whose judge cannot be had (forge-warden not found, the judge inside
+  the repository it would judge, the policy file missing at the session's base, the rankers not
+  listed and hashed in time, or a judge that stops answering), and whose only waiting commits
+  were asked about before, named each with its reason from before alone: "2 commits of this
+  session have no verdict: 0123456789ab (no verdict in 5 attempts; it is asked about again in
+  its turn, one such commit at each stop; the last reason: …)". It now says that this stop did
+  not ask and why: "0123456789ab (not asked at this stop (it keeps its turn): forge-warden was
+  not found (install it, or name it with --judge PATH); before: no verdict in 5 attempts; …)".
+  The answer is UNJUDGED as before; a commit not asked about keeps its attempts and its turn, and
+  the ledger records it as before. Where a commit new to the stop is counted with the reason ("1
+  commit of this session: UNJUDGED / not judged: …"), nothing changes.
 
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 

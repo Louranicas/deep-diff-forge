@@ -8300,6 +8300,30 @@ fn not_asked(unit: &mut Option<TreeJudged>) {
     }
 }
 
+/// What is said, in front of its reason from before, of a commit that had no verdict before and
+/// was not asked about at a stop because the stop's judge could not be had there ([`not_asked_for`]).
+const NOT_ASKED_FOR: &str = "not asked at this stop (it keeps its turn):";
+
+/// Say of a commit's unit from before that this stop did not ask about it because its judge
+/// could not be had here, and why (`why`, this stop's reason): the commit keeps its turn and its
+/// attempts, and its class (what the ledger records of it) is the one it had (register KI-390,
+/// lane HOOKS of 0.11.3). Before, such a stop named the commit with its reason from before
+/// alone, so where no commit of the stop was new nothing said why none was asked.
+fn not_asked_for(unit: &mut Option<TreeJudged>, why: &Why) {
+    if let Some(TreeJudged {
+        judged: Some(Judged::Unjudged { reason, .. }),
+        ..
+    }) = unit
+        && !reason.starts_with(NOT_ASKED_FOR)
+        && !reason.starts_with(NOT_ASKED)
+    {
+        *reason = format!(
+            "{NOT_ASKED_FOR} {}; before: {reason}",
+            why.text.trim_end_matches('.')
+        );
+    }
+}
+
 /// Have the session's commits judged, each by its own change ([`judge_commit`]), and make a
 /// unit of every commit that has no pass: at every stop, not only at the one that first
 /// finds it.
@@ -8370,6 +8394,9 @@ fn judge_commits(
     let mut sealed: std::collections::BTreeMap<usize, Vec<Option<crate::ledger::Seals>>> =
         std::collections::BTreeMap::new();
     let mut waited: Vec<String> = Vec::new();
+    // the commits from before that this stop did not ask about because its judge could not be
+    // had here (register KI-390)
+    let mut left_waiting: Vec<usize> = Vec::new();
     for ask in asks {
         let at = ask.at;
         let commit = &listed[at];
@@ -8386,6 +8413,8 @@ fn judge_commits(
             waited.extend(ask.attempts.is_none().then(|| id.clone()));
             if out_of_time {
                 not_asked(&mut units[at]);
+            } else if ask.attempts.is_some() {
+                left_waiting.push(at);
             }
             continue;
         }
@@ -8424,6 +8453,9 @@ fn judge_commits(
             waits = Some(reason);
             waiting += usize::from(ask.attempts.is_none());
             waited.extend(ask.attempts.is_none().then(|| id.clone()));
+            if ask.attempts.is_some() {
+                left_waiting.push(at);
+            }
             continue;
         }
         let said = match &judged {
@@ -8525,6 +8557,16 @@ fn judge_commits(
             listed[at].0.clone(),
             format!("n{attempts}@{}:{}", stopping.number, class.as_str()),
         ));
+    }
+    // (KI-390) Where no commit new to this stop is counted with the reason the asking stopped,
+    // each commit from before that it left says it; where one is, that line says it, as before.
+    if waiting == 0
+        && !out_of_time
+        && let Some(why) = &waits
+    {
+        for at in left_waiting {
+            not_asked_for(&mut units[at], why);
+        }
     }
     let first = out.units.len();
     let present = units.iter().enumerate().filter(|(_, unit)| unit.is_some());

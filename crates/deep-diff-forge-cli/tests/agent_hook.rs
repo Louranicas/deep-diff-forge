@@ -20151,3 +20151,113 @@ fn the_seal_helper_keeps_the_deadline_its_parent_gives() {
     );
     assert_eq!(ahead[2]["refused"], "is over 256 MiB");
 }
+
+/// A stop of `session` from `root` with the hook's `extra` arguments in place of `--judge <script>`.
+fn stop_with(root: &Path, session: &str, extra: &[&str]) -> Value {
+    let (code, stdout, stderr) = hook("stop", extra, &input("Stop", root, session, false));
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    if stdout.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"))
+    }
+}
+
+/// Register KI-390 (lane HOOKS, ruling 0b): a stop whose judge cannot be had, and whose only
+/// waiting commits are ones asked about before, says of each that it was not asked about at this
+/// stop and why, as a commit cut short by time is said, and the commit keeps its turn. Before, it
+/// named each with its reason from before alone, and nothing said why none was asked. One case
+/// for each cause behind the stop's broken judge that a test can reach: the judge not found, the
+/// judge inside the repository it would judge, a policy name the project's accepted policy does
+/// not bind. (Not reached here: the judge's input that cannot be written, the helper that
+/// hashes the rankers killed at its limit, this binary's own path not found.) In each case the
+/// answer stays UNJUDGED, and at the next stop, with the cause gone, the commit is asked about
+/// and its failure blocks, as on the base. The control, in the same test: where a commit new to
+/// that stop is counted with the reason, that line says it and the commit from before keeps its
+/// words (unchanged from 0.11.2).
+#[test]
+fn a_stop_whose_judge_cannot_be_had_says_why_it_asked_nothing_of_the_commits_it_left() {
+    let gone = "forge-warden was not found (install it, or name it with --judge PATH)";
+    for case in [
+        "judge-gone",
+        "judge-inside",
+        "policy-missing",
+        "control-new-commit",
+    ] {
+        let scratch = Scratch::new(&format!("hook-ki390-{case}"));
+        let root = repository(&scratch);
+        let (script, log) = reading_judge(&scratch);
+        let judge = script.to_str().unwrap();
+        start(&root, "s");
+        secret(&root, "k.rs");
+        let key = commit_all(&root, "a key");
+        // the first stop asks about it and gets no verdict: one attempt
+        std::fs::write(scratch.join("judge.flaky"), "1\n").unwrap();
+        let first = allowed(&stop_from(&root, "s", &script)).to_owned();
+        assert!(
+            first.contains(&format!("1 commit of this session has no verdict: {key} (")),
+            "{case}: {first}"
+        );
+        let asked = runs(&log);
+        let inside = root.join("judge-copy");
+        let (extra, why): (Vec<&str>, String) = match case {
+            "judge-gone" | "control-new-commit" => (
+                vec!["--judge", "/nonexistent/forge-warden"],
+                gone.to_owned(),
+            ),
+            "judge-inside" => {
+                std::fs::copy(&script, &inside).unwrap();
+                // (its words go on "is inside the repository it would judge" after the path,
+                // which a message's cut can take)
+                (
+                    vec!["--judge", inside.to_str().unwrap()],
+                    "the judge \"".to_owned(),
+                )
+            }
+            _ => (
+                vec!["--judge", judge, "--policy", "missing.toml"],
+                // (the project's accepted policy binds another name: chain.policy_missing)
+                "under the accepted policy: these hooks are given the policy name \"missing.toml\""
+                    .to_owned(),
+            ),
+        };
+        if case == "control-new-commit" {
+            std::fs::write(root.join("fine.rs"), "fn f() {}\n").unwrap();
+            commit_all(&root, "harmless");
+        }
+        let said = allowed(&stop_with(&root, "s", &extra)).to_owned();
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED. ")
+                && said.contains("\nThat is not a pass."),
+            "{case}: the stop is not UNJUDGED: {said}"
+        );
+        assert_eq!(runs(&log), asked, "{case}: the judge was run");
+        let Some(at) = said.find(&format!("{key} (")) else {
+            panic!("{case}: the commit is not named: {said}");
+        };
+        let left = &said[at..];
+        if case == "control-new-commit" {
+            assert!(
+                said.contains(&format!(
+                    "1 commit of this session: UNJUDGED\n  not judged: {gone}."
+                )) && left.starts_with(&format!("{key} (the judge could not read its inputs"))
+                    && !said.contains("not asked at this stop (it keeps its turn):"),
+                "{case}: the line of the new commit says why, and the commit from before keeps its words: {said}"
+            );
+        } else {
+            assert!(
+                left.starts_with(&format!(
+                    "{key} (not asked at this stop (it keeps its turn): {why}"
+                )),
+                "{case}: the commit left waiting does not say that it was not asked here, and why: {said}"
+            );
+        }
+        // the cause gone: the commit is asked about at the next stop and its failure blocks
+        let _ = std::fs::remove_file(&inside);
+        let reason = blocked(&stop_from(&root, "s", &script)).to_owned();
+        assert!(
+            reason.contains(&format!("Commit {key}: FAIL\n")),
+            "{case}: the next stop did not ask about the commit that kept its turn: {reason}"
+        );
+    }
+}
