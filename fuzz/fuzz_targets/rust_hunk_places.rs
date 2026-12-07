@@ -144,7 +144,7 @@
 
 use deep_diff_forge_core::{PatchLineKind, ReviewFile};
 use deep_diff_forge_graph::lexical::{
-    RustStart, has_token, rust_legacy_views, rust_side, rust_views,
+    RustStart, continues_rust_name, rust_legacy_views, rust_side, rust_views, starts_rust_name,
 };
 use deep_diff_forge_graph::{EvidenceSignal, Side, file_evidence};
 use libfuzzer_sys::fuzz_target;
@@ -385,7 +385,80 @@ fn real(views: &[String], signal: &str, at: usize) -> bool {
     has(at) || (views[at].trim_end().ends_with("#[") && has(at + 1))
 }
 
-/// Rule 4 for `file`: what release 0.8.3 found on each changed line of each hunk is found.
+/// Whether `token` stands in `view`, a view of release 0.8.3, where that release found it (the
+/// released `has_token`'s ASCII boundaries), less the floor's two listed exceptions for tokens,
+/// by name and nothing wider:
+/// - OD-E: an `unsafe` that is the name of a raw identifier, `r#unsafe` at a recognized raw
+///   prefix (nothing before the `r`, or a character that is no ASCII name byte and not past
+///   ASCII, or one of the compiler's five white space characters past ASCII) with no character
+///   after it that goes on a name.
+/// - KI-368: a token that a Rust identifier continues past ASCII: a character past ASCII that
+///   goes on a name stands straight before a token that begins with a name character, in a run
+///   that a character able to start a name began (the walk back passes characters that only go
+///   on a name), or straight after a token that ends with a name character.
+///
+/// The characters are classed by the graph crate's table (`continues_rust_name`,
+/// `starts_rust_name`), which the target `rust_code_view` holds to the compiler's lexer.
+/// Until lane UNI this target had no exception at all: the fuzz smoke of 2026-12-07 found
+/// `r#unsafe` and called OD-E's item lost (on the base's tree too).
+fn of_0_8_3(view: &str, token: &str) -> bool {
+    const WHITE: [char; 5] = ['\u{85}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}'];
+    let bytes = view.as_bytes();
+    let name_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let begins_in_name = token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    let ends_in_name = token.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let raw_name = |at: usize| {
+        let Some(before) = view[..at].strip_suffix("r#") else {
+            return false;
+        };
+        let starts = match before.chars().next_back() {
+            None => true,
+            Some(c) if c.is_ascii() => !(c.is_ascii_alphanumeric() || c == '_'),
+            Some(c) => WHITE.contains(&c),
+        };
+        starts
+            && !view[at + token.len()..]
+                .chars()
+                .next()
+                .is_some_and(continues_rust_name)
+    };
+    let continued_before = |at: usize| {
+        if !view[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_ascii() && continues_rust_name(c))
+        {
+            return false;
+        }
+        let mut walk = view[..at].chars().rev();
+        loop {
+            match walk.next() {
+                Some(c) if starts_rust_name(c) => return true,
+                Some(c) if continues_rust_name(c) => {}
+                _ => return false,
+            }
+        }
+    };
+    let continued_after = |end: usize| {
+        view[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii() && continues_rust_name(c))
+    };
+    view.match_indices(token).any(|(at, _)| {
+        let end = at + token.len();
+        let ascii = (at == 0
+            || !(name_byte(bytes[at - 1]) || bytes[at - 1] == b'.' || bytes[at - 1] == b'$'))
+            && (!ends_in_name || bytes.get(end).is_none_or(|b| !name_byte(*b)));
+        let od_e = token == "unsafe" && raw_name(at);
+        let ki_368 =
+            (begins_in_name && continued_before(at)) || (ends_in_name && continued_after(end));
+        ascii && !od_e && !ki_368
+    })
+}
+
+/// Rule 4 for `file`: what release 0.8.3 found on each changed line of each hunk is found, but
+/// for the listed exceptions ([`of_0_8_3`]).
 fn released_is_kept(file: &ReviewFile, what: &str) {
     let now = file_evidence(file);
     for hunk in &file.patch_twin.hunks {
@@ -399,7 +472,7 @@ fn released_is_kept(file: &ReviewFile, what: &str) {
                 if line.kind != changed {
                     continue;
                 }
-                let any = |tokens: &[&str]| tokens.iter().any(|t| has_token(&view, t));
+                let any = |tokens: &[&str]| tokens.iter().any(|t| of_0_8_3(&view, t));
                 let signals: &[(EvidenceSignal, bool)] = match side {
                     Side::New => &[
                         (EvidenceSignal::UnsafeAdded, any(&["unsafe"])),

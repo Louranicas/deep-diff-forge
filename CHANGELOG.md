@@ -6,6 +6,63 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
+
+- **A token that a Rust identifier continues past ASCII is part of that identifier** (register
+  KI-368; KI-369). One definition of what goes on a Rust name, `continues_rust_name` (an ASCII
+  letter, digit or `_`, or past ASCII a character of `XID_Continue` by the table the lexer view
+  already reads names with, Unicode 18.0.0; no new dependency), is read by every rule of a Rust file
+  that matches tokens, in every reading: this version's, and those of releases 0.8.3 and 0.8.4,
+  as a third listed exception to "nothing is lower than 0.8.3" (docs/reference/risk-ranking.md,
+  docs/ALGORITHMS_AND_HEURISTICS.md). Before a token, the name must be one a character able to
+  start a name began: a run of characters that go on a name but cannot start one (combining marks,
+  joiners, digits past ASCII, connectors) after a character that is no part of a name, or at the
+  start of the line, begins no name, and the token after it stands (`x; \u{301}unsafe { }` is
+  reported: the compiler refuses the mark there, and a generator that takes it away leaves real
+  unsafe code). A non-ASCII character outside `XID_Continue` remains a boundary for this name check.
+  The existing ASCII boundary rules are unchanged. A token that begins with punctuation (`#[allow(`)
+  keeps the ASCII boundary; other languages are unchanged (register KI-379).
+- **Reports less than 0.11.2.** Where a character of `XID_Continue` past ASCII stands straight before
+  a token of a Rust rule that begins with a name character (in a name a character able to start one
+  began), or straight after one that ends with one, that occurrence no longer supplies the match;
+  another occurrence on the same line can still supply the item: `unsafe_added` for `let éunsafe`
+  and `let unsafeé` (also after a Greek, Cyrillic or CJK letter, a letter and a combining mark,
+  U+00B7 or U+200D), `process_spawn` for `éCommand::new(x)`, `éprocess::Command`,
+  `Command::newé(x)`, `process::Commandé`, `network_fetch` for `éreqwest::`, `éureq::`,
+  `éTcpStream::connect`, `éUdpSocket::bind`, `TcpStream::connecté(`, `UdpSocket::bindé(`,
+  `error_swallowed` for `éErr(_) => {}`; and after `r#unsafe` with such a letter, the suffix's
+  signal (`r#unsafeéunsafe`, `r#unsafeéreqwest::get`, `r#unsafeéCommand::new`). On the measured Rust
+  fixtures, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2 candidate report the listed matches. 0.8.3 reports
+  the unsafe, spawn and network matches. Its Rust rules have no swallowed-error match. 33 such lines
+  no longer push a real item off the list of 32. Removing a false location can leave the file score
+  unchanged; if the signal disappears entirely, its contribution drops out at the weight applicable
+  to that path.
+- **Reports more than 0.11.2.** A second reading of the reader of tokens sees `r#unsafe` as the name
+  `unsafe` (KI-369), as it sees `r#foo` as `foo`, and only adds to the first reading, where the name
+  is blank: `#[cfg(r#unsafe)]` over a test module or a test (also inside `all(…)`) emits
+  `test_skipped` (a custom predicate, unset under the ranker's default-build assumptions; rustc
+  1.99.1 sets it with `--cfg 'r#unsafe'`), and `assert_eq!(r#unsafe, r#unsafe)` or
+  `assert!(r#unsafe == r#unsafe)` emits `trivial_assert`; releases 0.11.0 to 0.11.2 report nothing
+  there, 0.8.3 and 0.10.0 a false `unsafe_added`. No item of the first reading is lost: a generic
+  `x.unwrap::<(r#unsafe, A, …)>()` with thirty `A` keeps its `panic_path_added`. `r#unsafeé` is the
+  name `unsafeé` (only its `r#` is blanked), so `assert_eq!(r#unsafeé, unsafeé)` emits
+  `trivial_assert`. At a recognized raw prefix, the unsafe rule suppresses the name in `r#unsafe`
+  when the following character is absent or does not continue a Rust name. A file-leading UTF-8 BOM
+  immediately before the prefix is a known exception: `r#unsafe!();` there still raises
+  `unsafe_added` (register KI-383).
+- **Stated, open (KI-368, narrowed):** the secret rows read the line as written, strings and
+  comments included, and keep their ASCII boundary, since a credential written straight after a
+  letter past ASCII in a string or a comment is plausibly real and a hunk can begin inside a string.
+  A credential form inside a continued identifier can still raise `secret_like`. Only forms
+  recognized by 0.8.3 receive its list priority. In the measured case, 33 false matches of a legacy
+  form displace a later real unsafe location from the 32-item list. With the tested later form, that
+  location remains listed. Both signals still contribute to the score.
+- `tool.scorer_sha256` changes. Consumers that pin the scorer should verify and explicitly admit the
+  new digest before accepting its output. To compare evidence across the upgrade, re-rank identical
+  patch bytes with both scorers and record both digests. Check `signals`, score and
+  `evidence_truncated` alongside the listed locations: a location can enter or leave a full list
+  when another item changes.
+
 ### Fixed
 
 - **What lane GATE's cuts left open in its tests is closed** (lane GATE-2, register KI-371; tests
