@@ -3222,6 +3222,12 @@ const REFUSED_BEFORE_ANY_SLOT: &[(&str, &str)] = &[
         "the container's OCI configuration (config.json) could not be read",
     ),
     ("big_table", "is larger than the controller reads"),
+    // Ruling 2, row 5: over the cap and then a non-zero exit (CI's arm64 schedule, built on
+    // purpose): still refused for the size.
+    (
+        "big_table+exits_after",
+        "is larger than the controller reads",
+    ),
     (
         "probe_fail",
         "the rootless probe container exited with status 125",
