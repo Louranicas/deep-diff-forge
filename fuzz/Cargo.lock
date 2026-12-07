@@ -55,7 +55,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "deep-diff-forge-agent"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "deep-diff-forge-core",
  "serde_json",
@@ -63,14 +63,14 @@ dependencies = [
 
 [[package]]
 name = "deep-diff-forge-core"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "nix",
 ]
 
 [[package]]
 name = "deep-diff-forge-daemon"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "deep-diff-forge-agent",
  "deep-diff-forge-core",
@@ -102,14 +102,14 @@ dependencies = [
 
 [[package]]
 name = "deep-diff-forge-graph"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "deep-diff-forge-core",
 ]
 
 [[package]]
 name = "deep-diff-forge-learning"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "rustix",
  "serde",
@@ -118,14 +118,14 @@ dependencies = [
 
 [[package]]
 name = "deep-diff-forge-patch"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "deep-diff-forge-core",
 ]
 
 [[package]]
 name = "deep-diff-forge-review"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "deep-diff-forge-core",
  "nix",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "deep-diff-forge-syntax"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "deep-diff-forge-core",
  "tree-sitter",
@@ -253,9 +253,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -290,9 +290,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "ra-ap-rustc_lexer"
-version = "0.184.0"
+version = "0.186.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1ee6759a85212aad34e041fca34642a27e4a0b9b4dd74154fbed844823f4cfa"
+checksum = "6ce72655640ce0af6338422cb744cdb72454e21bb20275dcfd128024f848480a"
 dependencies = [
  "memchr",
  "unicode-ident",
