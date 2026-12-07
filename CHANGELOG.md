@@ -197,7 +197,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   generated from the host's resolver configuration), `hosts_file` ("the image's own") and
   `default_mounts_file` ("empty"); `network` is "private" for the vendoring job (was "default");
   `rootless.probe_mounts` lists 38 mounts on Podman 6.2.1 (was 40: no `/etc/hosts`, no
-  `/run/secrets`). The council's containers are no longer created with `--rm`: the controller
+  `/run/secrets`) and 35 on Podman 5.7.0 on CI's Ubuntu (no `/proc/asound`,
+  `/sys/devices/virtual/powercap`, `/sys/fs/selinux` there). The council's containers are no longer created with `--rm`: the controller
   removes each by name and proves it gone, as before; one left by a controller that was killed
   stays until removed by name (`ddf-council-…`).
 - **Stated, not judged:** what Podman writes into its own files; mount propagation after the

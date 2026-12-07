@@ -568,7 +568,9 @@ that changed after the probe: its command never starts and the job says so. The
 rules: every mount is either one of the controller's own volumes at exactly the
 device and source root of the host path it passed, or one Podman itself makes
 (by point, filesystem type and source root; the set is measured on Podman 6.2.1
-on Fedora, and on any other release a mount outside it refuses every gate);
+on Fedora, 38 mounts, and on Podman 5.7.0 on CI's Ubuntu, 35: the same less
+`/proc/asound`, `/sys/devices/virtual/powercap` and `/sys/fs/selinux`; on any
+other release a mount outside it refuses every gate);
 Podman's own files (`/etc/passwd`, `/etc/group`, `/etc/hostname`,
 `/run/.containerenv`, and `/etc/resolv.conf` in the vendoring container) only
 as THIS container's own file under Podman's graph or run root (`podman info`),
