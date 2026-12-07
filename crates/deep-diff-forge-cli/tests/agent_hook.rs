@@ -4317,7 +4317,14 @@ fn commits_the_session_made_are_judged_wherever_a_ref_names_them() {
     git(&root, &["push", "--quiet", "origin", "main"]);
     start(&root, "11b");
     silence_a_lint(&root);
-    git(&root, &["commit", "--quiet", "-am", "work"]);
+    // (a message of its own, register KI-398: with 2b's message, parent, tree and identity, a
+    // commit made in the same second as 2b's is 2b's very commit, which `HEAD`'s reflog named
+    // when session 11b began and whose FAIL the ledger holds, and the stop then says nothing by
+    // the stated rule: `a_commit_made_again_as_the_object_a_stop_failed_is_not_the_later_sessions`)
+    git(
+        &root,
+        &["commit", "--quiet", "-am", "work, pushed and put back"],
+    );
     let work = short(&root, "HEAD");
     git(&root, &["push", "--quiet", "origin", "main"]);
     git(&root, &["reset", "--quiet", "--hard", base]);
@@ -21457,8 +21464,9 @@ fn more_unread_files_than_are_named_are_counted_whole() {
     );
 }
 
-// ---- Lane HOOKS-2 of 0.11.3 (register KI-398): what the hooks of a test did, said when a member
-// that wants an answer from a stop gets none ----
+// ---- Lane HOOKS-2 of 0.11.3 (register KI-398, KI-401): what the hooks of a test did, said when
+// a member that wants an answer from a stop gets none; and two sessions' commits that are one
+// commit object ----
 
 /// The most hooks of one test thread [`RAN`] keeps, the latest.
 const RAN_KEPT: usize = 24;
@@ -21700,4 +21708,126 @@ fn git_says(cwd: &Path, args: &[&str]) -> String {
         ),
         Err(e) => format!("(git could not be run: {e})\n"),
     }
+}
+
+/// One moment for every commit [`commit_at_a_fixed_date`] makes.
+const ONE_MOMENT: &str = "2026-11-20T00:00:00+0000";
+
+/// `git commit --quiet -am message` in `root` with the author and committer dates fixed at
+/// [`ONE_MOMENT`] (otherwise as [`git`] commits); the commit's id.
+fn commit_at_a_fixed_date(root: &Path, message: &str) -> String {
+    let out = Command::new("git")
+        .current_dir(root)
+        .envs(ISOLATE)
+        .env("GIT_AUTHOR_DATE", ONE_MOMENT)
+        .env("GIT_COMMITTER_DATE", ONE_MOMENT)
+        .args([
+            "-c",
+            "user.name=ddf",
+            "-c",
+            "user.email=ddf@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--quiet",
+            "-am",
+            message,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git commit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(root, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+/// Registers KI-398 and KI-401 (lane HOOKS-2 of 0.11.3). Two commits of two sessions with the
+/// same parent, tree, message, identity and dates are one commit object. Case 11b of
+/// [`commits_the_session_made_are_judged_wherever_a_ref_names_them`] made one after case 2b's
+/// when the two fell in one second (it has a message of its own now). Here the dates are fixed,
+/// so the later session makes the earlier one's commit every time: `HEAD`'s reflog named it when
+/// the later session began, so it is not that session's, and the ledger holds the earlier
+/// stop's FAIL for it, so it is not judged again. The later stop says nothing, as
+/// `docs/reference/agent-hooks.md` states ("Which commits of others are judged"), committed and
+/// pushed and the branch put back (case 11b's shape), and with its branch reset to the commit.
+/// This holds that behaviour as it is today, beside what stands: the judge is not run again, the
+/// ledger keeps the FAIL and records no pass for the commit, and `agent verify-branch` refuses
+/// it. (Register KI-401 proposes that such a stop say a standing line: this member is the one a
+/// change of it turns.)
+#[test]
+fn a_commit_made_again_as_the_object_a_stop_failed_is_not_the_later_sessions() {
+    let scratch = Scratch::new("hook-one-object");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let records_of = |id: &str| -> Vec<String> {
+        ledger(&root)
+            .into_iter()
+            .filter(|record| record["unit"] == format!("commit:{id}"))
+            .map(|record| record["outcome"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    // the first session: branch, commit, switch back; its stop fails the commit
+    start(&root, "first");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let decision = stop_from(&root, "first", &script);
+    assert!(
+        blocked(&decision).contains(&format!("Commit {}: FAIL\n", &work[..12])),
+        "{decision}"
+    );
+    assert_eq!(runs(&log), 1);
+    assert_eq!(records_of(&work), ["fail"], "{:?}", ledger(&root));
+
+    // the later session: on `main` again from the base, pushed, the branch gone
+    git(&root, &["reset", "--quiet", "--hard", &base]);
+    git(&root, &["branch", "--quiet", "-D", "feature"]);
+    let origin = scratch.join("origin.git");
+    git(
+        scratch.path(),
+        &["init", "--quiet", "--bare", origin.to_str().unwrap()],
+    );
+    git(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&root, &["push", "--quiet", "origin", "main"]);
+    start(&root, "later");
+    silence_a_lint(&root);
+    let again = commit_at_a_fixed_date(&root, "work");
+    assert_eq!(
+        again, work,
+        "the same parent, tree, message, identity and dates"
+    );
+    git(&root, &["push", "--quiet", "origin", "main"]);
+    git(&root, &["reset", "--quiet", "--hard", &base]);
+    assert_eq!(
+        stop_from(&root, "later", &script),
+        Value::Null,
+        "committed, pushed, the branch put back: today the later stop says nothing (KI-401){}",
+        what_the_hooks_did()
+    );
+    // and with its branch reset to the commit, so that `HEAD` leads to it
+    git(&root, &["reset", "--quiet", "--hard", &work]);
+    assert_eq!(
+        stop_from(&root, "later", &script),
+        Value::Null,
+        "the branch reset to the commit: today the later stop says nothing (KI-401){}",
+        what_the_hooks_did()
+    );
+    assert_eq!(runs(&log), 1, "the commit is not judged again");
+    assert_eq!(
+        records_of(&work),
+        ["fail"],
+        "the ledger keeps the FAIL and records nothing else for the commit: {:?}",
+        ledger(&root)
+    );
+    let (code, doc, stderr) = verify_branch(&root, &format!("{base}..{work}"));
+    assert_eq!(code, 7, "{stderr}");
+    assert_eq!(verified(&doc), [("fail".to_owned(), false)], "{doc}");
 }
