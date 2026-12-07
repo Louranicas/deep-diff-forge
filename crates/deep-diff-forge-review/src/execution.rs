@@ -102,6 +102,9 @@ fn run(
         .create_new(true)
         .mode(0o600)
         .open(&stderr)?;
+    // Opened before a gate's container exists, so no early return leaves one behind (lane
+    // GATE-MOUNTS; ruling 1, row 1).
+    let stdin_file = File::open(jobdir.join("stdin.txt"))?;
     let (launched, name) = launch_argv(manifest, &jobdir, job, argv, gate)?;
     let start = Instant::now();
     let supervised = match job_command(&launched[0], gate.is_some(), provider_env, &stderr)? {
@@ -109,7 +112,7 @@ fn run(
             command
                 .args(&launched[1..])
                 .current_dir(cwd)
-                .stdin(File::open(jobdir.join("stdin.txt"))?)
+                .stdin(stdin_file)
                 .stdout(Stdio::from(output))
                 .stderr(Stdio::from(errors))
                 .process_group(0);
@@ -237,9 +240,10 @@ fn launch_argv(
     })?;
     let mut record = gate.sandbox.record(&spec);
     record["container"] = container;
-    storage::write_json(&jobdir.join("environment.json"), &record).inspect_err(|_| {
-        let _ = gate.sandbox.remove(&name);
-    })?;
+    // A record that cannot be written: the container is removed, and both causes are kept when
+    // its removal is not proved (ruling 1, row 1).
+    storage::write_json(&jobdir.join("environment.json"), &record)
+        .map_err(|error| gate.sandbox.removed_after(&name, error))?;
     Ok((start, Some(name)))
 }
 /// A gate's own container refused after its slot exists (lane GATE-MOUNTS), relative to its job

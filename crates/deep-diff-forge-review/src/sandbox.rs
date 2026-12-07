@@ -117,6 +117,10 @@ pub(crate) struct Store {
     graph_root: String,
     run_root: String,
     driver: String,
+    /// `head` and `readlink`, found in absolute `PATH` entries: what `podman unshare` runs to
+    /// read a container's own table and network namespace.
+    head: String,
+    readlink: String,
 }
 impl Sandbox {
     /// The operator selects the runtime command and gate image; neither comes from a candidate or model.
@@ -176,13 +180,25 @@ impl Sandbox {
             .env_remove(crate::cli::RESTARTED_BY);
         command
     }
-    /// The command line that starts a created, judged container and attaches to it: the job's
-    /// supervised process (lane GATE-MOUNTS).
-    pub(crate) fn start_argv(&self, name: &str) -> Vec<String> {
+    /// The command line that starts a created, judged container by the id it was judged under
+    /// and attaches to it: the job's supervised process (lane GATE-MOUNTS; ruling 1, row 2).
+    pub(crate) fn start_argv(&self, id: &str) -> Vec<String> {
         let mut argv = self.runtime.clone();
         argv.extend(GLOBAL.map(str::to_owned));
-        argv.extend(["start", "--attach", name].map(str::to_owned));
+        argv.extend(["start", "--attach", id].map(str::to_owned));
         argv
+    }
+    /// Remove the named container after `error`; when its removal is not proved, keep both
+    /// causes: the error, then [`NOT_REMOVED`] with the container's exact name (lane
+    /// GATE-MOUNTS; ruling 1, row 1).
+    pub(crate) fn removed_after(&self, name: &str, error: ReviewFailure) -> ReviewFailure {
+        match self.remove(name) {
+            Ok(()) => error,
+            Err(removal) if removal.0 == NOT_REMOVED => {
+                ReviewFailure(format!("{error}\n{NOT_REMOVED}: {name}"))
+            }
+            Err(removal) => ReviewFailure(format!("{error}\n{NOT_REMOVED}: {name}: {removal}")),
+        }
     }
     /// One runtime control command that must succeed in time: its standard output, or a refusal
     /// that names the step and the container.
@@ -219,10 +235,21 @@ impl Sandbox {
                 .and_then(|path| path.to_str().map(str::to_owned))
                 .ok_or_else(store_unreadable)
         };
+        let tool = |name: &str| {
+            crate::program(name)
+                .and_then(|path| path.to_str().map(str::to_owned))
+                .ok_or_else(|| {
+                    ReviewFailure(format!(
+                        "gate sandbox refused: `{name}` is not found in an absolute PATH entry; the controller reads each container's own mount table through `podman unshare {name}`"
+                    ))
+                })
+        };
         Ok(Store {
             graph_root: canonical(&graph)?,
             run_root: canonical(&run)?,
             driver,
+            head: tool("head")?,
+            readlink: tool("readlink")?,
         })
     }
     /// Create a container (`args` start with `create`), initialise it, and read its own mount
@@ -238,11 +265,8 @@ impl Sandbox {
         store: &Store,
         volumes: &[&str],
     ) -> Result<Own> {
-        let own = self.read_own(name, args, store, volumes);
-        if own.is_err() {
-            self.remove(name)?;
-        }
-        own
+        self.read_own(name, args, store, volumes)
+            .map_err(|error| self.removed_after(name, error))
     }
     fn read_own(
         &self,
@@ -296,7 +320,7 @@ impl Sandbox {
         let table = self.answered(
             &[
                 "unshare",
-                "/usr/bin/head",
+                &store.head,
                 "-v",
                 "-n",
                 "100000",
@@ -327,11 +351,7 @@ impl Sandbox {
             .unwrap_or_default()
             .to_owned();
         let netns = self.answered(
-            &[
-                "unshare",
-                "/usr/bin/readlink",
-                &format!("/proc/{pid}/ns/net"),
-            ],
+            &["unshare", &store.readlink, &format!("/proc/{pid}/ns/net")],
             name,
         )?;
         Ok(Own {
@@ -383,16 +403,16 @@ impl Sandbox {
             .iter()
             .map(|(point, _)| point.as_str())
             .collect::<Vec<_>>();
-        let own = self.create_and_read(spec.name, &args, &store, &points)?;
-        let judged = own_netns()
-            .and_then(|netns| judge_container(&own, &store, &mine, &netns, &expect))
-            .map_err(|error| {
-                let _ = self.remove(spec.name);
-                ReviewFailure(format!("{GATE_CHANGED}\n{error}"))
-            })?;
+        let my_netns = own_netns()?;
+        let own = self
+            .create_and_read(spec.name, &args, &store, &points)
+            .map_err(|error| ReviewFailure(format!("{GATE_CHANGED}\n{error}")))?;
+        let judged = judge_container(&own, &store, &mine, &my_netns, &expect).map_err(|error| {
+            self.removed_after(spec.name, ReviewFailure(format!("{GATE_CHANGED}\n{error}")))
+        })?;
         Ok((
-            self.start_argv(spec.name),
-            container_record(&own, &store, &judged, spec.network),
+            self.start_argv(&own.id),
+            container_record(&own, &store, &judged, spec.network, &my_netns),
         ))
     }
     /// Run one runtime control command under [`CONTROL_DEADLINE`]; `None` means it did not finish.
@@ -447,7 +467,7 @@ impl Sandbox {
     /// Resolve the image to its local ID and its declared environment, in one call so both belong
     /// to the same image. Jobs launch that ID, never the mutable tag, so a re-pointed tag cannot
     /// change what runs after admission, and each receipt names the exact environment. The image's
-    /// environment is passed explicitly (every inherited source is switched off, see [`Sandbox::argv`]).
+    /// environment is passed explicitly (every inherited source is switched off, see [`create_args`]).
     pub(crate) fn image(&self) -> Result<Image> {
         let output = self.control(&[
             "image",
@@ -527,17 +547,15 @@ impl Sandbox {
                 let judged = own_netns().and_then(|netns| {
                     judge_container(&own, &store, &mine, &netns, &Expect::probe())
                 });
-                let out = if judged.is_ok() {
-                    self.control(&["start", "--attach", &name])
-                } else {
-                    Ok(None)
-                };
+                // A refused probe is removed; when that removal is not proved, both causes are
+                // kept (ruling 1, row 1).
+                let judged = judged.map_err(|error| self.removed_after(&name, error))?;
+                let out = self.control(&["start", "--attach", &own.id]);
                 self.remove(&name).map_err(|error| {
                     ReviewFailure(format!(
                         "gate sandbox unavailable: the rootless probe container {name}: {error}"
                     ))
                 })?;
-                let judged = judged?;
                 let out = match out? {
                     Some((status, _)) if !status.success() => {
                         return Err(ReviewFailure(format!(
@@ -1156,6 +1174,24 @@ const PODMAN_HOST_BACKED: [(&str, &str); 12] = [
 /// The source a known mount must name where Podman's own differs from what a host bind shows
 /// (lane CN closing, row 2): Podman's own `/dev/shm` is `shm`, a host tmpfs `tmpfs`.
 const PODMAN_SOURCES: [(&str, &str); 1] = [("/dev/shm", "shm")];
+/// A network namespace as `readlink /proc/<pid>/ns/net` prints it: `net:[<digits>]`.
+fn is_netns(answer: &str) -> bool {
+    answer
+        .strip_prefix("net:[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inode| !inode.is_empty() && inode.bytes().all(|b| b.is_ascii_digit()))
+}
+/// Whether a cgroup v2 path names this container: a component `libpod-<id>` or
+/// `libpod-<id>.<suffix>` (measured on Podman 6.2.1: `…/libpod-<id>.scope/container`).
+fn names_container(cgroup: &str, id: &str) -> bool {
+    let own = format!("libpod-{id}");
+    cgroup.split('/').any(|component| {
+        component == own
+            || component
+                .strip_prefix(&own)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
 /// Judge one container's own state, read after `podman init` (KI-307, lane GATE-MOUNTS): its
 /// network namespace is not the controller's (KI-380); its OCI configuration declares no hook;
 /// and every mount of its table is, at most once per point, either one of the controller's own
@@ -1170,6 +1206,20 @@ fn judge_container(
     my_netns: &str,
     expect: &Expect,
 ) -> Result<serde_json::Value> {
+    require(
+        is_netns(&own.netns),
+        format!(
+            "gate sandbox refused: the container's network namespace was read as {}, not net:[<inode>]",
+            deep_diff_forge_core::display_safe(&own.netns)
+        ),
+    )?;
+    require(
+        names_container(&own.cgroup, &own.id),
+        format!(
+            "gate sandbox refused: the container's cgroup does not name it (libpod-<id>); an operator's containers.conf cgroups = \"disabled\" leaves a container in its caller's cgroup: remove it\n{}",
+            deep_diff_forge_core::display_safe(&own.cgroup)
+        ),
+    )?;
     require(
         own.netns != my_netns,
         "gate sandbox refused: a container's network namespace is the controller's own (an operator's containers.conf netns = \"host\"?); look in CONTAINERS_CONF*, containers.conf",
@@ -1321,6 +1371,7 @@ fn container_record(
     store: &Store,
     judged: &serde_json::Value,
     network: bool,
+    controller_netns: &str,
 ) -> serde_json::Value {
     serde_json::json!({
         "id": own.id,
@@ -1328,17 +1379,19 @@ fn container_record(
         "graph_root": store.graph_root,
         "run_root": store.run_root,
         "storage_driver": store.driver,
-        "network_namespace": "its own (not the controller's)",
-        "hooks": "none declared",
+        "network_namespace": own.netns,
+        "controller_network_namespace": controller_netns,
+        "hooks": own.hooks,
         "resolv_conf": network.then_some("Podman's own, generated from the host's resolver configuration"),
     })
 }
 /// The mount refusal's first line (lane CN closing, row 4): what is refused and where to look, short
 /// enough for the CLI to show whole; the set Podman makes is named with its release in the documents.
 pub(crate) const MOUNT_REFUSAL: &str = "gate sandbox refused: mounts neither the controller nor Podman makes (the lines above); look in CONTAINERS_CONF*, containers.conf, or report one of Podman's own";
-/// The first line of a refusal of a gate's own container, after its slot exists (lane
-/// GATE-MOUNTS): the probe passed, so the configuration changed after it.
-pub(crate) const GATE_CHANGED: &str = "gate sandbox refused: this gate's own container differs from the probe's (the configuration changed after the probe); its command never started";
+/// The first two lines of a refusal of a job's own container, after its slot exists (lane
+/// GATE-MOUNTS; Astra's words, ruling 1, row 9): the controller cannot establish why the job's
+/// container failed its own check, only that it did. The offending point or cause follows.
+pub(crate) const GATE_CHANGED: &str = "gate sandbox refused: The probe passed. This job's container failed its own sandbox check before its command started. Its slot is spent.\nInspect the reason in jobs/<job>/sandbox-refusal.txt, correct the setup and prepare a new run.";
 /// How many mount points a refusal names, the rest counted ("and N more").
 const SHOWN_MOUNTS: usize = 10;
 /// The lines of one file in the probe's output, by its `==> FILE <==` header; `None` without one.
@@ -1988,6 +2041,8 @@ mod tests {
             graph_root: "/var/home/user/.local/share/containers/storage".into(),
             run_root: "/run/user/1000/containers".into(),
             driver: "overlay".into(),
+            head: "/usr/bin/head".into(),
+            readlink: "/usr/bin/readlink".into(),
         }
     }
     fn own(table: &str) -> super::Own {
@@ -2301,6 +2356,39 @@ mod tests {
         let refused = judge_container(&hooked, &store(), MINE, MY_NETNS, &Expect::probe())
             .map_or_else(|e| e.to_string(), |ok| format!("not refused: {ok}"));
         assert!(refused.contains("declares hooks (prestart)"), "{refused}");
+        // Ruling 1, row 3: the namespace answer has the shape `net:[<digits>]`, and the cgroup names
+        // this container (measured on Podman 6.2.1: `…/libpod-<id>.scope/container`; under an
+        // operator's `cgroups = "disabled"` the caller's own cgroup, which names no container).
+        for bad in ["", "net:[]", "net:[12a]", "mnt:[4026531833]", "net:[1] "] {
+            let mut odd = own(MOUNTINFO);
+            odd.netns = bad.into();
+            let refused = judge_container(&odd, &store(), MINE, MY_NETNS, &Expect::probe())
+                .map_or_else(|e| e.to_string(), |ok| format!("not refused: {ok}"));
+            assert!(refused.contains("not net:[<inode>]"), "{bad:?}: {refused}");
+        }
+        for (cgroup, names) in [
+            ("/user.slice/libpod-c0ffee.scope/container", true),
+            ("/libpod_parent/libpod-c0ffee", true),
+            ("/user.slice/libpod-c0ffee0.scope/container", false),
+            ("/user.slice/libpod-0dd.scope/container", false),
+            (
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-ghostty-surface-transient-44827.scope",
+                false,
+            ),
+        ] {
+            assert_eq!(super::names_container(cgroup, "c0ffee"), names, "{cgroup}");
+        }
+        let mut disabled = own(&MOUNTINFO.replace(
+            "/user.slice/libpod-c0ffee.scope/container /sys/fs/cgroup",
+            "/user.slice/app.slice/app-x.scope /sys/fs/cgroup",
+        ));
+        disabled.cgroup = "/user.slice/app.slice/app-x.scope".into();
+        let refused = judge_container(&disabled, &store(), MINE, MY_NETNS, &Expect::probe())
+            .map_or_else(|e| e.to_string(), |ok| format!("not refused: {ok}"));
+        assert!(
+            refused.contains("does not name it (libpod-<id>)"),
+            "{refused}"
+        );
         // A failed `init`: the binds of its OCI configuration where Podman binds none are named
         // (as Podman 6.2.1 wrote it for a host `/run` volume: `/run` a bind, Podman's own files and
         // the init binds too), the controller's volumes excepted.
@@ -2441,7 +2529,13 @@ mod tests {
         use super::{GATE_CHANGED, MOUNT_REFUSAL};
         use std::fmt::Write as _;
         assert!(MOUNT_REFUSAL.len() + "error: ".len() <= 200);
-        assert!(GATE_CHANGED.len() + "error: ".len() <= 200);
+        // Astra's words (ruling 1, row 9), two lines each within what the CLI shows.
+        assert!(
+            GATE_CHANGED
+                .lines()
+                .all(|line| line.len() + "error: ".len() <= 200)
+        );
+        assert!(GATE_CHANGED.contains("The probe passed. This job's container failed its own sandbox check before its command started. Its slot is spent.\nInspect the reason in jobs/<job>/sandbox-refusal.txt, correct the setup and prepare a new run."));
         let foreign = |count: usize| {
             let mut lines = String::new();
             for i in 0..count {

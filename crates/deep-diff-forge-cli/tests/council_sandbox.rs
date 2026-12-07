@@ -1078,8 +1078,9 @@ fn configuration_switch_probe(home: &str, uid: u32) {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(4), "{stderr}");
     assert!(
-        stderr.contains("this gate's own container differs from the probe's")
-            && stderr.contains("/ddf-gm-switched ("),
+        stderr.contains(
+            "This job's container failed its own sandbox check before its command started."
+        ) && stderr.contains("/ddf-gm-switched ("),
         "{stderr}"
     );
     let job = run.join("jobs/gate-antipatterns");
@@ -1210,9 +1211,15 @@ fn host_network_probe(home: &str, uid: u32, image_id: &str) {
         String::from_utf8_lossy(&check.stderr)
     );
     let container = json(&vendor)["container"].clone();
+    // The vendoring container's own namespace, measured, is not this process's (the control's).
+    let theirs = container["network_namespace"].as_str().unwrap_or_default();
+    assert!(
+        theirs.starts_with("net:[") && theirs != mine.to_str().unwrap(),
+        "{container}"
+    );
     assert_eq!(
-        container["network_namespace"],
-        "its own (not the controller's)"
+        container["controller_network_namespace"],
+        mine.to_str().unwrap()
     );
     let judged = container["mounts"]
         .as_array()
