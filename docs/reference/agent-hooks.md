@@ -408,17 +408,26 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   to these inputs.
 - **A file whose content was not read is never a silent pass** (from 0.11.3, register KI-353).
   Which files of a unit's patch were not read is decided as the command line's `--fail-on`
-  decides it (a binary section no text of which was read, a submodule pointer; the hooks' patch
-  has no renames, so a moved file's content is read): a pass of the judge's for such a patch is
+  decides it, through the command line's own reading of a patch (a binary section no text of which
+  was read, a submodule pointer; the hooks disable rename detection, so a move appears as deletion
+  and addition; its added content can still be unread): a pass of the judge's for such a patch is
   a HOLD for a person, said in deep-diff-forge's own words and never in the judge's ("deep-diff-
-  forge itself names this, not the judge: these files of the change were not read, …", a line
-  for each file with its kind, and what makes the product read it), at every stop while the
+  forge itself names this, not the judge: these files of the change were not read, …", up to 32
+  named files with their kinds, then a count of any others, and what makes the product read
+  them), at every stop while the
   change or the session's commit is there (a commit the session did not make once, as a hold of
   the judge's on it is); a later stop lists such a commit of the session as "held by
   deep-diff-forge for files not read, for a person". A hold or a fail of the judge's stays as it is, with those
   lines beside the judge's words; no verdict stays no verdict; nothing new blocks. The ledger
-  records a hold of deep-diff-forge's alone as `hold.unread`, and every unit with such files
-  with `unread_files` (their number). Before, a binary reached the judge as a `GIT binary patch`
+  records a hold of deep-diff-forge's alone (the judge passed) as `hold.unread`; a hold of the
+  judge's keeps its class.
+  A freshly judged unit with identified unread files records their count in the ledger’s optional
+  integer `unread_files`. A later stop can repeat a held commit without repeating that count. Each
+  `agent check --json` unit has an `unread_files` array of display lines. An empty array or an
+  absent ledger count does not establish that the files were read.
+  A patch the command line's reading refuses (a file whose name is not UTF-8) is held the same
+  way with no file named or counted: deep-diff-forge says that which of its files were not read
+  is not known, and `agent check --json` says why in `unread_unknown`. Before, a binary reached the judge as a `GIT binary patch`
   (an added file whole, a modified one as a delta) and the judge's policy decided alone:
   forge-warden 0.2.2's starter policy holds an added binary (note `status_mismatch`) and a
   submodule pointer (`patch_unverifiable`), and passed a modified binary, also one with a
@@ -891,9 +900,10 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `outcome` `pass`, `hold`, `fail` or `unjudged`, each rule by `id` with `held` and the
   `signal`, `path` and number of `items` of each violation, the number of things the judge
   named beside its rules, `judge_notes`, with their codes, `judge_note_codes`, and the
-  `reason` of an UNJUDGED, `unread_files` (from 0.11.3: deep-diff-forge's own lines of the
-  unit's files whose content was not read, below), and `ranker`, `advice_only` and
-  `advice_unread`, below),
+  `reason` of an UNJUDGED, `unread_files` (from 0.11.3: an array of display lines,
+  deep-diff-forge's own, of the unit's files whose content was not read; an empty array does not
+  establish that the files were read), `unread_unknown` (from 0.11.3, only when which files were
+  not read is not known: why), and `ranker`, `advice_only` and `advice_unread`, below),
   `unjudged` (why nothing could be judged: no repository, no
   judge, a session with no state or no base, a base or a range that is refused) and `stop`.
   Nothing of the judge's own words is repeated: they can quote the patch.
@@ -1142,11 +1152,14 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left and never more. Two
   steps also have a shorter limit of their own inside it: one run of the judge has at most 30
-  seconds, and the helper that lists and hashes the rankers at most 8 seconds (it stops hashing
-  half a second before that, so that it can still name a ranker it had no time for). A ranker not
-  hashed in that time is not offered to the judge; a stop whose rankers could not be listed and
-  hashed in it is UNJUDGED ("the rankers could not be listed and hashed in the time a hook has
-  (…)"). The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
+  seconds, and the helper that lists and hashes the rankers at most 8 seconds.
+  When the shared monotonic clock can be read, the helper stops hashing up to half a second before
+  the parent's kill (immediately when less than half a second remains); otherwise the parent's
+  unchanged kill is the bound. The helper records each candidate it could not hash in time. The
+  judge receives only hashed candidates. If the stop gets no verdict, its reason can name the last
+  candidate refusal it reached. If the helper fails to return a usable list, the stop is UNJUDGED
+  ("the rankers could not be listed and hashed in the time a hook has (…)"). A blocked filesystem
+  read can outlast the requested hashing deadline. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
   live stop's scratch.)

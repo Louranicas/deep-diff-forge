@@ -85,13 +85,15 @@ deep-diff-forge-testkit = { path = "crates/deep-diff-forge-testkit" }
 # Debug builds (and so the tests' binary) carry line tables, not the whole debug information
 # (lane HOOKS of 0.11.3, register KI-367). Every stop of a hook test hashes this binary as its
 # ranker within the seal's 8 s: with the whole debug information the binary was 132,034,456
-# bytes and took 1.26 s to hash on a quiet desktop (3ee44398, 2026-12-07), and beside 64 busy
-# loops in the build turn it met the 8 s, so those stops were UNJUDGED. With line tables only it
-# is 58,366,120 bytes, and the helper that hashes it took 0.58 s quiet, 2.86 s beside 32 and
-# 4.94 s beside 64 busy loops started in the build turn (hyperfine, ten runs each, 2026-12-07).
-# A backtrace still names the file and line of every frame (a function of this crate that is
-# inlined is named without its module path); a debugger no longer shows variables or types
-# (CONTRIBUTING.md says how to get them back). The release profile is not changed.
+# bytes and took 1.26 s to hash on a quiet desktop (3ee44398, 2026-12-07). With line tables only
+# it is 58,366,120 bytes, and the helper that hashes it took 0.58 s quiet and 2.86 s beside 32
+# busy loops started in the build turn (hyperfine, ten runs each, 2026-12-07).
+# Under the measured 64-loop load the old debug seal reached its 8 s limit; the new helper averaged
+# 4.943 s. The test profile inherits line-tables-only debug information. The measured backtrace
+# retained file and line for all seven displayed frames. Two crate function names lost their module
+# path. Use full debug information to inspect crate locals and types.
+# (CONTRIBUTING.md says how to get them back.) The profile change leaves release-profile
+# settings unchanged.
 [profile.dev]
 debug = "line-tables-only"
 

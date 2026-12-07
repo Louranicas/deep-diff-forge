@@ -50,11 +50,13 @@ cargo test --workspace --locked
 git diff | target/debug/deep-diff-forge review     # see your own change in the cockpit
 ```
 
-Debug builds carry line tables only (`[profile.dev] debug = "line-tables-only"` in `Cargo.toml`):
-a backtrace names the file and line of every frame (an inlined function of the crate is named
-without its module path), but a debugger shows no variables or types.
+Debug builds carry line tables only (`[profile.dev] debug = "line-tables-only"` in `Cargo.toml`).
+The test profile inherits line-tables-only debug information. The measured backtrace retained file
+and line for all seven displayed frames. Two crate function names lost their module path. Use full
+debug information to inspect crate locals and types.
 The hook tests hash the debug binary at every stop, within the 8 s the stop allows its ranker
-seal, and the whole debug information made it too large for that under load (register KI-367).
+seal (register KI-367). Under the measured 64-loop load the old debug seal reached its 8 s limit;
+the new helper averaged 4.943 s.
 To step through with variables, build with the whole debug information for that session:
 `CARGO_PROFILE_DEV_DEBUG=true cargo build -p deep-diff-forge-cli` (into another
 `CARGO_TARGET_DIR` if you do not want the next ordinary build to rebuild everything).
