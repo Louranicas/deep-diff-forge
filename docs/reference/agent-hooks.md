@@ -904,7 +904,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   settings read are the project's `.claude/settings.local.json` and `.claude/settings.json`
   and the user's `~/.claude/settings.json`; settings an administrator manages are not read.
   A link that cannot be checked because an earlier one is missing is reported as not ready,
-  never as fine. Exit 0 only when every link is ready, otherwise 7 (the contract asked for is
+  never as fine. `hook_timeout` reads the timeout of the Stop hook `hooks_registered` takes; where a Stop hook was found that `hooks_registered` did not take (no judge was found to check it against, or it is not this chain's), it says "not checked: hooks_registered did not take the Stop hook it found as this chain's (its detail says why)" (from 0.11.3; before, "not checked: no stop hook is registered", which it still says where none is). Exit 0 only when every link is ready, otherwise 7 (the contract asked for is
   not met). Stderr then carries `error: the chain is not ready: …` followed by
   `refused: N checks failed (agent doctor)`, also when the reader of stdout has gone. In `--json` the checks are named `git`, `repository`, `policy`, `judge`, `chain`,
   `policy_protects_itself`, `claims_verified`, `patch`, `commits`, `state_directory`, `hooks_enabled`,

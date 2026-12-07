@@ -534,6 +534,14 @@ changes (register KI-362, its six items of 2026-12-06).
   "error: a direct comparison needs two paths", "note: old.rs names an existing path, not a
   command" and the comparison's usage line. Exit 2, as before; a word that names nothing is still
   an unknown command.
+- **Reports differently than 0.11.2: `agent doctor --gate`'s `hook_timeout` says a Stop hook was
+  found where one was.** With the block `agent setup --client claude --hooks` prints registered
+  and no judge found (or a hook that names another judge than the one checked), it said "not
+  checked: no stop hook is registered" beside `hooks_registered`'s "a Stop hook cannot be checked:
+  no judge was found to check it against". It now says "not checked: hooks_registered did not take
+  the Stop hook it found as this chain's (its detail says why)"; where the repository could not be
+  read it says "not checked: it needs the repository", as `hooks_registered` does; with no Stop
+  hook registered its words stay. The link is not ready in each case and the exit status stays 7.
 
 ## [0.11.2] - 2026-12-08
 

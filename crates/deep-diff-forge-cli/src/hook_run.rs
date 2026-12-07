@@ -12703,7 +12703,7 @@ fn registered(
     judge: Option<&Path>,
     policy: &str,
     args: &[String],
-) -> Result<(PathBuf, Option<Value>), String> {
+) -> Result<(PathBuf, Option<Value>), Unregistered> {
     let mut close: Option<String> = None;
     for file in settings_files(&place.top) {
         let Some(settings) = settings(&file) else {
@@ -12718,13 +12718,31 @@ fn registered(
             }
         }
     }
-    Err(close.unwrap_or_else(|| {
-        format!(
-            "no Claude Code settings file registers a stop hook: {READ_HERE} ({} prints the block)",
-            hook::command_named("agent setup --client claude --hooks")
-        )
-    }))
+    let found = close.is_some();
+    Err(Unregistered {
+        why: close.unwrap_or_else(|| {
+            format!(
+                "no Claude Code settings file registers a stop hook: {READ_HERE} ({} prints the block)",
+                hook::command_named("agent setup --client claude --hooks")
+            )
+        }),
+        found,
+    })
 }
+
+/// Why [`registered`] found no stop hook of this chain: its words for `hooks_registered`, and
+/// whether a Stop hook was found at all (one that is not this chain's, or that could not be
+/// checked), which `hook_timeout` says (register KI-362: it said "no stop hook is registered"
+/// where one was).
+struct Unregistered {
+    why: String,
+    found: bool,
+}
+
+/// What `hook_timeout` says where a Stop hook was found that `hooks_registered` did not take as
+/// this chain's: its timeout was not read.
+const TIMEOUT_NOT_READ: &str =
+    "hooks_registered did not take the Stop hook it found as this chain's (its detail says why)";
 
 /// Which settings the gate reads, for a link that found no hook: hooks that come from
 /// settings it does not read were "not registered" with no word of where it had looked
@@ -14296,7 +14314,10 @@ fn settings_checks(
     );
     let registered = match place {
         Some(place) => registered(place, judge, policy, args),
-        None => Err(not_checked("it needs the repository")),
+        None => Err(Unregistered {
+            why: not_checked("it needs the repository"),
+            found: false,
+        }),
     };
     let timeout = registered.as_ref().map(|(_, timeout)| timeout.as_ref());
     let long_enough = match timeout {
@@ -14317,6 +14338,8 @@ fn settings_checks(
             Ok(Some(timeout)) => format!(
                 "the stop hook's timeout is {timeout}, under the {STOP_TIMEOUT_NEEDED} seconds a stop can take: the client would end the hook and drop its answer"
             ),
+            Err(Unregistered { found: true, .. }) => not_checked(TIMEOUT_NOT_READ),
+            Err(_) if place.is_none() => not_checked("it needs the repository"),
             Err(_) => not_checked("no stop hook is registered"),
         },
     );
@@ -14325,7 +14348,7 @@ fn settings_checks(
         registered.is_ok(),
         match &registered {
             Ok((file, _)) => shown(file),
-            Err(why) => why.clone(),
+            Err(Unregistered { why, .. }) => why.clone(),
         },
     );
     let beside = |name: &'static str, event: &str, word: &str, without: &str| {

@@ -21890,3 +21890,102 @@ fn more_unread_files_than_are_named_are_counted_whole() {
         "agent check: {doc:#}"
     );
 }
+
+// ---- Lane CLI-2 of 0.11.3 (register KI-362): its members, kept together here ----
+
+/// [`doctor_gate`] with `env` added to its environment.
+fn doctor_gate_env(root: &Path, home: &Path, extra: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .current_dir(root)
+        .envs(ISOLATE)
+        .env("HOME", home)
+        .envs(env.iter().copied())
+        .args(["agent", "doctor", "--gate", "--json"])
+        .args(extra)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    )
+}
+
+/// Lane CLI-2, item 3: `hook_timeout` said "not checked: no stop hook is registered" where a Stop
+/// hook was registered and `hooks_registered` could not take it as this chain's (no judge was
+/// found to check it against, or it names another judge). It now says that `hooks_registered`
+/// did not take the hook it found; with nothing registered it keeps its words, and where the
+/// repository could not be read it says so, as `hooks_registered` does. Both links stay not
+/// ready and the exit status stays 7: words only. The control: with the judge the hook names,
+/// the timeout is read.
+#[test]
+fn hook_timeout_says_a_stop_hook_was_found_where_one_was() {
+    let (scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-hook-timeout");
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    let user = home.join(".claude/settings.json");
+    std::fs::write(&user, stop_hook_settings(&script)).unwrap();
+    let missing = scratch.join("no-such-judge");
+    let other = scratch.join("another-judge");
+    std::fs::write(&other, "").unwrap();
+    let found = "not checked: hooks_registered did not take the Stop hook it found as this chain's (its detail says why)";
+    for (judge, registered_says) in [
+        (
+            &missing,
+            "a Stop hook cannot be checked: no judge was found to check it against",
+        ),
+        (
+            &other,
+            "a Stop hook does not name, by its own absolute path, the judge checked here (--judge)",
+        ),
+    ] {
+        let (code, doc, _) = doctor_gate(&root, &home, &["--judge", judge.to_str().unwrap()]);
+        assert_eq!(code, 7, "{doc:#}");
+        let checks = gate_checks(&doc);
+        for name in NOT_REGISTERED {
+            assert!(
+                checks.contains(&(name.to_owned(), false)),
+                "{name}: {doc:#}"
+            );
+        }
+        assert!(
+            detail(&doc, "hooks_registered").ends_with(registered_says),
+            "hooks_registered: {doc:#}"
+        );
+        assert_eq!(
+            detail(&doc, "hook_timeout"),
+            found,
+            "a hook was found: {registered_says}"
+        );
+    }
+    // the control: the judge the hook names, so its timeout is read
+    let (_, doc, _) = doctor_gate(&root, &home, &["--judge", script.to_str().unwrap()]);
+    assert_eq!(
+        detail(&doc, "hook_timeout"),
+        "the stop hook sets no timeout: the client's own applies",
+        "the control"
+    );
+    // the repository is not read: neither link looked for a hook
+    let (code, doc) = doctor_gate_env(
+        &root,
+        &home,
+        &["--judge", script.to_str().unwrap()],
+        &[("GIT_CONFIG_COUNT", "1")],
+    );
+    assert_eq!(code, 7, "{doc:#}");
+    for name in NOT_REGISTERED {
+        assert_eq!(
+            detail(&doc, name),
+            "not checked: it needs the repository",
+            "no repository: {name}"
+        );
+    }
+    // nothing registered: the words stay
+    std::fs::remove_file(&user).unwrap();
+    let (code, doc, _) = doctor_gate(&root, &home, &["--judge", script.to_str().unwrap()]);
+    assert_eq!(code, 7, "{doc:#}");
+    assert_eq!(
+        detail(&doc, "hook_timeout"),
+        "not checked: no stop hook is registered",
+        "nothing registered"
+    );
+}

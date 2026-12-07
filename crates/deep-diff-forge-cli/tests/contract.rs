@@ -2899,4 +2899,12 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         commands.contains(&format!("Fewer than two paths (`{two}`;")),
         "the one-path refusal: commands.md"
     );
+    // item 3: what hook_timeout says where a Stop hook was found and not taken
+    let hooks = flat("docs/reference/agent-hooks.md");
+    let hook_run = repo_text("crates/deep-diff-forge-cli/src/hook_run.rs");
+    let timeout = product_const(&hook_run, "TIMEOUT_NOT_READ");
+    assert!(
+        hooks.contains(&format!("it says \"not checked: {timeout}\"")),
+        "hook_timeout's words: agent-hooks.md"
+    );
 }
