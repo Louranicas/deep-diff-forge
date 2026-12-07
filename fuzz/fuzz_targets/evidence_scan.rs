@@ -29,6 +29,12 @@
 // shell, YAML and Rust in turn, made so that four copies fit and the fifth is cut part-way): a
 // budget not charged for any one of Python, JavaScript, Go, shell or YAML fails on them.
 //
+// And in a Python, JavaScript (TypeScript) or Go file, a token of release 0.8.3's rules that its
+// view of a changed line shows is evidence, less the third listed floor exception by name: a
+// token that a name of that language continues past ASCII (KI-379, lane UNI-2). The names are
+// classed by this crate's own `unicode-ident`, and Go's letters by a table of its own held to the
+// general categories of `unicode-properties`.
+//
 //
 // And the same lines as hunks of three lines with unseen lines between them (eighth independent
 // review, IR8-M-2: nothing but the views called `hunk_signals_alone`, and no target held what
@@ -57,6 +63,7 @@ use deep_diff_forge_graph::{
 use deep_diff_forge_patch::{InputGuards, SealedReview};
 use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 const PATHS: &[&str] = &[
     "src/lib.rs",
@@ -219,13 +226,22 @@ fuzz_target!(|data: &[u8]| {
         // Which items the reading of 0.8.3 finds is said beside the list, item for item.
         let marks = file_evidence_released(file);
         assert_eq!(marks.len(), all.len());
-        let of_0_8_3: Vec<&Evidence> =
-            all.iter().zip(&marks).filter(|(_, m)| **m).map(|(e, _)| e).collect();
+        let of_0_8_3: Vec<&Evidence> = all
+            .iter()
+            .zip(&marks)
+            .filter(|(_, m)| **m)
+            .map(|(e, _)| e)
+            .collect();
         let released = || of_0_8_3.iter().copied();
         let listed = || ranked.evidence.iter().filter(|e| of_0_8_3.contains(e));
-        assert_eq!(listed().count(), released().count().min(MAX_EVIDENCE_PER_FILE));
+        assert_eq!(
+            listed().count(),
+            released().count().min(MAX_EVIDENCE_PER_FILE)
+        );
         assert!(
-            listed().zip(released()).all(|(listed, found)| listed == found),
+            listed()
+                .zip(released())
+                .all(|(listed, found)| listed == found),
             "the released items listed are not the first of the file"
         );
         for item in &ranked.evidence {
@@ -253,8 +269,12 @@ fuzz_target!(|data: &[u8]| {
                 signal.label()
             );
         }
-        if Language::of(path, None) == Some(Language::Rust) {
-            released_reading_is_found(file);
+        match Language::of(path, None) {
+            Some(Language::Rust) => released_reading_is_found(file),
+            Some(language @ (Language::Python | Language::JavaScript | Language::Go)) => {
+                released_reading_is_found_in(file, language);
+            }
+            _ => {}
         }
     }
 });
@@ -312,7 +332,10 @@ fn one_text_in_hunks(pick: u8, text: &str) {
     // A hunk past the bound is read alone; the first is read from the top of the file either way.
     let evidence = file_evidence(file);
     let mut state = RustLexerState::default();
-    let added = hunks.iter().take(together.max(1)).flat_map(|hunk| &hunk.lines);
+    let added = hunks
+        .iter()
+        .take(together.max(1))
+        .flat_map(|hunk| &hunk.lines);
     for line in added {
         let view = rust_lexer_view(&line.text, &mut state);
         let Some(number) = line.new_line else {
@@ -382,6 +405,163 @@ fn released_reading_is_found(file: &deep_diff_forge_core::ReviewFile) {
                                 && e.line == number
                         }),
                     "0.8.3 reads `{token}` on line {number} ({side:?}) and it is not evidence: {:?}",
+                    line.text
+                );
+            }
+        }
+    }
+}
+
+/// The token rules of release 0.8.3 (its table, which 0.8.4 kept) for Python, JavaScript and Go
+/// files that this target derives again from that release's view alone, with the name rule of
+/// the language (KI-379, lane UNI-2): a token and its signal, on added lines.
+fn released_tokens(language: Language) -> Rules {
+    match language {
+        Language::Python => &[
+            ("eval(", EvidenceSignal::DynamicEval),
+            ("subprocess.", EvidenceSignal::ProcessSpawn),
+            ("http.client", EvidenceSignal::NetworkFetch),
+        ],
+        Language::JavaScript => &[
+            ("eval(", EvidenceSignal::DynamicEval),
+            ("execSync(", EvidenceSignal::ProcessSpawn),
+            ("XMLHttpRequest", EvidenceSignal::NetworkFetch),
+        ],
+        Language::Go => &[
+            ("exec.Command(", EvidenceSignal::ProcessSpawn),
+            ("http.Get(", EvidenceSignal::NetworkFetch),
+        ],
+        _ => &[],
+    }
+}
+
+/// The characters of `XID_Start` that are no letter to Go's specification (general category Nl
+/// and U+1885, U+1886, U+2118, U+212E), printed by `scripts/go_letters_table.py` from the Unicode
+/// Character Database: the target's own copy, held to the general categories of
+/// `unicode-properties` ([`go_table_holds`]).
+#[rustfmt::skip]
+const GO_NOT_LETTERS: &[(u32, u32)] = &[
+    // DerivedCoreProperties-18.0.0.txt: XID_Start less the general categories Lu, Ll, Lt, Lm, Lo
+    // (566 code points: Nl and U+1885, U+1886, U+2118, U+212E).
+    (0x16EE, 0x16F0), (0x1885, 0x1886), (0x2118, 0x2118), (0x212E, 0x212E),
+    (0x2160, 0x2182), (0x2185, 0x2188), (0x3007, 0x3007), (0x3021, 0x3029),
+    (0x3038, 0x303A), (0xA6E6, 0xA6EF), (0x10140, 0x10174), (0x10341, 0x10341),
+    (0x1034A, 0x1034A), (0x103D1, 0x103D5), (0x12400, 0x1246F), (0x12475, 0x1247F),
+    (0x12550, 0x12686), (0x16FF4, 0x16FF6),
+];
+
+/// Whether `c` is in [`GO_NOT_LETTERS`].
+fn go_not_letter(c: char) -> bool {
+    let c = u32::from(c);
+    GO_NOT_LETTERS
+        .iter()
+        .any(|&(first, last)| first <= c && c <= last)
+}
+
+/// Once per process: every character of `XID_Start` past ASCII (`unicode-ident`) is a letter by
+/// the general categories of `unicode-properties` (Lu, Ll, Lt, Lm, Lo; Unicode 18.0.0) exactly
+/// when [`GO_NOT_LETTERS`] does not take it out.
+fn go_table_holds() {
+    static HOLDS: std::sync::Once = std::sync::Once::new();
+    HOLDS.call_once(|| {
+        for c in (0x80..=0x0010_FFFF_u32).filter_map(char::from_u32) {
+            if unicode_ident::is_xid_start(c) {
+                assert_eq!(
+                    !go_not_letter(c),
+                    c.general_category_group() == GeneralCategoryGroup::Letter,
+                    "U+{:04X}: the Go table and the general categories differ",
+                    u32::from(c)
+                );
+            }
+        }
+    });
+}
+
+/// Whether a name starts with a character, and whether it goes on with one.
+type NameClasses = (fn(char) -> bool, fn(char) -> bool);
+
+/// A name rule of the target's own, from `unicode-ident` and the target's Go table: whether a
+/// name of `language` starts and goes on with `c`.
+fn name_classes(language: Language) -> NameClasses {
+    fn xid_start(c: char) -> bool {
+        c == '_' || unicode_ident::is_xid_start(c)
+    }
+    fn xid_continue(c: char) -> bool {
+        unicode_ident::is_xid_continue(c)
+    }
+    fn go_letter(c: char) -> bool {
+        c == '_' || (unicode_ident::is_xid_start(c) && !go_not_letter(c))
+    }
+    fn go_continue(c: char) -> bool {
+        go_letter(c) || c.is_ascii_digit()
+    }
+    if language == Language::Go {
+        (go_letter, go_continue)
+    } else {
+        (xid_start, xid_continue)
+    }
+}
+
+/// Whether `token` stands in `view` (release 0.8.3's view of a line of `language`) where that
+/// release found it (ASCII boundaries), less the third listed floor exception by name (KI-379):
+/// a character past ASCII that goes on a name of the language straight before a token that
+/// begins with a name character, in a run a character able to start a name began, or straight
+/// after one that ends with a name character.
+fn of_0_8_3_in(view: &str, token: &str, language: Language) -> bool {
+    let (starts, continues) = name_classes(language);
+    let bytes = view.as_bytes();
+    let ends_in_name = token.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    view.match_indices(token).any(|(at, _)| {
+        let end = at + token.len();
+        let ascii = (at == 0
+            || !(bytes[at - 1].is_ascii_alphanumeric() || b"_.$".contains(&bytes[at - 1])))
+            && (!ends_in_name
+                || bytes
+                    .get(end)
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_')));
+        let mut walk = view[..at].chars().rev();
+        let joined_before = match walk.next() {
+            Some(c) if !c.is_ascii() && continues(c) => std::iter::once(c)
+                .chain(walk)
+                .find(|c| !continues(*c) || starts(*c))
+                .is_some_and(starts),
+            _ => false,
+        };
+        let joined_after = ends_in_name
+            && view[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii() && continues(c));
+        ascii && !joined_before && !joined_after
+    })
+}
+
+/// What release 0.8.3's token rules for a Python, JavaScript or Go file find in its view of a
+/// changed line ([`released_tokens`], [`of_0_8_3_in`]) is in the file's evidence (KI-379: the
+/// floor, less the third listed exception by name).
+fn released_reading_is_found_in(file: &deep_diff_forge_core::ReviewFile, language: Language) {
+    go_table_holds();
+    let evidence = file_evidence(file);
+    for hunk in &file.patch_twin.hunks {
+        let mut new = ScanState::default();
+        for line in &hunk.lines {
+            if line.kind == PatchLineKind::Removed {
+                continue;
+            }
+            let view = code_view(language, &line.text, &mut new);
+            let (PatchLineKind::Added, Some(number)) = (line.kind, line.new_line) else {
+                continue;
+            };
+            for (token, signal) in released_tokens(language) {
+                assert!(
+                    !of_0_8_3_in(&view, token, language)
+                        || evidence.iter().any(|e| {
+                            e.hunk == hunk.id
+                                && e.signal == *signal
+                                && e.side == Side::New
+                                && e.line == number
+                        }),
+                    "0.8.3 reads `{token}` on line {number} of a {language:?} file and it is not evidence: {:?}",
                     line.text
                 );
             }
