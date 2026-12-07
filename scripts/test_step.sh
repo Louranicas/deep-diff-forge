@@ -44,18 +44,18 @@ list=crates/deep-diff-forge-cli/tests/LOAD_SENSITIVE
 [ -f "$list" ] || { echo "test_step.sh: no $list here"; exit 1; }
 names=()
 linux_only=()
-system=$(uname -s)
+# a test's name: identifiers joined by `::` (each segment checked: no empty one before, between or
+# after them; Astra's M5 of lane LIST)
+grammar='^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$'
 while IFS= read -r line || [ -n "$line" ]; do
   name=$(printf '%s' "${line%%#*}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   [ -n "$name" ] || continue
   marked=
   case $name in "linux: "*) name=${name#linux: } marked=1 ;; esac
-  bare=$(printf '%s' "$name" | sed 's/:://g')
-  case $bare in
-  '' | *[!A-Za-z0-9_]*)
+  if ! [[ $name =~ $grammar ]]; then
     echo "test_step.sh: $list: cannot read the line \"${line%%#*}\": a test's name, or \`linux: \` and a test's name"
-    exit 1 ;;
-  esac
+    exit 1
+  fi
   for seen in ${names[@]+"${names[@]}"}; do
     [ "$seen" = "$name" ] && { echo "test_step.sh: $list names $name twice"; exit 1; }
   done
@@ -63,6 +63,15 @@ while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$marked" ] && linux_only+=("$name")
 done <"$list"
 [ "${#names[@]}" -gt 0 ] || { echo "test_step.sh: $list names no test"; exit 1; }
+# Which system this is, asked only when the list marks a test for Linux: a `uname -s` that fails or
+# says nothing is no evidence that a marked test may run 0 times here (Astra's M4 of lane LIST)
+system=
+if [ "${#linux_only[@]}" -gt 0 ]; then
+  system=$(uname -s) && [ -n "$system" ] || {
+    echo "test_step.sh: \`uname -s\` failed or said nothing, so whether the tests $list lists for Linux only may run here cannot be told"
+    exit 1
+  }
+fi
 skips=()
 for name in "${names[@]}"; do skips+=(--skip "$name"); done
 

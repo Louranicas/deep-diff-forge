@@ -1308,7 +1308,8 @@ fn test_step(s: &Scratch, checkout: &Path, pass1: u8, drop: &str) -> (Output, Ve
     test_step_on(s, checkout, pass1, drop, "Linux")
 }
 
-/// [`test_step`] on the system `system`, as a stand-in `uname -s` says it.
+/// [`test_step`] on the system `system`, as a stand-in `uname -s` says it (`FAIL`: it exits 1
+/// and says nothing; `EMPTY`: it exits 0 and says nothing).
 fn test_step_on(
     s: &Scratch,
     checkout: &Path,
@@ -1318,7 +1319,11 @@ fn test_step_on(
 ) -> (Output, Vec<Vec<String>>) {
     let bin = s.0.join("bin");
     tool(&bin.join("cargo"), CARGO);
-    tool(&bin.join("uname"), r#"echo "$UNAME_S""#);
+    tool(
+        &bin.join("uname"),
+        r#"case $UNAME_S in FAIL) exit 1 ;; EMPTY) exit 0 ;; esac
+echo "$UNAME_S""#,
+    );
     let calls = s.0.join("calls");
     let _ = std::fs::remove_file(&calls);
     let out = run(Command::new("bash")
@@ -1448,6 +1453,10 @@ fn the_test_step_runs_every_load_sensitive_test_alone_after_the_others() {
 /// own `cfg_attr` ignores it): one that runs fails the step in its own words, and an unmarked
 /// entry keeps its rule. A line with any other `:` or a space is refused before anything runs.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of the marker's cases, each run and asserted in its row"
+)]
 fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
     let s = scratch("test-step-linux-only");
     let checkout = s.0.join("checkout");
@@ -1513,6 +1522,53 @@ fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
         "on Darwin an unmarked test not run passed: {}",
         words(&out)
     );
+    // a `uname -s` that fails or says nothing: a list that marks a test fails before either pass
+    // (Astra's M4); a list that marks none runs as before, asking no `uname`
+    for said in ["FAIL", "EMPTY"] {
+        let (out, calls) = test_step_on(&s, &checkout, 0, "two_test", said);
+        assert!(
+            !out.status.success()
+                && calls.is_empty()
+                && words(&out).contains("`uname -s` failed or said nothing"),
+            "a marked list ran with a uname that {said}: {}",
+            words(&out)
+        );
+    }
+    std::fs::write(&list, "one_test\nm::tests::three_test\n").unwrap();
+    let (out, calls) = test_step_on(&s, &checkout, 0, "", "FAIL");
+    assert!(
+        out.status.success() && calls.len() == 2,
+        "an unmarked list did not run as before beside a failing uname: {}",
+        words(&out)
+    );
+    // a marked unit test by its module path runs as any marked entry
+    std::fs::write(&list, "one_test\nlinux: m::tests::three_test\n").unwrap();
+    let (out, _) = test_step_on(&s, &checkout, 0, "m::tests::three_test", "Darwin");
+    assert!(
+        out.status.success(),
+        "a marked unit test ignored on Darwin failed the step: {}",
+        words(&out)
+    );
+    // names with an empty segment, marked or not: refused before anything runs, on the platform
+    // where a marked test runs 0 times too (Astra's M5)
+    for system in ["Linux", "Darwin"] {
+        for line in [
+            "linux: ::two_test",
+            "linux: two_test::",
+            "linux: m::::two_test",
+            "m::::two_test",
+        ] {
+            std::fs::write(&list, format!("one_test\n{line}\n")).unwrap();
+            let (out, calls) = test_step_on(&s, &checkout, 0, "", system);
+            assert!(
+                !out.status.success()
+                    && calls.is_empty()
+                    && words(&out).contains("cannot read the line"),
+                "on {system} the line {line:?} was taken: {}",
+                words(&out)
+            );
+        }
+    }
     // lines that are neither a name nor `linux: ` and a name: refused before anything runs
     for line in [
         "macos: two_test",

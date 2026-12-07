@@ -18133,18 +18133,24 @@ fn a_key_file_that_is_no_key_judges_nothing_and_says_no_key() {
 /// that is a source file of a crate (`src/a/b.rs` or `src/a/b/mod.rs`; `src/lib.rs` or
 /// `src/main.rs` for none) holds `mod <m> {` for each module of `path` left and `fn <function>()`.
 fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
+    unit_test_text(crates, path, function).is_some()
+}
+
+/// The text of the library file that holds the unit test `function` of the module path `path`
+/// ([`a_unit_test_exists`]'s reading), or `None`.
+fn unit_test_text(crates: &Path, path: &str, function: &str) -> Option<String> {
     let modules: Vec<&str> = path.split("::").collect();
-    std::fs::read_dir(crates).unwrap().any(|entry| {
+    std::fs::read_dir(crates).unwrap().find_map(|entry| {
         let src = entry.unwrap().path().join("src");
-        (0..=modules.len()).rev().any(|file_part| {
+        (0..=modules.len()).rev().find_map(|file_part| {
             let stem = modules[..file_part].join("/");
             let files = if file_part == 0 {
                 ["lib.rs".to_owned(), "main.rs".to_owned()]
             } else {
                 [format!("{stem}.rs"), format!("{stem}/mod.rs")]
             };
-            files.iter().any(|file| {
-                std::fs::read_to_string(src.join(file)).is_ok_and(|text| {
+            files.iter().find_map(|file| {
+                std::fs::read_to_string(src.join(file)).ok().filter(|text| {
                     modules[file_part..]
                         .iter()
                         .all(|module| text.contains(&format!("mod {module} {{")))
@@ -18153,6 +18159,28 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
             })
         })
     })
+}
+
+/// Why the test `name` that `LOAD_SENSITIVE` marks `linux: ` does not agree with its marker, or
+/// `None`: it is a test function of `sources` (this directory) by its name, or a unit test of a
+/// library under `crates` by its path (`module::tests::name`), as the list's other entries are
+/// found, and its own attributes ignore it off Linux (`cfg_attr(not(target_os = "linux"),
+/// ignore …)`), the step's rule for a marked name (lane LIST, rulings 1 and 2).
+fn marked_test_disagrees(crates: &Path, sources: &str, name: &str) -> Option<String> {
+    let (text, function) = match name.rsplit_once("::") {
+        None => (sources.to_owned(), name),
+        Some((path, function)) => match unit_test_text(crates, path, function) {
+            Some(text) => (text, function),
+            None => return Some(format!("{name} is not here")),
+        },
+    };
+    let Some(at) = text.find(&format!("fn {function}()")) else {
+        return Some(format!("{name} is not here"));
+    };
+    let attributes = &text[text[..at].rfind("#[test]").unwrap_or(at)..at];
+    let ignored =
+        attributes.contains("not(target_os = \"linux\")") && attributes.contains("ignore");
+    (!ignored).then(|| format!("{name} is not ignored off Linux by its own attribute"))
 }
 
 /// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
@@ -18185,16 +18213,39 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     assert!(!names.is_empty(), "LOAD_SENSITIVE names no test");
     for line in &lines {
         if let Some(name) = line.strip_prefix("linux: ") {
-            let at = sources.find(&format!("fn {name}()")).unwrap_or_else(|| {
-                panic!("LOAD_SENSITIVE marks for Linux a test that is not here: {name}")
-            });
-            let attributes = &sources[sources[..at].rfind("#[test]").unwrap_or(at)..at];
+            let disagrees = marked_test_disagrees(&crates, &sources, name);
             assert!(
-                attributes.contains("target_os = \"macos\"") && attributes.contains("ignore"),
-                "LOAD_SENSITIVE marks {name} for Linux, and it is not ignored on macOS by its own attribute"
+                disagrees.is_none(),
+                "LOAD_SENSITIVE marks a test for Linux: {}",
+                disagrees.unwrap_or_default()
             );
         }
     }
+    // (Astra's L1 of lane LIST: a marked unit test by its module path is found as the list's
+    // other entries are; a positive and its negative on a library made here)
+    let made = Scratch::new("load-sensitive-marked-unit");
+    let src = made.join("lib-x/src");
+    std::fs::create_dir_all(&src).unwrap();
+    let library = |attribute: &str| {
+        format!(
+            "mod m {{\n    mod tests {{\n        #[test]\n{attribute}        fn three() {{}}\n    }}\n}}\n"
+        )
+    };
+    std::fs::write(
+        src.join("lib.rs"),
+        library("        #[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        marked_test_disagrees(made.path(), "", "m::tests::three"),
+        None,
+        "a marked unit test by its module path, ignored off Linux, was refused"
+    );
+    std::fs::write(src.join("lib.rs"), library("")).unwrap();
+    assert!(
+        marked_test_disagrees(made.path(), "", "m::tests::three").is_some(),
+        "a marked unit test that is not ignored off Linux was taken"
+    );
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
@@ -20054,8 +20105,8 @@ fn long_linked_paths(root: &Path, count: usize) {
 }
 
 /// Property 4 of lane LIST: a stop on a repository whose index listings are each over the 64
-/// MiB a listing was read to before (every stop there was UNJUDGED: "Git output exceeds the
-/// 67108864-byte budget") is judged whole: the judge is given the patch and blocks; a gitlink
+/// MiB a listing was read to before (0.11.2 reported the uncommitted change there as UNJUDGED:
+/// "Git output exceeds the 67108864-byte budget") is judged whole: the judge is given the patch and blocks; a gitlink
 /// among the entries is still found, its repository's filter does not run, and its untracked
 /// file is named. Linux only (ruling 1 of lane LIST): on macOS an absolute path is at most 1,024
 /// bytes, so the listings pass 64 MiB only with about 82,000 entries, and a session start that
@@ -20064,8 +20115,8 @@ fn long_linked_paths(root: &Path, count: usize) {
 /// to run nowhere else.
 #[test]
 #[cfg_attr(
-    target_os = "macos",
-    ignore = "Linux only: a path over 1 KiB cannot exist by name where PATH_MAX is 1,024 (macOS), and the about 82,000 entries a fixture needs there take a start past its 8 s"
+    not(target_os = "linux"),
+    ignore = "Linux only: a path over 1 KiB cannot exist by name where PATH_MAX is 1,024 (macOS), and the about 82,000 entries a fixture needs there took a debug start 7.52 s of its 8 s (measured on Linux, quiet)"
 )]
 fn a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole() {
     let scratch = Scratch::new("hook-list-large");

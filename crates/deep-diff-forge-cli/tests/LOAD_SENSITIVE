@@ -4,8 +4,10 @@
 # and `--exact` matches: a test of this directory by its function name, as it is written after
 # `fn`; a unit test of a library by its path in that library (`module::tests::name`). `#` starts a
 # comment, and blank lines are skipped. `linux: <name>` lists a test that runs on Linux only (its
-# own `cfg_attr` ignores it on macOS): on Linux it is as every other entry; on another system the
-# step requires it to run 0 times (lane LIST of 0.11.3, ruling 1). No other prefix is read.
+# own `cfg_attr(not(target_os = "linux"), ignore …)` ignores it elsewhere): on Linux it is as every
+# other entry; on another system the step requires it to run 0 times, and a list that marks a test
+# fails the step when `uname -s` fails or says nothing (lane LIST of 0.11.3, rulings 1 and 2). No
+# other prefix is read.
 #
 # Who reads it: the gate's test step, scripts/test_step.sh (the step `test` of ci.yml's job `gate`
 # and of scripts/ci_local.sh, and the step `test on macOS` of the job `macos`). It runs the
