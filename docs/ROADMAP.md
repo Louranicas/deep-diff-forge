@@ -23,7 +23,7 @@ Items on hold for lack of hardware are under
 
 Release and publication:
 
-- **0.11.2** (2026-12-07) is a security release covering the fixes in [DDF-2026-013](advisories/DDF-2026-013.md).
+- **0.11.2** (2026-12-08) is a security release covering the fixes in [DDF-2026-013](advisories/DDF-2026-013.md).
   See the [release notes](release-notes/0.11.2.md) for repository reads, the hooks' scratch and
   environment, server roots, unread files at the gate and the council's sandbox. The owner's release
   run signs and verifies tag `v0.11.2` and pushes it to GitLab, Gitea and Forgejo.
