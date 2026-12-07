@@ -18680,7 +18680,12 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     assert!(sessions().join(format!("{}.json", stem("s"))).is_file());
     // Review of C2 part one, Astra L1 (ruling 1 row 12), the resumed-start control: a repeated
     // start of a session that has a baseline, under a held lock, keeps the baseline and reports
-    // it, with no word of a start that could not be recorded.
+    // it, with no word of a start that could not be recorded. That word is the lost start's own
+    // sentence, as the first assertion of this test reads it: the start's check of the chain has
+    // a sentence of its own with "could not be recorded" in it ("commits: a session here could not
+    // be recorded and its stops would be UNJUDGED: …"), which a start that runs out of its 8 s
+    // says truly, and the bare words failed this member 30 of 30 beside 32 busy loops started in
+    // the build turn while the product said what was true (lane HOOKS of 0.11.3, register KI-331).
     let kept = listing();
     let go = scratch.join("go-again");
     let mut holder = hold_lock(&lock, &go);
@@ -18694,7 +18699,7 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
     assert!(
         said.starts_with("deep-diff-forge is watching the changes")
-            && !said.contains("could not be recorded"),
+            && !said.contains("- The start of this session could not be recorded ("),
         "a repeated start under a held lock: {said}"
     );
     assert_eq!(
