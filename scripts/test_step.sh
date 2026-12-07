@@ -12,8 +12,9 @@
 # The list is read here and nowhere else: one name a line, `#` starts a comment, blank lines are
 # skipped (as `the_load_sensitive_list_names_tests_that_exist` reads it). Every listed test runs
 # in every gate: the step fails when the list is empty or names a test twice, and when the second
-# pass did not run each listed test exactly once. A line `linux: <name>` lists a test that runs on
-# Linux only (its own `cfg_attr` ignores it elsewhere; ruling 1 of lane LIST, 0.11.3): on Linux it
+# pass did not run each listed test exactly once. A line `linux: <name>` lists an integration test
+# of this crate, by its unqualified name, that runs on Linux only (its own `cfg_attr` ignores it
+# elsewhere; rulings 1 and 4 of lane LIST, 0.11.3; a unit test cannot carry the mark): on Linux it
 # is as every other entry; on another system (`uname -s`) it is skipped in the first pass and
 # named in the second, which must run it 0 times. Any other line with a `:` that is not a `::` of
 # a module path, or with a space, fails the step before anything runs. Exit status: 0 only when both passes passed.
@@ -56,6 +57,11 @@ while IFS= read -r line || [ -n "$line" ]; do
     echo "test_step.sh: $list: cannot read the line \"${line%%#*}\": a test's name, or \`linux: \` and a test's name"
     exit 1
   fi
+  case $marked$name in
+  1*::*)
+    echo "test_step.sh: $list: cannot take the line \"${line%%#*}\": a Linux-only mark is for an integration test of this crate, by its name; a unit test cannot carry it yet"
+    exit 1 ;;
+  esac
   for seen in ${names[@]+"${names[@]}"}; do
     [ "$seen" = "$name" ] && { echo "test_step.sh: $list names $name twice"; exit 1; }
   done

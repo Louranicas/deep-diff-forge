@@ -1541,14 +1541,21 @@ fn a_test_listed_for_linux_only_runs_alone_there_and_nowhere_else() {
         "an unmarked list did not run as before beside a failing uname: {}",
         words(&out)
     );
-    // a marked unit test by its module path runs as any marked entry
+    // a Linux-only mark is for an integration test: a marked unit test (by its module path) is
+    // refused before anything runs, on either system, by its own words (ruling 4)
     std::fs::write(&list, "one_test\nlinux: m::tests::three_test\n").unwrap();
-    let (out, _) = test_step_on(&s, &checkout, 0, "m::tests::three_test", "Darwin");
-    assert!(
-        out.status.success(),
-        "a marked unit test ignored on Darwin failed the step: {}",
-        words(&out)
-    );
+    for system in ["Linux", "Darwin"] {
+        let (out, calls) = test_step_on(&s, &checkout, 0, "m::tests::three_test", system);
+        assert!(
+            !out.status.success()
+                && calls.is_empty()
+                && words(&out).contains(
+                    "a Linux-only mark is for an integration test of this crate, by its name; a unit test cannot carry it yet"
+                ),
+            "on {system} a marked unit test was taken: {}",
+            words(&out)
+        );
+    }
     // names with an empty segment, marked or not: refused before anything runs, on the platform
     // where a marked test runs 0 times too (Astra's M5)
     for system in ["Linux", "Darwin"] {

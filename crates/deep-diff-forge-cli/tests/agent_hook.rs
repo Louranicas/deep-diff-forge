@@ -18273,24 +18273,18 @@ fn a_key_file_that_is_no_key_judges_nothing_and_says_no_key() {
 /// that is a source file of a crate (`src/a/b.rs` or `src/a/b/mod.rs`; `src/lib.rs` or
 /// `src/main.rs` for none) holds `mod <m> {` for each module of `path` left and `fn <function>()`.
 fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
-    unit_test_text(crates, path, function).is_some()
-}
-
-/// The text of the library file that holds the unit test `function` of the module path `path`
-/// ([`a_unit_test_exists`]'s reading), or `None`.
-fn unit_test_text(crates: &Path, path: &str, function: &str) -> Option<String> {
     let modules: Vec<&str> = path.split("::").collect();
-    std::fs::read_dir(crates).unwrap().find_map(|entry| {
+    std::fs::read_dir(crates).unwrap().any(|entry| {
         let src = entry.unwrap().path().join("src");
-        (0..=modules.len()).rev().find_map(|file_part| {
+        (0..=modules.len()).rev().any(|file_part| {
             let stem = modules[..file_part].join("/");
             let files = if file_part == 0 {
                 ["lib.rs".to_owned(), "main.rs".to_owned()]
             } else {
                 [format!("{stem}.rs"), format!("{stem}/mod.rs")]
             };
-            files.iter().find_map(|file| {
-                std::fs::read_to_string(src.join(file)).ok().filter(|text| {
+            files.iter().any(|file| {
+                std::fs::read_to_string(src.join(file)).is_ok_and(|text| {
                     modules[file_part..]
                         .iter()
                         .all(|module| text.contains(&format!("mod {module} {{")))
@@ -18302,187 +18296,84 @@ fn unit_test_text(crates: &Path, path: &str, function: &str) -> Option<String> {
 }
 
 /// Why the test `name` that `LOAD_SENSITIVE` marks `linux: ` does not agree with its marker, or
-/// `None`: it is a test function of `sources` (this directory) by its name, or a unit test of a
-/// library under `crates` by its path (`module::tests::name`), found as an item of that very
-/// module (not the first function of that name in the file: Astra's R2-A-M1 of lane LIST), and
-/// its own outer attributes, in whatever order they stand, ignore it off Linux
-/// (`cfg_attr(not(target_os = "linux"), ignore …)`), the step's rule for a marked name (lane
-/// LIST, rulings 1 to 3).
-fn marked_test_disagrees(crates: &Path, sources: &str, name: &str) -> Option<String> {
-    let found = match name.rsplit_once("::") {
-        None => sources
-            .find(&format!("fn {name}()"))
-            .map(|at| (sources.to_owned(), at)),
-        Some((path, function)) => unit_test_item(crates, path, function),
-    };
-    let Some((text, at)) = found else {
+/// `None` (lane LIST, rulings 1 to 4). A Linux-only mark is for an integration test of this crate
+/// only: `name` must be unqualified (no `::`) and a test function of `sources` (the integration
+/// tests' text), and one of its own attributes must be `cfg_attr(not(target_os = "linux"),
+/// ignore …)` (white space aside). Its own attributes are the attribute lines (beginning `#[`
+/// after white space, each read to its closing `]`) among the lines above its `fn` up to a blank
+/// line or the end of the item before; comments, doc comments among them, are not read.
+///
+/// The limit of this reading: it reads lines of text, not Rust. It can refuse a correctly marked
+/// test written otherwise (a comment inside the attribute, two attributes on one line); it
+/// cannot accept an unmarked one: a comment or a doc comment that quotes the condition, or a
+/// condition and an `#[ignore]` in two attributes, is not one attribute that holds both
+/// (`a_linux_only_mark_is_for_an_integration_test_only` holds cases of each half). A marked unit
+/// test (by its module path) is refused: which unit test a source reader resolves is not what the
+/// compiled test binary runs (Astra's R3 findings: conditional modules, non-ASCII text).
+fn marked_test_disagrees(sources: &str, name: &str) -> Option<String> {
+    if name.contains("::") {
+        return Some(format!(
+            "{name}: a Linux-only mark is for an integration test of this crate, by its name; a unit test cannot carry it yet"
+        ));
+    }
+    let Some(at) = sources.find(&format!("fn {name}()")) else {
         return Some(format!("{name} is not here"));
     };
-    let attributes = outer_attributes(&text, at);
-    let ignored =
-        attributes.contains("not(target_os = \"linux\")") && attributes.contains("ignore");
+    let ignored = own_attributes(sources, at).iter().any(|attribute| {
+        let bare: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
+        bare.starts_with("#[cfg_attr(not(target_os=\"linux\"),ignore")
+    });
     (!ignored).then(|| format!("{name} is not ignored off Linux by its own attribute"))
 }
 
-/// The unit test `function` of the module path `path` in a library under `crates`, as the text of
-/// its file and the place of its `fn` there: the file found as [`unit_test_text`] finds it, the
-/// modules after the file's own path entered one inside another (`mod <name> {`), and `function`
-/// an item of the innermost one, not of a module nested in it.
-fn unit_test_item(crates: &Path, path: &str, function: &str) -> Option<(String, usize)> {
-    let modules: Vec<&str> = path.split("::").collect();
-    std::fs::read_dir(crates).unwrap().find_map(|entry| {
-        let src = entry.unwrap().path().join("src");
-        (0..=modules.len()).rev().find_map(|file_part| {
-            let stem = modules[..file_part].join("/");
-            let files = if file_part == 0 {
-                ["lib.rs".to_owned(), "main.rs".to_owned()]
-            } else {
-                [format!("{stem}.rs"), format!("{stem}/mod.rs")]
-            };
-            files.iter().find_map(|file| {
-                let text = std::fs::read_to_string(src.join(file)).ok()?;
-                let mut block = (0, text.len());
-                for module in &modules[file_part..] {
-                    let at = item_at_depth_zero(&text, block, &format!("mod {module} {{"))?;
-                    let open = at + text[at..].find('{')?;
-                    block = (open + 1, closing_brace(&text, open)?);
-                }
-                let at = item_at_depth_zero(&text, block, &format!("fn {function}()"))?;
-                Some((text, at))
-            })
-        })
-    })
-}
-
-/// The bytes of `text` from `from` on with what is code marked: string, raw string and character
-/// literals and comments are passed over, so a brace in them is not counted. A reader for this
-/// test's lookups, not a parser of Rust.
-fn code_positions(text: &str, from: usize, to: usize) -> Vec<(usize, u8)> {
-    let bytes = text.as_bytes();
-    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let mut out = Vec::new();
-    let mut i = from;
-    while i < to {
-        let byte = bytes[i];
-        if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i = text[i..].find('\n').map_or(to, |n| i + n);
-            continue;
-        }
-        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = text[i + 2..].find("*/").map_or(to, |n| i + 2 + n + 2);
-            continue;
-        }
-        if byte == b'r'
-            && (i == 0
-                || !ident(bytes[i - 1])
-                || (bytes[i - 1] == b'b' && (i < 2 || !ident(bytes[i - 2]))))
+/// The attributes of the item whose line holds `at` in `text` ([`marked_test_disagrees`]): the
+/// lines above it up to a blank line or a line that ends an item (`}`, `;`, `{`), and of them the
+/// attribute lines, each `#[` read with the lines after it to its closing `]` (brackets in a
+/// quoted string not counted), white space at each line's ends trimmed.
+fn own_attributes(text: &str, at: usize) -> Vec<String> {
+    let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
+    let above: Vec<&str> = text[..line].lines().collect();
+    let mut first = above.len();
+    while first > 0 {
+        let previous = above[first - 1].trim();
+        if previous.is_empty()
+            || previous.ends_with('}')
+            || previous.ends_with(';')
+            || previous.ends_with('{')
         {
-            let hashes = bytes[i + 1..].iter().take_while(|b| **b == b'#').count();
-            if bytes.get(i + 1 + hashes) == Some(&b'"') {
-                let close = format!("\"{}", "#".repeat(hashes));
-                i = text[i + 2 + hashes..]
-                    .find(&close)
-                    .map_or(to, |n| i + 2 + hashes + n + close.len());
-                continue;
-            }
+            break;
         }
-        if byte == b'"' {
-            let mut j = i + 1;
-            while j < to && bytes[j] != b'"' {
-                j += if bytes[j] == b'\\' { 2 } else { 1 };
-            }
-            i = j + 1;
-            continue;
-        }
-        if byte == b'\'' {
-            // a character literal ('x', '\n', '{'), not a lifetime ('a)
-            if bytes.get(i + 1) == Some(&b'\\') {
-                i = text[i + 2..].find('\'').map_or(to, |n| i + 2 + n + 1);
-                continue;
-            }
-            let width = text[i + 1..].chars().next().map_or(1, char::len_utf8);
-            if bytes.get(i + 1 + width) == Some(&b'\'') {
-                i += width + 2;
-                continue;
-            }
-        }
-        out.push((i, byte));
-        i += 1;
+        first -= 1;
     }
-    out
-}
-
-/// Where `needle` begins in `text` within `block` (start, end) outside any brace nested in it.
-fn item_at_depth_zero(text: &str, (from, to): (usize, usize), needle: &str) -> Option<usize> {
-    let mut depth = 0_usize;
-    for (at, byte) in code_positions(text, from, to) {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && text[at..].starts_with(needle) => return Some(at),
-            _ => {}
+    let mut attributes = Vec::new();
+    let mut open: Option<(String, i64)> = None;
+    for line in &above[first..] {
+        let line = line.trim();
+        let (mut attribute, mut depth) = match open.take() {
+            Some(open) => open,
+            None if line.starts_with("#[") => (String::new(), 0),
+            None => continue,
+        };
+        let mut quoted = false;
+        let mut escaped = false;
+        for c in line.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '[' if !quoted => depth += 1,
+                ']' if !quoted => depth -= 1,
+                _ => {}
+            }
+        }
+        attribute.push_str(line);
+        if depth > 0 {
+            open = Some((attribute, depth));
+        } else {
+            attributes.push(attribute);
         }
     }
-    None
-}
-
-/// The place of the `}` that closes the `{` at `open`.
-fn closing_brace(text: &str, open: usize) -> Option<usize> {
-    let mut depth = 0_usize;
-    for (at, byte) in code_positions(text, open, text.len()) {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(at);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// The outer attributes of the item whose keyword stands at `item` in `text`, whatever their
-/// order: each `#[…]` before it, over white space and line comments (doc comments among them),
-/// up to anything else.
-fn outer_attributes(text: &str, item: usize) -> &str {
-    let bytes = text.as_bytes();
-    let mut start = item;
-    loop {
-        let mut at = start;
-        while at > 0 && bytes[at - 1].is_ascii_whitespace() {
-            at -= 1;
-        }
-        let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
-        if at > 0 && text[line..at].trim_start().starts_with("//") {
-            start = line;
-            continue;
-        }
-        if at > 0 && bytes[at - 1] == b']' {
-            let mut depth = 0_usize;
-            let mut i = at;
-            while i > 0 {
-                i -= 1;
-                match bytes[i] {
-                    b']' => depth += 1,
-                    b'[' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if i > 0 && bytes[i - 1] == b'#' {
-                start = i - 1;
-                continue;
-            }
-        }
-        return &text[start..item];
-    }
+    attributes
 }
 
 /// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
@@ -18515,7 +18406,7 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     assert!(!names.is_empty(), "LOAD_SENSITIVE names no test");
     for line in &lines {
         if let Some(name) = line.strip_prefix("linux: ") {
-            let disagrees = marked_test_disagrees(&crates, &sources, name);
+            let disagrees = marked_test_disagrees(&sources, name);
             assert!(
                 disagrees.is_none(),
                 "LOAD_SENSITIVE marks a test for Linux: {}",
@@ -18562,66 +18453,94 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     assert_eq!(once.len(), names.len(), "LOAD_SENSITIVE names a test twice");
 }
 
-/// The reading of a marked entry of `LOAD_SENSITIVE` (`marked_test_disagrees`), on a library made
-/// here: a unit test by its module path is found as the list's other entries are (Astra's L1 of
-/// lane LIST), as an item of its own module and not by the first function of its name in the file
-/// (her R2-A-M1: two siblings of one leaf name, the mark on one and then on the other), and its
-/// attributes are read in whatever order they stand (the attribute before `#[test]`).
+/// Lane LIST, ruling 4: a Linux-only mark is for an integration test of this crate only. The
+/// reading of a marked entry (`marked_test_disagrees`) refuses a marked unit test by its module
+/// path in its own words, takes the list's real marked entry, and holds the two halves of its
+/// stated limit: an unmarked integration test is never taken (the condition quoted in a doc
+/// comment, a line comment or a block comment, or a condition and an `#[ignore]` in two
+/// attributes: the Claude reviewer's finding 1 on `43c4d4fd`), and a correctly marked one written
+/// otherwise (a comment inside the attribute) is refused. (The step's own refusal of such a line,
+/// before any runner call, is held in `repo_scripts.rs`.)
 #[test]
-fn a_marked_unit_test_is_read_in_its_own_module_with_its_own_attributes() {
-    // (Astra's L1 of lane LIST: a marked unit test by its module path is found as the list's
-    // other entries are; a positive and its negative on a library made here)
-    let made = Scratch::new("load-sensitive-marked-unit");
-    let src = made.join("lib-x/src");
-    std::fs::create_dir_all(&src).unwrap();
-    let library = |attribute: &str| {
-        format!(
-            "mod m {{\n    mod tests {{\n        #[test]\n{attribute}        fn three() {{}}\n    }}\n}}\n"
-        )
-    };
-    std::fs::write(
-        src.join("lib.rs"),
-        library("        #[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n"),
-    )
-    .unwrap();
-    assert_eq!(
-        marked_test_disagrees(made.path(), "", "m::tests::three"),
-        None,
-        "a marked unit test by its module path, ignored off Linux, was refused"
-    );
-    std::fs::write(src.join("lib.rs"), library("")).unwrap();
+fn a_linux_only_mark_is_for_an_integration_test_only() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut sources = String::new();
+    for entry in std::fs::read_dir(&tests).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            sources.push_str(&std::fs::read_to_string(&path).unwrap());
+        }
+    }
+    let refused = marked_test_disagrees(&sources, "m::tests::three");
     assert!(
-        marked_test_disagrees(made.path(), "", "m::tests::three").is_some(),
-        "a marked unit test that is not ignored off Linux was taken"
+        refused.as_deref().is_some_and(
+            |why| why.contains("a Linux-only mark is for an integration test of this crate")
+        ),
+        "a marked unit test by its module path was taken: {refused:?}"
     );
-    // (Astra's R2-A-M1: two siblings of one leaf name, the mark on one and then on the other; and
-    // the attribute before `#[test]`)
-    let mark = "#[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n";
-    let siblings = |other: &str, tests: &str| {
-        format!(
-            "mod m {{\n    mod other {{\n        #[test]\n        {other}fn three() {{}}\n    }}\n    mod tests {{\n        #[test]\n        {tests}fn three() {{}}\n    }}\n}}\n"
-        )
-    };
-    std::fs::write(src.join("lib.rs"), siblings("", mark)).unwrap();
     assert_eq!(
-        marked_test_disagrees(made.path(), "", "m::tests::three"),
+        marked_test_disagrees(
+            &sources,
+            "a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole"
+        ),
         None,
-        "with a sibling of its name, the marked test was refused"
+        "the list's marked integration test was refused"
     );
-    std::fs::write(src.join("lib.rs"), siblings(mark, "")).unwrap();
+    let condition = "cfg_attr(not(target_os = \"linux\"), ignore)";
+    for (case, text) in [
+        ("with no attribute", "}\n\n#[test]\nfn three() {}\n".to_owned()),
+        (
+            "the condition quoted in a doc comment",
+            format!("}}\n\n/// It is `{condition}` off Linux.\n#[test]\nfn three() {{}}\n"),
+        ),
+        (
+            "the condition in a line comment",
+            format!("}}\n\n#[test]\n// {condition}\nfn three() {{}}\n"),
+        ),
+        (
+            "the condition in a block comment",
+            format!("}}\n\n#[test]\n/* {condition} */\nfn three() {{}}\n"),
+        ),
+        (
+            "the condition and ignore in two attributes",
+            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), should_panic)]\n#[ignore]\nfn three() {}\n"
+                .to_owned(),
+        ),
+    ] {
+        assert!(
+            marked_test_disagrees(&text, "three").is_some(),
+            "an integration test not marked ({case}) was taken"
+        );
+    }
+    for (case, mark) in [
+        (
+            "one line",
+            "#[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n",
+        ),
+        (
+            "lines of its own, a bracket in the reason",
+            "#[cfg_attr(\n    not(target_os = \"linux\"),\n    ignore = \"Linux only [here]\"\n)]\n",
+        ),
+    ] {
+        for text in [
+            format!("}}\n\n#[test]\n{mark}fn three() {{}}\n"),
+            format!("}}\n\n{mark}#[test]\npub(crate) fn three() {{}}\n"),
+        ] {
+            assert_eq!(
+                marked_test_disagrees(&text, "three"),
+                None,
+                "(control) a marked integration test ({case}) was refused"
+            );
+        }
+    }
+    // the stated limit's other half: a correct mark with a comment inside it is refused
     assert!(
-        marked_test_disagrees(made.path(), "", "m::tests::three").is_some(),
-        "with a marked sibling of its name, the unmarked test was taken"
-    );
-    std::fs::write(
-        src.join("lib.rs"),
-        format!("mod m {{\n    mod tests {{\n        {mark}        #[test]\n        fn three() {{}}\n    }}\n}}\n"),
-    )
-    .unwrap();
-    assert_eq!(
-        marked_test_disagrees(made.path(), "", "m::tests::three"),
-        None,
-        "a marked test whose attribute stands before #[test] was refused"
+        marked_test_disagrees(
+            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), /* why */ ignore)]\nfn three() {}\n",
+            "three"
+        )
+        .is_some(),
+        "the limit is not as stated: a mark with a comment inside it was read"
     );
 }
 
