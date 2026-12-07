@@ -4,13 +4,13 @@ The command-line front door to **Deep-Diff-Forge**, a deterministic code-review
 engine for diffs. It parses a unified or Git patch into a reviewable model,
 ranks the files by review risk, and never changes the patch it shows you.
 
-This crate builds the `deep-diff-forge` binary (version 0.11.1). It is a local,
+This crate builds the `deep-diff-forge` binary (version 0.11.2). It is a local,
 single-user tool for Linux and macOS
 ([supported platforms](https://github.com/Louranicas/deep-diff-forge#supported-platforms)).
 
 ## Install
 
-- **From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags):
+- **From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags; 0.11.2 when the owner publishes it from its tag):
   `cargo install deep-diff-forge-cli --locked`.
 - **Release binaries:** the [GitLab releases](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases),
   the place of release from 0.8.4, ship `deep-diff-forge-<tag>-<target>.tar.gz` archives with

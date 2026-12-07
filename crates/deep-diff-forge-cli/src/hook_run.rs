@@ -4032,13 +4032,18 @@ const LOCAL_REPO_ENV: [&str; 15] = [
 ///
 /// Every other variable is left in the judge command's environment if that command is reached.
 /// Those variables also reach the hook's earlier Git calls: measured on an ordinary existing
-/// repository, `GIT_REFERENCE_BACKEND=reftable` made the hook report that `HEAD` names no commit
-/// and `GIT_QUARANTINE_PATH` made preparation of its scratch repository fail, so no judge started;
-/// `GIT_CEILING_DIRECTORIES` reached the judge and only narrowed its Git discovery. An operator who
-/// runs the hooks from an environment an agent can set trusts these variables as `PATH` is trusted.
-/// When a judge starts, its own Git with `GIT_REFERENCE_BACKEND` chooses the ref format of a
-/// repository it makes, and `GIT_QUARANTINE_PATH` makes its ref updates fail; neither measured
-/// member read elsewhere.
+/// repository (lane ENV-2 of 0.11.2), `GIT_CONFIG_COUNT=1` with no `GIT_CONFIG_KEY_0`, a malformed
+/// `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, and
+/// `GIT_ALLOC_LIMIT=1` each made a Git call of the hook fail, so no judge started; `GIT_TRACE` or
+/// `GIT_TRACE2_EVENT` naming a file made the hook's Git write its arguments and the paths of its
+/// scratch repositories into that file; `GIT_CEILING_DIRECTORIES` reached the judge as the hook was
+/// given it. An operator who runs the hooks from an environment an agent can set trusts these
+/// variables as `PATH` is trusted (register KI-365: the hooks' Git started from a named environment
+/// is the open repair). `GIT_CONFIG`, `GIT_REFERENCE_BACKEND` and `GIT_QUARANTINE_PATH` reach
+/// neither the hook's Git nor the judge: since lane ENV-2 they are among the variables the product
+/// removes from its own Git calls (before, `GIT_REFERENCE_BACKEND=reftable` made the hook report
+/// that `HEAD` names no commit and `GIT_QUARANTINE_PATH` made preparation of its scratch repository
+/// fail on the measured stop and `agent check`).
 const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
 
 /// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of
@@ -4216,7 +4221,7 @@ fn bound_of(
 }
 
 /// Whether the judge `program` takes bound mode: its usage of `check` names `--repo`
-/// (forge-warden from its 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
+/// (forge-warden from its unreleased 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
 /// bounded run; a judge that cannot be asked is judged as before.
 #[expect(
     clippy::disallowed_methods,

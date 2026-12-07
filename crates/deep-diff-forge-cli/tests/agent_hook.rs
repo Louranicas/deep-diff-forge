@@ -16405,7 +16405,7 @@ fn a_start_that_records_the_project_says_so() {
 }
 
 /// Makes the stand-in judge whose log is `log` take bound mode: its `check --help` names
-/// `--repo`, as forge-warden's does from its 0.3.0 line (the released 0.2.1 does not).
+/// `--repo`, as forge-warden's does from its unreleased 0.3.0 line (the released 0.2.1 does not).
 fn takes_bound(log: &Path) {
     std::fs::write(
         log.with_file_name("judge.help"),
