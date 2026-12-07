@@ -48,7 +48,7 @@
 
 use crate::git_acquire::{
     INDEX_KEPT_MOST, INDEX_RECORD_MOST, KeepRaw, KeepRecords, ListingStop, Runner, deadline_after,
-    neutral_filters, path_from_bytes, path_git_writes, repository_filters_off,
+    index_record, neutral_filters, path_from_bytes, path_git_writes, repository_filters_off,
     unprotected_filter_names,
 };
 use crate::{GitAcquireError, GitAcquireOptions};
@@ -1307,6 +1307,53 @@ fn made(
     })
 }
 
+/// The entries of `entries` whose path is not in `intended` (the intent-to-add ones), in their
+/// order, written to `into`.
+fn without_intended(
+    entries: &Spilled,
+    intended: &std::collections::BTreeSet<&[u8]>,
+    mut into: Spill,
+) -> Result<Spilled, ListingStop> {
+    let mut records = entries.records().map_err(|_| ListingStop::Spill)?;
+    while let Some(entry) = records.next_record().map_err(|_| ListingStop::Spill)? {
+        let path = entry
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .map_or(&entry[..0], |tab| &entry[tab + 1..]);
+        if !intended.contains(path) {
+            into.push(entry)?;
+        }
+    }
+    into.done()
+}
+
+/// What `staged_patch` keeps of `git ls-files --stage -z` (lane LIST): each entry, as Git wrote
+/// it, written to a spill; whether one is of a stage other than 0 (one side of a conflict:
+/// `<mode> <id> <stage>\t<path>`); and whether one is not in the listing's form
+/// ([`index_record`]), answered after the conflict, as when the listing was read whole.
+struct Entries {
+    spill: Spill,
+    unmerged: bool,
+    unformed: bool,
+}
+
+impl KeepRaw for Entries {
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        if index_record(record).is_none() {
+            self.unformed = true;
+            return Ok(());
+        }
+        // (`index_record` read a tab with the stage's one digit before it)
+        let stage = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .and_then(|tab| tab.checked_sub(1))
+            .map(|stage| record[stage]);
+        self.unmerged |= stage != Some(b'0');
+        self.spill.push(record)
+    }
+}
+
 /// The staged change of the working tree `repo` is in, as a patch against the commit `base`:
 /// what the index holds, which is what a plain `git commit` would record, whatever the
 /// working tree holds now. Empty when the index equals `base`'s tree.
@@ -1343,27 +1390,41 @@ pub fn staged_patch(
         deadline,
         config_env: repository_filters_off(options, &from.root, deadline)?,
     };
-    let entries = inside.run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("--stage"),
-            OsStr::new("-z"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    // An entry of a stage other than 0 is one side of a conflict: `<mode> <id> <stage>\t<path>`.
-    let unmerged = entries.split(|byte| *byte == 0).any(|entry| {
-        entry
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .and_then(|tab| tab.checked_sub(1))
-            .is_some_and(|stage| entry[stage] != b'0')
-    });
-    if unmerged {
+    // (lane LIST of 0.11.3, KI-344: the listing as a stream, each entry written as it comes to a
+    // spill, and whether one is of a stage other than 0; it was read whole under 64 MiB, and a
+    // larger index left a stop UNJUDGED)
+    let stopped = |why| {
+        listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            why,
+            "`git ls-files --stage` lists more than 1 GiB, the most a hook writes of a listing",
+            options,
+        )
+    };
+    let entries = inside
+        .listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--stage"),
+                OsStr::new("-z"),
+            ],
+            Entries {
+                spill: Spill::new(scratch, "index-listing")?,
+                unmerged: false,
+                unformed: false,
+            },
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(stopped)?;
+    if entries.unmerged {
         return Err(JudgePatchError::Unmerged);
     }
+    if entries.unformed {
+        return Err(stopped(ListingStop::Form).into());
+    }
+    let entries = entries.spill.done().map_err(stopped)?;
     // An entry made with `git add -N` says that a path will be added and holds no content:
     // a commit leaves it out, so it is no staged content. It was read as a staged empty
     // file (fifth independent review of the hooks, HR5-L-1). Git shows such a path, and
@@ -1390,28 +1451,24 @@ pub fn staged_patch(
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .collect();
-    let entries: Vec<u8> = entries
-        .split_inclusive(|byte| *byte == 0)
-        .filter(|entry| {
-            let path = entry
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .map_or(&entry[..0], |tab| &entry[tab + 1..entry.len() - 1]);
-            !intended.contains(path)
-        })
-        .flatten()
-        .copied()
-        .collect();
-    let list = scratch.join("index-entries");
-    std::fs::write(&list, entries)
-        .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+    let read_back =
+        |e: std::io::Error| refused(format!("cannot read the scratch directory back: {e}"));
+    // The entries less the intent-to-add ones, into a second spill (only when there are any).
+    let entries = if intended.is_empty() {
+        entries
+    } else {
+        without_intended(&entries, &intended, Spill::new(scratch, "index-entries")?)
+            .map_err(stopped)?
+    };
     let staging = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
         config_env: staging_env(&from, &repository)?,
     };
-    staging.run_reading(
+    // (the entries are given to Git on its standard input, by the descriptor they were written
+    // with: before, a file of the scratch directory given by its name)
+    staging.run_from(
         "git update-index",
         &[
             OsStr::new("update-index"),
@@ -1420,7 +1477,7 @@ pub fn staged_patch(
         ],
         &[0],
         4096,
-        &list,
+        entries.file().map_err(read_back)?,
     )?;
     let tree = line(staging.run("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
     Ok(diff_outside(
