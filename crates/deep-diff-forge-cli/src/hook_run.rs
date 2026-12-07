@@ -4620,7 +4620,7 @@ fn bound_of(
 }
 
 /// Whether the judge `program` takes bound mode: its usage of `check` names `--repo`
-/// (forge-warden from its 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
+/// (forge-warden from its unreleased 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
 /// bounded run; a judge that cannot be asked is judged as before.
 #[expect(
     clippy::disallowed_methods,

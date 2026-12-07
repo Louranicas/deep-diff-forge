@@ -104,7 +104,9 @@ binary.
 `/` on the canonical paths, with no attributes file and no CRLF conversion, so neither a
 repository around the files nor the user's attributes can run a filter or change the bytes
 compared. File headers therefore name the canonical path without its leading `/`
-(`a/home/me/old.rs`). Put `--` first when a path is also a command name
+(`a/home/me/old.rs`). Two different paths are Git's rename of the old file's canonical path to
+the new one's (status `renamed`, also when the names are equal and the directories differ), and
+the signals that read a path read the new file's canonical path. Put `--` first when a path is also a command name
 (`deep-diff-forge -- doctor notes.txt`).
 
 | Refusal | Exit |
@@ -188,7 +190,7 @@ deep-diff-forge schema [result|exit-codes|signals|diagnostics]  # the envelope's
 deep-diff-forge explain {<code> [--family engine|council] | signal <label> [--audience agent|person]} [--json]
 deep-diff-forge mcp [--allow-repo PATH]...      # read-only MCP server over stdio; --allow-repo lets review_change read those repositories
 deep-diff-forge rpc [--allow-repo PATH]...      # the daemon's JSON-RPC over stdio, no daemon; --allow-repo as for mcp
-deep-diff-forge agent setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # print the MCP registration and the hooks, never written (agent-hooks.md)
+deep-diff-forge agent setup --client claude|codex [--allow-repo PATH]... [--hooks [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # print the MCP registration and the hooks, never written; --hooks with --client claude only (codex: exit 2) (agent-hooks.md)
 deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]  # the agent surfaces agree; --gate: every link a judged stop needs
 deep-diff-forge agent hook session-start|post-tool|stop --client claude [--judge PATH] [--policy NAME] [--ranker-dir DIR]  # the hook commands agent setup --hooks prints
 deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]  # the working-tree, staged and selected commit units the check reconstructs, judged with the selected judge and base policy (agent-hooks.md: which, with a session, by default and by an option)
@@ -202,11 +204,11 @@ deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-
 ```bash
 deep-diff-forge findings verify --findings FILE [--require-all] [--require-findings] [--require-files] [--require-hunks]  # verified-agent-findings.md
 deep-diff-forge bench [--quick] [--workload NAME]... [--json]   # evaluation.md (deep-diff-forge.bench.v0)
-deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure)
+deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure); the default corpus is fixtures/eval under the current directory: run it from a clone's root or give --corpus DIR (else exit 3, MANIFEST.json not found)
 deep-diff-forge learn status [--json]                 # local receipts, scores, trust verdict
 echo '<receipt>' | deep-diff-forge learn record --stdin
 deep-diff-forge analyze <patch-file> <base-dir> <candidate-dir>   # deep-diff-forge.analysis.v1
-deep-diff-forge deploy status [--json]                # declared maturity and gate stack
+deep-diff-forge deploy status [--json]                # declared maturity and gate stack; the gates it names run from a clone (scripts/ci_local.sh, or just ci)
 deep-diff-forge deploy release [--json]               # per-target publication posture
 deep-diff-forge deploy doctor [--json] [--socket PATH] # can this machine run the daemon and Git? exit 6 if not
 deep-diff-forge doctor                                # runtime, cache, state and socket paths
@@ -237,7 +239,9 @@ settings that change what Git writes are in
 deep-diff-forge council {example|prepare|review|gate|status|import|export-tuicr|import-tuicr}
 ```
 
-See [Review council and evidence gates](quality-gates.md#review-council-and-evidence-gates).
+The eight gates run on Linux only: off Linux `council gate` refuses every gate before a container
+starts (exit 4); the commands that start no gate are not affected. See
+[Review council and evidence gates](quality-gates.md#review-council-and-evidence-gates).
 
 ---
 
