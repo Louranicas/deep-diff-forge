@@ -4077,32 +4077,105 @@ fn a_nested_repository_entry_not_read_through_is_refused_with_its_sentence() {
     );
 }
 
-/// Review of C2.10, Astra M2 (0.11.1 answered): an untracked directory this process cannot search
-/// (mode 000) refuses the read with untracked files as not looked at, with the sentence that names
-/// the remedies (ignore it, restore its search permission, review without untracked files).
+/// Review of C2.10, Astra M2 (0.11.1 answered; 0.11.2 refused it as not looked at): an untracked
+/// directory this process cannot search (mode 000) is answered again since lane C2.10b (register
+/// KI-327: Git cannot search it either), with and without untracked files and in every
+/// selection; the directory's file is not in the answer.
 #[test]
-fn an_unsearchable_untracked_directory_is_refused_with_its_sentence() {
-    let outside = Scratch::new("c210-r2-private-outside");
-    let away = std::fs::canonicalize(outside.path()).unwrap();
-    let r = two_commits("c210-r2-private");
+fn an_unsearchable_untracked_directory_is_answered_as_0111_did() {
+    let r = two_commits("c210b-private");
     let p = r.0.join("private");
     std::fs::create_dir_all(&p).unwrap();
-    std::fs::write(p.join("f"), "p\n").unwrap();
+    std::fs::write(p.join("f"), "C210B_PRIVATE\n").unwrap();
     let mode = |m: u32| {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
     };
     mode(0o000);
-    let sentence = format!(
-        "repo {}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, more than 64 MiB for the index's directory names and lookup tables, an index listing this server does not read, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files",
-        r.0.display()
-    );
-    let checked =
-        std::panic::catch_unwind(|| c210_refused_only_with_untracked(&r.0, &away, &sentence));
+    let answers: Vec<_> = c210_reads(&r.0)
+        .into_iter()
+        .map(|(read, params)| (read, asked_within(&r.0, params)))
+        .collect();
     mode(0o755);
-    if let Err(panic) = checked {
-        std::panic::resume_unwind(panic);
+    for (read, answer) in answers {
+        let answer = answer
+            .unwrap_or_else(|| panic!("{read}: no answer within 60 s"))
+            .unwrap_or_else(|e| panic!("{read}: refused: {}", e.message));
+        assert!(
+            !answer.to_string().contains("C210B_PRIVATE"),
+            "{read}: the unsearchable directory's file is in the answer"
+        );
     }
+}
+
+/// Lane C2.10b (KI-327, ruling 0 row 1): another owner's directory that this process may not
+/// search, inside the work tree, is answered as one of mode 000 is: a directory of the system that
+/// another user owns and keeps closed (`/root` or the like) is bound over an untracked directory in
+/// a user and mount namespace (`unshare -rm`, no privilege), and the server, run there, answers a
+/// working-tree read with untracked files. Where `unshare -rm` or such a directory is not available
+/// (a container that refuses namespaces, macOS), the member says so on stderr and checks nothing:
+/// the lane's measurement (`ns/run.sh` in its record) stands for it.
+#[test]
+fn another_owners_closed_directory_in_the_work_tree_is_answered() {
+    let closed = [
+        "/root",
+        "/var/roothome",
+        "/var/lib/private",
+        "/etc/ssl/private",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|d| {
+        std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())
+            && std::fs::read_dir(d).is_err_and(|e| e.raw_os_error() == Some(13))
+    });
+    let unshare = Command::new("unshare")
+        .args(["-rm", "true"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let Some(closed) = closed.filter(|_| unshare) else {
+        eprintln!(
+            "another_owners_closed_directory_in_the_work_tree_is_answered: NOT RUN here (unshare -rm works: {unshare}; a closed directory of another owner found: {closed:?}); the lane's measurement stands for it"
+        );
+        return;
+    };
+    let r = two_commits("c210b-other-owner");
+    std::fs::create_dir_all(r.0.join("other")).unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "review.change",
+        "params": {"repo": r.0, "selection": "working_tree", "include_untracked": true}})
+    .to_string();
+    let out = Command::new("unshare")
+        .args([
+            "-rm",
+            "sh",
+            "-c",
+            "mount --bind \"$1\" \"$2/other\" && printf '%s\\n' \"$4\" | \"$3\" rpc --allow-repo \"$2\"",
+            "sh",
+        ])
+        .arg(closed)
+        .arg(&r.0)
+        .arg(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .arg(&request)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let answer: Value = serde_json::from_slice(
+        out.stdout
+            .split(|&b| b == b'\n')
+            .find(|l| !l.is_empty())
+            .unwrap_or_else(|| panic!("no answer: {}", String::from_utf8_lossy(&out.stderr))),
+    )
+    .unwrap();
+    assert!(
+        answer.get("result").is_some(),
+        "refused or failed: {answer}"
+    );    eprintln!(
+        "another_owners_closed_directory_in_the_work_tree_is_answered: RAN with {} bound over an untracked directory",
+        closed.display()
+    );
 }
 
 /// Review of C2.10, closing rulings: the two refusals whose sentences name more than one cause,
