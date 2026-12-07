@@ -2891,10 +2891,13 @@ fn view_matches(
 /// characters past ASCII (U+200E and its kin, [`rust_white`]), and after one of them
 /// `r#unwrap` is the name as after a blank (fifth independent review, IR5-M-2: taken for part
 /// of a name, the mark left `x.<U+200E>r#unwrap()` and `#[<U+200E>r#ignore]` unread). A
-/// byte-order mark (U+FEFF) that begins the line is no part of a name either: the compiler
-/// skips it at the top of a file, as the lexer view's shebang rule does (KI-383: `r#unsafe!();`
-/// after it raised `unsafe_added` in every release from 0.8.3 to 0.11.2). A U+FEFF later in a
-/// line keeps today's reading (taken for part of a name; the compiler refuses it there).
+/// byte-order mark (U+FEFF) that begins the line is no part of a name either, on any line (KI-383:
+/// `r#unsafe!();` after it raised `unsafe_added` in every release from 0.8.3 to 0.11.2). rustc
+/// skips a BOM at the beginning of the source file; treating one at the beginning of later lines
+/// is this lexical policy, not compiler equivalence (the lexer view's shebang rule skips it on
+/// line 1 too). The equality requires the BOM to be the complete prefix before `r#`; a BOM after
+/// whitespace or other text, two BOMs, and a mid-line BOM do not activate this clause (taken for
+/// part of a name, as before).
 fn without_raw_prefixes(text: &str) -> Option<String> {
     let mut out: Option<Vec<u8>> = None;
     each_raw_prefix(text, |at, name| {
