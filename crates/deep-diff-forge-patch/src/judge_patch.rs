@@ -3279,7 +3279,11 @@ mod listing_stream_tests {
             for record in records {
                 keep.raw(record).unwrap();
             }
-            assert!(keep.skip_worktree && keep.unformed == (records[0] != b"S a"));
+            assert!(
+                keep.skip_worktree && keep.unformed == (records[0] != b"S a"),
+                "a skip-worktree mark did not answer first ({} records)",
+                records.len()
+            );
         }
         let mut keep = Indexed {
             skip_worktree: false,
@@ -3333,7 +3337,11 @@ mod listing_stream_tests {
         // the bound: a record past it stops the listing in the bound's words
         let mut small = Spill::within(dir.path(), "small", 8).unwrap();
         small.push(b"1234").unwrap();
-        assert_eq!(small.push(b"1234"), Err(ListingStop::Kept));
+        assert_eq!(
+            small.push(b"1234"),
+            Err(ListingStop::Kept),
+            "a record past the spill's bound was taken"
+        );
         let words = listing_stopped(
             "git ls-files",
             "git ls-files",
@@ -3395,7 +3403,9 @@ mod listing_stream_tests {
             deadline: deadline_after(std::time::Duration::from_secs(60)),
             left: SUBMODULES_CAP,
         };
-        let found = look.gitlinks(&top).unwrap();
+        let found = look
+            .gitlinks(&top)
+            .expect("300 gitlinks not checked out were refused");
         assert_eq!(found.len(), 301, "{} gitlinks kept", found.len());
         assert_eq!(found.last().map(Vec::as_slice), Some(b"zz".as_slice()));
         assert_eq!(
