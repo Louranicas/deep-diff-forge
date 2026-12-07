@@ -416,8 +416,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   named files with their kinds, then a count of any others, and what makes the product read
   them), at every stop while the
   change or the session's commit is there (a commit the session did not make once, as a hold of
-  the judge's on it is); a later stop lists such a commit of the session as "held by
-  deep-diff-forge for files not read, for a person". A hold or a fail of the judge's stays as it is, with those
+  the judge's on it is); such a stop's heading is "deep-diff-forge: HOLD. This change (…) needs a
+  person to check file coverage.", and a later stop lists such a commit of the session as "held by
+  deep-diff-forge for a file coverage check, for a person". A hold or a fail of the judge's stays as it is, with those
   lines beside the judge's words; no verdict stays no verdict; nothing new blocks. The ledger
   records a hold of deep-diff-forge's alone (the judge passed) as `hold.unread`; a hold of the
   judge's keeps its class.

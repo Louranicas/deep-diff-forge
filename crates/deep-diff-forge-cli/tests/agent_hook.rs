@@ -20554,7 +20554,7 @@ fn hooks_hold_case(case: &str, file: &str, committed: bool, hooks: &str, hooks_h
     let said = allowed(&decision).to_owned();
     assert!(
         said.starts_with(hooks_head)
-            && said.contains("has files whose content was not read")
+            && said.contains("needs a person to check file coverage.\n")
             && said.contains(hooks)
             && said.contains(&format!("- {file}\n"))
             && !said.contains("The judge wants")
@@ -20585,7 +20585,7 @@ fn hooks_hold_case(case: &str, file: &str, committed: bool, hooks: &str, hooks_h
         assert!(
             again.starts_with(hooks_head)
                 && again.contains(
-                    "1 held by deep-diff-forge for files not read, for a person: Commit "
+                    "1 held by deep-diff-forge for a file coverage check, for a person: Commit "
                 )
                 && !again.contains("held by the judge"),
             "a later stop names the hook's hold as the judge's: {again}"
@@ -20722,6 +20722,7 @@ fn a_patch_the_command_line_cannot_read_is_held_with_no_file_counted() {
         let said = allowed(&decision).to_owned();
         assert!(
             said.starts_with("deep-diff-forge: HOLD. This change (")
+                && said.contains(") needs a person to check file coverage.\n")
                 && said.contains("deep-diff-forge itself names this, not the judge: the change could not be read again by the command line's reading (patch parse failed: invalid, non-UTF-8 or unsafe Git path at line ")
                 && said.contains("so which of its files were not read is not known; a person reads the change.")
                 && !said.contains("\n- "),
@@ -20737,6 +20738,34 @@ fn a_patch_the_command_line_cannot_read_is_held_with_no_file_counted() {
                     .all(|record| record.get("unread_files").is_none()),
             "name-latin1 ({form}): the unknown count is recorded as a number: {entries:?}"
         );
+        // a second stop: the heading is true of a coverage that is not known, and a commit held
+        // before is never said again as files not read (ruling 2 row 1, Astra)
+        let again = allowed(&stop_with(
+            &root,
+            "s",
+            &["--judge", kept.join("judge").to_str().unwrap()],
+        ))
+        .to_owned();
+        assert!(
+            again.starts_with("deep-diff-forge: HOLD. This change (")
+                && again.contains(") needs a person to check file coverage.\n")
+                && !again.contains("has files whose content was not read")
+                && !again.contains("for files whose content was not read"),
+            "name-latin1 ({form}), the second stop: {again}"
+        );
+        if committed {
+            assert!(
+                again.contains("1 held by deep-diff-forge for a file coverage check, for a person: Commit ")
+                    && again.contains("(held: the judge passed the unit, and deep-diff-forge held it for a person to check file coverage)")
+                    && !again.contains("were not read"),
+                "name-latin1 (commit), the second stop says a coverage not known as files not read: {again}"
+            );
+        } else {
+            assert!(
+                again.contains("so which of its files were not read is not known"),
+                "name-latin1 (tree), the second stop's fresh detail: {again}"
+            );
+        }
         if !committed {
             let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
                 .envs(ISOLATE)
@@ -20820,7 +20849,7 @@ fn a_judges_hold_with_no_rule_and_no_note_stays_the_judges() {
                 );
                 assert!(
                     !again.contains("the judge passed the unit")
-                        && !again.contains("held by deep-diff-forge for files not read")
+                        && !again.contains("held by deep-diff-forge for a file coverage check")
                         && (!committed || again.contains("held by the judge, for a person")),
                     "{form}: a later stop says the judge passed: {again}"
                 );

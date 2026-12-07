@@ -212,7 +212,7 @@ impl ReasonClass {
                 "hold.unread",
                 "HOLD",
                 "never",
-                "the judge passed the unit, and the hook holds it for files whose content was not read",
+                "the judge passed the unit, and deep-diff-forge held it for a person to check file coverage",
             ),
             Self::WorkUnreadable => (
                 "work.unreadable",

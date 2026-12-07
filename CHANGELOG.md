@@ -75,8 +75,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   change that modifies a binary is held for a person under the starter policy; under a policy that
   passes binaries on purpose, every change that adds or modifies a binary or a submodule pointer
   is held. It is said at every stop while the change or the session's commit is there (measured:
-  a held commit of the session at each later stop, "1 held by deep-diff-forge for files not read,
-  for a person: Commit …"; an uncommitted change at each stop with its files named); a commit the
+  a held commit of the session at each later stop, "1 held by deep-diff-forge for a file coverage
+  check, for a person: Commit …"; the stop's heading "deep-diff-forge: HOLD. This change (…) needs a
+  person to check file coverage."; an uncommitted change at each stop with its files named); a commit the
   session did not make (left or merged since the project was first recorded) is said once, as a
   hold of the judge's on such a commit is. A patch that reading refuses (measured: a file whose name
   is not UTF-8, which `--stdin-patch` refuses too) is held the same way, with no file named:

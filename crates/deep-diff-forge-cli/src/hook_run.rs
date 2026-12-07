@@ -8217,20 +8217,17 @@ fn shallow_commits(common: &Path) -> Result<BTreeSet<String>, String> {
 }
 
 /// What a later stop keeps of the hook's own words for a commit held before with the class
-/// `class`: a hold of the hook's alone for files it did not read keeps being the hook's (one
-/// line, its class's meaning), so that a later stop does not list it as held by the judge; a hold
-/// of the judge's with no rule stays the judge's; no file is counted again (KI-353).
+/// `class`: a hold of the hook's alone keeps being the hook's, so that a later stop does not list
+/// it as held by the judge; a hold of the judge's with no rule stays the judge's. No file is
+/// named or counted again: which files, or whether they were known, is not kept, so the later
+/// stop says only the class's meaning, in the commit's line (ruling 2 row 1 of lane HOOKS,
+/// Astra: a coverage that was not known is never said again as files not read; KI-353).
 fn kept_unread(class: ReasonClass) -> hook::NotRead {
-    let theirs = class != ReasonClass::HoldUnread;
     hook::NotRead {
-        lines: if theirs {
-            Vec::new()
-        } else {
-            vec![class.meaning().to_owned()]
-        },
+        lines: Vec::new(),
         files: 0,
         unknown: None,
-        judge_passed: !theirs,
+        judge_passed: class == ReasonClass::HoldUnread,
     }
 }
 

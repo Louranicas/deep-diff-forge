@@ -2832,7 +2832,7 @@ fn trees_text(trees: &[TreeJudged], blocked: &[String]) -> String {
         (&held, "held by the judge, for a person"),
         (
             &held_unread,
-            "held by deep-diff-forge for files not read, for a person",
+            "held by deep-diff-forge for a file coverage check, for a person",
         ),
         (&stand, "earlier failures stand"),
     ] {
@@ -3026,7 +3026,7 @@ pub(crate) fn decide_stop_trees(
     } else if is(|judged| matches!(judged, Judged::Hold { .. })) {
         // (every hold is the hook's own: files whose content was not read, KI-353)
         format!(
-            "deep-diff-forge: HOLD. This change ({range}) has files whose content was not read, so no rule could read what they hold: a person looks at them.\n{detail}"
+            "deep-diff-forge: HOLD. This change ({range}) needs a person to check file coverage.\n{detail}"
         )
     } else if is(|judged| matches!(judged, Judged::Fail { .. })) {
         // (what "this failure" is for a change that is not committed is a line of the
