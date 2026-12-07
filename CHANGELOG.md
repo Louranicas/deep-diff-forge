@@ -190,7 +190,8 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
 - **`ra-ap-rustc_lexer` 0.185.0 to 0.186.0**
 - **`serde_json` 1.0.154 to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650)**: both advisories need
   serde_json's `raw_value` feature, which 0.11.1 and 0.11.2 do not build; the advisory's payload was
-  answered or refused, never a crash, by the published 0.11.1 at every door run (lane DEPS-3)
+  answered or refused (sent alone to the MCP server, which answers no message without an id, it got
+  no answer), never a crash, by the published 0.11.1 at every door run (lane DEPS-3)
 
 Full notes: [docs/release-notes/0.11.2.md](docs/release-notes/0.11.2.md)
 
