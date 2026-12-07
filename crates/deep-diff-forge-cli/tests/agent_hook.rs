@@ -17006,8 +17006,9 @@ fn doctor_gate_in(root: &Path, home: &Path, env: &[(&str, &str)]) -> (i32, Value
 /// Register KI-377: where the hooks' Git cannot run (here a `GIT_CONFIG_COUNT` with no key,
 /// which the hooks refuse) the link `policy` said "HEAD has no policy file" although HEAD holds
 /// it; it is not checked, as the other links that need the repository say. Where Git cannot read
-/// the commit's tree it says so. The control: the same repository with Git able to run. The exit
-/// code is 7 in each (a link is not ready), as before.
+/// the commit's tree, or the commit itself, it says so; a repository with no commit yet keeps its
+/// words. The control: the same repository with Git able to run. The exit code is 7 in each (a
+/// link is not ready), as before.
 #[test]
 fn doctor_says_the_policy_was_not_checked_where_git_could_not_read_it() {
     let scratch = Scratch::new("cli-doctor-policy");
@@ -17041,6 +17042,35 @@ fn doctor_says_the_policy_was_not_checked_where_git_could_not_read_it() {
             "the policy file \"warden.toml\" at HEAD could not be read from Git: `git ls-tree` exited with status "
         ),
         "{said}"
+    );
+    // ruling 1 of lane CLI, row 9: HEAD's commit object gone is Git's refusal, not "no policy
+    // file"; a repository with no commit yet keeps today's words
+    let other = scratch.join("commit-gone");
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "--quiet"]);
+    std::fs::write(other.join("warden.toml"), "# the policy\n").unwrap();
+    git(&other, &["add", "--all"]);
+    git(&other, &["commit", "--quiet", "-m", "base"]);
+    let commit = git(&other, &["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    std::fs::remove_file(other.join(".git/objects").join(&commit[..2]).join(&commit[2..])).unwrap();
+    let (code, doc, _) = doctor_gate_in(&other, &home, &[]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (
+            7,
+            "the policy file \"warden.toml\" at HEAD could not be read from Git: `HEAD` does not name a commit"
+        ),
+        "commit gone"
+    );
+    let unborn = scratch.join("unborn");
+    std::fs::create_dir(&unborn).unwrap();
+    git(&unborn, &["init", "--quiet"]);
+    let (code, doc, _) = doctor_gate_in(&unborn, &home, &[]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (7, "HEAD has no policy file \"warden.toml\""),
+        "no commit yet"
     );
 }
 

@@ -414,7 +414,9 @@ differently.
   the hooks refuse), the link said `HEAD has no policy file "warden.toml"` although HEAD holds it;
   it says `not checked: it needs the repository`, as the other links that need the repository do.
   Where Git cannot read the commit's tree, it says `the policy file "warden.toml" at HEAD could not
-  be read from Git: …` with Git's command and status. The link is not ready in both cases and the
+  be read from Git: …` with Git's command and status, and where it cannot read HEAD's commit,
+  ``… could not be read from Git: `HEAD` does not name a commit``; a repository with no commit yet
+  still says `HEAD has no policy file "warden.toml"`. The link is not ready in every case and the
   exit status is 7, as before.
 - **Reports differently than 0.11.2: `agent doctor --gate`'s `error:` line says what a session's
   start says** (register KI-362, found in a real client session of 0.11.2). Under the starter

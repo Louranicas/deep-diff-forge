@@ -14414,9 +14414,19 @@ fn gate_in(
         policy.is_some(),
         match &read {
             Some(Ok(Some(_))) => format!("{} at {at}", hook::shown_path(&name)),
-            // (a refusal of the reader's own: the name is no commit, as in a repository with
-            // none yet, or an entry it cannot read; said as before)
-            Some(Ok(None) | Err(GitAcquireError::InvalidSelection { .. })) => {
+            Some(Ok(None)) => format!("{at} has no policy file {}", hook::shown_path(&name)),
+            // (the reader's refusal that `HEAD` names no commit: as before where the branch has no
+            // commit yet; where `HEAD`'s commit cannot be read, Git's words, ruling 1 of lane CLI,
+            // row 9)
+            Some(Err(GitAcquireError::InvalidSelection { .. }))
+                if base.is_none()
+                    && place.is_some_and(|place| {
+                        matches!(
+                            head_state(&place.top, &deadline.git()),
+                            Ok(HeadState::Unborn { .. })
+                        )
+                    }) =>
+            {
                 format!("{at} has no policy file {}", hook::shown_path(&name))
             }
             Some(Err(error)) => format!(
