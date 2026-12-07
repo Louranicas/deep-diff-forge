@@ -181,11 +181,12 @@ mod tests {
     /// SECURITY.md (learning store): "Learning data is not uploaded by the project." A small
     /// negative surface: the crate that holds the learning data has no way of its own to the
     /// network. Its normal dependencies are exactly `serde`, `serde_json` and `rustix`, `rustix`
-    /// with only its `process` feature (not `net`), and it has no target-specific or build
+    /// with only its `fs` and `process` features (not `net`; `fs` since 0.11.2, for the store's
+    /// `flock`, register KI-279), and it has no target-specific or build
     /// dependencies; its code outside the test modules names no socket or HTTP client and spawns
     /// no program. A change that adds any of these turns this red, so its author must say why it
-    /// is not an upload. Not proven here: that `serde`, `serde_json` or `rustix`'s `process`
-    /// module cannot reach a network (they are not read); that no other crate sends what this
+    /// is not an upload. Not proven here: that `serde`, `serde_json` or `rustix`'s `fs` and
+    /// `process` modules cannot reach a network (they are not read); that no other crate sends what this
     /// crate stores (the CLI's learn commands are held by the CLI's `tests/learn.rs`; the TUI,
     /// which reads the store, is not held). A copy the user makes or a command the user runs is
     /// not an upload by the project.
@@ -221,8 +222,8 @@ mod tests {
             "the learning crate's dependencies"
         );
         assert!(
-            dependencies.contains(&r#"rustix = { version = "1.1", features = ["process"] }"#),
-            "rustix with a feature other than `process`: {dependencies:?}"
+            dependencies.contains(&r#"rustix = { version = "1.1", features = ["fs", "process"] }"#),
+            "rustix with a feature other than `fs` and `process`: {dependencies:?}"
         );
         let mut files = vec![std::path::PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),

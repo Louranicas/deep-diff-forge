@@ -6,6 +6,191 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-07
+
+**A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,
+a hook or a gate reach or report what lies outside what it was given: a repository whose Git
+directory links outside the allowed roots, a submodule whose Git directory does, a link on the way
+to a compared path, an untracked link to a FIFO, an untracked repository outside the roots, a root
+replaced while a server runs, filters a repository defines run by the hooks, the hooks' scratch
+repository inside the Git directory, a judge that inherited the variables that redirect Git, a gate
+that passed files it did not read, the review council's sandbox, and a quoted name that could close
+its own quotes: [DDF-2026-013](docs/advisories/DDF-2026-013.md). Thirty-two packages landed, each
+read by two or three reviewers.
+
+Know before installing: many refusals are the security fix itself, each with its remedy in the
+notes' Changed behaviour; `--fail-on` with a class or a security or integrity label refuses a file it
+did not read until `--accept-unread` names its kind (a list of shape labels alone does not
+trigger the unread-file refusal; a deletion does not count as unread; a matching selected label can
+still cause exit 7 in either case); the hooks' scratch repository is in the user's state directory, and a state directory
+inside the judged tree stops the hooks; a server refuses a root replaced since it started (restart
+it); 0.11.1's view cursors are refused; the scorer fingerprint moves; the council's gates run on
+Linux only. The hook state is still v13 and the ledger's form is unchanged. Known issues and stated
+limits are under [Known issues and stated limits](docs/release-notes/0.11.2.md#known-issues-and-stated-limits).
+
+The release binary is built on the owner's machine for Linux x86_64. The owner signs
+`RELEASE-MANIFEST.json` and `SHA256SUMS`. The owner's release run signs and pushes tag `v0.11.2` to
+GitLab, Gitea and Forgejo. Subsequent steps attach the release files on GitLab, mirror the tag and
+release page on GitHub, and publish the crates from the tagged commit on crates.io.
+
+### Security
+
+- **The look at a repository's Git directory takes up to 1,000,000 entries**
+- **A working-tree `review_change` reads the index as a stream**
+- **Every index entry Git reads as a submodule is looked at before a working-tree read**
+- **`review.change` (daemon, `rpc`, `mcp`): the initial `repo` refusal conceals the resolution cause, the repository-directory refusals omit the path Git resolved, and no answer repeats Git's words.**
+- **MCP's unsupported-version error repeats the client's value within a bound**
+- **An untracked link to a directory is refused before `git diff --no-index` is run on it, with words**
+- **Stated: a working-tree read can have Git refresh the index's timestamp cache.**
+- **`review_change` refuses a repository whose Git directory holds a symbolic link, a FIFO or a device**
+- **`review_change` looks at each submodule's Git directory before a working-tree read**
+- **`review_change` finds a repository once, no higher than its root**
+- **A working-tree read answers a gitlink whose entry is a regular file, or lies under one**
+- **A working-tree read answers a gitlink whose entry is a symbolic link**
+- **A submodule's `.git` file and `commondir` have their prefix and line ends read as Git reads them**
+- **A read whose compared paths pass through a symbolic link that leads outside the roots is refused**
+- **An untracked link is never read through**
+- **A read with untracked files looks at the untracked directories' `.git` before Git does**
+- **An untracked path in an error's words is shown safe and bounded**
+- **Stated: a FIFO at an in-repository `.gitattributes` or `.gitignore` holds a read**
+- **Changed behaviour, refused where 0.11.1 answered**
+- **Changed behaviour, refused where 0.11.1 returned a result or timed out**
+- **Git no longer reads its implicit system attributes file**
+- **Changed behaviour.**
+- **A root removed, renamed or replaced while a server runs is no root**
+- **Library.**
+- **Changed behaviour.**
+- **Changed behaviour: refuses where 0.11.1 passed.**
+- **Reports differently: escaped paths and lines retain their characters.**
+- **Reports differently: the canonical rank string.**
+- **A session's retained size is the parsed patch payload it holds, every field of the model counted**
+- **A data request line is parsed only when a linear scan's estimate of its parse is within the line's limit**
+- **The control requests skip the data admission queue.**
+- **Connections beyond every slot no longer hold the accept loop.**
+- **A new `--socket` parent is secured through a handle.**
+- **With `--log-format json` a panic is one JSON log line**
+- **Security (lane DS: the daemon's memory bounds)**: 3 more items, in the notes
+- **A filter the repository's own configuration defines no longer runs when `GIT_CONFIG` is inherited**
+- **An inherited `GIT_REFERENCE_BACKEND` or `GIT_QUARANTINE_PATH` no longer changes an answer**
+- **Reports differently (lane ENV-2)**: an operator's own setting of one of the three variables no longer applies to the product's reads
+
+### The agent hooks and `agent check`
+
+- **A hook whose session lock file was found removed or replaced writes nothing over another hook's state**
+- **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
+- **Changed from 0.11.1: a hook that cannot save its state now gives FAIL STANDS or no advice where 0.11.1 wrote.**
+- **A hold let through at a stop that cannot save is said as a hold.**
+- **A process that removes the session's lock file at every attempt no longer costs a stop its whole wait in CPU**
+- **`agent doctor`'s link `policy_accepted` looks at the project lock.**
+- **A hook no longer runs a filter the repository's configuration defines.**
+- **`agent check --require-pass` refuses a pass the check cannot tie to a stop of the session**
+- **`agent check` says how a cause a stop holds once blocks**
+- **Changed from 0.11.1: a hook names a failing Git command with its exit status and a fixed sentence, and repeats none of Git's words.**
+- **A hook's look at a working tree runs none of the repository's filters**
+- **A hook's look at the submodules runs none of a submodule's filters**
+- **A start that could not be recorded says what holds**
+- **A quoted path cannot close its quotes**
+- **`agent doctor --gate` and the session-start hook show every name in a check's detail quoted, and the doctor prints no control character**
+- **This program's path stands in a code span only when no character of it can close one.**
+- **Changed behaviour.**
+- **Not changed here, in the register:**
+- **The hooks' scratch repository is made in the user's state directory**
+- **Changed behaviour, refused where 0.11.1 answered**
+- **The repository's `info/exclude` is read only as a regular file**
+- **Changed behaviour, refused where 0.11.1 answered:**
+- **Six more inherited Git variables are removed from every Git call the product makes**
+- **The judge is started without the Git variables that widen its arguments**
+
+### The review council
+
+- **The review council's gate containers get only the environment their record lists**
+- **Rootless is judged, not assumed**
+- **Programs are found in absolute `PATH` entries only**
+- **Reviewers start with an allow-listed environment**
+- **Model text reaches tuicr notes escaped**
+- **The council's smaller refusals**
+- **The antipatterns gate fails lint waivers above item level**
+- **The local gate runs the council's planted-breach suite against real Podman**
+- **The council's gates run on Linux only**
+- **Changed behaviour (review council)**: 14 more items, in the notes
+
+### Ranking
+
+- **Six more token forms are `secret_like`**
+- **The seven token forms 0.10.0 added no longer take the places kept for release 0.8.3's items**
+- **Reports differently.**
+- **A raw identifier that begins `r#unsafe` and goes on with an ASCII letter, digit or `_` reads as the plain name**
+- **Reports less than 0.11.1.**
+- **Reports more**
+- **Tests**
+
+### The clients: the cockpit, views, the daemon's clients, the SDKs and the learning store
+
+- **A daemon's early answer is read when the client's write breaks as "not connected"**
+- **`deep-diff-forge-agent`, `grounding_of`: A note is classified as grounded when its recorded source is the reserved engine ID and its evidence list is nonempty.**
+- **The cockpit shows `\` notes**
+- **`review` reads a patch that is not UTF-8**
+- **`review` with its standard output redirected refuses**
+- **One frame grows linearly in files and directories**
+- **A signal gives the terminal back.**
+- **`review` says which flag had no effect**
+- **Smaller corrections in the cockpit**
+- **The cockpit builds the engine's notes itself, and every note a caller passes is an agent's**
+- **Changed behaviour (library).**
+- **A cursor of `review.outline`, `review.hunks` and `review.change` (and `--outline`, `--hunks`, `review_outline`, `review_hunks`, `review_change`) continues a listing only on an engine whose listing gives every position the same unit**
+- **Parameters are read as their schema says**
+- **`findings.verify` judges an agent's identity as it keeps it**
+- **MCP's summaries are bounded in bytes, as written, and no line the server writes is over its line cap**
+- **A view page over its budget says so**
+- **The Python client raises what it promises**
+- **What the paging check refuses is held by tests in both clients**
+- **"A parse failure's message is cut before the text of the line it quotes" is cut from both clients' documentation**
+- **The evidence says what it holds**
+- **What the reference says of the clients is what they do**
+- **`learn record` no longer writes the record that makes the store unreadable**
+- **A store replaced while `learn record` waits takes no record.**
+- **`learn` shows a refused receipt's and a stored line's error safely**
+- **Changed behaviour.**
+
+### Documents
+
+- **`chain-contract` names every command that reads stdin and every exception to its exit on a failed write.**
+- **`claude-code-contract` no longer promises "future JSON/JSONL modes" or a `--human`.**
+- **Documents:**
+- **`SECURITY.md` has one table of deployments and adversaries**
+- **Sentences of `SECURITY.md` corrected to the code**
+- **`review_change`'s refusal of a link in the Git directory says what it refuses**
+- **`SECURITY.md`'s daemon sentences say what holds**
+- **The council's sandbox is not said to be rootless unchecked**
+- **"A repository's own filters never run" is narrowed**
+- **Threat table, row 6 and L6a, say what the hooks do with links inside the Git directory**
+- **The daemon's reference and operations documents say the same**
+- **The reference says that the views of a Git change differ by surface**
+- **`agent-hooks.md` says what `agent check` establishes**
+- **`agent-hooks.md` states what a filter driver does to a stop's patch**
+- **Smaller texts made true**
+- **Copies that contradicted the corrected texts**
+- **A start whose session state cannot be used says where its stops are judged**
+
+### Tests, the gate and CI
+
+- **The daemon crate's tests wait with a bound**
+- **The local gate runs per commit what each commit can break, and the release runs it all**
+- **Tests and a gate step that went red beside another build wait for the state they assert about, or say that they did not get it**
+- **The no-leak canary**
+- **The 64 MiB index-listing member's paths fit macOS's limit**
+
+### Dependencies
+
+- **`nix` 0.31.3 to 0.32.0**
+- **CodeQL action 4.39.1 to 4.39.4**
+- **`softprops/action-gh-release` 3.0.3 to 3.0.4**
+- **`cargo-deny-action` pinned to the commit of its v2.1.1 release**
+- **CodeQL action 4.39.4 to 4.39.5**
+- **`ra-ap-rustc_lexer` 0.185.0 to 0.186.0**
+
+Full notes: [docs/release-notes/0.11.2.md](docs/release-notes/0.11.2.md)
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a

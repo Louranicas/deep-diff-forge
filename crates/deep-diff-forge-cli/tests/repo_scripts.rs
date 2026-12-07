@@ -586,6 +586,52 @@ fn the_campaign_uses_nothing_bash_3_2_lacks() {
 
 /// P7: each step's line carries its time, and what it skipped in one form; a failed step shows
 /// the end of its output; the receipt lists every step with its status, seconds and skip.
+/// Lane CN round 2, row 6: where the council's real-Podman suite cannot run (here: the runtime
+/// answers that the gate image is absent), a per-commit gate shows a SKIP line with the reason and
+/// passes; the owner's full gate (`DDF_GATE_FULL=1`) fails that step with the same reason.
+/// The functions are sourced from a file: macOS's bash 3.2 sources nothing from `<(…)`, which
+/// stopped this test there with "`council_sandbox_step`: command not found" (lane MAC2).
+#[test]
+fn the_council_sandbox_step_skips_per_commit_and_fails_in_full_mode() {
+    let s = scratch("council-sandbox-step");
+    for (full, status, failed) in [("", "SKIP", "0"), ("1", "FAIL", "1")] {
+        let out = run(Command::new("bash")
+            .current_dir(&s.0)
+            .env("DDF_GATE_FULL", full)
+            .env("DDF_COUNCIL_PODMAN", "/bin/false")
+            .env("DDF_COUNCIL_GATE_IMAGE", "localhost/ddf-cn-absent:step")
+            .env("DDF_GATE_KEEP", s.0.join("keep"))
+            .args([
+                "-c",
+                r#"gate_steps="$1/steps-$DDF_GATE_FULL.tsv"; scratch="$1"; failed=0
+. "$2/scripts/gate_steps.sh"
+sed -n '/^council_sandbox_ready() {/,/^}/p;/^council_sandbox() {/,/^}/p;/^council_sandbox_step() {/,/^}/p;/^council_sandbox_missing() {/,/^}/p;/^skip_step() {/,/^}/p' "$2/scripts/ci_local.sh" >"$1/council-steps.sh"
+. "$1/council-steps.sh"
+council_sandbox_step
+echo "failed: $failed""#,
+                "bash",
+            ])
+            .arg(&s.0)
+            .arg(ROOT));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            stdout.lines().any(|l| l.starts_with(&format!(
+                "{status} council sandbox planted breaches (real Podman) ("
+            ))),
+            "full={full}: {stdout}"
+        );
+        assert!(
+            stdout.contains("gate image localhost/ddf-cn-absent:step is not present"),
+            "full={full}: {stdout}"
+        );
+        assert!(
+            stdout.ends_with(&format!("failed: {failed}\n")),
+            "full={full}: {stdout}"
+        );
+    }
+}
+
 #[test]
 fn the_gate_says_how_long_each_step_took_and_what_it_skipped() {
     let s = scratch("gate-steps");
@@ -670,6 +716,54 @@ echo "failed: $failed""#,
             Some("12 rows (12 no FW_BIN)"),
             None
         ]
+    );
+}
+
+/// KI-152: a failed step names the test runner's verdicts it printed, however far above its
+/// last 15 lines they are (a `... FAILED` line 100 lines above the end), and its whole output
+/// is kept in a file under `DDF_GATE_KEEP`, whose path the gate prints; the last 15 lines are
+/// printed as before.
+#[test]
+fn a_failed_step_names_its_test_verdicts_and_keeps_its_whole_output() {
+    let s = scratch("gate-steps-kept");
+    let out = run(Command::new("bash")
+        .current_dir(&s.0)
+        .args([
+            "-c",
+            r#"gate_steps="$1/steps.tsv"
+DDF_GATE_KEEP="$1/kept"
+. "$2/scripts/gate_steps.sh"
+step "buried" sh -c 'echo "test a::b ... FAILED"; i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo "line $i"; done; exit 101'
+echo "failed: $failed""#,
+            "bash",
+        ])
+        .arg(&s.0)
+        .arg(ROOT));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout.starts_with("FAIL buried (") && stdout.ends_with("    line 100\nfailed: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\n    test a::b ... FAILED\n"),
+        "a failed step does not name the test that failed above its last 15 lines: {stdout}"
+    );
+    let kept = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("    whole output: "))
+        .unwrap_or_else(|| {
+            panic!("a failed step does not print where its output is kept: {stdout}")
+        });
+    assert!(
+        kept.starts_with(s.0.join("kept").to_str().unwrap())
+            && kept.ends_with(".failed-buried.log"),
+        "{kept}"
+    );
+    let whole = std::fs::read_to_string(kept).unwrap();
+    assert!(
+        whole.starts_with("test a::b ... FAILED\n") && whole.ends_with("line 100\n"),
+        "the kept file does not hold the step's whole output: {whole}"
     );
 }
 

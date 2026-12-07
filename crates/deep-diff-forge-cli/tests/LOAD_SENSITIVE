@@ -36,6 +36,28 @@
 # so many trees runs out of its time on that runner is a finding about the code, reported.
 session_start_states_the_contract_and_whether_a_stop_can_be_judged
 
+# Cause read from its failures: a rendering fixture's premise about time (lane GATE of 0.11.2,
+# register KI-331, logs ~/.cache/ddf-t/w112GATE/). The test's second half (`crowded_stop`) asserts
+# one message that holds forty-five failing commits in its three forms (with their rules, twenty
+# by the names of their rules, the rest counted) and the session's own, the newest, named first;
+# so one stop must judge all forty-five, one run of the judge each, in its 41 s of judging, and
+# a stop that runs out of time rightly leaves the newest to the next stop. Two lanes' gates that
+# ran at once (AGY-1 and LEARN, 2026-12-03 09:34, three build slots) each failed it so: "the
+# session's own commit is not named". This fixture uses 45 failures; the earlier 40-item fixture
+# did not exercise the omitted-count form. Measured here (sampled): the stop took 25.0 s for its
+# 50 runs of the judge with the whole agent_hook suite beside it, and the test passed 7 of 7
+# alone, beside a second build and beside 12 busy loops on 4 CPUs. (A run of it beside the suite
+# was red by another cause, the ranker seal's 8 s limit, a product limit registered apart as
+# KI-367 and no part of this entry.)
+a_stops_message_is_bounded_and_what_blocks_keeps_its_rule
+
+# The seven-second case (lane GATE of 0.11.2, register KI-331, logs ~/.cache/ddf-t/w112GATE/r16.log).
+# This fixture needs one delayed attempt that asks about both commits. It passed 3/3 alone.
+# Beside 12 busy loops on four CPUs it failed 2/2: each of ten attempts asked about one commit.
+# Their upper bounds at the commits were 7.44–7.50 s; the largest reported lower bound at the end
+# was 1.37 s. The time spent in the first ask and in preparing the next patch was not measured.
+a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both
+
 # Cause measured (lane Q3 of 0.11.1, 2026-11-27, logs ~/.cache/ddf-t/w111Q3/): the test, not
 # the code. The graph crate's timing tests failed when the cost of a scan grew 3 or more times as
 # the input doubled (on macOS wall time, the least of 1 to 3 rounds): on GitHub's macos-26 runner
@@ -70,13 +92,3 @@ lexical::tests::hostile_rust_lines_scan_in_linear_time
 evidence::tests::long_lines_of_every_trigger_rank_in_bounded_time
 # run 2: one JavaScript word 3.15 (74.6 ms at size 160000, 235.0 ms at 320000)
 lexical::tests::a_long_javascript_word_scans_in_linear_time
-
-# Cause not measured alone. A stop's six-second look at the project's other working trees: the
-# test expects the sixth of six trees to be looked at with what is left of the time and so
-# "5 working trees … were not reached in that time"; on GitHub's macos-26 runner, in the third
-# macOS run (PR #131, run 45778782579, job 139768857754, agent_hook.rs:11030), while the whole
-# suite ran at once, the stop said "6 working trees of this project were not reached": the time
-# was spent before the sixth tree. Its first pass was the only failure of that run (218 of 219
-# passed), and the second pass of the listed tests alone passed (rc 0). The same test passed in
-# the two earlier macOS runs and on ubuntu-26.04 and ubuntu-22.04-arm.
-trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them

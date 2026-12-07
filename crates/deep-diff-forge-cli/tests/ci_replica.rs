@@ -20,6 +20,7 @@ const LOCAL_ONLY: &[&str] = &[
     "comparison corpus manifest",
     "diagnostics contract",
     "contract matrix",
+    "council sandbox planted breaches (real Podman)",
 ];
 
 /// One step of a CI job: its name (if any) and whether it has a `run:` (else it `uses:` an action).

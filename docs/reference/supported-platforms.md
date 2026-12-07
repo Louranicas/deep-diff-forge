@@ -27,17 +27,22 @@ The release targets, the table and what is not supported are in the README's
 
 ## Runs on record
 
-A target the README names as built and tested for a release has a receipt here: the
+A target the README names as built and tested for a release has a receipt: the
 `release-receipt.json` that `scripts/release_local.sh build` writes (commit, toolchain, both
 build hashes, every file's SHA-256), published with the release on GitLab and mirrored on
 GitHub, after two equal builds, the release smoke (`--version` and a review document) and the
 glibc check on the build machine; the whole local gate (`scripts/ci_local.sh`) passed on the
-same commit first. Up to v0.8.3 the receipts are the `release.yml` runs of each GitHub release.
+same commit first. Up to v0.8.3 the receipts are the `release.yml` runs of each GitHub release. The table holds
+the receipts from 0.8.4 to 0.11.1 (each one's SHA-256 is the one its signed `SHA256SUMS` lists); a
+release's row is added after its tag.
 The test `every_platform_the_readme_names_has_a_run_on_record` (`cli/tests/crate_edges.rs`)
 holds the README's table to this one.
 
 | Release | Target | Commit, toolchain, binary | Receipt (`release-receipt.json`, SHA-256) |
 | --- | --- | --- | --- |
+| 0.11.1 | `x86_64-unknown-linux-gnu` | `3838267f`, Rust 1.99.1, `39d8922b…` | `d50f937fa9c30962c6c80dd6a330fca28f09200ec81a32dac3c013c9506eec2f` |
+| 0.11.0 | `x86_64-unknown-linux-gnu` | `445233cb`, Rust 1.99.1, `415a72ef…` | `dc7efa196227fce5cf11703be38ffda72fffc1124d26844fb929af9b50f9cf5a` |
+| 0.10.0 | `x86_64-unknown-linux-gnu` | `834bfd33`, Rust 1.99.1, `121503a8…` | `787309fd346a3a49bf8927b0fa62b3039585a8defb7b4013d83e11f9b005b7fa` |
 | 0.9.0 | `x86_64-unknown-linux-gnu` | `7fb73f13`, Rust 1.99.1 in the Fedora 44 toolbox, `83158afe…` | `6a1b41acc6c28314aa7656a09bccfdcb27263e8d5502fa1bf158c82d6d7a4d16` |
 | 0.8.4 | `x86_64-unknown-linux-gnu` | `76572ec0`, Rust 1.99.1 in the Fedora 44 toolbox, `0c93b3ed…` | `f086e473149977833820c4cb694f11861eadf78e42b3195441721e98d868f848` |
 
