@@ -21652,10 +21652,23 @@ fn what_the_hooks_did() -> String {
     out
 }
 
-/// `path` for [`what_the_hooks_did`]: its name, its length and its end ([`end_of`]).
+/// The kinds of file whose words [`shown_file`] shows: the hooks' state and lists, the ledger and
+/// the policy record, the judge stand-in's log. Any other file (the hooks' `key` among them) is
+/// shown by its name and length only.
+const SHOWN_KINDS: [&str; 6] = ["json", "jsonl", "tips", "judged", "lists", "log"];
+
+/// `path` for [`what_the_hooks_did`]: its name, its length and, for a file of the kinds in
+/// [`SHOWN_KINDS`], its end ([`end_of`]).
 fn shown_file(out: &mut String, path: &Path) {
     use std::fmt::Write as _;
+    let words = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|kind| SHOWN_KINDS.contains(&kind));
     match std::fs::read(path) {
+        Ok(bytes) if !words => {
+            let _ = writeln!(out, "{} ({} bytes; not shown)", path.display(), bytes.len());
+        }
         Ok(bytes) => {
             let _ = writeln!(
                 out,
