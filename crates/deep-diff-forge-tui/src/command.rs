@@ -8,7 +8,7 @@
 //! and patch truth is never mutated.
 
 use crate::state::ReviewApp;
-use deep_diff_forge_agent::{anchor_path, grounding_of, source_of};
+use deep_diff_forge_agent::{GroundingLevel, anchor_path, grounding_of, source_of};
 use deep_diff_forge_cluster::{dimension_label, join_label, parallelism_label, run_risk_cluster};
 use deep_diff_forge_core::{JoinPolicy, MaturityLevel, Parallelism, PatchLineKind};
 use deep_diff_forge_daemon::{SocketLocation, request};
@@ -132,20 +132,25 @@ pub struct CommandOutput {
     pub lines: Vec<String>,
 }
 
-/// Run `command` against the loaded review.
-#[must_use]
-pub fn run(command: Command, app: &ReviewApp) -> CommandOutput {
-    match command {
+/// Run `command` against the loaded review, with each output line's grounding level when it heads
+/// a note (the `notes` panel's headings, which the panel colours by that level; no other command
+/// has marks).
+pub(crate) fn run_marked(
+    command: Command,
+    app: &ReviewApp,
+) -> (CommandOutput, Vec<Option<GroundingLevel>>) {
+    let out = match command {
         Command::Rank => rank_output(app),
         Command::Outline => outline_output(app),
         Command::Cluster => cluster_output(app),
         Command::Summary => summary_output(app),
-        Command::Notes => notes_output(app),
+        Command::Notes => return notes_output(app),
         Command::ReviewJson => review_json_output(app),
         Command::Daemon => daemon_output(),
         Command::Learning => learning_output(),
         Command::Maturity => maturity_output(),
-    }
+    };
+    (out, Vec::new())
 }
 
 fn outline_output(app: &ReviewApp) -> CommandOutput {
@@ -303,24 +308,33 @@ fn summary_output(app: &ReviewApp) -> CommandOutput {
     }
 }
 
-fn notes_output(app: &ReviewApp) -> CommandOutput {
+/// Each note as a heading (source, grounding word, path) and its body indented by four spaces;
+/// the panel keeps that indent on every row the body wraps into, so a body can never put a row
+/// where headings begin, and colours each heading by its level (lane TUI round 2, row 1).
+fn notes_output(app: &ReviewApp) -> (CommandOutput, Vec<Option<GroundingLevel>>) {
     let mut lines = Vec::new();
+    let mut marks = Vec::new();
     for note in app.annotations() {
+        let level = grounding_of(note);
         lines.push(format!(
             "{} · {} · {}",
             source_of(note).label(),
-            grounding_of(note).label(),
+            level.label(),
             anchor_path(&note.anchor),
         ));
-        lines.push(format!("    {}", note.body));
+        marks.push(Some(level));
+        lines.push(format!("    {}", crate::notes::shown_body(note)));
+        marks.push(None);
     }
     if lines.is_empty() {
         lines.push("no engine notes for this review".to_string());
+        marks.push(None);
     }
-    CommandOutput {
+    let out = CommandOutput {
         title: format!("notes · {} annotation(s)", app.annotations().len()),
         lines,
-    }
+    };
+    (out, marks)
 }
 
 fn review_json_output(app: &ReviewApp) -> CommandOutput {
@@ -393,14 +407,19 @@ fn maturity_output() -> CommandOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command's output alone.
+    fn run(command: Command, app: &ReviewApp) -> CommandOutput {
+        run_marked(command, app).0
+    }
     use deep_diff_forge_patch::parse;
 
     const DIFF: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
 
     fn app() -> ReviewApp {
         let files = parse(DIFF).unwrap();
-        let notes = crate::notes::engine_annotations(&files, &deep_diff_forge_graph::rank(&files));
-        ReviewApp::from_review_with_annotations(&files, notes)
+        // (the cockpit builds the engine's notes itself: KI-253)
+        ReviewApp::from_review_with_annotations(&files, Vec::new())
     }
 
     fn body(out: &CommandOutput) -> String {
@@ -470,9 +489,28 @@ mod tests {
     #[test]
     fn notes_lists_engine_annotations() {
         let out = run(Command::Notes, &app());
-        assert!(body(&out).contains("system"));
-        assert!(body(&out).contains("grounded"));
+        assert!(
+            body(&out).contains("system · grounded · src/lib.rs"),
+            "{}",
+            body(&out)
+        );
         assert!(body(&out).contains("Public API"));
+    }
+
+    /// Lane TUI, TUI-01: the `notes` command gives each note the word the note box gives it,
+    /// from the one function; no member that tries to be the engine is listed as the engine's.
+    #[test]
+    fn notes_never_list_an_agent_as_the_engine() {
+        let (files, notes, engine) = crate::notes::adversary::notes();
+        // The members as a caller passes them; the cockpit builds the engine's note itself.
+        let app = ReviewApp::from_review_with_annotations(&files, notes[engine..].to_vec());
+        let out = run(Command::Notes, &app);
+        let heads: Vec<&String> = out.lines.iter().step_by(2).collect();
+        assert_eq!(heads.len(), engine + crate::notes::adversary::MEMBERS.len());
+        assert_eq!(heads[0], "system · grounded · src/lib.rs");
+        for head in &heads[engine..] {
+            assert_eq!(head.as_str(), "agent · ungrounded · src/lib.rs");
+        }
     }
 
     #[test]

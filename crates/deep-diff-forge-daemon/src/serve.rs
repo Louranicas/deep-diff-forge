@@ -407,13 +407,37 @@ struct Sent(());
 /// Process one request line against the shared engine, returning the response
 /// line. This is the socket-free core of connection handling.
 ///
-/// Callers on different threads run in parallel. Each request first waits for admission
-/// ([`Engine::admission`]): the request bytes running at once stay within the in-flight budget,
-/// first come, first served.
+/// Callers on different threads run in parallel. A line is parsed only when the scan of
+/// [`crate::json_bound`] bounds its parse within the line's limit; a denser one is refused unparsed
+/// (`INVALID_REQUEST`). Each request then waits for admission ([`Engine::admission`]): the request
+/// weights running at once stay within the in-flight budget, first come, first served, a request
+/// weighing the larger of its method's weight and its parsed form. A control request (the four
+/// `CONTROL_METHODS`, in a line of at most `CONTROL_REQUEST_BYTES`, 4 KiB, measured here without its
+/// newline) skips the data admission queue: it reads only the engine's counters. It still needs a
+/// connection: a data slot, one of the two control slots (whose reader takes a frame of at most
+/// 4,096 bytes with its newline and classifies it by a parse before this scan), or beyond them
+/// the overflow thread, which answers only `daemon.shutdown`.
 #[must_use]
 pub fn process_line(line: &str, engine: &Engine) -> String {
     let metrics = engine.metrics();
-    let request = match parse_request(line) {
+    // Before the parse, so a line of tiny values is never built into its many-times-larger tree
+    // (lane DS, DS-2: a 79 MiB line of `[0,0,…]` reached 2.67 GB).
+    let bound = match crate::json_bound::check(line) {
+        Ok(bound) => bound,
+        Err(dense) => {
+            let err = RpcError::new(INVALID_REQUEST, dense.to_string());
+            metrics.request(None, std::time::Duration::ZERO, Some(err.code));
+            // The request's own id when a linear read finds it, so a client that matches answers
+            // by id can match this one (lane DS, round 2, DS-A8); null otherwise.
+            let id = match crate::json_bound::top_level_id(line.as_bytes()) {
+                crate::json_bound::TopLevelId::Echo(id) => id,
+                crate::json_bound::TopLevelId::Absent
+                | crate::json_bound::TopLevelId::Unreadable => Value::Null,
+            };
+            return bounded_response(&id, error_response(&id, &err), MAX_RESPONSE_BYTES);
+        }
+    };
+    let mut request = match parse_request(line) {
         Ok(request) => request,
         Err(err) => {
             metrics.request(None, std::time::Duration::ZERO, Some(err.code));
@@ -424,24 +448,43 @@ pub fn process_line(line: &str, engine: &Engine) -> String {
             );
         }
     };
-    let id = request.id.clone();
+    // Moved, not cloned: dispatch never reads the id, and a string id can be most of the line.
+    let id = std::mem::take(&mut request.id);
     let method = crate::METHODS.iter().position(|m| m.name == request.method);
     // Held until the response is built; returned on a panic too. A request whose turn does not
-    // come within the admission wait is answered busy, not left waiting.
-    let permit = match engine
-        .admission()
-        .admit(request_weight(&request, line.len()))
-    {
-        Ok(permit) => permit,
-        Err(busy) => {
-            metrics.busy();
-            metrics.request(method, busy.waited, Some(RESOURCE_EXHAUSTED));
-            let busy = RpcError::new(RESOURCE_EXHAUSTED, busy.to_string());
-            return bounded_response(&id, error_response(&id, &busy), MAX_RESPONSE_BYTES);
+    // come within the admission wait is answered busy, not left waiting. A control request takes
+    // no permit (lane DS, DS-3: with the budget held by two large requests, `daemon.health` waited
+    // 4.4 s and `daemon.shutdown` 1.8 s, and either could be refused busy after 30 s); it is counted
+    // as admitted at once, so `admission.admitted` keeps counting every request it counted.
+    let permit = if is_control(&request, line) {
+        // Sampled, not held: `running` and `peak_running` see the requests running now plus this
+        // one, so two overlapping control requests need not raise the peak to two; it adds
+        // nothing to the bytes in flight.
+        let admission = engine.admission();
+        metrics.admitted(
+            std::time::Duration::ZERO,
+            admission.in_flight(),
+            admission.running().saturating_add(1),
+        );
+        None
+    } else {
+        match engine
+            .admission()
+            .admit(request_weight(&request, line.len()).max(bound.tree))
+        {
+            Ok(permit) => {
+                let admitted = permit.admitted();
+                metrics.admitted(admitted.waited, admitted.in_flight, admitted.running);
+                Some(permit)
+            }
+            Err(busy) => {
+                metrics.busy();
+                metrics.request(method, busy.waited, Some(RESOURCE_EXHAUSTED));
+                let busy = RpcError::new(RESOURCE_EXHAUSTED, busy.to_string());
+                return bounded_response(&id, error_response(&id, &busy), MAX_RESPONSE_BYTES);
+            }
         }
     };
-    let admitted = permit.admitted();
-    metrics.admitted(admitted.waited, admitted.in_flight, admitted.running);
     let started = crate::metrics::now();
     // Isolate a panic inside dispatch: one malformed/abusive request must not unwind and tear
     // down the whole daemon (availability hardening, mirroring the morph-ir-engine
@@ -482,6 +525,12 @@ pub fn process_line(line: &str, engine: &Engine) -> String {
     bounded_response(&id, response, MAX_RESPONSE_BYTES)
 }
 
+/// A control request: one of [`CONTROL_METHODS`] in a line of at most [`CONTROL_REQUEST_BYTES`]
+/// (the size a control slot reads), so a large line naming one is weighed as any other.
+fn is_control(request: &crate::protocol::Request, line: &str) -> bool {
+    line.len() <= CONTROL_REQUEST_BYTES && CONTROL_METHODS.contains(&request.method.as_str())
+}
+
 /// Test-only methods `process_line` runs before dispatch: `test.panic` panics while holding the
 /// session table, `test.panic_unlocked` panics holding nothing, and each method in [`HOLDS`]
 /// blocks until [`test_hooks::release`] of that method (a request that is still running). Each
@@ -491,11 +540,36 @@ pub(crate) mod test_hooks {
     use super::Engine;
     use std::sync::{Condvar, Mutex, OnceLock};
 
+    /// What a test does between the creation of a new `--socket` parent and its securing.
+    pub(crate) type AfterCreate = Option<Box<dyn Fn(&std::path::Path)>>;
+
+    thread_local! {
+        static AFTER_CREATE: std::cell::RefCell<AfterCreate> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `hook` on this thread between a new socket directory's creation and its securing.
+    pub(crate) fn set_after_create(hook: AfterCreate) {
+        AFTER_CREATE.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub(crate) fn after_create(dir: &std::path::Path) {
+        AFTER_CREATE.with(|slot| {
+            if let Some(hook) = slot.borrow().as_ref() {
+                hook(dir);
+            }
+        });
+    }
+
     /// The methods that hold; one gate each.
-    pub(crate) const HOLDS: [&str; 2] = ["test.hold", "test.hold_drain"];
+    pub(crate) const HOLDS: [&str; 4] = [
+        "test.hold",
+        "test.hold_drain",
+        "test.hold_control",
+        "test.hold_disconnect",
+    ];
 
     fn gate(method: &str) -> Option<&'static (Mutex<bool>, Condvar)> {
-        static GATES: OnceLock<[(Mutex<bool>, Condvar); 2]> = OnceLock::new();
+        static GATES: OnceLock<[(Mutex<bool>, Condvar); 4]> = OnceLock::new();
         let at = HOLDS.iter().position(|hold| *hold == method)?;
         let gates =
             GATES.get_or_init(|| std::array::from_fn(|_| (Mutex::new(false), Condvar::new())));
@@ -949,11 +1023,7 @@ pub fn bind_explicit(socket_path: &Path) -> std::io::Result<BoundListener> {
     })?;
     match std::fs::symlink_metadata(parent) {
         Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Parent is absent — create it and set owner-only mode on the new directory.
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(SECURE_DIR_MODE))?;
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => create_private_dir(parent)?,
         Err(err) => return Err(err),
     }
     // Validate in all cases (created or pre-existing); never chmod a dir we did
@@ -963,6 +1033,108 @@ pub fn bind_explicit(socket_path: &Path) -> std::io::Result<BoundListener> {
 
     // 2 and 3. Under the start lock: remove a stale socket, bind, chmod 0600.
     bind_locked(socket_path)
+}
+
+/// Create `dir` (its missing ancestors as `create_dir_all` makes them) as a new directory of mode
+/// `0700`, and set that mode through a handle opened without following a link, never by path.
+/// Before (lane DS, DS-5), the new directory was chmodded by path: a link put in its place between
+/// the creation and the chmod had its target chmodded, though the validation after refused the
+/// path. A directory that appears at `dir` first (another process made it) is not ours to change:
+/// it is left to the validation, as an existing parent is.
+///
+/// A umask that takes the owner's read permission away leaves the new directory one that cannot
+/// be opened to be secured (0300 under umask 0477). It is then refused, with the remedy, and
+/// cleanup attempts to remove empty directories at the paths this call created (lane DS, round 2,
+/// DS-A2: the first round left it at 0300 and exited 6 without saying why; 0.11.1 chmodded it by
+/// path and served), with `rmdir`, which removes only an empty directory and never follows a link;
+/// a removal that fails is not reported. Failure while creating an ancestor reports the operating
+/// system's error instead.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    // The missing directories, outermost first.
+    let mut missing = Vec::new();
+    let mut at = Some(dir);
+    while let Some(path) = at.filter(|path| !path.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(path);
+                at = path.parent();
+            }
+            _ => break,
+        }
+    }
+    missing.reverse();
+    let Some((&leaf, above)) = missing.split_last() else {
+        // It appeared meanwhile: not ours, so left to the validation.
+        return Ok(());
+    };
+    let mut made: Vec<&Path> = Vec::new();
+    for &path in above {
+        match std::fs::DirBuilder::new().create(path) {
+            Ok(()) => made.push(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(undone(&made, err)),
+        }
+    }
+    match std::fs::DirBuilder::new()
+        .mode(SECURE_DIR_MODE)
+        .create(leaf)
+    {
+        Ok(()) => made.push(leaf),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(err) => return Err(undone(&made, err)),
+    }
+    #[cfg(test)]
+    test_hooks::after_create(leaf);
+    match secure_new_dir(leaf) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                && err.raw_os_error().is_some() =>
+        {
+            let remedy = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the socket's new parent directory {} was created without the owner's read permission (the umask removes it), so it cannot be opened and secured: {err}; cleanup will attempt to remove it. Create the socket's parent directory yourself, owner-only (mode 0700), or start the daemon with a umask that leaves the owner read, write and search (such as 0077)",
+                    leaf.display()
+                ),
+            );
+            Err(undone(&made, remedy))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Open the directory `dir` this call made, without following a link, check its owner on the
+/// handle, and set mode `0700` through the handle (what the handle establishes: the opened
+/// directory's owner and mode, not that it is the inode `mkdir` made).
+fn secure_new_dir(dir: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    // `Mode::RWXU` is the 0700 of `SECURE_DIR_MODE`, in the platform's own mode type.
+    const _: () = assert!(SECURE_DIR_MODE == 0o700);
+    let opened = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if rustix::fs::fstat(&opened)?.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the opened socket directory is not owned by this user",
+        ));
+    }
+    // The mode a umask may have narrowed.
+    rustix::fs::fchmod(&opened, Mode::RWXU)?;
+    Ok(())
+}
+
+/// Remove the directories in `made`, innermost first, and return `err`. `rmdir` removes only an
+/// empty directory and never follows a link; one that cannot be removed is left.
+fn undone(made: &[&Path], err: std::io::Error) -> std::io::Error {
+    for path in made.iter().rev() {
+        let _ = std::fs::remove_dir(path);
+    }
+    err
 }
 
 /// In a secured directory: take the start lock, remove a stale socket, bind, and
@@ -1230,6 +1402,247 @@ fn fatal_accept_error(err: std::io::Error) -> Option<std::io::Error> {
     .then_some(err)
 }
 
+/// The most connections beyond every slot that wait at once for their one request, as the
+/// overflow thread holds them; as many more may wait to be handed to it. A further one closes the
+/// longest waiting unanswered.
+const OVERFLOW_PENDING: usize = 16;
+
+/// The connections that come when every data and control slot is held (lane DS, round 2,
+/// DS-V-H1). One thread serves all of them at once with non-blocking reads: each has
+/// [`FULL_READ_TIMEOUT`] from its arrival to send `daemon.shutdown`, which is answered; anything
+/// else, silence past the deadline, or a line over [`CONTROL_REQUEST_BYTES`] is closed
+/// unanswered. At most [`OVERFLOW_PENDING`] wait in the thread and as many in the hand-over
+/// queue; a new arrival beyond them closes the longest waiting. So no read for another client's
+/// silence runs in the accept loop, and a stop is read as soon as it is sent, however many silent
+/// connections came before it. Before, the accept loop read each one itself: a stop behind 12
+/// silent connections was answered after 3.07 s (0.11.1 and the lane's first round alike).
+struct Overflow {
+    shared: Arc<OverflowShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct OverflowShared {
+    queue: std::sync::Mutex<OverflowQueue>,
+    wake: Wake,
+}
+
+#[derive(Default)]
+struct OverflowQueue {
+    arrived: std::collections::VecDeque<UnixStream>,
+    closed: bool,
+}
+
+/// One connection beyond every slot: what it sent so far, and when it must have sent its line.
+struct Pending {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Overflow {
+    /// The overflow thread for `engine`; `stop` wakes the accept loop after a stop is answered.
+    fn start(engine: &Arc<Engine>, stop: Wake) -> std::io::Result<Self> {
+        let (wake, woken) = Wake::pair()?;
+        // Drained after each poll without blocking.
+        woken.set_nonblocking(true)?;
+        let shared = Arc::new(OverflowShared {
+            queue: std::sync::Mutex::new(OverflowQueue::default()),
+            wake,
+        });
+        let engine = Arc::clone(engine);
+        let served = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("ddf-daemon-overflow".to_string())
+            .spawn(move || serve_overflow(&served, &woken, &engine, &stop))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Hand a connection beyond every slot to the overflow thread; when the hand-over queue is
+    /// full, the longest waiting there is closed unanswered.
+    fn hand(&self, stream: UnixStream) {
+        {
+            let mut queue = self.shared.lock();
+            if queue.arrived.len() >= OVERFLOW_PENDING {
+                queue.arrived.pop_front();
+            }
+            queue.arrived.push_back(stream);
+        }
+        self.shared.wake.wake();
+    }
+
+    /// Close every connection still waiting and end the thread.
+    fn finish(mut self) {
+        self.shared.lock().closed = true;
+        self.shared.wake.wake();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl OverflowShared {
+    /// The queue holds streams and a flag, consistent after a panic elsewhere.
+    fn lock(&self) -> std::sync::MutexGuard<'_, OverflowQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// What reading a [`Pending`] connection came to.
+enum ReadOutcome {
+    /// More may come before its deadline.
+    Waiting,
+    /// Its line (or what it sent before closing its side), to answer if it is a stop.
+    Line,
+    /// Closed without a line, or over the line limit: closed unanswered.
+    Gone,
+}
+
+impl Pending {
+    fn read(&mut self) -> ReadOutcome {
+        use std::io::Read as _;
+        let mut chunk = [0u8; 1024];
+        loop {
+            match (&self.stream).read(&mut chunk) {
+                Ok(0) => {
+                    return if self.buf.is_empty() {
+                        ReadOutcome::Gone
+                    } else {
+                        ReadOutcome::Line
+                    };
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
+                        self.buf.truncate(end + 1);
+                        return if self.buf.len() <= CONTROL_REQUEST_BYTES {
+                            ReadOutcome::Line
+                        } else {
+                            ReadOutcome::Gone
+                        };
+                    }
+                    if self.buf.len() > CONTROL_REQUEST_BYTES {
+                        return ReadOutcome::Gone;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    return ReadOutcome::Waiting;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return ReadOutcome::Gone,
+            }
+        }
+    }
+
+    /// Answer the line if it is `daemon.shutdown`; anything else is closed unanswered.
+    fn answer(mut self, engine: &Engine) {
+        let stop = std::str::from_utf8(&self.buf)
+            .ok()
+            .map(str::trim)
+            .filter(|line| {
+                parse_request(line).is_ok_and(|request| request.method == "daemon.shutdown")
+            });
+        if let Some(line) = stop {
+            let answering = engine.answering().start();
+            let response = process_line(line, engine);
+            let _ = write_line_within(
+                &mut self.stream,
+                &json_line_safe(&response),
+                FULL_READ_TIMEOUT,
+            );
+            drop(answering);
+        }
+    }
+}
+
+/// The overflow thread: wait for a hand-over or for any waiting connection's bytes, at most until
+/// the nearest deadline, then read every connection that is ready without blocking.
+fn serve_overflow(shared: &OverflowShared, woken: &UnixStream, engine: &Engine, stop: &Wake) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut pending: std::collections::VecDeque<Pending> = std::collections::VecDeque::new();
+    loop {
+        let arrived = {
+            let mut queue = shared.lock();
+            if queue.closed {
+                return;
+            }
+            std::mem::take(&mut queue.arrived)
+        };
+        let now = crate::metrics::now();
+        for stream in arrived {
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            if pending.len() >= OVERFLOW_PENDING {
+                pending.pop_front();
+            }
+            pending.push_back(Pending {
+                stream,
+                buf: Vec::new(),
+                deadline: now + FULL_READ_TIMEOUT,
+            });
+        }
+        pending.retain(|waiting| waiting.deadline > now);
+        let timeout = pending
+            .iter()
+            .map(|waiting| waiting.deadline.saturating_duration_since(now))
+            .min()
+            .and_then(|left| Timespec::try_from(left).ok());
+        let ready: Vec<bool> = {
+            let mut fds: Vec<PollFd<'_>> = std::iter::once(PollFd::new(woken, PollFlags::IN))
+                .chain(
+                    pending
+                        .iter()
+                        .map(|waiting| PollFd::new(&waiting.stream, PollFlags::IN)),
+                )
+                .collect();
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                // Nothing this thread can repair: the waiting connections are closed unanswered,
+                // and the next hand-over is tried again.
+                Err(_) => {
+                    pending.clear();
+                    continue;
+                }
+            }
+            fds.iter()
+                .skip(1)
+                .map(|fd| !fd.revents().is_empty())
+                .collect()
+        };
+        drain_wake(woken);
+        let mut kept = std::collections::VecDeque::with_capacity(pending.len());
+        for (mut waiting, ready) in pending.drain(..).zip(ready) {
+            if !ready {
+                kept.push_back(waiting);
+                continue;
+            }
+            match waiting.read() {
+                ReadOutcome::Waiting => kept.push_back(waiting),
+                ReadOutcome::Gone => {}
+                ReadOutcome::Line => {
+                    waiting.answer(engine);
+                    if !engine.is_running() {
+                        stop.wake();
+                    }
+                }
+            }
+        }
+        pending = kept;
+    }
+}
+
+/// Read and discard the wake-up bytes, so the next poll waits again.
+fn drain_wake(woken: &UnixStream) {
+    use std::io::Read as _;
+    let mut sink = [0u8; 64];
+    while matches!((&*woken).read(&mut sink), Ok(n) if n > 0) {}
+}
+
 /// Serve one accepted client on its own thread, or refuse it: another user, or no slot left.
 /// A per-connection error never ends the daemon; the thread logs it.
 fn admit(
@@ -1238,6 +1651,7 @@ fn admit(
     me: u32,
     (active_connections, control_connections): (&Arc<AtomicUsize>, &Arc<AtomicUsize>),
     wake: &Wake,
+    overflow: &Overflow,
 ) {
     // macOS hands the listener's non-blocking mode to the accepted socket; the
     // connection code expects a blocking one, as on Linux.
@@ -1264,10 +1678,12 @@ fn admit(
         (Arc::clone(control_connections), true)
     } else {
         engine.metrics().refused_at_limit();
-        // Backpressure without another stack or worker thread: the accept loop itself answers
-        // a `daemon.shutdown` sent at once and closes anything else. Before, the connection was
-        // closed at once, and idle clients on every slot kept `daemon stop` out (S3.8.a).
-        let _ = serve_one_request(stream, engine, FULL_READ_TIMEOUT, &["daemon.shutdown"]);
+        // Backpressure: the overflow thread answers a `daemon.shutdown` sent at once and closes
+        // anything else, and the accept loop goes straight back to accepting. Before 0.10.0 the
+        // connection was closed at once, and idle clients on every slot kept `daemon stop` out
+        // (S3.8.a); until lane DS the accept loop read it itself for up to 250 ms, so a stop behind
+        // N silent connections waited N x 250 ms (DS-V-H1: 3.07 s behind 12).
+        overflow.hand(stream);
         return;
     };
     engine.metrics().accepted();
@@ -1316,6 +1732,8 @@ fn serve_bound(
     let me = rustix::process::geteuid().as_raw();
     let socket_metadata = std::fs::symlink_metadata(&socket_path)?;
     let socket_identity = (socket_metadata.dev(), socket_metadata.ino());
+    // A panic in a request is logged in the daemon's log format (lane DS, DS-7).
+    crate::log::install_panic_hook(engine.log_format());
     // Shared by every connection thread; requests run in parallel (see `process_line`).
     let engine = Arc::new(engine);
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -1328,6 +1746,8 @@ fn serve_bound(
     let (signal_handle, signal_watch) =
         watch_signals(&engine, wake.clone(), &socket_path, socket_identity)
             .inspect_err(|_| cleanup_owned_socket(&socket_path, socket_identity))?;
+    let overflow = Overflow::start(&engine, wake.clone())
+        .inspect_err(|_| cleanup_owned_socket(&socket_path, socket_identity))?;
     // A persistent accept error ends the loop like a shutdown, so the socket is still removed and
     // the answers in progress still drain; the error is returned afterwards. Before, it returned
     // at once, leaving the socket and cutting the answers off (expert circle C8).
@@ -1353,6 +1773,7 @@ fn serve_bound(
                 me,
                 (&active_connections, &control_connections),
                 &wake,
+                &overflow,
             ),
             Err(err) => {
                 if let Some(err) = fatal_accept_error(err) {
@@ -1364,6 +1785,8 @@ fn serve_bound(
         }
     }
     cleanup_owned_socket(location.path(), socket_identity);
+    // The connections beyond every slot that still wait are closed unanswered.
+    overflow.finish();
     // Closing the listener refuses the connections still queued in its backlog at once; before,
     // they waited out the drain. The start lock stays held until the drain is done.
     let start_lock = bound.close_listener();
@@ -1403,30 +1826,58 @@ pub fn request(location: &SocketLocation, line: &str) -> std::io::Result<String>
             "request must be exactly one line",
         ));
     }
-    let mut stream = location.connect()?;
+    let stream = location.connect()?;
     settle_write_timeout(stream.set_write_timeout(Some(WRITE_TIMEOUT)))?;
+    converse(stream, line)
+}
+
+/// Whether a write to the daemon failed as `kind` because the daemon closed its end of the
+/// connection: a broken pipe (the daemon had closed); a reset (Linux, when the write was waiting
+/// with nothing sent as the daemon closed with bytes unread: G-DAEMON-2); or "not connected"
+/// (macOS, ENOTCONN: GitHub run 46416719514).
+fn closed_by_daemon(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+/// The exchange of [`request`] over a connected stream: send `line`, read the answer line (as the
+/// Python `SocketClient._converse` does).
+fn converse(mut stream: impl ReadDeadline + std::io::Write, line: &str) -> std::io::Result<String> {
     // A daemon that refuses a line early (its read budget is full) answers and closes before the
     // rest arrives, so the write breaks with the answer already waiting: read it, and report the
-    // broken write only when there is none. It breaks as a broken pipe, or as a reset when it was
-    // waiting with nothing sent as the daemon closed with bytes unread (Linux); before, a reset
-    // lost the answer (G-DAEMON-2).
+    // broken write only when there is none. It breaks as a broken pipe, as a reset when it was
+    // waiting with nothing sent as the daemon closed with bytes unread (Linux), or as "not
+    // connected" (macOS); before, a reset (G-DAEMON-2) and then "not connected" lost the answer.
     let sent = writeln!(stream, "{line}").and_then(|()| stream.flush());
     if let Err(err) = &sent
-        && !matches!(
-            err.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        )
+        && !closed_by_daemon(err.kind())
     {
         return Err(sent.unwrap_err());
     }
     let mut reader = BufReader::new(stream);
     let mut response = Vec::new();
-    let read = read_capped_line_deadline(
+    let read = match read_capped_line_deadline(
         &mut reader,
         &mut response,
         MAX_RESPONSE_BYTES,
         CLIENT_READ_TIMEOUT,
-    )?;
+    ) {
+        // After a broken write, a read that fails as "not connected" with nothing read is the
+        // same close seen again (macOS): the write's error, the first cause, is reported. A read
+        // that fails as a reset reports its own error, as 0.11.1 did, so Linux is unchanged.
+        Err(err)
+            if sent.is_err()
+                && response.is_empty()
+                && err.kind() == std::io::ErrorKind::NotConnected =>
+        {
+            return Err(sent.unwrap_err());
+        }
+        read => read?,
+    };
     if read == 0 {
         sent?;
         return Err(std::io::Error::new(
@@ -1452,23 +1903,11 @@ pub fn request(location: &SocketLocation, line: &str) -> std::io::Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_wait::{BOUND, bound_reads, finished, joined, line as bounded_line, within};
     use deep_diff_forge_testkit::Scratch;
     use serde_json::Value;
     use std::thread;
     use std::time::Duration;
-
-    /// Join a server or connection thread, failing the test rather than hanging it when the
-    /// thread never finishes (as under a mutant that never stops serving): after 10 s the join
-    /// is an error, like a thread that panicked.
-    fn joined<T>(handle: thread::JoinHandle<T>) -> thread::Result<T> {
-        for _ in 0..1000 {
-            if handle.is_finished() {
-                return handle.join();
-            }
-            thread::park_timeout(Duration::from_millis(10));
-        }
-        Err(Box::new("the thread did not finish within 10 s"))
-    }
 
     fn engine() -> Engine {
         Engine::new()
@@ -1955,49 +2394,55 @@ mod tests {
     /// Before, every request held one engine mutex, so `daemon.health` waited for the first.
     #[test]
     fn a_running_request_does_not_block_another() {
-        let e = engine();
-        thread::scope(|scope| {
-            let held = scope.spawn(|| process_line(r#"{"id":1,"method":"test.hold"}"#, &e));
-            let mut holding = false;
-            for _ in 0..1000 {
-                holding = e.admission().running() == 1;
-                if holding {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(10));
-            }
-            let (answered, rx) = std::sync::mpsc::channel();
-            let e = &e;
-            scope.spawn(move || {
-                let health = process_line(r#"{"id":2,"method":"daemon.health"}"#, e);
-                answered.send(health).unwrap();
-            });
-            let health = rx.recv_timeout(Duration::from_secs(10));
-            // Read before the hold is released: `daemon.health` gives its admission back before it
-            // answers, so 1 is the held request, still running when the answer came. Requests run
-            // one at a time answer it only once the hold has given up (after the hook's own 10 s)
-            // and ended: 0, whatever the timing. Before lane T3b this test only waited for the
-            // answer, and that 10 s wait outlasted the hook's, so a serialized engine passed.
-            let running_when_answered = e.admission().running();
-            // Released before any assertion, so a failing assertion cannot leave it waiting.
-            test_hooks::release("test.hold");
-            assert!(holding, "the held request was never admitted");
-            // Asserted, not unwrapped (U1, lane T3b): requests serialized behind one lock fail
-            // here by name.
-            assert!(
-                health.is_ok(),
-                "daemon.health waited for a request that was still running"
-            );
-            assert_eq!(
-                running_when_answered, 1,
-                "daemon.health was answered only after the running request had ended: requests ran one at a time"
-            );
-            let health: Value = serde_json::from_str(&health.unwrap()).unwrap();
-            assert_eq!(health["result"]["status"], "ok");
-            let held: Value = serde_json::from_str(&held.join().unwrap()).unwrap();
-            assert_eq!(held["error"]["code"], crate::protocol::METHOD_NOT_FOUND);
-        });
-        assert_eq!(e.admission().running(), 0);
+        within(
+            BOUND * 6,
+            "the end of the held request and of daemon.health",
+            || {
+                let e = engine();
+                thread::scope(|scope| {
+                    let held = scope.spawn(|| process_line(r#"{"id":1,"method":"test.hold"}"#, &e));
+                    let mut holding = false;
+                    for _ in 0..1000 {
+                        holding = e.admission().running() == 1;
+                        if holding {
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(10));
+                    }
+                    let (answered, rx) = std::sync::mpsc::channel();
+                    let e = &e;
+                    scope.spawn(move || {
+                        let health = process_line(r#"{"id":2,"method":"daemon.health"}"#, e);
+                        answered.send(health).unwrap();
+                    });
+                    let health = rx.recv_timeout(Duration::from_secs(10));
+                    // Read before the hold is released: `daemon.health` gives its admission back before it
+                    // answers, so 1 is the held request, still running when the answer came. Requests run
+                    // one at a time answer it only once the hold has given up (after the hook's own 10 s)
+                    // and ended: 0, whatever the timing. Before lane T3b this test only waited for the
+                    // answer, and that 10 s wait outlasted the hook's, so a serialized engine passed.
+                    let running_when_answered = e.admission().running();
+                    // Released before any assertion, so a failing assertion cannot leave it waiting.
+                    test_hooks::release("test.hold");
+                    assert!(holding, "the held request was never admitted");
+                    // Asserted, not unwrapped (U1, lane T3b): requests serialized behind one lock fail
+                    // here by name.
+                    assert!(
+                        health.is_ok(),
+                        "daemon.health waited for a request that was still running"
+                    );
+                    assert_eq!(
+                        running_when_answered, 1,
+                        "daemon.health was answered only after the running request had ended: requests ran one at a time"
+                    );
+                    let health: Value = serde_json::from_str(&health.unwrap()).unwrap();
+                    assert_eq!(health["result"]["status"], "ok");
+                    let held: Value = serde_json::from_str(&held.join().unwrap()).unwrap();
+                    assert_eq!(held["error"]["code"], crate::protocol::METHOD_NOT_FOUND);
+                });
+                assert_eq!(e.admission().running(), 0);
+            },
+        );
     }
 
     /// SECURITY.md (daemon): "A dispatch panic is caught per request." The connection that saw
@@ -2096,7 +2541,12 @@ mod tests {
         writer.flush().unwrap();
         writer.shutdown(std::net::Shutdown::Write).unwrap();
         let mut text = String::new();
-        std::io::Read::read_to_string(&mut BufReader::new(client), &mut text).unwrap();
+        bound_reads(&client);
+        if let Err(err) = std::io::Read::read_to_string(&mut BufReader::new(client), &mut text) {
+            panic!(
+                "the answer and the end of the connection did not arrive: {err} (read {text:?})"
+            );
+        }
         joined(handle).unwrap().unwrap();
         assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text}");
         assert_eq!(text.lines().count(), 1, "{text}");
@@ -2121,9 +2571,9 @@ mod tests {
         let mut writer = client.try_clone().unwrap();
         writeln!(writer, r#"{{"id":9,"method":"daemon.health"}}"#).unwrap();
         writer.flush().unwrap();
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let line = bounded_line(&mut reader, "the answer to daemon.health");
         drop(writer);
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");
@@ -2140,11 +2590,10 @@ mod tests {
         writeln!(writer, r#"{{"id":1,"method":"daemon.health"}}"#).unwrap();
         writeln!(writer, r#"{{"id":2,"method":"engine.initialize"}}"#).unwrap();
         writer.flush().unwrap();
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut first = String::new();
-        let mut second = String::new();
-        reader.read_line(&mut first).unwrap();
-        reader.read_line(&mut second).unwrap();
+        let first = bounded_line(&mut reader, "the answer to daemon.health");
+        let second = bounded_line(&mut reader, "the answer to engine.initialize");
         drop(writer);
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");
@@ -2269,7 +2718,7 @@ mod tests {
         drop((ours, theirs));
     }
 
-    /// SECURITY.md (daemon): "At most eight connections are served at once (`MAX_CONNECTIONS`)."
+    /// SECURITY.md (daemon): "At most eight data connections are served at once (`MAX_CONNECTIONS`)."
     /// The number itself, then eight slots taken, the ninth refused, one given back by its guard's
     /// drop, and one taken again.
     #[test]
@@ -2323,12 +2772,14 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        let overflow = Overflow::start(&engine, wake.clone()).expect("the overflow thread");
         admit(
             server,
             &engine,
             me.wrapping_add(1),
             (&active, &control),
             &wake,
+            &overflow,
         );
         let held = (
             active.load(Ordering::Acquire),
@@ -2357,7 +2808,7 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        admit(server, &engine, me, (&active, &control), &wake);
+        admit(server, &engine, me, (&active, &control), &wake, &overflow);
         assert_eq!(
             active.load(Ordering::Acquire),
             1,
@@ -2372,6 +2823,7 @@ mod tests {
             answer.contains("\"status\":\"ok\""),
             "the daemon's own user was not served: sent {sent:?}, read {read:?}, answer {answer:?}"
         );
+        overflow.finish();
     }
 
     /// SECURITY.md (daemon): "The daemon is Unix-only and listens on a filesystem Unix-domain
@@ -2606,7 +3058,11 @@ mod tests {
             metrics["result"]["connections"]["errors"], 1,
             "the trickling client's answer was not abandoned at the write limit: {metrics}"
         );
-        let got = trickle.join().unwrap();
+        let got = finished(
+            trickle,
+            BOUND,
+            "the trickling client's reads ended (the daemon cut its answer off)",
+        );
         assert!(
             got < second.len(),
             "the trickling client got all {got} bytes"
@@ -2649,7 +3105,11 @@ mod tests {
         let written = write_line_within(&mut daemon_end, &line, limit);
         let took = started.elapsed();
         drop(daemon_end);
-        let got = reader.join().unwrap();
+        let got = finished(
+            reader,
+            BOUND * 3,
+            "the reader ended after the writer's end was closed",
+        );
         let Err(error) = written else {
             panic!("all {got} bytes were written within {limit:?}");
         };
@@ -2664,10 +3124,18 @@ mod tests {
 
     /// A client that has gone ends its response at once, with the write's own error, not at the
     /// response's limit: a write error other than "no space yet" is not waited out.
+    ///
+    /// The client's end is shut down both ways before it is dropped (KI-250, lane DS round 2).
+    /// Dropping alone closes the socket only when no copy of the descriptor is left, and this test
+    /// binary spawns child processes from other tests: between a spawn's fork and its exec the child
+    /// holds a copy, so the write succeeded into a peer still open. Measured: with a thread
+    /// spawning `/bin/true` beside the body in a loop, 384, 360 and 419 of 200,000 writes were
+    /// reported written (none without the spawner, none of 600,000 with the shutdown).
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test: times the write")]
     fn a_closed_peer_ends_the_response_at_once_not_at_its_limit() {
         let (mut daemon_end, client_end) = UnixStream::pair().unwrap();
+        client_end.shutdown(std::net::Shutdown::Both).unwrap();
         drop(client_end);
         let started = Instant::now();
         let written = write_line_within(&mut daemon_end, "answer", Duration::from_secs(10));
@@ -2778,13 +3246,28 @@ mod tests {
             .unwrap();
         let connection = thread::spawn(move || handle_control_connection(server, &engine()));
         let mut writer = client.try_clone().unwrap();
-        writeln!(writer, "{}", "x".repeat(CONTROL_REQUEST_BYTES + 1)).unwrap();
-        writer.flush().unwrap();
+        // A health request one byte over the control slot's limit, in one write. The slot may
+        // refuse it and close as soon as it has read past the limit, before the rest is written:
+        // a closed pipe here is that refusal, not a failure (the line was written in two writes,
+        // and the newline's found the slot closed: CI run 47664519094, lane GATE of 0.11.2).
+        let line = format!("{}\n", padded_health(1, CONTROL_REQUEST_BYTES + 1));
+        match writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush())
+        {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => panic!("writing the oversized line: {error}"),
+        }
         let mut response = String::new();
         BufReader::new(client).read_line(&mut response).unwrap();
         assert!(
             response.contains(&format!("\"code\":{RESOURCE_EXHAUSTED}")),
-            "{response}"
+            "a control request over the limit was not refused: {response}"
         );
         assert!(joined(connection).is_ok_and(|served| served.is_ok()));
     }
@@ -2928,39 +3411,45 @@ mod tests {
     /// connection does not count.
     #[test]
     fn a_request_counts_from_its_first_byte() {
-        let e = engine();
-        let (client, server) = UnixStream::pair().expect("socketpair");
-        thread::scope(|scope| {
-            let connection = scope.spawn(|| handle_connection(server, &e));
-            let mut idle = true;
-            for _ in 0..20 {
-                idle &= e.answering().count() == 0;
-                thread::park_timeout(Duration::from_millis(5));
-            }
-            let mut writer = client.try_clone().unwrap();
-            write!(writer, r#"{{"id":1,"method":"daemon.he"#).unwrap();
-            writer.flush().unwrap();
-            let mut counted = false;
-            for _ in 0..1000 {
-                counted = e.answering().count() == 1;
-                if counted {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(10));
-            }
-            writeln!(writer, r#"alth"}}"#).unwrap();
-            writer.flush().unwrap();
-            let mut response = String::new();
-            BufReader::new(client.try_clone().unwrap())
-                .read_line(&mut response)
-                .unwrap();
-            writer.shutdown(std::net::Shutdown::Write).unwrap();
-            assert!(connection.join().unwrap().is_ok());
-            assert!(idle, "an idle connection was counted");
-            assert!(counted, "half a request was not counted");
-            assert!(response.contains("\"status\":\"ok\""), "{response}");
-        });
-        assert_eq!(e.answering().count(), 0);
+        within(
+            BOUND * 3,
+            "the answer to a request sent in two parts, and the end of its connection",
+            || {
+                let e = engine();
+                let (client, server) = UnixStream::pair().expect("socketpair");
+                thread::scope(|scope| {
+                    let connection = scope.spawn(|| handle_connection(server, &e));
+                    let mut idle = true;
+                    for _ in 0..20 {
+                        idle &= e.answering().count() == 0;
+                        thread::park_timeout(Duration::from_millis(5));
+                    }
+                    let mut writer = client.try_clone().unwrap();
+                    write!(writer, r#"{{"id":1,"method":"daemon.he"#).unwrap();
+                    writer.flush().unwrap();
+                    let mut counted = false;
+                    for _ in 0..1000 {
+                        counted = e.answering().count() == 1;
+                        if counted {
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(10));
+                    }
+                    writeln!(writer, r#"alth"}}"#).unwrap();
+                    writer.flush().unwrap();
+                    let mut response = String::new();
+                    BufReader::new(client.try_clone().unwrap())
+                        .read_line(&mut response)
+                        .unwrap();
+                    writer.shutdown(std::net::Shutdown::Write).unwrap();
+                    assert!(connection.join().unwrap().is_ok());
+                    assert!(idle, "an idle connection was counted");
+                    assert!(counted, "half a request was not counted");
+                    assert!(response.contains("\"status\":\"ok\""), "{response}");
+                });
+                assert_eq!(e.answering().count(), 0);
+            },
+        );
     }
 
     /// A stop waiter resolves a symlinked socket path to the lock the daemon took, beside the
@@ -2983,32 +3472,38 @@ mod tests {
     /// The stop wait sees a held start lock as running and a free or absent one as stopped.
     #[test]
     fn wait_stopped_follows_the_start_lock() {
-        let (_scratch, sock) = scratch_socket_with_parent("waitstop", 0o700);
-        let location = SocketLocation::at(sock.clone());
-        assert!(
-            location.wait_stopped(Duration::ZERO).unwrap(),
-            "no lock file yet: nothing runs"
+        within(
+            BOUND * 6,
+            "the stop waiter's answer once the start lock was released",
+            || {
+                let (_scratch, sock) = scratch_socket_with_parent("waitstop", 0o700);
+                let location = SocketLocation::at(sock.clone());
+                assert!(
+                    location.wait_stopped(Duration::ZERO).unwrap(),
+                    "no lock file yet: nothing runs"
+                );
+                let bound = location.bind().unwrap();
+                assert!(
+                    !location.wait_stopped(Duration::from_millis(50)).unwrap(),
+                    "a held lock is a daemon still running"
+                );
+                thread::scope(|scope| {
+                    let waiter = scope.spawn(|| location.wait_stopped(Duration::from_secs(10)));
+                    thread::park_timeout(Duration::from_millis(20));
+                    drop(bound);
+                    assert!(waiter.join().unwrap().unwrap(), "released: stopped");
+                });
+                // The waiter has let go of its own shared lock when it reports: a start can bind now.
+                let rebound = rebind(|| location.bind());
+                assert!(rebound.is_ok(), "{rebound:?}");
+                drop(rebound);
+                assert!(
+                    location.wait_stopped(Duration::from_secs(10)).unwrap(),
+                    "a free lock file: nothing runs"
+                );
+                assert_eq!(STOP_WAIT, Duration::from_secs(35));
+            },
         );
-        let bound = location.bind().unwrap();
-        assert!(
-            !location.wait_stopped(Duration::from_millis(50)).unwrap(),
-            "a held lock is a daemon still running"
-        );
-        thread::scope(|scope| {
-            let waiter = scope.spawn(|| location.wait_stopped(Duration::from_secs(10)));
-            thread::park_timeout(Duration::from_millis(20));
-            drop(bound);
-            assert!(waiter.join().unwrap().unwrap(), "released: stopped");
-        });
-        // The waiter has let go of its own shared lock when it reports: a start can bind now.
-        let rebound = rebind(|| location.bind());
-        assert!(rebound.is_ok(), "{rebound:?}");
-        drop(rebound);
-        assert!(
-            location.wait_stopped(Duration::from_secs(10)).unwrap(),
-            "a free lock file: nothing runs"
-        );
-        assert_eq!(STOP_WAIT, Duration::from_secs(35));
     }
 
     #[test]
@@ -3038,10 +3533,11 @@ mod tests {
     fn exchange(stream: &mut UnixStream, line: &str) -> Value {
         writeln!(stream, "{line}").unwrap();
         stream.flush().unwrap();
-        let mut response = String::new();
-        BufReader::new(stream.try_clone().unwrap())
-            .read_line(&mut response)
-            .unwrap();
+        bound_reads(stream);
+        let response = bounded_line(
+            &mut BufReader::new(stream.try_clone().unwrap()),
+            "the answer to a request over an open connection",
+        );
         serde_json::from_str(&response).unwrap()
     }
 
@@ -3098,7 +3594,12 @@ mod tests {
                 .unwrap()
                 .contains("shutting down")
         );
-        let held: Value = serde_json::from_str(&held.join().unwrap().unwrap()).unwrap();
+        let held = finished(
+            held,
+            BOUND,
+            "the request held through the stop was answered",
+        );
+        let held: Value = serde_json::from_str(&held.unwrap()).unwrap();
         assert_eq!(
             held["id"], 2,
             "the request in progress was answered: {held}"
@@ -3169,9 +3670,9 @@ mod tests {
         writeln!(writer).unwrap();
         writeln!(writer, r#"{{"id":1,"method":"daemon.health"}}"#).unwrap();
         writer.flush().unwrap();
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let line = bounded_line(&mut reader, "the answer after an empty line");
         drop(writer);
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");
@@ -3621,35 +4122,41 @@ mod tests {
     /// Before, they were answered and never counted.
     #[test]
     fn refusals_a_connection_answers_itself_are_counted() {
-        let e = engine();
-        let exchange = |sent: &[u8]| -> Vec<Value> {
-            let (client, server) = UnixStream::pair().expect("socketpair");
-            let mut writer = client.try_clone().unwrap();
-            writer.write_all(sent).unwrap();
-            writer.shutdown(std::net::Shutdown::Write).unwrap();
-            thread::scope(|scope| {
-                let worker = scope.spawn(|| handle_connection(server, &e));
-                let lines = BufReader::new(client)
-                    .lines()
-                    .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
-                    .collect();
-                worker.join().unwrap().unwrap();
-                lines
-            })
-        };
-        let refused = exchange(b"\xff\n\xff\n\xff\n");
-        assert_eq!(refused.len(), 3);
-        assert!(refused.iter().all(|r| r["error"]["code"] == PARSE_ERROR));
-        let _ = process_line(r#"{"method":"daemon.shutdown"}"#, &e);
-        let late = exchange(b"{\"method\":\"daemon.health\"}\n");
-        assert_eq!(late[0]["error"]["code"], RESOURCE_EXHAUSTED);
-        let m = e.metrics().document(Duration::ZERO, "test");
-        assert_eq!(m["methods"]["(unknown)"]["requests"], 4);
-        assert_eq!(
-            m["methods"]["(unknown)"]["errors"],
-            serde_json::json!({"parse_error": 3, "resource_exhausted": 1})
+        within(
+            BOUND * 3,
+            "the end of each connection that answers its own refusals",
+            || {
+                let e = engine();
+                let exchange = |sent: &[u8]| -> Vec<Value> {
+                    let (client, server) = UnixStream::pair().expect("socketpair");
+                    let mut writer = client.try_clone().unwrap();
+                    writer.write_all(sent).unwrap();
+                    writer.shutdown(std::net::Shutdown::Write).unwrap();
+                    thread::scope(|scope| {
+                        let worker = scope.spawn(|| handle_connection(server, &e));
+                        let lines = BufReader::new(client)
+                            .lines()
+                            .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+                            .collect();
+                        worker.join().unwrap().unwrap();
+                        lines
+                    })
+                };
+                let refused = exchange(b"\xff\n\xff\n\xff\n");
+                assert_eq!(refused.len(), 3);
+                assert!(refused.iter().all(|r| r["error"]["code"] == PARSE_ERROR));
+                let _ = process_line(r#"{"method":"daemon.shutdown"}"#, &e);
+                let late = exchange(b"{\"method\":\"daemon.health\"}\n");
+                assert_eq!(late[0]["error"]["code"], RESOURCE_EXHAUSTED);
+                let m = e.metrics().document(Duration::ZERO, "test");
+                assert_eq!(m["methods"]["(unknown)"]["requests"], 4);
+                assert_eq!(
+                    m["methods"]["(unknown)"]["errors"],
+                    serde_json::json!({"parse_error": 3, "resource_exhausted": 1})
+                );
+                assert_eq!(m["methods"]["daemon.shutdown"]["requests"], 1);
+            },
         );
-        assert_eq!(m["methods"]["daemon.shutdown"]["requests"], 1);
     }
 
     #[test]
@@ -3764,9 +4271,9 @@ mod tests {
             let _ = writer.write_all(&request);
             let _ = writer.flush();
         });
+        bound_reads(&client);
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let line = bounded_line(&mut reader, "the answer to the raw request");
         joined(send).unwrap();
         drop(reader);
         assert!(joined(handle).is_ok(), "the thread did not finish");
@@ -3878,11 +4385,92 @@ mod tests {
         ));
     }
 
-    /// G-DAEMON-2: a daemon that takes 16 bytes of a request, answers and closes with the rest
-    /// unread resets the connection. The line fills the client's send buffer, so the newline's
-    /// write waits with nothing sent and breaks as a reset (Linux), not a broken pipe; the answer
-    /// already waiting is still read. Before, only a broken pipe was tolerated and the call failed
-    /// with `ConnectionReset`.
+    /// What one call `converse` made on the client's end of a real connection returned.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        /// Bytes accepted, summed over consecutive successful writes.
+        Wrote(usize),
+        Flushed,
+        /// Bytes read, summed over consecutive successful reads (0 alone is end of file).
+        Read(usize),
+        /// The call, its error kind and its errno.
+        Failed(&'static str, std::io::ErrorKind, Option<i32>),
+    }
+
+    /// The client's end of a real connection, recording each call `converse` makes on it, so a
+    /// failing round says which call failed and how (write, flush, read, arming a read deadline).
+    struct Recorded {
+        stream: UnixStream,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<Call>>>,
+    }
+
+    impl Recorded {
+        fn note<T>(
+            &self,
+            call: &'static str,
+            outcome: &std::io::Result<T>,
+            ok: impl Fn(&T) -> Call,
+        ) {
+            let mut calls = self.calls.borrow_mut();
+            let next = match outcome {
+                Ok(value) => ok(value),
+                Err(err) => Call::Failed(call, err.kind(), err.raw_os_error()),
+            };
+            match (calls.last_mut(), next) {
+                (Some(Call::Wrote(sum)), Call::Wrote(more)) => *sum += more,
+                (Some(Call::Read(sum)), Call::Read(more)) if *sum > 0 && more > 0 => *sum += more,
+                _ => calls.push(next),
+            }
+        }
+    }
+
+    impl std::io::Write for Recorded {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let wrote = self.stream.write(buf);
+            self.note("write", &wrote, |n| Call::Wrote(*n));
+            wrote
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let flushed = self.stream.flush();
+            self.note("flush", &flushed, |()| Call::Flushed);
+            flushed
+        }
+    }
+
+    impl std::io::Read for Recorded {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.stream.read(buf);
+            self.note("read", &read, |n| Call::Read(*n));
+            read
+        }
+    }
+
+    impl ReadDeadline for Recorded {
+        fn set_read_deadline(&self, timeout: Duration) -> std::io::Result<()> {
+            let armed = self.stream.set_read_deadline(timeout);
+            if armed.is_err() {
+                self.note("set_read_timeout", &armed, |()| Call::Flushed);
+            }
+            armed
+        }
+    }
+
+    /// G-DAEMON-2, and its macOS form (GitHub run 46416719514): a daemon that takes 16 bytes of a
+    /// request, answers and closes with the rest unread. The line fills the client's send buffer,
+    /// so the newline's write waits with nothing sent and breaks: as a reset on Linux, as a broken
+    /// pipe or "not connected" elsewhere; the answer already waiting is still read. Before, only
+    /// a broken pipe was tolerated (a reset failed the call), then a reset; on macOS one run in
+    /// several broke as "not connected" and failed the call with the answer waiting.
+    ///
+    /// Ten rounds, so that one run is a measurement. Each round records every call the client
+    /// made (`Call`) and whether the daemon's write of its answer succeeded. On every run, passing
+    /// or failing, one line goes to the test's stderr past libtest's capture, of the form
+    /// `S1-MEASURE broken-write: rounds 10 read 10 lost 0 other 0; write broke as
+    /// [ConnectionReset os 104 x10]`: the "not connected" break is timing-dependent on macOS, so
+    /// whether a run reached it, and kept the answer, is read from every CI job's log, passing
+    /// ones included, not only from a failure. A round is "lost" when the daemon wrote its answer
+    /// without error and the client still did not read it (the kernel dropped it: a stated limit,
+    /// not a client fault); "other" when the daemon itself failed. A failure prints every round.
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -3890,29 +4478,248 @@ mod tests {
     )]
     fn client_reads_the_answer_after_a_connection_reset() {
         use std::io::Read as _;
+        const ROUNDS: usize = 10;
         let answer = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"busy"}}"#;
         let (_parent, sock) = explicit_scratch("reset", 0o700);
         let listener = UnixListener::bind(&sock).expect("bind fake daemon");
+        let (done, daemon_said) = std::sync::mpsc::channel();
         let daemon = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            // Time for the client to fill its send buffer and wait on the newline's write.
-            thread::sleep(Duration::from_millis(200));
-            let mut first = [0_u8; 16];
-            stream
-                .read_exact(&mut first)
-                .expect("the request's first bytes");
-            let _ = writeln!(stream, "{answer}");
+            for _ in 0..ROUNDS {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // Time for the client to fill its send buffer and wait on the newline's write.
+                thread::sleep(Duration::from_millis(200));
+                let mut first = [0_u8; 16];
+                let took = stream.read_exact(&mut first).map_err(|e| e.kind());
+                let wrote = writeln!(stream, "{answer}").map_err(|e| e.kind());
+                drop(stream);
+                if done.send((took, wrote)).is_err() {
+                    return;
+                }
+            }
         });
         let (probe, _) = UnixStream::pair().expect("socketpair");
         let fill = rustix::net::sockopt::socket_send_buffer_size(&probe).expect("send buffer");
-        let got = request(&SocketLocation::at(sock), &"x".repeat(fill))
-            .expect("the answer waiting after the reset is read");
-        assert_eq!(got, answer);
-        joined(daemon).unwrap();
+        let line = "x".repeat(fill);
+        let mut rounds = Vec::new();
+        for _ in 0..ROUNDS {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            // As `request` does, through the same `converse`.
+            let got = SocketLocation::at(&sock).connect().and_then(|stream| {
+                settle_write_timeout(stream.set_write_timeout(Some(WRITE_TIMEOUT)))?;
+                converse(
+                    Recorded {
+                        stream,
+                        calls: std::rc::Rc::clone(&calls),
+                    },
+                    &line,
+                )
+            });
+            let daemon = daemon_said.recv_timeout(Duration::from_secs(10));
+            let outcome = match (&got, &daemon) {
+                (Ok(read), _) if read == answer => "read",
+                (Err(_), Ok((Ok(()), Ok(())))) => "lost",
+                _ => "other",
+            };
+            rounds.push((outcome, got, daemon, calls.take()));
+        }
+        let count = |what: &str| rounds.iter().filter(|round| round.0 == what).count();
+        let mut broke = std::collections::BTreeMap::new();
+        for (_, _, _, calls) in &rounds {
+            let first = calls.iter().find_map(|call| match call {
+                Call::Failed("write" | "flush", kind, errno) => Some(format!(
+                    "{kind:?} os {}",
+                    errno.map_or_else(|| "none".to_owned(), |n| n.to_string())
+                )),
+                _ => None,
+            });
+            *broke
+                .entry(first.unwrap_or_else(|| "did not break".to_owned()))
+                .or_insert(0) += 1;
+        }
+        let broke = broke
+            .iter()
+            .map(|(how, n)| format!("{how} x{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Past the capture on purpose, on every run: the measurement is read from every CI job's
+        // log, a passing run's included (see the doc above).
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "S1-MEASURE broken-write: rounds {ROUNDS} read {} lost {} other {}; write broke as [{broke}]\n",
+                count("read"),
+                count("lost"),
+                count("other")
+            )
+            .as_bytes(),
+        );
+        let detail = rounds
+            .iter()
+            .enumerate()
+            .map(|(i, (outcome, got, daemon, calls))| {
+                format!(
+                    "round {}: {outcome}; client {:?}; daemon (took 16 bytes, wrote its answer) {daemon:?}; client calls {calls:?}",
+                    i + 1,
+                    got.as_ref().map_err(|e| (e.kind(), e.raw_os_error(), e.to_string()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            count("read"),
+            ROUNDS,
+            "the answer waiting after a broken write was not read in every round:\n{detail}"
+        );
+        assert!(joined(daemon).is_ok(), "the fake daemon did not finish");
+    }
+
+    /// The client's view of a daemon that answered and closed early, without a socket: every
+    /// write fails as `write`, or succeeds when it is `None`; the reads hand out `answer` and then
+    /// end as `then` (end of file when `None`). `read` is set once anything is read.
+    struct Closed {
+        write: Option<std::io::ErrorKind>,
+        answer: std::io::Cursor<Vec<u8>>,
+        then: Option<std::io::ErrorKind>,
+        read: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write.map_or(Ok(buf.len()), |kind| {
+                Err(std::io::Error::new(kind, "the write broke"))
+            })
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Read for Closed {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read.set(true);
+            match self.answer.read(buf)? {
+                0 => self.then.map_or(Ok(0), |kind| {
+                    Err(std::io::Error::new(kind, "the read failed"))
+                }),
+                n => Ok(n),
+            }
+        }
+    }
+
+    impl ReadDeadline for Closed {
+        fn set_read_deadline(&self, _: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `converse` over a [`Closed`] stream: its answer and whether it read at all.
+    fn converse_closed(
+        write: Option<std::io::ErrorKind>,
+        answer: &str,
+        then: Option<std::io::ErrorKind>,
+    ) -> (Result<String, (std::io::ErrorKind, String)>, bool) {
+        let read = std::rc::Rc::new(std::cell::Cell::new(false));
+        let stream = Closed {
+            write,
+            answer: std::io::Cursor::new(answer.as_bytes().to_vec()),
+            then,
+            read: std::rc::Rc::clone(&read),
+        };
+        let got = converse(stream, r#"{"id":1,"method":"daemon.health"}"#)
+            .map_err(|err| (err.kind(), err.to_string()));
+        (got, read.get())
+    }
+
+    /// The rows of part A of lane S1 through the client's own exchange: a write broken as a
+    /// broken pipe, a reset or "not connected" reads the answer waiting. With none: the read ends
+    /// at end of file, or fails as "not connected" with nothing read -> the write's own error;
+    /// the read fails as a reset with nothing read -> the read's own error, as in 0.11.1.
+    #[test]
+    fn a_write_the_daemon_broke_reads_the_answer_waiting_or_reports_the_write() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+        let answer = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"busy"}}"#;
+        // Every row is run and every failing row named, so a plant shows all it breaks.
+        let mut failed = Vec::new();
+        for broke in [BrokenPipe, ConnectionReset, NotConnected] {
+            let (got, _) = converse_closed(Some(broke), &format!("{answer}\n"), None);
+            if got != Ok(answer.to_owned()) {
+                failed.push(format!(
+                    "a write broken as {broke:?} lost the answer waiting: {got:?}"
+                ));
+            }
+            for then in [None, Some(NotConnected)] {
+                let (got, read) = converse_closed(Some(broke), "", then);
+                if !read || got != Err((broke, "the write broke".to_owned())) {
+                    failed.push(format!(
+                        "a write broken as {broke:?}, then a read that ended as {then:?} with \
+                         nothing read, did not report the write's own error: {got:?} (read: {read})"
+                    ));
+                }
+            }
+            let (got, read) = converse_closed(Some(broke), "", Some(ConnectionReset));
+            if !read || got != Err((ConnectionReset, "the read failed".to_owned())) {
+                failed.push(format!(
+                    "a write broken as {broke:?}, then a read that failed as a reset with nothing \
+                     read, did not report the read's own error: {got:?} (read: {read})"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The edges of those rows: a write that fails otherwise is reported at once, unread; a read
+    /// that fails after a whole write, after part of an answer, or by its deadline reports its
+    /// own error, as before lane S1.
+    #[test]
+    fn other_failures_of_the_exchange_report_their_own_error() {
+        use std::io::ErrorKind::{
+            BrokenPipe, ConnectionReset, NotConnected, Other, PermissionDenied, TimedOut,
+            UnexpectedEof,
+        };
+        for kind in [PermissionDenied, TimedOut, Other] {
+            let (got, read) = converse_closed(Some(kind), "{}\n", None);
+            assert_eq!(
+                (got, read),
+                (Err((kind, "the write broke".to_owned())), false),
+                "a write that failed as {kind:?} was not reported at once"
+            );
+        }
+        for then in [ConnectionReset, NotConnected] {
+            let (got, _) = converse_closed(None, "", Some(then));
+            assert_eq!(
+                got,
+                Err((then, "the read failed".to_owned())),
+                "after a whole write, a read that failed as {then:?} was not reported as itself"
+            );
+            let (got, _) = converse_closed(Some(BrokenPipe), r#"{"jsonrpc""#, Some(then));
+            assert_eq!(
+                got,
+                Err((then, "the read failed".to_owned())),
+                "a read that failed as {then:?} after part of an answer was not reported as itself"
+            );
+        }
+        let (got, _) = converse_closed(Some(BrokenPipe), "", Some(TimedOut));
+        assert_eq!(
+            got.map_err(|(kind, _)| kind),
+            Err(TimedOut),
+            "a read that timed out after a broken write was not reported as a timeout"
+        );
+        let (got, _) = converse_closed(None, "", None);
+        assert_eq!(
+            got.map_err(|(kind, _)| kind),
+            Err(UnexpectedEof),
+            "a daemon that closed without an answer after a whole write was not end of file"
+        );
     }
 
     /// A socket a daemon still listens on is never removed; one nothing listens on is.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: waits, bounded, until nothing listens"
+    )]
     fn only_a_socket_nothing_listens_on_is_removed() {
         let (parent, _) = explicit_scratch("stale-live", 0o700);
         let sock = parent.join("d.sock");
@@ -3927,7 +4734,20 @@ mod tests {
         );
         // Legitimate nearby case: the daemon is gone and its socket file is left behind.
         drop(live);
-        remove_stale_socket(&sock).expect("a stale socket is removed");
+        // Until nothing listens: a process another test thread forked a moment before can hold a
+        // copy of the listener until it executes its program, and a connect then is accepted
+        // (red once beside two builds, lane GATE of 0.11.2's gate-1; 20 of 20 alone). Each look
+        // is a removal that is refused while something listens; five seconds is a guard.
+        let looked = std::time::Instant::now();
+        while let Err(err) = remove_stale_socket(&sock) {
+            assert!(
+                err.kind() == std::io::ErrorKind::AddrInUse
+                    && looked.elapsed() < Duration::from_secs(5),
+                "a stale socket is removed: {err:?} ({:?} after the listener was dropped)",
+                looked.elapsed()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(std::fs::symlink_metadata(&sock).is_err());
     }
 
@@ -4157,6 +4977,761 @@ mod tests {
         assert_eq!(
             written.err().map(|err| err.kind()),
             Some(std::io::ErrorKind::WriteZero)
+        );
+    }
+}
+
+/// Lane DS (2026-12-02): the daemon's memory bounds and control path, and the two stated limits
+/// of the account boundary (L8a).
+#[cfg(test)]
+mod ds_tests {
+    use super::*;
+    use crate::test_wait::{BOUND, joined, within};
+    use deep_diff_forge_testkit::Scratch;
+    use serde_json::Value;
+    use std::thread;
+    use std::time::Duration;
+
+    fn answer(line: &str) -> Value {
+        serde_json::from_str(line.trim_end()).expect("one JSON answer")
+    }
+
+    /// `{"id":ID,"method":"METHOD"…}` padded with spaces to `bytes`: its weight is its length.
+    fn padded(id: u32, method: &str, params: &str, bytes: usize) -> String {
+        let head = format!(r#"{{"id":{id},"method":"{method}"{params}}}"#);
+        format!("{head}{}", " ".repeat(bytes - head.len()))
+    }
+
+    /// A server on a private socket, with `engine`, and the socket's path.
+    fn server(
+        name: &str,
+        engine: Engine,
+    ) -> (Scratch, PathBuf, thread::JoinHandle<std::io::Result<()>>) {
+        let scratch = Scratch::new(name);
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod scratch");
+        let sock = scratch.join("d.sock");
+        let at = SocketLocation::at(sock.clone());
+        let handle = thread::spawn(move || run_server_with(&at, engine));
+        for _ in 0..500 {
+            if sock.exists() {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        (scratch, sock, handle)
+    }
+
+    /// One request on a connection of its own, answered within `bound` or the test fails.
+    fn asked(sock: &Path, line: &str, bound: Duration, what: &str) -> Value {
+        let (sock, line) = (sock.to_path_buf(), line.to_owned());
+        answer(&within(bound, what, move || {
+            request(&SocketLocation::at(sock), &line).expect("an answer")
+        }))
+    }
+
+    /// DS-2: a line whose parse the scan bounds over its limit is refused before it is parsed,
+    /// with `INVALID_REQUEST` and words that say why; one within its limit is weighed in the
+    /// in-flight budget by its parsed form when that is larger than its line, so
+    /// `peak_in_flight_bytes` counts what the request holds. Before, a 79 MiB line of zeros was
+    /// parsed (2.67 GB) and counted as 83 MB.
+    #[test]
+    fn a_dense_line_is_refused_unparsed_and_an_accepted_one_weighs_its_parsed_form() {
+        let e = Engine::new();
+        let zeros = |n: usize| {
+            format!(
+                r#"{{"id":1,"method":"daemon.health","params":[{}]}}"#,
+                vec!["0"; n].join(",")
+            )
+        };
+        let refused = answer(&process_line(&zeros(1_100_000), &e));
+        assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
+        assert_eq!(
+            refused["id"], 1,
+            "the request's own id (round 2): {refused}"
+        );
+        let words = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            words.starts_with("request's JSON would take up to")
+                && words.ends_with("send fewer values"),
+            "{words}"
+        );
+        // 30,000 zeros: a 60 KB line whose array buffer is 1 MiB (32,768 values of 32 bytes).
+        let line = zeros(30_000);
+        let accepted = answer(&process_line(&line, &e));
+        assert_eq!(accepted["result"]["status"], "ok", "{accepted}");
+        let metrics = answer(&process_line(r#"{"id":2,"method":"daemon.metrics"}"#, &e));
+        let peak = metrics["result"]["admission"]["peak_in_flight_bytes"]
+            .as_u64()
+            .unwrap();
+        let tree = crate::json_bound::scan(line.as_bytes()).tree;
+        assert!(tree > 1 << 20 && tree > line.len(), "{tree}");
+        assert_eq!(
+            peak,
+            u64::try_from(tree).unwrap(),
+            "the in-flight weight is the parsed form"
+        );
+    }
+
+    /// DS-A8 (lane DS, round 2): four requests pipelined on one connection, the second too dense
+    /// to parse: the answers come in order, each with its request's id (the dense one's
+    /// included), and the connection goes on serving. Before, the dense one was answered with a
+    /// null id.
+    #[test]
+    fn pipelined_requests_with_a_dense_one_are_answered_by_id_in_order() {
+        let (_scratch, sock, server) = server("ds-a8", Engine::new());
+        let stream = UnixStream::connect(&sock).expect("a data slot");
+        crate::test_wait::bound_reads(&stream);
+        let dense = format!(
+            r#"{{"id":2,"method":"daemon.health","params":[{}]}}"#,
+            vec!["0"; 1_100_000].join(",")
+        );
+        let lines = format!(
+            "{}\n{dense}\n{}\n{}\n",
+            r#"{"id":1,"method":"daemon.health"}"#,
+            r#"{"id":3,"method":"daemon.status"}"#,
+            r#"{"id":"s","method":"engine.methods"}"#
+        );
+        std::io::Write::write_all(&mut (&stream), lines.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let answers: Vec<Value> = (0..4)
+            .map(|_| answer(&crate::test_wait::line(&mut reader, "a pipelined answer")))
+            .collect();
+        let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
+        assert_eq!(
+            ids,
+            [
+                &Value::from(1),
+                &Value::from(2),
+                &Value::from(3),
+                &Value::from("s")
+            ]
+        );
+        assert_eq!(
+            answers[1]["error"]["code"], INVALID_REQUEST,
+            "{}",
+            answers[1]
+        );
+        drop((reader, stream));
+        let _ = asked(
+            &sock,
+            r#"{"id":4,"method":"daemon.shutdown"}"#,
+            BOUND,
+            "daemon.shutdown",
+        );
+        assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// DS-3: with the in-flight budget held (one request running, one waiting for its turn), the
+    /// four control requests are answered within 2 s, and a line over 4 KiB that names one is not a
+    /// control request. Before, `daemon.health` waited behind the waiting request (4.4 s measured,
+    /// out/base-control.txt) and could be refused busy after 30 s, `daemon.shutdown` too.
+    #[test]
+    fn control_requests_are_answered_while_the_in_flight_budget_is_held() {
+        let e = std::sync::Arc::new(Engine::new().with_admission_budget(1000));
+        let running = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || process_line(&padded(1, "test.hold_control", "", 900), &e))
+        };
+        for _ in 0..1000 {
+            if e.admission().running() == 1 {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let waiting = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || {
+                process_line(
+                    &padded(2, "diff.plan", r#","params":{"patch":""}"#, 900),
+                    &e,
+                )
+            })
+        };
+        for _ in 0..1000 {
+            if e.admission().waiting() == 1 {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let (held, queued) = (e.admission().running(), e.admission().waiting());
+        let mut answers = Vec::new();
+        for method in [
+            "daemon.health",
+            "daemon.status",
+            "daemon.metrics",
+            "daemon.shutdown",
+        ] {
+            let e = std::sync::Arc::clone(&e);
+            let line = format!(r#"{{"id":3,"method":"{method}"}}"#);
+            answers.push((
+                method,
+                within(Duration::from_secs(2), method, move || {
+                    answer(&process_line(&line, &e))
+                }),
+            ));
+        }
+        test_hooks::release("test.hold_control");
+        assert_eq!(
+            (held, queued),
+            (1, 1),
+            "the budget was not held as the test needs"
+        );
+        for (method, got) in answers {
+            assert!(
+                got["error"].is_null() && !got["result"].is_null(),
+                "{method}: {got}"
+            );
+        }
+        assert!(!is_control(
+            &crate::parse_request(r#"{"method":"daemon.health"}"#).unwrap(),
+            &padded(4, "daemon.health", "", 4097)
+        ));
+        assert!(is_control(
+            &crate::parse_request(r#"{"method":"daemon.health"}"#).unwrap(),
+            &padded(4, "daemon.health", "", 4096)
+        ));
+        let _ = joined(running).expect("the held request ended");
+        let waited = answer(&joined(waiting).expect("the waiting request ended"));
+        assert!(waited["error"]["code"] != RESOURCE_EXHAUSTED, "{waited}");
+    }
+
+    /// DS-3 over the socket: every data slot held (one connection's request running with the
+    /// in-flight budget held, one waiting for admission, six stalled after a request's first byte), then
+    /// `daemon.health` and `daemon.shutdown` on control slots are answered within 2 s, the control
+    /// path's own bound. Before, the control slot's request waited in admission behind the
+    /// waiting one (2.0 s measured with real requests; here until the hold's own 10 s).
+    #[test]
+    fn with_every_data_slot_held_by_a_stalled_client_health_and_shutdown_are_answered() {
+        let (_scratch, sock, server) = server("ds3", Engine::new().with_admission_budget(1000));
+        let mut held = Vec::new();
+        let send = |line: &str| {
+            let mut stream = UnixStream::connect(&sock).expect("a data slot");
+            std::io::Write::write_all(&mut stream, format!("{line}\n").as_bytes()).unwrap();
+            stream
+        };
+        held.push(send(&padded(1, "test.hold_control", "", 900)));
+        thread::park_timeout(Duration::from_millis(200));
+        held.push(send(&padded(
+            2,
+            "diff.plan",
+            r#","params":{"patch":""}"#,
+            900,
+        )));
+        // Six stalled clients: each sent the first byte of a request and nothing more.
+        for _ in 3..9 {
+            let mut stream = UnixStream::connect(&sock).expect("a data slot");
+            std::io::Write::write_all(&mut stream, b"{").unwrap();
+            held.push(stream);
+        }
+        thread::park_timeout(Duration::from_millis(200));
+        let health = asked(
+            &sock,
+            r#"{"id":20,"method":"daemon.health"}"#,
+            Duration::from_secs(2),
+            "daemon.health on a control slot",
+        );
+        let stop = asked(
+            &sock,
+            r#"{"id":21,"method":"daemon.shutdown"}"#,
+            Duration::from_secs(2),
+            "daemon.shutdown on a control slot",
+        );
+        test_hooks::release("test.hold_control");
+        assert_eq!(health["result"]["status"], "ok", "{health}");
+        assert_eq!(stop["result"]["stopping"], true, "{stop}");
+        drop(held);
+        assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// DS-V-H1 (lane DS, round 2): with every data and control slot held, N silent connections
+    /// beyond them, then a `daemon.shutdown`, also while further silent connections keep coming:
+    /// the stop is answered within 1 s for N = 12 and N = 64 alike (each overflow connection is
+    /// read by the overflow thread without blocking, none by the accept loop). Before, the accept
+    /// loop read each for its 250 ms: 3.07 s behind 12 (0.11.1 and the first round alike).
+    #[test]
+    fn a_stop_behind_silent_connections_beyond_every_slot_is_answered_within_a_second() {
+        for queued in [12, 64] {
+            let (_scratch, sock, server) = server(&format!("v-h1-{queued}"), Engine::new());
+            let connect = || UnixStream::connect(&sock).expect("a connection");
+            let held: Vec<UnixStream> = (0..MAX_CONNECTIONS + CONTROL_CONNECTIONS)
+                .map(|_| connect())
+                .collect();
+            let silent: Vec<UnixStream> = (0..queued).map(|_| connect()).collect();
+            let arriving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let arrivals = {
+                let (sock, arriving) = (sock.clone(), std::sync::Arc::clone(&arriving));
+                thread::spawn(move || {
+                    let mut more = Vec::new();
+                    while arriving.load(Ordering::Acquire) && more.len() < 400 {
+                        match UnixStream::connect(&sock) {
+                            Ok(stream) => more.push(stream),
+                            Err(_) => break,
+                        }
+                        thread::park_timeout(Duration::from_millis(5));
+                    }
+                    more.len()
+                })
+            };
+            thread::park_timeout(Duration::from_millis(50));
+            let started = crate::metrics::now();
+            let stop = asked(
+                &sock,
+                r#"{"id":9,"method":"daemon.shutdown"}"#,
+                BOUND,
+                "daemon.shutdown behind silent connections",
+            );
+            let took = started.elapsed();
+            arriving.store(false, Ordering::Release);
+            let arrived = joined(arrivals).expect("the arrivals ended");
+            assert_eq!(stop["result"]["stopping"], true, "{queued}: {stop}");
+            assert!(
+                took < Duration::from_secs(1),
+                "behind {queued} silent connections (and {arrived} arriving) the stop took {took:?}"
+            );
+            assert!(
+                arrived > 0,
+                "no connection arrived while the stop was pending"
+            );
+            drop((held, silent));
+            assert!(joined(server).is_ok(), "the daemon did not stop");
+        }
+    }
+
+    /// Stated limit L8a (lane DS, DS-6; KI-094): the account is the boundary, so a client of it
+    /// that keeps sending on every data connection holds every data slot for as long as it goes
+    /// on; a further data request is refused with code 8 and the control requests are answered.
+    /// It asserts today's behaviour: the sentence and this test change together.
+    #[test]
+    fn stated_limit_l8a_a_client_that_keeps_sending_holds_every_data_slot() {
+        let (_scratch, sock, server) = server("l8a-slots", Engine::new());
+        let mut holders = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let stream = UnixStream::connect(&sock).expect("a data slot");
+            crate::test_wait::bound_reads(&stream);
+            holders.push((BufReader::new(stream.try_clone().unwrap()), stream));
+        }
+        for _round in 0..2 {
+            for (reader, stream) in &mut holders {
+                std::io::Write::write_all(stream, b"{\"id\":1,\"method\":\"daemon.health\"}\n")
+                    .unwrap();
+                let line = crate::test_wait::line(reader, "a holder's answer");
+                assert_eq!(answer(&line)["result"]["status"], "ok", "{line}");
+            }
+            let work = asked(
+                &sock,
+                r#"{"id":2,"method":"diff.plan","params":{"patch":""}}"#,
+                BOUND,
+                "a ninth client's diff.plan",
+            );
+            assert_eq!(work["error"]["code"], RESOURCE_EXHAUSTED, "{work}");
+            assert!(
+                work["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("connection limit"),
+                "{work}"
+            );
+            for method in ["daemon.health", "daemon.status", "daemon.metrics"] {
+                let control = asked(
+                    &sock,
+                    &format!(r#"{{"id":3,"method":"{method}"}}"#),
+                    BOUND,
+                    method,
+                );
+                assert!(control["error"].is_null(), "{method}: {control}");
+            }
+        }
+        let stop = asked(
+            &sock,
+            r#"{"id":4,"method":"daemon.shutdown"}"#,
+            BOUND,
+            "daemon.shutdown",
+        );
+        assert_eq!(stop["result"]["stopping"], true, "{stop}");
+        drop(holders);
+        assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// Stated limit L8a (lane DS, DS-8; KI-095): sessions belong to the account, not to a
+    /// connection. A session opened on one connection is read on another by its id, and the 65th
+    /// open evicts the least recently used session whoever opened it; its id then answers code 1
+    /// "no such session". It asserts today's behaviour: the sentence and this test change together.
+    #[test]
+    fn stated_limit_l8a_sessions_are_the_accounts_not_a_connections() {
+        let (_scratch, sock, server) = server("l8a-sessions", Engine::new());
+        let open = r#"{"id":1,"method":"session.open","params":{"patch":"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"}}"#;
+        let first = asked(&sock, open, BOUND, "A's session.open");
+        let id = first["result"]["session"].as_str().unwrap().to_owned();
+        assert_eq!(id, "s1", "ids are s1, s2, … for the daemon's life");
+        let snapshot =
+            format!(r#"{{"id":2,"method":"session.snapshot","params":{{"session":"{id}"}}}}"#);
+        let read = asked(&sock, &snapshot, BOUND, "B's snapshot of A's session");
+        assert!(
+            read["error"].is_null() && read["result"].is_array(),
+            "{read}"
+        );
+        for _ in 0..crate::handler::MAX_SESSIONS {
+            let opened = asked(&sock, open, BOUND, "B's session.open");
+            assert!(opened["error"].is_null(), "{opened}");
+        }
+        let gone = asked(&sock, &snapshot, BOUND, "A's snapshot after B's 64 opens");
+        assert_eq!(
+            gone["error"]["code"],
+            crate::protocol::SESSION_NOT_FOUND,
+            "{gone}"
+        );
+        assert_eq!(gone["error"]["message"], "no such session: s1", "{gone}");
+        // Another client closes A's session by its id (round 2, DS-A6).
+        let second = asked(&sock, open, BOUND, "A's second session.open");
+        let second = second["result"]["session"].as_str().unwrap().to_owned();
+        let close =
+            format!(r#"{{"id":5,"method":"session.close","params":{{"session":"{second}"}}}}"#);
+        let closed = asked(&sock, &close, BOUND, "B's session.close of A's session");
+        assert_eq!(closed["result"]["closed"], true, "{closed}");
+        let read =
+            format!(r#"{{"id":6,"method":"session.snapshot","params":{{"session":"{second}"}}}}"#);
+        let after = asked(&sock, &read, BOUND, "A's snapshot after B closed it");
+        assert_eq!(
+            after["error"]["code"],
+            crate::protocol::SESSION_NOT_FOUND,
+            "{after}"
+        );
+        let _ = asked(
+            &sock,
+            r#"{"id":4,"method":"daemon.shutdown"}"#,
+            BOUND,
+            "daemon.shutdown",
+        );
+        assert!(joined(server).is_ok(), "the daemon did not stop");
+    }
+
+    /// Stated limit L8a (lane DS, round 2, DS-A6 and DS-CL-M3; KI-093): a disconnect does not
+    /// cancel work. A request whose work has started (it is running, held in a test hook) loses its
+    /// client, fully closed; released, its work finishes: the metrics count it, and its connection
+    /// then ends on the failed write. A client that only closes its writing side still gets its
+    /// answer. It asserts today's behaviour: the sentence and this test change together.
+    #[test]
+    fn stated_limit_l8a_a_disconnect_does_not_cancel_work() {
+        let e = std::sync::Arc::new(Engine::new());
+        let (client, server_end) = UnixStream::pair().expect("socketpair");
+        let connection = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || handle_connection(server_end, &e))
+        };
+        std::io::Write::write_all(
+            &mut (&client),
+            b"{\"id\":1,\"method\":\"test.hold_disconnect\"}\n",
+        )
+        .unwrap();
+        let mut started = false;
+        for _ in 0..1000 {
+            started = e.admission().running() == 1;
+            if started {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(client);
+        let before = answer(&process_line(r#"{"id":2,"method":"daemon.metrics"}"#, &e));
+        let counted_before =
+            before["result"]["methods"]["(unknown)"]["errors"]["method_not_found"].clone();
+        test_hooks::release("test.hold_disconnect");
+        let ended = joined(connection).expect("the connection's worker ended");
+        let metrics = answer(&process_line(r#"{"id":3,"method":"daemon.metrics"}"#, &e));
+        assert!(started, "the request never started");
+        assert!(
+            counted_before.is_null(),
+            "counted before its work ended: {counted_before}"
+        );
+        assert_eq!(
+            metrics["result"]["methods"]["(unknown)"]["errors"]["method_not_found"], 1,
+            "the work of a request whose client had gone did not finish: {metrics}"
+        );
+        assert!(
+            ended.is_err(),
+            "the answer's write to a closed client did not fail"
+        );
+        // A half-close: the client closes its writing side after sending, and reads its answer.
+        let (client, server_end) = UnixStream::pair().expect("socketpair");
+        crate::test_wait::bound_reads(&client);
+        let connection = {
+            let e = std::sync::Arc::clone(&e);
+            thread::spawn(move || handle_connection(server_end, &e))
+        };
+        std::io::Write::write_all(&mut (&client), b"{\"id\":4,\"method\":\"daemon.health\"}\n")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reader = BufReader::new(&client);
+        let health = answer(&crate::test_wait::line(
+            &mut reader,
+            "the half-closed client's answer",
+        ));
+        assert_eq!(health["result"]["status"], "ok", "{health}");
+        assert!(joined(connection).is_ok_and(|served| served.is_ok()));
+    }
+
+    /// DS-V-M1, DS-A1 (lane DS, round 2): `retained_bytes` is the parsed patch payload a session
+    /// holds, as `retained.rs` estimates it, not everything a session costs: a held session of an
+    /// empty patch reports 0 (its id, its table entry and the allocator's overhead are not counted).
+    #[test]
+    fn a_held_session_of_an_empty_patch_retains_zero_payload_bytes() {
+        let e = Engine::new();
+        let opened = answer(&process_line(
+            r#"{"id":1,"method":"session.open","params":{"patch":""}}"#,
+            &e,
+        ));
+        assert!(opened["result"]["session"].is_string(), "{opened}");
+        let health = answer(&process_line(r#"{"id":2,"method":"daemon.health"}"#, &e));
+        assert_eq!(health["result"]["sessions"], 1, "{health}");
+        assert_eq!(health["result"]["retained_bytes"], 0, "{health}");
+    }
+
+    /// DS-5: a new `--socket` parent is set to 0700 through a handle, never by path. Here the new
+    /// directory is replaced by a link to another directory between its creation and its securing:
+    /// the bind is refused and the link's target keeps its mode. Before, the chmod by path changed
+    /// the target to 0700 (the validation after it then refused the path).
+    #[test]
+    fn a_new_socket_parent_replaced_by_a_link_is_not_chmodded_through_it() {
+        let scratch = Scratch::new("ds5");
+        let target = scratch.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = scratch.join("new");
+        let moved = scratch.join("moved");
+        let link_to = target.clone();
+        test_hooks::set_after_create(Some(Box::new(move |made: &Path| {
+            std::fs::rename(made, &moved).expect("move the new directory away");
+            std::os::unix::fs::symlink(&link_to, made).expect("a link in its place");
+        })));
+        let bound = bind_explicit(&parent.join("d.sock"));
+        test_hooks::set_after_create(None);
+        assert!(bound.is_err(), "a socket was bound through the link");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "the link's target was chmodded through the link"
+        );
+        assert!(!target.join("d.sock").exists());
+        // Without the swap, the new parent is made 0700 and bound.
+        let fresh = scratch.join("fresh").join("deeper");
+        let listener = bind_explicit(&fresh.join("d.sock")).expect("bound");
+        let mode = std::fs::symlink_metadata(&fresh)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(listener);
+    }
+
+    const UMASK_CHILD_ENV: &str = "DDF_TEST_DS_UMASK_CHILD";
+
+    /// The child half of the umask test: set the umask it is given, bind at the socket path it
+    /// is given, and write what happened to the outcome file it is given ("MASK SOCKET OUTCOME").
+    #[test]
+    #[ignore = "run only as the child of a_new_socket_parent_under_each_umask"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the child reads its case from the parent"
+    )]
+    fn umask_child() {
+        let Some(spec) = std::env::var_os(UMASK_CHILD_ENV) else {
+            return;
+        };
+        let spec = spec.into_string().expect("a UTF-8 case");
+        let mut parts = spec.splitn(3, ' ');
+        let (mask, sock, outcome) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        // Opened before the umask is set, so the parent can read it whatever the mask.
+        let mut report = std::fs::File::create(outcome).unwrap();
+        let mask = rustix::fs::RawMode::try_from(u32::from_str_radix(mask, 8).unwrap()).unwrap();
+        rustix::process::umask(rustix::fs::Mode::from_bits_truncate(mask));
+        let said = match bind_explicit(Path::new(sock)) {
+            Ok(listener) => {
+                drop(listener);
+                "bound".to_owned()
+            }
+            Err(err) => format!("refused: {err}"),
+        };
+        std::io::Write::write_all(&mut report, said.as_bytes()).unwrap();
+    }
+
+    /// DS-A2 (lane DS, round 2): a new `--socket` parent under umask 0077 and 0277 is made 0700 and
+    /// bound; under 0477 (no owner read, so the new directory cannot be opened to be secured) the
+    /// bind is refused with the remedy and nothing it made is left, one level or two. The first
+    /// round left it at 0300 and exited 6 without the remedy; 0.11.1 chmodded it by path and served.
+    /// Run in child processes: the umask is the process's.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: spawns itself as a child that sets its own umask, and waits on a deadline"
+    )]
+    fn a_new_socket_parent_under_each_umask() {
+        let scratch = Scratch::new("ds-umask");
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (mask, nested, served) in [
+            ("077", false, true),
+            ("277", false, true),
+            ("477", false, false),
+            ("477", true, false),
+        ] {
+            let top = scratch.join(format!("m{mask}-{nested}"));
+            let parent = if nested {
+                top.join("deeper")
+            } else {
+                top.clone()
+            };
+            let sock = parent.join("d.sock");
+            let outcome = scratch.join(format!("outcome-{mask}-{nested}"));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::ds_tests::umask_child",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(
+                    UMASK_CHILD_ENV,
+                    format!("{mask} {} {}", sock.display(), outcome.display()),
+                )
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the child test");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::park_timeout(Duration::from_millis(10));
+            };
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "umask {mask}: the child failed: {status:?}"
+            );
+            let said = std::fs::read_to_string(&outcome).expect("the child's outcome");
+            if served {
+                assert_eq!(said, "bound", "umask {mask}");
+                let mode = std::fs::symlink_metadata(&parent)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "umask {mask}: the new parent's mode");
+            } else {
+                assert!(
+                    said.starts_with("refused: ")
+                        && said.contains("Create the socket's parent directory yourself, owner-only (mode 0700), or start the daemon with a umask that leaves the owner read, write and search"),
+                    "umask {mask}: {said}"
+                );
+                assert!(
+                    !top.exists(),
+                    "umask {mask}: {} was left behind",
+                    top.display()
+                );
+            }
+        }
+    }
+
+    const PANIC_CHILD_ENV: &str = "DDF_TEST_DS7_PANIC_CHILD";
+
+    /// The child half of the DS-7 test: a server with `--log-format json` that answers one
+    /// request that panics, then stops.
+    #[test]
+    #[ignore = "run only as the child of with_json_logs_a_panic_is_one_json_line"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the child reads its socket path from the parent"
+    )]
+    fn json_log_panic_child() {
+        let Some(sock) = std::env::var_os(PANIC_CHILD_ENV) else {
+            return;
+        };
+        let sock = PathBuf::from(sock);
+        let engine = Engine::new().with_log_format(crate::log::LogFormat::Json);
+        let at = SocketLocation::at(sock.clone());
+        let server = thread::spawn(move || run_server_with(&at, engine));
+        for _ in 0..500 {
+            if sock.exists() {
+                break;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let at = SocketLocation::at(sock);
+        let panicked = answer(&request(&at, r#"{"id":1,"method":"test.panic_unlocked"}"#).unwrap());
+        assert_eq!(panicked["error"]["code"], INTERNAL_ERROR, "{panicked}");
+        let _ = request(&at, r#"{"id":2,"method":"daemon.shutdown"}"#);
+        assert!(joined(server).is_ok());
+    }
+
+    /// DS-7: with `--log-format json`, a request's panic is logged as one JSON line (event
+    /// `panic`) and Rust's text panic message is not written. Before, the JSON log carried Rust's
+    /// `thread '…' panicked at …` text. Run in a child process: the panic hook is the process's.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: spawns itself as the child server and waits on a deadline"
+    )]
+    fn with_json_logs_a_panic_is_one_json_line() {
+        let scratch = Scratch::new("ds7");
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let log = scratch.join("stderr");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "serve::ds_tests::json_log_panic_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PANIC_CHILD_ENV, scratch.join("d.sock"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("spawn the child test");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            thread::park_timeout(Duration::from_millis(10));
+        };
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "the child failed: {status:?}\n{text}"
+        );
+        let panics: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["event"] == "panic")
+            .collect();
+        assert_eq!(panics.len(), 1, "one JSON panic line:\n{text}");
+        let message = panics[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("test-only panic holding nothing") && message.contains("panicked at"),
+            "{message}"
+        );
+        assert!(
+            !text.lines().any(|line| line.starts_with("thread '")),
+            "Rust's text panic message was written:\n{text}"
         );
     }
 }

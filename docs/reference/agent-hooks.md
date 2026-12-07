@@ -26,6 +26,46 @@ deep-diff-forge agent setup --client claude --hooks   # the MCP registration, th
 deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the same, with older rankers offered (0.11.0; also --judge PATH, --policy NAME)
 ```
 
+<a id="first-run"></a>
+
+**First run: a judged stop, step by step.** Without a judge every stop is **UNJUDGED**, said
+plainly, and never a pass; `agent doctor --gate` then names the judge it did not find (`judge`) and
+the policy file `HEAD` does not have (`policy`). The judge is
+[forge-warden](https://gitlab.com/lukeomahoney/forge-warden), a separate program this release does
+not ship, built from source (forge-warden publishes no binary). The steps below are those of a build
+of forge-warden's `main` that writes `require_verified` and takes bound mode (no forge-warden
+release does yet). With a build of the released 0.2.1 the same steps give a v0 starter policy that
+requires no verified claims: `agent doctor --gate` exits 0 and stops are judged without bound mode
+(measured on 2026-12-07: a commit passed, a credential blocked). The steps were walked for 0.11.2 on
+2026-12-07 on a machine whose owner had enrolled its Git, in a new repository with a private home,
+the 0.11.2 binary and forge-warden 0.2.2, a build of its repository's `main` (installing
+forge-warden was not part of the walk):
+
+0. forge-warden judges only with a Git the machine's owner has enrolled: a root-owned
+   `/etc/forge-warden/git-allowlist.toml` listing that Git's SHA-256 (forge-warden's
+   `docs/GIT_RUNTIME.md`, the owner's step, with sudo). Without it `agent doctor --gate` fails
+   `chain` ("Git admission: no Git allowlist enrolled") and every stop is UNJUDGED.
+1. `forge-warden init > warden.toml` writes a starter policy. It requires verified claims, so only
+   a commit can pass.
+2. The policy admits this binary as its ranker by its SHA-256, in a `[producer]` table:
+   `printf '\n[producer]\nsha256 = ["%s"]\n' "$(sha256sum "$(command -v deep-diff-forge)" | cut -d' ' -f1)" >> warden.toml`,
+   then `forge-warden lint warden.toml`. Without the table the judge refuses every ranking ("the
+   policy has no [producer] sha256 allowlist"), and `agent doctor --gate` fails `chain` and the two
+   links after it. The policy must admit the executable that `agent setup` names in the hook
+   commands (step 3): if you run a copy that is not the first `deep-diff-forge` on `PATH`, hash
+   that copy instead, or the judge refuses its rankings.
+3. `deep-diff-forge agent setup --client claude --hooks` (it names the judge it found by its
+   absolute path), and merge the printed `hooks` block into `.claude/settings.json`.
+4. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
+   session's base commit, and the starter policy holds an uncommitted change of the client's
+   settings for a person.
+5. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
+   ready, `claims_verified` ("under this policy only a commit can pass"); a session's start says
+   "One link is weak: claims_verified" and its stops are judged.
+
+In a session after that, a commit with one parent passed at the next stop (silent, a `pass` in
+the ledger), and an uncommitted file holding a credential was a fail that blocked the stop.
+
 | Event | Command | What the agent gets |
 | --- | --- | --- |
 | `SessionStart` | `agent hook session-start` | What the hooks do, the commit the session's changes are measured from, and whether a stop can be judged here: the chain is checked the way `agent doctor --gate` checks it, and a link that is missing is named instead of a promise. |
@@ -203,8 +243,9 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   applied acceptances changed meanwhile, every `pass` of that stop is recorded `unjudged`
   (`chain.policy_missing`), the session does not keep the commit as passed, and the stop says so;
   the lock is held through the ledger's append. The lock order is the session's lock, then the
-  project lock, then the ledger's own; `agent policy-accept` takes the project lock alone, and every
-  wait is bounded. **What this is not:** the policy record is a local convention, not
+  project lock, then the ledger's own; the state directory's write turn, held for a write of a
+  session's state alone, is taken last and waits for no other; `agent policy-accept` takes the
+  project lock alone, and every wait is bounded. **What this is not:** the policy record is a local convention, not
   authentication. Any process running as this user can run `agent policy-accept` or write the
   file. An acceptance record that a process of this user writes by hand, and that applies, takes
   effect as one the command appended: the policy record is a local convention, not authentication.
@@ -384,7 +425,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   verdict, and the reason names it.
 - **Under a policy that requires verified claims, only a commit can pass** (0.11.0, S3.25.b).
   forge-warden holds a change whose claims it cannot verify (`[claims] require_verified`; its
-  `init` writes that from 0.3.0), with the note `claims_unverified`. A commit with one parent is
+  `init` writes that from its unreleased 0.3.0 line (builds of forge-warden's `main` from 6387a3d, which report 0.2.1 or 0.2.2; the released 0.2.1 does not: tell them apart by `forge-warden init | grep require_verified` and `forge-warden check --help | grep -- --repo`)), with the note `claims_unverified`. A commit with one parent is
   judged in bound mode: the judge is started with `--repo <the repository's Git common
   directory> --base <the parent> --head <the commit>` beside the hook's patch, makes `git diff
   merge-base..head` itself from a verified copy of the repository's objects, refuses a patch
@@ -394,7 +435,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   name) and a commit in a repository bound mode does not admit as it is (a shallow clone, object
   alternates, a path with `:` or a control character) can at best hold, so commit first. Which
   judge takes bound mode is read once a stop from the judge's own usage: `check --help` that
-  names `--repo` (forge-warden from its 0.3.0 line; the released 0.2.1 does not, and is started
+  names `--repo` (forge-warden from its unreleased 0.3.0 line (builds of forge-warden's `main` from 6387a3d, which report 0.2.1 or 0.2.2; the released 0.2.1 does not: tell them apart by `forge-warden init | grep require_verified` and `forge-warden check --help | grep -- --repo`); the released 0.2.1 is started
   as before; it also refuses a `forge-warden.policy.v1` policy, so under `require_verified` its
   stops are UNJUDGED as they were). A judge that refuses bound mode for a commit (exit 3: a
   repository it does not admit; exit 4: a patch that is not its diff, or a ranker it does not
@@ -415,9 +456,41 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   core.quotePath=true -c core.hooksPath=/dev/null -c core.fsmonitor=false diff --no-ext-diff
   --no-textconv …`", the hook's own options for its patch. ADR 0010: "Clear the child
   environment. … never inherit GIT_CONFIG_COUNT/PARAMETERS, GIT_DIR/WORK_TREE/INDEX_FILE,
-  object alternates". The hook passes the three arguments and nothing of its environment that
-  widens them. Measured on thirteen commit shapes (a text change, a rename, a mode change, a
-  deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
+  object alternates". The hook passes the three arguments. Since 0.11.2 the judge is started
+  without these variables of the hook's environment, by name: every variable Git 2.56.1 itself
+  clears before it starts a Git process in another repository (its `local_repo_env[]`:
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CONFIG`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`,
+  `GIT_OBJECT_DIRECTORY`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_IMPLICIT_WORK_TREE`, `GIT_GRAFT_FILE`,
+  `GIT_INDEX_FILE`, `GIT_NO_REPLACE_OBJECTS`, `GIT_REPLACE_REF_BASE`, `GIT_PREFIX`,
+  `GIT_SHALLOW_FILE`, `GIT_COMMON_DIR`); every name beginning with either prefix `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_`;
+  `GIT_TEMPLATE_DIR`; and the variables this product removes from its own Git calls
+  (`GIT_NAMESPACE`, `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS`, `GIT_LITERAL_PATHSPECS`,
+  `GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE`, `GIT_REFERENCE_BACKEND`, `GIT_QUARANTINE_PATH` beside
+  the ones named).
+  Every other variable is left in the judge command's environment if that command is reached;
+  `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. The hook's own Git calls start
+  from a cleared environment (since lane HOOKS-ENV, register KI-365) and get, as inherited, only `PATH`,
+  `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+  `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_CEILING_DIRECTORIES` (replaced on the calls made for a found
+  project, as below), `TMPDIR`, `GIT_EXEC_PATH`, every name beginning `LD_` or `DYLD_`, and the caller's
+  `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` when that set is well
+  formed; then what the product sets, `LC_ALL=C` on every call among it. A set that is not well formed is refused: the hook starts no Git and
+  says which variable and what is wrong. An absent or empty count means zero pairs. Otherwise use
+  unsigned ASCII decimal digits that fit the platform count, with no sign or whitespace. Leading
+  zeroes in the count are accepted. Use canonical indices in the variable names, starting at 0, and
+  set exactly one key and value at every index below the count. A caller using `+1` on 0.11.2 must
+  write `1`. A refusal may report the numeric count and environment variable names. It does not
+  echo the contents of a configuration key or its value. Measured with `agent check` on an ordinary repository
+  (`each_measured_form_alone_leaves_the_judge_its_patch`,
+  `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
+  `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed
+  `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`, or
+  every `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep, set at once, the judge received the patch it
+  receives without them, and `GIT_TRACE` and `GIT_TRACE2_EVENT` wrote no trace (a `trace2.eventTarget` in the user's own Git configuration still writes one); in 0.11.2 the first
+  three stopped the hook before its judge and the trace variables made its Git write its arguments and
+  the paths of its scratch repositories into the file they named. An operator who runs the hooks from an
+  environment an agent can set trusts the kept names as `PATH` is trusted. Measured on thirteen
+  commit shapes (a text change, a rename, a mode change, a deletion, a new empty file, a binary file, a file an attribute hides, a submodule pointer, a
   path with a space, a path that is not UTF-8, a symlink, CRLF, a 3.6 MiB file): the hook's
   patch is byte-equal to forge-warden's `scripts/make_patch.sh` for each, and forge-warden at
   `005a1959` and `db4c580e` accepts each in bound mode. Measured cost (forge-warden `005a1959`,
@@ -453,7 +526,10 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   the same evidence as `--git-working-tree`; only the Git selection raises
   `diff_suppressed`. A file that the repository's index lists
   is staged whatever an ignore rule says: one added with `git add -f` is in the next commit,
-  so it is in the patch. Staging reads no configuration: not the repository's, not the
+  so it is in the patch. (Stated: the filters of the repository's configuration are listed
+  once and switched off for what is read from the repository; a process left running that
+  rewrites that configuration during a stop can have its filter run by the stop's Git.)
+  Staging reads no configuration: not the repository's, not the
   user's, not the system's, and no attributes file of the user, so no filter any of them
   defines runs; the diff reads no attributes at all. One thing of the user's is carried over
   by hand, the ignore file (`core.excludesFile` in the user's configuration). For a state
@@ -463,8 +539,63 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `.gitattributes` file in the working tree does convert content, and is itself in the
   patch. Where configuration would make a commit differ (`core.autocrlf`,
   `core.fileMode=false`, a filter), the judged tree is the working tree's bytes and modes.
-  Making the patch writes nothing in the repository: the index and the objects are in a
-  scratch directory under the Git directory, removed afterwards. A working tree with paths
+  So a filter driver's files can be judged as changed (stated; changed by PRD5 in 0.12.0). For
+  the working-tree patch, the hook compares the base tree with the tree produced by scratch
+  staging. A tracked file can appear even when ordinary Git reports it unchanged. Its entry
+  appears as changed if scratch staging produces a different blob or mode. Scratch staging still
+  applies built-in conversions selected by the working tree's `.gitattributes`. In a repository
+  whose `.gitattributes` names a clean/smudge filter driver (Git LFS, git-crypt), an untouched
+  file of that driver can so appear in the patch a stop and `agent check` give the judge, as a
+  change from its committed blob (the cleaned form: an LFS pointer, a ciphertext) to its
+  working-tree content (the smudged form), while plain `git status` and `git diff` report only
+  the change that was made, whether the driver is defined in the repository's configuration or
+  the user's (staging reads neither). Examples in the measured configurations: under a rot13
+  driver, beside a one-line change, an untouched file of letters appeared and a file of digits
+  did not; with Git LFS 3.8.1 on a clone of a local bare repository, beside a one-line change,
+  one untouched LFS text file of 729 KB made a patch of 749 KB. The judge then judges a change
+  the user did not make. git-crypt was not measured. Where the patch
+  would pass the 64 MiB the hooks make a patch to, no patch of the change is given to the judge:
+  the stop is UNJUDGED and says "the change could not be read from Git: Git output exceeds the
+  67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file). The
+  patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
+  `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before
+  0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. ("One deadline for each
+  hook", below.)
+  Making the patch stages nothing in the repository: the index and the objects are in a
+  scratch directory in the user's state directory (its cleanup as above), which must lie
+  outside every working tree the hook judges (the project's, and for a stop the tree of the
+  repository its directory is in), the Git directory and the common directory: where the state
+  directory lies inside one (a home directory that is the working
+  tree), nothing is made in the repository instead. A stop or check that reaches scratch
+  allocation reports the scratch path and the remedy below. A stop refused earlier by session
+  state reports the state path instead. For example: "the hooks' scratch directory … lies inside
+  the project's working tree …. Set XDG_STATE_HOME to a writable absolute directory outside the
+  named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it." An earlier session-state refusal keeps its own message. Advice warns once
+  when its own operation encounters the relevant failure. For stop automation, an UNJUDGED
+  refusal has `systemMessage` alone; the normal first policy failure has `decision:"block"` and
+  `reason`. Both exit 0. A process of the same user can still
+  write the scratch directory, and the scratch repository borrows the repository's object
+  store through its alternates file. Since lane HOOKS-ENV (register KI-366) the scratch directory
+  and its parent `deep-diff-forge/` are each opened once, no link followed at either name, and
+  checked from that handle: owned by the user, and writable by neither its group nor others (the
+  parent where the hook did not just make it), the parent before the scratch directory is made, and
+  the scratch directory made through the parent's handle. The hooks request 0700 when creating
+  missing directories. An ordinary shared-group umask such as 002 therefore creates a private 0700
+  parent. A umask that removes owner permissions can leave the directory unusable. The scratch
+  directory's `.gitignore`, the clearing
+  of stale entries and the making of the hook's own directory are done through the scratch
+  directory's handle, and where its name no longer names that directory once the hook's own is
+  made, the hook removes what it made and refuses ("… was replaced while it was being made
+  ready"). A `.gitignore` that cannot be made there is said: the hook refuses ("… could not be
+  given its .gitignore"); its words name the scratch directory. The hook's own directory is then
+  used by its path (Git is given paths): a later replacement by a process of the same user, or of
+  an account that can write a directory above `deep-diff-forge/`, is not looked for. Stated: the listing of
+  intent-to-add entries (`git diff --name-only`, the index against the working tree), run by
+  the session-start hook, a stop, `agent check` with a judge and `agent doctor --gate`, can have
+  Git refresh the timestamp cache in the
+  repository's index when a tracked file's time changed and its content did not, as a plain
+  `git diff` does (no content, nothing staged; it takes `index.lock` for that moment, so a Git
+  command of the user's at the same instant can fail on the lock). A working tree with paths
   marked skip-worktree (a sparse checkout) is not judged: its absent files would read as
   deletions, so a stop is UNJUDGED with that reason and advice says so once; from 0.11.0 the
   marks first hold one stop (see "Causes that hold a stop once" below).
@@ -627,13 +758,17 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   not instructions), and a fail with no failing rule says that it is for a person to settle:
   it is not repaired by editing the change. It still holds the stop once.
 - **No line of the change is repeated to the agent.** A message holds labels, line numbers
-  and remedy text; a path is quoted, escaped and cut at 120 characters, and the message says
-  that paths are data, not instructions. Where a message bounds a reason (300 characters, 150
+  and remedy text; a path is quoted, escaped so that it cannot close its quotes (the form is
+  stated once, in `SECURITY.md`, "The change is attacker-controlled"), and cut when its escaped
+  form is longer than 120 characters (60, the cut mark, 60: up to 123 characters with its
+  quotes). The session-start message and the advice after a tool call say that paths are data,
+  not instructions; a notice that no advice was given does not, and a stop's message says it
+  only where it shows rule text. Where a message bounds a reason (300 characters, 150
   on the line that counts the commits with no verdict) or a note's name on the line that
   counts (180), the paths the hook quoted in it give way first, each cut in its middle with
   its first and last characters kept, so that the words that say what happened and what to
   do stay whole (since 0.11.1: under a long path the cut took the words at the end). Only the
-  hook's own paths give way: a judge's or Git's words, with any path or quote in them, are
+  hook's own paths give way: a judge's words, with any path or quote in them, are
   words, and a text whose words do not fit is cut at its end, with "…". So is a judge's own
   message past 300 characters. Not under this rule: a unit's name with the judge's words
   (240 characters), which is cut at its end; and reasons whose own words pass their bound
@@ -645,8 +780,11 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   handed a list of what the tool will not catch. The agent is not pointed at `explain
   signal`, which is for people and lists those substitutes. Every command a hook names to
   the agent (`agent doctor --gate`, `agent setup --client claude --hooks`) is this binary by
-  its own absolute path, quoted for the shell: a bare `deep-diff-forge` runs whatever `PATH`
-  finds when it is typed.
+  its own absolute path, quoted for the shell, in a code span when every character of the path
+  is an ASCII letter or digit, `/`, `.`, `_`, `-`, `+`, `@` or a space: a bare `deep-diff-forge`
+  runs whatever `PATH` finds when it is typed. A path with any other character (a backtick
+  would close the span) is named beside the command instead, quoted as every path is:
+  `` `deep-diff-forge agent doctor --gate` (the binary at "…") `` (since lane ESC of 0.11.2).
 - **UNJUDGED says why, in the judge's words.** For example, on a machine where forge-warden
   has no Git allowlist enrolled: "the judge could not read its inputs or its environment
   (exit 3): io: Git admission: no Git allowlist enrolled".
@@ -694,17 +832,24 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   `hook_timeout`, `start_hook_registered`, `advice_hook_registered` and, from 0.11.1,
   `policy_accepted` (the accepted policy and what supplied it, the bound policy name, and every
   acceptance record that does not apply or line passed over, with why; ready where an accepted
-  policy exists and nothing of the record was ignored, or where the project has no record yet),
+  policy exists and nothing of the record was ignored, or where the project has no record yet,
+  and only where what stands at the project lock's name `deep-diff-forge/project.lock` does not
+  keep a stop from it: a directory, a FIFO or a link there, a regular file a stop cannot open
+  read and write, or a file system without file locks, is not ready, "every stop here that the
+  policy would pass is UNJUDGED: …"; nothing there is ready, and whether a stop could make the
+  file is not tested),
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
   `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time
   it has and says "stops will be judged" only when every one of them is ready, or when the
   only ones that are not are `policy_protects_itself` and `claims_verified`, which it then
   names as weak.
-- **`agent check` judges, on demand, the units a stop judges, with a stop's judge and
-  policy** (0.11.0). `deep-diff-forge agent check [--session ID | --base REV] [--range A..B]
-  [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` judges, in the stop's order
-  and each by the patch a stop makes for it: the uncommitted change of the working tree around
+- **`agent check` judges, on demand, the working-tree, staged and selected commit units the
+  check reconstructs, with the selected judge and base policy** (0.11.0; which judge and which
+  base, with a session, by default and by an option, as below).
+  `deep-diff-forge agent check [--session ID | --base REV] [--range A..B]
+  [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` judges, in a stop's order:
+  the uncommitted change of the working tree around
   the current directory against the commit its `HEAD` names; the staged change, when it is
   another change than the tree's; then each commit by its own patch, from its first parent, in
   bound mode where a stop's is (above):
@@ -741,37 +886,60 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   exits other than 0 or prints no rank document leaves `advice_only` null and says why in
   `advice_unread`: what is advice only is then not known, which is never an empty list.
   **What it says about a stop.** `stop.same_inputs` is `true` only with a session whose base
-  was read, a registered `Stop` hook that runs this binary by its own path and names a judge,
-  and no option that replaces its judge, policy or ranker directory. `stop.whole_answer` is
-  `true` only when, besides, every unit a stop of the session answers for was judged: the
-  session's commits could be told (its list of the commits there when it began was read), no
-  session commit was left out by `--range`, and the project has no linked working tree (a
-  stop from inside one also judges that tree). Only then does the answer end with "Equal to
-  the stop in its units and inputs: every unit a stop of this session answers for (the
-  uncommitted change, the staged change where it is another, and each commit of the session
-  by its own patch) was judged here with the stop's patch, the policy at the base the session
-  recorded, and the judge and rankers of the registered Stop hook. What the stop then decides
-  can still differ: the lines "The stop may differ" say where." Otherwise it ends with "This
-  is not the stop's whole answer: not every unit a stop of this session answers for was judged
-  here with the stop's inputs (the lines "Not as the stop" say what differs).", each
-  difference is in `stop.differences` and said as "Not as the stop: …", and with the same
-  inputs the text form says "Judged with what a stop of this session judges these units with:
-  …". Equal units and inputs are not an equal decision, and `stop.may_differ` lists, where
-  they apply: a failure blocks a stop once (what has blocked stands and does not block again;
-  the session's memory of it is not read); a commit an earlier stop answered is reported from
-  that answer and not asked again; and a stop's time (45 seconds in all, 30 for one run of
-  the judge, time kept back for what it asks after, its own order). Neither a stop nor a check
-  sees what Git does not list (the six ways in the limits below), and a judge whose verdict
-  changes between two runs on the same inputs can answer otherwise at the stop.
+  was read, a registered `Stop` hook that runs this binary (by its own path, or by an absolute
+  path that resolves to it; a program named by a bare word is compared as written with this
+  binary's resolved path, so it is never this binary) and names a
+  judge, and no option that replaces its judge, policy or ranker directory. `stop.whole_answer`
+  is `true` only when, besides, the check found none of the differences it tracks between itself
+  and a stop of the session: the session's commits could be told (its list of the commits there
+  when it began was read); no session commit was left out by `--range`; a stop judges no commit
+  by the project's frontier that the check does not; the project's accepted policy is the
+  policy at the session's base and can be read (from 0.11.1); and, from 0.11.2: no recognised
+  fault keeps a stop from the project lock (its name a directory, a link, a FIFO, or a file a
+  stop cannot open or lock) and no other process holds it when the check looks (a stop waits 3
+  seconds for it, then leaves what passes UNJUDGED; whether a stop could create a lock that is
+  not there is not tested); a stop can use the session's state (the state directory is the
+  user's own and the hooks' key is a usable key; otherwise a stop judges as a stateless stop
+  does); no commit that passes here has an answer an earlier stop of the session recorded that
+  is not a pass (a hold, a fail or a final UNJUDGED, reported as it was, or no verdict yet,
+  asked about again only in its turn); no commit judged here is at the edge of a shallow clone
+  (a stop gives it no verdict; a true root commit is no such commit); and the project has no
+  linked working tree (a stop from inside one also judges that tree). Then the answer ends with
+  "The check found no tracked difference between its units and inputs and those of a stop of
+  this session. The next stop can still decide differently." Otherwise it ends with "The check
+  could not establish that its units and inputs match a stop of this session. See the listed
+  differences.", each difference is in `stop.differences` and said as "Not as the stop: …", and
+  with the same inputs the text form says "Judged with what a stop of this session judges these
+  units with: …". The unit outcomes stand beside either sentence. No tracked difference is not
+  an equal decision, and `stop.may_differ` lists, where they apply: a failure blocks a stop once
+  (what has blocked stands and does not block again; the session's memory of it is not read); a
+  working-tree cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot
+  read, a hold whose only cause is a label the judge does not know), which the check answers
+  UNJUDGED or HOLD, can block the first stop of a turn that encounters it; if it first appears
+  on a stop already following a block, it waits for a fresh turn; a later turn's first stop
+  blocks again only when the cause's state has changed, at most three stops of the session, and
+  otherwise it is UNJUDGED, or HOLD for the label; a commit held only for such a label blocks the
+  stop that first judges it, and each further such commit can block a later stop (from 0.11.2);
+  a commit an earlier stop answered with a final answer is reported from that answer and not
+  asked again, and one with no verdict yet is asked about again in its turn and can be UNJUDGED
+  at that stop; and a stop's time (45 seconds in all, 30 for one run of the judge, time kept back
+  for what it asks after, its own order). Neither a stop nor a check sees what Git does not list
+  (the six ways in the limits below), and a judge whose verdict changes between two runs on the
+  same inputs can answer otherwise at the stop.
   **What a check writes.** With no judge it stages nothing and writes nothing (the answer is
   UNJUDGED with the reason). With a judge it writes one scratch directory,
-  `.git/deep-diff-forge/tmp-r<16 hex digits>` under the repository's Git common directory,
-  holding the scratch indexes and objects of what it stages, the lists of commits Git is
-  given, the policy and the patches it gives the judge, and removes it before it exits; it
-  makes `.git/deep-diff-forge/` when that is missing and removes it again when it made it and
-  it is empty. Making its directory, it removes what killed hooks left there, as every hook
-  does. It changes neither the index nor the working tree (`git status` and the index file are
-  as they were), nor anything in the state directory. A check with `--session` that ran a judge
+  `tmp-r<16 hex digits>` in the hooks' scratch directory (`deep-diff-forge/scratch` in the
+  user's state directory, made when it is missing; under the repository's Git common directory
+  before 0.11.2), holding the scratch indexes and objects of what it stages, the lists of
+  commits Git is given, the policy and the patches it gives the judge. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. Where
+  that directory would lie inside the project (above), the check judges nothing and refuses:
+  "error: the check judged nothing: …" on stderr, exit 3, nothing on stdout (0.11.1 judged
+  there). A check that reaches scratch allocation exits 3 on allocation refusal, including with
+  these flags. If the session or base cannot be resolved first, it emits an UNJUDGED document;
+  with no units the exit is 0 normally or 7 with --require-pass. It
+  stages nothing and changes neither the working tree nor anything in the sessions' state
+  (`deep-diff-forge/hooks`); where it makes a judge's patch, Git can refresh cached stat data in the index (the
+  listing of intent-to-add entries, as at a stop). A check with `--session` that ran a judge
   also appends one record to the project's ledger (below), in one bounded append: the
   session's key, how many units it judged and how many of them did not pass, and nothing else
   (no line, no path, none of the judge's words); `--json` says in `ledger` whether it was
@@ -783,10 +951,24 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   counted. Exit 0 with the document, 2 for a usage
   error. With `--require-pass` it exits 7 after the document when there is no unit (nothing
   to judge, or nothing could be judged: `refused: there is no unit to judge (--require-pass
-  no_unit)`) or when any unit is not a pass (`refused: N of M units did not pass
-  (--require-pass not_pass)`): a clean CI checkout is no pass. Without a session and without
-  `--range` a check judges no commits, so a CI job names its range (`--range origin/main..HEAD`
-  or the like) to cover them. The refusal is decided before
+  no_unit)`), when any unit is not a pass (`refused: N of M units did not pass
+  (--require-pass not_pass)`), and, from 0.11.2, when every unit passed but the check found a
+  difference it tracks between itself and a stop of the session (`stop.whole_answer` false:
+  `refused: N of N units passed here, but the check could not establish that a stop of this
+  session judges the same, for K reason(s), listed in stop.differences (--require-pass
+  not_pass)`; 0.11.1 exited 0 there). Exit 0 means that at least one unit was judged, every
+  unit passed, and the check found none of the differences it tracks between itself and a stop
+  of that session. It is not a promise of what the next stop decides: a stop's time, a judge
+  whose verdict changes, a change between the check and the stop, the directory the stop runs
+  in, and causes the check does not track remain. The ones known: whether a stop can create a
+  project lock that is not there; a listing of the commits a stop judges by the frontier, or of
+  the linked working trees, that fails and is read as none; a Stop hook other than the first in
+  the form `agent setup --hooks` prints (a second Stop hook, or one registered in settings the
+  check does not read, as an administrator's); and the directory the stop runs in (the Git
+  directory, a nested repository). A clean CI checkout is no pass, and without `--session`
+  `--require-pass` never exits 0: a CI job gates on `agent verify-branch BASE..HEAD` (what stops
+  decided), and `agent check` without a session is advice (its policy is read at `--base`, else
+  at `HEAD`, which the branch under review can change). The refusal is decided before
   the document is written, so a reader that has gone, or a full disk, still gets exit 7 and the
   reason.
 - **The project's ledger records what each stop decided** (0.11.0). Every stop that has a
@@ -890,8 +1072,8 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   always for `fail`, `worktree` a string only for a tree, and no seals on the unit `stop`, a
   tree's without the patch's and the verdict's digests; a clearance needs `v`, `kind` and a
   `unit` that names a full commit id. Nothing is written to the
-  ledger; the list of commits Git is given is written in a scratch directory under
-  `.git/deep-diff-forge/` and removed. **What it cannot know**, said in the document and the
+  ledger; the list of commits Git is given is written in a scratch directory in the hooks'
+  scratch directory (`deep-diff-forge/scratch` in the user's state directory) and removed. **What it cannot know**, said in the document and the
   text: a commit made outside a session with the hooks, or in a clone, has no record; the ledger
   is the agent's to write and delete like the rest of `.git`, so its absence proves nothing and
   a record is evidence that a stop decided so, not proof that the commit passes. Where the
@@ -919,13 +1101,16 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
   nothing is recorded over it, each stop judges the working tree without it (the stateless
   stop, below), no advice is given (advice says the reason once), and a start says so: "this
   session's state cannot be used, so no advice will be given and each stop judges the working
-  tree without the session's memory (…)". The same holds for the lists of commits beside the
+  tree without the session's memory where the project is a Git repository with a commit (in a
+  directory that is no Git repository, or in a repository with no commit, a stop is UNJUDGED;
+  …)". The same holds for the lists of commits beside the
   state when one is missing or is not the list the state names, except that advice is still
   given; a start says "this session's lists of commits cannot be used, so each stop judges the
-  working tree without the session's memory (…)". That sentence is not true in one place: the
-  state's trouble is found before the place is looked at, so in a directory that is no Git
-  repository, or in a repository with no commit, such a session is told that each stop judges
-  the working tree and its stop is UNJUDGED (nothing can be judged there).
+  working tree without the session's memory where the project is a Git repository with a commit
+  (…)". The state's trouble is found before the place is looked at, so the start names both
+  cases (from 0.11.2; before, a session in a directory that is no Git repository, or in a
+  repository with no commit, was told that each stop judges the working tree, and its stop was
+  UNJUDGED: nothing can be judged there).
   At most five such things are said in full at one stop, and a session remembers 32 as
   said in full; the others are in the line that counts them, at every stop. Everything else is said: Git
   missing or refusing the repository (another owner), a directory inside `.git`, a base that
@@ -935,8 +1120,7 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
 - **One deadline for each hook.** Everything a stop does (Git, hashing the rankers, every
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left, never a limit of
-  its own on top. The scratch directory a hook that was killed left behind is removed by the
-  next hook of the repository: a hook holds a lock (`flock`) on its scratch directory while it
+  its own on top. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
   live stop's scratch.)
@@ -1018,8 +1202,9 @@ project and not judged at every stop while it is true, as stated above):
   `git worktree add` makes a tree under any name in the Git directory, also under the
   names Git uses itself (`repo.git/hooks/feature`, `repo.git/logs/feat`, `repo.git/svn`).
   Where Git fails or does not answer for the directory the session is in, the stop is
-  UNJUDGED with Git's words, which come first in its reason so that a cut for room keeps
-  them. So is a stop made from inside a Git directory (`.git`, `.git/hooks`,
+  UNJUDGED with the failing Git command and its exit status (since 0.11.2 a hook repeats none
+  of Git's own words, which can quote a value of a file outside the workspace), which come first
+  in its reason so that a cut for room keeps them. So is a stop made from inside a Git directory (`.git`, `.git/hooks`,
   `.git/NOTES_MERGE_WORKTREE` while `git notes merge` waits there, what other programs
   keep in it such as `.git/lfs`, a bare repository's own directory): its reason says that
   the session's directory is inside the Git directory and that Git cannot say which
@@ -1096,7 +1281,7 @@ project and not judged at every stop while it is true, as stated above):
 - `GIT_DISCOVERY_ACROSS_FILESYSTEM` is as the session has it. Unset, Git stops at a file
   system boundary (a mount, or a btrfs subvolume, which one unprivileged command makes):
   where a linked tree of the project lies across the boundary Git stopped at, the stop is
-  UNJUDGED with Git's words and that tree is one the session's directory may be in. A
+  UNJUDGED with the failing Git command and that tree is one the session's directory may be in. A
   boundary no linked tree lies across is Git's "no repository", as before (on many systems
   every directory under `/var` is below one).
 - A linked tree a failure is remembered of stays remembered while its directory stands,
@@ -1233,17 +1418,63 @@ Stated limits, which the judge on the pull request covers:
   `session-<hash>.lock`), and a second one waits three seconds and then says UNJUDGED,
   "another hook of this session is running" (it may be the session's start that holds the
   lock). A session-start hook holds the lock while it
-  reads and records; when it cannot have it in two seconds it records nothing and says
-  so. An advice hook works without the lock and takes it only to write, onto the state as
+  reads and records; when it cannot have it in two seconds, a first session start records
+  nothing and says so; a repeated start of a session that has a baseline keeps it and
+  reports it. An advice hook works without the lock and takes it only to write, onto the state as
   it is then, and only what it owns (what it has said): what a stop wrote in the meantime
-  stays. When it cannot have the lock in a third of a second it writes nothing and says
+  stays. When it cannot have the lock in three tenths of a second (0.3 s) it writes nothing and says
   nothing; the advice is new again after the next tool call. The lock ends with the
   process that holds it, so a hook that is killed holds nothing, and a stop that is cut off
   in the middle (an outage, a kill) has written nothing and makes nothing final: only a
-  verdict is written down as one. On a file system with no locks, and where no state
+  verdict is written down as one. On a file system with no locks (`flock` answers ENOLCK,
+  EOPNOTSUPP or ENOSYS, or ENOTSUP on macOS), and where no state
   directory can be made, the hooks run as they did without one: two that overlap can each
   write what the other did not see, and a commit is then judged again or a failure blocks
-  again; nothing becomes a pass by it.
+  again; nothing becomes a pass by it. Any other refusal of `flock` is a lock that cannot be
+  taken: the stop judges with the state it read, writes none, and says so with the errno. Where
+  the lock file is removed while a stop holds it (a cleanup, another process), a second stop
+  of the session takes a lock on a new file and runs at the same time. A hook writes the state
+  in the state directory's write turn (a `flock` on the directory, which every hook takes for
+  its writes; it waits a second at most, or what is left of the hook's time, but never under a
+  tenth of a second, so that a stop past its time still has its turn after another hook's
+  write), only if at its look under that turn the lock file's name names the lock it holds, and
+  only over the state it read: a pending save of the first stop that finds the name changed
+  writes nothing and says "its state could not
+  be saved: the session's lock file in … was removed or replaced while this hook held it". The
+  look is one moment: a removal undone before it (the same file put back at the name), or a
+  change of the name after it, is not seen. (In the one case measured, a hard link of the first
+  stop's old lock file put back at the name, that stop wrote and the other wrote nothing.) Where the session's lock file can be locked and the state directory cannot (a
+  directory lock refused with EBADF, as over NFS, or with an answer of a file system without
+  locks) there is no write turn: the look and the comparison narrow the race and do not close
+  it, and two saves can overlap (not measured on a real NFS). Where the state's file alone has
+  disappeared while a stop holds the lock, a pending save can recreate it, as before (a hook
+  with nothing to save does not look). A stop that already follows a block, would otherwise
+  block, and whose last save failed says FAIL STANDS instead of blocking again, as for every
+  state that cannot be kept; since P5e that includes these refusals and the errnos that are now
+  a lock that cannot be taken, where 0.11.1 wrote and blocked. Where what it would have blocked
+  is only a commit's hold for a label the judge does not know, it says HOLD ("What this stop
+  would have held is not held"; 0.11.1 said FAIL STANDS), and the ledger records no blocked
+  turn for any unit of such a stop; so does a stop that works without the session's state,
+  under its own reason for that. What a stop says and decides about saving follows its last
+  save: a later save that writes the session's state clears an earlier one's error. A new key
+  the first save could not put in place (a session's first save in a state directory without
+  a key) stays pending: the later save puts it in place before the state, or fails with that
+  cause and writes no state. Where another hook put its key in place first (two first hooks at
+  once, of any sessions), the save writes nothing and says so ("another hook put the hooks' key
+  in place … first, and this hook's records are keyed with its own; no session state or lists
+  were written": the helper that puts a key in place writes and removes a file of its own
+  first): its records are keyed with a key on no disk. The session's next hook reads the key in place and
+  records the session as its first hook does (a session-start hook that lost records nothing,
+  as any start hook that cannot save).
+  An advice hook whose save is refused (the lock cannot be taken, the name no longer names its
+  lock, another hook kept the state since it read it, the write turn not free within its wait)
+  gives no advice and says so once in the session for that cause, where it can make its marker
+  ("deep-diff-forge: no advice was given
+  because this hook could not record its session state: …"), where 0.11.1 gave its advice if it
+  had a finding and said nothing if it had none. Its
+  wait for the write turn is a budget from what is left of its time, with the tenth of a second
+  allowance, not a promise on the clock. An advice hook that cannot have the session's lock in
+  three tenths of a second (0.3 s) writes nothing and says nothing, as before.
 - An entry made with `git add -N` is no staged content; it is in the uncommitted change.
 - A session with only commits the judge cannot judge, and nothing else that gets a
   verdict, asks about up to three of them at a stop and then about the judge's probe: the
@@ -1287,7 +1518,8 @@ Stated limits, which the judge on the pull request covers:
   writes no mark, and no byte of the file is said; a stop says the reason every time, as it
   always does.
 - "No repository here" is read from Git's own English message, with `LC_ALL=C` set for that
-  call. A Git that words it otherwise is read as a failure, which is said, not as silence.
+  call (since lane HOOKS-ENV, for every Git call of the hooks). A Git that words it otherwise is
+  read as a failure, which is said, not as silence.
 - The scratch directory of a hook that was killed is removed only where the file system has
   locks: on one without locks (some network and FUSE file systems) it is removed by no one and
   stays, with its copy of the patch, until a person removes it. A directory left by a build
@@ -1368,18 +1600,28 @@ Stated limits, which the judge on the pull request covers:
     path stands after the path is rewritten: when it is readable again and fails the same
     rule, the stop is judged and says FAIL STANDS; it does not block again (the memory of a
     failure is by its rule, signal and path, and the number of items the judge cites).
-- The state of a session is up to three files in the user's state directory
+- The state of a session is four files in the user's state directory
   (`deep-diff-forge/hooks` under `$XDG_STATE_HOME`, else under `~/.local/state`), found by
-  the session's id: the state, the list of commits that were there when it began, and the
-  list of commits that have their answer. Files of sessions that have
+  the session's id: the state, the list of commits that were there when it began, the
+  list of commits that have their answer, and the session's lock file; two more are shared by
+  the account, the HMAC key (`key`) and a `.gitignore`. Files of sessions that have
   ended are not removed. The state directory may be anywhere, also inside another Git
   repository (a home directory that is a dotfiles repository): the hooks keep their state and
   take the session's lock there as anywhere else, and write the state through the directory
   they took the lock in (one moved away or replaced while a hook holds the lock gets nothing
   written into its replacement). That repository's `git status` does not list the files (the
   directory holds a `.gitignore` that ignores everything in it), and its `git clean -x` removes
-  them. Only a state directory inside the working tree of the session's project is refused: no
-  stop of that session is judged, and the hooks say so. Hooks for Codex are not designed.
+  them. For the state, only a state directory inside the working tree of the session's project is
+  refused: no stop of that session is judged, and the hooks say so. Since 0.11.2 a stop, `agent
+  check` and `agent doctor --gate` also judge nothing where the hooks' scratch directory
+  (`deep-diff-forge/scratch`, beside the state) would lie inside a working tree they judge (the
+  project's, and for a stop the tree its directory is in), the Git directory or the common
+  directory of the project, and say so with the remedy. In 0.11.1's P5d layouts (a home
+  directory that is another working tree of the project) a stop made from the home tree is
+  refused whole: the project's own tree is not judged at that stop either (0.11.1 blocked on the
+  failing change from there); a stop made from the project's own tree is judged as before. Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it.
+  With no state directory at all
+  a stop judges nothing either (0.11.1 judged the working tree without the state). Hooks for Codex are not designed.
 - **The state's schema** (from 0.11.0; the hook-state version policy):
   - Names. The files are `session-<the first 32 hex digits of the SHA-256 of the session's
     id>` with `.json` (the state), `.tips` (the commits there when the session began, one id
@@ -1434,10 +1676,17 @@ Stated limits, which the judge on the pull request covers:
     directory and leaves the newer file byte for byte. A hook writes a state only after reading
     what is there: a stop and a session's start hold the session's lock from their read to
     their write, an advice hook reads again under the lock, and every write reads the file
-    once more before its lists and again just before the state is moved into place, and
-    is abandoned (said as a state that could not be kept) when the file is then newer.
+    once more before its lists, in the state directory's write turn, and again just before
+    the state is moved into place, and is abandoned (said as a state that could not be kept)
+    when the file then holds a newer state, another state than the one this hook read
+    ("another hook kept this session's state in … after this hook read it; nothing was
+    written"), or something that is not a readable state ("… is no longer the state this hook
+    read (…); nothing was written"). Where the state's file alone has disappeared, a pending
+    save can write it again, when the directory and the lock are still the ones held.
     **Stated limit:** where file locks do not keep two hooks of a session apart (a file
-    system with none, or a build that takes none), a newer build that writes between those
+    system with none, a state directory that gives no write turn, or a build that takes none;
+    0.11.1 and earlier take no write turn), a
+    newer build that writes between those
     reads and this hook's writes is not seen, and its state or the lists beside it are
     replaced: the reads narrow that race and do not close it.
   - Why v11, and what it means for two builds on one session. F12's lines in `blocked` (a
@@ -1464,7 +1713,8 @@ Stated limits, which the judge on the pull request covers:
     said beside its rules, the name and the state of a cause that holds once, the mark of many
     lines) is HMAC-SHA-256 under the user's key, `key` in the state directory: 32 random
     bytes, mode 0600, made by the first hook that keeps a state (written to a file of its own
-    and linked into place, so of two first hooks the second reads the first's key), read only
+    and linked into place, so of two first hooks the second reads the first's key and writes
+    no state under its own: it says so, and the session's next hook starts again), read only
     as a regular file of exactly 32 bytes and never through a final link. The state names the
     key it was kept under (`key_id`, 16 hex digits of a SHA-256 that gives nothing of the key
     away), and the file of judged commits keeps rule ids and class codes only. What the key
@@ -1526,7 +1776,7 @@ recorded with the class their kept words say; a reason kept with no words this b
 | `pass` | nothing, or a note | never |
 | `fail.new` | block | once for each failing line |
 | `fail.stands` | FAIL STANDS | never |
-| `fail.unsaved_continuing` | FAIL STANDS (the hook cannot keep its own record) | never |
+| `fail.unsaved_continuing` | FAIL STANDS (this stop could not save its record) | never |
 | `hold.rule` | HOLD | never |
 | `hold.claims_unverified` | HOLD | never |
 | `hold.notes` | HOLD | never |

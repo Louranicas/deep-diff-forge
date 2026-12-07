@@ -50,7 +50,9 @@ fn grounded_agent_annotation_against_real_hunk() {
         true,
     );
     assert!(validate_anchor(&a.anchor, &files));
-    assert_eq!(grounding_of(&a), GroundingLevel::PartiallyGrounded);
+    // Rule 4 (lane TUI, TUI-01): an agent's own evidence was `PartiallyGrounded` before
+    // 0.11.2; it is checked by nothing, so the note is `Ungrounded`.
+    assert_eq!(grounding_of(&a), GroundingLevel::Ungrounded);
     assert_eq!(source_of(&a), AnnotationSource::Agent);
 }
 
@@ -106,11 +108,29 @@ fn store_separates_grounded_from_ungrounded() {
         &[],
         true,
     ));
+    store.add(make(
+        "e",
+        AnnotationAnchor::File {
+            path: "src/lib.rs".into(),
+        },
+        SYSTEM_AGENT_ID,
+        &["public_api_surface"],
+        true,
+    ));
+    // Rule 4 (lane TUI, TUI-01): before 0.11.2 the agent's note "g" with evidence was the one
+    // `PartiallyGrounded`. KI-253: a note that claims the engine's id is not the engine's once
+    // stored ("e" was grounded on the tip before), so no stored note is grounded.
+    let grounded: Vec<&str> = store
+        .by_grounding(GroundingLevel::Grounded)
+        .iter()
+        .map(|a| a.id.as_str())
+        .collect();
+    assert!(grounded.is_empty(), "{grounded:?}");
     assert_eq!(
         store.by_grounding(GroundingLevel::PartiallyGrounded).len(),
-        1
+        0
     );
-    assert_eq!(store.by_grounding(GroundingLevel::Ungrounded).len(), 1);
+    assert_eq!(store.by_grounding(GroundingLevel::Ungrounded).len(), 3);
 }
 
 #[test]
@@ -162,9 +182,10 @@ fn human_and_agent_annotations_coexist() {
         &[],
         false,
     ));
+    // KI-253: the store keeps no note as the engine's, whatever it claims.
     assert_eq!(store.by_source(AnnotationSource::Human).len(), 0);
-    assert_eq!(store.by_source(AnnotationSource::Agent).len(), 2);
-    assert_eq!(store.by_source(AnnotationSource::System).len(), 1);
+    assert_eq!(store.by_source(AnnotationSource::Agent).len(), 3);
+    assert_eq!(store.by_source(AnnotationSource::System).len(), 0);
 }
 
 #[test]
@@ -216,12 +237,14 @@ fn full_triage_flow() {
         assert!(validate_anchor(&a.anchor, &files));
         store.add(a);
     }
+    // Rule 4 (lane TUI, TUI-01): "a" and "c" carry an agent's evidence and were
+    // `PartiallyGrounded` before 0.11.2; all three agent notes are `Ungrounded` now.
     assert_eq!(store.by_grounding(GroundingLevel::Grounded).len(), 0);
     assert_eq!(
         store.by_grounding(GroundingLevel::PartiallyGrounded).len(),
-        2
+        0
     );
-    assert_eq!(store.by_grounding(GroundingLevel::Ungrounded).len(), 1);
+    assert_eq!(store.by_grounding(GroundingLevel::Ungrounded).len(), 3);
     store.resolve("a");
     assert_eq!(store.unresolved().len(), 2);
 }

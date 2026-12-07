@@ -29,7 +29,7 @@ to people, scripts and agents:
 Underneath sits one rule. The apply-able patch is truth, and nothing may rewrite it.
 
 <p align="center">
-  <img src="assets/terminal-session.svg" alt="A terminal session: deep-diff-forge ranks the eleven files of a real change by review risk, prints the sealed JSON review with its input SHA-256, refuses empty input with exit code 7, and explains exit code 7" width="100%">
+  <img src="assets/terminal-session.svg" alt="A terminal session: deep-diff-forge ranks the eleven files of a real change by review risk, prints the sealed JSON review with its input SHA-256, refuses empty input with exit code 4, and with exit code 7 under --require-files, and explains exit code 7" width="100%">
   <br>
   <sub>Real output, not a mock-up: <code>scripts/docs/render_terminal_svg.py</code> runs the binary on the crate changes of PR #23 and draws what it prints.</sub>
 </p>
@@ -37,7 +37,7 @@ Underneath sits one rule. The apply-able patch is truth, and nothing may rewrite
 <p align="center">
   <img src="assets/review-cockpit.png" alt="The review cockpit: a risk-ranked file sidebar, a side-by-side syntax-highlighted diff, and the top menu bar" width="100%">
   <br>
-  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with engine notes, and the menu bar. <code>git diff | deep-diff-forge review</code></sub>
+  <sub>The review cockpit, side by side: a risk-ranked file tree, a two-column diff with the engine's grounded notes, and the menu bar (from an earlier build: the picture predates this release's note titles, source · word · file, and labels, and its status line says <code>v viewed</code> where it now says <code>v reviewed</code>). <code>git diff | deep-diff-forge review --side</code></sub>
 </p>
 
 ---
@@ -176,11 +176,13 @@ refuses each whole.
    `diff.diagnostics`, MCP's `review_patch`, `rank_patch` and `diagnose_patch`, and the SDKs.
    - `--jsonl` streams through the pipeline crate under the same parser and contracts, but
      unsealed.
-   - The cockpit, `diff.plan` and `session.open` use the same strict parser without a seal.
+   - The cockpit decodes and parses the bytes as this door does, without a seal; `diff.plan`
+     and `session.open` use the same strict parser without a seal.
    - Git runs with a fixed argv, and paths, modes and blob IDs come from NUL-delimited
      records.
-2. **One model.** `deep-diff-forge-core` holds files, hunks, line anchors, the seal and the tool
-   identity. It has no I/O and no parsing.
+2. **One model.** `deep-diff-forge-core` holds files, hunks, line anchors, the seal, the tool
+   identity and the exit-code registry. It parses no patch; its one door to the outside is
+   `process::run_bounded`, which runs a child a caller built under a deadline and an output cap.
 3. **Enrichment reads, never writes.** Projection, the risk graph, cluster lanes, tree-sitter
    syntax, agent notes and the learning loop each read the model.
 4. **Every surface tells the same truth.** For the same bytes, `--stdin-patch --json`, the
@@ -192,7 +194,7 @@ refuses each whole.
 **Prebuilt binaries.** From 0.8.4 a release ships one binary, for Linux x86_64, built and
 tested on the owner's machine; Linux arm64 and macOS are not built for this release, and v0.8.3
 is the last release with binaries for them ([supported platforms](#supported-platforms)).
-GitLab is the place of release: **0.11.1** (the signed tag `v0.11.1`, 2026-11-30), **0.11.0**
+GitLab is the place of release. The owner's release run signs tag **v0.11.2** (2026-12-07); the steps that follow it publish its files on the GitLab releases page. **0.11.1** (`v0.11.1`, 2026-11-30), **0.11.0**
 (`v0.11.0`, 2026-11-25), **0.10.0** (`v0.10.0`, 2026-11-23), **0.9.0** (`v0.9.0`, 2026-11-18) and **0.8.4** (`v0.8.4`, 2026-11-17) are on its [releases page](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases)
 with the archive and its `.sha256`, the SBOM, the build receipt, `SHA256SUMS` and the owner's
 signature of it, `SHA256SUMS.sig`, and from 0.11.0 `RELEASE-MANIFEST.json` with the owner's
@@ -200,17 +202,19 @@ signature of it, `RELEASE-MANIFEST.json.sig`. GitHub's [releases page](https://g
 mirrors the same files (since 2026-11-22):
 
 ```bash
-curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.1/deep-diff-forge-v0.11.1-x86_64-unknown-linux-gnu.tar.gz
-curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.1/deep-diff-forge-v0.11.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-sha256sum -c deep-diff-forge-v0.11.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.2/deep-diff-forge-v0.11.2-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/Louranicas/deep-diff-forge/releases/download/v0.11.2/deep-diff-forge-v0.11.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c deep-diff-forge-v0.11.2-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 Check all the downloaded files from a clone with
-`scripts/release_local.sh verify v0.11.1 <dir> .github/release_allowed_signers`: the tag's signature, every checksum and
-its signature, and a rebuild that must give the same binary
-([local release](docs/RELEASE_AND_PUBLICATION.md#local-release-from-084)).
+`scripts/release_local.sh verify v0.11.2 <dir> .github/release_allowed_signers`: the tag's signature, every checksum and
+its signature, and a rebuild that must give the same binary. The clone needs a remote named `gitlab` with its
+`main` and the tag fetched (the tool fetches nothing and stops without them), the Rust toolchain
+`scripts/ci_local.sh` pins (1.99.1) and one `cargo fetch --locked`; the rebuild matches only at the
+build's `CARGO_HOME` path ([local release](docs/RELEASE_AND_PUBLICATION.md#local-release-from-084), "Verify").
 
-**From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags): `cargo install deep-diff-forge-cli --locked`
+**From crates.io** (0.9.0 since 2026-11-23; 0.10.0, 0.11.0 and 0.11.1 from their tags; 0.11.2 when the owner publishes it from its tag): `cargo install deep-diff-forge-cli --locked`
 builds the same CLI from the fourteen published crates.
 
 **From source** (`main` on GitLab, mirrored to GitHub: everything in this README). This needs
@@ -220,7 +224,7 @@ Rust **1.88+** (edition 2024):
 git clone https://gitlab.com/lukeomahoney/deep-diff-forge.git
 cd deep-diff-forge
 cargo build --release --locked -p deep-diff-forge-cli
-target/release/deep-diff-forge --version        # deep-diff-forge 0.11.1
+target/release/deep-diff-forge --version        # deep-diff-forge 0.11.2
 target/release/deep-diff-forge --self-test
 ```
 
@@ -263,12 +267,15 @@ git diff | deep-diff-forge review                       # the interactive cockpi
 git diff | deep-diff-forge --stdin-patch --rank         # what to look at first, and why
 git diff | deep-diff-forge --stdin-patch --diagnostics  # located labels and repairs (diagnostics.v0)
 deep-diff-forge --git-staged --rank                     # the same, without the pipe
-deep-diff-forge --git-range main..HEAD --json           # a sealed review document
+deep-diff-forge --git-range "$(git merge-base main HEAD)"..HEAD --json   # a sealed review of the branch
 git diff | deep-diff-forge --stdin-patch --layout side-by-side
 deep-diff-forge semantic src/lib.rs                     # tree-sitter symbols
 deep-diff-forge structural old.rs new.rs                # reformat-aware diff
 deep-diff-forge explain 4                               # what an exit code means
 ```
+
+`--git-range A..B` compares the two trees, so `main..HEAD` on a branch that `main` has moved past
+also shows `main`'s newer changes, reversed; from the merge base it shows only the branch's own.
 
 ### For agents: look before you read
 
@@ -288,9 +295,12 @@ deep-diff-forge agent doctor            # proves MCP, the daemon and the CLI agr
 2. **`review_change`** with `view: "hunks"` and the `addresses` it cares about returns those
    hunks verbatim (or `view: "diagnostics"` for paged `diagnostics.v0` findings).
 3. Every answer is sealed (`input_sha256`) and fits `max_bytes`, 32 KiB by default, both copies
-   counted, as printed (escapes included). A `next_cursor` continues, and it belongs to that
-   patch and that selection only: a cursor from another patch or selection, or one whose
-   position is outside the selection (no page could have minted it), is refused.
+   counted, as printed (escapes included), unless its smallest step (a file entry with its first
+   hunk if it has one, a hunk header with its first line, or one line), or an empty listing's
+   metadata, is larger: it then holds that alone, marked `over_budget: true`. A `next_cursor`
+   continues on that patch, selection and engine's listing: a cursor from another patch, selection
+   or engine (another release, or a build that lists otherwise), or whose position is outside the
+   selection, is refused; start again without a cursor.
 
 Without `--allow-repo`, `review_outline` and `review_hunks` do the same for a patch the agent
 passes. The same views exist on the CLI (`--outline`, `--hunks`), on the daemon's socket and
@@ -298,7 +308,7 @@ over `rpc` (`review.outline`, `review.hunks`, `review.change`).
 
 ```bash
 deep-diff-forge --git-staged --outline                         # where to look
-deep-diff-forge --git-staged --hunks --address 44a87108…        # read one hunk
+deep-diff-forge --git-staged --hunks --address ADDRESS         # read one hunk (all 64 hex digits --outline gave)
 git diff | deep-diff-forge --stdin-patch --hunks --path src/lib.rs --max-bytes 8192
 ```
 
@@ -316,7 +326,7 @@ still working, and asks a judge before it stops.
 (`--judge PATH`, `--policy NAME` and `--ranker-dir DIR` go into the commands it prints). The
 hooks guard against an agent's honest mistakes and shortcuts; they are not a boundary against an
 agent that sets out to evade them (that boundary is the judge on the pull request). The events,
-the rule of the stop hook and the stated limits are in [the agent hooks reference](docs/reference/agent-hooks.md).
+the rule of the stop hook and the stated limits are in [the agent hooks reference](docs/reference/agent-hooks.md); a first judged stop is walked step by step under [First run](docs/reference/agent-hooks.md#first-run) (it needs [forge-warden](https://gitlab.com/lukeomahoney/forge-warden), built from source, and a Git the machine's owner has enrolled; without a judge every stop is UNJUDGED, never a pass).
 
 ## Reference
 
@@ -334,22 +344,21 @@ moved from this page. The release archive ships this README alone: read them in 
 | [Verified agent findings](docs/reference/verified-agent-findings.md#verified-agent-findings) | Agent findings, one JSON object per line, checked against patch truth before anyone reads them. |
 | [Benchmarks and evaluation](docs/reference/evaluation.md#benchmarks-and-evaluation) | `bench`, which times the hot paths on generated inputs, and `eval`, which scores the engine against the labelled corpus in `fixtures/eval`. |
 | [Risk ranking](docs/reference/risk-ranking.md#risk-ranking) | The one deterministic, additive score per file that `--rank`, `--cluster`, the cockpit and `rank_patch` share, with its signal tables. |
-| [Architecture](docs/reference/architecture-overview.md#architecture) | The 14 published crates (plus test-only `testkit`) with one-way dependencies; `core` is pure vocabulary. |
+| [Architecture](docs/reference/architecture-overview.md#architecture) | The 14 published crates (plus test-only `testkit`) with one-way dependencies; `core` is the vocabulary plus one bounded child-process door. |
 | [Quality gates](docs/reference/quality-gates.md#quality-gates) · [Review council and evidence gates](docs/reference/quality-gates.md#review-council-and-evidence-gates) | The required checks up to 0.8.3 and the local gate a release commit passes from 0.8.4; a map of the review council (`docs/REVIEW_COUNCIL.md` has the full design). |
 
 ---
 
 ## Project status
 
-- **Released:** 0.11.1 (2026-11-30), a signed tag on GitLab, Gitea and Forgejo, with release
-  pages on GitLab and, mirrored, on GitHub, and its crates on crates.io (0.9.0's since
-  2026-11-23); from 0.8.4 a release is built only for `x86_64-unknown-linux-gnu`
+- **Release 0.11.2** (2026-12-07). The owner's release run signs and pushes the tag to GitLab, Gitea and Forgejo. Subsequent steps attach the release files on GitLab, mirror the release page on GitHub and publish the crates on crates.io (0.9.0's since
+  2026-11-23). From 0.8.4 a release is built only for `x86_64-unknown-linux-gnu`
   ([supported platforms](#supported-platforms)). With forge-warden as the judge, upgrade in the
   [cutover order](docs/release-notes/0.11.0.md#cutover-with-forge-warden).
 - **Readiness:** the last verdict (2026-11-18) found 0.9.0 not production-ready yet; none of
   0.8.4 to 0.11.1 has had an independent rescore, and 0.11.1's mapping of every `SECURITY.md`
   sentence to a test a plant turns red is not met ([evidence](EVIDENCE.md)).
-- **Not claimed:** multi-user or shared-host daemon deployment; the known issues of 0.11.1 are in [its notes](docs/release-notes/0.11.1.md#known-issues), the known limits in the [0.9.0 notes](docs/release-notes/0.9.0.md#status-at-release).
+- **Not claimed:** multi-user or shared-host daemon deployment; the known issues and stated limits of 0.11.2 are in [its notes](docs/release-notes/0.11.2.md#known-issues-and-stated-limits), the known limits in the [0.9.0 notes](docs/release-notes/0.9.0.md#status-at-release).
 - **History:** the notes of every release, and the dated history of this section, are in [`docs/release-notes/`](docs/release-notes/README.md).
 - **Known issues:** issues found after a release are listed on its [release page](https://gitlab.com/lukeomahoney/deep-diff-forge/-/releases).
 

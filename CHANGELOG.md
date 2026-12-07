@@ -6,6 +6,479 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
+
+- **A token that a Rust identifier continues past ASCII is part of that identifier** (register
+  KI-368; KI-369). One definition of what goes on a Rust name, `continues_rust_name` (an ASCII
+  letter, digit or `_`, or past ASCII a character of `XID_Continue` by the table the lexer view
+  already reads names with, Unicode 18.0.0; no new dependency), is read by every rule of a Rust file
+  that matches tokens, in every reading: this version's, and those of releases 0.8.3 and 0.8.4,
+  as a third listed exception to "nothing is lower than 0.8.3" (docs/reference/risk-ranking.md,
+  docs/ALGORITHMS_AND_HEURISTICS.md). Before a token, the name must be one a character able to
+  start a name began: a run of characters that go on a name but cannot start one (combining marks,
+  joiners, digits past ASCII, connectors) after a character that is no part of a name, or at the
+  start of the line, begins no name, and the token after it stands (`x; \u{301}unsafe { }` is
+  reported: the compiler refuses the mark there, and a generator that takes it away leaves real
+  unsafe code). A non-ASCII character outside `XID_Continue` remains a boundary for this name check.
+  The existing ASCII boundary rules are unchanged. A token that begins with punctuation (`#[allow(`)
+  keeps the ASCII boundary; other languages are unchanged (register KI-379).
+- **Reports less than 0.11.2.** Where a character of `XID_Continue` past ASCII stands straight before
+  a token of a Rust rule that begins with a name character (in a name a character able to start one
+  began), or straight after one that ends with one, that occurrence no longer supplies the match;
+  another occurrence on the same line can still supply the item: `unsafe_added` for `let éunsafe`
+  and `let unsafeé` (also after a Greek, Cyrillic or CJK letter, a letter and a combining mark,
+  U+00B7 or U+200D), `process_spawn` for `éCommand::new(x)`, `éprocess::Command`,
+  `Command::newé(x)`, `process::Commandé`, `network_fetch` for `éreqwest::`, `éureq::`,
+  `éTcpStream::connect`, `éUdpSocket::bind`, `TcpStream::connecté(`, `UdpSocket::bindé(`,
+  `error_swallowed` for `éErr(_) => {}`; and after `r#unsafe` with such a letter, the suffix's
+  signal (`r#unsafeéunsafe`, `r#unsafeéreqwest::get`, `r#unsafeéCommand::new`). On the measured Rust
+  fixtures, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2 candidate report the listed matches. 0.8.3 reports
+  the unsafe, spawn and network matches. Its Rust rules have no swallowed-error match. 33 such lines
+  no longer push a real item off the list of 32. Removing a false location can leave the file score
+  unchanged; if the signal disappears entirely, its contribution drops out at the weight applicable
+  to that path.
+- **Reports more than 0.11.2.** A second reading of the reader of tokens sees `r#unsafe` as the name
+  `unsafe` (KI-369), as it sees `r#foo` as `foo`, and only adds to the first reading, where the name
+  is blank: `#[cfg(r#unsafe)]` over a test module or a test (also inside `all(…)`) emits
+  `test_skipped` (a custom predicate, unset under the ranker's default-build assumptions; rustc
+  1.99.1 sets it with `--cfg 'r#unsafe'`), and `assert_eq!(r#unsafe, r#unsafe)` or
+  `assert!(r#unsafe == r#unsafe)` emits `trivial_assert`; releases 0.11.0 to 0.11.2 report nothing
+  there, 0.8.3 and 0.10.0 a false `unsafe_added`. No item of the first reading is lost: a generic
+  `x.unwrap::<(r#unsafe, A, …)>()` with thirty `A` keeps its `panic_path_added`. `r#unsafeé` is the
+  name `unsafeé` (only its `r#` is blanked), so `assert_eq!(r#unsafeé, unsafeé)` emits
+  `trivial_assert`. At a recognized raw prefix, the unsafe rule suppresses the name in `r#unsafe`
+  when the following character is absent or does not continue a Rust name. A file-leading UTF-8 BOM
+  immediately before the prefix is a known exception: `r#unsafe!();` there still raises
+  `unsafe_added` (register KI-383).
+- **Stated, open (KI-368, narrowed):** the secret rows read the line as written, strings and
+  comments included, and keep their ASCII boundary, since a credential written straight after a
+  letter past ASCII in a string or a comment is plausibly real and a hunk can begin inside a string.
+  A credential form inside a continued identifier can still raise `secret_like`. Only forms
+  recognized by 0.8.3 receive its list priority. In the measured case, 33 false matches of a legacy
+  form displace a later real unsafe location from the 32-item list. With the tested later form, that
+  location remains listed. Both signals still contribute to the score.
+- `tool.scorer_sha256` changes. Consumers that pin the scorer should verify and explicitly admit the
+  new digest before accepting its output. To compare evidence across the upgrade, re-rank identical
+  patch bytes with both scorers and record both digests. Check `signals`, score and
+  `evidence_truncated` alongside the listed locations: a location can enter or leave a full list
+  when another item changes.
+
+### Fixed
+
+- **What lane GATE's cuts left open in its tests is closed** (lane GATE-2, register KI-371; tests
+  and the gate's soak script only, no product change). `two_first_stops`: the two stops' processes
+  have one owner from their start until they are reaped; every wait, kill and reap goes through the
+  process's handle under one lock, so a reaped process is never signalled (before, on a timeout the
+  parent signalled process ids it had copied while the threads reaped the processes). A stop
+  registered after the stops were ended is cleaned up when it is registered and reports its own
+  result; the parent's failure reports the observed cleanup result for each child registered at that
+  point (a kill requested and the child reaped, with the status the reap returned; reaped by its
+  thread before; or a failed kill or reap). Three members show these schedules on the owner itself.
+  `a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both`: an attempt is credited
+  only when the time its stop had left when it came to its commits (the return of the slow listing
+  of commits) is measured from both sides on the monotonic clock, a lower bound greater than 7.00 s
+  (from just before the hook was started to the moment the test saw the stop's next call of Git
+  begin) and an upper bound at most 7.55 s (from the moment the test saw the stop's first call of
+  Git to the instant before it released the slow listing; an attempt whose slow listing timed out on
+  its own is not credited); before, the upper bound alone, read from two files' times on the wall
+  clock, which a stop with 6.75 s left could meet. The attempts are four at most, and fewer once the
+  third commit has had five attempts (after that a stop asks about one commit with no verdict, and
+  none could ask about both). Measured, sampled: alone 0 red of 5 (lower bounds 7.441 to 7.487 s,
+  upper bounds 7.500 s); at an earlier commit of the lane, with the wall-clock upper bound, beside
+  12 busy loops 2 red of 2, every attempt inside the window and asking about one commit; it stays on
+  `tests/LOAD_SENSITIVE`. A constructed schedule in which the stop's first call of Git begins 0.75 s
+  late fails it (lower bounds 6.69 to 6.71 s, upper bounds 7.50 s); credited by the upper bound
+  alone, the same schedule passed. The soak's flood probe: the failure to serve again after the
+  flood, an error of a connection from the silent pairs on, retries exhausted and a holder that
+  cannot be closed now carry the earlier inconclusive attempts (before, the recovery's failure said
+  none, and retries exhausted named the first); the recovery is credited only by a parsed response
+  to the health request (id 7, no error, `result.status` "ok"), where a byte search for "ok"
+  credited an error. The probe registers each data-slot candidate and silent-pair socket for cleanup
+  before setup. It attempts to close every socket still registered when that phase ends. If cleanup
+  also fails, the diagnostic retains the original failure, the close errors and earlier inconclusive
+  attempts. On interruption, those details are attached to the original interrupt when cleanup
+  fails. Each has a regression test. A slot holder's busy answer is read only in the shape a control
+  slot's refusal has (code 8, an integer, with an id that is there and null), in the soak and in the
+  daemon test; the daemon test's failures after its silent pairs also print the earlier inconclusive
+  attempts.
+### Security (lane HOOKS-ENV: the hooks' own Git starts from a named environment)
+
+- **The hooks' own Git calls start from a cleared environment with a named list** (lane HOOKS-ENV,
+  register KI-365; ruling 0 of the lane). Every Git process a hook starts (a session's start, the
+  advice after a tool call, a stop, `agent check`, `agent doctor --gate`, `agent verify-branch`,
+  `agent policy-accept`) gets, as inherited, only `PATH`, `HOME`, `XDG_CONFIG_HOME`,
+  `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`,
+  `GIT_CEILING_DIRECTORIES`, `TMPDIR`, `GIT_EXEC_PATH`, every name beginning `LD_` or `DYLD_`, and the
+  caller's `GIT_CONFIG_COUNT` with its pairs when that set is well formed
+  (`deep_diff_forge_core::git::hooks_environment`); then what the product sets, `LC_ALL=C` on every
+  call among it (before, only the repository's discovery set it). Before, the hooks' Git inherited
+  the hook's whole environment less a list of names, and a variable outside the list could stop the
+  hook before its judge (measured on 0.11.2's tip: a malformed `GIT_CONFIG_PARAMETERS`,
+  `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`, `GIT_ALLOC_LIMIT=1`) or make its Git write its
+  arguments and the scratch's paths into a file the variable named (`GIT_TRACE`,
+  `GIT_TRACE2_EVENT`). Now the judge receives the patch it receives without them, also with every
+  `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does not keep set at once, and those
+  variables write no trace (a `trace2.eventTarget` in the user's own Git configuration still does)
+  (`every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
+  `each_measured_form_alone_leaves_the_judge_its_patch`,
+  `every_entry_point_starts_its_git_from_the_named_environment`). Measured without each kept name
+  on the lane's fixtures: without `PATH`, `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL` or
+  `GIT_CONFIG_SYSTEM` (where the user's filter was defined there) a stop named an untouched linked
+  tree as having changes that are not committed, and without `HOME` and `XDG_CONFIG_HOME` the user's
+  ignore file was not read and an ignored file entered the judge's patch. The judge's own
+  environment is unchanged. `review_change`'s Git (the command line, `rpc`, MCP, the daemon) keeps
+  its inheritance.
+- **The hooks' scratch directory is held by one handle** (lane HOOKS-ENV, register KI-366). The
+  scratch directory (`deep-diff-forge/scratch` in the user's state directory) and its parent
+  `deep-diff-forge/` are each opened once, no link followed at either name, and checked from that
+  handle: owned by the effective user, and writable by neither its group nor others (the parent
+  where the hook did not just make it). The parent is opened and checked before the scratch
+  directory is made, and the scratch directory is made through the parent's handle (a link at
+  `deep-diff-forge/` gets nothing made at its target:
+  `a_link_at_the_state_directory_gets_nothing_made_through_it`). The `.gitignore`, the clearing of
+  stale entries and the
+  making of the hook's own directory go through the scratch directory's handle, and the hook's
+  own directory is removed through it at the end; where the scratch directory's name no longer
+  names the directory checked once the hook's own is made, the hook removes what it made and
+  refuses. Before, owner and mode were read by the name, the directory was then opened and
+  written by the name again, and the parent was not checked
+  (`a_scratch_directory_replaced_after_its_check_gets_nothing_and_is_refused`,
+  `a_state_directory_another_account_could_write_is_refused`). The scratch directory's
+  `.gitignore` names the scratch directory (it named the sessions' state); one that cannot be
+  made is said (`a_scratch_gitignore_is_said_when_it_cannot_be_made_and_names_the_scratch`). The
+  CLI crate enables `nix`'s `dir` feature (the same pinned version; `Cargo.lock` unchanged) to
+  list and remove through a directory's handle; a stale entry is removed whatever its depth
+  (`a_stale_scratch_entry_of_any_depth_is_removed_and_no_link_in_it_is_followed`). The hooks
+  request 0700 when creating missing directories. An ordinary shared-group umask such as 002
+  therefore creates a private 0700 parent. A umask that removes owner permissions can leave the
+  directory unusable. (Under a umask of 002 the parent was made 0775, measured, which the parent's
+  check would refuse at every later hook:
+  `the_hooks_state_directory_is_made_the_users_alone_whatever_the_umask`.)
+- **Refuses or reports less than 0.11.2:**
+  - A `GIT_CONFIG_COUNT` set that is not well formed is refused by name before any Git starts. An
+    absent or empty count means zero pairs. Otherwise use unsigned ASCII decimal digits that fit the
+    platform count, with no sign or whitespace. Leading zeroes in the count are accepted. Use
+    canonical indices in the variable names, starting at 0, and set exactly one key and value at
+    every index below the count. A caller using `+1` on 0.11.2 must write `1`. Refused besides: a
+    pair at or above the count, a number Git does not read such as `01`, and a pair with an absent
+    or empty count, which Git ignored and the hooks ran with before. The hook says which variable
+    and what is wrong ("GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the platform
+    count"; "… GIT_CONFIG_COUNT is absent or empty"). A refusal may report the numeric count and
+    environment variable names. It does not echo the contents of a configuration key or its value
+    (`a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`). Remedy: set
+    `GIT_CONFIG_COUNT` with exactly the pairs below it, or unset them all.
+  - `GIT_CONFIG_PARAMETERS` no longer reaches the hooks' Git. Remedy: give such settings by
+    `GIT_CONFIG_COUNT` with its pairs, or in the user's or the system's configuration file.
+  - The hooks' Git no longer inherits trace variables such as `GIT_TRACE` and `GIT_TRACE2_EVENT`.
+    To diagnose an individual Git command, run it separately with tracing enabled. To trace the
+    hook's Git calls themselves, an operator can temporarily configure `trace2.eventTarget` in their
+    own Git configuration. Other Git processes reading that configuration can also write there.
+  - Every other inherited variable no longer reaches the hooks' Git: the locale (Git's own words are
+    the English ones; no answer of a hook shows them), Git's test switches such as
+    `GIT_TEST_ASSUME_DIFFERENT_OWNER`, transports' variables (the hooks' Git uses no transport), and
+    every `GIT_*` name not kept. Remedy: configuration goes into the user's or the system's
+    configuration file or `GIT_CONFIG_COUNT`; a Git that needs another variable to start is not
+    supported for the hooks.
+  - A hooks' state directory `deep-diff-forge/` that the hook did not just make and that its group
+    or others can write, or that another account owns, or a symbolic link at that name, is refused
+    by every hook command that makes a scratch directory, with words that name it; before, it was
+    not checked and a link there was followed. Remedy: if this is a real directory you own and
+    trust, remove group and other write access with `chmod go-w` on that directory. For a link, a
+    different owner, or contents you cannot trust, use a fresh private absolute `XDG_STATE_HOME`
+    outside the judged worktrees and Git directories, or have the owner replace the entry with a
+    private directory owned by the hook user.
+  - A scratch directory replaced at its name while a hook makes it ready, and a scratch
+    `.gitignore` that cannot be made, are refused with words (before: the replaced directory was
+    used; the failed `.gitignore` was silent). Remedy: retry; make the scratch directory writable.
+
+### Security (lane GATE-MOUNTS: the review council judges each container's own mounts)
+
+- **No file or directory of the host that a gate's record does not name reaches a gate container
+  through an operator's Podman configuration; 0.11.3 repairs KI-307** (lane GATE-MOUNTS, register
+  KI-307, KI-380, KI-381, KI-382). Every council container, the rootless probe and each gate
+  container (the vendoring and exemption-oracle jobs included), is now created and initialised, and
+  before anything of its image runs the controller reads its own mount table, cgroup and network
+  namespace (through `podman unshare head` and `podman unshare readlink`, both found in absolute
+  `PATH` entries) and its OCI configuration, and judges them: the probe before any job slot, each
+  gate container after its slot exists and before its command starts; the judged container is then
+  started by the id it was judged under. Podman's own files (`/etc/passwd`, `/etc/group`,
+  `/etc/hostname`, `/run/.containerenv`, and `/etc/resolv.conf` in the vendoring container) are
+  accepted only as this container's own file under the graph root or the run root `podman info`
+  reports, by device and source root, with the id `podman create` printed; `/sys/fs/cgroup` only as
+  this container's own cgroup, whose path must name it (`libpod-<id>`); the controller's volumes
+  only at exactly the device and source root of the host path it passed; the network namespace
+  must read `net:[<inode>]` and differ from the controller's. On Podman 6.2.1, 0.11.2 already
+  refused the extra-point and host-instance controls. The measured gap concerned host sources at
+  six accepted file points, another container's hostname and passwd at two points, and a gate whose
+  configuration changed after the probe. The build refused these cases. The host-/run refusal now
+  names /run. (Measured on Podman 6.2.1 with the 0.11.2 binary, the lane's matrix; held by
+  `hostile_mount_probes` in the real-Podman suite and the unit member
+  `podmans_own_files_are_bound_to_this_container`.) The containers are also created with
+  `--no-hosts` (KI-382: an operator's `base_hosts_file` was copied into Podman's `/etc/hosts`, and
+  Podman wrote the host's address there as `host.containers.internal`), with Podman's global flag
+  `--default-mounts-file=/dev/null` last on every call (KI-381: a `mounts.conf` entry for
+  `/run/secrets` copied host files into the gate, past every mount rule; measured on Podman 6.2.1
+  with `--default-mounts-file`; the system's and the user's `mounts.conf` by reading), and the
+  vendoring container with `--network=private` (KI-380: an operator's `netns = "host"` put it in
+  the controller's network namespace with the host's sysfs, debugfs and tracefs mounted; measured
+  on Podman 6.2.1). A container whose `config.json` declares a hook is refused before it starts;
+  hooks of the create stages (`prestart`, `createRuntime`, `createContainer`) have already run at
+  `podman init` by then.
+- **Refuses or reports less than 0.11.2:**
+  - All ten pre-slot refusals in the 6.2.1 comparison matrix remain refused. A runtime setting that
+    the council now overrides can stop causing a setup failure. With a missing `base_hosts_file`,
+    the 0.11.2 probe failed; the new antipatterns gate passed using the image's hosts configuration.
+  - A configuration's mount at one of Podman's own file points that is not this container's own file
+    (a host file or directory, another container's file) is refused before any slot, by the point
+    (`/etc/hostname (tmpfs, not this container's own file in Podman's storage)`). Remedy: remove the
+    `volumes`/`mounts` entry from `containers.conf` (`CONTAINERS_CONF*`, the user's, the system's).
+  - Podman supplies no default mount at /run/secrets or /etc/hosts; a mount at either point is
+    refused. Remedy: remove the entry. The council no longer imports Podman's generated hosts
+    entries. For offline gates, provide required static names in the admitted image or configure
+    the command to use the intended address. Verify resolution inside that image. Localhost resolved
+    in the measured gate image.
+  - `DDF_COUNCIL_PODMAN` holding `--default-mounts-file` is refused by name before any slot
+    ("DDF_COUNCIL_PODMAN holds --default-mounts-file…: remove it"). Remedy: remove the flag; the
+    council passes its own empty one, so no `mounts.conf` is read for a gate.
+  - A job's container that its sandbox judge rejects after the job's slot exists is refused with:
+    "The probe passed. This job's container failed its own sandbox check before its command started.
+    Its slot is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt, correct the setup and
+    prepare a new run." The offending point or cause follows on the next line; the job has no
+    receipt, and the run cannot pass. The two-line diagnostic prefixes rejection by the job's
+    sandbox judge. A failed create, init or read of the job's container is refused in its own words,
+    written to the same `jobs/<job>/sandbox-refusal.txt`; its slot is spent too. When the container's removal is not proved, the refusal also says "gate
+    container was not provably removed: <its name>" and keeps the first cause.
+  - A container whose OCI configuration declares a hook (`hooks_dir` of `containers.conf`, the OCI
+    hooks directories) is refused, naming the hook kinds. Remedy: no hooks for the user that runs
+    the council.
+  - A container in the controller's own network namespace, or whose namespace does not read
+    `net:[<inode>]`, is refused by name. Remedy: none needed for `netns = "host"`, which the
+    council's flags override; the refusal is a second line.
+  - A container whose cgroup path does not name it (`libpod-<id>`) is refused; an operator's
+    `cgroups = "disabled"` leaves a container in its caller's cgroup (measured on Podman 6.2.1) and
+    is refused so. Remedy: remove `cgroups = "disabled"`; the council's memory, CPU and process
+    bounds need the container's own cgroup.
+  - A `PATH` without `head` or `readlink` in an absolute entry refuses every gate, naming the
+    program. Remedy: an absolute `PATH` entry holding both.
+  - A host `/run` volume: `podman init` fails, and the refusal now names `/run` from the container's
+    OCI configuration (before: "the rootless probe container exited with status 127").
+  - A Podman whose storage `podman info` cannot report (graph root, run root, driver), or whose
+    roots do not exist on the controller, refuses every gate by name. Remedy: a local rootless
+    Podman whose storage the controller's account can see.
+  - Unchanged refusals of correct setups, now stated: the vfs storage driver (Podman's root is then
+    a bind of a host directory) and a run root that is not a tmpfs (Podman's own files there are
+    not on a tmpfs) refuse every gate, as in 0.11.2 (measured on Podman 6.2.1). Remedy: the overlay
+    driver and a run root on a tmpfs, Podman's rootless defaults.
+- **Reports differently:** each gate's `environment.json` gains `container` (its id, its judged
+  mounts, the `graph_root`, `run_root` and `storage_driver` the binding used, its measured
+  `network_namespace` beside the `controller_network_namespace`, the `hooks` read (a list), and for
+  the vendoring job a `resolv_conf` note: Podman's own, generated from the host's resolver
+  configuration), `hosts_file` ("the image's own") and `default_mounts_file` ("empty"); `network`
+  is "private" for the vendoring job (was "default"); in this local configuration
+  `rootless.probe_mounts` lists 38 mounts on Podman 6.2.1 (was 40: no `/etc/hosts`, no
+  `/run/secrets`) and 35 on Podman 5.7.0 on CI's Ubuntu (no `/proc/asound`,
+  `/sys/devices/virtual/powercap`, `/sys/fs/selinux` there). Neither count is an admission
+  threshold: each entry is checked against the rules for that container's role; a refused probe
+  prevents all jobs of that invocation, and an extra disallowed point specific to one job refuses
+  that job at its own check. Read the job's `container.mounts` for accepted destination/type entries
+  and `rootless.probe_mounts` for the earlier probe. Accept previous records without `container`,
+  `hosts_file` or `default_mounts_file`. For vendoring, accept historical `default` and current
+  `private`; offline jobs retain `none`. A refused pre-start slot may have only a refusal marker
+  and no JSON record. The council's containers are no longer created with `--rm`: the controller
+  explicitly removes the named container. After an interrupted controller, inspect the run's named
+  container before removing that container. A controller killed before cleanup cannot perform that
+  proof; a started gate can remain until its conmon deadline, set to the requested job timeout plus
+  60 seconds, and an initialized container can remain for operator cleanup.
+- **Stated, not judged:** what Podman writes into its own files; mount propagation after the
+  check (a configuration's `devices` entry makes Podman's own device-node mounts slaves of the
+  host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image
+  stores (not measured).
+
+## [0.11.2] - 2026-12-07
+
+**A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,
+a hook or a gate reach or report what lies outside what it was given: a repository whose Git
+directory links outside the allowed roots, a submodule whose Git directory does, a link on the way
+to a compared path, an untracked link to a FIFO, an untracked repository outside the roots, a root
+replaced while a server runs, filters a repository defines run by the hooks, the hooks' scratch
+repository inside the Git directory, a judge that inherited the variables that redirect Git, a gate
+that passed files it did not read, the review council's sandbox, and a quoted name that could close
+its own quotes: [DDF-2026-013](docs/advisories/DDF-2026-013.md). Thirty-two packages landed, each
+read by two or three reviewers.
+
+Know before installing: many refusals are the security fix itself, each with its remedy in the
+notes' Changed behaviour; `--fail-on` with a class or a security or integrity label refuses a file it
+did not read until `--accept-unread` names its kind (a list of shape labels alone does not
+trigger the unread-file refusal; a deletion does not count as unread; a matching selected label can
+still cause exit 7 in either case); the hooks' scratch repository is in the user's state directory, and a state directory
+inside the judged tree stops the hooks; a server refuses a root replaced since it started (restart
+it); 0.11.1's view cursors are refused; the scorer fingerprint moves; the council's gates run on
+Linux only. The hook state is still v13 and the ledger's form is unchanged. Known issues and stated
+limits are under [Known issues and stated limits](docs/release-notes/0.11.2.md#known-issues-and-stated-limits).
+
+The release binary is built on the owner's machine for Linux x86_64. The owner signs
+`RELEASE-MANIFEST.json` and `SHA256SUMS`. The owner's release run signs and pushes tag `v0.11.2` to
+GitLab, Gitea and Forgejo. Subsequent steps attach the release files on GitLab, mirror the tag and
+release page on GitHub, and publish the crates from the tagged commit on crates.io.
+
+### Security
+
+- **The look at a repository's Git directory takes up to 1,000,000 entries**
+- **A working-tree `review_change` reads the index as a stream**
+- **Every index entry Git reads as a submodule is looked at before a working-tree read**
+- **`review.change` (daemon, `rpc`, `mcp`): the initial `repo` refusal conceals the resolution cause, the repository-directory refusals omit the path Git resolved, and no answer repeats Git's words.**
+- **MCP's unsupported-version error repeats the client's value within a bound**
+- **An untracked link to a directory is refused before `git diff --no-index` is run on it, with words**
+- **Stated: a working-tree read can have Git refresh the index's timestamp cache.**
+- **`review_change` refuses a repository whose Git directory holds a symbolic link, a FIFO or a device**
+- **`review_change` looks at each submodule's Git directory before a working-tree read**
+- **`review_change` finds a repository once, no higher than its root**
+- **A working-tree read answers a gitlink whose entry is a regular file, or lies under one**
+- **A working-tree read answers a gitlink whose entry is a symbolic link**
+- **A submodule's `.git` file and `commondir` have their prefix and line ends read as Git reads them**
+- **A read whose compared paths pass through a symbolic link that leads outside the roots is refused**
+- **An untracked link is never read through**
+- **A read with untracked files looks at the untracked directories' `.git` before Git does**
+- **An untracked path in an error's words is shown safe and bounded**
+- **Stated: a FIFO at an in-repository `.gitattributes` or `.gitignore` holds a read**
+- **Changed behaviour, refused where 0.11.1 answered**
+- **Changed behaviour, refused where 0.11.1 returned a result or timed out**
+- **Git no longer reads its implicit system attributes file**
+- **Changed behaviour.**
+- **A root removed, renamed or replaced while a server runs is no root**
+- **Library.**
+- **Changed behaviour.**
+- **Changed behaviour: refuses where 0.11.1 passed.**
+- **Reports differently: escaped paths and lines retain their characters.**
+- **Reports differently: the canonical rank string.**
+- **A session's retained size is the parsed patch payload it holds, every field of the model counted**
+- **A data request line is parsed only when a linear scan's estimate of its parse is within the line's limit**
+- **The control requests skip the data admission queue.**
+- **Connections beyond every slot no longer hold the accept loop.**
+- **A new `--socket` parent is secured through a handle.**
+- **With `--log-format json` a panic is one JSON log line**
+- **Security (lane DS: the daemon's memory bounds)**: 3 more items, in the notes
+- **A filter the repository's own configuration defines no longer runs when `GIT_CONFIG` is inherited**
+- **An inherited `GIT_REFERENCE_BACKEND` or `GIT_QUARANTINE_PATH` no longer changes an answer**
+- **Reports differently (lane ENV-2)**: an operator's own setting of one of the three variables no longer applies to the product's reads
+
+### The agent hooks and `agent check`
+
+- **A hook whose session lock file was found removed or replaced writes nothing over another hook's state**
+- **A `flock` refusal is no longer taken as a file system without locks whatever its errno.**
+- **Changed from 0.11.1: a hook that cannot save its state now gives FAIL STANDS or no advice where 0.11.1 wrote.**
+- **A hold let through at a stop that cannot save is said as a hold.**
+- **A process that removes the session's lock file at every attempt no longer costs a stop its whole wait in CPU**
+- **`agent doctor`'s link `policy_accepted` looks at the project lock.**
+- **A hook no longer runs a filter the repository's configuration defines.**
+- **`agent check --require-pass` refuses a pass the check cannot tie to a stop of the session**
+- **`agent check` says how a cause a stop holds once blocks**
+- **Changed from 0.11.1: a hook names a failing Git command with its exit status and a fixed sentence, and repeats none of Git's words.**
+- **A hook's look at a working tree runs none of the repository's filters**
+- **A hook's look at the submodules runs none of a submodule's filters**
+- **A start that could not be recorded says what holds**
+- **A quoted path cannot close its quotes**
+- **`agent doctor --gate` and the session-start hook show every name in a check's detail quoted, and the doctor prints no control character**
+- **This program's path stands in a code span only when no character of it can close one.**
+- **Changed behaviour.**
+- **Not changed here, in the register:**
+- **The hooks' scratch repository is made in the user's state directory**
+- **Changed behaviour, refused where 0.11.1 answered**
+- **The repository's `info/exclude` is read only as a regular file**
+- **Changed behaviour, refused where 0.11.1 answered:**
+- **Six more inherited Git variables are removed from every Git call the product makes**
+- **The judge is started without the Git variables that widen its arguments**
+
+### The review council
+
+- **The review council's gate containers get only the environment their record lists**
+- **Rootless is judged, not assumed**
+- **Programs are found in absolute `PATH` entries only**
+- **Reviewers start with an allow-listed environment**
+- **Model text reaches tuicr notes escaped**
+- **The council's smaller refusals**
+- **The antipatterns gate fails lint waivers above item level**
+- **The local gate runs the council's planted-breach suite against real Podman**
+- **The council's gates run on Linux only**
+- **Changed behaviour (review council)**: 14 more items, in the notes
+
+### Ranking
+
+- **Six more token forms are `secret_like`**
+- **The seven token forms 0.10.0 added no longer take the places kept for release 0.8.3's items**
+- **Reports differently.**
+- **A raw identifier that begins `r#unsafe` and goes on with an ASCII letter, digit or `_` reads as the plain name**
+- **Reports less than 0.11.1.**
+- **Reports more**
+- **Tests**
+
+### The clients: the cockpit, views, the daemon's clients, the SDKs and the learning store
+
+- **A daemon's early answer is read when the client's write breaks as "not connected"**
+- **`deep-diff-forge-agent`, `grounding_of`: A note is classified as grounded when its recorded source is the reserved engine ID and its evidence list is nonempty.**
+- **The cockpit shows `\` notes**
+- **`review` reads a patch that is not UTF-8**
+- **`review` with its standard output redirected refuses**
+- **One frame grows linearly in files and directories**
+- **A signal gives the terminal back.**
+- **`review` says which flag had no effect**
+- **Smaller corrections in the cockpit**
+- **The cockpit builds the engine's notes itself, and every note a caller passes is an agent's**
+- **Changed behaviour (library).**
+- **A cursor of `review.outline`, `review.hunks` and `review.change` (and `--outline`, `--hunks`, `review_outline`, `review_hunks`, `review_change`) continues a listing only on an engine whose listing gives every position the same unit**
+- **Parameters are read as their schema says**
+- **`findings.verify` judges an agent's identity as it keeps it**
+- **MCP's summaries are bounded in bytes, as written, and no line the server writes is over its line cap**
+- **A view page over its budget says so**
+- **The Python client raises what it promises**
+- **What the paging check refuses is held by tests in both clients**
+- **"A parse failure's message is cut before the text of the line it quotes" is cut from both clients' documentation**
+- **The evidence says what it holds**
+- **What the reference says of the clients is what they do**
+- **`learn record` no longer writes the record that makes the store unreadable**
+- **A store replaced while `learn record` waits takes no record.**
+- **`learn` shows a refused receipt's and a stored line's error safely**
+- **Changed behaviour.**
+
+### Documents
+
+- **`chain-contract` names every command that reads stdin and every exception to its exit on a failed write.**
+- **`claude-code-contract` no longer promises "future JSON/JSONL modes" or a `--human`.**
+- **Documents:**
+- **`SECURITY.md` has one table of deployments and adversaries**
+- **Sentences of `SECURITY.md` corrected to the code**
+- **`review_change`'s refusal of a link in the Git directory says what it refuses**
+- **`SECURITY.md`'s daemon sentences say what holds**
+- **The council's sandbox is not said to be rootless unchecked**
+- **"A repository's own filters never run" is narrowed**
+- **Threat table, row 6 and L6a, say what the hooks do with links inside the Git directory**
+- **The daemon's reference and operations documents say the same**
+- **The reference says that the views of a Git change differ by surface**
+- **`agent-hooks.md` says what `agent check` establishes**
+- **`agent-hooks.md` states what a filter driver does to a stop's patch**
+- **Smaller texts made true**
+- **Copies that contradicted the corrected texts**
+- **A start whose session state cannot be used says where its stops are judged**
+
+### Tests, the gate and CI
+
+- **The daemon crate's tests wait with a bound**
+- **The local gate runs per commit what each commit can break, and the release runs it all**
+- **Tests and a gate step that went red beside another build wait for the state they assert about, or say that they did not get it**
+- **The no-leak canary**
+- **The 64 MiB index-listing member's paths fit macOS's limit**
+
+### Dependencies
+
+- **`nix` 0.31.3 to 0.32.0**
+- **CodeQL action 4.39.1 to 4.39.4**
+- **`softprops/action-gh-release` 3.0.3 to 3.0.4**
+- **`cargo-deny-action` pinned to the commit of its v2.1.1 release**
+- **CodeQL action 4.39.4 to 4.39.5**
+- **`ra-ap-rustc_lexer` 0.185.0 to 0.186.0**
+
+Full notes: [docs/release-notes/0.11.2.md](docs/release-notes/0.11.2.md)
+
 ## [0.11.1] - 2026-11-30
 
 **The release that closes the hole 0.11.0 stated too narrowly.** In 0.11.0 a commit that a
