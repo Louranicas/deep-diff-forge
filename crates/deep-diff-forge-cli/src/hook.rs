@@ -4586,6 +4586,30 @@ mod tests {
         assert!(!text.contains("diff_suppressed:a1"), "{text}");
     }
 
+    /// Ruling 1 of lane CLI, row 1: where only the advice hook is not registered, the start says
+    /// that the stop's own readiness checks passed, in Astra's words.
+    #[test]
+    fn the_contract_says_when_only_the_advice_hook_is_missing() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let fresh = StartBase::Commit { id, resumed: false };
+        let advice = contract(
+            "/r",
+            fresh,
+            &[(
+                ADVICE_REGISTERED.to_owned(),
+                "no PostToolUse hook".to_owned(),
+            )],
+            false,
+            None,
+        );
+        assert!(
+            advice.contains(
+                "- PostToolUse advice is not registered. The stop readiness checks passed.\n"
+            ),
+            "{advice}"
+        );
+    }
+
     /// Independent review of the hooks, HR-L-3 and HR-H-2: the start says what the session's
     /// changes are measured from, and promises judgment only when no link of the chain is
     /// missing. It used to say "stops will be judged" whenever a judge and a policy file were
@@ -4651,20 +4675,6 @@ mod tests {
                 "- The judge answered the readiness probe. Weak checks: policy_protects_itself: a change passes.\n"
             ),
             "{weak}"
-        );
-        // only the advice hook is not registered: the stop's own links passed
-        let advice = contract(
-            "/r",
-            fresh,
-            &[link(ADVICE_REGISTERED, "no PostToolUse hook")],
-            false,
-            None,
-        );
-        assert!(
-            advice.contains(
-                "- PostToolUse advice is not registered. The stop readiness checks passed.\n"
-            ),
-            "{advice}"
         );
         // many links, long details: counted and cut
         let many: Vec<(String, String)> = (0..9)
