@@ -10707,12 +10707,21 @@ const SEAL_WORD: &str = "seal-rankers";
 /// came first). With no deadline given (the helper run by hand) it has its own eight seconds,
 /// as before.
 fn seal_rankers(args: &[String]) {
-    // (its own eight seconds start before it reads its input: a parent that holds standard
-    // input open cannot give it more time; ruling 3 row 1 of lane HOOKS)
-    let started = now();
-    let deadline = helper_bound(helper_deadline(), started);
+    let deadline = helper_deadline_by(&now, &helper_deadline);
     let list = sealed_list(&rankers(args), deadline, &file_sha256, &now);
     emitln!("{}", Value::Array(list));
+}
+
+/// The helper's deadline: `clock` is read first, where its own eight seconds start, then `read`
+/// gives the moment its parent gives on standard input ([`helper_deadline`]), and the two are
+/// bounded by [`helper_bound`]. The order is the point: a parent that holds standard input open
+/// cannot give the helper more time (rulings 3 and 4 of lane HOOKS; Vesper and Astra).
+fn helper_deadline_by(
+    clock: &dyn Fn() -> std::time::Instant,
+    read: &dyn Fn() -> Option<std::time::Instant>,
+) -> std::time::Instant {
+    let started = clock();
+    helper_bound(read(), started)
 }
 
 /// The moment the helper stops hashing: the moment its parent `given` ([`helper_deadline`]), never
@@ -19421,6 +19430,28 @@ mod tests {
         assert!(
             waited >= Duration::from_millis(300) && waited < Duration::from_secs(10),
             "the helper was ended after {waited:?}, not at its 300 ms"
+        );
+    }
+
+    /// KI-387, rulings 3 and 4 of lane HOOKS (Vesper and Astra): the helper's own eight seconds
+    /// start before it reads its input ([`helper_deadline_by`]), on a fake monotonic clock: no
+    /// machine time, no scheduling. Built at `722c4009` they started after the read.
+    #[test]
+    fn the_helpers_own_time_starts_before_it_reads_its_input() {
+        // ruling 4 of lane HOOKS (Astra's fix): the reader advances a fake monotonic clock by nine
+        // seconds and gives no deadline, as a parent that holds standard input open and then
+        // closes it; the helper's deadline is the instant it began plus its own eight seconds
+        let began = now();
+        let at = std::cell::Cell::new(began);
+        let clock = || at.get();
+        let read = || {
+            at.set(at.get() + Duration::from_secs(9));
+            None
+        };
+        assert_eq!(
+            helper_deadline_by(&clock, &read),
+            began + RANKER_SEAL_LIMIT,
+            "the helper's own eight seconds started after it read its input"
         );
     }
 
