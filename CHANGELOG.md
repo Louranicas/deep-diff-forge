@@ -294,7 +294,6 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image
   stores (not measured).
 
-## [0.11.2] - 2026-12-07
 ## [0.11.2] - 2026-12-08
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,
