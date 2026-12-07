@@ -491,9 +491,33 @@ pub(crate) fn range_words(base: &str, first_seen_now: bool, moved: bool) -> Stri
         )
     } else {
         // (a file that was untracked when the session began is in the range too: "since this
-        // session began" called it new since then, register KI-362, a real client session)
+        // session began" called it new since then, register KI-362, a real client session; the
+        // words are Astra's, ruling 1 of lane CLI, row 2: "this includes what was uncommitted
+        // when it began" read as a promise, where an edit undone since is in no range)
         format!(
-            "changes since commit {short}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)"
+            "changes measured from commit {short}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)"
+        )
+    };
+    if moved {
+        words.push_str("; the branch has moved and no longer contains that commit");
+    }
+    words
+}
+
+/// What the advice after a tool call says it compared: the working tree as it is now, against the
+/// commit the session began from (`first_seen_now`, `moved`: as [`range_words`]). Astra's words,
+/// ruling 1 of lane CLI, row 2: "changes still present in the working tree relative to that
+/// commit", with the commit named, since the advice names no commit before them; a change that
+/// is only staged, or that was undone, is in no advice.
+pub(crate) fn advice_range_words(base: &str, first_seen_now: bool, moved: bool) -> String {
+    let short = short_id(base, 7);
+    let mut words = if first_seen_now {
+        format!(
+            "changes still present in the working tree relative to commit {short}, which HEAD named when this session's hooks first ran"
+        )
+    } else {
+        format!(
+            "changes still present in the working tree relative to commit {short}, where this session began"
         )
     };
     if moved {
@@ -3387,7 +3411,7 @@ mod tests {
         }
     }
 
-    const RANGE: &str = "changes since commit 0123456, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)";
+    const RANGE: &str = "changes measured from commit 0123456, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)";
 
     /// Every kind of unit of a stop at its largest, at once.
     fn crowded_units() -> Vec<TreeJudged> {
@@ -4490,7 +4514,7 @@ mod tests {
         let one = finding("check_suppressed", "src/a.rs", 12, "#[allow(dead_code)]");
         let Advice { text, listed } = advice(&[&one], &texts, RANGE).unwrap();
         assert_eq!(listed, 1);
-        assert!(text.starts_with("deep-diff-forge: 1 new finding in the changes since commit 0123456, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time). This is advice; nothing is blocked.\n"), "{text}");
+        assert!(text.starts_with("deep-diff-forge: 1 new finding in the changes measured from commit 0123456, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since). This is advice; nothing is blocked.\n"), "{text}");
         // the range is not called the session's own: a pull brings other people's commits into it
         assert!(!text.contains("your changes"), "{text}");
         assert!(text.contains("- \"src/a.rs\":12: check_suppressed@line (integrity, new side, read as lexical); repairs: check_suppressed:a1, check_suppressed:a2.\n"), "{text}");
@@ -4774,7 +4798,11 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             range_words(id, false, false),
-            "changes since commit 0123456, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)"
+            "changes measured from commit 0123456, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)"
+        );
+        assert_eq!(
+            advice_range_words(id, false, false),
+            "changes still present in the working tree relative to commit 0123456, where this session began"
         );
         // a session whose start was not recorded cannot say more than where HEAD was
         let first = range_words(id, true, false);

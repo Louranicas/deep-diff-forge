@@ -3319,8 +3319,13 @@ enum Subject {
     Nothing,
     /// Nothing, and that must be said.
     Unjudged(Why),
-    /// The commit the session began from, with the words a message says it in.
-    Range { base: String, words: String },
+    /// The commit the session began from, with the words a message says it in, and those the
+    /// advice after a tool call says it in ([`hook::advice_range_words`]).
+    Range {
+        base: String,
+        words: String,
+        advice: String,
+    },
 }
 
 const ORPHAN: &str = "this session began on a branch with no commit (an orphan branch) in a repository that has commits, so there is no commit to measure its changes from";
@@ -3340,6 +3345,7 @@ fn subject(work: &Work, deadline: Deadline) -> Subject {
                     hook::range_words(id, !work.project.by_start, moved),
                     hook::ALREADY_THERE
                 ),
+                advice: hook::advice_range_words(id, !work.project.by_start, moved),
             }
         }
         Base::Orphan => Subject::Unjudged(Why::new(ReasonClass::PlaceOrphan, ORPHAN)),
@@ -4027,7 +4033,7 @@ fn advice_for(
     let (base, range) = match subject(work, deadline) {
         Subject::Nothing => return Ok(None),
         Subject::Unjudged(reason) => return Err(reason.text),
-        Subject::Range { base, words } => (base, words),
+        Subject::Range { base, advice, .. } => (base, advice),
     };
     let scratch = Scratch::new(&work.place, None)?;
     let changed = change(
@@ -11688,7 +11694,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                 message: Some(hook::unjudged_message(&reason.text)),
             }
         }
-        Subject::Range { base, words } => {
+        Subject::Range { base, words, .. } => {
             // Without the commits that were there when the session began, its own cannot be
             // told from them; without the ones that were judged, they would be judged again.
             let lists = session

@@ -445,9 +445,12 @@ These seven CLI changes preserve their integration base's decisions and exit sta
   this session began (commit 0123456; this includes commits pulled or made by others in that
   time)", and a session's start said the advice tells "what is new in that working tree since this
   session began": a file that was untracked before the session began was called new since then.
-  They say "changes since commit 0123456, where this session began (this includes what was
-  uncommitted when it began, and commits pulled or made by others in that time)" and "since the
-  commit this session began from". What is measured is unchanged.
+  The stop's messages say "changes measured from commit 0123456, where this session began (these
+  may include earlier uncommitted changes and commits pulled or made by others since)", the advice
+  "changes still present in the working tree relative to commit 0123456, where this session
+  began", and the start "since the commit this session began from" (the words are Astra's, ruling 1
+  of lane CLI: an edit undone since the start is in no range, and a change only staged is in no
+  advice). What is measured is unchanged.
 - **Reports differently than the 0.11.3 integration base: the council's size refusal at exactly
   its limit** (register KI-385; the check and its message came after 0.11.2, with lane
   GATE-MOUNTS). Compared with the 0.11.3 integration base after GATE-MOUNTS, a mount-table answer

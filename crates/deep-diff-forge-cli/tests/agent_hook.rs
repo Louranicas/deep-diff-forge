@@ -2822,7 +2822,7 @@ fn work_and_policy_the_session_committed_are_judged_from_where_it_began() {
     let (script, log, _) = failing_judge(&scratch);
     let base = git(&root, &["rev-parse", "HEAD"]);
     let since = format!(
-        "changes since commit {}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)",
+        "changes measured from commit {}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)",
         &base[..7]
     );
 
@@ -2943,7 +2943,7 @@ fn a_base_the_branch_left_is_still_judged_and_one_that_is_gone_is_unjudged() {
     let reason = blocked(&decision);
     assert!(
         reason.contains(&format!(
-            "changes since commit {}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time); the branch has moved and no longer contains that commit",
+            "changes measured from commit {}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since); the branch has moved and no longer contains that commit",
             &second[..7]
         )),
         "{reason}"
@@ -4738,7 +4738,7 @@ fn a_failure_blocks_once_in_a_session_also_over_later_turns() {
         assert!(!reason.contains(unfit), "{unfit}: {reason}");
     }
     assert!(
-        reason.contains("and commits pulled or made by others in that time")
+        reason.contains("and commits pulled or made by others since)")
             && reason.contains("what they name in work it did not make is for a person"),
         "{reason}"
     );
@@ -4766,7 +4766,7 @@ fn a_failure_blocks_once_in_a_session_also_over_later_turns() {
     std::fs::write(root.join("new.rs"), "#[allow(unused)]\nfn n() {}\n").unwrap();
     let advice = hook("post-tool", &[], &input("PostToolUse", &root, "s", false)).1;
     assert!(
-        advice.contains("new findings in the changes since commit ")
+        advice.contains("new findings in the changes still present in the working tree relative to commit ")
             && !advice.contains("your changes"),
         "{advice}"
     );
@@ -17225,21 +17225,21 @@ fn setup_says_beside_the_mcp_line_that_it_reads_no_repository() {
 
 /// Register KI-362 (a client session of 0.11.2): a file that was untracked before the session
 /// began was called new "in the changes since this session began" by the advice and the stop;
-/// it is measured against the commit the session began from, and both say that now. The words
-/// are true of a file made during the session too (the second file).
+/// both name the commit they measure from now, and (ruling 1 of lane CLI, row 2, Astra's words)
+/// promise nothing of what was uncommitted then: the stop's range "may include earlier
+/// uncommitted changes", and the advice speaks of "changes still present in the working tree".
+/// The words are true of a file made during the session too (the second file).
 #[test]
 fn a_file_untracked_before_the_session_is_not_said_to_be_new_since_it_began() {
     let scratch = Scratch::new("cli-untracked-before");
     let root = repository(&scratch);
     let base = git(&root, &["rev-parse", "--short=7", "HEAD"]);
+    let base = base.trim();
     let range = format!(
-        "changes since commit {}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)",
-        base.trim()
+        "changes measured from commit {base}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)"
     );
-    // a credential-shaped line, built here from parts
-    let token = ["gh", "p_", "a1B2c3D4e5F6g7H8i9J0", "k1L2m3N4o5P6q7R8"].concat();
     std::fs::create_dir(root.join("config")).unwrap();
-    std::fs::write(root.join("config/app.env"), format!("API_TOKEN={token}\n")).unwrap();
+    std::fs::write(root.join("config/app.env"), format!("API_TOKEN={}\n", token())).unwrap();
     let begun = start(&root, "s1");
     assert!(
         begun.contains(
@@ -17249,15 +17249,11 @@ fn a_file_untracked_before_the_session_is_not_said_to_be_new_since_it_began() {
         begun.len()
     );
     std::fs::write(root.join("made-now.rs"), "fn made() {}\n").unwrap();
-    let (code, stdout, _) = hook("post-tool", &[], &input("PostToolUse", &root, "s1", false));
-    let advice: Value = serde_json::from_str(&stdout).unwrap_or_default();
-    let advice = advice["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap_or_default();
+    let advice = advice_in(&root, "s1");
     assert!(
-        code == 0
-            && advice.starts_with(&format!("deep-diff-forge: 1 new finding in the {range}"))
-            && !advice.contains("since this session began"),
+        advice.starts_with(&format!(
+            "deep-diff-forge: 1 new finding in the changes still present in the working tree relative to commit {base}, where this session began. This is advice; nothing is blocked.\n"
+        )) && !advice.contains("since this session began"),
         "advice: {} bytes",
         advice.len()
     );
@@ -17271,6 +17267,66 @@ fn a_file_untracked_before_the_session_is_not_said_to_be_new_since_it_began() {
     assert!(
         reason.contains(&format!("({range}; ")) && !reason.contains("since this session began"),
         "stop: {} bytes",
+        reason.len()
+    );
+}
+
+/// A credential-shaped value, built here from parts.
+fn token() -> String {
+    ["gh", "p_", "a1B2c3D4e5F6g7H8i9J0", "k1L2m3N4o5P6q7R8"].concat()
+}
+
+/// The advice the hook after a tool call gives in `session`, or "" when it says nothing.
+fn advice_in(root: &Path, session: &str) -> String {
+    let (code, stdout, _) = hook(
+        "post-tool",
+        &[],
+        &input("PostToolUse", root, session, false),
+    );
+    assert_eq!(code, 0, "post-tool: {} bytes", stdout.len());
+    let advice: Value = serde_json::from_str(&stdout).unwrap_or_default();
+    advice["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Ruling 1 of lane CLI, row 2, Astra's two fixtures: what was uncommitted when the session began
+/// is in no range once it is undone, and a change that is only staged is in no advice. (a) A
+/// tracked file edited before the start and restored after it: the advice and the stop are
+/// silent. (b) An edit staged before the start, with the working file restored: the advice is
+/// silent (the working tree equals the commit) and the stop judges what is staged.
+#[test]
+fn earlier_uncommitted_changes_are_measured_only_while_they_are_there() {
+    let scratch = Scratch::new("cli-earlier-uncommitted");
+    let root = repository(&scratch);
+    let (script, _, exit_file) = judge(
+        &scratch,
+        &verdict("fail", "no-secrets", "secret_like", "a.rs"),
+    );
+    std::fs::write(&exit_file, "7").unwrap();
+    let committed = std::fs::read_to_string(root.join("a.rs")).unwrap();
+    let edited = format!("{committed}const KEY: &str = \"{}\";\n", token());
+    // (a) edited before the start, restored after it
+    std::fs::write(root.join("a.rs"), &edited).unwrap();
+    start(&root, "undone");
+    std::fs::write(root.join("a.rs"), &committed).unwrap();
+    let advice = advice_in(&root, "undone");
+    assert_eq!(advice.len(), 0, "undone: advice");
+    let decision = stop_from(&root, "undone", &script);
+    assert!(decision.is_null(), "undone: the stop said something");
+    // (b) staged before the start, the working file restored: advice silent, the stop judges it
+    std::fs::write(root.join("a.rs"), &edited).unwrap();
+    git(&root, &["add", "a.rs"]);
+    std::fs::write(root.join("a.rs"), &committed).unwrap();
+    start(&root, "staged");
+    let advice = advice_in(&root, "staged");
+    assert_eq!(advice.len(), 0, "staged: advice");
+    let decision = stop_from(&root, "staged", &script);
+    let reason = blocked(&decision);
+    assert!(
+        reason.contains("Staged changes in ") && reason.contains("FAIL"),
+        "staged: stop of {} bytes",
         reason.len()
     );
 }
