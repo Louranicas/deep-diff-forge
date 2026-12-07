@@ -17140,6 +17140,58 @@ fn setup_says_beside_the_mcp_line_that_it_reads_no_repository() {
     }
 }
 
+/// Register KI-362 (a client session of 0.11.2): a file that was untracked before the session
+/// began was called new "in the changes since this session began" by the advice and the stop;
+/// it is measured against the commit the session began from, and both say that now. The words
+/// are true of a file made during the session too (the second file).
+#[test]
+fn a_file_untracked_before_the_session_is_not_said_to_be_new_since_it_began() {
+    let scratch = Scratch::new("cli-untracked-before");
+    let root = repository(&scratch);
+    let base = git(&root, &["rev-parse", "--short=7", "HEAD"]);
+    let range = format!(
+        "changes since commit {}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)",
+        base.trim()
+    );
+    // a credential-shaped line, built here from parts
+    let token = ["gh", "p_", "a1B2c3D4e5F6g7H8i9J0", "k1L2m3N4o5P6q7R8"].concat();
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(root.join("config/app.env"), format!("API_TOKEN={token}\n")).unwrap();
+    let begun = start(&root, "s1");
+    assert!(
+        begun.contains(
+            "- After a tool call you may be told what is new in that working tree since the commit this session began from: "
+        ),
+        "start: {} bytes",
+        begun.len()
+    );
+    std::fs::write(root.join("made-now.rs"), "fn made() {}\n").unwrap();
+    let (code, stdout, _) = hook("post-tool", &[], &input("PostToolUse", &root, "s1", false));
+    let advice: Value = serde_json::from_str(&stdout).unwrap_or_default();
+    let advice = advice["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        code == 0
+            && advice.starts_with(&format!("deep-diff-forge: 1 new finding in the {range}"))
+            && !advice.contains("since this session began"),
+        "advice: {} bytes",
+        advice.len()
+    );
+    let (script, _, exit_file) = judge(
+        &scratch,
+        &verdict("fail", "no-secrets", "secret_like", "config/app.env"),
+    );
+    std::fs::write(&exit_file, "7").unwrap();
+    let decision = stop_from(&root, "s1", &script);
+    let reason = blocked(&decision);
+    assert!(
+        reason.contains(&format!("({range}; ")) && !reason.contains("since this session began"),
+        "stop: {} bytes",
+        reason.len()
+    );
+}
+
 /// The records of the project's ledger (F11), each line as JSON; none when it is not there.
 fn ledger(root: &Path) -> Vec<Value> {
     std::fs::read_to_string(root.join(".git/deep-diff-forge/ledger.jsonl"))

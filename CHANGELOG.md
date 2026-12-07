@@ -427,6 +427,14 @@ differently.
   --allow-repo, review_change reads no repository (review_outline and review_hunks still work on a
   patch): print this again with --allow-repo PATH to name one." before it; standard error and the
   `--json` document are unchanged.
+- **Reports differently than 0.11.2: what the hooks measure from is named as a commit** (register
+  KI-362). The advice after a tool call and the stop's messages named their range "changes since
+  this session began (commit 0123456; this includes commits pulled or made by others in that
+  time)", and a session's start said the advice tells "what is new in that working tree since this
+  session began": a file that was untracked before the session began was called new since then.
+  They say "changes since commit 0123456, where this session began (this includes what was
+  uncommitted when it began, and commits pulled or made by others in that time)" and "since the
+  commit this session began from". What is measured is unchanged.
 - **Reports differently than 0.11.2: the council's size refusal at exactly its limit** (register
   KI-385). A Podman answer of exactly 65,536 bytes is refused, as before, read whole: the read cannot
   tell it from a longer one. It was said to be "larger than the controller reads (65536 bytes)"; the

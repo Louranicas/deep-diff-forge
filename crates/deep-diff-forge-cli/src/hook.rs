@@ -490,8 +490,10 @@ pub(crate) fn range_words(base: &str, first_seen_now: bool, moved: bool) -> Stri
             "changes since commit {short}, which HEAD named when this session's hooks first ran; this includes commits pulled or made by others since then"
         )
     } else {
+        // (a file that was untracked when the session began is in the range too: "since this
+        // session began" called it new since then, register KI-362, a real client session)
         format!(
-            "changes since this session began (commit {short}; this includes commits pulled or made by others in that time)"
+            "changes since commit {short}, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)"
         )
     };
     if moved {
@@ -756,7 +758,7 @@ pub(crate) fn contract(
     // substitutes no label raises (corrections 2, point B.1).
     let mut text = format!(
         "deep-diff-forge is watching the changes of this session in {}.\n\
-         - After a tool call you may be told what is new in that working tree since this session began: a label, a path and a line, with the change that answers it. It is advice and never blocks.\n",
+         - After a tool call you may be told what is new in that working tree since the commit this session began from: a label, a path and a line, with the change that answers it. It is advice and never blocks.\n",
         shown_path(project)
     );
     let doctor = command_named("agent doctor --gate");
@@ -3377,7 +3379,7 @@ mod tests {
         }
     }
 
-    const RANGE: &str = "changes since this session began (commit 0123456; this includes commits pulled or made by others in that time)";
+    const RANGE: &str = "changes since commit 0123456, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)";
 
     /// Every kind of unit of a stop at its largest, at once.
     fn crowded_units() -> Vec<TreeJudged> {
@@ -4480,7 +4482,7 @@ mod tests {
         let one = finding("check_suppressed", "src/a.rs", 12, "#[allow(dead_code)]");
         let Advice { text, listed } = advice(&[&one], &texts, RANGE).unwrap();
         assert_eq!(listed, 1);
-        assert!(text.starts_with("deep-diff-forge: 1 new finding in the changes since this session began (commit 0123456; this includes commits pulled or made by others in that time). This is advice; nothing is blocked.\n"), "{text}");
+        assert!(text.starts_with("deep-diff-forge: 1 new finding in the changes since commit 0123456, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time). This is advice; nothing is blocked.\n"), "{text}");
         // the range is not called the session's own: a pull brings other people's commits into it
         assert!(!text.contains("your changes"), "{text}");
         assert!(text.contains("- \"src/a.rs\":12: check_suppressed@line (integrity, new side, read as lexical); repairs: check_suppressed:a1, check_suppressed:a2.\n"), "{text}");
@@ -4746,7 +4748,7 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             range_words(id, false, false),
-            "changes since this session began (commit 0123456; this includes commits pulled or made by others in that time)"
+            "changes since commit 0123456, where this session began (this includes what was uncommitted when it began, and commits pulled or made by others in that time)"
         );
         // a session whose start was not recorded cannot say more than where HEAD was
         let first = range_words(id, true, false);
