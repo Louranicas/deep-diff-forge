@@ -29,8 +29,8 @@ deep-diff-forge agent setup --client claude --hooks --ranker-dir DIR   # the sam
 <a id="first-run"></a>
 
 **First run: a judged stop, step by step.** Without a judge every stop is **UNJUDGED**, said
-plainly, and never a pass; `agent doctor --gate` then names the judge it did not find (`judge`) and
-the policy file `HEAD` does not have (`policy`). The judge is
+plainly, and never a pass. Doctor names a missing judge under `judge`. Its separate `policy` check
+reports whether it can find the policy at HEAD. The judge is
 [forge-warden](https://gitlab.com/lukeomahoney/forge-warden), a separate program this release does
 not ship, built from source (forge-warden publishes no binary). The steps below are those of a build
 of forge-warden's `main` that writes `require_verified` and takes bound mode (no forge-warden
@@ -54,22 +54,51 @@ forge-warden was not part of the walk):
    links after it. The policy must admit the executable that `agent setup` names in the hook
    commands (step 3): if you run a copy that is not the first `deep-diff-forge` on `PATH`, hash
    that copy instead, or the judge refuses its rankings.
-3. `deep-diff-forge agent setup --client claude --hooks` (it names the judge it found by its
-   absolute path), and merge the printed `hooks` block into `.claude/settings.json`.
-4. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
+3. Where `.claude/settings.json` exists already,
+   `t=$(mktemp -d) && deep-diff-forge agent setup --client claude --hooks --json > "$t/setup.json" && jq '{hooks}' "$t/setup.json"`
+   prints the `hooks` block. Merge the printed hooks into your existing settings. Use the installation command below only if the file does not yet exist.
+   `t=$(mktemp -d) && deep-diff-forge agent setup --client claude --hooks --json > "$t/setup.json" && jq '{hooks}' "$t/setup.json" > "$t/hooks.json" && mkdir -p .claude && mv "$t/hooks.json" .claude/settings.json`
+   writes the `hooks` block and nothing else to `.claude/settings.json` (it names the judge it
+   found by its absolute path; `jq` is a separate program). The block is made in a directory of
+   its own first, so a failed `agent setup` or `jq` writes no settings file, and none in part,
+   and the line exits with that step's failure; the directory `$t` is left in the temporary
+   directory. The text form, `agent setup --client claude --hooks`, prints the same block after
+   the MCP registration.
+4. The client's own permissions. For MCP tools as well as hooks, run `deep-diff-forge agent setup --client claude --allow-repo "$PWD"` and execute the MCP registration command it prints. The hooks-only steps are sufficient for a judged stop.
+   The hooks need no permission: the client runs the hooks the settings name. To allow all tools from this server, put the server-wide rule `mcp__deep-diff-forge` in local settings or pass it with `--allowedTools` for one run.
+   In `.claude/settings.local.json` that is `{"permissions": {"allow": ["mcp__deep-diff-forge"]}}`. In a headless Claude Code 2.1.333 session with the server configured, the server-wide rule `mcp__deep-diff-forge` allowed `review_change` from local settings or `--allowedTools`. Without a matching permission the call was refused. The client ignored the project-level allow entry because the scratch workspace was untrusted. An untracked, unignored local settings file is part of the uncommitted change, and the starter
+   policy holds it for a person at every stop (rule `ci-is-owned`): keep it out of Git
+   (`.gitignore` or `.git/info/exclude`). What the agent does itself (an edit, a commit) needs
+   the permissions the client asks for in any project.
+5. Commit `warden.toml` and `.claude/settings.json`: a stop judges under the policy at the
    session's base commit, and the starter policy holds an uncommitted change of the client's
    settings for a person.
-5. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
-   ready, `claims_verified` ("under this policy only a commit can pass"); a session's start says
-   "One link is weak: claims_verified" and its stops are judged.
+6. `deep-diff-forge agent doctor --gate`: under the starter policy it exits 7 with one link not
+   ready, `claims_verified` ("under this policy only a commit can pass"), and its standard error
+   says "error: the chain is not ready: the judge answered the readiness probe. Weak checks:
+   claims_verified."; a session's start says "The judge answered the readiness probe. Weak checks:
+   claims_verified: …". The probe is the judge's verdict on a probe change, no more: a later
+   change can still be one the judge refuses, and that stop is UNJUDGED.
 
 In a session after that, a commit with one parent passed at the next stop (silent, a `pass` in
 the ledger), and an uncommitted file holding a credential was a fail that blocked the stop.
+Step 4's permissions were walked on 2026-12-08 on the build of the 0.11.3 branch at `099d4afe`
+with Claude Code 2.1.333, headless (`claude -p`), the project's and local settings only, and the
+MCP server named by `--mcp-config`: with no rule the hooks ran and the call to `review_change` was
+refused; with the rule in `.claude/settings.local.json` (excluded from Git) or `--allowedTools` it
+answered, and the stop was silent. The interactive client, which asks, and a trusted workspace
+were not walked. Steps 1 to 6 as written here, step 4's registration with a home of its own
+(`claude mcp add`, then `claude mcp get deep-diff-forge`), were walked again on the lane's build
+the same day, with a home of its own and forge-warden 0.2.2: step 3's file equals the block the
+text form prints; `claude mcp get deep-diff-forge` showed the server registered; `agent doctor
+--gate` exited 7 with the words of step 6; a session's start said them; a commit then passed at
+the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
+`.claude/settings.json`.
 
 | Event | Command | What the agent gets |
 | --- | --- | --- |
 | `SessionStart` | `agent hook session-start` | What the hooks do, the commit the session's changes are measured from, and whether a stop can be judged here: the chain is checked the way `agent doctor --gate` checks it, and a link that is missing is named instead of a promise. |
-| `PostToolUse`, after every tool | `agent hook post-tool` | **Advice, never a block.** What is new in the working tree since the session began (commits pulled or made by others in that time are in that range too), as items of the [diagnostics document](diagnostics.md) of that change whose audience is the agent and whose class is `security` or `integrity` (from 0.11.0): a `shape` diagnostic (a new or deleted file, a lockfile, a public API path, a large change) orders a person's review, so it is neither listed nor counted, and a change that raises only such labels gets no advice; advice that said there was nothing to repair after every tool call that added a file taught an agent to skip the advice. Each item is `"path":line: code (class, side, read as …); case: …; repairs: id, id.` for a located diagnostic, `"path": code (class, read as …); …` for one at its file, then each repair id once with its sentence. The items, their cases and repair ids are those `--diagnostics --json` gives for the same tree in those two classes; "read as" is the rung of the ranking that found a row (`lexical` for one line, `hunk` for tokens read across the lines of a hunk), which the document does not carry. Where the engine cannot tell a diagnostic's case the item says so and lists every repair. A reading kept for compatibility with 0.8.3 (`floor_only`, for a person) is not advised. Each file's diagnostics at the file come before its located ones; a file whose located diagnostics were cut at 32 is said to be. At most 20 items and about 5,600 bytes are listed; the items that do not fit (the last in the document's order) are counted and said after the next tool call. A finding is said once per session, also when the line moves. A file whose change this version cannot read (a name that is not UTF-8) is one item naming it as Git quoted it, and the other files are advised; a change not ranked in the hook's time is said once to be "advice cut short". When advice cannot be given (a sparse checkout, Git refusing the repository), the user and the model are told once that it is off and why. An edit of a guard file (the policy file `--policy` names, `warden.toml` by default; a `.gitattributes`; a CI workflow under `.github/workflows/`, `.forgejo/workflows/` or `.gitea/workflows/`, `.gitlab-ci.yml`, `.circleci/config.yml`; lint and tool configuration such as `clippy.toml`, `rustfmt.toml`, `deny.toml`, `.cargo/config.toml`; the client's `.claude/settings.json` and `settings.local.json`), matched on whole path components, is named before the items with what the file decides, as information: "… is a file that decides how this work is judged or checked: … This is information, not a block: the edit is part of the change a stop judges." It is named once for each content of the file, so a later edit is named again; at most 8 in one advice. `agent setup` gives this hook `--policy` when it gives one to the others. |
+| `PostToolUse`, after every tool | `agent hook post-tool` | **Advice, never a block.** What is new among the changes still present in the working tree relative to the commit the session began from (the advice says "changes still present in the working tree relative to commit {short}, where this session began"; these may include earlier uncommitted changes and commits pulled or made by others since; a change that is only staged, or that was undone, is in no advice), as items of the [diagnostics document](diagnostics.md) of that change whose audience is the agent and whose class is `security` or `integrity` (from 0.11.0): a `shape` diagnostic (a new or deleted file, a lockfile, a public API path, a large change) orders a person's review, so it is neither listed nor counted, and a change that raises only such labels gets no advice; advice that said there was nothing to repair after every tool call that added a file taught an agent to skip the advice. Each item is `"path":line: code (class, side, read as …); case: …; repairs: id, id.` for a located diagnostic, `"path": code (class, read as …); …` for one at its file, then each repair id once with its sentence. The items, their cases and repair ids are those `--diagnostics --json` gives for the same tree in those two classes; "read as" is the rung of the ranking that found a row (`lexical` for one line, `hunk` for tokens read across the lines of a hunk), which the document does not carry. Where the engine cannot tell a diagnostic's case the item says so and lists every repair. A reading kept for compatibility with 0.8.3 (`floor_only`, for a person) is not advised. Each file's diagnostics at the file come before its located ones; a file whose located diagnostics were cut at 32 is said to be. At most 20 items and about 5,600 bytes are listed; the items that do not fit (the last in the document's order) are counted and said after the next tool call. A finding is said once per session, also when the line moves. A file whose change this version cannot read (a name that is not UTF-8) is one item naming it as Git quoted it, and the other files are advised; a change not ranked in the hook's time is said once to be "advice cut short". When advice cannot be given (a sparse checkout, Git refusing the repository), the user and the model are told once that it is off and why. An edit of a guard file (the policy file `--policy` names, `warden.toml` by default; a `.gitattributes`; a CI workflow under `.github/workflows/`, `.forgejo/workflows/` or `.gitea/workflows/`, `.gitlab-ci.yml`, `.circleci/config.yml`; lint and tool configuration such as `clippy.toml`, `rustfmt.toml`, `deny.toml`, `.cargo/config.toml`; the client's `.claude/settings.json` and `settings.local.json`), matched on whole path components, is named before the items with what the file decides, as information: "… is a file that decides how this work is judged or checked: … This is information, not a block: the edit is part of the change a stop judges." It is named once for each content of the file, so a later edit is named again; at most 8 in one advice. `agent setup` gives this hook `--policy` when it gives one to the others. |
 | `Stop` | `agent hook stop` | A verdict on your uncommitted and staged changes, and on each commit made since the session began that your branches, tags, stash, `HEAD` or their history name: each commit once, by its own change. **Only a fail holds the stop**: a commit's at the stop that first judges it, an uncommitted change's once while it is there. The message has the rules that failed and what answers them. A hold is reported for a person. With no judge, no policy, or no ranker the policy admits, the result is **UNJUDGED**, said plainly, and never a pass. |
 
 - **One project and one base for a session.** The session's first hook fixes three things:
@@ -585,8 +614,30 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   the user did not make. git-crypt was not measured. Where the patch
   would pass the 64 MiB the hooks make a patch to, no patch of the change is given to the judge:
   the stop is UNJUDGED and says "the change could not be read from Git: Git output exceeds the
-  67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file). The
-  patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
+  67108864-byte budget" (`chain.patch_too_large`; measured with a 70 MB filtered file).
+  The stop reads Git's listings of the index as streams (since 0.11.3, register KI-344): the
+  gitlinks, the index's paths and skip-worktree marks, the scratch index's paths, the untracked
+  paths, the staged change's entries and a submodule's status, one record at a time while Git
+  writes them; a record of a listing of an index is checked against the form Git writes. A stop
+  keeps the gitlinks' paths and the nested repositories' paths, at most 64 MiB of each, and writes
+  what it passes on whole (the index's paths, the paths an ignore rule left out, the untracked paths
+  after a failed staging, the staged entries) to a file of its scratch directory, at most 1 GiB a
+  listing, read back or given to Git through its descriptor: created exclusively with permissions
+  no broader than 0600, then unlinked immediately after open; normal exits and kills after that
+  unlink free it when the last descriptor closes. A kill before unlink can leave the owner-private
+  name for stale-scratch cleanup; a same-user process is outside this boundary. When a required
+  listing exceeds its spill or retained-path bound, the uncommitted change is UNJUDGED and the error
+  names the listing. During the search for unreadable files after staging fails, an untracked
+  listing that cannot be collected or spilled within its bounds contributes no paths and produces
+  no separate listing-limit message. For a required listing that exceeds its spill or retained-path bound, the error begins "the repository is too large for
+  the hooks' Git reading"; a record over 64 MiB, or a record of an index's listing not in Git's
+  form, makes the stop UNJUDGED as before. On the measured 70,000-file repository, 0.11.2 reported
+  the uncommitted change as UNJUDGED because the listing exceeded 67,108,864 bytes. A failing commit
+  in the same stop still blocked. There a session start and a stop each stage the whole tree, Git's
+  own work: with the release binary, quiet, a start took 4.6 to 6.7 s of its 8 s and a stop 4.6 to
+  6.5 s (five runs each). In three separate runs the hook used 0.28–0.33 s of CPU per start or stop and its waited-for children used 4.28–4.41 s.
+  With 70,000 files and 61-byte paths, the elapsed ranges overlapped in five runs per build. Starts took 2.07–2.24 s on the build and 2.14–2.73 s on the base. Stops took 2.08–2.59 s and 2.20–2.55 s respectively. In three separate CPU runs, the hook itself used 0.05–0.07 s on the build and 0.12–0.15 s on the base.
+  The patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
   `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before
   0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. ("One deadline for each
   hook", below.)
@@ -869,10 +920,7 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   file is not tested),
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
-  `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time
-  it has and says "stops will be judged" only when every one of them is ready, or when the
-  only ones that are not are `policy_protects_itself` and `claims_verified`, which it then
-  names as weak.
+  `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time it has and says what they show: "the judge answered the readiness probe" where every one of them is ready, or where the only ones that are not are `policy_protects_itself` and `claims_verified`, which it then names as weak checks (a later change can still be one the judge refuses); "PostToolUse advice is not registered. The stop readiness checks passed." where `advice_hook_registered` is the only one; otherwise "Readiness checks failed: …" with each. Where a check is not ready, the doctor's `error:` line says the same.
 - **`agent check` judges, on demand, the working-tree, staged and selected commit units the
   check reconstructs, with the selected judge and base policy** (0.11.0; which judge and which
   base, with a session, by default and by an option, as below).
@@ -1155,7 +1203,10 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left and never more. Two
   steps also have a shorter limit of their own inside it: one run of the judge has at most 30
-  seconds, and the helper that lists and hashes the rankers at most 8 seconds.
+  seconds, and the helper that lists and hashes the rankers at most 8 seconds. A judge that
+  exited in time while a process outside its process group still held its output at the end of
+  its run's time is said to have had that time, as a judge stopped by it is: the bounded run
+  gives the two one answer, and the hook cannot tell them apart.
   When the shared monotonic clock can be read, the helper stops hashing up to half a second before
   the parent's kill (immediately when less than half a second remains); otherwise the parent's
   unchanged kill is the bound. The helper records each candidate it could not hash in time. The

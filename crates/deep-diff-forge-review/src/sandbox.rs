@@ -202,13 +202,15 @@ impl Sandbox {
     }
     /// One runtime control command that must succeed in time: its standard output, or a refusal
     /// that names the step and the container. An answer that reached [`CONTROL_CAP`] is refused
-    /// for its size whatever status the command then exits with: the stopped read is the cause of
-    /// that status (a writer that cannot flush exits non-zero, at a moment that depends on timing;
-    /// measured on CI's arm64 runner, ruling 2, row 5).
+    /// for its size whatever status the command then exits with: the stopped read can be the
+    /// cause of that status (a writer that cannot flush exits non-zero, at a moment that depends
+    /// on timing; measured on CI's arm64 runner, ruling 2, row 5). An answer of exactly that size
+    /// is refused too, read whole: the read cannot tell it from a longer one, so the words say it
+    /// reached the limit ("is larger than" was said of it, register KI-385).
     fn answered(&self, args: &[&str], name: &str) -> Result<Vec<u8>> {
         match self.control(args)? {
             Some((_, out)) if out.len() >= CONTROL_CAP => Err(ReviewFailure(format!(
-                "gate sandbox refused: the answer of `podman {}` for the container {name} is larger than the controller reads ({CONTROL_CAP} bytes)",
+                "gate sandbox refused: the answer of `podman {}` for the container {name} reached the controller's read limit ({CONTROL_CAP} bytes)",
                 args[0]
             ))),
             Some((status, out)) if status.success() => Ok(out),
@@ -1825,10 +1827,20 @@ mod tests {
         ] {
             let said = words(script);
             assert!(
-                said.contains("is larger than the controller reads"),
+                said.contains("reached the controller's read limit (65536 bytes)"),
                 "{script}: not refused for its size: {said}"
             );
         }
+        // KI-385: exactly the cap with a successful status is refused by the same words (it
+        // was "is larger than the controller reads"); one byte under it is answered
+        let said = words("head -c 65536 /dev/zero");
+        assert_eq!(
+            said,
+            "gate sandbox refused: the answer of `podman unshare` for the container n reached the controller's read limit (65536 bytes)",
+            "exactly the cap: {} bytes said",
+            said.len()
+        );
+        assert_eq!(words("head -c 65535 /dev/zero"), "answered 65535 bytes");
         let said = words("head -c 60000 /dev/zero; exit 3");
         assert!(said.contains("exited with status 3"), "{said}");
         assert_eq!(words("head -c 60000 /dev/zero"), "answered 60000 bytes");

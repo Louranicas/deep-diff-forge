@@ -6,6 +6,50 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane LIST: a stop reads Git's index listings as streams)
+
+- **A Git index listing over 64 MiB no longer by itself prevents judging the uncommitted change.**
+  (register KI-344). A stop read Git's listings of the index whole, each under 64 MiB: the gitlinks
+  (`git ls-files --stage`), the index's paths (`git ls-files -t`), the scratch index's paths, the
+  untracked paths (twice), the staged change's entries, and a submodule's `git status`. On a
+  repository of 70,000 files whose paths are about 930 bytes the gitlinks' listing is 68,460,118
+  bytes. On the measured 70,000-file repository, 0.11.2 reported the uncommitted change as UNJUDGED
+  because the listing exceeded 67,108,864 bytes. A failing commit in the same stop still blocked.
+  Each listing is now read while Git writes it, one record at a time (a record of a listing of an
+  index checked against the form Git writes), and only what the stop needs is kept: the gitlinks'
+  paths (at most 64 MiB of them; every gitlink, checked out or not, as before: the 256 counts the
+  checked-out ones), whether a path is marked skip-worktree, the nested repositories' paths (at
+  most 64 MiB), whether a submodule's status lists anything. What a stop passes on whole (the
+  index's paths, the paths an ignore rule left out, the untracked paths after a failed staging, the
+  staged entries) is written to a file of the stop's scratch directory, at most 1 GiB a listing,
+  and read back, or given to Git, through its descriptor: created exclusively with permissions no
+  broader than 0600, then unlinked immediately after open; normal exits and kills after that unlink
+  free it when the last descriptor closes. A kill before unlink can leave the owner-private name for
+  stale-scratch cleanup; a same-user process is outside this boundary. The paths an ignore rule
+  left out are found by merging two listings in Git's index order; a listing out of that order is
+  an error, never a dropped path.
+- **Reports differently.** On that 70,000-file repository a stop with an untracked, a staged or a
+  committed new file is judged (a stand-in judge blocked each). With an untracked listing over
+  64 MiB and an untracked file this account cannot read, a stop holds once naming the file, where
+  0.11.2 was UNJUDGED with the budget's words (measured with 18,200 untracked files of 3,764-byte
+  paths). Still UNJUDGED: a patch over 64 MiB, as before ("Git output exceeds the 67108864-byte
+  budget"); a record over 64 MiB; an intent-to-add listing over 64 MiB (as before). When a required
+  listing exceeds its spill or retained-path bound, the uncommitted change is UNJUDGED and the error
+  names the listing. During the search for unreadable files after staging fails, an untracked
+  listing that cannot be collected or spilled within its bounds contributes no paths and produces
+  no separate listing-limit message. For a required listing that exceeds its spill or retained-path bound, the error begins "the repository is too large for
+  the hooks' Git reading" (held by unit members; no repository that large was measured). A record
+  not in Git's form still refuses, and a skip-worktree mark still answers first wherever each
+  stands. An untracked listing that Git fails during the search for unreadable files is still read
+  as none.
+- **Cost.** On the 70,000-file fixture the hook process’s sampled VmHWM fell from 137,880 to 7,928 kB in the lane builds (7,876 kB on the frozen build). Across six stops per build, GNU time’s maximum RSS rose from 143,840–144,112 to 294,996–295,500 kB. This is the largest process peak seen across the command and its waited-for descendants. Combined simultaneous memory use was not measured. The new build reached scratch staging on this fixture.
+  Across the six timed stops the base took 0.44–1.72 s and the build 5.00–6.40 s. A session start
+  stages the whole tree too (its check of the chain makes the patch a stop would make): 4.6 to
+  6.7 s of its 8 s there with the release binary, quiet, five runs (0.4 to 0.6 s on 0.11.2, which
+  gave up at the listing); 4.2 to 4.6 s with 18,200 entries of 3,764-byte paths and 4.9 to 5.6 s
+  with 82,000 entries of 823-byte paths. In three separate runs the hook used 0.28–0.33 s of CPU per start or stop and its waited-for children used 4.28–4.41 s.
+  With 70,000 files and 61-byte paths, the elapsed ranges overlapped in five runs per build. Starts took 2.07–2.24 s on the build and 2.14–2.73 s on the base. Stops took 2.08–2.59 s and 2.20–2.55 s respectively. In three separate CPU runs, the hook itself used 0.05–0.07 s on the build and 0.12–0.15 s on the base.
+  A stop writes at most 1 GiB a listing to the user's state directory while it runs.
 ### Changed (lane HOOKS: the hooks' time bounds, the seal of the rankers, and unread files)
 
 - **One clock for the seal of the rankers** (register KI-387). The helper a stop starts to list and
@@ -424,6 +468,88 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   check (a configuration's `devices` entry makes Podman's own device-node mounts slaves of the
   host's: measured on Podman 6.2.1); rootful Podman (refused), transient stores and additional image
   stores (not measured).
+
+### Changed (lane CLI: messages and first-run steps that said something untrue)
+
+These seven CLI changes preserve their integration base's decisions and exit statuses.
+
+- **Reports differently than 0.11.2: a judge stopped by its output limit, never started, or ended
+  by a signal says so** (register KI-391). A judge whose standard output passed the 4 MiB one run
+  of the judge may write (4,194,304 bytes; exactly that much is read) was said to have been stopped
+  by time, "the judge was stopped before it gave a verdict (this run had 30.0 seconds, the most one
+  run of the judge has)", after about a second; it now says "the judge was stopped before it gave a
+  verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard
+  output)". A judge that could not be started (an interpreter that is not there) had the same words
+  about time; it now says "the judge could not be started (…)" with the system's words. A judge
+  ended by a signal (an out-of-memory kill, a crash) had them too; it now says "the judge was ended
+  by signal 9 before it gave a verdict" with the signal's number. A run whose waiting or reading
+  failed says "the judge run could not be completed (…)". A judge stopped by its time keeps its
+  words, and so does a judge that exited in time while a process outside its process group held
+  its output to the end of its time: the bounded run gives the two one answer. The unit is
+  UNJUDGED in every case, as before, at a stop, in `agent check` and in `agent doctor --gate`'s
+  `chain`, and the ledger's class stays `time.judge_stopped`; a later stop that names such a
+  commit by its class still says "the judge was stopped before it gave a verdict", the class's
+  meaning, which changes with the classes (register KI-397).
+- **Reports differently than 0.11.2: `agent doctor --gate`'s `policy` where Git could not read
+  it** (register KI-377). Where the hooks' Git cannot run (a `GIT_CONFIG_COUNT` with no key, which
+  the hooks refuse), the link said `HEAD has no policy file "warden.toml"` although HEAD holds it;
+  it says `not checked: it needs the repository`, as the other links that need the repository do.
+  Where Git cannot read the commit's tree, it says `the policy file "warden.toml" at HEAD could not
+  be read from Git: …` with Git's command and status, and where it cannot read HEAD's commit,
+  ``… could not be read from Git: `HEAD` does not name a commit``; a repository with no commit yet
+  still says `HEAD has no policy file "warden.toml"`. The link is not ready in every case and the
+  exit status is 7, as before.
+- **Reports differently than 0.11.2: `agent doctor --gate`'s `error:` line and a session's start
+  say no more than the readiness checks show** (register KI-362, found in a real client session
+  of 0.11.2; the words of each state are Astra's, ruling 1 of lane CLI). Under the starter policy
+  of `forge-warden init` (one link not ready, `claims_verified`) the doctor ended "error: the chain
+  is not ready: a stop here would not be judged, or the policy would not hold", while the start of
+  a session said "Stops will be judged. One link is weak: claims_verified: …"; the next stop can be
+  UNJUDGED all the same (measured by Astra: a file name with a byte that is not UTF-8, which the
+  judge refused). Where the only links not ready are the weak ones (`policy_protects_itself`,
+  `claims_verified`) the doctor now says "error: the chain is not ready: the judge answered the
+  readiness probe. Weak checks: claims_verified." and the start "The judge answered the readiness
+  probe. Weak checks: claims_verified: …"; where only `advice_hook_registered` is not ready, both
+  "PostToolUse advice is not registered. The stop readiness checks passed."; otherwise the doctor
+  "Readiness checks failed: {names}. See each check's detail." and the start "Readiness checks
+  failed: {each with its detail}", where the start said "The chain is not ready, so stops may be
+  UNJUDGED: …". Where every check is ready the start said "… checks it: stops will be judged." and
+  says "… checks it: the judge answered the readiness probe.". Doctor still exits 7 when a readiness check fails and 0 when all pass.
+- **Reports differently than 0.11.2: `agent setup` says beside the MCP registration that it reads
+  no repository** (register KI-362). With no `--allow-repo` the printed `claude mcp add …` line and
+  the `~/.codex/config.toml` block register a server whose `review_change` reads no repository,
+  and only standard error said so. The printed form now has the comment line "# With no
+  --allow-repo, review_change reads no repository (review_outline and review_hunks still work on a
+  patch): print this again with --allow-repo PATH to name one." before it; standard error and the
+  `--json` document are unchanged.
+- **Reports differently than 0.11.2: what the hooks measure from is named as a commit** (register
+  KI-362). The advice after a tool call and the stop's messages named their range "changes since
+  this session began (commit 0123456; this includes commits pulled or made by others in that
+  time)", and a session's start said the advice tells "what is new in that working tree since this
+  session began": a file that was untracked before the session began was called new since then.
+  The stop's messages say "changes measured from commit 0123456, where this session began (these
+  may include earlier uncommitted changes and commits pulled or made by others since)", the advice
+  "changes still present in the working tree relative to commit 0123456, where this session
+  began", and the start "since the commit this session began from" (the words are Astra's, ruling 1
+  of lane CLI: an edit undone since the start is in no range, and a change only staged is in no
+  advice). What is measured is unchanged.
+- **Reports differently than the 0.11.3 integration base: the council's size refusal at exactly
+  its limit** (register KI-385; the check and its message came after 0.11.2, with lane
+  GATE-MOUNTS). Compared with the 0.11.3 integration base after GATE-MOUNTS, a mount-table answer
+  of exactly 65,536 bytes or more still refuses. The message now says it reached the controller's
+  read limit. It said the answer "is larger than the controller reads (65536 bytes)"; it says the
+  answer "reached the controller's read limit (65536 bytes)".
+- **Documents** (register KI-376). The first-run block of the agent hooks reference writes the
+  hooks block with one command (`agent setup --client claude --hooks --json`, then `jq '{hooks}'`,
+  made in a directory of its own so that a failed step writes no settings file), where step 3 had a
+  person cut a JSON block out of mixed output, and has a step for the client's own permissions,
+  which first registers the MCP server (`agent setup --client claude --allow-repo "$PWD"`). In a
+  headless Claude Code 2.1.333 session with the server configured, the server-wide rule
+  `mcp__deep-diff-forge` allowed `review_change` from local settings or `--allowedTools`. Without a
+  matching permission the call was refused. The client ignored the project-level allow entry
+  because the scratch workspace was untrusted. Its introduction said `agent doctor --gate` names,
+  without a judge, "the policy file `HEAD` does not have"; it reports the policy at HEAD under
+  `policy` whether or not a judge is found.
 
 ## [0.11.2] - 2026-12-08
 
