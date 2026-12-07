@@ -14387,18 +14387,28 @@ fn gate_in(
     ];
     let place = place.ok();
     let name = policy_name(args);
-    let policy = place.and_then(|place| {
-        file_at_commit(&place.top, rev, &name, &deadline.git())
-            .ok()
-            .flatten()
-    });
+    // (where Git could not read the commit, or there is no repository, nothing is known of the
+    // file: "has no policy file" was said, also when the commit holds it, KI-377)
+    let read = place.map(|place| file_at_commit(&place.top, rev, &name, &deadline.git()));
+    let policy = read
+        .as_ref()
+        .and_then(|read| read.as_ref().ok().cloned().flatten());
     checks.push(check(
         "policy",
         policy.is_some(),
-        if policy.is_some() {
-            format!("{} at {at}", hook::shown_path(&name))
-        } else {
-            format!("{at} has no policy file {}", hook::shown_path(&name))
+        match &read {
+            Some(Ok(Some(_))) => format!("{} at {at}", hook::shown_path(&name)),
+            // (a refusal of the reader's own: the name is no commit, as in a repository with
+            // none yet, or an entry it cannot read; said as before)
+            Some(Ok(None) | Err(GitAcquireError::InvalidSelection { .. })) => {
+                format!("{at} has no policy file {}", hook::shown_path(&name))
+            }
+            Some(Err(error)) => format!(
+                "the policy file {} at {at} could not be read from Git: {}",
+                hook::shown_path(&name),
+                git_words(error)
+            ),
+            None => not_checked("it needs the repository"),
         },
     ));
     let program = match place {

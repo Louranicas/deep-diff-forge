@@ -16973,6 +16973,65 @@ fn a_judge_stopped_by_its_output_limit_or_never_started_says_its_cause() {
     }
 }
 
+/// `agent doctor --gate` in `root` with `home` and the extra environment `env`: its exit code,
+/// its document and its standard error.
+fn doctor_gate_in(root: &Path, home: &Path, env: &[(&str, &str)]) -> (i32, Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .current_dir(root)
+        .envs(ISOLATE)
+        .env("HOME", home)
+        .envs(env.iter().copied())
+        .args(["agent", "doctor", "--gate", "--json"])
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// Register KI-377: where the hooks' Git cannot run (here a `GIT_CONFIG_COUNT` with no key,
+/// which the hooks refuse) the link `policy` said "HEAD has no policy file" although HEAD holds
+/// it; it is not checked, as the other links that need the repository say. Where Git cannot read
+/// the commit's tree it says so. The control: the same repository with Git able to run. The exit
+/// code is 7 in each (a link is not ready), as before.
+#[test]
+fn doctor_says_the_policy_was_not_checked_where_git_could_not_read_it() {
+    let scratch = Scratch::new("cli-doctor-policy");
+    let root = repository(&scratch);
+    let home = home();
+    let (code, doc, _) = doctor_gate_in(&root, &home, &[]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (7, "\"warden.toml\" at HEAD"),
+        "control"
+    );
+    let (code, doc, _) = doctor_gate_in(&root, &home, &[("GIT_CONFIG_COUNT", "1")]);
+    assert_eq!(
+        (code, detail(&doc, "policy").as_str()),
+        (7, "not checked: it needs the repository"),
+        "count without key"
+    );
+    assert!(
+        detail(&doc, "repository")
+            .starts_with("GIT_CONFIG_COUNT=1 and GIT_CONFIG_KEY_0 is not set"),
+        "{doc:#}"
+    );
+    let tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+    let tree = tree.trim();
+    std::fs::remove_file(root.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+    let (code, doc, _) = doctor_gate_in(&root, &home, &[]);
+    let said = detail(&doc, "policy");
+    assert_eq!(code, 7, "tree object gone");
+    assert!(
+        said.starts_with(
+            "the policy file \"warden.toml\" at HEAD could not be read from Git: `git ls-tree` exited with status "
+        ),
+        "{said}"
+    );
+}
+
 /// The records of the project's ledger (F11), each line as JSON; none when it is not there.
 fn ledger(root: &Path) -> Vec<Value> {
     std::fs::read_to_string(root.join(".git/deep-diff-forge/ledger.jsonl"))

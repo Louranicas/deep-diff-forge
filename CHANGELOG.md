@@ -403,6 +403,13 @@ differently.
   read the judge's output "the judge's output could not be read (…)". A judge stopped by its time
   keeps its words. The unit is UNJUDGED in every case, as before, at a stop, in `agent check` and in
   `agent doctor --gate`'s `chain`, and the ledger's class stays `time.judge_stopped`.
+- **Reports differently than 0.11.2: `agent doctor --gate`'s `policy` where Git could not read
+  it** (register KI-377). Where the hooks' Git cannot run (a `GIT_CONFIG_COUNT` with no key, which
+  the hooks refuse), the link said `HEAD has no policy file "warden.toml"` although HEAD holds it;
+  it says `not checked: it needs the repository`, as the other links that need the repository do.
+  Where Git cannot read the commit's tree, it says `the policy file "warden.toml" at HEAD could not
+  be read from Git: …` with Git's command and status. The link is not ready in both cases and the
+  exit status is 7, as before.
 
 ## [0.11.2] - 2026-12-08
 
