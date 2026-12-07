@@ -6,6 +6,45 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **What lane GATE's cuts left open in its tests is closed** (lane GATE-2, register KI-371; tests
+  and the gate's soak script only, no product change). `two_first_stops`: the two stops' processes
+  have one owner from their start until they are reaped; every wait, kill and reap goes through the
+  process's handle under one lock, so a reaped process is never signalled (before, on a timeout the
+  parent signalled process ids it had copied while the threads reaped the processes). A stop
+  registered after the stops were ended is cleaned up when it is registered and reports its own
+  result; the parent's failure reports the observed cleanup result for each child registered at that
+  point (a kill requested and the child reaped, with the status the reap returned; reaped by its
+  thread before; or a failed kill or reap). Three members show these schedules on the owner itself.
+  `a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both`: an attempt is credited
+  only when the time its stop had left when it came to its commits (the return of the slow listing
+  of commits) is measured from both sides on the monotonic clock, a lower bound greater than 7.00 s
+  (from just before the hook was started to the moment the test saw the stop's next call of Git
+  begin) and an upper bound at most 7.55 s (from the moment the test saw the stop's first call of
+  Git to the instant before it released the slow listing; an attempt whose slow listing timed out on
+  its own is not credited); before, the upper bound alone, read from two files' times on the wall
+  clock, which a stop with 6.75 s left could meet. The attempts are four at most, and fewer once the
+  third commit has had five attempts (after that a stop asks about one commit with no verdict, and
+  none could ask about both). Measured, sampled: alone 0 red of 5 (lower bounds 7.441 to 7.487 s,
+  upper bounds 7.500 s); at an earlier commit of the lane, with the wall-clock upper bound, beside
+  12 busy loops 2 red of 2, every attempt inside the window and asking about one commit; it stays on
+  `tests/LOAD_SENSITIVE`. A constructed schedule in which the stop's first call of Git begins 0.75 s
+  late fails it (lower bounds 6.69 to 6.71 s, upper bounds 7.50 s); credited by the upper bound
+  alone, the same schedule passed. The soak's flood probe: the failure to serve again after the
+  flood, an error of a connection from the silent pairs on, retries exhausted and a holder that
+  cannot be closed now carry the earlier inconclusive attempts (before, the recovery's failure said
+  none, and retries exhausted named the first); the recovery is credited only by a parsed response
+  to the health request (id 7, no error, `result.status` "ok"), where a byte search for "ok"
+  credited an error. The probe registers each data-slot candidate and silent-pair socket for cleanup
+  before setup. It attempts to close every socket still registered when that phase ends. If cleanup
+  also fails, the diagnostic retains the original failure, the close errors and earlier inconclusive
+  attempts. On interruption, those details are attached to the original interrupt when cleanup
+  fails. Each has a regression test. A slot holder's busy answer is read only in the shape a control
+  slot's refusal has (code 8, an integer, with an id that is there and null), in the soak and in the
+  daemon test; the daemon test's failures after its silent pairs also print the earlier inconclusive
+  attempts.
+
 ## [0.11.2] - 2026-12-07
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,

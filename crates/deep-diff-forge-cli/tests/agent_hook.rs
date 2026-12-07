@@ -164,17 +164,18 @@ fn hook_in(
     input: &Value,
     shape: impl FnOnce(&mut Command),
 ) -> (i32, String, String) {
-    hook_in_seen(event, extra, input, shape, |_| {})
+    hook_in_owned(event, extra, input, shape, None)
 }
 
-/// [`hook_in`] that gives `seen` the hook's process id once it is started (a test that must end
-/// a hook it started, by its exact pid: [`two_first_stops`]).
-fn hook_in_seen(
+/// [`hook_in`] whose process, with `owner`, is held by that owner from its start until it is
+/// reaped ([`Stops`]: a test that may have to end the hooks it started, [`two_first_stops`]);
+/// without one it is waited for here.
+fn hook_in_owned(
     event: &str,
     extra: &[&str],
     input: &Value,
     shape: impl FnOnce(&mut Command),
-    seen: impl FnOnce(u32),
+    owner: Option<&Stops>,
 ) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
     command
@@ -208,14 +209,17 @@ fn hook_in_seen(
         (dir, above)
     });
     let mut child = command.spawn().unwrap();
-    seen(child.id());
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = if let Some(owner) = owner {
+        owned_output(owner, child, input.to_string().as_bytes())
+    } else {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
     if let Some((dir, above)) = made {
         let above = above.or_else(|| git_above(&dir));
         note_what_a_hook_met(event, input, &dir, above);
@@ -2511,17 +2515,18 @@ fn start(root: &Path, session: &str) -> String {
 
 /// What a stop of `session` decides when the session's directory is `cwd`.
 fn stop_from(cwd: &Path, session: &str, judge: &Path) -> Value {
-    stop_from_seen(cwd, session, judge, |_| {})
+    stop_from_owned(cwd, session, judge, None)
 }
 
-/// [`stop_from`] that gives `seen` the stop's process id once it is started ([`hook_in_seen`]).
-fn stop_from_seen(cwd: &Path, session: &str, judge: &Path, seen: impl FnOnce(u32)) -> Value {
-    let (code, stdout, stderr) = hook_in_seen(
+/// [`stop_from`] whose process, with `owner`, that owner holds until it is reaped
+/// ([`hook_in_owned`]).
+fn stop_from_owned(cwd: &Path, session: &str, judge: &Path, owner: Option<&Stops>) -> Value {
+    let (code, stdout, stderr) = hook_in_owned(
         "stop",
         &["--judge", judge.to_str().unwrap()],
         &input("Stop", cwd, session, false),
         |_| {},
-        seen,
+        owner,
     );
     assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
     if stdout.is_empty() {
@@ -8434,14 +8439,25 @@ struct Late {
     /// The session's file of judged commits before the stop and after it.
     before: std::collections::BTreeMap<String, String>,
     after: std::collections::BTreeMap<String, String>,
-    /// The most of its judging the stop can have had left when it came to its commits:
-    /// [`JUDGING`] less the time from its first call of Git (its own clock began before
-    /// that) to the end of the slow one.
-    left_at_commits: f64,
+    /// The most of its judging the stop can have had left when it came to its commits (the
+    /// return of the slow call): [`JUDGING`] less the time, on the monotonic clock, from the
+    /// moment this test saw the stop's first call of Git begin (its own clock began before
+    /// that) to the instant just before the test released the slow call (which returned after
+    /// that). `None` when the slow call did not say it was released: it timed out on its own
+    /// (lane GATE-2, Astra's finding 2: this bound was taken from two files' modification times,
+    /// on the wall clock, which can be stepped).
+    left_at_commits: Option<f64>,
     /// The least of its judging the stop can have had left at anything it decided about a
-    /// commit: [`JUDGING`] less the time from just before the hook was started (its clock
-    /// began after that) to its end (it had decided before that).
+    /// commit: [`JUDGING`] less the time, on the monotonic clock, from just before the hook was
+    /// started (its clock began after that) to its end (it had decided before that).
     left_at_end: f64,
+    /// The least of its judging the stop can have had left when it came to its commits (the
+    /// return of the slow call): [`JUDGING`] less the time from just before the hook was started
+    /// (its clock began after that) to the moment this test saw the stop's next call of Git
+    /// begin (it began after the slow call had returned). `None` when no call was seen after
+    /// it. With [`Late::left_at_commits`] it bounds the time left at that moment from both sides
+    /// (register KI-371, lane GATE-2).
+    least_at_commits: Option<f64>,
 }
 
 /// One stop that comes to its commits `late` seconds after its first call of Git, because
@@ -8453,12 +8469,12 @@ struct Late {
 /// there, and came to its commits with less of its judging left than the test meant: a
 /// test of "four seconds are left" found three, and failed for the machine's load (review
 /// V4 round 19, the two tests that failed in a full run and passed alone). The stand-in
-/// waits for a moment on the wall clock instead: `late` seconds after the stop's first
-/// call of Git, which this function watches for. What the machine still adds (the hook's
+/// waits for a moment instead: `late` seconds, on the monotonic clock, after this function
+/// saw the stop's first call of Git. What the machine still adds (the hook's
 /// own steps before its first call and after the slow one) is measured and returned, so
 /// that a test can tell a stop that had its time from one that did not.
 fn late_stop(root: &Path, scratch: &Scratch, judge: &Path, log: &Path, late: f64) -> Late {
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, Instant};
     let dir = (0..1_000)
         .map(|n| scratch.join(format!("late-stop.{n}")))
         .find(|dir| !dir.exists())
@@ -8467,68 +8483,112 @@ fn late_stop(root: &Path, scratch: &Scratch, judge: &Path, log: &Path, late: f64
     std::fs::create_dir_all(&calls).unwrap();
     let flag = scratch.join("git.sleep");
     std::fs::write(&flag, "the next listing of commits waits\n").unwrap();
-    // Every call leaves a file (when it began is the file's time). The listing of the
-    // commits waits until the test says the moment has come; at most 65 seconds.
+    // Every call leaves a file. The listing of the commits waits until the test says the
+    // moment has come, at most 65 seconds, and then writes `woke`: "released", or "timed-out".
     let slow = git_with(
         scratch,
         "slow-git",
         &format!(
-            ": > '{calls}'/$$\ncase \" $* \" in *\" --topo-order \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then n=0; while [ ! -e '{wake}' ] && [ \"$n\" -lt 1300 ]; do sleep 0.05; n=$((n + 1)); done; : > '{woke}'; fi;; esac",
+            ": > '{calls}'/$$\ncase \" $* \" in *\" --topo-order \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then n=0; while [ ! -e '{wake}' ] && [ \"$n\" -lt 1300 ]; do sleep 0.05; n=$((n + 1)); done; if [ -e '{wake}' ]; then echo released > '{woke}'; else echo timed-out > '{woke}'; fi; fi;; esac",
             calls = calls.display(),
             flag = flag.display(),
             wake = wake.display(),
             woke = returned.display(),
         ),
     );
-    // When the stop's first call of Git began: watched for, for at most a minute.
-    let first_call = move |calls: &Path| -> Option<SystemTime> {
-        std::fs::read_dir(calls)
-            .ok()?
-            .filter_map(|entry| entry.ok()?.metadata().ok()?.modified().ok())
-            .min()
-    };
+    // The waker watches for the stop's first call of Git (for at most a minute from its own
+    // start, its deadline for everything it watches), waits `late` seconds from the moment it
+    // saw it, on the monotonic clock, notes the instant and then releases the slow call. Then it
+    // watches, every millisecond, for the slow call's `woke` (written as it returns) and for the
+    // next call of Git to begin: the stop makes its calls one after another (`run_reading` waits
+    // for each), so that call begins after the listing has returned, and the moment it is seen
+    // is no earlier than that. It stops at its deadline, and as soon as the stop has ended, also
+    // when the stop's test fails (`stop_ended` is set on the way out, by a drop).
+    let stop_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let waker = {
-        let (calls, wake) = (calls.clone(), wake.clone());
+        let (calls, wake, returned) = (calls.clone(), wake.clone(), returned.clone());
+        let stop_ended = std::sync::Arc::clone(&stop_ended);
         std::thread::spawn(move || {
+            let ended = || stop_ended.load(std::sync::atomic::Ordering::SeqCst);
+            let count = |dir: &Path| std::fs::read_dir(dir).map_or(0, Iterator::count);
             let give_up = Instant::now() + Duration::from_secs(60);
             let first = loop {
-                if let Some(first) = first_call(&calls) {
-                    break Some(first);
+                if count(&calls) > 0 {
+                    break Some(Instant::now());
                 }
-                if Instant::now() >= give_up {
+                if Instant::now() >= give_up || ended() {
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(2));
             };
-            if let Some(first) = first
-                && let Ok(wait) =
-                    (first + Duration::from_secs_f64(late)).duration_since(SystemTime::now())
-            {
-                std::thread::sleep(wait.min(Duration::from_secs(60)));
+            let mut released = None;
+            if let Some(first) = first {
+                let at = first + Duration::from_secs_f64(late);
+                while !ended() && Instant::now() < at {
+                    std::thread::sleep(
+                        at.saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(10)),
+                    );
+                }
+                if !ended() {
+                    released = Some(Instant::now());
+                }
             }
-            std::fs::write(&wake, "").unwrap();
-            first
+            // (written also when nothing was seen, so that the slow call does not wait)
+            let _ = std::fs::write(&wake, "");
+            let mut calls_at_return = None;
+            let next = loop {
+                if calls_at_return.is_none() && returned.exists() {
+                    calls_at_return = Some(count(&calls));
+                }
+                if let Some(then) = calls_at_return
+                    && count(&calls) > then
+                {
+                    break Some(Instant::now());
+                }
+                if Instant::now() >= give_up || ended() {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            (first, released, next)
         })
     };
     let before = judged_lines();
     let shown_before = shown(log).len();
-    let started = SystemTime::now();
+    let started = Instant::now();
+    let on_the_way_out = EndedOnDrop(std::sync::Arc::clone(&stop_ended));
     let decision = stop_with_path(&slow, root, "s", judge);
-    let ended = SystemTime::now();
-    let first = waker.join().unwrap().expect("the stop made no call of Git");
+    let ended = Instant::now();
+    drop(on_the_way_out);
+    let (first, released, next_call) = waker.join().unwrap();
+    first.expect("the stop made no call of Git");
     assert!(!flag.exists(), "the stand-in Git was not used");
-    let woken = std::fs::metadata(&returned).unwrap().modified().unwrap();
-    let seconds = |from: SystemTime, to: SystemTime| {
-        to.duration_since(from)
-            .map_or(0.0, |time| time.as_secs_f64())
-    };
+    // the slow call says whether it was released or timed out on its own
+    let acknowledged = std::fs::read_to_string(&returned).unwrap() == "released\n";
+    let left =
+        |from: Instant, to: Instant| JUDGING - to.saturating_duration_since(from).as_secs_f64();
     Late {
         decision,
         submitted: shown(log)[shown_before..].to_vec(),
         before,
         after: judged_lines(),
-        left_at_commits: JUDGING - seconds(first, woken),
-        left_at_end: JUDGING - seconds(started, ended),
+        left_at_commits: first
+            .zip(released)
+            .filter(|_| acknowledged)
+            .map(|(first, released)| left(first, released)),
+        left_at_end: left(started, ended),
+        least_at_commits: next_call.map(|seen| left(started, seen)),
+    }
+}
+
+/// Sets its flag when it is dropped: on the way out of [`late_stop`], also by a panic, so that
+/// the waker stops watching.
+struct EndedOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for EndedOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -8608,8 +8668,9 @@ fn an_ask_is_written_down_when_it_was_made_and_only_then() {
             decision,
         );
         assert!(
-            late.left_at_commits < JUDGING - 37.0 + 0.05,
-            "{}",
+            late.left_at_commits
+                .is_some_and(|most| most < JUDGING - 37.0 + 0.05),
+            "{:?}",
             late.left_at_commits
         );
         let Some(first) = late.submitted.first() else {
@@ -8652,9 +8713,9 @@ fn an_ask_is_written_down_when_it_was_made_and_only_then() {
 /// of the hooks, the table under HR9-L-2). With under three seconds left no commit is
 /// asked about and nothing is written: each is said not to have been asked. With over
 /// seven seconds the commit whose turn it is and the one with fewer attempts are both
-/// asked about, and both are written down. Only an attempt that asks about both commits and
-/// whose measured upper bound on remaining judging time is greater than 7.00 s and at most
-/// 7.55 s counts.
+/// asked about, and both are written down. Only an attempt that asks about both commits, and
+/// whose remaining judging time when it came to its commits is measured from both sides, a lower
+/// bound greater than 7.00 s and an upper bound at most 7.55 s, counts.
 #[test]
 fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
     let scratch = Scratch::new("hook-ask-edges");
@@ -8675,8 +8736,9 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
             decision,
         );
         assert!(
-            late.left_at_commits < JUDGING - 39.2 + 0.05,
-            "{}",
+            late.left_at_commits
+                .is_some_and(|most| most < JUDGING - 39.2 + 0.05),
+            "{:?}",
             late.left_at_commits
         );
         assert_eq!(late.submitted, Vec::<String>::new(), "{decision}");
@@ -8697,18 +8759,36 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
         break;
     }
     // Over seven seconds left: the commit whose turn it is, then `c`. Only an attempt that asks
-    // about both commits and whose measured upper bound on remaining judging time is greater than
-    // 7.00 s and at most 7.55 s counts (`left_at_commits`: the most it can have had). Every stop is held to what the test asserts of any stop: the first asked
-    // is the one whose turn it is, the second `c`, what is written is what was asked, and fewer
-    // than both is right only for a stop that ended with under three seconds of its judging
-    // left. A stop outside the window, or one the machine took the time of, is made again; when
-    // none of five came to its commits inside the window and asked about both, the case was not
-    // exercised and the test fails. (Lane GATE of 0.11.2 had made each stop come to its commits
-    // earlier than the one before, and a stop with ten seconds could then stand in for this
-    // case: Astra's GATE-A-M3.)
+    // about both commits, and whose remaining judging time when it came to its commits (the
+    // return of the slow call) is measured from both sides, counts: its lower bound
+    // (`least_at_commits`) greater than 7.00 s and its upper bound (`left_at_commits`) at most
+    // 7.55 s, both on the monotonic clock; an attempt whose slow call timed out on its own has
+    // no upper bound and does not count. (What was measured, alone and under load, is with this
+    // test's entry in `tests/LOAD_SENSITIVE`.) Every stop is held to what the test asserts of any stop: the first
+    // asked is the one whose turn it is, the second `c`, what is written is what was asked, and
+    // fewer than both is right only for a stop that ended with under three seconds of its
+    // judging left. A stop outside the window, or one the machine took the time of, is made
+    // again, four times at most and while `c` can still be asked about beside the commit whose
+    // turn it is: `c` comes here with one attempt, an attempt adds at most one, and once `c`
+    // has had five (`ATTEMPTS` in hook_run.rs) it is asked about in turn, one such commit a
+    // stop, and no stop asks about both (lane GATE-2 saw a fifth attempt ask about one commit
+    // so, 4 runs of 4 alone at its first commit). An ask that does not count adds nothing, so
+    // the four bound the attempts. When no attempt came to its commits inside the window and
+    // asked about both, the case was not exercised and the test fails. (Lane GATE of
+    // 0.11.2 had made each stop come to its commits earlier than the one before, and a stop with
+    // ten seconds could then stand in for this case: Astra's GATE-A-M3. Its closing credited an
+    // attempt by the upper bound alone, which a stop with 6.75 s left could meet: her confirming
+    // read, row 6; register KI-371.)
     let window = (7.0, JUDGING - 33.5 + 0.05);
+    let attempts_of_c = |written: &std::collections::BTreeMap<String, String>| -> u32 {
+        let line = &written[&commits[2].0];
+        line.strip_prefix('n')
+            .and_then(|rest| rest.split_once('@'))
+            .and_then(|(attempts, _)| attempts.parse().ok())
+            .unwrap_or_else(|| panic!("{line}"))
+    };
     let mut outside = Vec::new();
-    loop {
+    while outside.len() < 4 && attempts_of_c(&judged_lines()) < 5 {
         let late = late_stop(&root, &scratch, &script, &log, 33.5);
         let decision = &late.decision;
         written_is_what_was_asked(
@@ -8735,23 +8815,34 @@ fn a_stop_with_no_time_asks_nothing_and_one_with_seven_seconds_asks_both() {
                 late.left_at_end
             );
         }
-        let inside = window.0 < late.left_at_commits && late.left_at_commits <= window.1;
-        if inside && late.submitted.len() >= 2 {
-            break;
-        }
-        outside.push(format!(
-            "at most {:.2} s left at its commits, at least {:.2} s at its end, asked {:?}",
-            late.left_at_commits, late.left_at_end, late.submitted
-        ));
-        assert!(
-            outside.len() < 5,
-            "the seven-second case was not exercised: none of five attempts asked about both commits with a measured upper bound on remaining judging time greater than {:.2} s and at most {:.2} s: {outside:?}",
-            window.0,
-            window.1
+        let seen = format!(
+            "at least {} and at most {} s left at its commits, at least {:.2} s at its end, asked {:?}",
+            late.least_at_commits.map_or_else(
+                || "(no call seen after them)".to_owned(),
+                |least| format!("{least:.3}")
+            ),
+            late.left_at_commits.map_or_else(
+                || "(the slow call was not released by the test)".to_owned(),
+                |most| format!("{most:.3}")
+            ),
+            late.left_at_end,
+            late.submitted
         );
+        let inside = late.least_at_commits.is_some_and(|least| window.0 < least)
+            && late.left_at_commits.is_some_and(|most| most <= window.1);
+        if inside && late.submitted.len() >= 2 {
+            println!(
+                "MEASURE the credited attempt, after {} outside the window: {seen}; outside: {outside:?}; stops of the first half made again for lack of time: {again}",
+                outside.len()
+            );
+            return;
+        }
+        outside.push(seen);
     }
-    println!(
-        "stops made again for lack of time: {again}; stops of the seven-second case made again: {}",
+    panic!(
+        "the seven-second case was not exercised: no attempt asked about both commits with its remaining judging time at its commits measured greater than {:.2} s (lower bound) and at most {:.2} s (upper bound), in {} attempts (four at most, and fewer once `c` has had five): {outside:?}",
+        window.0,
+        window.1,
         outside.len()
     );
 }
@@ -13699,9 +13790,19 @@ fn a_stashed_change_blocks_as_a_commit_and_again_when_it_is_back() {
 /// stopped and its stop was UNJUDGED (KI-348, macOS, run 47627629380). When a stop has ended,
 /// `judge.hold` is removed and then `judge.held`, so a run that comes to the hold after that is
 /// not held, and a stop that never runs the judge does not hold the other's run. The parent drops
-/// its sender and uses one 120-second deadline while receiving the two answers. On failure it
-/// releases the markers and attempts to signal the PIDs registered at that instant
-/// ([`TWO_STOPS_LIMIT`]; that the children are owned until they are reaped is register KI-371).
+/// its sender and uses one 120-second deadline while receiving the two answers
+/// ([`TWO_STOPS_LIMIT`]). The stops' processes have one owner, [`Stops`], from their start until
+/// they are reaped (register KI-371: before, the parent signalled process ids it had copied
+/// while the threads waited for and reaped the processes themselves). On failure the parent
+/// releases the markers, then ends the stops through their owner, and reports the observed
+/// cleanup result for each child registered at that point: a kill requested through its handle
+/// and the child reaped (with the status the reap returned, which is the child's own when it had
+/// ended before the kill), reaped by its thread before (and so not signalled), or a kill or reap
+/// that failed. A stop registered after that is cleaned up when it is registered and reports
+/// its own result. (The owner's wiring here is shown by one demonstration, not by a member:
+/// lane GATE-2's a5, this deadline set to one second: both stops reported as a kill requested
+/// and reaped with signal 9, the test red in about a second. The members below test the owner
+/// alone.)
 fn two_first_stops(
     scratch: &Scratch,
     root: &Path,
@@ -13718,26 +13819,15 @@ fn two_first_stops(
     let before = runs(&log);
     std::fs::write(&hold_marker, "").unwrap();
     let deadline = std::time::Instant::now() + TWO_STOPS_LIMIT;
-    // the stops' process ids while they run (a thread takes its own out once its stop has
-    // ended and been waited for)
-    let running = std::sync::Mutex::new(Vec::<u32>::new());
+    // the stops' processes, from their start until they are reaped
+    let stops = Stops::default();
     let both = std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel();
         for _ in 0..2 {
-            let (done, home, running) = (done.clone(), &home, &running);
+            let (done, home, stops) = (done.clone(), &home, &stops);
             scope.spawn(move || {
                 home();
-                // taken out when the thread leaves this block, also by a panic: the stop's
-                // process has then been waited for
-                let mine = Running(running, std::cell::Cell::new(None));
-                let said = stop_from_seen(root, session, script, |id| {
-                    mine.1.set(Some(id));
-                    running
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(id);
-                });
-                drop(mine);
+                let said = stop_from_owned(root, session, script, Some(stops));
                 done.send(said).unwrap();
             });
         }
@@ -13764,17 +13854,9 @@ fn two_first_stops(
                     let markers = (hold_marker.exists(), held.exists());
                     let _ = std::fs::remove_file(&hold_marker);
                     let _ = std::fs::remove_file(&held);
-                    let ended_here: Vec<u32> = running
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    for pid in &ended_here {
-                        let _ = Command::new("kill")
-                            .args(["-KILL", &pid.to_string()])
-                            .status();
-                    }
+                    let cleanup = stops.end_all();
                     panic!(
-                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}, PIDs registered at that instant, signalled: {ended_here:?}",
+                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}; the stops' processes registered at that point, with the observed cleanup result of each (process id, result): {cleanup:?}",
                         TWO_STOPS_LIMIT.as_secs(),
                         said.len(),
                         runs(&log) - before
@@ -13788,24 +13870,217 @@ fn two_first_stops(
     both
 }
 
-/// A stop's process id in [`two_first_stops`]'s list while its thread waits for it; taken out
-/// when the thread leaves, also by a panic.
-struct Running<'a>(&'a std::sync::Mutex<Vec<u32>>, std::cell::Cell<Option<u32>>);
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.1.get() {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|pid| *pid != id);
-        }
-    }
-}
-
 /// How long [`two_first_stops`] waits for both stops: each has 45 s, and the held judge run at
 /// most the 30 s of one run; past this a stop is taken to hang.
 const TWO_STOPS_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The one owner of the processes of [`two_first_stops`]'s stops (register KI-371). It holds each
+/// stop's child handle from the moment the stop is registered, right after its start, until it
+/// is reaped; the process is waited for, killed and reaped only through that handle, under one
+/// lock. So a process is never signalled after it has been reaped (its process id may then be
+/// another process's), and ending the stops ([`Stops::end_all`]) and registering a stop are
+/// ordered by the lock: a stop registered after the end is cleaned up at once. Dropped, it ends what
+/// still runs.
+#[derive(Default)]
+struct Stops(std::sync::Mutex<Owned>);
+
+/// What [`Stops`] holds.
+#[derive(Default)]
+struct Owned {
+    /// Whether [`Stops::end_all`] has run.
+    ended: bool,
+    /// Each registered stop's process id and its process.
+    stops: Vec<(u32, Held)>,
+}
+
+/// One registered stop's process.
+enum Held {
+    /// Not yet reaped: the handle.
+    Running(std::process::Child),
+    /// Reaped, with the status the reap returned (no handle and nothing to signal).
+    Reaped(std::process::ExitStatus),
+}
+
+/// What [`Stops`] did to one stop's process when the stops were ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Cleanup {
+    /// Its thread had reaped it before: not signalled.
+    ReapedBefore(std::process::ExitStatus),
+    /// A kill requested through its handle, and the child reaped; the status the reap returned
+    /// (the child's own, when it had ended before the kill).
+    KillRequestedAndReaped(std::process::ExitStatus),
+    /// The kill or the reap failed, with its error: the process may still run, and is still
+    /// held.
+    Failed(String),
+}
+
+impl Stops {
+    fn owned(&self) -> std::sync::MutexGuard<'_, Owned> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Take `child`, a stop just started, into this owner: its index, or, when the stops have
+    /// been ended, its process id and what ending it at once did.
+    fn register(&self, child: std::process::Child) -> Result<usize, (u32, Cleanup)> {
+        let mut owned = self.owned();
+        let id = child.id();
+        owned.stops.push((id, Held::Running(child)));
+        let index = owned.stops.len() - 1;
+        if owned.ended {
+            return Err((id, end(&mut owned.stops[index].1)));
+        }
+        Ok(index)
+    }
+
+    /// Wait for the stop at `index` and reap it, through its handle and under the lock, which is
+    /// let go between looks (every 10 ms), so that the stops can be ended meanwhile: the status
+    /// the reap returned, also when [`Stops::end_all`] reaped it.
+    fn wait(&self, index: usize) -> std::io::Result<std::process::ExitStatus> {
+        loop {
+            {
+                let mut owned = self.owned();
+                let held = &mut owned.stops[index].1;
+                let status = match held {
+                    Held::Reaped(status) => return Ok(*status),
+                    Held::Running(child) => child.try_wait()?,
+                };
+                if let Some(status) = status {
+                    *held = Held::Reaped(status);
+                    return Ok(status);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// End the stops: for each that runs a kill is requested through its handle and the child is
+    /// reaped, one already reaped is left alone; and a stop registered from now on is cleaned up
+    /// at once. The observed result for each, with its process id, in the order they were
+    /// registered.
+    fn end_all(&self) -> Vec<(u32, Cleanup)> {
+        let mut owned = self.owned();
+        owned.ended = true;
+        owned
+            .stops
+            .iter_mut()
+            .map(|(id, held)| (*id, end(held)))
+            .collect()
+    }
+}
+
+/// End one stop's process (see [`Stops::end_all`]).
+fn end(held: &mut Held) -> Cleanup {
+    let ended = match held {
+        Held::Reaped(status) => return Cleanup::ReapedBefore(*status),
+        Held::Running(child) => child.kill().and_then(|()| child.wait()),
+    };
+    match ended {
+        Ok(status) => {
+            *held = Held::Reaped(status);
+            Cleanup::KillRequestedAndReaped(status)
+        }
+        Err(error) => Cleanup::Failed(error.to_string()),
+    }
+}
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        self.end_all();
+    }
+}
+
+/// The output of `child`, a hook just started with its three streams piped, given `input`; its
+/// process is held by `owner` from here until it is reaped (the pipes are read here, to their
+/// ends, which reaps nothing). A hook registered after `owner` ended the stops is cleaned up at
+/// once, and this fails, saying what that cleanup gave.
+fn owned_output(
+    owner: &Stops,
+    mut child: std::process::Child,
+    input: &[u8],
+) -> std::process::Output {
+    use std::io::Read as _;
+    let (mut stdin, mut stdout, mut stderr) = (
+        child.stdin.take().unwrap(),
+        child.stdout.take().unwrap(),
+        child.stderr.take().unwrap(),
+    );
+    let index = owner.register(child).unwrap_or_else(|(id, cleanup)| {
+        panic!("the stop {id} registered after cancellation; immediate cleanup: {cleanup:?}")
+    });
+    let errors = std::thread::spawn(move || {
+        let mut read = Vec::new();
+        stderr.read_to_end(&mut read).map(|_| read)
+    });
+    stdin.write_all(input).unwrap();
+    drop(stdin);
+    let mut said = Vec::new();
+    stdout.read_to_end(&mut said).unwrap();
+    let errors = errors.join().unwrap().unwrap();
+    std::process::Output {
+        status: owner.wait(index).unwrap(),
+        stdout: said,
+        stderr: errors,
+    }
+}
+
+/// KI-371, the first schedule Astra named (lane GATE of 0.11.2, her confirming read, row 4): a
+/// thread started its stop and was descheduled before it registered it; the parent's deadline
+/// passed and it ended the stops, none registered then. The stop registered after that is
+/// cleaned up at once by its owner (a kill requested, the child reaped), and the registration
+/// says so.
+#[test]
+fn a_stop_registered_after_the_stops_were_ended_is_ended_at_once() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let stops = Stops::default();
+    assert_eq!(stops.end_all(), []);
+    let child = Command::new("sleep").arg("600").spawn().unwrap();
+    let id = child.id();
+    let registered = stops.register(child);
+    assert!(
+        matches!(&registered, Err((ended, Cleanup::KillRequestedAndReaped(status))) if *ended == id && status.signal() == Some(9)),
+        "a stop registered after the stops were ended was not cleaned up at once: {registered:?}"
+    );
+}
+
+/// KI-371, the second schedule: the parent ends the stops after a thread has reaped its stop
+/// (and between that reap and anything the thread does next). The reaped stop is not signalled:
+/// its process id may be another process's by then. What is said of it is the status its reap
+/// returned.
+#[test]
+fn a_stop_its_thread_has_reaped_is_not_signalled_when_the_stops_are_ended() {
+    let stops = Stops::default();
+    let child = Command::new("true").spawn().unwrap();
+    let id = child.id();
+    let index = stops.register(child).unwrap();
+    let status = stops.wait(index).unwrap();
+    assert!(status.success(), "{status:?}");
+    let cleanup = stops.end_all();
+    assert_eq!(
+        cleanup,
+        [(id, Cleanup::ReapedBefore(status))],
+        "a stop its thread had reaped was signalled when the stops were ended"
+    );
+}
+
+/// KI-371, the cleanup's own result: for a stop that still runs when the stops are ended a kill
+/// is requested through its handle and the child reaped, and it is reported by the status that
+/// reap returned (signal 9); its thread, waiting for it, is given that status.
+#[test]
+fn a_running_stop_is_said_to_have_ended_by_the_status_of_its_reap() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let stops = Stops::default();
+    let child = Command::new("sleep").arg("600").spawn().unwrap();
+    let id = child.id();
+    let index = stops.register(child).unwrap();
+    let cleanup = stops.end_all();
+    assert!(
+        matches!(cleanup.as_slice(), [(ended, Cleanup::KillRequestedAndReaped(status))] if *ended == id && status.signal() == Some(9)),
+        "a running stop was not reported as a kill requested and reaped, by the status of its reap: {cleanup:?}"
+    );
+    assert_eq!(stops.wait(index).unwrap().signal(), Some(9));
+}
 
 /// Review V4 round 15, VD4R15-M-3. Two stops that were both their session's first hook took
 /// no lock, because there was no state yet: both judged, both blocked for the same failure,

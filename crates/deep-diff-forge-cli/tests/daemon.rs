@@ -309,8 +309,13 @@ const SETTLE: Duration = Duration::from_secs(20);
 /// Whether the daemon has closed neither of the silent `connections` (made at `made`): each is
 /// read without blocking once [`PAIR_LOOK`] has passed since they were made (after a wait when
 /// that is still ahead, at once when it has passed). The end of a stream stays readable, so a
-/// connection the daemon closed before then is seen as closed.
-fn pair_open(connections: &[std::os::unix::net::UnixStream], made: std::time::Instant) -> bool {
+/// connection the daemon closed before then is seen as closed. A read that fails otherwise
+/// fails the test with `context` (the earlier inconclusive attempts).
+fn pair_open(
+    connections: &[std::os::unix::net::UnixStream],
+    made: std::time::Instant,
+    context: &str,
+) -> bool {
     use std::io::Read as _;
     std::thread::sleep((made + PAIR_LOOK).saturating_duration_since(std::time::Instant::now()));
     connections.iter().all(|connection| {
@@ -319,25 +324,26 @@ fn pair_open(connections: &[std::os::unix::net::UnixStream], made: std::time::In
         match (&*connection).read(&mut byte) {
             Ok(0) => false,
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
-            Ok(_) => panic!("the daemon wrote to a connection that sent nothing"),
+            Ok(_) => panic!("the daemon wrote to a connection that sent nothing; {context}"),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
-            Err(error) => panic!("reading a silent connection: {error}"),
+            Err(error) => panic!("reading a silent connection: {error}; {context}"),
         }
     })
 }
 
 /// Whether a slot holder's answer to `daemon.nonesuch` (id 1) shows a data slot: its error
-/// -32601 (method not found) with that id does; a control slot's refusal (code 8 with a null id,
-/// as `serve.rs`'s `refusal` writes it) or a connection closed unanswered past
-/// every slot (an empty line) does not. Anything else fails the test, by the holder's number.
+/// -32601 (method not found) with that id does; a control slot's refusal (code 8 with an id that
+/// is there and null, as `serve.rs`'s `refusal` writes it, and no other shape: lane GATE-2, from
+/// Astra's confirming read of lane GATE, row 3) or a connection closed unanswered past every
+/// slot (an empty line) does not. Anything else fails the test, by the holder's number.
 fn holder_on_a_data_slot(line: &str, holder: usize) -> bool {
     if line.is_empty() {
         return false;
     }
     let answer: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
-    match (answer["error"]["code"].as_i64(), &answer["id"]) {
-        (Some(-32_601), id) if *id == 1 => return true,
-        (Some(8), id) if id.is_null() || *id == 1 => return false,
+    match (answer["error"]["code"].as_i64(), answer.get("id")) {
+        (Some(-32_601), Some(id)) if *id == 1 => return true,
+        (Some(8), Some(serde_json::Value::Null)) => return false,
         _ => {}
     }
     panic!(
@@ -359,32 +365,38 @@ fn a_silent_pair_and_a_holders_answer_are_read_by_what_they_are() {
     // an early answer: looked at 4 s after the pair was made, both still open
     let (silent, _peers) = pair();
     let made = now().checked_sub(Duration::from_millis(3_900)).unwrap();
-    assert!(pair_open(&silent, made));
+    assert!(pair_open(&silent, made, ""));
     assert!(made.elapsed() >= PAIR_LOOK);
     // a late answer: past the 4 s, looked at at once, both still open: still open
     let (silent, _peers) = pair();
     let made = now().checked_sub(Duration::from_millis(4_100)).unwrap();
     let before = now();
-    assert!(pair_open(&silent, made));
+    assert!(pair_open(&silent, made, ""));
     assert!(before.elapsed() < Duration::from_secs(1));
     // a silent connection the daemon closed: the attempt does not hold both control slots
     let (silent, [first, _second]) = pair();
     drop(first);
-    assert!(!pair_open(&silent, now().checked_sub(PAIR_LOOK).unwrap()));
+    assert!(!pair_open(
+        &silent,
+        now().checked_sub(PAIR_LOOK).unwrap(),
+        ""
+    ));
     // a holder's answer
     let nonesuch = r#"{"id":1,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found: daemon.nonesuch"}}"#;
     let busy = r#"{"error":{"code":8,"message":"the daemon is at its connection limit"},"id":null,"jsonrpc":"2.0"}"#;
     assert!(holder_on_a_data_slot(&format!("{nonesuch}\n"), 1));
     assert!(!holder_on_a_data_slot(busy, 1));
-    assert!(!holder_on_a_data_slot(
-        &busy.replace(r#""id":null,"#, ""),
-        1
-    ));
     assert!(!holder_on_a_data_slot("", 1));
+    // (busy is the shape a control slot's refusal has, its id there and null; one with no id, or
+    // with the request's id, is no answer a control slot gives, and fails the test; so does a
+    // code written as 8.0, as in the soak)
     for wrong in [
         r#"{"id":1,"jsonrpc":"2.0","result":"method not found"}"#.to_owned(),
         nonesuch.replace(r#""id":1"#, r#""id":2"#),
         "not json".to_owned(),
+        busy.replace(r#""id":null,"#, ""),
+        busy.replace(r#""id":null"#, r#""id":1"#),
+        busy.replace(r#""code":8"#, r#""code":8.0"#),
     ] {
         let said = std::panic::catch_unwind(|| holder_on_a_data_slot(&wrong, 3))
             .expect_err(&wrong)
@@ -491,8 +503,9 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
     // its answer) is given no slot and is closed at once; the next is then answered on the control
     // slot left free. An answer is judged by the silent pair whenever it came ([`pair_open`]):
     // both open, it is against the daemon; one closed by the daemon, the attempt is inconclusive
-    // and made again (earlier inconclusive attempts are printed when the pair check fails or
-    // exhausts its retries), until [`SETTLE`] after the first holder was answered.
+    // and made again, until [`SETTLE`] after the first holder was answered. Every failure from
+    // here on prints the earlier inconclusive attempts (lane GATE-2: before, only the health
+    // assertion and the retries' bound did).
     let mut inconclusive: Vec<String> = Vec::new();
     let (control, code, stdout, stderr, seen) = loop {
         assert!(
@@ -502,14 +515,24 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
         );
         let made = std::time::Instant::now();
         let control: Vec<_> = (0..2)
-            .map(|_| std::os::unix::net::UnixStream::connect(&sock).unwrap())
+            .map(|_| {
+                std::os::unix::net::UnixStream::connect(&sock).unwrap_or_else(|error| {
+                    panic!("connecting a silent connection: {error}; inconclusive attempts before: {inconclusive:?}")
+                })
+            })
             .collect();
         // Since S3.8.a only `daemon stop` is answered beyond every slot (serve.rs
         // ten_idle_connections_do_not_delay_a_stop_past_one_second); health is closed
         // unanswered.
         let (code, stdout, stderr) = run(&["daemon", "health", "--socket", path]);
         let seen = made.elapsed();
-        if code == 0 && !pair_open(&control, made) {
+        if code == 0
+            && !pair_open(
+                &control,
+                made,
+                &format!("inconclusive attempts before: {inconclusive:?}"),
+            )
+        {
             inconclusive.push(format!(
                 "attempt {}: health answered {:.2} s after the pair was made, and the daemon had closed a silent connection: {stdout}",
                 inconclusive.len() + 1,
@@ -525,13 +548,20 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
         "health, {:.2} s after the silent pair was made (pair checked on successful health replies; inconclusive attempts before: {inconclusive:?}): {stderr}",
         seen.as_secs_f64()
     );
+    let before = format!("inconclusive attempts before: {inconclusive:?}");
     assert!(
         stderr.contains("no answer from the daemon at")
             && stderr.contains("(it may be at its connection limit; retry)"),
-        "health: {stderr}"
+        "health: {stderr} ({before})"
     );
-    assert!(!stderr.contains("no daemon at"), "health: {stderr}");
-    assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon stopped");
+    assert!(
+        !stderr.contains("no daemon at"),
+        "health: {stderr} ({before})"
+    );
+    assert!(
+        daemon.0.try_wait().unwrap().is_none(),
+        "the daemon stopped ({before})"
+    );
     drop(control);
     // The data slots are still held: `daemon stop` gets in on a control slot.
     let mut stopped = false;
@@ -544,9 +574,12 @@ fn a_daemon_at_its_connection_limit_is_not_reported_absent() {
     }
     assert!(
         stopped,
-        "daemon stop did not get in with the data slots held"
+        "daemon stop did not get in with the data slots held ({before})"
     );
-    assert!(daemon.exited(), "the daemon kept running after daemon stop");
+    assert!(
+        daemon.exited(),
+        "the daemon kept running after daemon stop ({before})"
+    );
     drop(holders);
     drop(daemon);
 }
