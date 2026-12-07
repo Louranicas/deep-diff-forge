@@ -24,6 +24,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   a hook has, so no verdict could be sealed to it"). Remedy, to have every candidate offered: fewer
   or smaller files in the ranker directory. Nothing else of the seal changes: the same candidates in
   the same order, the same digests, and the same rule by which a verdict is accepted.
+- **Reports differently than 0.11.2:** `chain-contract`'s list of the commands that read stdin
+  names the seal helper's read of the moment its stop gives it ("agent hook (the client's event;
+  its seal-rankers helper, the moment its stop gives it)").
 - **Debug builds carry line tables only** (`[profile.dev] debug = "line-tables-only"`; register
   KI-367). The tests' binary, which every stop of a hook test hashes as its ranker within the
   seal's 8 s, is 58,366,120 bytes instead of 132,034,456, and its seal took 0.58 s instead of

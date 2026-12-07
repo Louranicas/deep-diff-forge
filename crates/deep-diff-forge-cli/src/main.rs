@@ -2608,9 +2608,9 @@ deep-diff-forge chain-contract v0
 GUARANTEES:
   - stdin is read only by --stdin-patch, learn record --stdin, findings verify and
     review (each takes the patch or receipt there), rpc and mcp (their protocol),
-    agent hook (the client's event), agent policy-accept (the typed digest, at a
-    terminal or with --yes-from-pipe), and envelope, which hands it to the command
-    it wraps.
+    agent hook (the client's event; its seal-rankers helper, the moment its stop
+    gives it), agent policy-accept (the typed digest, at a terminal or with
+    --yes-from-pipe), and envelope, which hands it to the command it wraps.
   - stdout carries primary records; stderr carries diagnostics and progress.
   - JSON output is one complete document; JSONL output is one event per line.
   - every JSON document names its schema; every JSONL record names its event.
