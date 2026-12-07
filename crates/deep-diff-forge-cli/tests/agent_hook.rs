@@ -19984,3 +19984,218 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
         "a scratch directory was made in the tree the stop judges"
     );
 }
+
+// Lane LIST of 0.11.3 (register KI-344): the stop's Git listings read as streams. The lane's
+// members are kept together here.
+
+/// Git for a test's own steps with `input` on its standard input (`update-index --index-info`).
+fn git_fed(root: &Path, args: &[&str], input: &[u8]) {
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .envs(ISOLATE)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Add to the repository at `root`, and commit, `count` tracked files whose paths are about
+/// 3,760 bytes (fifteen components of 250 bytes), every one a hard link to one two-byte file:
+/// the index's listings pass 64 MiB with no large tree (lane LIST, measured: 18,200 such files,
+/// `git ls-files --stage -z` 69,433,118 bytes, `-t -z --sparse` 68,559,422, `-z` 68,523,018).
+fn long_linked_paths(root: &Path, count: usize) {
+    let one = root.join(".one");
+    std::fs::write(&one, "x\n").unwrap();
+    let blob = git(root, &["hash-object", "-w", ".one"]);
+    let mut info = Vec::new();
+    for n in 0..count {
+        let mut parts = vec![format!("d{:05}{}", n / 1000, "a".repeat(244))];
+        parts.extend((1..14).map(|k| format!("e{k:02}{}", "b".repeat(247))));
+        let dir = root.join(parts.join("/"));
+        if n % 1000 == 0 {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        let name = format!("f{n:07}{}", "x".repeat(242));
+        std::fs::hard_link(&one, dir.join(&name)).unwrap();
+        info.extend_from_slice(
+            format!("100644 {} 0\t{}/{name}\0", blob.trim(), parts.join("/")).as_bytes(),
+        );
+    }
+    std::fs::remove_file(&one).unwrap();
+    git_fed(root, &["update-index", "-z", "--index-info"], &info);
+    git(root, &["commit", "--quiet", "-m", "long linked paths"]);
+}
+
+/// Property 4 of lane LIST: a stop on a repository whose index listings are each over the 64
+/// MiB a listing was read to before (every stop there was UNJUDGED: "Git output exceeds the
+/// 67108864-byte budget") is judged whole: the judge is given the patch and blocks; a gitlink
+/// among the entries is still found, its repository's filter does not run, and its untracked
+/// file is named.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "a path over 1 KiB cannot exist by name where PATH_MAX is 1,024 (macOS)"
+)]
+fn a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole() {
+    let scratch = Scratch::new("hook-list-large");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    let inner = root.join("e");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("t.txt"), "t\n").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "*.txt filter=listevil\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "e"]);
+    let ran = scratch.join("ran-list");
+    git(
+        &inner,
+        &[
+            "config",
+            "filter.listevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    git(&root, &["add", "e"]);
+    long_linked_paths(&root, 18_200);
+    let listing = git(&root, &["ls-files", "-t", "-z", "--sparse"]).len();
+    assert!(listing > 64 * 1024 * 1024, "{listing}");
+    std::fs::File::options()
+        .write(true)
+        .open(inner.join("t.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    start(&root, "s");
+    std::fs::write(inner.join("new.txt"), "untracked in e\n").unwrap();
+    silence_a_lint(&root);
+    let decision = stop_from(&root, "s", &script);
+    assert!(
+        !ran.exists(),
+        "a hook ran the filter of a gitlink's repository"
+    );
+    let said = blocked(&decision);
+    assert!(
+        said.contains("The submodule \"e\" of ")
+            && said.contains("has changes that are not committed in it"),
+        "the gitlink among the long paths was not found ({} bytes said)",
+        said.len()
+    );
+    assert!(
+        !said.contains("Git output exceeds"),
+        "a listing met the old budget"
+    );
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(seen.contains("PATCH-FILES 1\n"), "{seen}");
+}
+
+/// A repository with `count` gitlinks entered with `update-index --index-info`, each with a
+/// repository of its own at its path when `checked_out`, committed.
+fn with_gitlinks(root: &Path, count: usize, checked_out: bool) {
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let mut info = Vec::new();
+    for n in 0..count {
+        let path = format!("sub{n:04}");
+        if checked_out {
+            let dir = root.join(&path);
+            std::fs::create_dir(&dir).unwrap();
+            git(&dir, &["init", "--quiet"]);
+        }
+        info.extend_from_slice(format!("160000 {} 0\t{path}\0", head.trim()).as_bytes());
+    }
+    git_fed(root, &["update-index", "-z", "--index-info"], &info);
+    git(root, &["commit", "--quiet", "-m", "gitlinks"]);
+}
+
+/// Lane LIST, ruling 0 row 1: the gitlinks' listing keeps every gitlink, and the 256 counts
+/// only those checked out, as before (measured on the release candidate of 0.11.2): 300
+/// gitlinks not checked out are judged; 300 checked out are UNJUDGED in the count's words; 3
+/// are judged.
+#[test]
+fn gitlinks_not_checked_out_are_judged_and_256_counts_the_checked_out_ones() {
+    for (count, checked_out, judged) in [(3, false, true), (300, false, true), (300, true, false)] {
+        let scratch = Scratch::new("hook-list-gitlinks");
+        let root = repository(&scratch);
+        let (script, _, _) = failing_judge(&scratch);
+        with_gitlinks(&root, count, checked_out);
+        start(&root, "s");
+        silence_a_lint(&root);
+        let decision = stop_from(&root, "s", &script);
+        if judged {
+            blocked(&decision);
+        } else {
+            let said = allowed(&decision);
+            assert!(
+                said.starts_with("deep-diff-forge: UNJUDGED. ")
+                    && said.contains(
+                        "the change could not be read from Git: the project has more submodules than a hook looks into (256 at most)"
+                    ),
+                "{count} gitlinks checked out: {said}"
+            );
+        }
+    }
+}
+
+/// Lane LIST, ruling 0 row 4: a record of the index not in the form Git writes (a path with an
+/// empty component, written into the index by hand) answers as before: alone, the stop is
+/// UNJUDGED in the gitlinks' listing's words; with a skip-worktree mark before it or after it,
+/// the mark answers (held once).
+#[test]
+fn a_record_not_in_gits_form_answers_as_before_with_or_without_a_skip_worktree_mark() {
+    for mark in [None, Some("a.rs"), Some("zz.rs")] {
+        let scratch = Scratch::new("hook-list-form");
+        let root = repository(&scratch);
+        let (script, _, _) = failing_judge(&scratch);
+        std::fs::create_dir(root.join("x")).unwrap();
+        std::fs::write(root.join("x/yy"), "y\n").unwrap();
+        std::fs::write(root.join("zz.rs"), "fn z() {}\n").unwrap();
+        git(&root, &["add", "--all"]);
+        git(&root, &["commit", "--quiet", "-m", "x"]);
+        if let Some(path) = mark {
+            git(&root, &["update-index", "--skip-worktree", path]);
+        }
+        // `x/yy` becomes `x//y` in the index (same length; the checksum zeroed: not written)
+        let index = root.join(".git/index");
+        let mut bytes = std::fs::read(&index).unwrap();
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"x/yy")
+            .expect("the entry");
+        bytes[at..at + 4].copy_from_slice(b"x//y");
+        let end = bytes.len();
+        bytes[end - 20..].fill(0);
+        std::fs::write(&index, bytes).unwrap();
+        assert!(
+            git(&root, &["ls-files", "-t"]).contains("x//y"),
+            "(control)"
+        );
+        start(&root, "s");
+        silence_a_lint(&root);
+        let decision = stop_from(&root, "s", &script);
+        match mark {
+            None => {
+                let said = allowed(&decision);
+                assert!(
+                    said.starts_with("deep-diff-forge: UNJUDGED. ")
+                        && said.contains(
+                            "the change could not be read from Git: git ls-files listed a record that is not in the form Git writes"
+                        ),
+                    "{said}"
+                );
+            }
+            Some(path) => assert!(
+                blocked(&decision).contains("skip-worktree"),
+                "a mark on {path}: {decision}"
+            ),
+        }
+    }
+}
