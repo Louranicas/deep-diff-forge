@@ -2839,3 +2839,55 @@ fn the_reference_quotes_the_readiness_and_advice_words_the_code_writes() {
         "the advice's range: agent-hooks.md"
     );
 }
+
+/// Lane CLI-2 (register KI-362): the string literal of the constant `name` in the product code of
+/// `source` (the part before its `#[cfg(test)] mod tests`, so that a test's expected string is
+/// never taken for it), without its quotes; a literal continued over lines with `\` is joined
+/// as the compiler joins it.
+fn product_const(source: &str, name: &str) -> String {
+    let product = source
+        .find("#[cfg(test)]\nmod tests")
+        .map_or(source, |at| &source[..at]);
+    let start = format!("const {name}: &str =");
+    let at = product
+        .find(&start)
+        .unwrap_or_else(|| panic!("{name}: no such constant in the product code"))
+        + start.len();
+    let rest = product[at..]
+        .trim_start()
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("{name}: not a string literal"));
+    let raw = &rest[..rest
+        .find("\";\n")
+        .unwrap_or_else(|| panic!("{name}: no end"))];
+    let mut joined = String::new();
+    let mut lines = raw.split("\\\n");
+    joined.push_str(lines.next().unwrap_or_default());
+    for line in lines {
+        joined.push_str(line.trim_start());
+    }
+    joined
+}
+
+/// Lane CLI-2 (register KI-362): each reference sentence that quotes one of the lane's product
+/// words is made here from the code's own constant, so a change of the code's words turns this
+/// red until the reference follows.
+#[test]
+fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
+    let flat = |path: &str| {
+        repo_text(path)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mcp = repo_text("crates/deep-diff-forge-cli/src/mcp.rs");
+    let daemon = flat("docs/reference/mcp-sdk-daemon.md");
+    // item 1: the MCP server's instructions, in each configuration
+    for name in ["WITH_REPOS", "WITHOUT_REPOS"] {
+        let words = product_const(&mcp, name);
+        assert!(
+            daemon.contains(&format!("\"{words}\"")),
+            "the instructions' sentence {name}: mcp-sdk-daemon.md"
+        );
+    }
+}

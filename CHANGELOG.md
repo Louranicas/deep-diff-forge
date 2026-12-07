@@ -513,6 +513,22 @@ These seven CLI changes preserve their integration base's decisions and exit sta
   without a judge, "the policy file `HEAD` does not have"; it reports the policy at HEAD under
   `policy` whether or not a judge is found.
 
+### Changed (lane CLI-2: six more places that said something untrue or unhelpful)
+
+These are words only: no exit status, decision, ledger record, or accepted or refused input
+changes (register KI-362, its six items of 2026-12-06).
+
+- **Reports differently than 0.11.2: the MCP server's instructions say what `review_change`
+  needs.** They named only the patch tools ("To review cheaply, call review_outline first …"),
+  also where the server was started with `--allow-repo` and `review_change` could read the
+  repository. After their first sentence they now say, started with `--allow-repo`: "For a change
+  in a Git repository at or under a root this server allows (--allow-repo), call review_change
+  first (selection staged, working_tree or range; view outline, then hunks): it reads the change
+  from Git, no patch to paste."; started without: "This server was started without --allow-repo:
+  review_change reads no repository, so review a patch with the tools that follow." The patch
+  tools' sentence begins "To review a patch cheaply". `initialize` and `server/discover` give the
+  same text. 851 bytes before; 1089 with `--allow-repo`, 986 without.
+
 ## [0.11.2] - 2026-12-08
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,
