@@ -4896,7 +4896,8 @@ impl<'a> Bench<'a> {
 
 /// `judged` with the files of `patch` whose content was not read (register KI-353, lane HOOKS of
 /// 0.11.3), decided by the command line's own reading ([`crate::sealed_review`], the function
-/// `--stdin-patch` and `--fail-on` read through, then [`crate::fail_on::unread_files`]), said in
+/// `--stdin-patch` reads through, then [`crate::fail_on::unread_files`], by which `--fail-on`
+/// refuses), said in
 /// the hook's own words ([`crate::fail_on::unread_lines`]). The one change of answer is a pass to
 /// a hold: a pass of a patch with such a file is a hold of the hook's (`hold.unread`), not
 /// silent; a hold and a fail keep their answer and name the files beside the judge's words; no

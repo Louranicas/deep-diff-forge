@@ -20931,6 +20931,35 @@ fn a_judges_hold_with_no_rule_and_no_note_stays_the_judges() {
                     "{form}: the control: {said} {first}"
                 );
             }
+            if !committed {
+                // `agent check` tells whose hold it is too (ruling 2 row 5)
+                let check = |json: bool| {
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
+                    command
+                        .envs(ISOLATE)
+                        .env("HOME", home())
+                        .current_dir(&root)
+                        .args(["agent", "check"]);
+                    if json {
+                        command.arg("--json");
+                    }
+                    let out = command
+                        .arg("--judge")
+                        .arg(&script)
+                        .stdin(Stdio::null())
+                        .output()
+                        .unwrap();
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                };
+                let doc: Value = serde_json::from_str(&check(true)).unwrap();
+                let text = check(false);
+                assert!(
+                    doc["units"][0]["unread_hold_alone"] == !theirs
+                        && text.contains("the judge named no rule and nothing beside its rules")
+                            == theirs,
+                    "{form} {code}: agent check cannot tell whose hold it is: {doc:#}\n{text}"
+                );
+            }
         }
     }
 }

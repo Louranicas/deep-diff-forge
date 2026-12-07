@@ -904,7 +904,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   `reason` of an UNJUDGED, `unread_files` (from 0.11.3: an array of display lines,
   deep-diff-forge's own, of the unit's files whose content was not read; an empty array does not
   establish that the files were read), `unread_unknown` (from 0.11.3, only when which files were
-  not read is not known: why), and `ranker`, `advice_only` and `advice_unread`, below),
+  not read is not known: why), `unread_hold_alone` (from 0.11.3: `true` when the unit's HOLD is
+  deep-diff-forge's alone, the judge having passed it; then the text does not say "the judge named
+  no rule and nothing beside its rules"), and `ranker`, `advice_only` and `advice_unread`, below),
   `unjudged` (why nothing could be judged: no repository, no
   judge, a session with no state or no base, a base or a range that is refused) and `stop`.
   Nothing of the judge's own words is repeated: they can quote the patch.

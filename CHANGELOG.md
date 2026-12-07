@@ -63,7 +63,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 - **A file whose content was not read is never a silent pass at a stop** (register KI-353). Which
   files of a unit's patch were not read is decided by the command line's own reading of a patch
-  (the one function `--stdin-patch` and `--fail-on` read through, decoded file by file; then
+  (the one function `--stdin-patch` reads a patch's bytes through, decoded file by file; then
   `--fail-on`'s `Unread`: a binary section no text of which was read, a submodule pointer); a pass of the
   judge's for such a patch is now a HOLD for a person, in deep-diff-forge's own words, never the
   judge's; a hold or a fail of the judge's stays as it was, with the files named beside the judge's
@@ -90,7 +90,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `agent check --json` unit has an `unread_files` array of display lines. An empty array or an
   absent ledger count does not establish that the files were read.
   Where the patch could not be read again, `agent check --json` says why in `unread_unknown` and
-  the ledger has no count. Its text says "deep-diff-forge itself, not the judge, names …". An older build reading a ledger with
+  the ledger has no count. Each `agent check --json` unit has `unread_hold_alone`: `true` when its
+  HOLD is deep-diff-forge's alone (the judge passed it), so whose hold it is can be told there as in
+  the ledger; the text says "the judge named no rule and nothing beside its rules" for a hold or a
+  fail of the judge's with no rule, unread files or not. Its text says "deep-diff-forge itself, not the judge, names …". An older build reading a ledger with
   such a row (measured with the 0.11.2 candidate): its stop answers as before and names the held
   commit by the meaning it has for a hold with no rule ("the judge holds with no rule held, for its
   notes"); its `agent check` is unchanged; its `agent verify-branch` refuses the ledger ("line 3 of

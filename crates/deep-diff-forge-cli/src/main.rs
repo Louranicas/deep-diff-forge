@@ -524,10 +524,11 @@ pub(crate) fn validate_review_options_or_exit(opts: &[String]) {
 }
 
 /// The command line's one reading of a patch's bytes: decoded per file, parsed, guarded, sealed
-/// ([`deep_diff_forge_patch::SealedReview`], anchor C-05). `--stdin-patch`, the structured Git
-/// selections and `--fail-on` read through it, and so do the hooks when they decide which files
-/// of a unit's patch were not read (lane HOOKS of 0.11.3, register KI-353): one function, so
-/// that a later change of the command line's reading cannot leave the hooks behind.
+/// ([`deep_diff_forge_patch::SealedReview`], anchor C-05). `--stdin-patch`, a comparison of two
+/// files and `findings verify` read through it, and so do the hooks when they decide which files
+/// of a unit's patch were not read (lane HOOKS of 0.11.3, register KI-353): one function, so that
+/// a later change of this reading cannot leave the hooks behind. The structured Git selections
+/// read Git's capture through `GitDiff::sealed_review` instead.
 fn sealed_review(
     bytes: &[u8],
     guards: InputGuards,

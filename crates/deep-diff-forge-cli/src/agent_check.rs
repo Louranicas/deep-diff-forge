@@ -450,7 +450,7 @@ fn unit(kind: &str, commit: Option<&str>, judged: &Judged) -> Value {
     };
     let mut doc = json!({"unit": kind, "commit": commit, "ranker": null, "advice_only": null, "advice_unread": null, "outcome": outcome, "rules": rules, "judge_notes": said.len(),
            "judge_note_codes": said.iter().map(|words| note_code(words)).collect::<Vec<_>>(), "reason": reason,
-           "unread_files": unread_files(judged)});
+           "unread_files": unread_files(judged), "unread_hold_alone": unread_hold_alone(judged)});
     // (which files were not read is not known: the patch could not be read again; never a file)
     if let Judged::Hold { unread, .. } | Judged::Fail { unread, .. } = judged
         && let Some(why) = &unread.unknown
@@ -458,6 +458,13 @@ fn unit(kind: &str, commit: Option<&str>, judged: &Judged) -> Value {
         doc["unread_unknown"] = json!(why);
     }
     doc
+}
+
+/// Whether the unit's HOLD is deep-diff-forge's alone: the judge passed it, and the hook held it
+/// for a person to check file coverage ([`hook::NotRead::judge_passed`]; ruling 2 row 5 of lane
+/// HOOKS: a reader of `agent check` tells whose hold it is, as a reader of the ledger does).
+fn unread_hold_alone(judged: &Judged) -> bool {
+    matches!(judged, Judged::Hold { unread, .. } if unread.judge_passed)
 }
 
 /// The hook's own lines of the files of a unit whose content was not read (register KI-353):
@@ -618,8 +625,7 @@ fn unit_text(unit: &Value, out: &mut Vec<String>) {
                 ));
         } else if matches!(unit["outcome"].as_str(), Some("hold" | "fail"))
             && unit["rules"].as_array().is_none_or(Vec::is_empty)
-            && unit["unread_files"].as_array().is_none_or(Vec::is_empty)
-            && unit["unread_unknown"].is_null()
+            && unit["unread_hold_alone"] != true
         {
             out.push("  the judge named no rule and nothing beside its rules".to_owned());
         }
