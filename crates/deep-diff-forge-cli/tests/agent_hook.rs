@@ -20789,3 +20789,61 @@ fn a_judges_hold_with_no_rule_and_no_note_stays_the_judges() {
         }
     }
 }
+
+/// Ruling 1 row 4 (lane HOOKS, register KI-353; the Claude reviewer's finding 7, Astra's fixture):
+/// the ledger's `unread_files` is the number of files found, not a number read back from the
+/// words. 34 modified binaries: the stop and `agent check` name 32, then "and 2 more files"; the
+/// first ledger row counts 34.
+#[test]
+fn more_unread_files_than_are_named_are_counted_whole() {
+    let scratch = Scratch::new("hook-unread-many");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let binary = |n: usize, more: &[u8]| {
+        let mut bytes = [0_u8, 1, 2, 3, 0, 9].repeat(32);
+        bytes.extend_from_slice(more);
+        std::fs::write(root.join(format!("b{n:02}.bin")), bytes).unwrap();
+    };
+    for n in 0..34 {
+        binary(n, b"");
+    }
+    commit_all(&root, "34 binaries");
+    start(&root, "s");
+    for n in 0..34 {
+        binary(n, b"more");
+    }
+    let said = allowed(&stop_with(
+        &root,
+        "s",
+        &["--judge", script.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert!(
+        said.matches("\n- \"b").count() == 32 && said.contains("\n- and 2 more files\n"),
+        "{said}"
+    );
+    let first = ledger(&root)
+        .into_iter()
+        .find(|record| record["outcome"] == "hold")
+        .unwrap_or_else(|| panic!("no hold recorded: {said}"));
+    assert_eq!(first["unread_files"], 34, "{first}");
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .envs(ISOLATE)
+        .env("HOME", home())
+        .current_dir(&root)
+        .args(["agent", "check", "--json", "--judge"])
+        .arg(&script)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let lines = doc["units"][0]["unread_files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        lines.len() == 33 && lines[32] == "and 2 more files",
+        "agent check: {doc:#}"
+    );
+}

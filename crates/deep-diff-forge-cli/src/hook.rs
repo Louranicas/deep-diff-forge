@@ -970,6 +970,10 @@ pub(crate) struct NotRead {
     /// 32, then a count of the others), then what makes the product
     /// read each kind; empty when every file was read, or when which files is not known.
     pub(crate) lines: Vec<String>,
+    /// How many files `lines` stands for, carried as a number from where they are found
+    /// ([`crate::fail_on::unread_files`]), never read back from the words: the ledger's
+    /// `unread_files` (ruling 1 row 4 of lane HOOKS).
+    pub(crate) files: usize,
     /// Why which files were not read is not known: the patch could not be read again by the
     /// command line's reading. Never a file, never counted.
     pub(crate) unknown: Option<String>,

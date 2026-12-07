@@ -292,23 +292,6 @@ pub(crate) fn unread_lines(files: &[(&str, Unread)]) -> Vec<String> {
     lines
 }
 
-/// How many files the lines of [`unread_lines`] name: one a line, and the number the line that
-/// counts the rest gives.
-pub(crate) fn unread_count(lines: &[String]) -> usize {
-    let Some((_, files)) = lines.split_last() else {
-        return 0;
-    };
-    files
-        .iter()
-        .map(|line| {
-            line.strip_prefix("and ")
-                .and_then(|rest| rest.strip_suffix(" more files"))
-                .and_then(|count| count.parse().ok())
-                .unwrap_or(1)
-        })
-        .sum()
-}
-
 /// [`named`] for unread files: each with its kind's words.
 fn named_unread(files: &[(&str, Unread)]) -> Vec<String> {
     let files: Vec<(&str, String)> = files

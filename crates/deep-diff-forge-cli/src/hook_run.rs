@@ -4958,12 +4958,14 @@ fn unread_in(patch: &[u8]) -> hook::NotRead {
                 } else {
                     crate::fail_on::unread_lines(&unread)
                 },
+                files: unread.len(),
                 unknown: None,
                 judge_passed: false,
             }
         }
         Err(error) => hook::NotRead {
             lines: Vec::new(),
+            files: 0,
             unknown: Some(format!(
                 "the change could not be read again by the command line's reading ({error})"
             )),
@@ -8214,6 +8216,24 @@ fn shallow_commits(common: &Path) -> Result<BTreeSet<String>, String> {
     }
 }
 
+/// What a later stop keeps of the hook's own words for a commit held before with the class
+/// `class`: a hold of the hook's alone for files it did not read keeps being the hook's (one
+/// line, its class's meaning), so that a later stop does not list it as held by the judge; a hold
+/// of the judge's with no rule stays the judge's; no file is counted again (KI-353).
+fn kept_unread(class: ReasonClass) -> hook::NotRead {
+    let theirs = class != ReasonClass::HoldUnread;
+    hook::NotRead {
+        lines: if theirs {
+            Vec::new()
+        } else {
+            vec![class.meaning().to_owned()]
+        },
+        files: 0,
+        unknown: None,
+        judge_passed: !theirs,
+    }
+}
+
 /// What a stop says of a commit that has had no verdict in more than [`ATTEMPTS`] attempts:
 /// what is true of it. It is still asked about, in its turn.
 fn in_turn(attempts: u32, reason: &str) -> String {
@@ -8313,20 +8333,7 @@ fn sorted_commits(
                 let (rules, class) = reason_kept(kept, true);
                 let named = rules.is_empty();
                 let said = Vec::new();
-                // (a hold of the hook's alone for files it did not read keeps being the hook's: a
-                // later stop does not list it as held by the judge; one line, its class's
-                // meaning, and no file is counted again: KI-353)
-                let unread = hook::NotRead {
-                    lines: if class == ReasonClass::HoldUnread {
-                        vec![class.meaning().to_owned()]
-                    } else {
-                        Vec::new()
-                    },
-                    unknown: None,
-                    // (the saved class says whose hold it was; a hold of the judge's with no
-                    // rule stays the judge's at every later stop)
-                    judge_passed: class == ReasonClass::HoldUnread,
-                };
+                let unread = kept_unread(class);
                 let mut unit = from_before(
                     id,
                     Judged::Hold {
@@ -12265,9 +12272,8 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
             names
         };
         let unread = match judged {
-            Judged::Hold { unread, .. } | Judged::Fail { unread, .. } => {
-                crate::fail_on::unread_count(&unread.lines)
-            }
+            // (a number where the files were found; none when which files is not known)
+            Judged::Hold { unread, .. } | Judged::Fail { unread, .. } => unread.files,
             _ => 0,
         };
         for (name, seals) in names {
