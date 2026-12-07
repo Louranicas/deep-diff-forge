@@ -1059,7 +1059,10 @@ fn declared_config(store: &Store, id: &str) -> Result<serde_json::Value> {
 /// The points where Podman itself binds a file or directory from the host (its own files, the
 /// init program, the device nodes and the `/proc` masks): any other bind in a container's OCI
 /// configuration is the configuration's or the controller's.
-const PODMAN_BINDS: [&str; 17] = [
+const PODMAN_BINDS: [&str; 18] = [
+    // The container's own shm directory (`userdata/shm`), bound by Podman (measured on Podman
+    // 6.2.1 in `config.json`).
+    "/dev/shm",
     "/etc/passwd",
     "/etc/group",
     "/etc/hostname",
@@ -1103,7 +1106,7 @@ fn foreign_binds(config: &serde_json::Value, volumes: &[&str]) -> Vec<String> {
 }
 /// The first line of a refusal of a container whose `podman init` failed while its OCI
 /// configuration binds host paths where Podman binds none (lane GATE-MOUNTS).
-pub(crate) const INIT_REFUSAL: &str = "gate sandbox refused: a container's `podman init` failed, and its OCI configuration binds host paths where Podman binds none (the lines below); look in CONTAINERS_CONF*, containers.conf";
+pub(crate) const INIT_REFUSAL: &str = "gate sandbox refused: a container's `podman init` failed, and its OCI configuration binds host paths where Podman binds none (the lines above); look in CONTAINERS_CONF*, containers.conf";
 /// The kinds of OCI hooks a container's `config.json` declares (`prestart`, `createRuntime`,
 /// `startContainer`, `poststart`, …): one with a non-empty list, or of any other shape. A hook runs
 /// on the host or in the container outside the mount check, some of them after it (lane
@@ -2246,7 +2249,9 @@ mod tests {
                 ..gate(false, false)
             },
         ] {
-            let refused = ok(&table, &expect).unwrap_err();
+            let refused = ok(&table, &expect)
+                .err()
+                .unwrap_or_else(|| "not refused".to_owned());
             assert!(
                 refused.contains("/work (ext4, not the controller's own volume)"),
                 "{refused}"
@@ -2258,8 +2263,10 @@ mod tests {
         let host_fuzz = fuzz.replace("0:200", "0:28");
         assert!(
             ok(&format!("{table}{host_fuzz}"), &gate(false, true))
-                .unwrap_err()
-                .contains("/src/fuzz/artifacts (tmpfs)")
+                .err()
+                .unwrap_or_else(|| "not refused".to_owned())
+                .contains("/src/fuzz/artifacts (tmpfs)"),
+            "a host tmpfs at the fuzz point was not refused"
         );
         assert!(ok(&format!("{table}{fuzz}"), &gate(false, false)).is_err());
         // The networked vendoring container: its own resolv.conf passes; another's does not.
@@ -2268,8 +2275,10 @@ mod tests {
         let theirs = resolv.replace("/c0ffee/", "/0c68ad57/");
         assert!(
             ok(&format!("{table}{theirs}"), &gate(true, false))
-                .unwrap_err()
-                .contains("/etc/resolv.conf (tmpfs, not this container's own file")
+                .err()
+                .unwrap_or_else(|| "not refused".to_owned())
+                .contains("/etc/resolv.conf (tmpfs, not this container's own file"),
+            "another container's resolv.conf was not refused"
         );
     }
 
@@ -2281,8 +2290,7 @@ mod tests {
         let mut shared = own(MOUNTINFO);
         shared.netns = MY_NETNS.into();
         let refused = judge_container(&shared, &store(), MINE, MY_NETNS, &Expect::probe())
-            .unwrap_err()
-            .to_string();
+            .map_or_else(|e| e.to_string(), |ok| format!("not refused: {ok}"));
         assert!(
             refused.contains("network namespace is the controller's own"),
             "{refused}"
@@ -2290,8 +2298,7 @@ mod tests {
         let mut hooked = own(MOUNTINFO);
         hooked.hooks = vec!["prestart".into()];
         let refused = judge_container(&hooked, &store(), MINE, MY_NETNS, &Expect::probe())
-            .unwrap_err()
-            .to_string();
+            .map_or_else(|e| e.to_string(), |ok| format!("not refused: {ok}"));
         assert!(refused.contains("declares hooks (prestart)"), "{refused}");
         // A failed `init`: the binds of its OCI configuration where Podman binds none are named
         // (as Podman 6.2.1 wrote it for a host `/run` volume: `/run` a bind, Podman's own files and
@@ -2299,6 +2306,7 @@ mod tests {
         let config = serde_json::json!({"mounts": [
             {"destination": "/run", "type": "bind", "source": "/run", "options": ["rbind", "ro"]},
             {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs"},
+            {"destination": "/dev/shm", "type": "bind", "source": "/x/userdata/shm", "options": ["bind"]},
             {"destination": "/run/podman-init", "type": "bind", "source": "/usr/libexec/podman/catatonit"},
             {"destination": "/etc/passwd", "type": "bind", "source": "/x/userdata/passwd"},
             {"destination": "/work", "type": "bind", "source": "/run/jobs/work"},

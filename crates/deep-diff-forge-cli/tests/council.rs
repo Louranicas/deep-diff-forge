@@ -3267,11 +3267,11 @@ fn the_operators_default_mounts_file_is_refused_end_to_end() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert_eq!(refused.status.code(), Some(4), "{stderr}");
     assert!(
         stderr.contains("DDF_COUNCIL_PODMAN holds --default-mounts-file=/etc/mounts.conf"),
-        "{stderr}"
+        "the operator's --default-mounts-file was not refused by name: {stderr}"
     );
+    assert_eq!(refused.status.code(), Some(4), "{stderr}");
     assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
     assert_eq!(runtime_calls(&f).unwrap(), before);
     let ran = ran!(&f, f.gate("tests"), "control", return);
@@ -3312,12 +3312,12 @@ fn a_gate_container_that_differs_from_the_probe_is_refused_before_it_starts() {
             continue;
         }
         let stderr = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
         assert!(
             stderr.contains("this gate's own container differs from the probe's")
                 && stderr.contains(words),
-            "{mode}: {stderr}"
+            "{mode}: the gate's own container was not refused: {stderr}"
         );
+        assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
         let jobdir = f.run.join("jobs").join(job);
         let said = fs::read_to_string(jobdir.join("sandbox-refusal.txt")).unwrap();
         assert!(said.contains(words), "{mode}: {said}");
