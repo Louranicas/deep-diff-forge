@@ -18747,6 +18747,85 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
     })
 }
 
+/// Why the test `name` that `LOAD_SENSITIVE` marks `linux: ` does not agree with its marker, or
+/// `None` (lane LIST, rulings 1 to 4). A Linux-only mark is for an integration test of this crate
+/// only: `name` must be unqualified (no `::`) and a test function of `sources` (the integration
+/// tests' text), and one of its own attributes must be `cfg_attr(not(target_os = "linux"),
+/// ignore …)` (white space aside). Its own attributes are the attribute lines (beginning `#[`
+/// after white space, each read to its closing `]`) among the lines above its `fn` up to a blank
+/// line or the end of the item before; comments, doc comments among them, are not read.
+///
+/// This source check looks for the expected attribute spelling above the first matching function
+/// name. It can accept an unmarked test or refuse a correctly marked one. The gate checks the run
+/// count on each platform. (`a_linux_only_mark_is_for_an_integration_test_only` holds the cases
+/// it was tried on.) A marked unit test (by its module path) is refused: which unit test a source reader resolves is not what the
+/// compiled test binary runs (Astra's R3 findings: conditional modules, non-ASCII text).
+fn marked_test_disagrees(sources: &str, name: &str) -> Option<String> {
+    if name.contains("::") {
+        return Some(format!(
+            "{name}: a Linux-only mark is for an integration test of this crate, by its name; a unit test cannot carry it yet"
+        ));
+    }
+    let Some(at) = sources.find(&format!("fn {name}()")) else {
+        return Some(format!("{name} is not here"));
+    };
+    let ignored = own_attributes(sources, at).iter().any(|attribute| {
+        let bare: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
+        bare.starts_with("#[cfg_attr(not(target_os=\"linux\"),ignore")
+    });
+    (!ignored).then(|| format!("{name} is not ignored off Linux by its own attribute"))
+}
+
+/// The attributes of the item whose line holds `at` in `text` ([`marked_test_disagrees`]): the
+/// lines above it up to a blank line or a line that ends an item (`}`, `;`, `{`), and of them the
+/// attribute lines, each `#[` read with the lines after it to its closing `]` (brackets in a
+/// quoted string not counted), white space at each line's ends trimmed.
+fn own_attributes(text: &str, at: usize) -> Vec<String> {
+    let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
+    let above: Vec<&str> = text[..line].lines().collect();
+    let mut first = above.len();
+    while first > 0 {
+        let previous = above[first - 1].trim();
+        if previous.is_empty()
+            || previous.ends_with('}')
+            || previous.ends_with(';')
+            || previous.ends_with('{')
+        {
+            break;
+        }
+        first -= 1;
+    }
+    let mut attributes = Vec::new();
+    let mut open: Option<(String, i64)> = None;
+    for line in &above[first..] {
+        let line = line.trim();
+        let (mut attribute, mut depth) = match open.take() {
+            Some(open) => open,
+            None if line.starts_with("#[") => (String::new(), 0),
+            None => continue,
+        };
+        let mut quoted = false;
+        let mut escaped = false;
+        for c in line.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '[' if !quoted => depth += 1,
+                ']' if !quoted => depth -= 1,
+                _ => {}
+            }
+        }
+        attribute.push_str(line);
+        if depth > 0 {
+            open = Some((attribute, depth));
+        } else {
+            attributes.push(attribute);
+        }
+    }
+    attributes
+}
+
 /// The list of load-sensitive tests (`tests/LOAD_SENSITIVE`) names tests that exist, each once,
 /// so a renamed or removed test leaves no stale name for a run that skips the list: a test
 /// function of this directory by its name, a unit test of a library by its path in it
@@ -18763,12 +18842,28 @@ fn the_load_sensitive_list_names_tests_that_exist() {
             sources.push_str(&std::fs::read_to_string(&path).unwrap());
         }
     }
-    let names: Vec<&str> = list
+    let lines: Vec<&str> = list
         .lines()
         .filter_map(|line| line.split('#').next().map(str::trim))
         .filter(|name| !name.is_empty())
         .collect();
+    // (a line is a test's name, or `linux: ` and a test's name: a test that runs on Linux only,
+    // ignored elsewhere by its own `cfg_attr`, which the step requires to run nowhere else)
+    let names: Vec<&str> = lines
+        .iter()
+        .map(|line| line.strip_prefix("linux: ").unwrap_or(line))
+        .collect();
     assert!(!names.is_empty(), "LOAD_SENSITIVE names no test");
+    for line in &lines {
+        if let Some(name) = line.strip_prefix("linux: ") {
+            let disagrees = marked_test_disagrees(&sources, name);
+            assert!(
+                disagrees.is_none(),
+                "LOAD_SENSITIVE marks a test for Linux: {}",
+                disagrees.unwrap_or_default()
+            );
+        }
+    }
     let unknown: Vec<&&str> = names
         .iter()
         .filter(|name| match name.rsplit_once("::") {
@@ -18806,6 +18901,99 @@ fn the_load_sensitive_list_names_tests_that_exist() {
     once.sort_unstable();
     once.dedup();
     assert_eq!(once.len(), names.len(), "LOAD_SENSITIVE names a test twice");
+}
+
+/// Lane LIST, ruling 4: a Linux-only mark is for an integration test of this crate only. The
+/// reading of a marked entry (`marked_test_disagrees`) refuses a marked unit test by its module
+/// path in its own words, takes the list's real marked entry, and holds the cases it was tried
+/// on: the unmarked ones refused (the condition quoted in a doc comment, a line comment or a block
+/// comment, or a condition and an `#[ignore]` in two attributes: the Claude reviewer's finding 1
+/// on `43c4d4fd`) and a correctly marked one written otherwise (a comment inside the attribute)
+/// refused. This source check looks for the expected attribute spelling above the first matching
+/// function name. It can accept an unmarked test or refuse a correctly marked one. The gate checks
+/// the run count on each platform. (The step's own refusal of such a line, before any runner
+/// call, is held in `repo_scripts.rs`.)
+#[test]
+fn a_linux_only_mark_is_for_an_integration_test_only() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut sources = String::new();
+    for entry in std::fs::read_dir(&tests).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            sources.push_str(&std::fs::read_to_string(&path).unwrap());
+        }
+    }
+    let refused = marked_test_disagrees(&sources, "m::tests::three");
+    assert!(
+        refused.as_deref().is_some_and(
+            |why| why.contains("a Linux-only mark is for an integration test of this crate")
+        ),
+        "a marked unit test by its module path was taken: {refused:?}"
+    );
+    assert_eq!(
+        marked_test_disagrees(
+            &sources,
+            "a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole"
+        ),
+        None,
+        "the list's marked integration test was refused"
+    );
+    let condition = "cfg_attr(not(target_os = \"linux\"), ignore)";
+    for (case, text) in [
+        ("with no attribute", "}\n\n#[test]\nfn three() {}\n".to_owned()),
+        (
+            "the condition quoted in a doc comment",
+            format!("}}\n\n/// It is `{condition}` off Linux.\n#[test]\nfn three() {{}}\n"),
+        ),
+        (
+            "the condition in a line comment",
+            format!("}}\n\n#[test]\n// {condition}\nfn three() {{}}\n"),
+        ),
+        (
+            "the condition in a block comment",
+            format!("}}\n\n#[test]\n/* {condition} */\nfn three() {{}}\n"),
+        ),
+        (
+            "the condition and ignore in two attributes",
+            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), should_panic)]\n#[ignore]\nfn three() {}\n"
+                .to_owned(),
+        ),
+    ] {
+        assert!(
+            marked_test_disagrees(&text, "three").is_some(),
+            "an integration test not marked ({case}) was taken"
+        );
+    }
+    for (case, mark) in [
+        (
+            "one line",
+            "#[cfg_attr(not(target_os = \"linux\"), ignore = \"Linux only\")]\n",
+        ),
+        (
+            "lines of its own, a bracket in the reason",
+            "#[cfg_attr(\n    not(target_os = \"linux\"),\n    ignore = \"Linux only [here]\"\n)]\n",
+        ),
+    ] {
+        for text in [
+            format!("}}\n\n#[test]\n{mark}fn three() {{}}\n"),
+            format!("}}\n\n{mark}#[test]\npub(crate) fn three() {{}}\n"),
+        ] {
+            assert_eq!(
+                marked_test_disagrees(&text, "three"),
+                None,
+                "(control) a marked integration test ({case}) was refused"
+            );
+        }
+    }
+    // a correct mark with a comment inside it is refused
+    assert!(
+        marked_test_disagrees(
+            "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), /* why */ ignore)]\nfn three() {}\n",
+            "three"
+        )
+        .is_some(),
+        "the limit is not as stated: a mark with a comment inside it was read"
+    );
 }
 
 // ---- Release 0.11.1, P5c: the session's lock is taken wherever the state is written ----
@@ -20609,6 +20797,232 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
             .all(|e| !e.file_name().to_string_lossy().starts_with("tmp-"))),
         "a scratch directory was made in the tree the stop judges"
     );
+}
+
+// Lane LIST of 0.11.3 (register KI-344): the stop's Git listings read as streams. The lane's
+// members are kept together here.
+
+/// Git for a test's own steps with `input` on its standard input (`update-index --index-info`).
+fn git_fed(root: &Path, args: &[&str], input: &[u8]) {
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .envs(ISOLATE)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Add to the repository at `root`, and commit, `count` tracked files whose paths are about
+/// 3,760 bytes (fifteen components of 250 bytes), every one a hard link to one two-byte file:
+/// the index's listings pass 64 MiB with no large tree (lane LIST, measured: 18,200 such files,
+/// `git ls-files --stage -z` 69,433,118 bytes, `-t -z --sparse` 68,559,422, `-z` 68,523,018).
+fn long_linked_paths(root: &Path, count: usize) {
+    let one = root.join(".one");
+    std::fs::write(&one, "x\n").unwrap();
+    let blob = git(root, &["hash-object", "-w", ".one"]);
+    let mut info = Vec::new();
+    for n in 0..count {
+        let mut parts = vec![format!("d{:05}{}", n / 1000, "a".repeat(244))];
+        parts.extend((1..14).map(|k| format!("e{k:02}{}", "b".repeat(247))));
+        let dir = root.join(parts.join("/"));
+        if n % 1000 == 0 {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        let name = format!("f{n:07}{}", "x".repeat(242));
+        std::fs::hard_link(&one, dir.join(&name)).unwrap();
+        info.extend_from_slice(
+            format!("100644 {} 0\t{}/{name}\0", blob.trim(), parts.join("/")).as_bytes(),
+        );
+    }
+    std::fs::remove_file(&one).unwrap();
+    git_fed(root, &["update-index", "-z", "--index-info"], &info);
+    git(root, &["commit", "--quiet", "-m", "long linked paths"]);
+}
+
+/// Property 4 of lane LIST: a stop on a repository whose index listings are each over the 64
+/// MiB a listing was read to before (0.11.2 reported the uncommitted change there as UNJUDGED:
+/// "Git output exceeds the 67108864-byte budget") is judged whole: the judge is given the patch and blocks; a gitlink
+/// among the entries is still found, its repository's filter does not run, and its untracked
+/// file is named. Linux only (ruling 1 of lane LIST): on macOS an absolute path is at most 1,024
+/// bytes, so the listings pass 64 MiB only with about 82,000 entries, and a session start that
+/// stages them took 7.52 s of its 8 s on the debug binary here, quiet; it is listed in
+/// `tests/LOAD_SENSITIVE` as `linux: …`, so the test step runs it alone on Linux and requires it
+/// to run nowhere else.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux only: a path over 1 KiB cannot exist by name where PATH_MAX is 1,024 (macOS), and the about 82,000 entries a fixture needs there took a debug start 7.52 s of its 8 s (measured on Linux, quiet)"
+)]
+fn a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole() {
+    let scratch = Scratch::new("hook-list-large");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    let inner = root.join("e");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("t.txt"), "t\n").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "*.txt filter=listevil\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "e"]);
+    let ran = scratch.join("ran-list");
+    git(
+        &inner,
+        &[
+            "config",
+            "filter.listevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    git(&root, &["add", "e"]);
+    long_linked_paths(&root, 18_200);
+    let listing = git(&root, &["ls-files", "-t", "-z", "--sparse"]).len();
+    assert!(listing > 64 * 1024 * 1024, "{listing}");
+    std::fs::File::options()
+        .write(true)
+        .open(inner.join("t.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    start(&root, "s");
+    std::fs::write(inner.join("new.txt"), "untracked in e\n").unwrap();
+    silence_a_lint(&root);
+    let decision = stop_from(&root, "s", &script);
+    assert!(
+        !ran.exists(),
+        "a hook ran the filter of a gitlink's repository"
+    );
+    // (first, so that a stop that met the old budget is red by these words: the Claude
+    // reviewer's finding 2 of lane LIST)
+    assert!(
+        !decision.to_string().contains("Git output exceeds"),
+        "a listing met the old budget"
+    );
+    let said = blocked(&decision);
+    assert!(
+        said.contains("The submodule \"e\" of ")
+            && said.contains("has changes that are not committed in it"),
+        "the gitlink among the long paths was not found ({} bytes said)",
+        said.len()
+    );
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(seen.contains("PATCH-FILES 1\n"), "{seen}");
+}
+
+/// A repository with `count` gitlinks entered with `update-index --index-info`, each with a
+/// repository of its own at its path when `checked_out`, committed.
+fn with_gitlinks(root: &Path, count: usize, checked_out: bool) {
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let mut info = Vec::new();
+    for n in 0..count {
+        let path = format!("sub{n:04}");
+        if checked_out {
+            let dir = root.join(&path);
+            std::fs::create_dir(&dir).unwrap();
+            git(&dir, &["init", "--quiet"]);
+        }
+        info.extend_from_slice(format!("160000 {} 0\t{path}\0", head.trim()).as_bytes());
+    }
+    git_fed(root, &["update-index", "-z", "--index-info"], &info);
+    git(root, &["commit", "--quiet", "-m", "gitlinks"]);
+}
+
+/// Lane LIST, ruling 0 row 1: the gitlinks' listing keeps every gitlink, and the 256 counts
+/// only those checked out, as before (measured on the release candidate of 0.11.2): 300
+/// gitlinks not checked out are judged; 300 checked out are UNJUDGED in the count's words; 3
+/// are judged.
+#[test]
+fn gitlinks_not_checked_out_are_judged_and_256_counts_the_checked_out_ones() {
+    for (count, checked_out, judged) in [(3, false, true), (300, false, true), (300, true, false)] {
+        let scratch = Scratch::new("hook-list-gitlinks");
+        let root = repository(&scratch);
+        let (script, _, _) = failing_judge(&scratch);
+        with_gitlinks(&root, count, checked_out);
+        start(&root, "s");
+        silence_a_lint(&root);
+        let decision = stop_from(&root, "s", &script);
+        if judged {
+            assert_eq!(
+                decision["decision"],
+                "block",
+                "{count} gitlinks, checked out {checked_out}: not judged ({} bytes said)",
+                decision.to_string().len()
+            );
+        } else {
+            let said = allowed(&decision);
+            assert!(
+                said.starts_with("deep-diff-forge: UNJUDGED. ")
+                    && said.contains(
+                        "the change could not be read from Git: the project has more submodules than a hook looks into (256 at most)"
+                    ),
+                "{count} gitlinks checked out: {said}"
+            );
+        }
+    }
+}
+
+/// Lane LIST, ruling 0 row 4: a record of the index not in the form Git writes (a path with an
+/// empty component, written into the index by hand) answers as before: alone, the stop is
+/// UNJUDGED in the gitlinks' listing's words; with a skip-worktree mark before it or after it,
+/// the mark answers (held once).
+#[test]
+fn a_record_not_in_gits_form_answers_as_before_with_or_without_a_skip_worktree_mark() {
+    for mark in [None, Some("a.rs"), Some("zz.rs")] {
+        let scratch = Scratch::new("hook-list-form");
+        let root = repository(&scratch);
+        let (script, _, _) = failing_judge(&scratch);
+        std::fs::create_dir(root.join("x")).unwrap();
+        std::fs::write(root.join("x/yy"), "y\n").unwrap();
+        std::fs::write(root.join("zz.rs"), "fn z() {}\n").unwrap();
+        git(&root, &["add", "--all"]);
+        git(&root, &["commit", "--quiet", "-m", "x"]);
+        if let Some(path) = mark {
+            git(&root, &["update-index", "--skip-worktree", path]);
+        }
+        // `x/yy` becomes `x//y` in the index (same length; the checksum zeroed: not written)
+        let index = root.join(".git/index");
+        let mut bytes = std::fs::read(&index).unwrap();
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"x/yy")
+            .expect("the entry");
+        bytes[at..at + 4].copy_from_slice(b"x//y");
+        let end = bytes.len();
+        bytes[end - 20..].fill(0);
+        std::fs::write(&index, bytes).unwrap();
+        assert!(
+            git(&root, &["ls-files", "-t"]).contains("x//y"),
+            "(control)"
+        );
+        start(&root, "s");
+        silence_a_lint(&root);
+        let decision = stop_from(&root, "s", &script);
+        match mark {
+            None => {
+                let said = allowed(&decision);
+                assert!(
+                    said.starts_with("deep-diff-forge: UNJUDGED. ")
+                        && said.contains(
+                            "the change could not be read from Git: git ls-files listed a record that is not in the form Git writes"
+                        ),
+                    "{said}"
+                );
+            }
+            Some(path) => assert!(
+                decision["decision"] == "block" && stop_words(&decision).contains("skip-worktree"),
+                "a mark on {path}: {decision}"
+            ),
+        }
+    }
 }
 
 // ---- Lane HOOKS of 0.11.3 (register KI-367, KI-387, KI-331, KI-386, KI-353): its members, kept
