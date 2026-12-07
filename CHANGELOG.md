@@ -40,7 +40,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   0.11.2's was 137,880 kB (it read the listing whole before it stopped); with its Git children the
   peak was 295 MB, Git's own staging of the 70,000 entries, which 0.11.2 never reached. A stop took
   5.0 to 6.4 s, mostly Git's own `git add --all` and `git write-tree` (0.11.2 stopped after 0.5 to
-  1.7 s, UNJUDGED). A stop writes at most 1 GiB a listing to the user's state directory while it runs.
+  1.7 s, UNJUDGED). A session start stages the whole tree too (its check of the chain makes the
+  patch a stop would make): 4.6 to 6.7 s of its 8 s there with the release binary, quiet, five runs
+  (0.4 to 0.6 s on 0.11.2, which gave up at the listing); 4.2 to 4.6 s with 18,200 entries of
+  3,764-byte paths and 4.9 to 5.6 s with 82,000 entries of 823-byte paths. A stop writes at most
+  1 GiB a listing to the user's state directory while it runs.
 
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 

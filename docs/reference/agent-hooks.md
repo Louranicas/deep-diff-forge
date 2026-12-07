@@ -571,7 +571,9 @@ the ledger), and an uncommitted file holding a credential was a fail that blocke
   form, makes the stop UNJUDGED as before (in the search for unreadable files after a failed
   staging, the untracked listing is then read as none, as before). Before,
   a listing over 64 MiB made every stop UNJUDGED with "Git output exceeds the 67108864-byte budget"
-  (measured: a repository of 70,000 files with paths of about 930 bytes).
+  (measured: a repository of 70,000 files with paths of about 930 bytes). There a session start and
+  a stop each stage the whole tree, Git's own work: with the release binary, quiet, a start took 4.6
+  to 6.7 s of its 8 s and a stop 4.6 to 6.5 s (five runs each).
   The patch lies in the scratch directory `tmp-r<16 hex digits>` in the hooks' scratch directory,
   `deep-diff-forge/scratch` in the user's state directory (under the Git common directory before
   0.11.2), while the stop or the check runs. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch there. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. ("One deadline for each
