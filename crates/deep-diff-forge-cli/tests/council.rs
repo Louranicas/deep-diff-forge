@@ -3238,8 +3238,11 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
             continue;
         }
         let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(words),
+            "{mode}: not refused by its words: {stderr}"
+        );
         assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
-        assert!(stderr.contains(words), "{mode}: {stderr}");
         assert_eq!(
             fs::read_dir(f.run.join("jobs")).unwrap().count(),
             0,
