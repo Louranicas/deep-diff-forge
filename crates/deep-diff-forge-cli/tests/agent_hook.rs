@@ -18303,12 +18303,10 @@ fn a_unit_test_exists(crates: &Path, path: &str, function: &str) -> bool {
 /// after white space, each read to its closing `]`) among the lines above its `fn` up to a blank
 /// line or the end of the item before; comments, doc comments among them, are not read.
 ///
-/// The limit of this reading: it reads lines of text, not Rust. It can refuse a correctly marked
-/// test written otherwise (a comment inside the attribute, two attributes on one line); it
-/// cannot accept an unmarked one: a comment or a doc comment that quotes the condition, or a
-/// condition and an `#[ignore]` in two attributes, is not one attribute that holds both
-/// (`a_linux_only_mark_is_for_an_integration_test_only` holds cases of each half). A marked unit
-/// test (by its module path) is refused: which unit test a source reader resolves is not what the
+/// This source check looks for the expected attribute spelling above the first matching function
+/// name. It can accept an unmarked test or refuse a correctly marked one. The gate checks the run
+/// count on each platform. (`a_linux_only_mark_is_for_an_integration_test_only` holds the cases
+/// it was tried on.) A marked unit test (by its module path) is refused: which unit test a source reader resolves is not what the
 /// compiled test binary runs (Astra's R3 findings: conditional modules, non-ASCII text).
 fn marked_test_disagrees(sources: &str, name: &str) -> Option<String> {
     if name.contains("::") {
@@ -18455,12 +18453,14 @@ fn the_load_sensitive_list_names_tests_that_exist() {
 
 /// Lane LIST, ruling 4: a Linux-only mark is for an integration test of this crate only. The
 /// reading of a marked entry (`marked_test_disagrees`) refuses a marked unit test by its module
-/// path in its own words, takes the list's real marked entry, and holds the two halves of its
-/// stated limit: an unmarked integration test is never taken (the condition quoted in a doc
-/// comment, a line comment or a block comment, or a condition and an `#[ignore]` in two
-/// attributes: the Claude reviewer's finding 1 on `43c4d4fd`), and a correctly marked one written
-/// otherwise (a comment inside the attribute) is refused. (The step's own refusal of such a line,
-/// before any runner call, is held in `repo_scripts.rs`.)
+/// path in its own words, takes the list's real marked entry, and holds the cases it was tried
+/// on: the unmarked ones refused (the condition quoted in a doc comment, a line comment or a block
+/// comment, or a condition and an `#[ignore]` in two attributes: the Claude reviewer's finding 1
+/// on `43c4d4fd`) and a correctly marked one written otherwise (a comment inside the attribute)
+/// refused. This source check looks for the expected attribute spelling above the first matching
+/// function name. It can accept an unmarked test or refuse a correctly marked one. The gate checks
+/// the run count on each platform. (The step's own refusal of such a line, before any runner
+/// call, is held in `repo_scripts.rs`.)
 #[test]
 fn a_linux_only_mark_is_for_an_integration_test_only() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -18533,7 +18533,7 @@ fn a_linux_only_mark_is_for_an_integration_test_only() {
             );
         }
     }
-    // the stated limit's other half: a correct mark with a comment inside it is refused
+    // a correct mark with a comment inside it is refused
     assert!(
         marked_test_disagrees(
             "}\n\n#[test]\n#[cfg_attr(not(target_os = \"linux\"), /* why */ ignore)]\nfn three() {}\n",
