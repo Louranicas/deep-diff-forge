@@ -188,7 +188,21 @@ per-round history. This section is a map, not a copy.
     `rootless=false`, Podman id mappings that are missing, unparseable or do not put container id 0
     on the controller's ids, or a probe container whose own maps do not lead its ids through
     Podman's to the controller's is refused, and the record's `rootless` object holds the judged
-    values.
+    values;
+  - judges each container's own mount table before anything of its image runs (lane GATE-MOUNTS):
+    every container is created and initialised, and the controller reads its mount table, cgroup
+    and network namespace (through `podman unshare`) and its OCI configuration, the probe's before
+    any job slot and each gate container's before its command starts; Podman's own files are
+    accepted only as that container's own under Podman's graph or run root, the controller's
+    volumes only at their own device and source root, and a container in the controller's network
+    namespace, with a cgroup that does not name it, or with a declared OCI hook, is refused;
+    `--no-hosts`, an empty default-mounts file and, for the vendoring job, `--network=private`
+    keep an operator's `base_hosts_file`, `mounts.conf` and `netns = "host"` out (measured on
+    Podman 6.2.1). The judged container is started by its id. When the job's sandbox judge rejects its
+    container: "The probe passed. This job's container failed its own sandbox check before its
+    command started. Its slot is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt,
+    correct the setup and prepare a new run." The two-line diagnostic prefixes rejection by the
+    job's sandbox judge. The record's `container` object holds the judged state.
 
   Twelve planted-breach probes run in CI.
 - **Diff-scoped mutation.** cargo-mutants runs `--in-diff` against a scope built from the

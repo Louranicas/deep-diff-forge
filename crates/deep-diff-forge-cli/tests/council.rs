@@ -699,35 +699,78 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 }
 
 /// Fake rootless runtime: answers `image inspect` with [`FAKE_IMAGE_ID`] and `rm`/`container exists`
-/// (logging both to `fake-bin/runtime-control.log`), and for `run` maps `/work`, `/src`, `/cargo-home`
-/// and `/vendor` to their `--volume` host paths, then runs the gate argv with ONLY the `--env` values
-/// plus a PATH to the fake tools (no inherited environment), propagating the exit code. Each `run` argv
-/// is appended as one JSON line to `<work>/runtime-argv.json`. `DDF_FAKE_RUNTIME` (inherited from the
-/// controller, never passed into the gate) plants runtime faults: `hang_inspect`, `bad_id`,
-/// `orphan_inspect` (answers, then leaves a descendant holding the output pipe), `linger`
-/// (the container never goes away) and `hang_exists`; `mode:job` limits a removal fault to containers
-/// whose name contains `job`. A name listed in `fake-bin/occupied-names` is
+/// (logging both to `fake-bin/runtime-control.log`). Every container is created, initialised, read
+/// and started as the controller does it since lane GATE-MOUNTS: `create` records the container
+/// (its `--volume`s, `--tmpfs`, `--env`s, working directory, network and command; a gate's argv is
+/// appended as one JSON line to `<work>/runtime-argv.json`) and prints its id; `init` gives it a
+/// process number and writes its OCI `config.json` under the fake graph root; `inspect` names both;
+/// `unshare /usr/bin/head` prints its own mount table, Podman 6.2.1's set as read after `init`
+/// with its own files bound to its id under the graph and run roots `info` reports, the
+/// controller's volumes at their real device and source root, and its cgroup; `unshare
+/// /usr/bin/readlink` its network namespace; `start --attach` runs the probe's report or the gate
+/// argv with ONLY the `--env` values plus a PATH to the fake tools (no inherited environment), with
+/// `/work`, `/src`, `/cargo-home` and `/vendor` mapped to their host paths, propagating the exit
+/// code. Leading global flags are logged to `fake-bin/runtime-flags.log`. `DDF_FAKE_RUNTIME`
+/// (inherited from the controller, never passed into the gate) plants runtime faults:
+/// `hang_inspect`, `bad_id`, `orphan_inspect` (answers, then leaves a descendant holding the output
+/// pipe), `linger` (the container never goes away) and `hang_exists`; `mode:job` limits a removal
+/// fault to containers whose name contains `job`. A name listed in `fake-bin/occupied-names` is
 /// refused as in use, like a container another invocation still holds. `info` answers rootless
-/// (`rootful`: not), the rootless probe container reports the caller's uid (`root_probe`: 0) and
-/// maps it to id 0 of Podman's namespace (`stand_in_map`: its uid map is `0 5000 1`), shows the
-/// mounts Podman 6.2.1 makes (`extra_mount`: and a bind at `/ddf-cn-hostile`; `device`: and
-/// `/dev/fuse`; `host_shm`: its `/dev/shm` on a device of the caller's own mount table, the only
-/// mode that reads `/proc/self/mountinfo`), and `other_image` resolves the tag to another image ID.
-/// The first two words of every call go to `fake-bin/runtime-calls.log` (one JSON line each).
+/// (`rootful`: not; `bad_store`: storage it cannot parse), the rootless probe container reports the
+/// caller's uid (`root_probe`: 0) and maps it to id 0 of Podman's namespace (`stand_in_map`: its
+/// uid map is `0 5000 1`); its table holds (`extra_mount`) a bind at `/ddf-cn-hostile`, (`device`)
+/// `/dev/fuse`; every container's (`host_shm`) its `/dev/shm` on a device of the caller's own mount
+/// table, (`suffix_hostname`) a host file ending `/userdata/hostname` at `/etc/hostname`,
+/// (`other_passwd`) another container's own `passwd`; a gate's but not the probe's
+/// (`gate_changed`) a host bind at `/ddf-gm-changed`; (`hooks`) a declared OCI hook;
+/// (`netns_host`) the networked container in the caller's network namespace; (`big_table`) a mount
+/// table over the controller's cap (`+exits_after`: then a non-zero exit); (`job_create_fails`)
+/// a job's `create` exits 125 after a passed probe; and `other_image`
+/// resolves the tag to another image ID. The first two words of every call go to
+/// `fake-bin/runtime-calls.log` (one JSON line each).
 const FAKE_RUNTIME: &str = r"#!/usr/bin/python3
-import json,os,re,shutil,subprocess,sys,time
+import hashlib,json,os,re,shutil,subprocess,sys,time
 args=sys.argv[1:]
+flags=[]
+while args and args[0].startswith('--'):flags.append(args.pop(0))
 here=os.path.dirname(os.path.abspath(__file__))
 mode,_,only=os.environ.get('DDF_FAKE_RUNTIME','normal').partition(':')
+modes=set(mode.split('+'))
 image_id='0123456789abcdef'*4
+state=os.path.join(here,'containers');os.makedirs(state,exist_ok=True)
+graph=os.path.join(here,'storage');run_root=os.path.join(here,'run-root')
 def control():
     with open(os.path.join(here,'runtime-control.log'),'a') as log:log.write(json.dumps(args)+'\n')
 with open(os.path.join(here,'runtime-env.log'),'a') as seen:seen.write(' '.join(sorted(os.environ))+'\n')
 with open(os.path.join(here,'runtime-calls.log'),'a') as calls:calls.write(json.dumps(args[:2])+'\n')
+with open(os.path.join(here,'runtime-flags.log'),'a') as seen:seen.write(json.dumps(flags)+'\n')
+def load(name):
+    path=os.path.join(state,name+'.json')
+    return json.load(open(path)) if os.path.exists(path) else None
+def save(st):json.dump(st,open(os.path.join(state,st['name']+'.json'),'w'))
+def by_pid(pid):
+    for entry in os.listdir(state):
+        st=json.load(open(os.path.join(state,entry)))
+        if str(st.get('pid'))==pid:return st
+    sys.exit(125)
+def locate(path):
+    path=os.path.realpath(path);best=None
+    for line in open('/proc/self/mountinfo').read().splitlines():
+        f=line.split(' ');point=f[4]
+        if point=='/' or path==point or path.startswith(point+'/'):
+            if best is None or len(point)>=len(best[2]):best=(f[2],f[3],point)
+    dev,root,point=best;rest=path if point=='/' else path[len(point):]
+    return dev,('/' if not rest else rest) if root=='/' else root+rest
+def by_id(cid):
+    for entry in os.listdir(state):
+        st=json.load(open(os.path.join(state,entry)))
+        if st['id']==cid:return st
+    return None
+def own(root,st,name):return root.rstrip('/')+'/overlay-containers/'+st['id']+'/userdata/'+name
 if args[:2]==['image','inspect']:
-    if mode=='hang_inspect':time.sleep(120)
+    if 'hang_inspect' in modes:time.sleep(120)
     if args[-1]!='fake-gate':sys.exit(125)
-    if mode=='orphan_inspect':
+    if 'orphan_inspect' in modes:
         pidfile=os.path.join(here,'orphan.pid')
         if os.fork()==0:
             # A descendant that keeps the output pipe open after the runtime itself exits.
@@ -736,53 +779,113 @@ if args[:2]==['image','inspect']:
             time.sleep(120);os._exit(0)
         # Exit only once the descendant is recorded, so the controller cannot kill it first.
         while not os.path.exists(pidfile):time.sleep(0.01)
-    shown='fedcba9876543210'*4 if mode=='other_image' else image_id
-    declared='not json' if mode=='bad_env_json' else json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8'])
-    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+declared);sys.exit(0)
+    shown='fedcba9876543210'*4 if 'other_image' in modes else image_id
+    declared='not json' if 'bad_env_json' in modes else json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8'])
+    print('not-an-image-id' if 'bad_id' in modes else 'sha256:'+shown+' '+declared);sys.exit(0)
 if args[:1]==['info']:
+    if '.Store' in ' '.join(args):
+        os.makedirs(graph,exist_ok=True);os.makedirs(run_root,exist_ok=True)
+        print('not json' if 'bad_store' in modes else ' '.join(json.dumps(p) for p in (graph,run_root,'overlay')));sys.exit(0)
     maps=json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}],'gidmap':[{'container_id':0,'host_id':os.getegid(),'size':1}]})
-    print(('false ' if mode=='rootful' else 'true ')+maps);sys.exit(0)
-if args[:1]==['rm']:control();sys.exit(0)
+    print(('false ' if 'rootful' in modes else 'true ')+maps);sys.exit(0)
+if args[:1]==['rm']:
+    control()
+    if os.path.exists(os.path.join(state,args[-1]+'.json')):os.remove(os.path.join(state,args[-1]+'.json'))
+    sys.exit(0)
 if args[:2]==['container','exists']:
     control()
     if only not in args[-1]:sys.exit(1)
-    if mode=='hang_exists':time.sleep(120)
-    sys.exit(0 if mode=='linger' else 1)
-assert args[0]=='run',args
-if any(a.startswith('--name=') and '-rootless-probe-' in a for a in args):
-    if mode=='probe_fail':sys.exit(125)
-    uid=0 if mode=='root_probe' else os.geteuid();gid=os.getegid()
-    own='0 5000 1' if mode=='stand_in_map' else '0 1 %d\n%d 0 1'%(uid,uid)
-    MOUNTS=[('/run/secrets','tmpfs','/c/userdata/run/secrets'),('/etc/hostname','tmpfs','/c/userdata/hostname'),('/etc/hosts','tmpfs','/c/userdata/hosts'),('/dev/shm','tmpfs','/'),('/etc/passwd','btrfs','/c/userdata/passwd'),('/etc/group','btrfs','/c/userdata/group'),('/run/.containerenv','tmpfs','/c/userdata/.containerenv'),('/dev/null','devtmpfs','/null'),('/dev/zero','devtmpfs','/zero'),('/dev/full','devtmpfs','/full'),('/dev/tty','devtmpfs','/tty'),('/dev/random','devtmpfs','/random'),('/dev/urandom','devtmpfs','/urandom'),('/','overlay','/'),('/run','tmpfs','/'),('/tmp','tmpfs','/'),('/proc','proc','/'),('/dev','tmpfs','/'),('/sys','sysfs','/'),('/var/tmp','tmpfs','/'),('/dev/pts','devpts','/'),('/dev/mqueue','mqueue','/'),('/sys/fs/cgroup','cgroup2','/'),('/proc/acpi','tmpfs','/'),('/proc/scsi','tmpfs','/'),('/proc/kcore','devtmpfs','/null'),('/proc/keys','devtmpfs','/null'),('/proc/latency_stats','devtmpfs','/null'),('/sys/devices/virtual/powercap','tmpfs','/'),('/proc/timer_list','devtmpfs','/null'),('/sys/firmware','tmpfs','/'),('/sys/fs/selinux','tmpfs','/'),('/proc/interrupts','devtmpfs','/null'),('/proc/asound','proc','/asound'),('/proc/bus','proc','/bus'),('/proc/fs','proc','/fs'),('/proc/irq','proc','/irq'),('/proc/sys','proc','/sys'),('/proc/sysrq-trigger','proc','/sysrq-trigger')]
-    if mode=='extra_mount':MOUNTS.append(('/ddf-cn-hostile','ext4','/x'))
-    if mode=='device':MOUNTS.append(('/dev/fuse','devtmpfs','/fuse'))
-    host=open('/proc/self/mountinfo').read().split()[2] if mode=='host_shm' else None
-    dev=lambda i,p:host if mode=='host_shm' and p=='/dev/shm' else '0:%d'%(90000+i)
-    src=lambda p,k:'shm' if p=='/dev/shm' else k
-    mi='\n'.join('%d 1 %s %s %s ro - %s %s rw'%(i,dev(i,p),r,p,k,src(p,k)) for i,(p,k,r) in enumerate(MOUNTS))
-    print('==> /proc/self/status <==\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n\n==> /proc/self/uid_map <==\n%s\n\n==> /proc/self/gid_map <==\n0 1 %d\n%d 0 1\n\n==> /proc/self/mountinfo <==\n%s'%(uid,uid,uid,uid,gid,gid,gid,gid,own,gid,gid,mi));sys.exit(0)
-mounts={};env={};workdir=None;name=None;i=1
-while args[i].startswith('--'):
-    flag,_,value=args[i].partition('=')
-    if flag=='--volume':
-        host,target,_=value.split(':');mounts[target]=host
-    elif flag=='--env':
-        key,_,val=value.partition('=');env[key]=val
-    elif flag=='--workdir':workdir=value
-    elif flag=='--name':name=value
-    i+=1
-image=args[i];inner=args[i+1:]
-assert image==image_id,image
-occupied=os.path.join(here,'occupied-names')
-if os.path.exists(occupied) and name in open(occupied).read().split():
-    print('container name in use: '+name,file=sys.stderr);sys.exit(125)
-with open(os.path.join(mounts['/work'],'runtime-argv.json'),'a') as log:log.write(json.dumps(sys.argv)+'\n')
+    if 'hang_exists' in modes:time.sleep(120)
+    sys.exit(0 if 'linger' in modes else 1)
+if args[:1]==['create']:
+    if 'job_create_fails' in modes and not any('-rootless-probe-' in x for x in args):
+        print('Error: planted create failure',file=sys.stderr);sys.exit(125)
+    mounts={};env={};workdir=None;name=None;tmpfs=[];network=None;i=1
+    while args[i].startswith('--'):
+        flag,_,value=args[i].partition('=')
+        if flag=='--volume':
+            host,target,_=value.split(':');mounts[target]=host
+        elif flag=='--env':
+            key,_,val=value.partition('=');env[key]=val
+        elif flag=='--workdir':workdir=value
+        elif flag=='--name':name=value
+        elif flag=='--tmpfs':tmpfs.append(value.split(':')[0])
+        elif flag=='--network':network=value
+        i+=1
+    image=args[i];inner=args[i+1:]
+    assert '-rootless-probe-' in name or image==image_id,image
+    occupied=os.path.join(here,'occupied-names')
+    if os.path.exists(occupied) and name in open(occupied).read().split():
+        print('container name in use: '+name,file=sys.stderr);sys.exit(125)
+    if '/work' in mounts:
+        with open(os.path.join(mounts['/work'],'runtime-argv.json'),'a') as log:log.write(json.dumps(sys.argv)+'\n')
+    st={'id':hashlib.sha256(name.encode()).hexdigest(),'name':name,'mounts':mounts,'env':env,'workdir':workdir,'inner':inner,'tmpfs':tmpfs,'network':network,'probe':'-rootless-probe-' in name}
+    save(st);print(st['id']);sys.exit(0)
+if args[:1]==['init']:
+    st=load(args[-1])
+    if st is None:sys.exit(125)
+    st['pid']=100000+len(os.listdir(state))+int(time.time()*1000)%100000;save(st)
+    if 'env_blocked' in modes and not st['probe'] and '/work' in st['mounts']:os.makedirs(os.path.join(os.path.dirname(st['mounts']['/work']),'environment.json'),exist_ok=True)
+    if 'no_config' in modes:sys.exit(0)
+    bundle=os.path.dirname(own(graph,st,'config.json'));os.makedirs(bundle,exist_ok=True)
+    hooks={'prestart':[{'path':'/usr/bin/true'}]} if 'hooks' in modes else {}
+    json.dump({'ociVersion':'1.0.0','hooks':hooks},open(os.path.join(bundle,'config.json'),'w'));sys.exit(0)
+if args[:1]==['inspect']:
+    st=load(args[-1])
+    if st is None:sys.exit(125)
+    pid='0' if 'bad_pid0' in modes else 'x%d'%st['pid'] if 'bad_pidx' in modes else str(st['pid'])
+    print('%s %s'%(pid,'0c68ad57'*8 if 'inspect_other_id' in modes else st['id']));sys.exit(0)
+if args[:2]==['unshare','/usr/bin/readlink']:
+    st=by_pid(args[-1].split('/')[2])
+    print('nonsense' if 'bad_netns' in modes else os.readlink('/proc/self/ns/net') if 'netns_host' in modes and st['network']=='private' else 'net:[1]');sys.exit(0)
+if args[:2]==['unshare','/usr/bin/head']:
+    pid=args[-1].split('/')[2];st=by_pid(pid)
+    gdev,groot=locate(graph);rdev,rroot=locate(run_root)
+    MOUNTS=[('/etc/hostname','tmpfs',own(rroot,st,'hostname'),rdev),('/dev/shm','tmpfs','/',None),('/etc/passwd','btrfs',own(groot,st,'passwd'),gdev),('/etc/group','btrfs',own(groot,st,'group'),gdev),('/run/.containerenv','tmpfs',own(rroot,st,'.containerenv'),rdev),('/dev/null','devtmpfs','/null',None),('/dev/zero','devtmpfs','/zero',None),('/dev/full','devtmpfs','/full',None),('/dev/tty','devtmpfs','/tty',None),('/dev/random','devtmpfs','/random',None),('/dev/urandom','devtmpfs','/urandom',None),('/','overlay','/',None),('/run','tmpfs','/',None),('/tmp','tmpfs','/',None),('/proc','proc','/',None),('/dev','tmpfs','/',None),('/sys','sysfs','/',None),('/var/tmp','tmpfs','/',None),('/dev/pts','devpts','/',None),('/dev/mqueue','mqueue','/',None),('/sys/fs/cgroup','cgroup2','/fake.slice/libpod-'+st['id']+'.scope/container',None),('/proc/acpi','tmpfs','/',None),('/proc/scsi','tmpfs','/',None),('/proc/kcore','devtmpfs','/null',None),('/proc/keys','devtmpfs','/null',None),('/proc/latency_stats','devtmpfs','/null',None),('/sys/devices/virtual/powercap','tmpfs','/',None),('/proc/timer_list','devtmpfs','/null',None),('/sys/firmware','tmpfs','/',None),('/sys/fs/selinux','tmpfs','/',None),('/proc/interrupts','devtmpfs','/null',None),('/proc/asound','proc','/asound',None),('/proc/bus','proc','/bus',None),('/proc/fs','proc','/fs',None),('/proc/irq','proc','/irq',None),('/proc/sys','proc','/sys',None),('/proc/sysrq-trigger','proc','/sysrq-trigger',None)]
+    if st['network']=='private':MOUNTS.append(('/etc/resolv.conf','tmpfs',own(rroot,st,'resolv.conf'),rdev))
+    for target,host in st['mounts'].items():
+        dev,root=locate(host);MOUNTS.append((target,'ext4',root,dev))
+    for target in st['tmpfs']:MOUNTS.append((target,'tmpfs','/',None))
+    if st['probe'] and 'extra_mount' in modes:MOUNTS.append(('/ddf-cn-hostile','ext4','/x',None))
+    if st['probe'] and 'device' in modes:MOUNTS.append(('/dev/fuse','devtmpfs','/fuse',None))
+    if 'host_shm' in modes:MOUNTS[1]=('/dev/shm','tmpfs','/',open('/proc/self/mountinfo').read().split()[2])
+    if 'suffix_hostname' in modes:
+        hostile=os.path.join(here,'hostile','userdata');os.makedirs(hostile,exist_ok=True);open(os.path.join(hostile,'hostname'),'w').write('x\n')
+        MOUNTS[0]=('/etc/hostname','tmpfs')+tuple(reversed(locate(os.path.join(hostile,'hostname'))))
+    if 'other_passwd' in modes:MOUNTS[2]=('/etc/passwd','btrfs',groot.rstrip('/')+'/overlay-containers/'+'0c68ad57'*8+'/userdata/passwd',gdev)
+    if 'gate_changed' in modes and not st['probe']:
+        dev,root=locate(here);MOUNTS.append(('/ddf-gm-changed','ext4',root,dev))
+    lines=['%d 1 %s %s %s ro - %s %s rw'%(i,dev or '0:%d'%(90000+i),r,p,k,'shm' if p=='/dev/shm' and dev is None else k) for i,(p,k,r,dev) in enumerate(MOUNTS)]
+    cid='0c68ad57'*8 if 'cgroup_other' in modes else st['id']
+    if 'cgroup_other' in modes:lines=[l.replace('libpod-'+st['id'],'libpod-'+cid) for l in lines]
+    if 'big_table' in modes:lines+=['%d 1 0:99999 / /ddf-big-%d ro - tmpfs tmpfs rw'%(i,i) for i in range(2000)]
+    print('==> /proc/%s/mountinfo <==\n%s\n\n==> /proc/%s/cgroup <==\n0::/fake.slice/libpod-%s.scope/container'%(pid,'\n'.join(lines),pid,cid))
+    if 'exits_after' in modes:
+        # The arm64 schedule, on purpose: the writer exits non-zero after a table over the cap.
+        try:sys.stdout.flush()
+        except Exception:pass
+        os._exit(120)
+    sys.exit(0)
+assert args[:2]==['start','--attach'],args
+st=by_id(args[-1])
+if st is None:
+    st=load(args[-1])
+    if st is not None and 'swap_after_judge' in modes:
+        print('started the container now named '+args[-1]+', not the judged one',file=sys.stderr);sys.exit(97)
+if st is None:sys.exit(125)
+os.remove(os.path.join(state,st['name']+'.json'))
+if st['probe']:
+    if 'probe_fail' in modes:sys.exit(125)
+    uid=0 if 'root_probe' in modes else os.geteuid();gid=os.getegid()
+    maps='0 5000 1' if 'stand_in_map' in modes else '0 1 %d\n%d 0 1'%(uid,uid)
+    print('==> /proc/self/status <==\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n\n==> /proc/self/uid_map <==\n%s\n\n==> /proc/self/gid_map <==\n0 1 %d\n%d 0 1\n'%(uid,uid,uid,uid,gid,gid,gid,gid,maps,gid,gid));sys.exit(0)
+mounts=st['mounts'];inner=st['inner']
 def host(text):
     return re.sub(r'(^|=)(/work|/vendor|/src|/cargo-home)(?=/|$)',lambda m:m.group(1)+mounts[m.group(2)],text)
-env={key:host(val) for key,val in env.items()}
+env={key:host(val) for key,val in st['env'].items()}
 env['PATH']=here+':/usr/bin:/bin'
 exe=shutil.which(inner[0],path=env['PATH'])
-sys.exit(subprocess.run([exe]+[host(a) for a in inner[1:]],cwd=host(workdir),env=env).returncode)
+sys.exit(subprocess.run([exe]+[host(a) for a in inner[1:]],cwd=host(st['workdir']),env=env).returncode)
 ";
 /// The image ID the fake runtime resolves `fake-gate` to; gates must launch this, never the tag.
 const FAKE_IMAGE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -3075,26 +3178,71 @@ fn the_gate_container_environment_is_the_recorded_list() {
 /// KI-021: rootless is judged before any job slot; a rootful Podman, a probe container that runs
 /// as root, or one whose own map does not lead its uid to the controller's (lane CN round 2, row 3)
 /// refuses with words and makes no job directory. The judged values are recorded.
+/// The fake runtime's modes each refused before any job slot by [`a_gate_runs_only_under_measured_rootless_podman`],
+/// with the words its refusal must show.
+const REFUSED_BEFORE_ANY_SLOT: &[(&str, &str)] = &[
+    ("rootful", "Podman reports rootless=false"),
+    ("root_probe", "the probe container ran as 0:"),
+    ("stand_in_map", "the probe container's maps put its"),
+    ("extra_mount", "/ddf-cn-hostile (ext4)"),
+    ("device", "/dev/fuse (devtmpfs)"),
+    ("host_shm", "/dev/shm (tmpfs, on host device "),
+    // Lane GATE-MOUNTS (KI-307): Podman's own files are this container's, not a host file
+    // whose path ends as Podman's does, nor another container's.
+    (
+        "suffix_hostname",
+        "/etc/hostname (tmpfs, not this container's own file in Podman's storage)",
+    ),
+    (
+        "other_passwd",
+        "/etc/passwd (btrfs, not this container's own file in Podman's storage)",
+    ),
+    (
+        "hooks",
+        "the container's OCI configuration declares hooks (prestart)",
+    ),
+    ("bad_store", "Podman's storage (`podman info`: GraphRoot"),
+    // Ruling 1, rows 3 and 4: the judge's inputs, each refused by its words.
+    ("bad_netns", "not net:[<inode>]"),
+    ("cgroup_other", "does not name it (libpod-<id>)"),
+    (
+        "inspect_other_id",
+        "did not name its process and the id `podman create` printed",
+    ),
+    (
+        "bad_pid0",
+        "did not name its process and the id `podman create` printed",
+    ),
+    (
+        "bad_pidx",
+        "did not name its process and the id `podman create` printed",
+    ),
+    (
+        "no_config",
+        "the container's OCI configuration (config.json) could not be read",
+    ),
+    ("big_table", "is larger than the controller reads"),
+    // Ruling 2, row 5: over the cap and then a non-zero exit (CI's arm64 schedule, built on
+    // purpose): still refused for the size.
+    (
+        "big_table+exits_after",
+        "is larger than the controller reads",
+    ),
+    (
+        "probe_fail",
+        "the rootless probe container exited with status 125",
+    ),
+    ("linger:rootless-probe", "-rootless-probe-"),
+    (
+        "bad_env_json",
+        "declared environment (`Config.Env` of `podman image inspect`)",
+    ),
+];
+
 #[test]
 fn a_gate_runs_only_under_measured_rootless_podman() {
     let _members = members();
-    for (mode, words) in [
-        ("rootful", "Podman reports rootless=false"),
-        ("root_probe", "the probe container ran as 0:"),
-        ("stand_in_map", "the probe container's maps put its"),
-        ("extra_mount", "/ddf-cn-hostile (ext4)"),
-        ("device", "/dev/fuse (devtmpfs)"),
-        ("host_shm", "/dev/shm (tmpfs, on host device "),
-        (
-            "probe_fail",
-            "the rootless probe container exited with status 125",
-        ),
-        ("linger:rootless-probe", "-rootless-probe-"),
-        (
-            "bad_env_json",
-            "declared environment (`Config.Env` of `podman image inspect`)",
-        ),
-    ] {
+    for &(mode, words) in REFUSED_BEFORE_ANY_SLOT {
         let f = Fixture::new();
         f.prepare();
         f.install_gate("valid");
@@ -3106,8 +3254,11 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
             continue;
         }
         let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(words),
+            "{mode}: not refused by its words: {stderr}"
+        );
         assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
-        assert!(stderr.contains(words), "{mode}: {stderr}");
         assert_eq!(
             fs::read_dir(f.run.join("jobs")).unwrap().count(),
             0,
@@ -3127,13 +3278,246 @@ fn a_gate_runs_only_under_measured_rootless_podman() {
     assert_eq!(rootless["container_uid"], rootless["controller_uid"]);
     assert_ne!(rootless["container_uid"], 0);
     // KI-307: the probe's mounts were judged; the list is Podman's own.
-    assert_eq!(rootless["probe_mounts"].as_array().unwrap().len(), 39);
+    assert_eq!(rootless["probe_mounts"].as_array().unwrap().len(), 37);
+    // Lane GATE-MOUNTS: the gate's own container was judged too, and every call of the runtime
+    // ended its global flags with the council's empty default-mounts file (KI-381).
+    assert_eq!(
+        environment["container"]["mounts"].as_array().unwrap().len(),
+        41
+    );
+    // Ruling 1, row 6: the measured namespaces, the container's and the controller's.
+    assert_eq!(environment["container"]["network_namespace"], "net:[1]");
+    assert_ne!(
+        environment["container"]["controller_network_namespace"],
+        environment["container"]["network_namespace"]
+    );
+    assert_eq!(environment["container"]["hooks"], serde_json::json!([]));
+    let flags = fs::read_to_string(f.bin.join("runtime-flags.log")).unwrap();
+    assert!(
+        flags
+            .lines()
+            .all(|line| line.ends_with("\"--default-mounts-file=/dev/null\"]")),
+        "{flags}"
+    );
     // The probe container was proved gone like every gate container.
     assert!(
         f.control_log()
             .iter()
             .any(|c| c[..2] == ["container", "exists"] && c[2].contains("-rootless-probe-"))
     );
+}
+
+/// Ruling 1, row 1: a job's container refused after its slot exists (its own table judged, or its
+/// record not written) is removed, and when its removal is not proved (`rm` fails and `container
+/// exists` says it is still there: `linger`) the refusal keeps the first cause and says which
+/// container was not removed.
+#[test]
+fn a_refused_job_container_that_was_not_removed_is_named() {
+    let _members = members();
+    for (mode, cause) in [
+        (
+            "gate_changed+linger:sandbox-vendor",
+            "/ddf-gm-changed (ext4, on host device ",
+        ),
+        (
+            "env_blocked+linger:sandbox-vendor",
+            "environment.json: entity already exists",
+        ),
+    ] {
+        let f = Fixture::new();
+        f.prepare();
+        f.install_gate("valid");
+        let before = calls_before(&f);
+        let result = f.gate_with("tests", mode);
+        if !gate_ran(&f, &result, &before, mode) {
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(cause)
+                && stderr.contains("gate container was not provably removed: ddf-council-")
+                && stderr.contains("-sandbox-vendor-"),
+            "{mode}: the refusal did not keep both causes: {stderr}"
+        );
+        assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
+        assert!(
+            !f.run.join("jobs/sandbox-vendor/execution.json").exists(),
+            "{mode}"
+        );
+    }
+}
+
+/// Ruling 2, row 1 (Astra's control): after a passed probe, a job's `podman create` exits 125.
+/// No container existed to judge, so the refusal and the job's marker keep the create's own words
+/// and make no judgment claim; the two-line diagnostic prefixes rejection by the job's sandbox
+/// judge only.
+#[test]
+fn a_failed_job_create_keeps_its_own_words() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let result = ran!(
+        &f,
+        f.gate_with("tests", "job_create_fails"),
+        "create",
+        return
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let marker = fs::read_to_string(f.run.join("jobs/sandbox-vendor/sandbox-refusal.txt"))
+        .unwrap_or_default();
+    assert!(
+        !stderr.contains("failed its own sandbox check")
+            && !marker.contains("failed its own sandbox check"),
+        "a failed create was called a sandbox check: {stderr} / {marker}"
+    );
+    assert!(
+        marker.contains("`podman create` of the container ddf-council-")
+            && marker.contains("exited with status 125"),
+        "the create's cause did not survive in the marker: {marker}"
+    );
+    assert_eq!(result.status.code(), Some(4), "{stderr}");
+}
+
+/// Ruling 1, row 2: the judged container is started by the id it was judged under. The fake's
+/// `swap_after_judge` mode starts another container when it is asked by name (exit 97).
+#[test]
+fn the_judged_container_is_started_by_its_id() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let result = ran!(&f, f.gate_with("tests", "swap_after_judge"), "swap", return);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !stderr.contains("not the judged one") && result.status.code() == Some(0),
+        "a container other than the judged one was started: {stderr}"
+    );
+}
+
+/// Ruling 1, row 5: `head` and `readlink`, which `podman unshare` runs to read a container's own
+/// table, are found in absolute `PATH` entries; with a `PATH` that holds neither, every gate is
+/// refused before any slot, naming the program.
+#[test]
+fn the_host_tools_are_found_in_absolute_path_entries() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let before = calls_before(&f);
+    let refused = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "tests", "--execute"],
+            "normal",
+        )
+        .env("PATH", &f.bin)
+        .output()
+        .unwrap();
+    if !gate_ran(&f, &refused, &before, "no head") {
+        return;
+    }
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("`head` is not found in an absolute PATH entry"),
+        "a missing head was not refused by name: {stderr}"
+    );
+    assert_eq!(refused.status.code(), Some(4), "{stderr}");
+    assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
+}
+
+/// KI-381: the council passes its own empty default-mounts file on every Podman call, so the
+/// operator's runtime words may not carry one: refused by name before any job slot, and before
+/// Podman is asked anything. The control: the same runtime without the flag runs the gate.
+#[test]
+fn the_operators_default_mounts_file_is_refused_end_to_end() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let runtime = format!(
+        "{} --default-mounts-file=/etc/mounts.conf",
+        f.bin.join("podman").display()
+    );
+    let before = calls_before(&f);
+    let refused = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "tests", "--execute"],
+            "normal",
+        )
+        .env("DDF_COUNCIL_PODMAN", &runtime)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("DDF_COUNCIL_PODMAN holds --default-mounts-file=/etc/mounts.conf"),
+        "the operator's --default-mounts-file was not refused by name: {stderr}"
+    );
+    assert_eq!(refused.status.code(), Some(4), "{stderr}");
+    assert_eq!(fs::read_dir(f.run.join("jobs")).unwrap().count(), 0);
+    assert_eq!(runtime_calls(&f).unwrap(), before);
+    let ran = ran!(&f, f.gate("tests"), "control", return);
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
+/// Lane GATE-MOUNTS: a gate's own container is judged after its slot exists, before its command
+/// starts. A configuration that changed after the probe (`gate_changed`: a host bind in the gate's
+/// table only), and a networked vendoring container in the controller's own network namespace
+/// (`netns_host`, KI-380), are refused with the point's or the namespace's words; the job says so
+/// in `sandbox-refusal.txt`, no receipt is written and the gate's command never started.
+#[test]
+fn a_gate_container_that_differs_from_the_probe_is_refused_before_it_starts() {
+    let _members = members();
+    for (mode, job, words) in [
+        (
+            "gate_changed",
+            "sandbox-vendor",
+            "/ddf-gm-changed (ext4, on host device ",
+        ),
+        (
+            "netns_host",
+            "sandbox-vendor",
+            "network namespace is the controller's own",
+        ),
+    ] {
+        let f = Fixture::new();
+        f.prepare();
+        f.install_gate("valid");
+        let before = calls_before(&f);
+        let result = f.gate_with("tests", mode);
+        if !gate_ran(&f, &result, &before, mode) {
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(
+                "This job's container failed its own sandbox check before its command started."
+            ) && stderr.contains(words),
+            "{mode}: the gate's own container was not refused: {stderr}"
+        );
+        assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
+        let jobdir = f.run.join("jobs").join(job);
+        let said = fs::read_to_string(jobdir.join("sandbox-refusal.txt")).unwrap();
+        assert!(said.contains(words), "{mode}: {said}");
+        assert!(!jobdir.join("execution.json").exists(), "{mode}");
+        assert!(!jobdir.join("environment.json").exists(), "{mode}");
+        let calls = runtime_calls(&f).unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.starts_with("[\"start\""))
+                .count(),
+            1,
+            "{mode}: only the probe started: {calls:?}"
+        );
+        // The refused container was proved gone.
+        assert!(
+            f.control_log()
+                .iter()
+                .any(|c| c[..2] == ["container", "exists"] && c[2].contains(&format!("-{job}-"))),
+            "{mode}"
+        );
+    }
 }
 
 /// Lane CN round 2, row 4: Podman's documented remote selectors, in the controller's environment

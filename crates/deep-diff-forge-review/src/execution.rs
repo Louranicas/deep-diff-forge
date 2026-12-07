@@ -102,6 +102,9 @@ fn run(
         .create_new(true)
         .mode(0o600)
         .open(&stderr)?;
+    // Opened before a gate's container exists, so no early return leaves one behind (lane
+    // GATE-MOUNTS; ruling 1, row 1).
+    let stdin_file = File::open(jobdir.join("stdin.txt"))?;
     let (launched, name) = launch_argv(manifest, &jobdir, job, argv, gate)?;
     let start = Instant::now();
     let supervised = match job_command(&launched[0], gate.is_some(), provider_env, &stderr)? {
@@ -109,7 +112,7 @@ fn run(
             command
                 .args(&launched[1..])
                 .current_dir(cwd)
-                .stdin(File::open(jobdir.join("stdin.txt"))?)
+                .stdin(stdin_file)
                 .stdout(Stdio::from(output))
                 .stderr(Stdio::from(errors))
                 .process_group(0);
@@ -227,12 +230,25 @@ fn launch_argv(
         mutation: gate.mutation,
         fuzz: gate.fuzz,
     };
-    storage::write_json(
-        &jobdir.join("environment.json"),
-        &gate.sandbox.record(&spec),
-    )?;
-    Ok((gate.sandbox.argv(&spec)?, Some(name)))
+    // The job slot already exists. A failed check prevents the job command from starting. Its
+    // cause is said in the job (lane GATE-MOUNTS).
+    let (start, container) = gate.sandbox.launch(&spec).inspect_err(|error| {
+        let _ = storage::write_new(
+            &jobdir.join(SANDBOX_REFUSAL),
+            format!("{error}\n").as_bytes(),
+        );
+    })?;
+    let mut record = gate.sandbox.record(&spec);
+    record["container"] = container;
+    // A record that cannot be written: the container is removed, and both causes are kept when
+    // its removal is not proved (ruling 1, row 1).
+    storage::write_json(&jobdir.join("environment.json"), &record)
+        .map_err(|error| gate.sandbox.removed_after(&name, error))?;
+    Ok((start, Some(name)))
 }
+/// A gate's own container refused after its slot exists (lane GATE-MOUNTS), relative to its job
+/// directory: the refusal's words; the gated command never started.
+const SANDBOX_REFUSAL: &str = "sandbox-refusal.txt";
 /// Truncate oversized transcripts and record that they are incomplete; returns whether the limit was hit.
 fn limit_transcripts(jobdir: &Path, stdout: &Path, stderr: &Path) -> Result<bool> {
     let output_bytes = fs::metadata(stdout)?.len();

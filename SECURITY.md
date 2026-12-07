@@ -541,20 +541,24 @@ that are missing, unparseable or do not put container id 0 on the controller's
 uid and gid, or a probe container whose own `uid_map` and `gid_map` do not lead
 its ids through Podman's mappings to the controller's is refused ("gate sandbox
 refused"), and each gate-container job's `environment.json` records the judged
-values under `rootless`. The
-container is started with `--rm --pull=never --read-only --cap-drop=all
---security-opt=no-new-privileges --userns=keep-id --log-driver=none
---http-proxy=false --env-host=false --unsetenv-all --init --pids-limit=8192
+values under `rootless`. Each
+container is created (`podman --default-mounts-file=/dev/null create`; no
+`--rm`: the controller removes every container by name and proves it gone)
+with `--pull=never --read-only --cap-drop=all --security-opt=no-new-privileges
+--userns=keep-id --log-driver=none --http-proxy=false --env-host=false
+--unsetenv-all --init --image-volume=ignore --no-hosts --pids-limit=8192
 --memory=32g --memory-swap=32g --hostname=ddf-council-gate`, all host CPUs but
-one, `--network=none` unless the job is dependency vendoring, and a conmon
-`--timeout` of the job's deadline plus 60 seconds. Its environment is exactly
+one, `--network=none` (`--network=private` for dependency vendoring) and a
+conmon `--timeout` set to the requested job timeout plus 60 seconds; it is started with
+`start --attach` after its own mount table is judged. Its environment is exactly
 the `environment` list of `environment.json`: Podman adds none of the host's
 (its default would pass the host's proxy variables, credentials included), and
 the controller passes every variable, the image's declared ones included, with
 `--env`. The candidate source, the
 vendored dependencies and the Cargo home are mounted read-only; only the job's
-scratch directory is writable. The rootless probe and every gate are started
-from one argument builder. Except for the explicitly named Podman
+scratch directory is writable. In 0.11.2 (the record of its state, kept as
+written): the rootless probe and every gate are started from one argument
+builder. Except for the explicitly named Podman
 `/etc/resolv.conf` mount of the networked dependency-vendoring container, the
 no-network probe judges the Podman and configuration mounts shared with the
 gates; it does not inspect each gate's live mount table. Before any job slot
@@ -595,6 +599,65 @@ or a RunRoot not backed by tmpfs; use the overlay driver and a tmpfs RunRoot
 for council gates.
 The controller removes the container by name and proves it gone before reading
 anything it wrote.
+
+What this branch changes for 0.11.3 (lane GATE-MOUNTS; KI-307 and KI-380 to
+KI-382; the paragraph above is the record of 0.11.2). The empty default-mounts
+flag (last on every Podman call; an operator's own such flag in
+`DDF_COUNCIL_PODMAN` is refused by name), `--no-hosts` and, for dependency
+vendoring, `--network=private`, which overrides an operator's `netns = "host"`
+(measured on Podman 6.2.1), close KI-381, KI-382 and KI-380 by construction.
+Each container is created and initialised, and its own mount table, cgroup and
+network namespace are read through `podman unshare` (`head` and `readlink`
+found in absolute `PATH` entries) and judged before anything of its image runs:
+the probe before any job slot, each gate container after its slot exists and
+before its command starts. When the job's sandbox judge rejects its container:
+"The probe passed. This job's container failed its own sandbox check before its
+command started. Its slot is spent. Inspect the reason in
+jobs/<job>/sandbox-refusal.txt, correct the setup and prepare a new run." The
+two-line diagnostic prefixes rejection by the job's sandbox judge. The
+rules: every mount is either one of the controller's own volumes at exactly the
+device and source root of the host path it passed, or one Podman itself makes
+(by point, filesystem type and source root; measured on Podman 6.2.1 on
+Fedora, 38 mounts in the probe, and on Podman 5.7.0 on CI's Ubuntu, 35: the
+same less `/proc/asound`, `/sys/devices/virtual/powercap` and
+`/sys/fs/selinux`). Neither measured count is an admission threshold: each
+entry is checked against the rules for that container's role; a refused probe
+prevents all jobs of that invocation, and an extra disallowed point specific to
+one job refuses that job at its own check. Podman's own files (`/etc/passwd`,
+`/etc/group`, `/etc/hostname`, `/run/.containerenv`, and `/etc/resolv.conf` in
+the vendoring container) only as THIS container's own file under Podman's graph
+or run root (`podman info`), so a host file whose path ends as Podman's does,
+or another container's file, is refused; `/sys/fs/cgroup` only as this
+container's own cgroup (`/proc/<pid>/cgroup`); no other mount on a device of
+the controller's own mount table except the device nodes, the `/proc` masks and
+the init program; the container's network namespace (`net:[<inode>]`) is not
+the controller's, and its cgroup path names this container (`libpod-<id>`; an
+operator's `cgroups = "disabled"` leaves a container in its caller's cgroup,
+measured on Podman 6.2.1, and is refused: remove it); a container whose
+`config.json` declares a hook is refused before it starts; hooks of the create
+stages (`prestart`, `createRuntime`, `createContainer`) have already run at
+`podman init` by then. On Podman 6.2.1, 0.11.2 already refused the extra-point
+and host-instance controls. The measured gap concerned host sources at six
+accepted file points, another container's hostname and passwd at two points,
+and a gate whose configuration changed after the probe. The build refused these
+cases. The host-/run refusal now names /run. (Measured on Podman 6.2.1 with the
+0.11.2 binary, the lane's matrix; held by `hostile_mount_probes` in the
+real-Podman suite and the unit member
+`podmans_own_files_are_bound_to_this_container`.) The council no longer imports
+Podman's generated hosts entries. For offline gates, provide required static
+names in the admitted image or configure the command to use the intended
+address. Verify resolution inside that image. Localhost resolved in the
+measured gate image. Not judged (stated): what Podman writes into its own files
+(the vendoring container's `/etc/resolv.conf` is generated from the host's
+resolver configuration), and mount propagation after the check (a
+configuration's `devices` entry makes Podman's own device-node mounts slaves of
+the host's, measured on Podman 6.2.1). The vfs storage driver and a run root
+that is not a tmpfs stay refused, as in 0.11.2; use the overlay driver and a
+run root on a tmpfs. The controller removes the container by name and proves it
+gone before reading anything it wrote. A controller killed before cleanup
+cannot perform that proof; a started gate can remain until its conmon deadline,
+set to the requested job timeout plus 60 seconds, and an initialized container
+can remain for operator cleanup.
 
 The container runs as the controller's own `uid:gid`, taken from
 `geteuid()`/`getegid()` (`operator()` in `sandbox.rs`). Before 2026-10-28 it was
