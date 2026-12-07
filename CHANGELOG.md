@@ -114,7 +114,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   reported: the compiler refuses the mark there, and a generator that takes it away leaves real
   unsafe code). A non-ASCII character outside `XID_Continue` remains a boundary for this name check.
   The existing ASCII boundary rules are unchanged. A token that begins with punctuation (`#[allow(`)
-  keeps the ASCII boundary; Python, JavaScript, TypeScript and Go follow below (lane UNI-2, KI-379).
+  keeps the ASCII boundary; Python, JavaScript, TypeScript and Go keep the ASCII boundary
+  (register KI-379, a stated limit: lane UNI-2 below).
 - **Reports less than 0.11.2.** Where a character of `XID_Continue` past ASCII stands straight before
   a token of a Rust rule that begins with a name character (in a name a character able to start one
   began), or straight after one that ends with one, that occurrence no longer supplies the match;
@@ -155,63 +156,38 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `evidence_truncated` alongside the listed locations: a location can enter or leave a full list
   when another item changes.
 
-### Changed (lane UNI-2: names past ASCII in Python, JavaScript, TypeScript and Go; a byte-order mark before a raw prefix)
+### Changed (lane UNI-2: a byte-order mark before a raw prefix; the identifier boundary of Python, JavaScript and Go stated)
 
-- **A token that a Python, JavaScript, TypeScript or Go identifier continues past ASCII is part of
-  that identifier** (register KI-379), for every rule of those files that reads code, the handler
-  words `except` and `catch`, and the import keywords `require`, `import` and `from`, in this
-  version's reading and in that of 0.8.4 (the table of 0.8.3): the third listed exception to
-  "nothing is lower than 0.8.3" is extended by name to these languages
-  (docs/reference/risk-ranking.md, docs/ALGORITHMS_AND_HEURISTICS.md). Python, JavaScript and
-  TypeScript are read by lane UNI's rule and tables (`XID_Start`, `XID_Continue`, Unicode 18.0.0;
-  the anchored walk back: a run of characters that go on a name but cannot start one, after a
-  character that is no part of a name or at the line's start, begins no name and the token after
-  it is reported). For JavaScript this joins less than ECMA-262's `ID_Start` and `ID_Continue`: a
-  character of `ID_Continue` outside `XID_Continue` (U+037A, U+309B, U+309C, Arabic presentation
-  forms) stays a boundary, and JavaScript's white space past ASCII (U+FEFF, U+00A0, U+2003) beside a
-  token leaves it reported. Go is read by the letters of its specification (the general categories
-  Lu, Ll, Lt, Lm and Lo, as `XID_Start` less the letter numbers and four characters of
-  Other_ID_Start, a table printed by `scripts/go_letters_table.py` from the Unicode Character
-  Database 18.0.0; no Go compiler was run): a mark, a joiner, a connector, a middle dot, a letter
-  number or a digit past ASCII beside a Go token leaves it reported. A rule that reads the raw line
-  (a comment's directive: `# noqa`, `eslint-disable`, `//nolint`) keeps the ASCII boundary, and so
-  does Go's empty-error test (`if xerr != nil {}` is read; unchanged). JavaScript's `$` after a
-  token and identifier escapes are unchanged (register KI-395); calls spelled with characters
-  Python's NFKC folds, or with JavaScript escapes, are reported by no release (register KI-394).
 - **A byte-order mark (U+FEFF) that begins a line is no part of a Rust name** (register KI-383): a
   raw prefix right after it is recognized as at the line's start, so `<U+FEFF>r#unsafe!();` is the
   raw name `unsafe` (OD-E). A U+FEFF later in a line is read as before. A shell or YAML comment
   after a file-leading mark is unchanged (register KI-393).
-- **Reports less than 0.11.2.** Where a letter past ASCII (or, in Python and JavaScript, another
-  character of `XID_Continue` in a name a character able to start one began) stands straight before
-  a token of a Python, JavaScript, TypeScript or Go rule that reads code and begins with a name
-  character, or straight after one that ends with one, that occurrence no longer supplies the
-  match; another occurrence on the same line can still supply the item: Python `process_spawn`
-  (`ésubprocess.`, `éos.system(`, `éos.execv(`, `épty.spawn(`), `network_fetch` (`érequests.`,
-  `éurllib.request`, `urllib.requesté`, `éhttp.client`, `http.clienté`, `ésocket.socket(`),
-  `dynamic_eval` (`éeval(`, `éexec(`, `écompile(`, `é__import__(`), `test_removed` (a removed
-  `édef test_x`), `test_skipped` (`@épytest.mark.skip`, `@pytest.mark.xfailé`, `éself.skipTest(`),
-  `trivial_assert` (`éself.assertTrue(True)`), `stub_added` (`raise NotImplementedErroré`),
-  `error_swallowed` (`exceptéx: ...`, an annotation to Python 3.15.2); JavaScript and TypeScript
-  `process_spawn` (`éexecSync(`, `éspawnSync(`, `échild_process`, `child_processé`,
-  `érequire("child_process")`), `network_fetch` (`éfetch(`, `éXMLHttpRequest`, `XMLHttpRequesté`,
-  `éhttp.request(`), `dynamic_eval` (`éeval(`), `test_removed` (a removed `éit(`), `test_skipped`
-  (`éit.skip(`, `éxit(`), `trivial_assert` (`éassert(true)`), `error_swallowed` (`écatch` then `{}`
-  on the next line); Go `process_spawn` (`éexec.Command(`, `ésyscall.Exec(`), `network_fetch`
-  (`éhttp.Get(`, `énet.Dial(`), `test_skipped` (`ét.Skip(`), `error_swallowed` (`_ = erré`). On the
-  measured fixtures (lane UNI-2's PLAN), 0.8.3, 0.8.4, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2
-  candidate report the spawn, network, eval and removed-test matches; 0.10.0 and later also the
-  skip, assertion, stub and swallowed-error matches, which 0.8.3's rules do not have. And
-  `unsafe_added` for `r#unsafe` right after a byte-order mark that begins the line, which every
-  release from 0.8.3 to 0.11.2 reported. Removing a false location can leave the file score
+- **Reports less than 0.11.2.** `unsafe_added` for `r#unsafe` right after a U+FEFF that begins the
+  line: `<U+FEFF>r#unsafe!();` and `<U+FEFF>r#unsafe::f();` on line 1 of a created file, and on a
+  line of a modified file that begins with the mark; every release from 0.8.3 to 0.11.2 reported
+  them (measured on 0.8.3, 0.8.4, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2 candidate). A real unsafe
+  block on the same line is still reported. Removing a false location can leave the file score
   unchanged; if the signal disappears entirely, its contribution drops out at the weight applicable
   to that path.
-- **Reports more than 0.11.2:** nothing.
-- **Stated, open (KI-368, narrowed): the twin in ASCII.** A credential form after an ASCII `_`
-  inside a name (`x_` and a form) is read as one after a letter past ASCII, since 0.8.3 (the secret
-  rows' boundary is any byte that is not an ASCII letter or digit), and 33 such lines displace the
-  same later location (measured on 0.8.3, 0.8.4, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2 candidate).
-  Unchanged.
+- **Reports more than 0.11.2:** nothing. This lane adds no detection rule. Removing earlier matches
+  can expose a previously unlisted location in the 32-item evidence list.
+- **Stated, open (KI-379): Python, JavaScript, TypeScript and Go keep the ASCII boundary.** A
+  flagged token directly after or before a letter past ASCII is reported in these languages, a
+  false item when the longer name is unrelated and a true one when it is a receiver or an alias (a
+  `TestCase` method whose receiver is named `本self` calls `skipTest`; a name bound to the built-in
+  evaluator; a Go receiver named `本t`), and the line alone cannot tell which. Its ASCII twin
+  (`xself.skipTest`) is one ASCII name and is reported by no release. None of the measured binaries
+  recognized the tested Python and JavaScript eval spellings when the normalization or escape
+  changed the literal token the rule looks for. Another recognizable part of a call can still
+  supply evidence (register KI-394). The floor of these languages is now held against a reading of
+  0.8.3's tokens of their own (a test's reference and the fuzz target `evidence_scan`), with no
+  exception.
+- **Stated, open (KI-368, narrowed): the twin in ASCII.** For the tested token-prefix forms, the
+  start of the line or a preceding byte other than an ASCII letter or digit satisfies the left
+  boundary. The private-key-header rule is separate. So a credential form after an ASCII `_` inside
+  a name (`x_` and a form) is read as one after a letter past ASCII, since 0.8.3, and 33 such lines
+  displace the same later location (measured on 0.8.3, 0.8.4, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2
+  candidate). Unchanged.
 - `tool.scorer_sha256` changes. Consumers that pin the scorer should verify and explicitly admit the
   new digest before accepting its output. To compare evidence across the upgrade, re-rank identical
   patch bytes with both scorers and record both digests. Check `signals`, score and
