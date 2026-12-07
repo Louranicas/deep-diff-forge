@@ -93,7 +93,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   the ledger has no count. Each `agent check --json` unit has `unread_hold_alone`: `true` when its
   HOLD is deep-diff-forge's alone (the judge passed it), so whose hold it is can be told there as in
   the ledger; the text says "the judge named no rule and nothing beside its rules" for a hold or a
-  fail of the judge's with no rule, unread files or not. Its text says "deep-diff-forge itself, not the judge, names …". An older build reading a ledger with
+  fail of the judge's with no rule and no note, unread files or not. Its text says "deep-diff-forge itself, not the judge, names …". An older build reading a ledger with
   such a row (measured with the 0.11.2 candidate): its stop answers as before and names the held
   commit by the meaning it has for a hold with no rule ("the judge holds with no rule held, for its
   notes"); its `agent check` is unchanged; its `agent verify-branch` refuses the ledger ("line 3 of
