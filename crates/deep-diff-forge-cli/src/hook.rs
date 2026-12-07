@@ -973,6 +973,11 @@ pub(crate) struct NotRead {
     /// Why which files were not read is not known: the patch could not be read again by the
     /// command line's reading. Never a file, never counted.
     pub(crate) unknown: Option<String>,
+    /// The judge passed the unit, and the hook made it a hold for these files: the hold is
+    /// deep-diff-forge's alone (`hold.unread`). Kept from the judge's answer, never inferred from
+    /// a hold with no rule and no note, which a judge can give (the first readers of lane HOOKS:
+    /// Astra's finding 1, the Claude reviewer's finding 2).
+    pub(crate) judge_passed: bool,
 }
 
 impl NotRead {
@@ -1515,12 +1520,9 @@ pub(crate) fn class_of(judged: &Judged, blocks: bool) -> ReasonClass {
         Judged::Pass => ReasonClass::Pass,
         Judged::Fail { .. } if blocks => ReasonClass::FailNew,
         Judged::Fail { .. } => ReasonClass::FailStands,
-        // (a hold of the hook's own alone: files of the patch were not read, KI-353)
-        Judged::Hold {
-            rules,
-            said,
-            unread,
-        } if rules.is_empty() && said.is_empty() && unread.any() => ReasonClass::HoldUnread,
+        // (a hold of the hook's own alone: the judge passed, files of the patch were not read,
+        // KI-353; a hold of the judge's keeps its class, with the files beside it)
+        Judged::Hold { unread, .. } if unread.judge_passed => ReasonClass::HoldUnread,
         Judged::Hold { rules, .. } if !rules.is_empty() => ReasonClass::HoldRule,
         Judged::Hold { said, .. }
             if said.iter().any(|words| !stops_words(words))
@@ -1754,16 +1756,12 @@ fn unread_text(unread: &NotRead) -> String {
     text
 }
 
-/// Whether `judged` is a hold of the judge's: a rule or a note of its own, a hold with none (a
-/// commit held before, named by its class), or a hold the hook keeps for a label the judge does
-/// not know; not a hold of the hook's alone for files it did not read (KI-353).
+/// Whether `judged` is a hold of the judge's (with a rule, a note, or neither), or a hold the
+/// hook keeps for a label the judge does not know; not a hold of the hook's alone, made of the
+/// judge's pass for files it did not read ([`NotRead::judge_passed`], KI-353).
 fn judge_holds(judged: &Judged) -> bool {
     match judged {
-        Judged::Hold {
-            rules,
-            said,
-            unread,
-        } => !rules.is_empty() || !said.is_empty() || !unread.any(),
+        Judged::Hold { unread, .. } => !unread.judge_passed,
         Judged::Refused { .. } => true,
         _ => false,
     }

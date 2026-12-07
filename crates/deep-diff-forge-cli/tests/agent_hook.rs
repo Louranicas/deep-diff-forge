@@ -20717,3 +20717,75 @@ fn a_patch_the_command_line_cannot_read_is_held_with_no_file_counted() {
         }
     }
 }
+
+/// Ruling 1 row 2 (lane HOOKS, register KI-353; Astra's finding 1 and the Claude reviewer's
+/// finding 2). A judge's own HOLD with no held rule and no note (an accepted, sealed exit 8 whose
+/// one rule passed), on a unit whose binary was not read: the hold stays the judge's. The stop
+/// says "The judge wants a person to look" with deep-diff-forge's lines beside it; the ledger
+/// records the judge's class (`hold.notes`) with `unread_files` beside it, never `hold.unread`;
+/// a later stop lists the commit as held by the judge, never "the judge passed the unit". Built
+/// at `a3e397dd` the hold was taken for deep-diff-forge's alone, from its empty rules and notes.
+/// Beside it, the control: the judge's pass of the same change is deep-diff-forge's hold.
+#[test]
+fn a_judges_hold_with_no_rule_and_no_note_stays_the_judges() {
+    for committed in [true, false] {
+        let form = if committed { "commit" } else { "tree" };
+        for (code, theirs) in [("8", true), ("0", false)] {
+            let scratch = Scratch::new(&format!("hook-whose-hold-{form}-{code}"));
+            let root = repository(&scratch);
+            std::fs::write(root.join("data.bin"), [0_u8, 1, 2, 3, 0, 9].repeat(64)).unwrap();
+            commit_all(&root, "a binary");
+            start(&root, "s");
+            let mut bytes = [0_u8, 1, 2, 3, 0, 9].repeat(64);
+            bytes.extend_from_slice(b"more");
+            std::fs::write(root.join("data.bin"), bytes).unwrap();
+            if committed {
+                commit_all(&root, "the binary changed");
+            }
+            let (script, log, exit_file) = (
+                scratch.join("judge"),
+                scratch.join("judge.log"),
+                scratch.join("judge.exit"),
+            );
+            std::fs::write(&exit_file, code).unwrap();
+            let mut document = verdict("hold", "r", "s", "p");
+            document["rules"][0]["outcome"] = json!("pass");
+            document["rules"][0]["violations"] = json!([]);
+            document["summary"] =
+                json!({"files": 1, "rules": 1, "passed": 1, "waived": 0, "held": 0, "failed": 0});
+            write_program(&script, &judge_script(&log, &exit_file, &document));
+            let judge = ["--judge", script.to_str().unwrap()];
+            let said = allowed(&stop_with(&root, "s", &judge)).to_owned();
+            let first = ledger(&root)
+                .into_iter()
+                .find(|record| record["outcome"] == "hold")
+                .unwrap_or_else(|| panic!("{form} {code}: no hold recorded: {said}"));
+            let again = allowed(&stop_with(&root, "s", &judge)).to_owned();
+            assert!(
+                said.contains("- \"data.bin\": binary: not read\n"),
+                "{form} {code}: {said}"
+            );
+            if theirs {
+                assert!(
+                    said.starts_with(
+                        "deep-diff-forge: HOLD. The judge wants a person to look at this change ("
+                    ) && first["class"] == "hold.notes"
+                        && first["unread_files"] == 1,
+                    "{form}: a hold of the judge's is recorded as deep-diff-forge's: {said} {first}"
+                );
+                assert!(
+                    !again.contains("the judge passed the unit")
+                        && !again.contains("held by deep-diff-forge for files not read")
+                        && (!committed || again.contains("held by the judge, for a person")),
+                    "{form}: a later stop says the judge passed: {again}"
+                );
+            } else {
+                assert!(
+                    said.starts_with("deep-diff-forge: HOLD. This change (")
+                        && first["class"] == "hold.unread",
+                    "{form}: the control: {said} {first}"
+                );
+            }
+        }
+    }
+}

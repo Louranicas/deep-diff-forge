@@ -4918,10 +4918,14 @@ fn with_unread(judged: Judged, patch: &[u8]) -> Judged {
         return judged;
     }
     match judged {
+        // (whose hold it is is kept here, where it is known: the judge passed)
         Judged::Pass => Judged::Hold {
             rules: Vec::new(),
             said: Vec::new(),
-            unread,
+            unread: hook::NotRead {
+                judge_passed: true,
+                ..unread
+            },
         },
         Judged::Hold { rules, said, .. } => Judged::Hold {
             rules,
@@ -4955,6 +4959,7 @@ fn unread_in(patch: &[u8]) -> hook::NotRead {
                     crate::fail_on::unread_lines(&unread)
                 },
                 unknown: None,
+                judge_passed: false,
             }
         }
         Err(error) => hook::NotRead {
@@ -4962,6 +4967,7 @@ fn unread_in(patch: &[u8]) -> hook::NotRead {
             unknown: Some(format!(
                 "the change could not be read again by the command line's reading ({error})"
             )),
+            judge_passed: false,
         },
     }
 }
@@ -8317,6 +8323,9 @@ fn sorted_commits(
                         Vec::new()
                     },
                     unknown: None,
+                    // (the saved class says whose hold it was; a hold of the judge's with no
+                    // rule stays the judge's at every later stop)
+                    judge_passed: class == ReasonClass::HoldUnread,
                 };
                 let mut unit = from_before(
                     id,
