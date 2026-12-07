@@ -2782,3 +2782,60 @@ fn the_threat_table_is_held_word_for_word() {
         }
     }
 }
+
+/// Ruling 1 of lane CLI, row 10, and ruling 2, row 4: the first-run block and the hook table of
+/// `docs/reference/agent-hooks.md` quote the doctor's `error:` line, a session's start and the
+/// advice in the words the code writes. Each quote is made here from the code's own literal
+/// (`agent.rs`, `hook.rs`), so a change of the code's words turns this red until the reference
+/// follows.
+#[test]
+fn the_reference_quotes_the_readiness_and_advice_words_the_code_writes() {
+    let doc = repo_text("docs/reference/agent-hooks.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let agent = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
+    let hook = repo_text("crates/deep-diff-forge-cli/src/hook.rs");
+    // the first string literal of `source` that begins with `opening`, without its quotes
+    let literal = |source: &str, opening: &str, name: &str| -> String {
+        let at = source
+            .find(&format!("\"{opening}"))
+            .unwrap_or_else(|| panic!("{name}: no literal in the code"));
+        let rest = &source[at + 1..];
+        rest[..rest.find('"').unwrap()].to_owned()
+    };
+    let error = literal(&agent, "error: the chain is not ready: ", "the error line");
+    let weak = literal(
+        &agent,
+        "the judge answered the readiness probe.",
+        "the doctor's weak checks",
+    );
+    let start = literal(
+        &hook,
+        "- The judge answered the readiness probe.",
+        "the start's weak checks",
+    );
+    let advice = literal(
+        &hook,
+        "changes still present in the working tree relative to commit {short}, where",
+        "the advice's range",
+    );
+    // step 6: the doctor's line under the starter policy, and the start's words for it
+    let quoted = error.replace("{}", &weak.replace("{}", "claims_verified"));
+    assert!(
+        doc.contains(&format!("says \"{quoted}\"")),
+        "the doctor's weak checks: agent-hooks.md"
+    );
+    let begun = start
+        .trim_start_matches("- ")
+        .replace("{}.", "claims_verified: ");
+    assert!(
+        doc.contains(&begun),
+        "the start's weak checks: agent-hooks.md"
+    );
+    // the PostToolUse cell: the advice's words as the code writes them
+    assert!(
+        doc.contains(&format!("the advice says \"{advice}\"")),
+        "the advice's range: agent-hooks.md"
+    );
+}

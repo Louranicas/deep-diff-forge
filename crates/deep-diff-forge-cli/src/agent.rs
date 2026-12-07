@@ -111,10 +111,17 @@ fn setup(args: &[String]) {
         );
         return;
     }
+    // (said where the line is printed: only standard error said it, register KI-362, a real
+    // client session of 0.11.2)
+    let no_repo = if server_args.len() == 1 {
+        NO_ALLOW_REPO
+    } else {
+        ""
+    };
     if client == "claude" {
         let words: Vec<String> = server_args.iter().map(|a| sh_quote(a)).collect();
         emitln!(
-            "# Claude Code: register deep-diff-forge's MCP server for your user (run once):\nclaude mcp add --scope user deep-diff-forge -- {} {}\n\n# Or, for one project, in its .mcp.json:\n{}",
+            "# Claude Code: register deep-diff-forge's MCP server for your user (run once):\n{no_repo}claude mcp add --scope user deep-diff-forge -- {} {}\n\n# Or, for one project, in its .mcp.json:\n{}",
             sh_quote(&command),
             words.join(" "),
             json!({"mcpServers": {"deep-diff-forge": {"command": command, "args": server_args}}})
@@ -122,7 +129,7 @@ fn setup(args: &[String]) {
     } else {
         let toml_args: Vec<String> = server_args.iter().map(|a| json_escape(a)).collect();
         emitln!(
-            "# Codex: add to ~/.codex/config.toml\n[mcp_servers.deep-diff-forge]\ncommand = {}\nargs = [{}]",
+            "# Codex: add to ~/.codex/config.toml\n{no_repo}[mcp_servers.deep-diff-forge]\ncommand = {}\nargs = [{}]",
             json_escape(&command),
             toml_args.join(", ")
         );
@@ -146,6 +153,35 @@ fn setup(args: &[String]) {
         );
     }
 }
+
+/// What `agent doctor --gate`'s `error:` line says after "the chain is not ready: ", from the
+/// links that are not, in the words of each state that a session's start uses too (Astra's, ruling
+/// 1 of lane CLI, row 1): the weak ones alone, where the judge answered the readiness probe and
+/// no more is known (a later change can still make it refuse: "stops here will be judged" was
+/// said and the next stop was UNJUDGED); the advice hook alone, where a stop's own links passed;
+/// otherwise the links that failed. It said "a stop here would not be judged, or the policy would
+/// not hold" in each (register KI-362, a real client session of 0.11.2). The checks are written
+/// after this line, on standard output.
+fn not_ready_words(checks: &[Check]) -> String {
+    let weak = [crate::hook::PROTECTS_ITSELF, crate::hook::CLAIMS_VERIFIED];
+    let failed: Vec<&str> = checks.iter().filter(|c| !c.ok).map(|c| c.name).collect();
+    if !failed.is_empty() && failed.iter().all(|name| weak.contains(name)) {
+        format!(
+            "the judge answered the readiness probe. Weak checks: {}.",
+            failed.join(", ")
+        )
+    } else if failed == [crate::hook::ADVICE_REGISTERED] {
+        "PostToolUse advice is not registered. The stop readiness checks passed.".to_owned()
+    } else {
+        format!(
+            "Readiness checks failed: {}. See each check's detail.",
+            failed.join(", ")
+        )
+    }
+}
+
+/// The comment line `agent setup` prints before an MCP registration with no `--allow-repo`.
+const NO_ALLOW_REPO: &str = "# With no --allow-repo, review_change reads no repository (review_outline and review_hunks still work on a patch): print this again with --allow-repo PATH to name one.\n";
 
 /// Refuses `agent setup`'s command line: the reason, the usage, exit 2.
 fn setup_refused(reason: &str) -> ! {
@@ -456,7 +492,8 @@ fn doctor(args: &[String]) {
     // are a bug (exit 101), not a refusal.
     if surfaces_agree && !ok {
         eprintln!(
-            "error: the chain is not ready: a stop here would not be judged, or the policy would not hold"
+            "error: the chain is not ready: {}",
+            not_ready_words(&checks)
         );
         let failed = checks.iter().filter(|c| !c.ok).count();
         let class = exit::refusal("chain_not_ready");
@@ -500,6 +537,51 @@ mod tests {
         for check in checks() {
             assert!(check.ok, "{}: {}", check.name, check.detail);
         }
+    }
+
+    /// Register KI-362 and ruling 1 of lane CLI, row 1: the doctor's `error:` line says, in Astra's
+    /// words, no more than the checks show: the judge answered the readiness probe where only
+    /// weak links are not ready (one, as under `forge-warden init`'s starter policy, or both); the
+    /// stop's own links passed where only the advice hook is not registered; otherwise which
+    /// checks failed.
+    #[test]
+    fn the_not_ready_words_say_no_more_than_the_checks_show() {
+        let links = |failed: &[&'static str]| -> Vec<Check> {
+            [
+                "git",
+                "chain",
+                "policy_protects_itself",
+                "claims_verified",
+                "advice_hook_registered",
+            ]
+            .into_iter()
+            .map(|name| Check {
+                name,
+                ok: !failed.contains(&name),
+                detail: String::new(),
+            })
+            .collect()
+        };
+        assert_eq!(
+            not_ready_words(&links(&["claims_verified"])),
+            "the judge answered the readiness probe. Weak checks: claims_verified."
+        );
+        assert_eq!(
+            not_ready_words(&links(&["policy_protects_itself", "claims_verified"])),
+            "the judge answered the readiness probe. Weak checks: policy_protects_itself, claims_verified."
+        );
+        assert_eq!(
+            not_ready_words(&links(&["advice_hook_registered"])),
+            "PostToolUse advice is not registered. The stop readiness checks passed."
+        );
+        assert_eq!(
+            not_ready_words(&links(&["claims_verified", "advice_hook_registered"])),
+            "Readiness checks failed: claims_verified, advice_hook_registered. See each check's detail."
+        );
+        assert_eq!(
+            not_ready_words(&links(&["git", "chain"])),
+            "Readiness checks failed: git, chain. See each check's detail."
+        );
     }
 
     /// Each condition of each check fails it on its own.
