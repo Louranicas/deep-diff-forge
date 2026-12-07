@@ -735,7 +735,10 @@ impl Runner<'_> {
     /// # Errors
     /// The outer [`GitAcquireError`]: Git could not be started, timed out, failed, or its output
     /// could not be read.
-    fn index_listing<K>(&self, keep: K) -> Result<Result<K, ListingStop>, GitAcquireError>
+    pub(crate) fn index_listing<K>(
+        &self,
+        keep: K,
+    ) -> Result<Result<K, ListingStop>, GitAcquireError>
     where
         K: KeepRecords + Send + 'static,
     {
@@ -743,10 +746,6 @@ impl Runner<'_> {
     }
 
     /// [`Self::index_listing`] with the record bound `record_most`.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
-    )]
     fn index_listing_within<K>(
         &self,
         keep: K,
@@ -755,12 +754,43 @@ impl Runner<'_> {
     where
         K: KeepRecords + Send + 'static,
     {
-        let command = "git ls-files";
-        let mut cmd = self.command(&[
-            OsStr::new("ls-files"),
-            OsStr::new("--stage"),
-            OsStr::new("-z"),
-        ])?;
+        self.listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--stage"),
+                OsStr::new("-z"),
+            ],
+            Staged(keep),
+            record_most,
+        )
+        .map(|done| done.map(|Staged(keep)| keep))
+    }
+
+    /// Git with `args`, its output read as NUL-ended records while it runs, each given whole to
+    /// `keep` ([`KeepRaw`]), as [`Self::index_listing`] reads `git ls-files --stage -z` (that is
+    /// this with each record checked against the index listing's form, [`index_record`]); lane
+    /// LIST of 0.11.3 (KI-344) reads the hooks' other listings this way. The bounds, the deadline,
+    /// the halt flag, the kill and the answers are [`Self::index_listing`]'s; Git's exit code must
+    /// be 0.
+    ///
+    /// # Errors
+    /// As [`Self::index_listing`].
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the git-acquisition door: patch acquisition spawns git only here, hardened by core::git"
+    )]
+    pub(crate) fn listing_within<K>(
+        &self,
+        command: &'static str,
+        args: &[&OsStr],
+        keep: K,
+        record_most: usize,
+    ) -> Result<Result<K, ListingStop>, GitAcquireError>
+    where
+        K: KeepRaw + Send + 'static,
+    {
+        let mut cmd = self.command(args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -791,7 +821,7 @@ impl Runner<'_> {
         let stdout_reader = std::thread::spawn(move || {
             let mut keep = keep;
             let read = stdout.map_or(Ok(()), |pipe| {
-                read_index_records(pipe, record_most, &mut keep, &halted)
+                read_records(pipe, record_most, &mut keep, &halted)
             });
             if matches!(read, Err(Stopped::Early(_))) {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -880,11 +910,17 @@ pub const INDEX_KEPT_MOST: usize = 64 * 1024 * 1024;
 
 /// Why [`Runner::index_listing`] stopped before the listing's end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListingStop {
+pub(crate) enum ListingStop {
     /// A record longer than [`INDEX_RECORD_MOST`].
     Long,
-    /// A record that is not in the form `git ls-files --stage -z` writes.
+    /// A record that is not in the form `git ls-files --stage -z` writes (or, for a listing read
+    /// by [`Runner::listing_within`], the form of that listing).
     Form,
+    /// A record that comes before the one listed ahead of it, in a listing whose records Git
+    /// writes in order (lane LIST: the index's paths, compared byte by byte).
+    Order,
+    /// What a listing passes on could not be written whole to the file that holds it (lane LIST).
+    Spill,
     /// What the look keeps would pass its bound ([`INDEX_KEPT_MOST`]).
     Kept,
     /// A record whose mode's type bits are none Git reads in a work tree (a regular file, a
@@ -912,13 +948,50 @@ enum Stopped {
 }
 
 /// What a look keeps of each record of a streamed index listing ([`Runner::index_listing`]).
-trait KeepRecords {
+pub(crate) trait KeepRecords {
     /// One record: its mode, as the octal number Git printed, and its path. An error stops the
     /// listing: what is kept would pass its bound, or the record is not one the look understands.
     fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop>;
 
     /// The flag set when the read is given up, for a look whose per-record work can be long.
     fn halt_with(&mut self, _halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+}
+
+impl<K: KeepRecords + ?Sized> KeepRecords for &mut K {
+    fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop> {
+        (**self).record(mode, path)
+    }
+
+    fn halt_with(&mut self, halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        (**self).halt_with(halt);
+    }
+}
+
+/// What a reader keeps of each record of a listing read by [`Runner::listing_within`]: the
+/// record whole, without its NUL. An error stops the listing.
+pub(crate) trait KeepRaw {
+    /// One record, as Git wrote it, without its NUL.
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop>;
+
+    /// The flag set when the read is given up, for a reader whose per-record work can be long.
+    fn halt_with(&mut self, _halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+}
+
+/// A [`KeepRecords`] over the records of `git ls-files --stage -z`: each checked against that
+/// form ([`index_record`]); one that is not in it stops the listing ([`ListingStop::Form`]).
+struct Staged<K>(K);
+
+impl<K: KeepRecords> KeepRaw for Staged<K> {
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        let Some((mode, path)) = index_record(record) else {
+            return Err(ListingStop::Form);
+        };
+        self.0.record(mode, path)
+    }
+
+    fn halt_with(&mut self, halt: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.0.halt_with(halt);
+    }
 }
 
 /// One record of `git ls-files --stage -z` without its NUL, read against the form Git 2.56.1
@@ -966,7 +1039,7 @@ pub(crate) fn index_record(record: &[u8]) -> Option<(u32, &[u8])> {
 /// looks would join it to the top and leave it (review of STREAM round 2, R2-M1: `x/../../m` and an
 /// absolute path had the look `lstat` and list a directory outside the roots), so it is refused
 /// as not understood ([`ListingStop::Form`]) before any look makes a file-system call.
-fn path_git_writes(path: &[u8]) -> bool {
+pub(crate) fn path_git_writes(path: &[u8]) -> bool {
     !path.is_empty()
         && path
             .split(|&byte| byte == b'/')
@@ -976,7 +1049,21 @@ fn path_git_writes(path: &[u8]) -> bool {
 /// Read NUL-ended records from `pipe` as they come, each at most `most` bytes, and give each to
 /// `keep` ([`Runner::index_listing`]). One record is held at a time; a record is never skipped:
 /// one that is too long, not in Git's form ([`index_record`]), or refused by `keep` ends the read.
+#[cfg(test)]
 fn read_index_records<R: std::io::Read, K: KeepRecords>(
+    pipe: R,
+    most: usize,
+    keep: &mut K,
+    halt: &std::sync::atomic::AtomicBool,
+) -> Result<(), Stopped> {
+    read_records(pipe, most, &mut Staged(keep), halt)
+}
+
+/// Read NUL-ended records from `pipe` as they come, each at most `most` bytes, and give each
+/// whole to `keep` ([`Runner::listing_within`]). One record is held at a time; a record is never
+/// skipped: one that is too long, or refused by `keep` (for the index listing: not in Git's form),
+/// ends the read.
+fn read_records<R: std::io::Read, K: KeepRaw>(
     pipe: R,
     most: usize,
     keep: &mut K,
@@ -1006,10 +1093,7 @@ fn read_index_records<R: std::io::Read, K: KeepRecords>(
             });
         }
         record.pop();
-        let Some((mode, path)) = index_record(&record) else {
-            return Err(Stopped::Early(ListingStop::Form));
-        };
-        keep.record(mode, path).map_err(Stopped::Early)?;
+        keep.raw(&record).map_err(Stopped::Early)?;
     }
 }
 

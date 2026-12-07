@@ -47,8 +47,8 @@
 //! and modes, not that commit's.
 
 use crate::git_acquire::{
-    Runner, deadline_after, index_record, neutral_filters, path_from_bytes, repository_filters_off,
-    unprotected_filter_names,
+    INDEX_KEPT_MOST, KeepRecords, ListingStop, Runner, deadline_after, neutral_filters,
+    path_from_bytes, repository_filters_off, unprotected_filter_names,
 };
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
@@ -124,8 +124,46 @@ impl From<GitAcquireError> for JudgePatchError {
     }
 }
 
-/// The most bytes of `git ls-files -t` that are read to look for skip-worktree marks.
+/// The most bytes of a Git listing that is read whole: `staged_patch`'s list of intent-to-add
+/// paths, which is itself what is kept. The index listings were read whole under it too, and an
+/// index over it made a stop UNJUDGED ("Git output exceeds the 67108864-byte budget", register
+/// KI-344); since lane LIST of 0.11.3 they are read as streams ([`Runner::listing_within`]),
+/// with a bound on what is kept of each.
 const INDEX_LISTING_CAP: usize = 64 * 1024 * 1024;
+
+/// The words for the listing `listing` that stopped for `why`, as an error of the Git reading.
+/// `kept` says what passed the bound a reader keeps ([`ListingStop::Kept`]).
+fn listing_stopped(
+    command: &'static str,
+    listing: &str,
+    why: ListingStop,
+    kept: &str,
+    options: &GitAcquireOptions,
+) -> GitAcquireError {
+    match why {
+        // (the look at what Git listed did not finish in the time: said as Git's own timeout,
+        // as before)
+        ListingStop::Unfinished => GitAcquireError::TimedOut {
+            command,
+            limit_ms: options.time_limit.as_millis(),
+        },
+        ListingStop::Long => refused(format!(
+            "{listing} listed a record longer than 64 MiB, more than a hook reads of one record"
+        )),
+        ListingStop::Kept => refused(format!(
+            "the repository's index is too large for the hooks' Git reading: {kept}"
+        )),
+        ListingStop::Order => refused(format!(
+            "{listing} listed its records out of the order Git writes them in"
+        )),
+        ListingStop::Spill => refused(format!(
+            "what {listing} lists could not be written whole to the hooks' scratch directory"
+        )),
+        ListingStop::Form | ListingStop::Mode | ListingStop::Unlooked => refused(format!(
+            "{listing} listed a record that is not in the form Git writes"
+        )),
+    }
+}
 
 /// The diff options of forge-warden's patch maker (`scripts/make_patch.sh` of forge-warden's
 /// main at `fbd621e0`), in its order. The test `judge_patch` runs a recorded copy of that
@@ -1557,6 +1595,32 @@ pub const SUBMODULES_CAP: usize = 256;
 /// The deepest submodule of a submodule that [`dirty_submodules`] asks about.
 pub const SUBMODULE_DEPTH: usize = 8;
 
+/// What [`SubmoduleLook::gitlinks`] keeps of `git ls-files --stage -z`: the paths of the records
+/// whose mode has a gitlink's type bits, a path once where its stages follow one another (as Git
+/// lists them), counted as held (the path's bytes and its vector) and at most
+/// [`INDEX_KEPT_MOST`] ([`ListingStop::Kept`]). Any other record is passed over.
+#[derive(Default)]
+struct GitlinkPaths {
+    paths: Vec<Vec<u8>>,
+    kept: usize,
+}
+
+impl KeepRecords for GitlinkPaths {
+    fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop> {
+        if mode & 0o170_000 != 0o160_000 || self.paths.last().is_some_and(|last| last == path) {
+            return Ok(());
+        }
+        self.kept = self
+            .kept
+            .saturating_add(path.len() + std::mem::size_of::<Vec<u8>>());
+        if self.kept > INDEX_KEPT_MOST {
+            return Err(ListingStop::Kept);
+        }
+        self.paths.push(path.to_vec());
+        Ok(())
+    }
+}
+
 /// What is left of [`dirty_submodules`]'s bounds.
 struct SubmoduleLook<'a> {
     options: &'a GitAcquireOptions,
@@ -1573,42 +1637,31 @@ impl SubmoduleLook<'_> {
     /// C2-CL-R2-H2, package C2b; 0.11.1 too). A gitlink of mode `160755` was not listed, and a
     /// stop ran that submodule's own filter (lane STREAM, KI-339, measured). A record not in the
     /// form Git writes is an error, never skipped.
+    ///
+    /// Read as a stream (lane LIST of 0.11.3, KI-344: the listing was read whole under 64 MiB,
+    /// and on a 70,000-file repository of long paths it was over it, so every stop was
+    /// UNJUDGED): only the gitlinks' paths are kept ([`GitlinkPaths`]), at most
+    /// [`INDEX_KEPT_MOST`] of them. Every gitlink is kept, checked out or not: the 256 of
+    /// [`SUBMODULES_CAP`] counts the checked-out ones as they are looked into, as before
+    /// (measured on the release candidate of 0.11.2: 300 gitlinks not checked out judged, 300
+    /// checked out UNJUDGED by that count).
     fn gitlinks(&self, top: &Path) -> Result<Vec<Vec<u8>>, GitAcquireError> {
-        let listing = Runner {
+        let done = Runner {
             options: self.options,
             cwd: top.to_path_buf(),
             deadline: self.deadline,
             config_env: Vec::new(),
         }
-        .run(
-            "git ls-files",
-            &[
-                OsStr::new("ls-files"),
-                OsStr::new("--stage"),
-                OsStr::new("-z"),
-            ],
-            &[0],
-            INDEX_LISTING_CAP,
-        )?;
-        // each entry is `MODE ID STAGE\tPATH` and ends in a NUL; the stages of one path are
-        // listed together
-        let mut paths: Vec<Vec<u8>> = Vec::new();
-        let records = listing.strip_suffix(&[0]).unwrap_or(&listing);
-        for entry in records
-            .split(|byte| *byte == 0)
-            .filter(|_| !listing.is_empty())
-        {
-            let Some((mode, path)) = index_record(entry) else {
-                return Err(GitAcquireError::InvalidSelection {
-                    detail: "git ls-files listed a record that is not in the form Git writes"
-                        .to_owned(),
-                });
-            };
-            if mode & 0o170_000 == 0o160_000 && paths.last().is_none_or(|last| last != path) {
-                paths.push(path.to_vec());
-            }
-        }
-        Ok(paths)
+        .index_listing(GitlinkPaths::default())?;
+        done.map(|kept| kept.paths).map_err(|why| {
+            listing_stopped(
+                "git ls-files",
+                "git ls-files",
+                why,
+                "its gitlinks' (submodules') paths pass 64 MiB, the most a hook keeps of them",
+                self.options,
+            )
+        })
     }
 
     /// The filter names of the submodules checked out under `top` (and of theirs), each defined
