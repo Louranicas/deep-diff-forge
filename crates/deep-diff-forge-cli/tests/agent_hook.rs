@@ -20156,16 +20156,18 @@ fn a_stop_on_an_index_whose_listings_pass_64_mib_is_judged_whole() {
         !ran.exists(),
         "a hook ran the filter of a gitlink's repository"
     );
+    // (first, so that a stop that met the old budget is red by these words: the Claude
+    // reviewer's finding 2 of lane LIST)
+    assert!(
+        !decision.to_string().contains("Git output exceeds"),
+        "a listing met the old budget"
+    );
     let said = blocked(&decision);
     assert!(
         said.contains("The submodule \"e\" of ")
             && said.contains("has changes that are not committed in it"),
         "the gitlink among the long paths was not found ({} bytes said)",
         said.len()
-    );
-    assert!(
-        !said.contains("Git output exceeds"),
-        "a listing met the old budget"
     );
     let seen = std::fs::read_to_string(&log).unwrap();
     assert!(seen.contains("PATCH-FILES 1\n"), "{seen}");

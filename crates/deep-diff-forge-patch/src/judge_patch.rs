@@ -2910,6 +2910,14 @@ mod listing_stream_tests {
         if rng.one_in(2) {
             std::fs::write(top.join(".gitignore"), "*.log\n").unwrap();
         }
+        // untracked files whose names sort between the entries' (after `d/` files, between `f.log`
+        // and `fa`, between `g` and `g.log`): new staged paths among the left-out indexed ones
+        // (the Claude reviewer's finding 4 of lane LIST)
+        for name in ["d/e.rs", "f0", "g-new"] {
+            let full = top.join(name);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, "u\n").unwrap();
+        }
         git(
             top,
             &[os("update-index"), os("-z"), os("--index-info")],
@@ -2939,7 +2947,6 @@ mod listing_stream_tests {
             .filter(|entry| entry.stages == [0] && entry.mode != "160000")
             .collect();
         if rng.one_in(4) && !plain.is_empty() {
-            kinds.skip_worktree += 1;
             let marked = &plain[rng.below(plain.len())].path;
             let mut list = marked.clone();
             list.push(0);
@@ -2956,7 +2963,6 @@ mod listing_stream_tests {
         } else if rng.one_in(3)
             && let Some(gitlink) = entries.iter().find(|entry| entry.mode == "160000")
         {
-            kinds.odd_mode += 1;
             set_index_mode(&top.join(".git/index"), &gitlink.path, 0o160_755);
         }
         entries
@@ -3010,7 +3016,12 @@ mod listing_stream_tests {
         let whole = indexed_paths_whole(&inside);
         let stream = indexed_paths(&inside, Some(Spill::new(&spills, "indexed").unwrap()));
         let indexed = match (&stream, &whole) {
-            (Err(JudgePatchError::SkipWorktree), Err(JudgePatchError::SkipWorktree)) => None,
+            (Err(JudgePatchError::SkipWorktree), Err(JudgePatchError::SkipWorktree)) => {
+                // (counted from the pair of answers compared, not from the mark asked for:
+                // Astra's L2 of lane LIST)
+                kinds.skip_worktree += 1;
+                None
+            }
             (Ok(Some(spilled)), Ok(paths)) => {
                 assert!(
                     records_of(spilled) == *paths,
@@ -3034,6 +3045,12 @@ mod listing_stream_tests {
                 INDEX_LISTING_CAP,
             )
             .unwrap();
+        // (a gitlink of mode 160755 counted from the listing the readers compared)
+        kinds.odd_mode += usize::from(
+            listing
+                .split(|byte| *byte == 0)
+                .any(|record| record.starts_with(b"160755 ")),
+        );
         let intended: BTreeSet<&[u8]> = entries
             .iter()
             .step_by(2)
@@ -3425,14 +3442,55 @@ mod listing_stream_tests {
             "300 gitlinks not checked out were refused or found dirty"
         );
         assert!(has_gitlinks(&top, &options).unwrap());
+        // the cut made certain: a Git that sleeps before it runs, so it cannot have listed
+        // everything when the deadline is first looked at (the Claude reviewer's finding 1)
+        let sleeping = OsString::from(dir.join("sleeping-git"));
+        made_program(
+            Path::new(&sleeping),
+            "#!/bin/sh\nsleep 2\nexec git \"$@\"\n",
+        );
+        let slow = GitAcquireOptions {
+            git_program: sleeping,
+            ..options.clone()
+        };
+        let control = SubmoduleLook {
+            options: &slow,
+            deadline: deadline_after(std::time::Duration::from_secs(60)),
+            left: SUBMODULES_CAP,
+        };
+        assert_eq!(
+            control.gitlinks(&top).map(|found| found.len()),
+            Ok(301),
+            "(control) the sleeping Git did not list the gitlinks"
+        );
         let cut = SubmoduleLook {
-            options: &options,
-            deadline: deadline_after(std::time::Duration::ZERO),
+            options: &slow,
+            deadline: deadline_after(std::time::Duration::from_millis(200)),
             left: SUBMODULES_CAP,
         };
         assert!(
             matches!(cut.gitlinks(&top), Err(GitAcquireError::TimedOut { .. })),
             "a listing cut by the deadline was not a timeout"
         );
+    }
+
+    /// A program at `path` with the text `body`, written by a child process: a file this process
+    /// had open for writing can still be busy when another test thread forks (ETXTBSY).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in program through a child process"
+    )]
+    fn made_program(path: &Path, body: &str) {
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                body,
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the program was not made");
     }
 }
