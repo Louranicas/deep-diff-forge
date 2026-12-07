@@ -20526,6 +20526,10 @@ fn a_change_with_a_file_not_read_is_never_a_silent_pass() {
         );
         // a fail of the judge's: still a fail that blocks, with the file named
         let (decision, _, _) = unread_case("judge-fails", committed);
+        assert_eq!(
+            decision["decision"], "block",
+            "judge-fails ({form}): a fail of the judge's beside a file not read no longer blocks: {decision}"
+        );
         let reason = blocked(&decision).to_owned();
         assert!(
             reason.contains("rule no-secrets")
@@ -20867,7 +20871,10 @@ fn more_unread_files_than_are_named_are_counted_whole() {
         .into_iter()
         .find(|record| record["outcome"] == "hold")
         .unwrap_or_else(|| panic!("no hold recorded: {said}"));
-    assert_eq!(first["unread_files"], 34, "{first}");
+    assert_eq!(
+        first["unread_files"], 34,
+        "the ledger's count is not the number of files found: {first}"
+    );
     let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .envs(ISOLATE)
         .env("HOME", home())

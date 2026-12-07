@@ -19457,7 +19457,8 @@ mod tests {
                 {"path": "/b-slow", "refused": "could not be hashed in the time a hook has"},
                 {"path": "/d-later", "refused": "could not be hashed in the time a hook has"},
                 {"path": "/e-later", "refused": "could not be hashed in the time a hook has"},
-            ])
+            ]),
+            "the helper's list: a candidate past its time is hashed, or not named as not hashed in time"
         );
         assert_eq!(
             *asked.borrow(),
@@ -19506,7 +19507,11 @@ mod tests {
             // past what a duration in nanoseconds holds
             b"340282366920938463463374607431768211455\n",
         ] {
-            assert_eq!(deadline_from(refused, clock, here), None, "{refused:?}");
+            assert_eq!(
+                deadline_from(refused, clock, here),
+                None,
+                "a deadline in another form than its parent writes was read: {refused:?}"
+            );
         }
         // the parent's own input has that form, with the margin taken off
         let input = helper_input(Duration::from_secs(8));
