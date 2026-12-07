@@ -43,8 +43,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   1.7 s, UNJUDGED). A session start stages the whole tree too (its check of the chain makes the
   patch a stop would make): 4.6 to 6.7 s of its 8 s there with the release binary, quiet, five runs
   (0.4 to 0.6 s on 0.11.2, which gave up at the listing); 4.2 to 4.6 s with 18,200 entries of
-  3,764-byte paths and 4.9 to 5.6 s with 82,000 entries of 823-byte paths. A stop writes at most
-  1 GiB a listing to the user's state directory while it runs.
+  3,764-byte paths and 4.9 to 5.6 s with 82,000 entries of 823-byte paths: Git's own work (the
+  hook's own processor time 0.28 to 0.33 s of a start or a stop on the 70,000-file repository,
+  its Git children's 4.3 to 4.4 s). Where 0.11.2 judged too (70,000 files of 61-byte paths) the
+  stream costs nothing measurable: a start 2.07 to 2.24 s (0.11.2: 2.14 to 2.73 s), a stop 2.08 to
+  2.59 s (0.11.2: 2.20 to 2.55 s), the hook's own processor time 0.05 to 0.07 s (0.11.2: 0.12 to
+  0.15 s), five and three runs, quiet. A stop writes at most 1 GiB a listing to the user's state
+  directory while it runs.
 
 ### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
 
