@@ -2499,8 +2499,8 @@ enum Nested {
     /// directory as a nested repository and does not descend into it.
     Repository,
     /// A directory this process may not search ([`git_cannot_search`]): Git, as the same user,
-    /// cannot look at its `.git` or open anything under it either (lane C2.10b, KI-327). Not
-    /// entered.
+    /// cannot look at its `.git` or open anything under it either (by the shim and the inotify
+    /// watch of lane C2.10b; KI-327). Not entered.
     Unsearchable,
 }
 

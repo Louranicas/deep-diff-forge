@@ -6,6 +6,34 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane C2.10b: an untracked directory Git cannot search; names too long to look at)
+
+- **Answered again: a read with untracked files beside an untracked directory this account may not
+  search** (register KI-327). 0.11.2 refused the whole read ("the untracked directories Git's listing
+  would look into could not be looked at …") where 0.11.1 answered. Git cannot search such a directory
+  either: for modes 000 and 0400 and another owner's closed directory, Git 2.56.1's untracked listing
+  got EACCES at its `.git` and under it, and nothing outside the roots was opened (measured by the
+  shim and the inotify watch of the lane; there is no `strace` on the measuring machine). The
+  directory is now passed and not entered when the kernel refuses this process a search of it and
+  the look at its `.git` fails with EACCES, each decided on the raw error number. A directory the
+  account may search but whose `.git` it may not look at (an ACL that denies reading `.git`'s
+  attributes, possible on macOS), EPERM, or any other error still refuses the read. This relies on
+  the Git the server starts running with the server's own credentials and security context
+  (`SECURITY.md`, L2f). A file Git lists in a directory it may read but not search is still
+  refused, as is a `.git` file this account may not read.
+- **Reports differently: a path too long to look at.** Where a look could not look at a path
+  because its absolute name is too long for the system (4,096 bytes or more on Linux, 1,024 on
+  macOS) while Git's name for it is shorter, the read is refused as before, now with "… has an
+  absolute name too long for this system …, so this server could not look at it and refuses the
+  read: check the repository out at a shorter path; a staged or range review answers when no path it
+  compares is that long". Before, a working-tree read said "this server could not verify a
+  submodule's Git directory …" although no submodule was there, and other reads named bounds. Nothing
+  answered or refused changes (register KI-328, a stated limit: `SECURITY.md`, L2g). An untracked
+  entry's own name keeps its sentence, which names that cause.
+- **Stated: a skip-worktree or assume-unchanged entry over an outside repository** (register
+  KI-345) stays refused: in a sparse checkout Git itself clears the mark of a path that exists, and
+  0.11.1 then put the outside commit id in its answer (`SECURITY.md`, L2h).
+
 ### Changed (lane LIST: a stop reads Git's index listings as streams)
 
 - **A Git index listing over 64 MiB no longer by itself prevents judging the uncommitted change.**
