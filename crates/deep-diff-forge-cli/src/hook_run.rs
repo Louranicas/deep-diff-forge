@@ -3345,7 +3345,11 @@ fn subject(work: &Work, deadline: Deadline) -> Subject {
                     hook::range_words(id, !work.project.by_start, moved),
                     hook::ALREADY_THERE
                 ),
-                advice: hook::advice_range_words(id, !work.project.by_start, moved),
+                advice: format!(
+                    "{}; {}",
+                    hook::advice_range_words(id, !work.project.by_start, moved),
+                    hook::ALREADY_THERE
+                ),
             }
         }
         Base::Orphan => Subject::Unjudged(Why::new(ReasonClass::PlaceOrphan, ORPHAN)),

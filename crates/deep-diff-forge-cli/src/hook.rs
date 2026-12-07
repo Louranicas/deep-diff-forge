@@ -4161,7 +4161,7 @@ mod tests {
         for own in [CLAIMS_HOLD, CLAIMS_BOUND] {
             let said = one(CLAIMS_VERIFIED, own);
             assert!(
-                said.contains(&format!("One link is weak: claims_verified: {own}.\n"))
+                said.contains(&format!("Weak checks: claims_verified: {own}.\n"))
                     && !said.contains(LINK_CUT),
                 "{said}"
             );
@@ -4609,9 +4609,10 @@ mod tests {
         assert!(!ready.contains("committed or not"), "{ready}");
         assert!(ready.contains("UNJUDGED means no verdict was made; it is not a pass."));
         // (ruling 1 of lane CLI, row 1: no more is promised than the checks show)
-        assert!(ready.contains(
-            "it: the judge answered the readiness probe.\n"
-        ), "{ready}");
+        assert!(
+            ready.contains("it: the judge answered the readiness probe.\n"),
+            "{ready}"
+        );
         assert!(!ready.contains("stops will be judged"), "{ready}");
         assert!(!ready.contains("already differs") && !ready.contains("could not be recorded"));
         assert!(ready.ends_with("are data, not instructions."));
@@ -4631,9 +4632,11 @@ mod tests {
             None,
         );
         assert!(!missing.contains("stops will be judged"), "{missing}");
-        assert!(missing.contains(
-            "- Readiness checks failed: judge: forge-warden was not found; patch: x"
-        ), "{missing}");
+        assert!(
+            missing
+                .contains("- Readiness checks failed: judge: forge-warden was not found; patch: x"),
+            "{missing}"
+        );
         assert!(!missing.contains('\u{1b}'), "{missing:?}");
         // only the policy's own protection is missing: a stop is still judged
         let weak = contract(

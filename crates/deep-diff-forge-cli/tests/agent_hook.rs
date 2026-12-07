@@ -944,9 +944,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
         "{stdout}"
     );
     assert!(
-        stdout.contains(
-            "- Readiness checks failed: judge: forge-warden was not found"
-        ),
+        stdout.contains("- Readiness checks failed: judge: forge-warden was not found"),
         "{stdout}"
     );
     assert!(!stdout.contains("stops will be judged"), "{stdout}");
@@ -968,8 +966,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "3").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("- Readiness checks failed: chain: ")
-            && stdout.contains("(exit 3)"),
+        stdout.contains("- Readiness checks failed: chain: ") && stdout.contains("(exit 3)"),
         "{stdout}"
     );
     assert!(!stdout.contains("stops will be judged"), "{stdout}");
@@ -992,7 +989,9 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     std::fs::write(&exit_file, "0").unwrap();
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("- The judge answered the readiness probe. Weak checks: policy_protects_itself: "),
+        stdout.contains(
+            "- The judge answered the readiness probe. Weak checks: policy_protects_itself: "
+        ),
         "{stdout}"
     );
     // another policy name: the link that is missing is named
@@ -2850,7 +2849,11 @@ fn work_and_policy_the_session_committed_are_judged_from_where_it_began() {
     // advice is about the same range: a finding in committed work is said
     let (_, stdout, _) = hook("post-tool", &[], &input("PostToolUse", &root, "s", false));
     assert!(
-        stdout.contains("\\\"a.rs\\\":2: check_suppressed@line") && stdout.contains(&since),
+        stdout.contains("\\\"a.rs\\\":2: check_suppressed@line")
+            && stdout.contains(&format!(
+                "changes still present in the working tree relative to commit {}, where this session began; ",
+                &base[..7]
+            )),
         "{stdout}"
     );
 
@@ -4766,8 +4769,9 @@ fn a_failure_blocks_once_in_a_session_also_over_later_turns() {
     std::fs::write(root.join("new.rs"), "#[allow(unused)]\nfn n() {}\n").unwrap();
     let advice = hook("post-tool", &[], &input("PostToolUse", &root, "s", false)).1;
     assert!(
-        advice.contains("new findings in the changes still present in the working tree relative to commit ")
-            && !advice.contains("your changes"),
+        advice.contains(
+            "new findings in the changes still present in the working tree relative to commit "
+        ) && !advice.contains("your changes"),
         "{advice}"
     );
     blocked(&stop(false));
@@ -16870,8 +16874,9 @@ fn doctor_gate_says_stops_hold_when_the_policy_requires_verified_claims() {
         &input("SessionStart", &root, "s1", false),
     );
     assert!(
-        stdout.contains("- The judge answered the readiness probe. Weak checks: policy_protects_itself: ")
-            && stdout.contains("claims_verified: stops here will hold, never pass: "),
+        stdout.contains(
+            "- The judge answered the readiness probe. Weak checks: policy_protects_itself: "
+        ) && stdout.contains("claims_verified: stops here will hold, never pass: "),
         "{stdout}"
     );
 }
@@ -17053,7 +17058,13 @@ fn doctor_says_the_policy_was_not_checked_where_git_could_not_read_it() {
     git(&other, &["commit", "--quiet", "-m", "base"]);
     let commit = git(&other, &["rev-parse", "HEAD"]);
     let commit = commit.trim();
-    std::fs::remove_file(other.join(".git/objects").join(&commit[..2]).join(&commit[2..])).unwrap();
+    std::fs::remove_file(
+        other
+            .join(".git/objects")
+            .join(&commit[..2])
+            .join(&commit[2..]),
+    )
+    .unwrap();
     let (code, doc, _) = doctor_gate_in(&other, &home, &[]);
     assert_eq!(
         (code, detail(&doc, "policy").as_str()),
@@ -17105,7 +17116,10 @@ fn doctor_and_the_start_say_no_more_than_the_readiness_checks_show() {
     // the advice hook alone not registered (the judge protects the policy: exit 8 on a rule)
     std::fs::create_dir(root.join(".claude")).unwrap();
     let mut settings: Value = serde_json::from_str(&stop_hook_settings(&script)).unwrap();
-    settings["hooks"].as_object_mut().unwrap().remove("PostToolUse");
+    settings["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PostToolUse");
     std::fs::write(
         root.join(".claude/settings.local.json"),
         settings.to_string(),
@@ -17147,8 +17161,9 @@ fn doctor_and_the_start_say_no_more_than_the_readiness_checks_show() {
     );
     let said = start("weak");
     assert!(
-        said.contains("- The judge answered the readiness probe. Weak checks: policy_protects_itself: ")
-            && !said.contains("will be judged"),
+        said.contains(
+            "- The judge answered the readiness probe. Weak checks: policy_protects_itself: "
+        ) && !said.contains("will be judged"),
         "start, weak: {said}"
     );
     // the contradiction fixture: that line, and then a stop the judge refuses: UNJUDGED
@@ -17239,7 +17254,11 @@ fn a_file_untracked_before_the_session_is_not_said_to_be_new_since_it_began() {
         "changes measured from commit {base}, where this session began (these may include earlier uncommitted changes and commits pulled or made by others since)"
     );
     std::fs::create_dir(root.join("config")).unwrap();
-    std::fs::write(root.join("config/app.env"), format!("API_TOKEN={}\n", token())).unwrap();
+    std::fs::write(
+        root.join("config/app.env"),
+        format!("API_TOKEN={}\n", token()),
+    )
+    .unwrap();
     let begun = start(&root, "s1");
     assert!(
         begun.contains(
@@ -17252,7 +17271,7 @@ fn a_file_untracked_before_the_session_is_not_said_to_be_new_since_it_began() {
     let advice = advice_in(&root, "s1");
     assert!(
         advice.starts_with(&format!(
-            "deep-diff-forge: 1 new finding in the changes still present in the working tree relative to commit {base}, where this session began. This is advice; nothing is blocked.\n"
+            "deep-diff-forge: 1 new finding in the changes still present in the working tree relative to commit {base}, where this session began; a commit that was already in the repository "
         )) && !advice.contains("since this session began"),
         "advice: {} bytes",
         advice.len()
