@@ -4667,7 +4667,20 @@ fn another_repository_and_a_submodule_with_changes_are_named_at_every_stop() {
         Value::Null,
         "a submodule with changes that are not committed in it was not named: the stop was silent"
     );
-    assert_eq!(allowed(&decision), format!("deep-diff-forge: {submodule}"));
+    // (from 0.11.3, register KI-353: the commit that added the submodule changes its pointer, which
+    // is not read, so the judge's pass of it is deep-diff-forge's hold, said before the note; it
+    // was not made by this session, so, like a hold of the judge's on such a commit, the ledger's
+    // record takes it out of what later stops judge or name)
+    let said = allowed(&decision).to_owned();
+    assert!(
+        said.starts_with("deep-diff-forge: HOLD. This change (")
+            && said.contains("(not this session's: left or merged since the project was first recorded): HOLD\n")
+            && said.contains("deep-diff-forge itself names this, not the judge: these files of the change were not read")
+            && said.contains("- \"vendor/sub\": submodule: not read\n")
+            && said.ends_with(&format!("\n\n{submodule}"))
+            && said.matches("\n\n").count() == 1,
+        "{said}"
+    );
     assert_eq!(
         allowed(&stop_from(&root, "3c", &script)),
         "deep-diff-forge: 1 thing in this project is not judged: the submodule \"vendor/sub\"."
@@ -7468,6 +7481,19 @@ fn a_policy_with_no_probe_still_has_every_commit_judged() {
 /// attempt counts. After five attempts the commit was asked about no more: the judge
 /// recovered, the failing verdict was never obtained, and no stop of the session blocked. It
 /// is asked about again in its turn, and the stop after the recovery blocks.
+///
+/// Every stop is asked about what it says, not about how far it got: a stop judges as many
+/// commits as its time allows and says what it left (lane HOOKS of 0.11.3, ruling 0 row 7,
+/// measured with a delay before the commits from 0 to 41.5 s: each stop either asked both
+/// waiting commits or said of the one it did not ask "not asked at this stop for lack of time
+/// (it keeps its turn)" or counted it, and a run stopped by its time was an attempt and said
+/// so). So the judge's no-verdict answers are used up over as many stops as it takes, at most
+/// [`STOPS_FOR_ANSWERS`], and the stop that blocks is looked for over at most [`STOPS_TO_BLOCK`];
+/// before, the member counted exactly five stops and one block after them, which held only at
+/// speed (beside 32 busy loops started in the build turn it was red 5 of 30: two by the seal's
+/// limit, register KI-367, one by a stop that said nothing of why it asked nothing, register
+/// KI-390, and two whose cause was not established). No stop of either half passes, and every
+/// stop names the waiting commit.
 #[test]
 fn a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks() {
     let scratch = Scratch::new("hook-attempts");
@@ -7477,37 +7503,39 @@ fn a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks() {
     secret(&root, "k.rs");
     let key = commit_all(&root, "a key");
     std::fs::write(scratch.join("judge.flaky"), "5\n").unwrap();
-    let harmless = |stop: usize| {
-        std::fs::write(root.join(format!("fine{stop}.rs")), "fn f() {}\n").unwrap();
+    let made = std::cell::Cell::new(0_usize);
+    let harmless = || {
+        made.set(made.get() + 1);
+        std::fs::write(root.join(format!("fine{}.rs", made.get())), "fn f() {}\n").unwrap();
         commit_all(&root, "harmless");
     };
-    for stop in 1..=5 {
-        harmless(stop);
+    let mut stops = 0;
+    while scratch.join("judge.flaky").exists() {
+        stops += 1;
+        assert!(
+            stops <= STOPS_FOR_ANSWERS,
+            "the judge's five no-verdict answers were not used up in {STOPS_FOR_ANSWERS} stops"
+        );
+        harmless();
         let said = allowed(&stop_from(&root, "s", &script)).to_owned();
         assert!(
             said.starts_with("deep-diff-forge: UNJUDGED. ")
                 && said.contains(&format!("1 commit of this session has no verdict: {key} (")),
-            "stop {stop}: {said}"
+            "stop {stops}: {said}"
         );
     }
-    assert!(
-        !scratch.join("judge.flaky").exists(),
-        "five times no verdict"
-    );
-    // the judge answers again: the commit is asked about, after the new one, and blocks
-    harmless(6);
-    let before = runs(&log);
-    let reason = blocked(&stop_from(&root, "s", &script)).to_owned();
+    // the judge answers again: the commit is asked about in its turn, before the new one, and
+    // blocks
+    harmless();
+    let (reason, asked) = first_block(&root, "s", &script, &log, &key);
     assert!(
         reason.contains(&format!("Commit {key}: FAIL\n")),
         "{reason}"
     );
-    assert_eq!(runs(&log), before + 2);
     // (the commit that waits for its turn is asked about before the new one: round 16)
-    let asked = shown(&log);
-    assert_eq!(asked[asked.len() - 2..], ["k.rs", "fine6.rs"]);
+    assert_eq!(asked.first().map(String::as_str), Some("k.rs"), "{asked:?}");
     // like any commit that failed: it has blocked once, and stands
-    harmless(7);
+    harmless();
     assert!(
         allowed(&stop_from(&root, "s", &script))
             .contains(&format!("Commit {key}: FAIL, which stands\n"))
@@ -7521,35 +7549,81 @@ fn a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks() {
     secret(&root, "k2.rs");
     let second = commit_all(&root, "another key");
     std::fs::write(scratch.join("judge.flaky"), "10\n").unwrap();
-    for stop in 1..=5 {
-        harmless(10 + stop);
+    let mut stops = 0;
+    while scratch.join("judge.flaky").exists() {
+        stops += 1;
+        assert!(
+            stops <= 2 * STOPS_FOR_ANSWERS,
+            "the judge's ten no-verdict answers were not used up in {} stops",
+            2 * STOPS_FOR_ANSWERS
+        );
+        harmless();
         let said = allowed(&stop_from(&root, "two", &script)).to_owned();
         assert!(
-            said.contains("2 commits of this session have no verdict: "),
-            "stop {stop}: {said}"
+            said.starts_with("deep-diff-forge: UNJUDGED. ")
+                && said.contains("2 commits of this session have no verdict: ")
+                && said.contains(&format!("{first} ("))
+                && said.contains(&format!("{second} (")),
+            "stop {stops}: {said}"
         );
     }
-    assert!(!scratch.join("judge.flaky").exists());
-    let before = runs(&log);
-    let reason = blocked(&stop_from(&root, "two", &script)).to_owned();
+    let (reason, asked) = first_block(&root, "two", &script, &log, &first);
     assert!(
         reason.contains(&format!("Commit {first}: FAIL\n"))
             && reason.contains(&format!(
-                "1 commit of this session has no verdict: {second} (no verdict in 5 attempts; it is asked about again in its turn, one such commit at each stop; the last reason: "
-            )),
-        "{reason}"
+                "1 commit of this session has no verdict: {second} (no verdict in "
+            ))
+            && reason.contains(
+                " attempts; it is asked about again in its turn, one such commit at each stop; the last reason: "
+            ),
+        "the stop that blocked does not name the commit that waits for its turn: {reason}"
     );
     assert_eq!(
-        runs(&log),
-        before + 1,
-        "one commit is asked about in its turn"
+        asked.iter().filter(|name| name.starts_with('k')).count(),
+        1,
+        "one commit is asked about in its turn: {asked:?}"
     );
-    let reason = blocked(&stop_from(&root, "two", &script)).to_owned();
+    let (reason, _) = first_block(&root, "two", &script, &log, &second);
     assert!(
         reason.contains(&format!("Commit {second}: FAIL\n"))
             && reason.contains(&format!("Commit {first}: FAIL, which stands\n")),
         "{reason}"
     );
+}
+
+/// How many stops [`a_commit_that_had_no_verdict_five_times_is_asked_about_again_and_blocks`]
+/// allows the judge's five no-verdict answers to be used up in: five at speed, and one more for
+/// each stop whose time ran out before it asked.
+const STOPS_FOR_ANSWERS: usize = 12;
+
+/// How many stops that member looks at for the first one that blocks.
+const STOPS_TO_BLOCK: usize = 4;
+
+/// The first of at most [`STOPS_TO_BLOCK`] stops of `session` from `root` that blocks, with the
+/// files the judge was shown at that stop, in order. A stop before it must be UNJUDGED and name
+/// `waiting` (it says what it left); one that passes or names nothing fails the test.
+fn first_block(
+    root: &Path,
+    session: &str,
+    script: &Path,
+    log: &Path,
+    waiting: &str,
+) -> (String, Vec<String>) {
+    for stop in 1..=STOPS_TO_BLOCK {
+        let before = shown(log).len();
+        let decision = stop_from(root, session, script);
+        let asked = shown(log)[before..].to_vec();
+        if decision.get("decision").is_some() {
+            return (blocked(&decision).to_owned(), asked);
+        }
+        let said = allowed(&decision);
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED. ")
+                && said.contains(&format!("{waiting} (")),
+            "stop {stop} after the judge's recovery neither blocked nor named the waiting commit: {said}"
+        );
+    }
+    panic!("no stop of {STOPS_TO_BLOCK} after the judge's recovery blocked");
 }
 
 /// Sixth independent review of the hooks, HR6-M-1 (a), as a table over stops. A failure that
@@ -13838,6 +13912,47 @@ fn two_first_stops(
     session: &str,
     home: impl Fn() + Sync,
 ) -> Vec<Value> {
+    two_first_stops_timed(scratch, root, script, session, home).0
+}
+
+/// What the test saw of [`two_first_stops`] on its own monotonic clock, from just before the two
+/// stops were started (lane HOOKS of 0.11.3, register KI-386): when each stop's process was
+/// registered with its owner (right after it was started), when the first and the second new
+/// run of the judge were first seen in its log (looked at every 10 ms), and when each answer
+/// came back, in that order.
+#[derive(Debug, Default)]
+struct RaceTimes {
+    registered: Vec<std::time::Duration>,
+    first_run: Option<std::time::Duration>,
+    second_run: Option<std::time::Duration>,
+    answered: Vec<std::time::Duration>,
+}
+
+impl RaceTimes {
+    /// Whether the two stops were both running before the first stop's judge run began: only
+    /// then were they "two first stops at once". Decided from these times alone, before an
+    /// answer is read (register KI-386: in the one red run on macOS the second stop came to the
+    /// session's lock only after the first stop's 30 s of judging; whether its process had even
+    /// started by then was not recorded).
+    fn at_once(&self) -> bool {
+        match (self.registered.as_slice(), self.first_run) {
+            ([_, _], None) => true,
+            ([a, b], Some(run)) => *a.max(b) < run,
+            _ => false,
+        }
+    }
+}
+
+/// [`two_first_stops`] with what the test saw of it ([`RaceTimes`]).
+fn two_first_stops_timed(
+    scratch: &Scratch,
+    root: &Path,
+    script: &Path,
+    session: &str,
+    home: impl Fn() + Sync,
+) -> (Vec<Value>, RaceTimes) {
+    let began = std::time::Instant::now();
+    let mut times = RaceTimes::default();
     let (log, hold_marker, held) = (
         scratch.join("judge.log"),
         scratch.join("judge.hold"),
@@ -13863,13 +13978,21 @@ fn two_first_stops(
         drop(done);
         let mut said = Vec::new();
         while said.len() < 2 {
+            let seen = runs(&log);
+            if times.first_run.is_none() && seen > before {
+                times.first_run = Some(began.elapsed());
+            }
+            if times.second_run.is_none() && seen > before + 1 {
+                times.second_run = Some(began.elapsed());
+            }
             // `judge.held` is made after the holding run's line in the log, so with it there a
             // second new line is the other run's
-            if said.is_empty() && held.exists() && runs(&log) >= before + 2 {
+            if said.is_empty() && held.exists() && seen >= before + 2 {
                 let _ = std::fs::remove_file(&held);
             }
             match ended.recv_timeout(std::time::Duration::from_millis(10)) {
                 Ok(one) => {
+                    times.answered.push(began.elapsed());
                     if said.is_empty() {
                         let _ = std::fs::remove_file(&hold_marker);
                         let _ = std::fs::remove_file(&held);
@@ -13884,7 +14007,7 @@ fn two_first_stops(
                     let _ = std::fs::remove_file(&held);
                     let cleanup = stops.end_all();
                     panic!(
-                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}; the stops' processes registered at that point, with the observed cleanup result of each (process id, result): {cleanup:?}",
+                        "two first stops did not both answer ({failure}; {} s at most): {} answers {said:?}, {} new runs of the judge, judge.hold and judge.held there: {markers:?}; the stops' processes registered at that point, with the observed cleanup result of each (process id, result): {cleanup:?}; what the test saw: {times:?}",
                         TWO_STOPS_LIMIT.as_secs(),
                         said.len(),
                         runs(&log) - before
@@ -13895,12 +14018,21 @@ fn two_first_stops(
         said
     });
     let _ = std::fs::remove_file(&hold_marker);
-    both
+    times.registered = stops
+        .registered()
+        .into_iter()
+        .map(|at| at.saturating_duration_since(began))
+        .collect();
+    (both, times)
 }
 
 /// How long [`two_first_stops`] waits for both stops: each has 45 s, and the held judge run at
 /// most the 30 s of one run; past this a stop is taken to hang.
 const TWO_STOPS_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How many attempts of [`two_first_stops_take_turns`] are made at most before its inconclusive
+/// attempts fail it (register KI-386).
+const RACE_ATTEMPTS: usize = 3;
 
 /// The one owner of the processes of [`two_first_stops`]'s stops (register KI-371). It holds each
 /// stop's child handle from the moment the stop is registered, right after its start, until it
@@ -13919,6 +14051,8 @@ struct Owned {
     ended: bool,
     /// Each registered stop's process id and its process.
     stops: Vec<(u32, Held)>,
+    /// When each was registered, in the same order (register KI-386: [`RaceTimes`]).
+    registered: Vec<std::time::Instant>,
 }
 
 /// One registered stop's process.
@@ -13954,6 +14088,7 @@ impl Stops {
     fn register(&self, child: std::process::Child) -> Result<usize, (u32, Cleanup)> {
         let mut owned = self.owned();
         let id = child.id();
+        owned.registered.push(std::time::Instant::now());
         owned.stops.push((id, Held::Running(child)));
         let index = owned.stops.len() - 1;
         if owned.ended {
@@ -13981,6 +14116,11 @@ impl Stops {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// When each stop was registered, in the order they were.
+    fn registered(&self) -> Vec<std::time::Instant> {
+        self.owned().registered.clone()
     }
 
     /// End the stops: for each that runs a kill is requested through its handle and the child is
@@ -18428,10 +18568,38 @@ fn a_git_directory_above_the_state_directory_changes_nothing_of_the_lock() {
 /// the state and the other finds the lock held (both block, as a failing tree blocks every
 /// stop); the client's continuing stop is then let through; and the state names the hooks' key
 /// (test T1, [`a_git_directory_above_the_state_directory_changes_nothing_of_the_lock`]).
+///
+/// The pair is "at once" only when the test saw both stops' processes started before the first
+/// run of the judge began ([`RaceTimes::at_once`], decided before an answer is read). An attempt
+/// that was not is inconclusive: it is printed with its times and made again in a fresh home, at
+/// most [`RACE_ATTEMPTS`] in all; that many inconclusive attempts fail the test with their times,
+/// they never pass it. The assertion of a conclusive attempt is the one it was (lane HOOKS of
+/// 0.11.3, register KI-386: red once on macOS, CI run 47759649087, not reproduced in 90 tries
+/// here; the times are what that run's failure did not say).
 fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, above: Above) {
-    fresh_home(scratch, "race-home", above);
-    let race_home = home();
-    let both = two_first_stops(scratch, root, script, "first", || home_is(&race_home));
+    let mut inconclusive = Vec::new();
+    let (both, times) = loop {
+        let name = match inconclusive.len() {
+            0 => "race-home".to_owned(),
+            n => format!("race-home-{}", n + 1),
+        };
+        fresh_home(scratch, &name, above);
+        let race_home = home();
+        let (both, times) =
+            two_first_stops_timed(scratch, root, script, "first", || home_is(&race_home));
+        if times.at_once() {
+            break (both, times);
+        }
+        eprintln!(
+            "{above:?}: attempt {} of two first stops is inconclusive, the second stop was not started before the first run of the judge began: {times:?}",
+            inconclusive.len() + 1
+        );
+        inconclusive.push(times);
+        assert!(
+            inconclusive.len() < RACE_ATTEMPTS,
+            "{above:?}: {RACE_ATTEMPTS} attempts of two first stops, none with both stops started before the first run of the judge began (no conclusive attempt is no pass): {inconclusive:?}"
+        );
+    };
     let blocks = both
         .iter()
         .filter(|said| said["decision"] == "block")
@@ -18447,7 +18615,8 @@ fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, abo
     assert_eq!(
         (blocks, waited),
         (2, 1),
-        "{above:?}: two first stops of a session ran at once: {both:?}"
+        "{above:?}: two first stops of a session ran at once: {both:?}; what the test saw (after {} inconclusive attempts): {times:?}",
+        inconclusive.len()
     );
     let (code, stdout, stderr) = hook(
         "stop",
@@ -18680,7 +18849,12 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     assert!(sessions().join(format!("{}.json", stem("s"))).is_file());
     // Review of C2 part one, Astra L1 (ruling 1 row 12), the resumed-start control: a repeated
     // start of a session that has a baseline, under a held lock, keeps the baseline and reports
-    // it, with no word of a start that could not be recorded.
+    // it, with no word of a start that could not be recorded. That word is the lost start's own
+    // sentence, as the first assertion of this test reads it: the start's check of the chain has
+    // a sentence of its own with "could not be recorded" in it ("commits: a session here could not
+    // be recorded and its stops would be UNJUDGED: …"), which a start that runs out of its 8 s
+    // says truly, and the bare words failed this member 30 of 30 beside 32 busy loops started in
+    // the build turn while the product said what was true (lane HOOKS of 0.11.3, register KI-331).
     let kept = listing();
     let go = scratch.join("go-again");
     let mut holder = hold_lock(&lock, &go);
@@ -18694,7 +18868,7 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
     assert!(
         said.starts_with("deep-diff-forge is watching the changes")
-            && !said.contains("could not be recorded"),
+            && !said.contains("- The start of this session could not be recorded ("),
         "a repeated start under a held lock: {said}"
     );
     assert_eq!(
@@ -19982,5 +20156,871 @@ fn a_stop_whose_trees_cannot_all_be_read_makes_no_scratch_in_them() {
             .filter_map(Result::ok)
             .all(|e| !e.file_name().to_string_lossy().starts_with("tmp-"))),
         "a scratch directory was made in the tree the stop judges"
+    );
+}
+
+// ---- Lane HOOKS of 0.11.3 (register KI-367, KI-387, KI-331, KI-386, KI-353): its members, kept
+// together here ----
+
+/// The stop hook's helper run with `stdin` on its standard input, as its parent runs it: its list.
+fn seal_helper_with_input(dir: &Path, stdin: &[u8]) -> Vec<Value> {
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(["agent", "hook", "seal-rankers", "--ranker-dir"])
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    helper.stdin.take().unwrap().write_all(stdin).unwrap();
+    let out = helper.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Register KI-387 (lane HOOKS, ruling 0, row 2): the helper takes its deadline from its
+/// parent, on its standard input, as a moment on the machine's monotonic clock. Given a moment
+/// already past, it opens no candidate and names each, this binary first, as not hashed in the
+/// time a hook has. The control, in the same test, given a moment far ahead and given none: the
+/// same three candidates in the same order, each hashed or refused by its own reason (the small
+/// file's digest, the file over the cap "is over 256 MiB"), and a candidate refused by time only
+/// after the helper's own eight seconds have run (at least 7 s of the run): a far-ahead moment
+/// never makes an earlier deadline. It needs no quiet machine: a loaded one can only make the
+/// helper's own eight seconds run out, which the control accepts by its time (ruling 1 row 9:
+/// before, it required this test binary to be hashed within eight seconds). Before row 2, the
+/// helper read nothing and took its own eight seconds from its own start, later than its
+/// parent's kill.
+#[test]
+fn the_seal_helper_keeps_the_deadline_its_parent_gives() {
+    let scratch = Scratch::new("hook-seal-deadline");
+    let dir = scratch.join("rankers");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("a-small"), "abc").unwrap();
+    std::fs::File::create(dir.join("b-huge"))
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    std::fs::create_dir(dir.join("c-directory")).unwrap();
+    let late = "could not be hashed in the time a hook has";
+    let past = seal_helper_with_input(&dir, b"0\n");
+    assert_eq!(past.len(), 3, "{past:?}");
+    for entry in &past {
+        assert_eq!(entry["refused"], late, "{entry}");
+        assert!(entry.get("sha256").is_none(), "{entry}");
+    }
+    assert_eq!(past[0]["path"], this_binary().to_str().unwrap());
+    // (the control: a moment far ahead, and no moment at all)
+    for input in [&b"18000000000000000000\n"[..], b""] {
+        let began = std::time::Instant::now();
+        let list = seal_helper_with_input(&dir, input);
+        let took = began.elapsed();
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0]["path"], this_binary().to_str().unwrap());
+        for entry in &list {
+            assert!(
+                entry["refused"] != late || took >= std::time::Duration::from_secs(7),
+                "refused by time after {took:?}, before the helper's own eight seconds: {list:?}"
+            );
+        }
+        let hashed = |entry: &Value| entry["sha256"].as_str().map(str::len) == Some(64);
+        assert!(hashed(&list[0]) || list[0]["refused"] == late, "{list:?}");
+        assert!(
+            list[1]["sha256"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                || list[1]["refused"] == late,
+            "{list:?}"
+        );
+        assert!(
+            list[2]["refused"] == "is over 256 MiB" || list[2]["refused"] == late,
+            "{list:?}"
+        );
+    }
+}
+
+/// A stop of `session` from `root` with the hook's `extra` arguments in place of `--judge <script>`.
+fn stop_with(root: &Path, session: &str, extra: &[&str]) -> Value {
+    let (code, stdout, stderr) = hook("stop", extra, &input("Stop", root, session, false));
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    if stdout.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"))
+    }
+}
+
+/// Register KI-390 (lane HOOKS, ruling 0b): a stop whose judge cannot be had, and whose only
+/// waiting commits are ones asked about before, says of each that it was not asked about at this
+/// stop and why, as a commit cut short by time is said, and the commit keeps its turn. Before, it
+/// named each with its reason from before alone, and nothing said why none was asked. One case
+/// for each cause behind the stop's broken judge that a test can reach: the judge not found, the
+/// judge inside the repository it would judge, a policy name the project's accepted policy does
+/// not bind. (Not reached here: the judge's input that cannot be written, the helper that
+/// hashes the rankers killed at its limit, this binary's own path not found.) In each case the
+/// answer stays UNJUDGED, and at the next stop, with the cause gone, the commit is asked about
+/// and its failure blocks, as on the base. The control, in the same test: where a commit new to
+/// that stop is counted with the reason, that line says it and the commit from before keeps its
+/// words (unchanged from 0.11.2).
+#[test]
+fn a_stop_whose_judge_cannot_be_had_says_why_it_asked_nothing_of_the_commits_it_left() {
+    let gone = "forge-warden was not found (install it, or name it with --judge PATH)";
+    for case in [
+        "judge-gone",
+        "judge-inside",
+        "policy-missing",
+        "control-new-commit",
+    ] {
+        let scratch = Scratch::new(&format!("hook-ki390-{case}"));
+        let root = repository(&scratch);
+        let (script, log) = reading_judge(&scratch);
+        let judge = script.to_str().unwrap();
+        start(&root, "s");
+        secret(&root, "k.rs");
+        let key = commit_all(&root, "a key");
+        // the first stop asks about it and gets no verdict: one attempt
+        std::fs::write(scratch.join("judge.flaky"), "1\n").unwrap();
+        let first = allowed(&stop_from(&root, "s", &script)).to_owned();
+        assert!(
+            first.contains(&format!("1 commit of this session has no verdict: {key} (")),
+            "{case}: {first}"
+        );
+        let asked = runs(&log);
+        let attempts = || {
+            let state = states_in(&sessions());
+            let lines = std::fs::read_to_string(state[0].with_extension("judged")).unwrap();
+            let Some(count) = lines
+                .lines()
+                .find(|line| line.starts_with(&key))
+                .and_then(|line| line[40..].split(':').nth(1))
+            else {
+                panic!("{case}: {key} has no attempts: {lines}")
+            };
+            count.split('@').next().unwrap_or_default().to_owned()
+        };
+        assert_eq!(attempts(), "n1", "{case}: the first stop's attempt");
+        let inside = root.join("judge-copy");
+        let (extra, why): (Vec<&str>, String) = match case {
+            "judge-gone" | "control-new-commit" => (
+                vec!["--judge", "/nonexistent/forge-warden"],
+                gone.to_owned(),
+            ),
+            "judge-inside" => {
+                std::fs::copy(&script, &inside).unwrap();
+                // (its words go on "is inside the repository it would judge" after the path,
+                // which a message's cut can take)
+                (
+                    vec!["--judge", inside.to_str().unwrap()],
+                    "the judge \"".to_owned(),
+                )
+            }
+            _ => (
+                vec!["--judge", judge, "--policy", "missing.toml"],
+                // (the project's accepted policy binds another name: chain.policy_missing)
+                "under the accepted policy: these hooks are given the policy name \"missing.toml\""
+                    .to_owned(),
+            ),
+        };
+        if case == "control-new-commit" {
+            std::fs::write(root.join("fine.rs"), "fn f() {}\n").unwrap();
+            commit_all(&root, "harmless");
+        }
+        let said = allowed(&stop_with(&root, "s", &extra)).to_owned();
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED. ")
+                && said.contains("\nThat is not a pass."),
+            "{case}: the stop is not UNJUDGED: {said}"
+        );
+        assert_eq!(runs(&log), asked, "{case}: the judge was run");
+        // (a stop that asked nothing counts no attempt: ruling 0b, property 2)
+        assert_eq!(
+            attempts(),
+            "n1",
+            "{case}: the stop that asked nothing counted an attempt"
+        );
+        let Some(at) = said.find(&format!("{key} (")) else {
+            panic!("{case}: the commit is not named: {said}");
+        };
+        let left = &said[at..];
+        if case == "control-new-commit" {
+            assert!(
+                said.contains(&format!(
+                    "1 commit of this session: UNJUDGED\n  not judged: {gone}."
+                )) && left.starts_with(&format!("{key} (the judge could not read its inputs"))
+                    && !said.contains("not asked at this stop (it keeps its turn):"),
+                "{case}: the line of the new commit says why, and the commit from before keeps its words: {said}"
+            );
+        } else {
+            assert!(
+                left.starts_with(&format!(
+                    "{key} (not asked at this stop (it keeps its turn): {why}"
+                )),
+                "{case}: the commit left waiting does not say that it was not asked here, and why: {said}"
+            );
+        }
+        // the cause gone: the commit is asked about at the next stop and its failure blocks
+        let _ = std::fs::remove_file(&inside);
+        let reason = blocked(&stop_from(&root, "s", &script)).to_owned();
+        assert!(
+            reason.contains(&format!("Commit {key}: FAIL\n")),
+            "{case}: the next stop did not ask about the commit that kept its turn: {reason}"
+        );
+    }
+}
+
+/// What a stop says when the patch it judged holds a file whose content was not read (register
+/// KI-353, lane HOOKS, ruling 0 row 10 and its addendum): the stop's answer for each kind, given
+/// the stand-in judge's answer for the rest (pass, hold, fail, or no judge).
+fn unread_case(case: &str, committed: bool) -> (Value, PathBuf, Scratch) {
+    let scratch = Scratch::new(&format!(
+        "hook-unread-{case}-{}",
+        if committed { "commit" } else { "tree" }
+    ));
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    // every patch the judge is given is kept, for the differential member (ruling 1 row 1)
+    let patches = scratch.join("patches");
+    std::fs::create_dir(&patches).unwrap();
+    let body = std::fs::read_to_string(&script).unwrap();
+    let keep = format!(
+        "n=0; while [ -e '{0}/p'$n ]; do n=$((n+1)); done; cp \"$patch\" '{0}/p'$n\nprintf 'PATCH-NAMES",
+        patches.display()
+    );
+    assert!(body.contains("printf 'PATCH-NAMES"), "{body}");
+    write_program(&script, &body.replacen("printf 'PATCH-NAMES", &keep, 1));
+    // a base that holds a binary, a file to rename, a file Git does not diff as text, and a
+    // submodule's source
+    std::fs::write(root.join(".gitattributes"), "opaque.txt -diff\n").unwrap();
+    std::fs::write(root.join("opaque.txt"), "plain words\n").unwrap();
+    std::fs::write(
+        root.join("data.bin"),
+        [0_u8, 1, 2, 3, 0, 9, 8, 7].repeat(64),
+    )
+    .unwrap();
+    std::fs::write(root.join("old.rs"), "fn old() {}\n").unwrap();
+    commit_all(&root, "base files");
+    let source = scratch.join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--quiet"]);
+    std::fs::write(source.join("s.rs"), "fn s() {}\n").unwrap();
+    git(&source, &["add", "--all"]);
+    git(&source, &["commit", "--quiet", "-m", "s"]);
+    start(&root, "s");
+    let binary = |root: &Path| {
+        let mut bytes = [0_u8, 1, 2, 3, 0, 9, 8, 7].repeat(64);
+        bytes.extend_from_slice(b"SECRET");
+        std::fs::write(root.join("data.bin"), bytes).unwrap();
+    };
+    match case {
+        "binary-modified" | "no-judge" => binary(&root),
+        "binary-added" => {
+            std::fs::write(root.join("new.png"), [0x89_u8, 0x50, 0, 1, 0, 2].repeat(40)).unwrap();
+        }
+        "submodule" => {
+            git(
+                &root,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "--quiet",
+                    source.to_str().unwrap(),
+                    "sub",
+                ],
+            );
+        }
+        "symlink" => std::os::unix::fs::symlink("a.rs", root.join("link")).unwrap(),
+        "rename" => {
+            git(&root, &["mv", "old.rs", "new.rs"]);
+        }
+        "text" => std::fs::write(root.join("t.rs"), "fn t() {}\n").unwrap(),
+        // (ruling 1 rows 1, 3 and 5)
+        "latin1" => std::fs::write(root.join("l.rs"), b"// caf\xe9\n").unwrap(),
+        "name-latin1" => {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::fs::write(root.join(OsStr::from_bytes(b"caf\xe9.rs")), "fn c() {}\n").unwrap();
+        }
+        "diff-attr" => std::fs::write(root.join("opaque.txt"), "other words\n").unwrap(),
+        "binary-rename" => {
+            git(&root, &["mv", "data.bin", "moved.dat"]);
+        }
+        "judge-holds" => {
+            binary(&root);
+            std::fs::write(root.join("h.rs"), "// HOLDME\n").unwrap();
+        }
+        "judge-fails" => {
+            binary(&root);
+            secret(&root, "k.rs");
+        }
+        other => panic!("{other}"),
+    }
+    if committed {
+        commit_all(&root, case);
+    }
+    let judge = if case == "no-judge" {
+        "/nonexistent/forge-warden".to_owned()
+    } else {
+        script.to_str().unwrap().to_owned()
+    };
+    let decision = stop_with(&root, "s", &["--judge", &judge]);
+    // (the scratch is handed back: dropped, it takes the repository and its ledger with it)
+    (decision, root, scratch)
+}
+
+/// Register KI-353 (lane HOOKS, ruling 0 row 10 and its addendum). A unit whose patch holds a
+/// file whose content was not read, by the command line's own reader (`Unread::of`: a binary
+/// block not read, a submodule pointer), is not a silent pass: a pass of the judge's is a HOLD of
+/// the hook's own, which says the files in its own words and never in the judge's; a hold of the
+/// judge's stays a hold and a fail a fail, with the hook's words beside the judge's; no verdict
+/// stays no verdict; nothing new blocks. A symlink (read and labelled), a whole rename (the
+/// hook's patch has no renames: its content is read) and a text file are unchanged. The ledger
+/// records a hold of the hook's alone as `hold.unread` and every such unit with `unread_files`.
+/// Before (0.11.2), a binary was given to the judge as a `GIT binary patch` and the judge's pass
+/// was the stop's: forge-warden 0.2.2's starter policy passed a modified binary with a credential
+/// appended, in silence.
+#[test]
+fn a_change_with_a_file_not_read_is_never_a_silent_pass() {
+    let hooks = "deep-diff-forge itself names this, not the judge: these files of the change were not read, so no rule could read what they hold; a person reads them:\n";
+    let hooks_head = "deep-diff-forge: HOLD. This change (";
+    for committed in [true, false] {
+        let form = if committed { "commit" } else { "tree" };
+        for (case, file) in [
+            ("binary-modified", "\"data.bin\": binary: not read"),
+            ("binary-added", "\"new.png\": binary: not read"),
+            ("submodule", "\"sub\": submodule: not read"),
+        ] {
+            hooks_hold_case(case, file, committed, hooks, hooks_head);
+        }
+        for case in ["symlink", "rename", "text"] {
+            let (decision, _, _) = unread_case(case, committed);
+            assert!(
+                decision.is_null(),
+                "{case} ({form}): a change whose files were all read is no longer a silent pass: {decision}"
+            );
+        }
+        // a hold of the judge's: the judge's words, and the hook's beside them, each named
+        let (decision, root, _kept) = unread_case("judge-holds", committed);
+        let said = allowed(&decision).to_owned();
+        assert!(
+            said.starts_with(
+                "deep-diff-forge: HOLD. The judge wants a person to look at this change ("
+            ) && said.contains(hooks)
+                && said.contains("- \"data.bin\": binary: not read\n"),
+            "judge-holds ({form}): {said}"
+        );
+        assert!(
+            ledger(&root)
+                .iter()
+                .any(|record| record["outcome"] == "hold"
+                    && record["class"] != "hold.unread"
+                    && record["unread_files"] == 1),
+            "judge-holds ({form}): {:?}",
+            ledger(&root)
+        );
+        // a fail of the judge's: still a fail that blocks, with the file named
+        let (decision, _, _) = unread_case("judge-fails", committed);
+        assert_eq!(
+            decision["decision"], "block",
+            "judge-fails ({form}): a fail of the judge's beside a file not read no longer blocks: {decision}"
+        );
+        let reason = blocked(&decision).to_owned();
+        assert!(
+            reason.contains("rule no-secrets")
+                && reason.contains("- \"data.bin\": binary: not read\n"),
+            "judge-fails ({form}): {reason}"
+        );
+        // no judge: no verdict, and nothing of the hook's about files
+        let (decision, _, _) = unread_case("no-judge", committed);
+        let said = allowed(&decision).to_owned();
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED.") && !said.contains(hooks),
+            "no-judge ({form}): {said}"
+        );
+    }
+}
+
+/// One case of [`a_change_with_a_file_not_read_is_never_a_silent_pass`] whose file was not read:
+/// the stop's words, the ledger, and (for some) `agent check` and a later stop.
+fn hooks_hold_case(case: &str, file: &str, committed: bool, hooks: &str, hooks_head: &str) {
+    let form = if committed { "commit" } else { "tree" };
+    let (decision, root, kept) = unread_case(case, committed);
+    let said = allowed(&decision).to_owned();
+    assert!(
+        said.starts_with(hooks_head)
+            && said.contains("needs a person to check file coverage.\n")
+            && said.contains(hooks)
+            && said.contains(&format!("- {file}\n"))
+            && !said.contains("The judge wants")
+            && !said.contains("The judge also names"),
+        "{case} ({form}): a pass with a file not read is not the hook's own hold: {said}"
+    );
+    let entries = ledger(&root);
+    let held = entries
+        .iter()
+        .filter(|record| record["outcome"] == "hold")
+        .collect::<Vec<_>>();
+    assert!(
+        !held.is_empty()
+            && held
+                .iter()
+                .all(|record| record["class"] == "hold.unread" && record["unread_files"] == 1),
+        "{case} ({form}): the ledger does not say whose hold it is: {entries:?}"
+    );
+    if committed && case == "binary-modified" {
+        // a later stop: still the hook's hold, named as the hook's, at every stop
+        let judge = kept.join("judge");
+        let again = allowed(&stop_with(
+            &root,
+            "s",
+            &["--judge", judge.to_str().unwrap()],
+        ))
+        .to_owned();
+        assert!(
+            again.starts_with(hooks_head)
+                && again.contains(
+                    "1 held by deep-diff-forge for a file coverage check, for a person: Commit "
+                )
+                && !again.contains("held by the judge"),
+            "a later stop names the hook's hold as the judge's: {again}"
+        );
+    }
+    if !committed && case == "binary-modified" {
+        // what `agent check` says of the uncommitted change: a hold, with the file named
+        // as the hook's, not the judge's
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .envs(ISOLATE)
+            .env("HOME", home())
+            .current_dir(&root)
+            .args(["agent", "check", "--json", "--judge"])
+            .arg(kept.join("judge"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        assert!(
+            doc["units"].as_array().is_some_and(|units| units
+                .iter()
+                .any(|unit| unit["outcome"] == "hold"
+                    && unit["judge_notes"] == 0
+                    && unit["unread_files"] == json!(["\"data.bin\": binary: not read"]))),
+            "agent check does not say the hook's hold: {doc:#}"
+        );
+    }
+}
+
+/// The first readers of lane HOOKS (ruling 1 row 1, register KI-353). The hooks read a unit's
+/// patch to find its unread files as the command line reads it (decoded file by file), not as
+/// UTF-8 first: a text file with one Latin-1 byte, which `--stdin-patch` reads, is read, so a
+/// pass of the judge's stays a silent pass, with a ledger record `pass`, as on 0.11.2. Built at
+/// `2a8ae3b6` it was a HOLD "has files whose content was not read", naming a sentence as a file.
+#[test]
+fn a_text_file_in_another_encoding_is_read_by_the_hooks_as_the_command_line_reads_it() {
+    for committed in [true, false] {
+        let form = if committed { "commit" } else { "tree" };
+        let (decision, root, _kept) = unread_case("latin1", committed);
+        assert!(
+            decision.is_null(),
+            "latin1 ({form}): a file the command line reads is held as not read: {decision}"
+        );
+        let entries = ledger(&root);
+        assert!(
+            entries.iter().any(|record| record["outcome"] == "pass")
+                && entries
+                    .iter()
+                    .all(|record| record["outcome"] != "hold"
+                        && record.get("unread_files").is_none()),
+            "latin1 ({form}): {entries:?}"
+        );
+    }
+}
+
+/// Ruling 1 rows 1 and 5 (lane HOOKS, register KI-353): a differential. For each kind of change,
+/// uncommitted, under a judge that passes, the files the stop names as not read are exactly the
+/// files `--stdin-patch --rank --fail-on security` (no `--accept-unread`) refuses as not read, on
+/// the very patch the judge was given. (A file `.gitattributes` marks `-diff` reaches the judge
+/// as text, so it is read: the hooks' patch is not cut by the repository's own attributes.)
+#[test]
+fn the_hooks_name_as_unread_exactly_what_fail_on_refuses() {
+    for case in [
+        "text",
+        "latin1",
+        "binary-modified",
+        "binary-added",
+        "submodule",
+        "diff-attr",
+        "binary-rename",
+    ] {
+        let (decision, _root, kept) = unread_case(case, false);
+        let named = |text: &str, prefix: &str| -> std::collections::BTreeSet<String> {
+            text.lines()
+                .filter_map(|line| line.trim_start().strip_prefix(prefix))
+                .filter(|line| line.starts_with('"'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let hooks = if decision.is_null() {
+            std::collections::BTreeSet::new()
+        } else {
+            named(allowed(&decision), "- ")
+        };
+        let mut refused = std::collections::BTreeSet::new();
+        let mut patches = 0;
+        for entry in std::fs::read_dir(kept.join("patches")).unwrap() {
+            let patch = std::fs::read(entry.unwrap().path()).unwrap();
+            patches += 1;
+            let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+                .envs(ISOLATE)
+                .args(["--stdin-patch", "--rank", "--fail-on", "security"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&patch).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let this = named(&String::from_utf8_lossy(&out.stderr), "");
+            // (the command line read the patch: exit 0 with no file refused, 7 with some; never
+            // a refusal of the whole patch, which no line names: ruling 2 row 3)
+            assert_eq!(
+                out.status.code(),
+                Some(if this.is_empty() { 0 } else { 7 }),
+                "{case}: --stdin-patch --fail-on security did not read the patch as the stop did: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            refused.extend(this);
+        }
+        assert!(patches > 0, "{case}: the judge was given no patch");
+        // (under the judge that passes, a stop holds if and only if it names a file: a hold with
+        // no file named, the reading refused, is not what this member compares)
+        assert_eq!(
+            decision.is_null(),
+            hooks.is_empty(),
+            "{case}: the stop holds with no file named, or names one and is silent: {decision}"
+        );
+        assert_eq!(
+            hooks, refused,
+            "{case}: the hooks' unread files differ from what --fail-on refuses"
+        );
+        let expected = match case {
+            "binary-modified" => &["\"data.bin\": binary: not read"][..],
+            "binary-added" => &["\"new.png\": binary: not read"][..],
+            "submodule" => &["\"sub\": submodule: not read"][..],
+            "binary-rename" => &["\"moved.dat\": binary: not read"][..],
+            _ => &[][..],
+        };
+        assert_eq!(
+            hooks.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected,
+            "{case}: not the files expected"
+        );
+    }
+}
+
+/// What a first stop of a change whose patch the command line's reading refuses says, and what
+/// the ledger keeps (ruling 1 row 3 and ruling 2 row 1 of lane HOOKS): the heading of a coverage
+/// that is not known, the reason, no file named, no count.
+fn held_for_coverage(said: &str, root: &Path, what: &str) {
+    assert!(
+        said.starts_with("deep-diff-forge: HOLD. This change (")
+            && said.contains(") needs a person to check file coverage.\n")
+            && said.contains("deep-diff-forge itself names this, not the judge: the change could not be read again by the command line's reading (patch parse failed: invalid, non-UTF-8 or unsafe Git path at line ")
+            && said.contains("so which of its files were not read is not known; a person reads the change.")
+            && !said.contains("\n- ")
+            && !said.contains("has files whose content was not read"),
+        "{what}: {said}"
+    );
+    let entries = ledger(root);
+    assert!(
+        entries
+            .iter()
+            .any(|record| record["outcome"] == "hold" && record["class"] == "hold.unread")
+            && entries
+                .iter()
+                .all(|record| record.get("unread_files").is_none()),
+        "{what}: the unknown count is recorded as a number: {entries:?}"
+    );
+}
+
+/// Ruling 1 row 3 and ruling 2 rows 1 and 2 (lane HOOKS, register KI-353): a patch the command
+/// line's reading refuses (here commits that add and then remove a file whose name is not UTF-8:
+/// "invalid, non-UTF-8 or unsafe Git path", which `--stdin-patch` refuses too) is said so, in
+/// deep-diff-forge's own words, and a pass of it is held: "needs a person to check file
+/// coverage"; no file is named or counted (the ledger has no `unread_files`). At the next stop
+/// the commits are "held by deep-diff-forge for a file coverage check", never said as files not
+/// read. The name is made in Git's objects alone (`git update-index --cacheinfo`), so the member
+/// runs where the file system refuses such a name (macOS, KI-330). Built at `2a8ae3b6`, the
+/// sentence was listed and counted as a file (`unread_files: 1`); at `2949c0f8` the heading and
+/// the saved class still said "files whose content was not read".
+#[test]
+fn a_patch_the_command_line_cannot_read_is_held_with_no_file_counted() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let scratch = Scratch::new("hook-unread-unknown-commit");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    start(&root, "s");
+    let name = OsStr::from_bytes(b"caf\xe9.rs");
+    std::fs::write(scratch.join("n"), "fn c() {}\n").unwrap();
+    let blob = git(&root, &["hash-object", "-w", "../n"]);
+    let by_name = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .envs(ISOLATE)
+            .args(args)
+            .arg(name)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let commit = |message: &str| {
+        let tree = git(&root, &["write-tree"]);
+        let id = git(
+            &root,
+            &["commit-tree", tree.trim(), "-p", "HEAD", "-m", message],
+        );
+        git(&root, &["update-ref", "HEAD", id.trim()]);
+    };
+    // the name added, then removed: two commits of the session, and nothing left uncommitted
+    by_name(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "100644",
+        blob.trim(),
+    ]);
+    commit("a name that is not UTF-8");
+    by_name(&["update-index", "--force-remove", "--"]);
+    commit("and removed");
+    assert_eq!(git(&root, &["status", "--porcelain=v1"]), "");
+    let judge = ["--judge", script.to_str().unwrap()];
+    let said = allowed(&stop_with(&root, "s", &judge)).to_owned();
+    held_for_coverage(&said, &root, "the commits");
+    // a second stop: the commits held before, said as a coverage check, never as files not read
+    let again = allowed(&stop_with(&root, "s", &judge)).to_owned();
+    assert!(
+        again.starts_with("deep-diff-forge: HOLD. This change (")
+            && again.contains(") needs a person to check file coverage.\n")
+            && again.contains(" held by deep-diff-forge for a file coverage check, for a person: Commit ")
+            && again.contains("(held: the judge passed the unit, and deep-diff-forge held it for a person to check file coverage)")
+            && !again.contains("were not read")
+            && !again.contains("whose content was not read"),
+        "the second stop says a coverage not known as files not read: {again}"
+    );
+}
+
+/// [`a_patch_the_command_line_cannot_read_is_held_with_no_file_counted`] for a change that is not
+/// committed: the file is on disk, so this member is for Linux alone: on macOS such a name cannot
+/// exist, the file system refuses it (EILSEQ, lane C2.8m, KI-330). Each stop judges the change
+/// afresh and says its reason again; `agent check --json` lists no file in `unread_files` and says
+/// why in `unread_unknown`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_on_disk_whose_name_the_command_line_cannot_read_is_held_with_no_file_counted() {
+    let (decision, root, kept) = unread_case("name-latin1", false);
+    let said = allowed(&decision).to_owned();
+    held_for_coverage(&said, &root, "the tree");
+    let judge = kept.join("judge");
+    let again = allowed(&stop_with(
+        &root,
+        "s",
+        &["--judge", judge.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert!(
+        again.starts_with("deep-diff-forge: HOLD. This change (")
+            && again.contains(") needs a person to check file coverage.\n")
+            && again.contains("so which of its files were not read is not known")
+            && !again.contains("has files whose content was not read"),
+        "the tree, the second stop: {again}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .envs(ISOLATE)
+        .env("HOME", home())
+        .current_dir(&root)
+        .args(["agent", "check", "--json", "--judge"])
+        .arg(&judge)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert!(
+        doc["units"]
+            .as_array()
+            .is_some_and(|units| units.iter().any(|unit| unit["outcome"] == "hold"
+                && unit["unread_files"] == json!([])
+                && unit["unread_unknown"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("could not be read again")))),
+        "agent check counts the sentence as a file: {doc:#}"
+    );
+}
+
+/// Ruling 1 row 2 (lane HOOKS, register KI-353; Astra's finding 1 and the Claude reviewer's
+/// finding 2). A judge's own HOLD with no held rule and no note (an accepted, sealed exit 8 whose
+/// one rule passed), on a unit whose binary was not read: the hold stays the judge's. The stop
+/// says "The judge wants a person to look" with deep-diff-forge's lines beside it; the ledger
+/// records the judge's class (`hold.notes`) with `unread_files` beside it, never `hold.unread`;
+/// a later stop lists the commit as held by the judge, never "the judge passed the unit". Built
+/// at `a3e397dd` the hold was taken for deep-diff-forge's alone, from its empty rules and notes.
+/// Beside it, the control: the judge's pass of the same change is deep-diff-forge's hold.
+#[test]
+fn a_judges_hold_with_no_rule_and_no_note_stays_the_judges() {
+    for committed in [true, false] {
+        let form = if committed { "commit" } else { "tree" };
+        for (code, theirs) in [("8", true), ("0", false)] {
+            let scratch = Scratch::new(&format!("hook-whose-hold-{form}-{code}"));
+            let root = repository(&scratch);
+            std::fs::write(root.join("data.bin"), [0_u8, 1, 2, 3, 0, 9].repeat(64)).unwrap();
+            commit_all(&root, "a binary");
+            start(&root, "s");
+            let mut bytes = [0_u8, 1, 2, 3, 0, 9].repeat(64);
+            bytes.extend_from_slice(b"more");
+            std::fs::write(root.join("data.bin"), bytes).unwrap();
+            if committed {
+                commit_all(&root, "the binary changed");
+            }
+            let (script, log, exit_file) = (
+                scratch.join("judge"),
+                scratch.join("judge.log"),
+                scratch.join("judge.exit"),
+            );
+            std::fs::write(&exit_file, code).unwrap();
+            let mut document = verdict("hold", "r", "s", "p");
+            document["rules"][0]["outcome"] = json!("pass");
+            document["rules"][0]["violations"] = json!([]);
+            document["summary"] =
+                json!({"files": 1, "rules": 1, "passed": 1, "waived": 0, "held": 0, "failed": 0});
+            write_program(&script, &judge_script(&log, &exit_file, &document));
+            let judge = ["--judge", script.to_str().unwrap()];
+            let said = allowed(&stop_with(&root, "s", &judge)).to_owned();
+            let first = ledger(&root)
+                .into_iter()
+                .find(|record| record["outcome"] == "hold")
+                .unwrap_or_else(|| panic!("{form} {code}: no hold recorded: {said}"));
+            let again = allowed(&stop_with(&root, "s", &judge)).to_owned();
+            assert!(
+                said.contains("- \"data.bin\": binary: not read\n"),
+                "{form} {code}: {said}"
+            );
+            if theirs {
+                assert!(
+                    said.starts_with(
+                        "deep-diff-forge: HOLD. The judge wants a person to look at this change ("
+                    ) && first["class"] == "hold.notes"
+                        && first["unread_files"] == 1,
+                    "{form}: a hold of the judge's is recorded as deep-diff-forge's: {said} {first}"
+                );
+                assert!(
+                    !again.contains("the judge passed the unit")
+                        && !again.contains("held by deep-diff-forge for a file coverage check")
+                        && (!committed || again.contains("held by the judge, for a person")),
+                    "{form}: a later stop says the judge passed: {again}"
+                );
+            } else {
+                assert!(
+                    said.starts_with("deep-diff-forge: HOLD. This change (")
+                        && first["class"] == "hold.unread",
+                    "{form}: the control: {said} {first}"
+                );
+            }
+            if !committed {
+                // `agent check` tells whose hold it is too (ruling 2 row 5)
+                let check = |json: bool| {
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
+                    command
+                        .envs(ISOLATE)
+                        .env("HOME", home())
+                        .current_dir(&root)
+                        .args(["agent", "check"]);
+                    if json {
+                        command.arg("--json");
+                    }
+                    let out = command
+                        .arg("--judge")
+                        .arg(&script)
+                        .stdin(Stdio::null())
+                        .output()
+                        .unwrap();
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                };
+                let doc: Value = serde_json::from_str(&check(true)).unwrap();
+                let text = check(false);
+                assert!(
+                    doc["units"][0]["unread_hold_alone"] == !theirs
+                        && text.contains("the judge named no rule and nothing beside its rules")
+                            == theirs,
+                    "{form} {code}: agent check cannot tell whose hold it is: {doc:#}\n{text}"
+                );
+            }
+        }
+    }
+}
+
+/// Ruling 1 row 4 (lane HOOKS, register KI-353; the Claude reviewer's finding 7, Astra's fixture):
+/// the ledger's `unread_files` is the number of files found, not a number read back from the
+/// words. 34 modified binaries: the stop and `agent check` name 32, then "and 2 more files"; the
+/// first ledger row counts 34.
+#[test]
+fn more_unread_files_than_are_named_are_counted_whole() {
+    let scratch = Scratch::new("hook-unread-many");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let binary = |n: usize, more: &[u8]| {
+        let mut bytes = [0_u8, 1, 2, 3, 0, 9].repeat(32);
+        bytes.extend_from_slice(more);
+        std::fs::write(root.join(format!("b{n:02}.bin")), bytes).unwrap();
+    };
+    for n in 0..34 {
+        binary(n, b"");
+    }
+    commit_all(&root, "34 binaries");
+    start(&root, "s");
+    for n in 0..34 {
+        binary(n, b"more");
+    }
+    let said = allowed(&stop_with(
+        &root,
+        "s",
+        &["--judge", script.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert!(
+        said.matches("\n- \"b").count() == 32 && said.contains("\n- and 2 more files\n"),
+        "{said}"
+    );
+    let first = ledger(&root)
+        .into_iter()
+        .find(|record| record["outcome"] == "hold")
+        .unwrap_or_else(|| panic!("no hold recorded: {said}"));
+    assert_eq!(
+        first["unread_files"], 34,
+        "the ledger's count is not the number of files found: {first}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .envs(ISOLATE)
+        .env("HOME", home())
+        .current_dir(&root)
+        .args(["agent", "check", "--json", "--judge"])
+        .arg(&script)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let lines = doc["units"][0]["unread_files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        lines.len() == 33 && lines[32] == "and 2 more files",
+        "agent check: {doc:#}"
     );
 }

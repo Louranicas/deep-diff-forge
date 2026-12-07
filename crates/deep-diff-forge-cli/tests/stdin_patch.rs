@@ -572,6 +572,7 @@ fn chain_contract_states_the_shipped_pipe_and_stdin_behaviour() {
         "review",
         "rpc and mcp",
         "agent hook",
+        "its seal-rankers helper",
         "agent policy-accept",
         "--yes-from-pipe",
         "envelope, which hands it to the command",
@@ -580,7 +581,8 @@ fn chain_contract_states_the_shipped_pipe_and_stdin_behaviour() {
     }
     // Each file of the CLI's source that reads stdin (`io::stdin()`) or hands it to a child
     // (`Stdio::inherit()`), with the count the contract's list above accounts for: main.rs's six
-    // (--stdin-patch, learn record, review, findings verify, rpc, mcp), the hook's one, the
+    // (--stdin-patch, learn record, review, findings verify, rpc, mcp), the hook's two (the
+    // client's event, and the deadline the seal-rankers helper is given, from 0.11.3), the
     // terminal check and the read of policy-accept, and envelope's child.
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = std::collections::BTreeMap::new();
@@ -597,7 +599,7 @@ fn chain_contract_states_the_shipped_pipe_and_stdin_behaviour() {
     }
     let expected: std::collections::BTreeMap<String, usize> = [
         ("contract.rs", 1),
-        ("hook_run.rs", 1),
+        ("hook_run.rs", 2),
         ("main.rs", 6),
         ("policy_accept.rs", 2),
     ]

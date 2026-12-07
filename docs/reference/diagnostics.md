@@ -358,4 +358,4 @@ changing the key, the order, the completeness rule or a code's meaning, makes `v
   LIST enables the unread refusal unless its kind is accepted. A list containing only shape labels
   gates on those labels. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The daemon's and MCP's answers
   carry no mark of it (register KI-351).
-- The hooks do not use this rule: a stop's judge receives an unread binary as a complete `GIT binary patch`; what happens next is the judge policy's answer.
+- The hooks use the same reading of which files were not read (from 0.11.3, register KI-353), not this rule: a stop's judge still receives an unread binary as a complete `GIT binary patch`, and a pass of the judge's for a patch with such a file is a HOLD of deep-diff-forge's for a person; a hold or a fail of the judge's stays its answer, with the files named beside it ([agent-hooks.md](agent-hooks.md)). There is no `--accept-unread` in the hooks.
