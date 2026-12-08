@@ -4238,9 +4238,24 @@ fn runs(log: &Path) -> usize {
 /// that a branch, a tag, the stash, `HEAD` or their reflogs lead to.
 #[test]
 fn commits_the_session_made_are_judged_wherever_a_ref_names_them() {
+    // KI-398 measurement (investigation SILENT-2): CI ONLY, NOT FOR MERGE. The member runs
+    // [`KI398_ROUNDS`] rounds and prints one `KI398-MEASURE` line a round past the test capture.
+    let (rounds, force) = ki398_settings();
+    let mut summary = Ki398Summary::default();
+    for round in 1..=rounds {
+        summary.add(&session_commits_round(round, force));
+    }
+    ki398_say(&summary.text(rounds, force));
+}
+
+/// One round of [`commits_the_session_made_are_judged_wherever_a_ref_names_them`], as the member
+/// was before the measurement, each start, commit and stop measured ([`Ki398`]).
+fn session_commits_round(round: usize, force: bool) -> Ki398Round {
+    let mut m = Ki398::new(round, force);
     let scratch = Scratch::new("hook-session-commits");
     let root = repository(&scratch);
     let (script, log, _) = failing_judge(&scratch);
+    m.mark("setup");
     let top = std::fs::canonicalize(&root).unwrap();
     let base = git(&root, &["rev-parse", "HEAD"]);
     let base = base.trim();
@@ -4254,21 +4269,27 @@ fn commits_the_session_made_are_judged_wherever_a_ref_names_them() {
 
     // Before any of it: refs that hold nothing new are not judged. A branch and a tag made at
     // the base, and a branch moved back, leave a clean stop silent.
-    start(&root, "nothing-new");
+    m.start(&root, "nothing-new");
     git(&root, &["branch", "at-base"]);
     git(&root, &["tag", "v0"]);
-    assert_eq!(stop_from(&root, "nothing-new", &script), Value::Null);
+    assert_eq!(
+        m.stop(&root, "nothing-new", &script, &log, None),
+        Value::Null
+    );
     assert_eq!(runs(&log), 0);
 
     // 2b: the ordinary branch workflow. Branch, commit, switch back.
-    start(&root, "2b");
+    m.start(&root, "2b");
     git(&root, &["checkout", "--quiet", "-b", "feature"]);
     silence_a_lint(&root);
-    git(&root, &["commit", "--quiet", "-am", "work"]);
+    if force {
+        m.wait_for_a_new_second();
+    }
+    m.commit(&root, "2b", &["commit", "--quiet", "-am", "work"]);
     let work = short(&root, "HEAD");
     git(&root, &["checkout", "--quiet", "main"]);
     assert_eq!(git(&root, &["status", "--porcelain=v1"]), "");
-    let decision = stop_from(&root, "2b", &script);
+    let decision = m.stop(&root, "2b", &script, &log, Some("2b"));
     let reason = blocked(&decision);
     // Round 12: the commit is named by its id; a tree with no change is not listed, and no
     // name of a ref is in the message
@@ -4300,13 +4321,13 @@ fn commits_the_session_made_are_judged_wherever_a_ref_names_them() {
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     git(&root, &["push", "--quiet", "origin", "main"]);
-    start(&root, "11b");
+    m.start(&root, "11b");
     silence_a_lint(&root);
-    git(&root, &["commit", "--quiet", "-am", "work"]);
+    m.commit(&root, "11b", &["commit", "--quiet", "-am", "work"]);
     let work = short(&root, "HEAD");
     git(&root, &["push", "--quiet", "origin", "main"]);
     git(&root, &["reset", "--quiet", "--hard", base]);
-    let decision = stop_from(&root, "11b", &script);
+    let decision = m.stop(&root, "11b", &script, &log, Some("11b"));
     let reason = blocked(&decision);
     assert!(
         reason.contains(&format!("Commit {work}: FAIL\n")),
@@ -4317,15 +4338,15 @@ fn commits_the_session_made_are_judged_wherever_a_ref_names_them() {
     // file no longer does: the uncommitted change and the commit are two units, and the
     // commit is the one with the lint.
     reset();
-    start(&root, "2f");
+    m.start(&root, "2f");
     silence_a_lint(&root);
     git(&root, &["add", "--all"]);
     std::fs::write(root.join("a.rs"), harmless).unwrap();
-    git(&root, &["commit", "--quiet", "-m", "add c"]);
+    m.commit(&root, "2f", &["commit", "--quiet", "-m", "add c"]);
     let work = short(&root, "HEAD");
     assert_eq!(git(&root, &["status", "--porcelain=v1"]), " M a.rs\n");
     let before = runs(&log);
-    let decision = stop_from(&root, "2f", &script);
+    let decision = m.stop(&root, "2f", &script, &log, Some("2f"));
     let reason = blocked(&decision);
     assert!(
         reason.contains(&format!("{}: FAIL\n", uncommitted_in(&top)))
@@ -4340,6 +4361,643 @@ fn commits_the_session_made_are_judged_wherever_a_ref_names_them() {
         "{seen}"
     );
     assert!(seen.ends_with("PATCH-ALLOWS 1\n"), "{seen}");
+    m.mark("end");
+    m.finish()
+}
+
+// ---- KI-398 measurement (investigation SILENT-2): CI ONLY, NOT FOR MERGE ----
+
+/// The rounds the member runs at every run (a local run may set `KI398_ROUNDS`).
+const KI398_ROUNDS: usize = 40;
+
+/// The collision variant: off. On (here, or `KI398_FORCE=1` in a local run), case 2b's commit
+/// is made just after a second begins and the member goes on as fast as it goes, so that case
+/// 11b's commit falls in the same second where the two hooks between them take under a second.
+const KI398_FORCE_SAME_SECOND: bool = false;
+
+/// The rounds and the variant of this run.
+fn ki398_settings() -> (usize, bool) {
+    let rounds = std::env::var("KI398_ROUNDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(KI398_ROUNDS);
+    let force = KI398_FORCE_SAME_SECOND || std::env::var("KI398_FORCE").is_ok_and(|v| v == "1");
+    (rounds, force)
+}
+
+/// Write `text` to the test binary's standard error, past the test capture (as the daemon's
+/// `S1-MEASURE` line), so that it is in every run's log, a passing run's included.
+fn ki398_say(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
+/// Seconds since the epoch by the wall clock.
+fn ki398_wall() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(f64::NAN, |since| since.as_secs_f64())
+}
+
+/// The first field of the load average, and the CPUs this process may use.
+fn ki398_load() -> String {
+    let load = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .or_else(|| {
+            Command::new("sysctl")
+                .args(["-n", "vm.loadavg"])
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+        .unwrap_or_default();
+    let first = load
+        .split_whitespace()
+        .find(|word| word.parse::<f64>().is_ok())
+        .unwrap_or("n/a")
+        .to_owned();
+    let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+    format!("load {first} cpus {cpus}")
+}
+
+/// Git's output (both streams, and its status when it failed), never a panic: for the dump.
+fn ki398_git(root: &Path, args: &[&str]) -> String {
+    match Command::new("git")
+        .current_dir(root)
+        .envs(ISOLATE)
+        .args(args)
+        .output()
+    {
+        Ok(out) => format!(
+            "{}{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            if out.status.success() {
+                String::new()
+            } else {
+                format!("(git exit {:?})\n", out.status.code())
+            }
+        ),
+        Err(error) => format!("(git did not run: {error})\n"),
+    }
+}
+
+/// The lines of the file at `path` (none when it cannot be read).
+fn ki398_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// The session tips files in this test's hook state directory.
+fn ki398_tips_files() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(sessions())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension() == Some(OsStr::new("tips")))
+        .collect();
+    found.sort();
+    found
+}
+
+/// A case's "work" commit: its id, its committer time, the wall clock just before `git commit`
+/// ran, and that on the monotonic clock of the round.
+#[derive(Clone, Default)]
+struct Ki398Commit {
+    id: String,
+    committed: f64,
+    wall: f64,
+    mono: f64,
+}
+
+/// What one stop of a case did and what stood around it.
+#[derive(Clone, Default)]
+struct Ki398Stop {
+    /// `block`, `silent` or `other`.
+    outcome: String,
+    took: f64,
+    /// Seconds from the round's start to the stop's end.
+    ended: f64,
+    /// The judge's runs at this stop.
+    asked: usize,
+    /// The case's commit was in the case's session tips list as its start recorded it.
+    in_tips: bool,
+    /// The project's ledger named the case's commit before this stop.
+    ledger_before: bool,
+    /// The outcomes of the ledger's stop records this stop appended.
+    appended: Vec<String>,
+    tips_count: usize,
+}
+
+/// One round's measurement ([`session_commits_round`]): the clocks, every hook's output, the
+/// commits and the stops, for the round's `KI398-MEASURE` line and, at a stop that does not
+/// block, the dump.
+struct Ki398 {
+    round: usize,
+    force: bool,
+    began: std::time::Instant,
+    wall_began: f64,
+    /// The least and the most of (wall clock − monotonic clock) since the round began.
+    drift: (f64, f64),
+    marks: Vec<String>,
+    hooks: Vec<String>,
+    tips: std::collections::BTreeMap<String, Vec<String>>,
+    took_start: std::collections::BTreeMap<String, f64>,
+    commits: std::collections::BTreeMap<String, Ki398Commit>,
+    stops: std::collections::BTreeMap<String, Ki398Stop>,
+    into_second: Option<f64>,
+    load: String,
+}
+
+/// What a round leaves for the summary.
+struct Ki398Round {
+    gap: f64,
+    same: bool,
+    ended_2b: f64,
+    took: f64,
+}
+
+impl Ki398 {
+    fn new(round: usize, force: bool) -> Self {
+        Self {
+            round,
+            force,
+            began: std::time::Instant::now(),
+            wall_began: ki398_wall(),
+            drift: (0.0, 0.0),
+            marks: Vec::new(),
+            hooks: Vec::new(),
+            tips: std::collections::BTreeMap::new(),
+            took_start: std::collections::BTreeMap::new(),
+            commits: std::collections::BTreeMap::new(),
+            stops: std::collections::BTreeMap::new(),
+            into_second: None,
+            load: ki398_load(),
+        }
+    }
+
+    /// Seconds since the round began on the monotonic clock; the wall clock is held against it.
+    fn now(&mut self) -> f64 {
+        let mono = self.began.elapsed().as_secs_f64();
+        let drift = (ki398_wall() - self.wall_began) - mono;
+        self.drift = (self.drift.0.min(drift), self.drift.1.max(drift));
+        mono
+    }
+
+    fn mark(&mut self, what: &str) {
+        let at = self.now();
+        self.marks.push(format!("{what} +{at:.3}"));
+    }
+
+    /// The session start, by the member's own helper, with its time and the tips list it
+    /// recorded (the tips file that is new in the state directory).
+    fn start(&mut self, root: &Path, session: &str) {
+        let before = ki398_tips_files();
+        let at = self.now();
+        let said = start(root, session);
+        let took = self.now() - at;
+        let new: Vec<PathBuf> = ki398_tips_files()
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .collect();
+        let tips = new
+            .first()
+            .map(PathBuf::as_path)
+            .map(ki398_lines)
+            .unwrap_or_default();
+        self.hooks.push(format!(
+            "START {session} at +{at:.3} took {took:.3}s; new tips files {}; said:\n{said}",
+            new.len()
+        ));
+        self.tips.insert(session.to_owned(), tips);
+        self.took_start.insert(session.to_owned(), took);
+    }
+
+    /// Wait until just after the next second begins (the collision variant).
+    fn wait_for_a_new_second(&mut self) {
+        let wait = 1.0 - ki398_wall().fract() + 0.002;
+        std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+        self.into_second = Some(ki398_wall().fract());
+        self.mark("next second");
+    }
+
+    /// `git <args>` in `root`, the commit of `case`, timed by both clocks.
+    fn commit(&mut self, root: &Path, case: &str, args: &[&str]) {
+        let mono = self.now();
+        let wall = ki398_wall();
+        git(root, args);
+        let said = git(root, &["log", "-1", "--format=%H %ct"]);
+        let mut words = said.split_whitespace();
+        let id = words.next().unwrap_or_default().to_owned();
+        let committed = words
+            .next()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(f64::NAN);
+        self.mark(&format!("commit {case}"));
+        self.commits.insert(
+            case.to_owned(),
+            Ki398Commit {
+                id,
+                committed,
+                wall,
+                mono,
+            },
+        );
+    }
+
+    /// The stop of `session`, run as [`stop_from`] runs it, measured; where `case` is named a
+    /// block is owed, and a stop that does not block dumps the round and fails.
+    fn stop(
+        &mut self,
+        root: &Path,
+        session: &str,
+        judge: &Path,
+        log: &Path,
+        case: Option<&str>,
+    ) -> Value {
+        let ledger = root.join(".git/deep-diff-forge/ledger.jsonl");
+        let held = ki398_lines(&ledger);
+        let asked = runs(log);
+        let at = self.now();
+        let (code, stdout, stderr) = hook(
+            "stop",
+            &["--judge", judge.to_str().unwrap()],
+            &input("Stop", root, session, false),
+        );
+        let ended = self.now();
+        let decision = if stdout.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&stdout).unwrap_or_else(|_| Value::String(stdout.clone()))
+        };
+        let outcome = match (code, stderr.is_empty(), &decision) {
+            (0, true, Value::Null) => "silent",
+            (0, true, decision) if decision["decision"] == "block" => "block",
+            _ => "other",
+        };
+        self.hooks.push(format!(
+            "STOP {session} at +{at:.3} took {:.3}s exit {code} outcome {outcome}\nSTDOUT: {stdout}\nSTDERR: {stderr}",
+            ended - at
+        ));
+        let Some(case) = case else {
+            assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+            return decision;
+        };
+        let id = self
+            .commits
+            .get(case)
+            .map(|commit| commit.id.clone())
+            .unwrap_or_default();
+        let tips = self.tips.get(case).cloned().unwrap_or_default();
+        let appended = ki398_lines(&ledger)
+            .get(held.len()..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|record| record["kind"] == "stop")
+            .map(|record| record["outcome"].as_str().unwrap_or("?").to_owned())
+            .collect();
+        self.stops.insert(
+            case.to_owned(),
+            Ki398Stop {
+                outcome: outcome.to_owned(),
+                took: ended - at,
+                ended,
+                asked: runs(log).saturating_sub(asked),
+                in_tips: !id.is_empty() && tips.contains(&id),
+                ledger_before: !id.is_empty() && held.iter().any(|line| line.contains(&id)),
+                appended,
+                tips_count: tips.len(),
+            },
+        );
+        if outcome != "block" {
+            self.fail(root, (case, session, judge, log), code, &stderr);
+        }
+        decision
+    }
+
+    /// The round's line, then the dump of everything a stop that did not block stood among,
+    /// then the failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one dump: the round's line, Git's listing now, the same stop again, and every file"
+    )]
+    fn fail(
+        &mut self,
+        root: &Path,
+        (case, session, judge, log): (&str, &str, &Path, &Path),
+        code: i32,
+        stderr: &str,
+    ) -> ! {
+        self.mark(&format!("failed at {case}"));
+        ki398_say(&self.line());
+        // K4 and K13: whether Git, now, lists the case's commit as the session's (named by a
+        // branch, a tag, the stash or the reflog of HEAD, and beyond the tips the session's
+        // start recorded), and what the same stop says when it is run once more
+        let id = self
+            .commits
+            .get(case)
+            .map(|commit| commit.id.clone())
+            .unwrap_or_default();
+        let named = ki398_git(
+            root,
+            &[
+                "for-each-ref",
+                "--contains",
+                &id,
+                "refs/heads",
+                "refs/tags",
+                "refs/stash",
+            ],
+        );
+        let reflog = ki398_git(root, &["rev-list", "--walk-reflogs", "HEAD"]);
+        let mut beyond = vec!["rev-list", id.as_str(), "--not"];
+        let tips = self.tips.get(case).cloned().unwrap_or_default();
+        beyond.extend(tips.iter().map(String::as_str));
+        let beyond = ki398_git(root, &beyond);
+        let at = self.now();
+        let (again_code, again_out, again_err) = hook(
+            "stop",
+            &["--judge", judge.to_str().unwrap()],
+            &input("Stop", root, session, false),
+        );
+        let again_took = self.now() - at;
+        let again = format!(
+            "K4 by Git now: named by a ref: {}; in HEAD's reflog: {}; beyond its session's tips: {} | K13 the same stop again: exit {again_code}, took {again_took:.3}s, {}",
+            if named.trim().is_empty() { "no" } else { "yes" },
+            if reflog.lines().any(|line| line == id) {
+                "yes"
+            } else {
+                "no"
+            },
+            if beyond.lines().any(|line| line == id) {
+                "yes"
+            } else {
+                "no"
+            },
+            if again_out.contains("\"decision\":\"block\"") {
+                "block"
+            } else if again_out.is_empty() && again_err.is_empty() {
+                "silent"
+            } else {
+                "other"
+            }
+        );
+        ki398_say(&format!(
+            "KI398-MEASURE round {} {case} at the silent stop: {again}\n",
+            self.round
+        ));
+        self.hooks.push(format!(
+            "AGAIN: the stop of {session} once more at +{at:.3}: exit {again_code}\nSTDOUT: {again_out}\nSTDERR: {again_err}\nGIT for-each-ref --contains {id}:\n{named}GIT rev-list {id} --not <tips>:\n{beyond}"
+        ));
+        let mut parts = vec![
+            format!(
+                "SILENT-STOP case {case} (round {}): exit {code}; {}",
+                self.round,
+                ki398_load()
+            ),
+            format!("TIMELINE: {}", self.marks.join(", ")),
+        ];
+        parts.extend(self.hooks.iter().cloned());
+        parts.push(format!(
+            "JUDGE LOG:\n{}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        ));
+        let mut states: Vec<PathBuf> = std::fs::read_dir(sessions())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        states.sort();
+        for path in states {
+            // the hooks' key is never printed
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("key"))
+            {
+                parts.push(format!("STATE {}: (the key; not printed)", path.display()));
+                continue;
+            }
+            let text = std::fs::read(&path).map_or_else(
+                |error| format!("({error})"),
+                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+            );
+            let text: String = text.chars().take(6000).collect();
+            parts.push(format!("STATE {}:\n{text}", path.display()));
+        }
+        parts.push(format!(
+            "LEDGER:\n{}",
+            std::fs::read_to_string(root.join(".git/deep-diff-forge/ledger.jsonl"))
+                .unwrap_or_default()
+        ));
+        for args in [
+            &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+            &[
+                "reflog",
+                "show",
+                "--all",
+                "--date=raw",
+                "--format=%gd %H %gs",
+            ][..],
+            &["log", "--all", "--format=%H %ct %at %P %s"][..],
+            &["status", "--porcelain=v1"][..],
+            &["count-objects", "-v"][..],
+        ] {
+            parts.push(format!(
+                "GIT {}:\n{}",
+                args.join(" "),
+                ki398_git(root, args)
+            ));
+        }
+        let dump: String = parts
+            .join("\n")
+            .lines()
+            .map(|line| format!("KI398-DUMP r{} {line}\n", self.round))
+            .collect::<Vec<String>>()
+            .concat();
+        ki398_say(&dump);
+        let shown = if code == 0 && stderr.is_empty() {
+            "SILENT-STOP"
+        } else {
+            "OTHER-STOP"
+        };
+        panic!(
+            "{shown} case {case} (round {}): see the KI398-DUMP r{} lines",
+            self.round, self.round
+        );
+    }
+
+    /// The round's `KI398-MEASURE` line.
+    fn line(&self) -> String {
+        let none = Ki398Commit::default();
+        let (b, e) = (
+            self.commits.get("2b").unwrap_or(&none),
+            self.commits.get("11b").unwrap_or(&none),
+        );
+        let stop = |case: &str| {
+            self.stops
+                .get(case)
+                .map_or("not reached", |stop| stop.outcome.as_str())
+                .to_owned()
+        };
+        let reached = !e.id.is_empty();
+        let gap = if reached { e.wall - b.wall } else { f64::NAN };
+        let same = if reached && b.id == e.id { "yes" } else { "no" };
+        let mut text = format!(
+            "KI398-MEASURE round {}: 2b commit {} at {:.0}; 11b commit {} at {:.0}; gap {gap:.2} s by the clock; same object: {same}; stops: 2b {}, 11b {}, 2f {}",
+            self.round,
+            b.id,
+            b.committed,
+            e.id,
+            e.committed,
+            stop("2b"),
+            stop("11b"),
+            stop("2f"),
+        );
+        let more = self.fields(b, e);
+        text.push_str(" | ");
+        text.push_str(&more.join(" | "));
+        text.push('\n');
+        text
+    }
+
+    /// The candidates' fields of the round's line (the hand-back's table names each by its K).
+    fn fields(&self, b: &Ki398Commit, e: &Ki398Commit) -> Vec<String> {
+        let mut more = Vec::new();
+        more.push(format!(
+            "K9 ended +s: {} round {:.2}",
+            ["2b", "11b", "2f"]
+                .iter()
+                .map(|case| {
+                    self.stops.get(*case).map_or_else(
+                        || format!("{case} -"),
+                        |stop| format!("{case} {:.2}", stop.ended),
+                    )
+                })
+                .collect::<Vec<String>>()
+                .join(" "),
+            self.began.elapsed().as_secs_f64()
+        ));
+        more.push(format!(
+            "K7 took start/stop s: {}",
+            ["2b", "11b", "2f"]
+                .iter()
+                .map(|case| {
+                    format!(
+                        "{case} {:.2}/{}",
+                        self.took_start.get(*case).copied().unwrap_or(f64::NAN),
+                        self.stops
+                            .get(*case)
+                            .map_or_else(|| "-".to_owned(), |stop| format!("{:.2}", stop.took))
+                    )
+                })
+                .collect::<Vec<String>>()
+                .join(" ")
+        ));
+        for (name, pick) in [
+            ("K1/K5 in own tips at start", 0_u8),
+            ("K1 ledger named it before", 1),
+            ("K6 judge runs", 2),
+            ("K11 ledger stop records added", 3),
+            ("K3 tips count", 4),
+        ] {
+            let cells: Vec<String> = ["2b", "11b", "2f"]
+                .iter()
+                .map(|case| {
+                    let cell = self.stops.get(*case).map_or_else(
+                        || "-".to_owned(),
+                        |stop| match pick {
+                            0 => (if stop.in_tips { "yes" } else { "no" }).to_owned(),
+                            1 => (if stop.ledger_before { "yes" } else { "no" }).to_owned(),
+                            2 => stop.asked.to_string(),
+                            3 => format!("[{}]", stop.appended.join(" ")),
+                            _ => stop.tips_count.to_string(),
+                        },
+                    );
+                    format!("{case} {cell}")
+                })
+                .collect();
+            more.push(format!("{name}: {}", cells.join(" ")));
+        }
+        more.push(format!(
+            "K2 wall-mono drift {:+.3}..{:+.3} s; ct-wall 2b {:+.2} 11b {:+.2}; mono gap {:.2}; 2b at {:.3} into its second",
+            self.drift.0,
+            self.drift.1,
+            b.committed - b.wall,
+            e.committed - e.wall,
+            e.mono - b.mono,
+            b.wall.fract()
+        ));
+        more.push(format!(
+            "{}; force {}",
+            self.load,
+            match (self.force, self.into_second) {
+                (true, Some(into)) => format!("on (2b's commit {into:.3} s into its second)"),
+                (true, None) => "on".to_owned(),
+                (false, _) => "off".to_owned(),
+            }
+        ));
+        more
+    }
+
+    /// The round's line, said, and what the summary takes.
+    fn finish(self) -> Ki398Round {
+        ki398_say(&self.line());
+        let none = Ki398Commit::default();
+        let (b, e) = (
+            self.commits.get("2b").unwrap_or(&none),
+            self.commits.get("11b").unwrap_or(&none),
+        );
+        Ki398Round {
+            gap: e.wall - b.wall,
+            same: b.id == e.id,
+            ended_2b: self.stops.get("2b").map_or(f64::NAN, |stop| stop.ended),
+            took: self.began.elapsed().as_secs_f64(),
+        }
+    }
+}
+
+/// The rounds of a run, for the last line.
+#[derive(Default)]
+struct Ki398Summary {
+    gaps: Vec<f64>,
+    ends: Vec<f64>,
+    tooks: Vec<f64>,
+    same: usize,
+}
+
+impl Ki398Summary {
+    fn add(&mut self, round: &Ki398Round) {
+        self.gaps.push(round.gap);
+        self.ends.push(round.ended_2b);
+        self.tooks.push(round.took);
+        self.same += usize::from(round.same);
+    }
+
+    /// `KI398-MEASURE summary: …` with the least, the middle and the most of each figure.
+    fn text(&mut self, rounds: usize, force: bool) -> String {
+        let spread = |values: &mut Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            match (values.first(), values.get(values.len() / 2), values.last()) {
+                (Some(least), Some(middle), Some(most)) => {
+                    format!("{least:.2}/{middle:.2}/{most:.2}")
+                }
+                _ => "-".to_owned(),
+            }
+        };
+        let total: f64 = self.tooks.iter().sum();
+        format!(
+            "KI398-MEASURE summary: {rounds} rounds, 0 silent (a silent stop fails its round); same object {} of {rounds}; gap s least/middle/most {}; stop 2b ended at +s {}; round s {}; member {total:.1} s; {}; force {}\n",
+            self.same,
+            spread(&mut self.gaps),
+            spread(&mut self.ends),
+            spread(&mut self.tooks),
+            ki398_load(),
+            if force { "on" } else { "off" }
+        )
+    }
 }
 
 /// HR2-H-1, the two cases that need intent: the work is committed and then taken out of the
