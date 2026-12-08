@@ -119,7 +119,7 @@ for way in damaged older newer lists_damaged lock_busy no_directory; do
   case "$way" in
     damaged) printf 'not a state\n' >"$state" ;;
     older | newer)
-      [ "$way" = older ] && n=9 || n=14
+      [ "$way" = older ] && n=9 || n=15
       "$py" -P -E -c 'import json, sys
 p, n = sys.argv[1], sys.argv[2]
 d = json.load(open(p)); d["schema"] = "deep-diff-forge.hook-state.v" + n
@@ -131,7 +131,14 @@ open(p, "w").write(json.dumps(d))' "$state" "$n" ;;
       sleep 1 ;;
     no_directory) NOHOME=1 ;;
   esac
-  stop s1 false && expect block "deep-diff-forge: this session's state could not be used (state.$way): the working tree was judged without it; "
+  if [ "$way" = no_directory ]; then
+    # (lane C2.4 of 0.11.2: with no state directory at all the hooks' scratch repository has no
+    # place either, so the stop judges nothing and says so, class place.scratch; 0.11.1 judged
+    # the tree without the state here)
+    stop s1 false && expect allow "deep-diff-forge: UNJUDGED. The stop hook did not run: there is no state directory"
+  else
+    stop s1 false && expect block "deep-diff-forge: this session's state could not be used (state.$way): the working tree was judged without it; "
+  fi
   r=$?
   NOHOME=
   [ -n "$holder" ] && kill "$holder" 2>/dev/null

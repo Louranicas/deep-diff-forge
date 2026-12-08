@@ -12,7 +12,7 @@
 > **Status `v0.11.0`.** Shipped: **15 workspace crates** (**14 published** plus the dev-only,
 > unpublished `deep-diff-forge-testkit`), 42-shape Git header conformance and `judge_patch`,
 > dual-reader 27-signal risk ranking (`rank.v0` with `tool.scorer_sha256`) and `diagnostics.v0`,
-> agent hooks (`hook-state.v13`, RFC 2104 HMAC-SHA-256 keyed history, `.git/deep-diff-forge/`
+> agent hooks (`hook-state.v14`, RFC 2104 HMAC-SHA-256 keyed history, `.git/deep-diff-forge/`
 > ledger, `forge-warden` verdict v2/v3 loop), daemon Engine Protocol 3 (17 JSON-RPC methods),
 > dual-era stdio MCP (9 read-only tools), Rust and Python SDKs, local learning receipts,
 > interactive TUI cockpit, adversarial review council (with append-only `decisions.jsonl`
@@ -127,7 +127,7 @@ Key structural invariants enforced by `docs/crate-edges.txt`:
 
 | Crate | Published | Role at `v0.11.0` (verified from crate `src/`) |
 | --- | --- | --- |
-| `core` | Yes | Pure vocabulary (`ReviewFile`, hunks, anchors), `InputSeal` with zero-dep FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA-256 (`seal.rs`, compiled with `opt-level = 3` in dev), exit-code and exit-7 reason-class registry (`exit.rs`), terminal/JSON safety (`util.rs`), deploy/release/process/snapshot types. |
+| `core` | Yes | Vocabulary (`ReviewFile`, hunks, anchors), `InputSeal` with zero-dep FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA-256 (`seal.rs`, compiled with `opt-level = 3` in dev), exit-code and exit-7 reason-class registry (`exit.rs`), terminal/JSON safety (`util.rs`), deploy/release/snapshot types, and its one I/O: the bounded child-process door `process::run_bounded` (deadline, output cap, process-group kill), which the hooks, the council's storage and `tuicr` calls use. |
 | `patch` | Yes | 42-shape strict Git header conformance parser (`parser.rs`, `CONFORMANCE.md`), `SealedReview`, `InputGuards`, Git acquisition via `--raw -z` with stray-byte binary source re-read (`diff_suppressed`, `git_acquire.rs`, `git_raw.rs`), `<old> <new>` file-pair diff (`diff_files`), scratch-dir `judge_patch` (`judge_patch.rs`), apply-able renderer, `review.v0` JSON. |
 | `projection` | Yes | Renderer-neutral inline and side-by-side rows and text, `\` note rows for lossy/invisible differences (`notes.rs`), terminal grapheme cell-width calculation (`width.rs`). |
 | `pipeline` | Yes | `IngestStage` and `RenderStage` (`--jsonl` event stream), and the shared source-pair review service behind `analyze` (`review.rs`). |
@@ -136,7 +136,7 @@ Key structural invariants enforced by `docs/crate-edges.txt`:
 | `agent` | Yes | Annotation provenance, grounding classification, body sanitization (`MAX_BODY_LEN = 4096`), anchor validation, `findings.rs` (`finding.v0` to `findings.v0`, `claim_verified: false`), in-memory `AnnotationStore`. |
 | `cluster` | Yes | Bounded `std::thread::scope` parallel `patch` and `risk` lanes over contiguous shards, deterministic `ranked-review-order` join, and structured `ClusterReceipt`. |
 | `learning` | Yes | Local-only receipt store under `$XDG_STATE_HOME/deep-diff-forge/learning/receipts/strategy.jsonl` (`0700`/`0600`, FNV-1a `RedactedId`), `TrustPolicy` scoring (`learn record|status`), plus library-implemented learners (`PlannerLearner`, `RankingWeights`, `AnnotationTrust`, `PromotionPolicy`). |
-| `daemon` | Yes | Unix-socket JSON-RPC 2.0 server and shared `dispatch` (`PROTOCOL_VERSION = 3`, 17 methods, `MAX_CONNECTIONS = 8` data + `CONTROL_CONNECTIONS = 2` reserved control slots, `160 MiB` shared read budget, `128 MiB` FIFO in-flight admission cap, 64 LRU sessions / `128 MiB` retained cap, `cache_entries: 0`, byte-exact paging `pages.rs` and views `views.rs`, JSON/Prometheus metrics, peer UID security). Refuses non-Unix builds. |
+| `daemon` | Yes | Unix-socket JSON-RPC 2.0 server and shared `dispatch` (`PROTOCOL_VERSION = 3`, 17 methods, `MAX_CONNECTIONS = 8` data + `CONTROL_CONNECTIONS = 2` reserved control slots, `160 MiB` shared read budget, `128 MiB` FIFO in-flight admission cap, 64 LRU sessions / `128 MiB` accounted, `cache_entries: 0`, byte-exact paging `pages.rs` and views `views.rs`, JSON/Prometheus metrics, peer UID security). Refuses non-Unix builds. |
 | `review` | Yes | Adversarial review council: sealed snapshots, 6 reviewer slots across 2 rounds (`independent`, `challenge`), 8 rootless Podman evidence gates, `mutation_scope.rs`, `tuicr.rs` interop, append-only hash-chained `decisions.jsonl` with checkpoint fault recovery (`journal.rs`, council exit 3 `recorded_incomplete`). |
 | `tui` | Yes | Interactive review cockpit (`ratatui`/`crossterm`): ranked tree, inline/side-by-side diff pane, fold/notes/theme toggles, command palette, mouse + keyboard, verified `--findings`, headless `TestBackend` (`--probe`). |
 | `sdk` | Yes | Stable Rust facade: `review`, `rank`, `diagnostics`, `exit`, and Unix-only daemon `Client` (including `Client::diagnostics` page reassembly with `ProtocolTooOld`, `UnknownMembers`, and `Document` checks). |
@@ -276,7 +276,7 @@ flowchart LR
      wait) and always exits 0 to the client (never exit 2) so infrastructure errors report visibly
      rather than silently blocking.
    - Per-session state lives under `$XDG_STATE_HOME/deep-diff-forge/hooks/` with schema
-     `deep-diff-forge.hook-state.v13` and a strict version/migration policy. Every remembered text
+     `deep-diff-forge.hook-state.v14` and a strict version/migration policy. Every remembered text
      digest (finding, failing line, noticed cause) is an RFC 2104 HMAC-SHA-256 keyed digest
      (`core::hmac_sha256_hex`) derived from a 32-byte user key file.
    - Post-tool advice sources findings from `diagnostics.v0` and tracks guard-file edits. Stop
@@ -302,8 +302,11 @@ flowchart LR
      caps concurrency at `MAX_CONNECTIONS = 8` data slots plus `CONTROL_CONNECTIONS = 2` reserved
      control slots (for `daemon.health`, `daemon.status`, `daemon.metrics`, and `daemon.shutdown`),
      bounds buffering with `MAX_READ_BYTES = 160 MiB` and `MAX_IN_FLIGHT_BYTES = 128 MiB` FIFO
-     admission (`30 s` wait), retains at most `64` LRU sessions / `128 MiB` heap
-     (`cache_entries: 0`, decision D-03), and exposes JSON and Prometheus metrics
+     admission (`30 s` wait), retains at most 64 LRU sessions and limits accounted session data
+     to 128 MiB (the parsed patch payload, binary bodies included since 0.11.2), parses a request
+     line only within its parse estimate (8 times its length plus 16 MiB, at most 256 MiB), and
+     serves connections beyond every slot from one overflow thread. It keeps no cache
+     (`cache_entries: 0`, decision D-03) and exposes JSON and Prometheus metrics
      (`exposition.rs`).
    - `deep-diff-forge rpc` calls the same in-process `handler::dispatch`. The dual-era stdio MCP
      server (`deep-diff-forge mcp`, `2026-07-28` stateless modern + legacy
@@ -348,8 +351,7 @@ with exit 2 (see `deep-diff-forge --help`, "WITHDRAWN").
 Deep-Diff-Forge targets Linux and macOS. Windows is not a goal: the daemon uses Unix-domain
 sockets and refuses to compile elsewhere (`deep-diff-forge-daemon/src/lib.rs`, `compile_error!`),
 and the CLI and TUI depend on it unconditionally. The crates are not split to make a Windows build
-possible; library crates that happen to build on Windows (`core`, `patch`, `graph`, `learning`,
-non-client `sdk`) are not tested or released there.
+possible.
 
 ## Source headers (decision E-05, 2026-10-27)
 

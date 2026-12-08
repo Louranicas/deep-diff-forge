@@ -15,7 +15,8 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   tools**, `deep-diff-forge rpc` (protocol 3), `findings verify`, `eval`,
   `bench`, and the complete Claude Code agent integration
   (`agent setup --hooks`, `agent doctor --gate`, `agent check`,
-  `agent verify-branch`, `agent hook`, hook state `deep-diff-forge.hook-state.v13`
+  `agent verify-branch`, `agent hook`, from 0.11.1 `agent policy-accept`, hook state
+  `deep-diff-forge.hook-state.v14`
   and the project outcome ledger under `.git/deep-diff-forge/ledger.jsonl`).
 - **Withdrawn** (exit `2` with replacement): `chain`, `cluster`, `loom`.
 - **Not built:** commands listed under [Not built](#not-built-planned-unless-marked-withdrawn).
@@ -70,7 +71,7 @@ git diff | deep-diff-forge --stdin-patch --rank --json --allow-empty
 # structured Git input (runs git itself; sees untracked files and C-quoted paths)
 deep-diff-forge --git-working-tree --include-untracked --json
 deep-diff-forge --git-staged --rank --fail-on security,integrity
-deep-diff-forge --git-range main..HEAD --repo ../other --diagnostics --json
+deep-diff-forge --git-range "$(git -C ../other merge-base main HEAD)..HEAD" --repo ../other --diagnostics --json
 deep-diff-forge --git-working-tree --acquisition-json
 
 # two regular files through hardened `git diff --no-index`, sealed (`--` if a path is a command name)
@@ -79,14 +80,14 @@ deep-diff-forge -- doctor notes.txt --rank
 
 # gates: input guards (exit 7) and signal/label gates (exit 7 after printing document)
 git diff | deep-diff-forge --stdin-patch --rank --json --require-files --require-hunks
-deep-diff-forge --git-range main..HEAD --diagnostics --json --fail-on security,integrity
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity
 deep-diff-forge findings verify --findings found.jsonl --require-findings --require-all < change.patch
 
 # Claude Code / coding-agent setup, parity checks, on-demand judging and branch verification
 deep-diff-forge agent setup --client claude --allow-repo "$PWD" --hooks
 deep-diff-forge agent setup --client codex --allow-repo "$PWD"
 deep-diff-forge agent doctor --gate --json
-deep-diff-forge agent check --require-pass --json
+deep-diff-forge agent check --session "$SESSION_ID" --require-pass --json
 deep-diff-forge agent check --session <SESSION_ID> --json
 deep-diff-forge agent verify-branch main..HEAD --json
 
@@ -166,14 +167,14 @@ deep-diff-forge agent doctor --gate    # verifies MCP/CLI/daemon parity + judge/
 | `PostToolUse` | `agent hook post-tool --client claude [--policy NAME]` | 5 s | **Advice only, never blocks.** Diffs the working tree since session base and surfaces new `diagnostics.v0` items with `audience == "agent"` in classes `security` and `integrity` (omitting `shape` and `floor_only` items), up to 20 items / ~5,600 bytes per turn, once per session. Also flags edits to guard files (policy file, `.gitattributes`, CI workflows, lint/Cargo configs, `.claude/settings*.json`; up to 8 per advice) before items. |
 | `Stop` | `agent hook stop --client claude …` | 60 s (45 s internal budget, 30 s per judge run) | Evaluates units in order: uncommitted tree, staged change (if distinct), linked worktree changes, session commits (oldest first), and unjudged project frontier commits via external `forge-warden` (`forge-warden.verdict.v2` / `.v3`). Prints nothing only when every unit passes. **Only a `fail` blocks the stop** (and each failing line blocks once; repeats report `FAIL STANDS`). Missing judge/policy/ranker reports `UNJUDGED`, never a pass. |
 
-### Session State (`deep-diff-forge.hook-state.v13`)
+### Session State (`deep-diff-forge.hook-state.v14`)
 
 - **Location:** `$XDG_STATE_HOME/deep-diff-forge/hooks/` (else
   `~/.local/state/deep-diff-forge/hooks/`), mode `0700`.
-- **Schema & migrations (`hook_run.rs`):** writes `deep-diff-forge.hook-state.v13`
-  (`STATE_OWN = 13`) and automatically migrates states from `STATE_FLOOR = 10`
-  (0.9.0/0.10.0) through `v11` → `v12` → `v13`. Older schemas (`< 10`) or newer
-  schemas (`> 13`) fail closed into stateless fallback judging (`state.older` /
+- **Schema & migrations (`hook_run.rs`):** writes `deep-diff-forge.hook-state.v14`
+  (`STATE_OWN = 14`) and automatically migrates states from `STATE_FLOOR = 10`
+  (0.9.0/0.10.0) through `v11` → `v12` → `v13` → `v14`. Older schemas (`< 10`) or newer
+  schemas (`> 14`) fail closed into stateless fallback judging (`state.older` /
   `state.newer`) so a stop still judges the working tree.
 - **Keyed history:** since `v12`, digests stored in hook state (`reported`,
   `noticed`, `blocked`, plus `guards` added in `v13`) are keyed with HMAC-SHA-256
@@ -224,7 +225,7 @@ patch text (`without_input_in_errors()`):
 | `review_patch` | Full `review.v0` up to 256 KiB (else `review-summary.v0`), optionally filtered by `paths` or `detail: "summary"`. |
 | `rank_patch` | Sealed `rank.v0` (canonical bytes escaped in text copy, value in `structuredContent`) up to 256 KiB, else `rank-summary.v0`. |
 | `verify_findings` | Ground-truth anchor/line/freshness verification of `finding.v0` items -> `findings.v0` (`claim_verified: false`). |
-| `explain_exit_code` | Explain one CLI exit code (`engine` or `council`); code `7` includes all 11 exit-7 refusal classes. |
+| `explain_exit_code` | Explain one CLI exit code (`engine` or `council`); code `7` includes all 12 exit-7 refusal classes. |
 | `exit_code_registry` | Full exit-code and exit-7 refusal registry. |
 
 `deep-diff-forge agent doctor` checks live in-process parity across CLI, daemon
@@ -243,7 +244,7 @@ From `crates/deep-diff-forge-core/src/exit.rs` (`schema exit-codes`,
 | `3` | `io` | I/O or encoding failure: reading input (stdin, a file, Git, learning store), non-UTF-8 input, or writing output. | `check_environment` |
 | `4` | `invalid_input` | Parse/validation error, `--stdin-patch` input with no patch (`no_patch_in_input`, unless `--allow-empty`), over 64 MiB budget, invalid receipt, non-regular file path, or refused Git acquisition / file pair. | `change_input` |
 | `6` | `daemon_or_terminal` | Daemon / interactive-terminal failure (`review` without TTY, `daemon status` with no daemon, `deploy doctor` failure). | `check_environment` |
-| `7` | `input_contract_refused` | Contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the 11 registered classes (`require_files`, `require_hunks`, `require_findings`, `require_all`, `eval_failed`, `chain_not_ready`, `fail_on_label`, `fail_on_truncated`, `require_pass_no_unit`, `require_pass_not_pass`, `branch_unverified`). Input refusals leave `stdout` empty; verdict refusals print their document first and preserve exit `7` even if stdout closes. | `change_input` (refined per class) |
+| `7` | `input_contract_refused` | Contract or gate refusal; `stderr` prints `refused: <text> (<tag>)` naming one of the 12 registered classes (`require_files`, `require_hunks`, `require_findings`, `require_all`, `eval_failed`, `chain_not_ready`, `fail_on_label`, `fail_on_truncated`, `fail_on_unread`, `require_pass_no_unit`, `require_pass_not_pass`, `branch_unverified`). Input refusals leave `stdout` empty; verdict refusals print their document first and preserve exit `7` even if stdout closes. | `change_input` (refined per class) |
 | `101` | `panic` | Internal error (a panic). | `report_bug` |
 
 `council` subcommands use their own family (`0` completed, `3` recorded
@@ -297,7 +298,7 @@ Guarantees that hold in `v0.11.0`:
   and zero patch-text echo on parse errors.
 - `findings verify` / `verify_findings` verifies anchors/lines/freshness and
   marks accepted findings `source: "agent"` (`claim_verified: false`).
-- `agent hook` keeps session state in `hook-state.v13` and appends outcomes to
+- `agent hook` keeps session state in `hook-state.v14` and appends outcomes to
   `.git/deep-diff-forge/ledger.jsonl`.
 
 ## Bash Integration Patterns
@@ -328,7 +329,7 @@ CARGO_TARGET_DIR=target cargo test --workspace --locked
 deep-diff-forge --self-test
 deep-diff-forge doctor
 deep-diff-forge agent doctor --json
-deep-diff-forge --git-range "origin/main..HEAD" --diagnostics --json \
+deep-diff-forge --git-range "$(git merge-base origin/main HEAD)..HEAD" --diagnostics --json \
   --require-files --require-hunks --fail-on security,integrity > review-diagnostics.json
 ```
 
@@ -346,8 +347,8 @@ deep-diff-forge --git-working-tree --include-untracked --diagnostics --json > "$
 - Never require shell aliases for correctness.
 - Never write outside explicit XDG state/runtime paths or the repository's
   `<git-common-dir>/deep-diff-forge/` ledger directory.
-- Never mutate Git state (`--git-*` runs `git` with a fixed argv and never
-  touches the index).
+- Never stage content or update refs (`--git-*` runs `git` with a fixed argv; Git
+  can refresh cached stat data in the index for a working-tree read).
 - Never start the daemon implicitly from read-only commands.
 - Never emit secrets in diagnostics or ledger records.
 - Bound memory: input caps at 64 MiB (exit `4` above).

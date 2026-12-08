@@ -46,9 +46,14 @@
 //! (`core.autocrlf`, `core.fileMode=false`, a filter), this tree is the working tree's bytes
 //! and modes, not that commit's.
 
-use crate::git_acquire::{Runner, deadline_after, path_from_bytes, repository_filters_off};
+use crate::git_acquire::{
+    INDEX_KEPT_MOST, INDEX_RECORD_MOST, KeepRaw, KeepRecords, ListingStop, Runner, deadline_after,
+    index_record, neutral_filters, path_from_bytes, path_git_writes, repository_filters_off,
+    unprotected_filter_names,
+};
 use crate::{GitAcquireError, GitAcquireOptions};
 use std::ffi::{OsStr, OsString};
+use std::io::{BufRead as _, Read as _, Seek as _, Write as _};
 use std::path::Path;
 
 /// A working tree as one patch against a base commit, in the form a judge reads.
@@ -121,8 +126,216 @@ impl From<GitAcquireError> for JudgePatchError {
     }
 }
 
-/// The most bytes of `git ls-files -t` that are read to look for skip-worktree marks.
+/// The most bytes of a Git listing that is read whole: `staged_patch`'s list of intent-to-add
+/// paths, which is itself what is kept. The index listings were read whole under it too, and an
+/// index over it made a stop UNJUDGED ("Git output exceeds the 67108864-byte budget", register
+/// KI-344); since lane LIST of 0.11.3 they are read as streams ([`Runner::listing_within`]),
+/// with a bound on what is kept of each.
 const INDEX_LISTING_CAP: usize = 64 * 1024 * 1024;
+
+/// The most bytes a hook writes of one listing into its scratch directory ([`Spill`]): 1 GiB.
+/// A listing the hook passes on whole (the index's paths, the index's entries, the untracked
+/// paths) is written there instead of held in memory (lane LIST, KI-344). 1 GiB is about fifteen
+/// times the 65 MB listing of the 70,000-file repository of long paths measured for KI-344, a
+/// million paths of a thousand bytes; it is what a stop may take of the disk of the user's state
+/// directory for one listing, for as long as the stop runs ([`Spill`]: unlinked right after it
+/// is made). Over it, the stop says that the repository is too large for the hooks' Git reading.
+const SPILL_MOST: u64 = 1 << 30;
+
+/// The words for the listing `listing` that stopped for `why`, as an error of the Git reading.
+/// `kept` says what passed the bound a reader keeps ([`ListingStop::Kept`]).
+fn listing_stopped(
+    command: &'static str,
+    listing: &str,
+    why: ListingStop,
+    kept: &str,
+    options: &GitAcquireOptions,
+) -> GitAcquireError {
+    match why {
+        // (the look at what Git listed did not finish in the time: said as Git's own timeout,
+        // as before)
+        ListingStop::Unfinished => GitAcquireError::TimedOut {
+            command,
+            limit_ms: options.time_limit.as_millis(),
+        },
+        ListingStop::Long => refused(format!(
+            "{listing} listed a record longer than 64 MiB, more than a hook reads of one record"
+        )),
+        ListingStop::Kept => refused(format!(
+            "the repository is too large for the hooks' Git reading: {kept}"
+        )),
+        ListingStop::Order => refused(format!(
+            "{listing} listed its records out of the order Git writes them in"
+        )),
+        ListingStop::Spill => refused(format!(
+            "what {listing} lists could not be written whole to, or read back from, the hooks' scratch directory"
+        )),
+        ListingStop::Form | ListingStop::Mode | ListingStop::Unlooked | ListingStop::TooLong => {
+            refused(format!(
+                "{listing} listed a record that is not in the form Git writes"
+            ))
+        }
+    }
+}
+
+/// A file of the hook's scratch directory that holds what a listing passes on, one NUL-ended
+/// record after another (lane LIST, KI-344): created exclusively with permissions no broader than
+/// 0600, then unlinked immediately after open; normal exits and kills after that unlink free it
+/// when the last descriptor closes. A kill before unlink can leave the owner-private name for
+/// stale-scratch cleanup; a same-user process is outside this boundary. (`O_CREAT | O_EXCL`: a
+/// link at its name is not followed and nothing there is reused.) What is written is read back
+/// only through the descriptor it was written with. At most `most` bytes ([`SPILL_MOST`]); a record past them stops the listing
+/// ([`ListingStop::Kept`]), and a write that fails or is short stops it too
+/// ([`ListingStop::Spill`]): a listing is never passed on cut.
+struct Spill {
+    out: std::io::BufWriter<std::fs::File>,
+    written: u64,
+    most: u64,
+}
+
+impl Spill {
+    /// A new spill named `name` in the directory `scratch`, at most [`SPILL_MOST`] bytes.
+    fn new(scratch: &Path, name: &str) -> Result<Self, GitAcquireError> {
+        Self::within(scratch, name, SPILL_MOST)
+    }
+
+    /// [`Self::new`] with the bound `most`.
+    fn within(scratch: &Path, name: &str, most: u64) -> Result<Self, GitAcquireError> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let at = scratch.join(name);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&at)
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+        std::fs::remove_file(&at)
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+        Ok(Self::of(file, most))
+    }
+
+    /// A spill writing to `file` (a test gives one that cannot be written).
+    fn of(file: std::fs::File, most: u64) -> Self {
+        Self {
+            out: std::io::BufWriter::with_capacity(64 * 1024, file),
+            written: 0,
+            most,
+        }
+    }
+
+    /// One record, and its NUL.
+    fn push(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        let more = u64::try_from(record.len())
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .ok_or(ListingStop::Kept)?;
+        if self.written.saturating_add(more) > self.most {
+            return Err(ListingStop::Kept);
+        }
+        self.out
+            .write_all(record)
+            .and_then(|()| self.out.write_all(&[0]))
+            .map_err(|_| ListingStop::Spill)?;
+        self.written += more;
+        Ok(())
+    }
+
+    /// The spill written whole: every record is in the file, or this is
+    /// [`ListingStop::Spill`].
+    fn done(self) -> Result<Spilled, ListingStop> {
+        let file = self.out.into_inner().map_err(|_| ListingStop::Spill)?;
+        Ok(Spilled {
+            file,
+            written: self.written,
+        })
+    }
+}
+
+/// A [`Spill`] written whole, read back through the descriptor it was written with.
+struct Spilled {
+    file: std::fs::File,
+    written: u64,
+}
+
+impl Spilled {
+    /// Its records from the first, through a duplicate of the descriptor (one reader at a time:
+    /// the duplicate shares the file's offset).
+    fn records(&self) -> std::io::Result<SpillRecords> {
+        let mut file = self.file.try_clone()?;
+        file.rewind()?;
+        Ok(SpillRecords {
+            from: std::io::BufReader::with_capacity(64 * 1024, file),
+            left: self.written,
+            record: Vec::new(),
+        })
+    }
+
+    /// The file, for Git to read as its standard input ([`Runner::run_from`] reads it from its
+    /// start).
+    fn file(&self) -> std::io::Result<std::fs::File> {
+        self.file.try_clone()
+    }
+}
+
+/// The records of a [`Spilled`], one at a time.
+struct SpillRecords {
+    from: std::io::BufReader<std::fs::File>,
+    /// The bytes written and not yet read back: the read ends exactly there.
+    left: u64,
+    record: Vec<u8>,
+}
+
+impl SpillRecords {
+    /// The next record without its NUL, or `None` at the end of what was written. A record cut
+    /// short, or a file that ends before what was written, is an error.
+    fn next_record(&mut self) -> std::io::Result<Option<&[u8]>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.record.clear();
+        let read = (&mut self.from)
+            .take(self.left)
+            .read_until(0, &mut self.record)?;
+        if read == 0 || self.record.last() != Some(&0) {
+            return Err(std::io::Error::other(
+                "the scratch file ended inside a record",
+            ));
+        }
+        self.left -= read as u64;
+        self.record.pop();
+        Ok(Some(&self.record))
+    }
+}
+
+/// The records of spills, one after another, as owned paths, for [`unreadable_among`]; a spill
+/// that cannot be read back ends them and is remembered (`failed`).
+struct SpillPaths {
+    spills: std::vec::IntoIter<SpillRecords>,
+    now: Option<SpillRecords>,
+    failed: bool,
+}
+
+impl Iterator for SpillPaths {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if self.failed {
+                return None;
+            }
+            if self.now.is_none() {
+                self.now = Some(self.spills.next()?);
+            }
+            let now = self.now.as_mut()?;
+            match now.next_record() {
+                Ok(Some(record)) => return Some(record.to_vec()),
+                Ok(None) => self.now = None,
+                Err(_) => self.failed = true,
+            }
+        }
+    }
+}
 
 /// The diff options of forge-warden's patch maker (`scripts/make_patch.sh` of forge-warden's
 /// main at `fbd621e0`), in its order. The test `judge_patch` runs a recorded copy of that
@@ -200,6 +413,8 @@ fn pair(name: &str, value: impl Into<OsString>) -> (OsString, OsString) {
 struct Store {
     /// The repository's object directory.
     objects: std::path::PathBuf,
+    /// The repository's `info` directory, by name in its common directory.
+    info: std::path::PathBuf,
     /// The repository's `info/exclude`: paths it ignores without a `.gitignore` saying so.
     exclude: std::path::PathBuf,
     /// `sha1` or `sha256`.
@@ -208,9 +423,25 @@ struct Store {
 
 /// The [`Store`] of the repository `inside` runs in.
 fn store(inside: &Runner) -> Result<Store, GitAcquireError> {
+    // `info` by name in the common directory, and `exclude` in it by name: asked for either, Git
+    // answers with the path a link there resolves to, and the read then followed it (lane C2.4 of
+    // 0.11.2: a link at `info/exclude`, measured; ruling 1, the Claude reviewer's C-L2: a link at
+    // `info`, measured); [`empty_repository`] refuses a link at either name.
+    let common = path_answer(
+        inside,
+        "git rev-parse",
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--path-format=absolute"),
+            OsStr::new("--git-common-dir"),
+        ],
+        &[0],
+    )?;
+    let info = common.join("info");
     Ok(Store {
         objects: git_path(inside, "objects")?,
-        exclude: git_path(inside, "info/exclude")?,
+        exclude: info.join("exclude"),
+        info,
         object_format: line(inside.run(
             "git rev-parse",
             &[OsStr::new("rev-parse"), OsStr::new("--show-object-format")],
@@ -227,11 +458,15 @@ struct Source {
     /// The base commit, resolved.
     base: String,
     store: Store,
-    /// The paths the repository's own index lists, as Git wrote them.
-    indexed: Vec<Vec<u8>>,
+    /// The paths the repository's own index lists, as Git wrote them, in its order, in a spill of
+    /// the scratch directory ([`indexed_paths`]); `None` where only the skip-worktree marks were
+    /// asked for (`staged_patch`).
+    indexed: Option<Spilled>,
     /// The user's own ignore file (`core.excludesFile` in the user's configuration), when it is
     /// set to an absolute path.
     user_excludes: Option<std::path::PathBuf>,
+    /// The filters the checked-out submodules' own configuration defines ([`submodule_filters`]).
+    submodule_filters: Vec<Vec<u8>>,
 }
 
 /// Git's answer to `args`, a path on one line, without its newline.
@@ -263,34 +498,95 @@ fn git_path(inside: &Runner, name: &str) -> Result<std::path::PathBuf, GitAcquir
     )
 }
 
-/// The paths the index of the repository `inside` runs in lists, or
-/// [`JudgePatchError::SkipWorktree`] when it marks any of them skip-worktree.
-fn indexed_paths(inside: &Runner) -> Result<Vec<Vec<u8>>, JudgePatchError> {
+/// What [`indexed_paths`] keeps of `git ls-files -t -z --sparse`: whether a record is tagged
+/// skip-worktree; whether a record is not in the listing's form (a tag `H`, `M` or `S`, a space,
+/// a path Git writes: [`path_git_writes`]) or comes before the one ahead of it (the index's order,
+/// byte by byte); and the paths, in a spill. The listing is read to its end: a skip-worktree
+/// record anywhere answers before a record not in the listing's form, as when the listing was
+/// read whole and such a record was refused afterwards by the gitlinks' listing (lane LIST).
+struct Indexed {
+    skip_worktree: bool,
+    unformed: bool,
+    unordered: bool,
+    last: Vec<u8>,
+    spill: Option<Spill>,
+}
+
+impl KeepRaw for Indexed {
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        if self.skip_worktree {
+            return Ok(());
+        }
+        let (tag, path) = record.split_at_checked(2).unwrap_or((record, &[]));
+        if tag == b"S " {
+            self.skip_worktree = true;
+            return Ok(());
+        }
+        if !matches!(tag, b"H " | b"M ") || !path_git_writes(path) {
+            self.unformed = true;
+            return Ok(());
+        }
+        if path < self.last.as_slice() {
+            self.unordered = true;
+        }
+        self.last.clear();
+        self.last.extend_from_slice(path);
+        match &mut self.spill {
+            Some(spill) => spill.push(path),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether the index of the repository `inside` runs in marks any path skip-worktree
+/// ([`JudgePatchError::SkipWorktree`]); and, given a spill, the paths it lists, as Git wrote
+/// them, in its order, written to the spill (lane LIST of 0.11.3, KI-344: the listing was read
+/// whole under 64 MiB, and an index over it left a stop UNJUDGED). What is held is one record and
+/// the path before it; the spill is at most [`SPILL_MOST`].
+fn indexed_paths(
+    inside: &Runner,
+    spill: Option<Spill>,
+) -> Result<Option<Spilled>, JudgePatchError> {
     // `-t` tags each path; `S` is skip-worktree. `--sparse` keeps a sparse index as it is.
-    let listing = inside.run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("-t"),
-            OsStr::new("-z"),
-            OsStr::new("--sparse"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    if listing
-        .split(|byte| *byte == 0)
-        .any(|entry| entry.starts_with(b"S "))
-    {
+    let keep = Indexed {
+        skip_worktree: false,
+        unformed: false,
+        unordered: false,
+        last: Vec::new(),
+        spill,
+    };
+    let stopped = |why| {
+        listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            why,
+            "`git ls-files -t` lists more than 1 GiB of paths, the most a hook writes of a listing",
+            inside.options,
+        )
+    };
+    let keep = inside
+        .listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("-t"),
+                OsStr::new("-z"),
+                OsStr::new("--sparse"),
+            ],
+            keep,
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(stopped)?;
+    if keep.skip_worktree {
         return Err(JudgePatchError::SkipWorktree);
     }
-    // Each entry is a tag, a space and the path.
-    Ok(listing
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.get(2..))
-        .filter(|path| !path.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect())
+    if keep.unformed {
+        return Err(stopped(ListingStop::Form).into());
+    }
+    if keep.unordered {
+        return Err(stopped(ListingStop::Order).into());
+    }
+    Ok(keep.spill.map(Spill::done).transpose().map_err(stopped)?)
 }
 
 fn source(
@@ -298,6 +594,7 @@ fn source(
     base: &str,
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
+    spill_in: Option<&Path>,
 ) -> Result<Source, JudgePatchError> {
     let probe = Runner {
         options,
@@ -326,7 +623,10 @@ fn source(
         }
         Err(other) => return Err(other.into()),
     };
-    let indexed = indexed_paths(&inside)?;
+    let spill = spill_in
+        .map(|scratch| Spill::new(scratch, "indexed-listing"))
+        .transpose()?;
+    let indexed = indexed_paths(&inside, spill)?;
     // `--global` reads only the user's files; exit 1 says the key is not set.
     let user_excludes = match path_answer(
         &probe,
@@ -347,6 +647,7 @@ fn source(
         Err(other) => return Err(other.into()),
     };
     Ok(Source {
+        submodule_filters: submodule_filters(&root, options, deadline)?,
         root,
         base,
         store: store(&inside)?,
@@ -372,7 +673,6 @@ fn empty_repository(
     options: &GitAcquireOptions,
     deadline: std::time::Instant,
 ) -> Result<std::path::PathBuf, GitAcquireError> {
-    use std::io::Read as _;
     let repository = scratch.join("judge.git");
     let outside = Runner {
         options,
@@ -400,27 +700,31 @@ fn empty_repository(
     )
     .map_err(|e| refused(format!("cannot write the alternates file: {e}")))?;
     // What the repository ignores without a `.gitignore` saying so stays ignored. A missing
-    // file is no rule; one that cannot be read, or is over the cap, is refused rather than
-    // dropped, since dropping it would put files in the patch that a commit leaves out.
-    match std::fs::File::open(&from.exclude) {
-        Ok(file) => {
-            let mut rules = Vec::new();
-            file.take(EXCLUDE_CAP + 1)
-                .read_to_end(&mut rules)
-                .map_err(|e| refused(format!("cannot read the repository's info/exclude: {e}")))?;
-            if rules.len() as u64 > EXCLUDE_CAP {
-                return Err(refused("the repository's info/exclude is over 1 MiB"));
-            }
-            std::fs::create_dir_all(repository.join("info"))
-                .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
-                .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+    // file is no rule; one that cannot be read, is not a regular file, or is over the cap, is
+    // refused rather than dropped, since dropping it would put files in the patch that a commit
+    // leaves out. It is read through the door the hooks' other reads use
+    // (`deep_diff_forge_core::file::read_regular`: `lstat` first, no link followed at its name,
+    // no wait on a FIFO, the file opened the one looked at, at most the cap): a FIFO here held a
+    // stop past its time, since no deadline covers this read (lane C2.4 of 0.11.2; measured on
+    // 0.11.1: until a writer came, 70 s in the probe), and a link here was followed.
+    // A link at the `info` directory is refused as a link at `info/exclude` is: the hook does not
+    // follow it (ruling 1 of lane C2.4: an `exclude` outside the repository was applied).
+    if std::fs::symlink_metadata(&from.info).is_ok_and(|found| found.file_type().is_symlink()) {
+        return Err(refused(
+            "the repository's info directory is a symbolic link, which this hook does not follow",
+        ));
+    }
+    let rules = match deep_diff_forge_core::file::read_regular(&from.exclude, EXCLUDE_CAP) {
+        Ok(rules) => rules,
+        Err(deep_diff_forge_core::file::NotRead::OverCap(_)) => {
+            return Err(refused("the repository's info/exclude is over 1 MiB"));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(refused(format!(
-                "cannot read the repository's info/exclude: {error}"
-            )));
-        }
+        Err(why) => return Err(refused(format!("the repository's info/exclude {why}"))),
+    };
+    if let Some(rules) = rules {
+        std::fs::create_dir_all(repository.join("info"))
+            .and_then(|()| std::fs::write(repository.join("info/exclude"), rules))
+            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
     }
     Ok(repository)
 }
@@ -428,9 +732,13 @@ fn empty_repository(
 /// The environment of the commands that stage the working tree: the scratch repository as the
 /// Git directory, the reviewed repository's top level as the work tree, and no configuration.
 /// The system's and the user's files are off ([`ISOLATED`]), so no filter either defines
-/// exists; the user's attributes file is off; and the one value kept is the user's own ignore
-/// file, passed by hand.
-fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
+/// exists; the user's attributes file is off; the filters each checked-out submodule's own
+/// configuration defines are off as well, for the `git status` Git runs inside a submodule
+/// ([`submodule_filters`]); and the one value kept is the user's own ignore file, passed by hand.
+fn staging_env(
+    from: &Source,
+    repository: &Path,
+) -> Result<Vec<(OsString, OsString)>, GitAcquireError> {
     let mut config = vec![("core.attributesFile", OsString::from("/dev/null"))];
     if let Some(excludes) = &from.user_excludes {
         config.push(("core.excludesFile", excludes.clone().into_os_string()));
@@ -444,28 +752,142 @@ fn staging_env(from: &Source, repository: &Path) -> Vec<(OsString, OsString)> {
         env.push(pair(&format!("GIT_CONFIG_KEY_{at}"), *key));
         env.push(pair(&format!("GIT_CONFIG_VALUE_{at}"), value.clone()));
     }
-    env.push(pair("GIT_CONFIG_COUNT", config.len().to_string()));
+    // (numbered after them, with the `GIT_CONFIG_COUNT` of all)
+    env.extend(neutral_filters(&from.submodule_filters, config.len())?);
     env.extend([
         pair("GIT_DIR", repository.to_path_buf()),
         pair("GIT_WORK_TREE", from.root.clone()),
     ]);
-    env
+    Ok(env)
+}
+
+/// The filters the configuration of each checked-out submodule of the tree at `top`, at every
+/// depth, defines in a scope that is not protected, by name (lane C2 of 0.11.2, C2.3d). `git add
+/// --all` asks whether a submodule is dirty by running `git status` inside it under the
+/// submodule's own configuration (no option of `git add` and no configuration turns that off:
+/// it overrides `diff.ignoreSubmodules`), and that ran a submodule's clean filter (measured).
+/// The child Git is given the parent's command-scope configuration, so these names switched off
+/// in the staging's environment ([`staging_env`]) are off there too (measured: the canary ran
+/// once without and never with them, the staged tree the same). Which submodules there are is
+/// read from the index's gitlinks (mode 160000), never from `.gitmodules`, a file the
+/// repository's author controls: a repository added with `git add` and no `.gitmodules` line
+/// ran its filter here (review of C2 part one, C2-CL-H1, measured).
+fn submodule_filters(
+    top: &Path,
+    options: &GitAcquireOptions,
+    deadline: std::time::Instant,
+) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+    let mut look = SubmoduleLook {
+        options,
+        deadline,
+        left: SUBMODULES_CAP,
+    };
+    let mut names = Vec::new();
+    look.filters(top, 1, &mut names)?;
+    Ok(names)
+}
+
+/// The paths the repository's own index lists that the scratch index does not hold although the
+/// working tree has a file there (what `git add --all` left out because an ignore rule names it;
+/// a path the working tree does not have is not one of them), found by merging the two listings in the
+/// index's order (lane LIST of 0.11.3, KI-344): the scratch index's `git ls-files -z` comes as a
+/// stream, the repository's paths from the spill [`indexed_paths`] wrote; each indexed path below
+/// the staged one in hand, or every one after the last, is left out when the working tree has
+/// it, and one equal to it is staged. Both inputs are in Git's index order (measured with Git
+/// 2.56.1: byte by byte, a shorter path before a longer one it begins); a staged record out of
+/// that order stops the listing ([`ListingStop::Order`]), never a path dropped or guessed. What
+/// is held is one record of each; the paths left out go to a spill.
+struct LeftOut {
+    root: std::path::PathBuf,
+    indexed: SpillRecords,
+    /// The indexed path not yet passed, or `None` at the end of the spill.
+    next: Option<Vec<u8>>,
+    last: Vec<u8>,
+    out: Spill,
+    found: usize,
+}
+
+impl LeftOut {
+    fn new(
+        root: std::path::PathBuf,
+        indexed: &Spilled,
+        out: Spill,
+    ) -> Result<Self, GitAcquireError> {
+        let spill_error =
+            |e: std::io::Error| refused(format!("cannot read the scratch directory back: {e}"));
+        let mut indexed = indexed.records().map_err(spill_error)?;
+        let next = indexed
+            .next_record()
+            .map_err(spill_error)?
+            .map(<[u8]>::to_vec);
+        Ok(Self {
+            root,
+            indexed,
+            next,
+            last: Vec::new(),
+            out,
+            found: 0,
+        })
+    }
+
+    /// Pass every indexed path below `staged` (all of them, for `None`): one the working tree has
+    /// is left out; one equal to `staged` is staged.
+    fn pass_below(&mut self, staged: Option<&[u8]>) -> Result<(), ListingStop> {
+        while let Some(path) = self.next.take() {
+            match staged {
+                Some(staged) if path.as_slice() > staged => {
+                    self.next = Some(path);
+                    return Ok(());
+                }
+                Some(staged) if path.as_slice() == staged => {}
+                _ => {
+                    let full = self.root.join(path_from_bytes(path.clone()));
+                    if std::fs::symlink_metadata(full).is_ok() {
+                        self.out.push(&path)?;
+                        self.found += 1;
+                    }
+                }
+            }
+            self.next = self
+                .indexed
+                .next_record()
+                .map_err(|_| ListingStop::Spill)?
+                .map(<[u8]>::to_vec);
+        }
+        Ok(())
+    }
+}
+
+impl KeepRaw for LeftOut {
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        if !path_git_writes(record) {
+            return Err(ListingStop::Form);
+        }
+        if record < self.last.as_slice() {
+            return Err(ListingStop::Order);
+        }
+        self.last.clear();
+        self.last.extend_from_slice(record);
+        self.pass_below(Some(record))
+    }
 }
 
 /// The paths the repository's own index lists that the scratch index does not hold although the
 /// working tree has a file there: what `git add --all` left out because an ignore rule names
 /// it. A path the working tree does not have is not one of them: the judged state is the
-/// working tree.
-fn left_out(from: &Source, staged: &[u8]) -> Vec<Vec<u8>> {
+/// working tree. Today's derivation from the two listings read whole, kept as the reference the
+/// stream ([`LeftOut`]) is held equal to (lane LIST).
+#[cfg(test)]
+fn left_out_whole(root: &Path, indexed: &[Vec<u8>], staged: &[u8]) -> Vec<Vec<u8>> {
     let staged: std::collections::BTreeSet<&[u8]> = staged
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .collect();
-    from.indexed
+    indexed
         .iter()
         .filter(|path| !staged.contains(path.as_slice()))
         .filter(|path| {
-            std::fs::symlink_metadata(from.root.join(path_from_bytes((*path).clone()))).is_ok()
+            std::fs::symlink_metadata(root.join(path_from_bytes((*path).clone()))).is_ok()
         })
         .cloned()
         .collect()
@@ -486,7 +908,7 @@ fn working_tree(
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(from, repository),
+        config_env: staging_env(from, repository)?,
     };
     staging.run(
         "git read-tree",
@@ -494,7 +916,11 @@ fn working_tree(
         &[0],
         4096,
     )?;
-    let nested = leave_nested_out(&staging, repository, &from.indexed)?;
+    let indexed = from
+        .indexed
+        .as_ref()
+        .ok_or_else(|| refused("the index's paths were not kept for the working tree"))?;
+    let nested = leave_nested_out(&staging, repository, indexed)?;
     let added = staging.run(
         "git add",
         &[
@@ -508,7 +934,7 @@ fn working_tree(
     );
     if let Err(error) = added {
         let (paths, whole) = match opens {
-            Some(opens) => unreadable_paths(from, &staging, opens, deadline),
+            Some(opens) => unreadable_paths(from, scratch, &staging, opens, deadline),
             None => (Vec::new(), true),
         };
         return Err(if paths.is_empty() {
@@ -521,36 +947,50 @@ fn working_tree(
             }
         });
     }
-    // What the repository's index holds is in the next commit, whatever an ignore rule says.
-    let staged = staging.run(
-        "git ls-files",
-        &[OsStr::new("ls-files"), OsStr::new("-z")],
-        &[0],
-        INDEX_LISTING_CAP,
+    // What the repository's index holds is in the next commit, whatever an ignore rule says:
+    // the scratch index's listing merged with the repository's, as a stream (lane LIST, KI-344).
+    let keep = LeftOut::new(
+        from.root.clone(),
+        indexed,
+        Spill::new(scratch, "indexed-paths")?,
     )?;
-    let forced = left_out(from, &staged);
-    if !forced.is_empty() {
-        let list = scratch.join("indexed-paths");
-        let mut bytes = Vec::new();
-        for path in &forced {
-            bytes.extend_from_slice(path);
-            bytes.push(0);
-        }
-        std::fs::write(&list, bytes)
-            .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
-        let mut from_file = OsString::from("--pathspec-from-file=");
-        from_file.push(list.as_os_str());
-        staging.run(
+    let stopped = |why| {
+        listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            why,
+            "the paths its index holds that `git add --all` left out pass 1 GiB, the most a hook writes of a listing",
+            options,
+        )
+    };
+    let mut keep = staging
+        .listing_within(
+            "git ls-files",
+            &[OsStr::new("ls-files"), OsStr::new("-z")],
+            keep,
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(stopped)?;
+    keep.pass_below(None).map_err(stopped)?;
+    let found = keep.found;
+    let forced = keep.out.done().map_err(stopped)?;
+    if found > 0 {
+        // (the list is given to Git on its standard input, by the descriptor it was written
+        // with: before, it was a file of the scratch directory given by its name)
+        staging.run_from(
             "git add",
             &[
                 OsStr::new("--literal-pathspecs"),
                 OsStr::new("add"),
                 OsStr::new("--force"),
-                from_file.as_os_str(),
+                OsStr::new("--pathspec-from-file=-"),
                 OsStr::new("--pathspec-file-nul"),
             ],
             &[0],
             64 * 1024,
+            forced
+                .file()
+                .map_err(|e| refused(format!("cannot read the scratch directory back: {e}")))?,
         )?;
     }
     let tree = line(staging.run("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
@@ -569,37 +1009,73 @@ pub type Opens<'a> = &'a dyn Fn(&std::path::Path) -> bool;
 /// lists, each that is a regular file by `symlink_metadata` and that `opens` refuses.
 fn unreadable_paths(
     from: &Source,
+    scratch: &Path,
     staging: &Runner,
     opens: Opens<'_>,
     deadline: std::time::Instant,
 ) -> (Vec<std::path::PathBuf>, bool) {
-    let others = staging
-        .run(
-            "git ls-files",
-            &[
-                OsStr::new("ls-files"),
-                OsStr::new("--others"),
-                OsStr::new("--exclude-standard"),
-                OsStr::new("-z"),
-            ],
-            &[0],
-            INDEX_LISTING_CAP,
-        )
-        .unwrap_or_default();
-    let untracked = others
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty() && !path.ends_with(b"/"));
-    let paths = from.indexed.iter().map(Vec::as_slice).chain(untracked);
-    unreadable_among(&from.root, paths, opens, UNREADABLE_LOOKED, deadline)
+    // (lane LIST, KI-344: the untracked listing streamed to a spill, the untracked files and not
+    // the nested repositories (`/`). A listing that Git fails, that stops, or whose spill cannot
+    // be made or written whole, is read as none, as a listing Git failed or that was over its
+    // 64 MiB budget was read before: kept as it is (ruling 0 of the lane, row 5). A spill that
+    // cannot be read back makes the search not whole)
+    struct Untracked(Spill);
+    impl KeepRaw for Untracked {
+        fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+            if record.is_empty() || record.ends_with(b"/") {
+                return Ok(());
+            }
+            self.0.push(record)
+        }
+    }
+    let untracked = Spill::new(scratch, "untracked-listing")
+        .ok()
+        .and_then(|spill| {
+            staging
+                .listing_within(
+                    "git ls-files",
+                    &[
+                        OsStr::new("ls-files"),
+                        OsStr::new("--others"),
+                        OsStr::new("--exclude-standard"),
+                        OsStr::new("-z"),
+                    ],
+                    Untracked(spill),
+                    INDEX_RECORD_MOST,
+                )
+                .ok()?
+                .ok()
+        })
+        .and_then(|Untracked(spill)| spill.done().ok());
+    let mut spills = Vec::new();
+    for spilled in from.indexed.iter().chain(untracked.as_ref()) {
+        match spilled.records() {
+            Ok(records) => spills.push(records),
+            Err(_) => return (Vec::new(), false),
+        }
+    }
+    let mut paths = SpillPaths {
+        spills: spills.into_iter(),
+        now: None,
+        failed: false,
+    };
+    let (found, all) = unreadable_among(
+        &from.root,
+        paths.by_ref(),
+        opens,
+        UNREADABLE_LOOKED,
+        deadline,
+    );
+    (found, all && !paths.failed)
 }
 
 /// Of `paths` under `root`, the regular files (by `symlink_metadata`: no link is followed, and
 /// a FIFO, a socket or a device is never opened) that `opens` refuses, and whether every path
 /// was looked at: at most `cap`, and none once `deadline` has passed (checked every 64).
 /// Nothing is read from a file.
-fn unreadable_among<'a>(
+fn unreadable_among<P: AsRef<[u8]>>(
     root: &std::path::Path,
-    paths: impl Iterator<Item = &'a [u8]>,
+    paths: impl Iterator<Item = P>,
     opens: Opens<'_>,
     cap: usize,
     deadline: std::time::Instant,
@@ -609,7 +1085,7 @@ fn unreadable_among<'a>(
         if at >= cap || (at % 64 == 0 && deadline_after(std::time::Duration::ZERO) >= deadline) {
             return (found, false);
         }
-        let path = path_from_bytes(path.to_vec());
+        let path = path_from_bytes(path.as_ref().to_vec());
         let full = root.join(&path);
         let file = std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file());
         if file && !opens(&full) {
@@ -646,25 +1122,72 @@ fn exact_rule(path: &[u8]) -> Option<Vec<u8>> {
 fn leave_nested_out(
     staging: &Runner,
     repository: &Path,
-    indexed: &[Vec<u8>],
+    indexed: &Spilled,
 ) -> Result<Vec<std::path::PathBuf>, GitAcquireError> {
-    use std::io::Write as _;
-    let others = staging.run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("--others"),
-            OsStr::new("--exclude-standard"),
-            OsStr::new("-z"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    let nested: Vec<&[u8]> = others
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.strip_suffix(b"/"))
-        // One the repository's own index holds is the project's: it is staged like any path.
-        .filter(|path| !indexed.iter().any(|held| held == path))
+    // (lane LIST, KI-344: the untracked listing as a stream, keeping only the entries that end in
+    // `/`, at most 64 MiB of them: the whole listing was read under 64 MiB before)
+    struct Nested {
+        paths: Vec<Vec<u8>>,
+        kept: usize,
+    }
+    impl KeepRaw for Nested {
+        fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+            let Some(path) = record.strip_suffix(b"/") else {
+                return Ok(());
+            };
+            self.kept = self
+                .kept
+                .saturating_add(path.len() + std::mem::size_of::<Vec<u8>>());
+            if self.kept > INDEX_KEPT_MOST {
+                return Err(ListingStop::Kept);
+            }
+            self.paths.push(path.to_vec());
+            Ok(())
+        }
+    }
+    let found = staging
+        .listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--others"),
+                OsStr::new("--exclude-standard"),
+                OsStr::new("-z"),
+            ],
+            Nested {
+                paths: Vec::new(),
+                kept: 0,
+            },
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(|why| {
+            listing_stopped(
+                "git ls-files",
+                "git ls-files",
+                why,
+                "its nested repositories' paths pass 64 MiB, the most a hook keeps of them",
+                staging.options,
+            )
+        })?
+        .paths;
+    // One the repository's own index holds is the project's: it is staged like any path (one
+    // pass over the index's paths, only when there is a nested repository).
+    let mut held = std::collections::HashSet::new();
+    if !found.is_empty() {
+        let wanted: std::collections::HashSet<&[u8]> = found.iter().map(Vec::as_slice).collect();
+        let read_back =
+            |e: std::io::Error| refused(format!("cannot read the scratch directory back: {e}"));
+        let mut records = indexed.records().map_err(read_back)?;
+        while let Some(path) = records.next_record().map_err(read_back)? {
+            if let Some(&path) = wanted.get(path) {
+                held.insert(path);
+            }
+        }
+    }
+    let nested: Vec<&[u8]> = found
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|path| !held.contains(path))
         .collect();
     if nested.is_empty() {
         return Ok(Vec::new());
@@ -795,7 +1318,7 @@ fn made(
     opens: Option<Opens<'_>>,
 ) -> Result<JudgePatch, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
+    let from = source(repo, base, options, deadline, Some(scratch))?;
     let repository = empty_repository(&from.store, scratch, options, deadline)?;
     let (tree, nested) = working_tree(&from, scratch, &repository, (options, opens), deadline)?;
     let bytes = diff_outside(&from.base, &tree, scratch, &repository, options, deadline)?;
@@ -807,13 +1330,134 @@ fn made(
     })
 }
 
+/// The entries of `entries` whose path is not in `intended` (the intent-to-add ones), in their
+/// order, written to `into`.
+fn without_intended(
+    entries: &Spilled,
+    intended: &std::collections::BTreeSet<&[u8]>,
+    mut into: Spill,
+) -> Result<Spilled, ListingStop> {
+    let mut records = entries.records().map_err(|_| ListingStop::Spill)?;
+    while let Some(entry) = records.next_record().map_err(|_| ListingStop::Spill)? {
+        let path = entry
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .map_or(&entry[..0], |tab| &entry[tab + 1..]);
+        if !intended.contains(path) {
+            into.push(entry)?;
+        }
+    }
+    into.done()
+}
+
+/// `staged_patch`'s reading of `git ls-files --stage -z` before lane LIST, kept as the reference
+/// the stream ([`Entries`], [`without_intended`]) is held equal to: whether an entry is of a
+/// stage other than 0, and the entries, NUL-ended, less those whose path is in `intended`.
+#[cfg(test)]
+fn staged_entries_whole(
+    entries: &[u8],
+    intended: &std::collections::BTreeSet<&[u8]>,
+) -> (bool, Vec<u8>) {
+    let unmerged = entries.split(|byte| *byte == 0).any(|entry| {
+        entry
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .and_then(|tab| tab.checked_sub(1))
+            .is_some_and(|stage| entry[stage] != b'0')
+    });
+    let kept = entries
+        .split_inclusive(|byte| *byte == 0)
+        .filter(|entry| {
+            let path = entry
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .map_or(&entry[..0], |tab| &entry[tab + 1..entry.len() - 1]);
+            !intended.contains(path)
+        })
+        .flatten()
+        .copied()
+        .collect();
+    (unmerged, kept)
+}
+
+/// [`indexed_paths`] as it read the listing before lane LIST: whole, under 64 MiB. Kept as the
+/// reference the stream is held equal to.
+#[cfg(test)]
+fn indexed_paths_whole(inside: &Runner) -> Result<Vec<Vec<u8>>, JudgePatchError> {
+    let listing = inside.run(
+        "git ls-files",
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("-t"),
+            OsStr::new("-z"),
+            OsStr::new("--sparse"),
+        ],
+        &[0],
+        INDEX_LISTING_CAP,
+    )?;
+    if listing
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"S "))
+    {
+        return Err(JudgePatchError::SkipWorktree);
+    }
+    Ok(listing
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.get(2..))
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// `leave_nested_out`'s choice before lane LIST: the untracked entries ending in `/` that the
+/// index's paths do not hold. Kept as the reference.
+#[cfg(test)]
+fn nested_whole(others: &[u8], indexed: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    others
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.strip_suffix(b"/"))
+        .filter(|path| !indexed.iter().any(|held| held == path))
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// What `staged_patch` keeps of `git ls-files --stage -z` (lane LIST): each entry, as Git wrote
+/// it, written to a spill; whether one is of a stage other than 0 (one side of a conflict:
+/// `<mode> <id> <stage>\t<path>`); and whether one is not in the listing's form
+/// ([`index_record`]), answered after the conflict, as when the listing was read whole.
+struct Entries {
+    spill: Spill,
+    unmerged: bool,
+    unformed: bool,
+}
+
+impl KeepRaw for Entries {
+    fn raw(&mut self, record: &[u8]) -> Result<(), ListingStop> {
+        if index_record(record).is_none() {
+            self.unformed = true;
+            return Ok(());
+        }
+        // (`index_record` read a tab with the stage's one digit before it)
+        let stage = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .and_then(|tab| tab.checked_sub(1))
+            .map(|stage| record[stage]);
+        self.unmerged |= stage != Some(b'0');
+        self.spill.push(record)
+    }
+}
+
 /// The staged change of the working tree `repo` is in, as a patch against the commit `base`:
 /// what the index holds, which is what a plain `git commit` would record, whatever the
 /// working tree holds now. Empty when the index equals `base`'s tree.
 ///
 /// The entries of the repository's index are read (`git ls-files --stage`) and written into
 /// an index of the scratch repository, which borrows the object store; the tree is written
-/// there and diffed like a commit's. Nothing in the reviewed repository is written.
+/// there and diffed like a commit's. Nothing in the reviewed repository is written by DDF; the
+/// listing of intent-to-add entries (`git diff --name-only`, the index against the working tree)
+/// can have Git refresh the timestamp cache of the repository's index, as a plain `git diff`
+/// does ([`deep_diff_forge_core::git::ARGS`]).
 ///
 /// A stop judged the working tree and the commits. What was staged and then taken out of the
 /// working tree again without `git add` was in neither, and the next plain `git commit`
@@ -829,39 +1473,59 @@ pub fn staged_patch(
     options: &GitAcquireOptions,
 ) -> Result<Vec<u8>, JudgePatchError> {
     let deadline = deadline_after(options.time_limit);
-    let from = source(repo, base, options, deadline)?;
+    let from = source(repo, base, options, deadline, None)?;
     let repository = empty_repository(&from.store, scratch, options, deadline)?;
+    // The repository's own filters stay off here too: the listing of intent-to-add entries
+    // compares the index with the working tree, and Git ran the repository's clean filter on a
+    // tracked file whose time had changed (measured on 0.11.1 and the base of lane C1, round 2).
     let inside = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: Vec::new(),
+        config_env: repository_filters_off(options, &from.root, deadline)?,
     };
-    let entries = inside.run(
-        "git ls-files",
-        &[
-            OsStr::new("ls-files"),
-            OsStr::new("--stage"),
-            OsStr::new("-z"),
-        ],
-        &[0],
-        INDEX_LISTING_CAP,
-    )?;
-    // An entry of a stage other than 0 is one side of a conflict: `<mode> <id> <stage>\t<path>`.
-    let unmerged = entries.split(|byte| *byte == 0).any(|entry| {
-        entry
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .and_then(|tab| tab.checked_sub(1))
-            .is_some_and(|stage| entry[stage] != b'0')
-    });
-    if unmerged {
+    // (lane LIST of 0.11.3, KI-344: the listing as a stream, each entry written as it comes to a
+    // spill, and whether one is of a stage other than 0; it was read whole under 64 MiB, and a
+    // larger index left a stop UNJUDGED)
+    let stopped = |why| {
+        listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            why,
+            "`git ls-files --stage` lists more than 1 GiB, the most a hook writes of a listing",
+            options,
+        )
+    };
+    let entries = inside
+        .listing_within(
+            "git ls-files",
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--stage"),
+                OsStr::new("-z"),
+            ],
+            Entries {
+                spill: Spill::new(scratch, "index-listing")?,
+                unmerged: false,
+                unformed: false,
+            },
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(stopped)?;
+    if entries.unmerged {
         return Err(JudgePatchError::Unmerged);
     }
+    if entries.unformed {
+        return Err(stopped(ListingStop::Form).into());
+    }
+    let entries = entries.spill.done().map_err(stopped)?;
     // An entry made with `git add -N` says that a path will be added and holds no content:
     // a commit leaves it out, so it is no staged content. It was read as a staged empty
     // file (fifth independent review of the hooks, HR5-L-1). Git shows such a path, and
     // nothing else, as added when the index is compared with the working tree.
+    // `--ignore-submodules=dirty`: to see whether a submodule is dirty Git runs `git status`
+    // inside it, under the submodule's own configuration, and ran its clean filter (lane C2 of
+    // 0.11.2, C2.3c, measured); a submodule is never an intent-to-add entry.
     let intended = inside.run(
         "git diff",
         &[
@@ -869,6 +1533,7 @@ pub fn staged_patch(
             OsStr::new("--no-ext-diff"),
             OsStr::new("--no-textconv"),
             OsStr::new("--no-renames"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--name-only"),
             OsStr::new("--diff-filter=A"),
             OsStr::new("-z"),
@@ -880,28 +1545,24 @@ pub fn staged_patch(
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .collect();
-    let entries: Vec<u8> = entries
-        .split_inclusive(|byte| *byte == 0)
-        .filter(|entry| {
-            let path = entry
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .map_or(&entry[..0], |tab| &entry[tab + 1..entry.len() - 1]);
-            !intended.contains(path)
-        })
-        .flatten()
-        .copied()
-        .collect();
-    let list = scratch.join("index-entries");
-    std::fs::write(&list, entries)
-        .map_err(|e| refused(format!("cannot prepare the scratch directory: {e}")))?;
+    let read_back =
+        |e: std::io::Error| refused(format!("cannot read the scratch directory back: {e}"));
+    // The entries less the intent-to-add ones, into a second spill (only when there are any).
+    let entries = if intended.is_empty() {
+        entries
+    } else {
+        without_intended(&entries, &intended, Spill::new(scratch, "index-entries")?)
+            .map_err(stopped)?
+    };
     let staging = Runner {
         options,
         cwd: from.root.clone(),
         deadline,
-        config_env: staging_env(&from, &repository),
+        config_env: staging_env(&from, &repository)?,
     };
-    staging.run_reading(
+    // (the entries are given to Git on its standard input, by the descriptor they were written
+    // with: before, a file of the scratch directory given by its name)
+    staging.run_from(
         "git update-index",
         &[
             OsStr::new("update-index"),
@@ -910,7 +1571,7 @@ pub fn staged_patch(
         ],
         &[0],
         4096,
-        &list,
+        entries.file().map_err(read_back)?,
     )?;
     let tree = line(staging.run("git write-tree", &[OsStr::new("write-tree")], &[0], 4096)?)?;
     Ok(diff_outside(
@@ -1086,6 +1747,39 @@ pub struct Worktree {
     pub usable: bool,
     /// The entry of a bare repository itself: it has refs and reflogs and no working tree.
     pub bare: bool,
+    /// Why it is not [`Worktree::usable`], when looking at its directory or at its `.git`
+    /// failed: "not there" (absence), or any other error with the system's words (lane HOOKS-2,
+    /// place 10). `None` for a usable tree, and for a path that is there and is no directory.
+    pub unseen: Option<String>,
+}
+
+/// Look at `path` as [`std::fs::metadata`] does (following links, as Git does): whether it is a
+/// directory.
+fn look_at(path: &Path) -> std::io::Result<bool> {
+    std::fs::metadata(path).map(|found| found.is_dir())
+}
+
+/// Whether the working tree at `path` can be asked about, looked at with `look`: its directory
+/// and its `.git` are there ([`Worktree::usable`]); and, when not, why ([`Worktree::unseen`]).
+/// Only "not there" is absence; any other failure of a look is a cause of its own, kept in the
+/// system's words. Before lane HOOKS-2 every failure counted as "not there" (`exists()`), and a
+/// session's own tree whose `.git` could not be looked at lost its reflog with no word.
+fn looked_at(path: &Path, look: &dyn Fn(&Path) -> std::io::Result<bool>) -> (bool, Option<String>) {
+    let failed = |what: &str, error: &std::io::Error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("{what} is not there")
+        } else {
+            format!("{what} could not be looked at: {error}")
+        }
+    };
+    match look(path) {
+        Ok(true) => match look(&path.join(".git")) {
+            Ok(_) => (true, None),
+            Err(error) => (false, Some(failed("its `.git`", &error))),
+        },
+        Ok(false) => (false, None),
+        Err(error) => (false, Some(failed("its directory", &error))),
+    }
 }
 
 /// The working trees of the repository containing `repo`, the main one first.
@@ -1095,6 +1789,15 @@ pub struct Worktree {
 pub fn worktrees(
     repo: &Path,
     options: &GitAcquireOptions,
+) -> Result<Vec<Worktree>, GitAcquireError> {
+    worktrees_looked(repo, options, &look_at)
+}
+
+/// [`worktrees`], each tree looked at with `look` ([`looked_at`]).
+fn worktrees_looked(
+    repo: &Path,
+    options: &GitAcquireOptions,
+    look: &dyn Fn(&Path) -> std::io::Result<bool>,
 ) -> Result<Vec<Worktree>, GitAcquireError> {
     use std::os::unix::ffi::OsStrExt as _;
     let runner = Runner {
@@ -1118,17 +1821,21 @@ pub fn worktrees(
     for record in listing.split(|byte| *byte == 0) {
         if let Some(path) = record.strip_prefix(b"worktree ") {
             let path = std::path::PathBuf::from(OsStr::from_bytes(path));
-            let usable = path.is_dir() && path.join(".git").exists();
+            let (usable, unseen) = looked_at(&path, look);
             found.push(Worktree {
                 path,
                 head: None,
                 usable,
                 bare: false,
+                unseen,
             });
         } else if let Some(last) = found.last_mut() {
             if record == b"bare" {
                 last.bare = true;
-                last.usable = last.path.is_dir();
+                last.usable = matches!(look(&last.path), Ok(true));
+                if last.usable {
+                    last.unseen = None;
+                }
             } else if let Some(id) = record.strip_prefix(b"HEAD ")
                 && let Ok(id) = std::str::from_utf8(id)
                 && is_object_id(id)
@@ -1141,21 +1848,34 @@ pub fn worktrees(
     Ok(found)
 }
 
-/// Whether the working tree at `tree` has changes that are not committed: staged, unstaged or
-/// untracked. Asked with `git status`, told not to refresh the index, so nothing is written.
+/// Whether the working tree at `tree` (a top level) has changes that are not committed: staged,
+/// unstaged or untracked, or in a submodule. Asked with `git status` with optional locks
+/// disabled, and with every filter the repository's own configuration defines switched off
+/// (`repository_filters_off`): `git status` gives a tracked file whose time changed to the
+/// clean filter, and a stop ran a repository's program through it from a linked tree, for a
+/// repository with no commit and for another tree (lane C2 of 0.11.2, C2.3a; measured on 0.11.1
+/// and the lane's base). `--ignore-submodules=dirty`: to see whether a submodule is dirty Git
+/// ran `git status` inside it under the submodule's own configuration, which ran its filter
+/// (C2.3c, measured); its submodules are asked by
+/// [`dirty_submodules`] instead (by the index's gitlinks, whether or not `.gitmodules` names
+/// them), each with its own filters off. The user's own filters (global,
+/// system, command) run, unless the repository's configuration carries any key of the same
+/// driver name: then that driver is switched off whole (review of C2 part one, Astra M6). With a split index, Git can still update the shared index file's
+/// modification time.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a status over a mebibyte is one (and is a tree
-/// with changes).
+/// with changes); a repository filter whose name is not UTF-8; [`dirty_submodules`]' bounds.
 pub fn has_uncommitted_changes(
     tree: &Path,
     options: &GitAcquireOptions,
 ) -> Result<bool, GitAcquireError> {
+    let deadline = deadline_after(options.time_limit);
     let runner = Runner {
         options,
         cwd: tree.to_path_buf(),
-        deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        deadline,
+        config_env: repository_filters_off(options, tree, deadline)?,
     };
     let status = runner.run(
         "git status",
@@ -1164,12 +1884,17 @@ pub fn has_uncommitted_changes(
             OsStr::new("status"),
             OsStr::new("--porcelain=v1"),
             OsStr::new("-z"),
+            OsStr::new("--ignore-submodules=dirty"),
             OsStr::new("--untracked-files=normal"),
         ],
         &[0],
         1024 * 1024,
     )?;
-    Ok(!status.is_empty())
+    if !status.is_empty() {
+        return Ok(true);
+    }
+    // (the index's gitlinks say which submodules there are, `.gitmodules` or not: C2-CL-H1)
+    Ok(!dirty_submodules(tree, options)?.is_empty())
 }
 
 /// Which refs [`named_commits`] reads.
@@ -1216,6 +1941,48 @@ pub fn named_commits(
     which: Named,
     options: &GitAcquireOptions,
 ) -> Result<Vec<String>, GitAcquireError> {
+    named_commits_seen(repo, which, options).map(|(ids, _)| ids)
+}
+
+/// [`named_commits`], and why the `HEAD` reflog of the working tree at `repo` itself (the
+/// session's own tree) was not read, when it was not: Git lists that tree and it could not be
+/// looked at, or was not there, when looked at ([`Worktree::unseen`]). The ids found from every
+/// other source are given all the same. Lane HOOKS-2 (place 10): a stop said nothing of a
+/// commit only that reflog names when its `.git` could not be looked at.
+///
+/// # Errors
+/// As [`named_commits`].
+pub fn named_commits_seen(
+    repo: &Path,
+    which: Named,
+    options: &GitAcquireOptions,
+) -> Result<(Vec<String>, Option<String>), GitAcquireError> {
+    named_commits_looked(repo, which, options, &look_at)
+}
+
+/// Whether the working tree Git lists at `listed` is the one at `repo`: the same path, or the
+/// same directory when both can be followed to one.
+fn same_tree(listed: &Path, repo: &Path) -> bool {
+    listed == repo
+        || matches!(
+            (std::fs::canonicalize(listed), std::fs::canonicalize(repo)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// [`named_commits_seen`], each working tree looked at with `look` (as `looked_at` says): the tests
+/// of this crate and of its callers give a look that fails (lane HOOKS-2, ruling 1, row 7). A
+/// caller's release build gives the system's look; nothing it reads chooses another.
+///
+/// # Errors
+/// As [`named_commits`].
+#[doc(hidden)]
+pub fn named_commits_looked(
+    repo: &Path,
+    which: Named,
+    options: &GitAcquireOptions,
+    look: &dyn Fn(&Path) -> std::io::Result<bool>,
+) -> Result<(Vec<String>, Option<String>), GitAcquireError> {
     let runner = Runner {
         options,
         cwd: repo.to_path_buf(),
@@ -1250,7 +2017,7 @@ pub fn named_commits(
     // names. Each working tree has a `HEAD` and a reflog of its own, so each is asked where it
     // stands. One whose directory is gone, or is no working tree any more, is passed over:
     // [`worktrees`] says which, for the caller to name.
-    let places = worktrees(repo, options)?;
+    let places = worktrees_looked(repo, options, look)?;
     if places.len() > WORKTREES_CAP {
         return Err(refused(
             "the repository has more working trees than a hook reads the history of (256 at most; `git worktree prune` forgets the entries of trees that are gone)",
@@ -1283,9 +2050,19 @@ pub fn named_commits(
         Ok(text.lines().map(str::to_owned).collect())
     };
     found.extend(reflog(&runner, "refs/stash")?);
+    let mut unseen = None;
     for place in places {
         found.extend(place.head);
         if !place.usable {
+            // (the session's own tree is never absent while it is being judged: whatever kept
+            // it from being looked at is said by the caller)
+            if !place.bare && unseen.is_none() && same_tree(&place.path, repo) {
+                unseen = Some(
+                    place
+                        .unseen
+                        .unwrap_or_else(|| "it is not a directory".to_owned()),
+                );
+            }
             continue;
         }
         let there = Runner {
@@ -1301,7 +2078,177 @@ pub fn named_commits(
             "the repository names more than 1,000,000 commits by its refs and reflogs",
         ));
     }
-    Ok(found.into_iter().collect())
+    Ok((found.into_iter().collect(), unseen))
+}
+
+/// The most refs a session's start snapshot records ([`ref_snapshot`]); a repository with more
+/// is refused, and the session records why instead (lane HOOKS-2, register KI-401). With a line
+/// of at most 130 bytes a ref, a snapshot is at most about 13 MB.
+pub const SNAPSHOT_REFS_CAP: usize = 100_000;
+
+/// The refs a snapshot reads, the same at a session's start and at its stops ([`ref_snapshot`],
+/// [`refs_containing`]): the local branches and the remote-tracking refs, and nothing else
+/// (Vesper's M1 in lane HOOKS-2's review: tags, the stash, notes, `replace`, `bisect` and any
+/// other ref under `refs/` spoke before, while the ruling and the reference said local and
+/// remote-tracking).
+pub const SNAPSHOT_DOMAIN: [&str; 2] = ["refs/heads", "refs/remotes"];
+
+/// The tag of the digest of a ref's name in a snapshot ([`ref_snapshot`]).
+const REF_NAME_TAG: &[u8] = b"deep-diff-forge.ref-name.v1\0";
+
+/// The digest a snapshot gives the ref named `name` (its whole name, as Git writes it): the
+/// SHA-256 of `deep-diff-forge.ref-name.v1`, a zero byte and the name. No name is kept as text.
+#[must_use]
+pub fn ref_name_digest(name: &[u8]) -> String {
+    let mut bytes = REF_NAME_TAG.to_vec();
+    bytes.extend_from_slice(name);
+    deep_diff_forge_core::sha256_hex(&bytes)
+}
+
+/// What every local branch and remote-tracking ref of the repository containing `repo` leads to
+/// now ([`SNAPSHOT_DOMAIN`]; lane HOOKS-2, register KI-401): for each that leads to a commit, the
+/// digest of its name ([`ref_name_digest`]) and the commit's id; sorted by the digest, each name
+/// once. At most [`SNAPSHOT_REFS_CAP`] refs, counted by Git (`--count`) before anything is read
+/// whole.
+///
+/// # Errors
+/// Any [`GitAcquireError`] from running Git; a listing that cannot be read; a name given twice;
+/// more than [`SNAPSHOT_REFS_CAP`] refs (each a refusal, [`GitAcquireError::InvalidSelection`]).
+/// A session's start records each as why, and nothing else of the start changes.
+pub fn ref_snapshot(
+    repo: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    listed_refs(repo, options, &[])
+}
+
+/// The refs of the repository containing `repo` whose commit `commit` leads to now, as
+/// [`ref_snapshot`] lists them (`git for-each-ref --contains`): what a stop compares with the
+/// refs there were when its session began, for one commit with a recorded verdict (lane HOOKS-2,
+/// ruling 1, row 2: a test per commit with a verdict, never a walk of every moved ref's history).
+///
+/// # Errors
+/// As [`ref_snapshot`]; `commit` not a full commit id is refused.
+pub fn refs_containing(
+    repo: &Path,
+    commit: &str,
+    options: &GitAcquireOptions,
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    if !is_object_id(commit) {
+        return Err(refused("a commit id in the list is not one"));
+    }
+    let contains = format!("--contains={commit}");
+    listed_refs(repo, options, &[OsStr::new(&contains)])
+}
+
+/// The arguments of [`listed_refs`]'s `git for-each-ref`: `--count` one more than the bound,
+/// so that a repository past it is known without its whole listing (a listing of every name was
+/// past its budget before it was counted: lane HOOKS-2, ruling 1, row 1), the format, `extra`,
+/// then [`SNAPSHOT_DOMAIN`].
+fn listed_refs_args(extra: &[&OsStr]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "for-each-ref".into(),
+        format!("--count={}", SNAPSHOT_REFS_CAP + 1).into(),
+        "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00".into(),
+    ];
+    args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+    args.extend(SNAPSHOT_DOMAIN.iter().map(OsString::from));
+    args
+}
+
+/// Lane HOOKS-2, ruling 2, row 7 (the Claude reviewer's N2): the listing of a session's refs is
+/// counted by Git before it is read whole, at the start and at a stop, whatever the machine's
+/// load; the end-to-end member takes either cause a loaded machine can give.
+#[cfg(test)]
+mod listing_args_tests {
+    use super::listed_refs_args;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_ref_listing_is_counted_by_git_before_it_is_read() {
+        let format =
+            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00";
+        assert_eq!(
+            listed_refs_args(&[]),
+            [
+                "for-each-ref",
+                "--count=100001",
+                format,
+                "refs/heads",
+                "refs/remotes"
+            ]
+        );
+        let contains = OsStr::new("--contains=0123456789012345678901234567890123456789");
+        assert_eq!(
+            listed_refs_args(&[contains]),
+            [
+                OsStr::new("for-each-ref"),
+                OsStr::new("--count=100001"),
+                OsStr::new(format),
+                contains,
+                OsStr::new("refs/heads"),
+                OsStr::new("refs/remotes"),
+            ]
+        );
+    }
+}
+
+/// [`ref_snapshot`] with `extra` options of `git for-each-ref` before its patterns.
+fn listed_refs(
+    repo: &Path,
+    options: &GitAcquireOptions,
+    extra: &[&OsStr],
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    let runner = Runner {
+        options,
+        cwd: repo.to_path_buf(),
+        deadline: deadline_after(options.time_limit),
+        config_env: Vec::new(),
+    };
+    let args = listed_refs_args(extra);
+    let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let listing = runner.run("git for-each-ref", &args, &[0], NAMED_LISTING_CAP)?;
+    let unreadable = || refused("git for-each-ref wrote a line that cannot be read");
+    let mut found = Vec::new();
+    let mut listed = 0_usize;
+    // each record is the format, a zero byte, and the newline Git ends a line with
+    let mut rest = listing.as_slice();
+    while !rest.is_empty() {
+        listed += 1;
+        if listed > SNAPSHOT_REFS_CAP {
+            return Err(refused(format!(
+                "the repository has more refs than a session's start records ({SNAPSHOT_REFS_CAP} at most)"
+            )));
+        }
+        let end = rest
+            .windows(2)
+            .position(|pair| pair == b"\0\n")
+            .ok_or_else(unreadable)?;
+        let record = &rest[..end];
+        rest = &rest[end + 2..];
+        let mut fields = record.splitn(5, |byte| *byte == b' ');
+        let mut field = || fields.next().ok_or_else(unreadable);
+        let (kind, id, peeled_kind, peeled, name) =
+            (field()?, field()?, field()?, field()?, field()?);
+        let commit = match (kind, peeled_kind) {
+            (b"commit", _) => id,
+            (b"tag", b"commit") => peeled,
+            _ => continue,
+        };
+        let commit = std::str::from_utf8(commit)
+            .ok()
+            .filter(|id| is_object_id(id))
+            .ok_or_else(unreadable)?;
+        if name.is_empty() {
+            return Err(unreadable());
+        }
+        found.push((ref_name_digest(name), commit.to_owned()));
+    }
+    found.sort_unstable();
+    if found.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(refused("git for-each-ref named a ref twice"));
+    }
+    Ok(found)
 }
 
 /// One commit with its first parent (`None` for a commit that has no parent).
@@ -1410,48 +2357,287 @@ pub fn merge_base(
     Ok(Some(found).filter(|id| !id.is_empty()))
 }
 
-/// The submodules of the repository containing `repo` whose own working tree has changes that
-/// are not committed there (modified or untracked files), as paths from the top level. The
-/// patch of the outer repository shows a submodule only as the commit it is at.
+/// The submodules of the working tree whose top level is `top` whose own working tree has
+/// changes that are not committed there (modified, staged or untracked files, or a submodule of
+/// theirs that has such changes or is at another commit), as paths from the top level. The patch
+/// of the outer repository shows a submodule only as the commit it is at.
+///
+/// Each submodule is asked by itself, under its own configuration's filters switched off
+/// (`repository_filters_off` of that submodule), with `--ignore-submodules=dirty`, and a
+/// submodule of a submodule is asked the same way in turn. Before, one `git status
+/// --ignore-submodules=none` of the outer repository had Git run a status inside each
+/// submodule under that submodule's own configuration, which no listing taken in the outer
+/// repository names: a stop ran a clean filter a submodule's configuration defines (lane C2 of
+/// 0.11.2, C2.3b; measured on 0.11.1 and the lane's base, nested submodules too). A protected
+/// filter can run unless the submodule's unprotected configuration names the same driver. A
+/// submodule that is not checked out (no `.git` in its directory) has nothing
+/// that is not committed.
+///
+/// # Errors
+/// Any [`GitAcquireError`] from running Git; more than 256 submodules, or
+/// submodules nested deeper than 8 levels; a submodule filter whose name is not UTF-8.
+pub fn dirty_submodules(
+    top: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<String>, GitAcquireError> {
+    let mut look = SubmoduleLook {
+        options,
+        deadline: deadline_after(options.time_limit),
+        left: SUBMODULES_CAP,
+    };
+    let mut dirty = Vec::new();
+    for path in look.gitlinks(top)? {
+        let Ok(name) = String::from_utf8(path.clone()) else {
+            continue;
+        };
+        if look.changed(&top.join(path_from_bytes(path)), 1)? {
+            dirty.push(name);
+        }
+    }
+    Ok(dirty)
+}
+
+/// Whether the index of the working tree at `top` records any submodule (a gitlink: a mode with
+/// a gitlink's type bits, at any stage): what the hooks ask before they set time aside for the submodules, in place
+/// of the existence of `.gitmodules`, a file the repository's author controls (review of C2 part
+/// one, C2-CL-H1). `git ls-files` reads no working-tree content and runs no filter.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git.
-pub fn dirty_submodules(
-    repo: &Path,
-    options: &GitAcquireOptions,
-) -> Result<Vec<String>, GitAcquireError> {
-    let runner = Runner {
+pub fn has_gitlinks(top: &Path, options: &GitAcquireOptions) -> Result<bool, GitAcquireError> {
+    let look = SubmoduleLook {
         options,
-        cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
-        config_env: Vec::new(),
+        left: SUBMODULES_CAP,
     };
-    let status = runner.run(
-        "git status",
+    Ok(!look.gitlinks(top)?.is_empty())
+}
+
+/// The most submodules, at every depth together, that [`dirty_submodules`] asks about.
+pub const SUBMODULES_CAP: usize = 256;
+/// The deepest submodule of a submodule that [`dirty_submodules`] asks about.
+pub const SUBMODULE_DEPTH: usize = 8;
+
+/// What [`SubmoduleLook::gitlinks`] keeps of `git ls-files --stage -z`: the paths of the records
+/// whose mode has a gitlink's type bits, a path once where its stages follow one another (as Git
+/// lists them), counted as held (the path's bytes and its vector) and at most
+/// [`INDEX_KEPT_MOST`] ([`ListingStop::Kept`]). Any other record is passed over.
+#[derive(Default)]
+struct GitlinkPaths {
+    paths: Vec<Vec<u8>>,
+    kept: usize,
+}
+
+impl KeepRecords for GitlinkPaths {
+    fn record(&mut self, mode: u32, path: &[u8]) -> Result<(), ListingStop> {
+        if mode & 0o170_000 != 0o160_000 || self.paths.last().is_some_and(|last| last == path) {
+            return Ok(());
+        }
+        self.kept = self
+            .kept
+            .saturating_add(path.len() + std::mem::size_of::<Vec<u8>>());
+        if self.kept > INDEX_KEPT_MOST {
+            return Err(ListingStop::Kept);
+        }
+        self.paths.push(path.to_vec());
+        Ok(())
+    }
+}
+
+/// The gitlinks of the index at `top` as [`SubmoduleLook::gitlinks`] read them before lane LIST:
+/// the whole listing under 64 MiB, then split. Kept as the reference the stream is held equal to.
+#[cfg(test)]
+fn gitlinks_whole(
+    options: &GitAcquireOptions,
+    top: &Path,
+    deadline: std::time::Instant,
+) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+    let listing = Runner {
+        options,
+        cwd: top.to_path_buf(),
+        deadline,
+        config_env: Vec::new(),
+    }
+    .run(
+        "git ls-files",
         &[
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v2"),
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
             OsStr::new("-z"),
-            OsStr::new("--ignore-submodules=none"),
-            OsStr::new("--untracked-files=no"),
         ],
         &[0],
         INDEX_LISTING_CAP,
     )?;
-    // An ordinary entry is `1 XY SUB mH mI mW hH hI PATH`; `SUB` is `S` with a letter for a
-    // changed commit, modified content (`M`) and untracked files (`U`).
-    Ok(status
+    // each entry is `MODE ID STAGE\tPATH` and ends in a NUL; the stages of one path are
+    // listed together
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let records = listing.strip_suffix(&[0]).unwrap_or(&listing);
+    for entry in records
         .split(|byte| *byte == 0)
-        .filter_map(|entry| {
-            let text = std::str::from_utf8(entry).ok()?;
-            let mut fields = text.splitn(9, ' ');
-            let (kind, _, sub) = (fields.next()?, fields.next()?, fields.next()?);
-            let path = fields.nth(5)?;
-            let dirty = sub.starts_with('S')
-                && (sub.as_bytes().get(2) == Some(&b'M') || sub.as_bytes().get(3) == Some(&b'U'));
-            (kind == "1" && dirty).then(|| path.to_owned())
+        .filter(|_| !listing.is_empty())
+    {
+        let Some((mode, path)) = index_record(entry) else {
+            return Err(GitAcquireError::InvalidSelection {
+                detail: "git ls-files listed a record that is not in the form Git writes"
+                    .to_owned(),
+            });
+        };
+        if mode & 0o170_000 == 0o160_000 && paths.last().is_none_or(|last| last != path) {
+            paths.push(path.to_vec());
+        }
+    }
+    Ok(paths)
+}
+
+/// Whether a listing lists anything ([`SubmoduleLook::changed`]): nothing of it is kept.
+struct ListsAnything(bool);
+
+impl KeepRaw for ListsAnything {
+    fn raw(&mut self, _record: &[u8]) -> Result<(), ListingStop> {
+        self.0 = true;
+        Ok(())
+    }
+}
+
+/// What is left of [`dirty_submodules`]'s bounds.
+struct SubmoduleLook<'a> {
+    options: &'a GitAcquireOptions,
+    deadline: std::time::Instant,
+    left: usize,
+}
+
+impl SubmoduleLook<'_> {
+    /// The paths the index of the working tree at `top` records as submodules (a mode with a
+    /// gitlink's type bits, `160000` and any other permission bits, as Git tests it with
+    /// `S_ISGITLINK`; at any stage, each path once), from `top`, as Git wrote them. An unmerged
+    /// gitlink (stages 1 to 3) is a checked-out submodule all the same, and `git add --all` had
+    /// Git run a status in it under its own configuration: its filter ran (review of C2 round 2,
+    /// C2-CL-R2-H2, package C2b; 0.11.1 too). A gitlink of mode `160755` was not listed, and a
+    /// stop ran that submodule's own filter (lane STREAM, KI-339, measured). A record not in the
+    /// form Git writes is an error, never skipped.
+    ///
+    /// Read as a stream (lane LIST of 0.11.3, KI-344: the listing was read whole under 64 MiB,
+    /// and on a 70,000-file repository of long paths it was over it, so every stop was
+    /// UNJUDGED): only the gitlinks' paths are kept ([`GitlinkPaths`]), at most
+    /// [`INDEX_KEPT_MOST`] of them. Every gitlink is kept, checked out or not: the 256 of
+    /// [`SUBMODULES_CAP`] counts the checked-out ones as they are looked into, as before
+    /// (measured on the release candidate of 0.11.2: 300 gitlinks not checked out judged, 300
+    /// checked out UNJUDGED by that count).
+    fn gitlinks(&self, top: &Path) -> Result<Vec<Vec<u8>>, GitAcquireError> {
+        let done = Runner {
+            options: self.options,
+            cwd: top.to_path_buf(),
+            deadline: self.deadline,
+            config_env: Vec::new(),
+        }
+        .index_listing(GitlinkPaths::default())?;
+        done.map(|kept| kept.paths).map_err(|why| {
+            listing_stopped(
+                "git ls-files",
+                "git ls-files",
+                why,
+                "its gitlinks' (submodules') paths pass 64 MiB, the most a hook keeps of them",
+                self.options,
+            )
         })
-        .collect())
+    }
+
+    /// The filter names of the submodules checked out under `top` (and of theirs), each defined
+    /// in a scope of the submodule's configuration that is not protected, added to `names`.
+    fn filters(
+        &mut self,
+        top: &Path,
+        depth: usize,
+        names: &mut Vec<Vec<u8>>,
+    ) -> Result<(), GitAcquireError> {
+        for path in self.gitlinks(top)? {
+            let dir = top.join(path_from_bytes(path));
+            if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+                continue;
+            }
+            self.counted(depth)?;
+            let listing = Runner {
+                options: self.options,
+                cwd: dir.clone(),
+                deadline: self.deadline,
+                config_env: Vec::new(),
+            }
+            .run(
+                "git config",
+                &[
+                    OsStr::new("config"),
+                    OsStr::new("--list"),
+                    OsStr::new("--includes"),
+                    OsStr::new("--show-scope"),
+                    OsStr::new("--null"),
+                    OsStr::new("--name-only"),
+                ],
+                &[0],
+                1024 * 1024,
+            )?;
+            for name in unprotected_filter_names(&listing) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            self.filters(&dir, depth + 1, names)?;
+        }
+        Ok(())
+    }
+
+    /// One more submodule at `depth`, within [`SUBMODULES_CAP`] and [`SUBMODULE_DEPTH`].
+    fn counted(&mut self, depth: usize) -> Result<(), GitAcquireError> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            refused("the project has more submodules than a hook looks into (256 at most)")
+        })?;
+        if depth > SUBMODULE_DEPTH {
+            return Err(refused(
+                "the project's submodules are nested deeper than a hook looks into (8 at most)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the submodule checked out at `dir` has changes that are not committed in it, or a
+    /// submodule of its own that has.
+    fn changed(&mut self, dir: &Path, depth: usize) -> Result<bool, GitAcquireError> {
+        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+            return Ok(false);
+        }
+        self.counted(depth)?;
+        // (lane LIST of 0.11.3, KI-344: whether Git lists anything is all that is asked, so
+        // nothing of the listing is kept: it was read whole under 64 MiB, and a submodule with a
+        // larger status was not found out)
+        let ListsAnything(listed) = Runner {
+            options: self.options,
+            cwd: dir.to_path_buf(),
+            deadline: self.deadline,
+            config_env: repository_filters_off(self.options, dir, self.deadline)?,
+        }
+        .listing_within(
+            "git status",
+            &[
+                OsStr::new("--no-optional-locks"),
+                OsStr::new("status"),
+                OsStr::new("--porcelain=v2"),
+                OsStr::new("-z"),
+                OsStr::new("--ignore-submodules=dirty"),
+                OsStr::new("--untracked-files=normal"),
+            ],
+            ListsAnything(false),
+            INDEX_RECORD_MOST,
+        )?
+        .map_err(|why| listing_stopped("git status", "git status", why, "", self.options))?;
+        if listed {
+            return Ok(true);
+        }
+        for path in self.gitlinks(dir)? {
+            if self.changed(&dir.join(path_from_bytes(path)), depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// What `HEAD` names in a repository.
@@ -1665,5 +2851,1130 @@ mod tests {
         // a file the account opens is not named
         let (found, whole) = unreadable_among(root, paths.into_iter(), &|_| true, 10, later);
         assert!(found.is_empty() && whole, "{found:?}");
+    }
+}
+
+/// Lane STREAM (KI-339): the hooks' list of submodules tests a gitlink as Git does.
+#[cfg(test)]
+#[cfg(unix)]
+mod gitlink_mode_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "advice.addEmbeddedRepo=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Set the mode of the index entry `name` to `mode` in a version-2 index file, and its
+    /// trailing checksum to zeros (which Git takes as "not written"): what a writer under the
+    /// root can do to `.git/index`.
+    fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+        let mut bytes = std::fs::read(index).unwrap();
+        assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+        let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let mut at = 12;
+        let mut hit = 0;
+        for _ in 0..count {
+            let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+            let len = usize::from(flags & 0xfff);
+            if &bytes[at + 62..at + 62 + len] == name {
+                bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+                hit += 1;
+            }
+            at += (62 + len + 8) / 8 * 8;
+        }
+        assert_eq!(hit, 1, "{name:?}");
+        let end = bytes.len();
+        bytes[end - 20..].fill(0);
+        std::fs::write(index, bytes).unwrap();
+    }
+
+    /// A gitlink whose index mode is `160755` (a gitlink's type bits, other permission bits) is
+    /// listed as a submodule, so its own filters are switched off at a stop (before: not listed,
+    /// and a stop ran the submodule's own filter, measured); `160000` is listed as before; a
+    /// regular file of mode `100755` is not.
+    #[test]
+    fn a_gitlink_is_listed_by_its_type_bits() {
+        let dir = Scratch::new("judge-gitlink-mode");
+        let top = dir.path().to_path_buf();
+        git(&top, &["init", "-q"]);
+        std::fs::write(top.join("a"), "a\n").unwrap();
+        let m = top.join("m");
+        std::fs::create_dir(&m).unwrap();
+        git(&m, &["init", "-q"]);
+        std::fs::write(m.join("s"), "s\n").unwrap();
+        git(&m, &["add", "s"]);
+        git(&m, &["commit", "-qm", "s"]);
+        git(&top, &["add", "a", "m"]);
+        git(&top, &["commit", "-qm", "one"]);
+        let options = GitAcquireOptions {
+            env: vec![
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ],
+            ..GitAcquireOptions::default()
+        };
+        let look = SubmoduleLook {
+            options: &options,
+            deadline: deadline_after(std::time::Duration::from_secs(30)),
+            left: SUBMODULES_CAP,
+        };
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "(control) 160000"
+        );
+        set_index_mode(&top.join(".git/index"), b"m", 0o160_755);
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "a gitlink of mode 160755 is not listed"
+        );
+        set_index_mode(&top.join(".git/index"), b"a", 0o100_755);
+        assert_eq!(
+            look.gitlinks(&top).unwrap(),
+            [b"m".to_vec()],
+            "a file is listed"
+        );
+    }
+}
+
+/// Lane LIST of 0.11.3 (KI-344): the hooks' index listings read as streams give the facts the
+/// whole reads gave (the references kept under `cfg(test)`), on generated repositories; and the
+/// bounds, the order checks and the spills each answer as stated.
+#[cfg(test)]
+#[cfg(unix)]
+mod listing_stream_tests {
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+    use std::collections::BTreeSet;
+
+    const ISOLATE: [(&str, &str); 2] = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ];
+
+    fn options() -> GitAcquireOptions {
+        GitAcquireOptions {
+            env: ISOLATE
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect(),
+            ..GitAcquireOptions::default()
+        }
+    }
+
+    /// Git for the test's own steps, with `input` on its standard input.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn git(dir: &Path, args: &[&OsStr], input: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("git")
+            .current_dir(dir)
+            .envs(ISOLATE)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "maintenance.auto=false",
+            ])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn os(text: &str) -> &OsStr {
+        OsStr::new(text)
+    }
+
+    /// A small, seeded generator (xorshift): the cases are the same on every run.
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % (n as u64)).unwrap()
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+    }
+
+    /// File names of the generated paths: names that begin one another, bytes on both sides of
+    /// `/` (`-`, `.`), a space, a tab, a line feed, 0x7f, bytes above 0x7f (UTF-8 and not), and
+    /// names the cases' ignore rule (`*.log`) names. Leaves begin with `f` or `g` and directories
+    /// with `d`, so no path is both a file and a directory.
+    const LEAVES: [&[u8]; 16] = [
+        b"f",
+        b"f-a",
+        b"f.a",
+        b"fa",
+        b"f a",
+        b"f\ta",
+        b"f\na",
+        b"f\x7f",
+        b"f\x80",
+        b"f\xc3\xa9",
+        b"f\xff",
+        b"f\xfe\xff",
+        b"f\xc3\xa9.log",
+        b"f.log",
+        b"g",
+        b"g.log",
+    ];
+    const DIRS: [&[u8]; 6] = [b"d", b"d-", b"d.x", b"d\x80", b"d\xc3\xa9", b"dd"];
+
+    /// Whether a file named `path` can be made on this system (macOS refuses names that are not
+    /// UTF-8).
+    fn makeable(path: &[u8]) -> bool {
+        cfg!(not(target_os = "macos")) || std::str::from_utf8(path).is_ok()
+    }
+
+    /// How many generated cases had each kind of entry.
+    #[derive(Default)]
+    struct Kinds {
+        skip_worktree: usize,
+        unmerged: usize,
+        odd_mode: usize,
+        nested: usize,
+        left_nested: usize,
+        left_out: usize,
+    }
+
+    /// One generated index entry.
+    struct Entry {
+        path: Vec<u8>,
+        mode: &'static str,
+        stages: Vec<u8>,
+    }
+
+    /// The index of the repository at `top`, version 2, with the entry `name`'s mode set to
+    /// `mode` and the checksum zeroed (as lane STREAM's `set_index_mode`).
+    fn set_index_mode(index: &Path, name: &[u8], mode: u32) {
+        let mut bytes = std::fs::read(index).unwrap();
+        assert_eq!(&bytes[..8], b"DIRC\0\0\0\x02", "a version-2 index");
+        let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let mut at = 12;
+        for _ in 0..count {
+            let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
+            let len = usize::from(flags & 0xfff);
+            if &bytes[at + 62..at + 62 + len] == name {
+                bytes[at + 24..at + 28].copy_from_slice(&mode.to_be_bytes());
+            }
+            at += (62 + len + 8) / 8 * 8;
+        }
+        let end = bytes.len();
+        bytes[end - 20..].fill(0);
+        std::fs::write(index, bytes).unwrap();
+    }
+
+    /// A repository at `top` with one commit (`warden.toml`) and an index of generated entries
+    /// (`update-index -z --index-info`): regular files, executables, links, gitlinks (one of mode
+    /// 160755 in some cases), unmerged entries of stages 1 to 3, files present in the working
+    /// tree or not, an ignore rule some present files fall under, in some cases a skip-worktree
+    /// mark, and in some cases a nested repository (in the index or not).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one generator: each kind of entry made in its own step, in order"
+    )]
+    fn generated(top: &Path, seed: u64, kinds: &mut Kinds) -> Vec<Entry> {
+        let mut rng = Seeded(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        std::fs::create_dir_all(top).unwrap();
+        git(top, &[os("init"), os("-q")], b"");
+        std::fs::write(top.join("warden.toml"), "# policy\n").unwrap();
+        git(top, &[os("add"), os("warden.toml")], b"");
+        git(top, &[os("commit"), os("-qm"), os("base")], b"");
+        let head = String::from_utf8(git(top, &[os("rev-parse"), os("HEAD")], b"")).unwrap();
+        let blob = String::from_utf8(git(
+            top,
+            &[os("hash-object"), os("-w"), os("--stdin")],
+            b"x\n",
+        ))
+        .unwrap();
+        let mut paths = BTreeSet::new();
+        for _ in 0..8 + rng.below(40) {
+            let mut path = Vec::new();
+            for _ in 0..rng.below(3) {
+                path.extend_from_slice(DIRS[rng.below(DIRS.len())]);
+                path.push(b'/');
+            }
+            path.extend_from_slice(LEAVES[rng.below(LEAVES.len())]);
+            paths.insert(path);
+        }
+        let mut entries = Vec::new();
+        let mut info = Vec::new();
+        for path in paths {
+            let mode = ["100644", "100644", "100755", "120000", "160000"][rng.below(5)];
+            let stages = if mode != "160000" && rng.one_in(6) {
+                let mut stages: Vec<u8> = (1..=3).filter(|_| rng.one_in(2)).collect();
+                if stages.is_empty() {
+                    stages.push(2);
+                }
+                stages
+            } else {
+                vec![0]
+            };
+            let id = if mode == "160000" {
+                head.trim()
+            } else {
+                blob.trim()
+            };
+            for stage in &stages {
+                info.extend_from_slice(format!("{mode} {id} {stage}\t").as_bytes());
+                info.extend_from_slice(&path);
+                info.push(0);
+            }
+            let present = mode != "160000" && makeable(&path) && !rng.one_in(4);
+            if present {
+                let full = top.join(path_from_bytes(path.clone()));
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(&full, "x\n").unwrap();
+            }
+            entries.push(Entry { path, mode, stages });
+        }
+        if rng.one_in(2) {
+            std::fs::write(top.join(".gitignore"), "*.log\n").unwrap();
+        }
+        // untracked files whose names sort between the entries' (after `d/` files, between `f.log`
+        // and `fa`, between `g` and `g.log`): new staged paths among the left-out indexed ones
+        // (the Claude reviewer's finding 4 of lane LIST)
+        for name in ["d/e.rs", "f0", "g-new"] {
+            let full = top.join(name);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, "u\n").unwrap();
+        }
+        git(
+            top,
+            &[os("update-index"), os("-z"), os("--index-info")],
+            &info,
+        );
+        // a nested repository: untracked, or held by the index as a path
+        if rng.one_in(3) {
+            let nested = top.join("nest");
+            std::fs::create_dir_all(&nested).unwrap();
+            git(&nested, &[os("init"), os("-q")], b"");
+            std::fs::write(nested.join("n"), "n\n").unwrap();
+            git(&nested, &[os("add"), os("n")], b"");
+            git(&nested, &[os("commit"), os("-qm"), os("n")], b"");
+            if rng.one_in(2) {
+                kinds.nested += 1;
+                let mut line = format!("160000 {} 0\tnest", head.trim()).into_bytes();
+                line.push(0);
+                git(
+                    top,
+                    &[os("update-index"), os("-z"), os("--index-info")],
+                    &line,
+                );
+            }
+        }
+        let plain: Vec<&Entry> = entries
+            .iter()
+            .filter(|entry| entry.stages == [0] && entry.mode != "160000")
+            .collect();
+        if rng.one_in(4) && !plain.is_empty() {
+            let marked = &plain[rng.below(plain.len())].path;
+            let mut list = marked.clone();
+            list.push(0);
+            git(
+                top,
+                &[
+                    os("update-index"),
+                    os("--skip-worktree"),
+                    os("-z"),
+                    os("--stdin"),
+                ],
+                &list,
+            );
+        } else if rng.one_in(3)
+            && let Some(gitlink) = entries.iter().find(|entry| entry.mode == "160000")
+        {
+            set_index_mode(&top.join(".git/index"), &gitlink.path, 0o160_755);
+        }
+        entries
+    }
+
+    /// The records of a spill.
+    fn records_of(spilled: &Spilled) -> Vec<Vec<u8>> {
+        let mut records = spilled.records().unwrap();
+        let mut all = Vec::new();
+        while let Some(record) = records.next_record().unwrap() {
+            all.push(record.to_vec());
+        }
+        all
+    }
+
+    /// The facts the stream readers give for the generated repository of `seed`, beside those
+    /// of the whole reads, and the number of index entries; panics naming the seed and the fact
+    /// that differs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one case: each fact read by the stream and by the reference, and compared, in order"
+    )]
+    fn same_facts(dir: &Scratch, seed: u64, kinds: &mut Kinds) -> usize {
+        let top = dir.join(format!("case-{seed}"));
+        let entries = generated(&top, seed, kinds);
+        let options = options();
+        let deadline = deadline_after(std::time::Duration::from_secs(60));
+        let inside = Runner {
+            options: &options,
+            cwd: top.clone(),
+            deadline,
+            config_env: Vec::new(),
+        };
+        // the gitlinks
+        let look = SubmoduleLook {
+            options: &options,
+            deadline,
+            left: SUBMODULES_CAP,
+        };
+        let stream = look.gitlinks(&top);
+        let whole = gitlinks_whole(&options, &top, deadline);
+        assert_eq!(
+            stream,
+            whole,
+            "seed {seed}: the gitlinks differ ({} entries)",
+            entries.len()
+        );
+        // the index's paths and the skip-worktree mark
+        let spills = dir.join(format!("spill-{seed}"));
+        std::fs::create_dir(&spills).unwrap();
+        let whole = indexed_paths_whole(&inside);
+        let stream = indexed_paths(&inside, Some(Spill::new(&spills, "indexed").unwrap()));
+        let indexed = match (&stream, &whole) {
+            (Err(JudgePatchError::SkipWorktree), Err(JudgePatchError::SkipWorktree)) => {
+                // (counted from the pair of answers compared, not from the mark asked for:
+                // Astra's L2 of lane LIST)
+                kinds.skip_worktree += 1;
+                None
+            }
+            (Ok(Some(spilled)), Ok(paths)) => {
+                assert!(
+                    records_of(spilled) == *paths,
+                    "seed {seed}: the index's paths differ ({} paths whole)",
+                    paths.len()
+                );
+                Some(paths.clone())
+            }
+            (stream, whole) => panic!(
+                "seed {seed}: the skip-worktree answers differ: {} beside {}",
+                stream.is_ok(),
+                whole.is_ok()
+            ),
+        };
+        // the staged entries, and the intent-to-add filter on every other path
+        let listing = inside
+            .run(
+                "git ls-files",
+                &[os("ls-files"), os("--stage"), os("-z")],
+                &[0],
+                INDEX_LISTING_CAP,
+            )
+            .unwrap();
+        // (a gitlink of mode 160755 counted from the listing the readers compared)
+        kinds.odd_mode += usize::from(
+            listing
+                .split(|byte| *byte == 0)
+                .any(|record| record.starts_with(b"160755 ")),
+        );
+        let intended: BTreeSet<&[u8]> = entries
+            .iter()
+            .step_by(2)
+            .map(|entry| entry.path.as_slice())
+            .collect();
+        let (unmerged, kept) = staged_entries_whole(&listing, &intended);
+        kinds.unmerged += usize::from(unmerged);
+        let stream = inside
+            .listing_within(
+                "git ls-files",
+                &[os("ls-files"), os("--stage"), os("-z")],
+                Entries {
+                    spill: Spill::new(&spills, "entries").unwrap(),
+                    unmerged: false,
+                    unformed: false,
+                },
+                INDEX_RECORD_MOST,
+            )
+            .unwrap();
+        // (a gitlink of mode 160755 is in Git's form: `index_record` reads any mode)
+        let stream = stream.unwrap();
+        assert!(!stream.unformed, "seed {seed}: an entry read as unformed");
+        assert_eq!(
+            stream.unmerged,
+            unmerged,
+            "seed {seed}: the unmerged answers differ ({} entries)",
+            entries.len()
+        );
+        let all = stream.spill.done().unwrap();
+        let filtered =
+            without_intended(&all, &intended, Spill::new(&spills, "filtered").unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        filtered.file().unwrap().rewind().unwrap();
+        filtered.file().unwrap().read_to_end(&mut bytes).unwrap();
+        assert!(
+            bytes == kept,
+            "seed {seed}: the staged entries differ ({} bytes whole, {} streamed)",
+            kept.len(),
+            bytes.len()
+        );
+        let Some(indexed) = indexed else {
+            return entries.len();
+        };
+        // the nested repositories and the paths `git add --all` leaves out, after the hooks' own
+        // staging in a scratch repository
+        let from = source(&top, "HEAD", &options, deadline, Some(&spills)).unwrap();
+        let work = dir.join(format!("work-{seed}"));
+        std::fs::create_dir(&work).unwrap();
+        let repository = empty_repository(&from.store, &work, &options, deadline).unwrap();
+        let staging = Runner {
+            options: &options,
+            cwd: from.root.clone(),
+            deadline,
+            config_env: staging_env(&from, &repository).unwrap(),
+        };
+        staging
+            .run(
+                "git read-tree",
+                &[os("read-tree"), OsStr::new(&from.base)],
+                &[0],
+                4096,
+            )
+            .unwrap();
+        let others = staging
+            .run(
+                "git ls-files",
+                &[
+                    os("ls-files"),
+                    os("--others"),
+                    os("--exclude-standard"),
+                    os("-z"),
+                ],
+                &[0],
+                INDEX_LISTING_CAP,
+            )
+            .unwrap();
+        let nested = leave_nested_out(&staging, &repository, from.indexed.as_ref().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|path| {
+                use std::os::unix::ffi::OsStrExt as _;
+                path.as_os_str().as_bytes().to_vec()
+            })
+            .collect::<Vec<_>>();
+        kinds.left_nested += usize::from(!nested.is_empty());
+        assert!(
+            nested == nested_whole(&others, &indexed),
+            "seed {seed}: the nested repositories differ ({} found)",
+            nested.len()
+        );
+        staging
+            .run(
+                "git add",
+                &[os("add"), os("--all"), os("--"), os(".")],
+                &[0],
+                64 * 1024,
+            )
+            .unwrap();
+        let staged = staging
+            .run(
+                "git ls-files",
+                &[os("ls-files"), os("-z")],
+                &[0],
+                INDEX_LISTING_CAP,
+            )
+            .unwrap();
+        let keep = LeftOut::new(
+            from.root.clone(),
+            from.indexed.as_ref().unwrap(),
+            Spill::new(&spills, "left-out").unwrap(),
+        )
+        .unwrap();
+        let mut keep = staging
+            .listing_within(
+                "git ls-files",
+                &[os("ls-files"), os("-z")],
+                keep,
+                INDEX_RECORD_MOST,
+            )
+            .unwrap()
+            .unwrap();
+        keep.pass_below(None).unwrap();
+        let found = keep.found;
+        let streamed = records_of(&keep.out.done().unwrap());
+        let whole = left_out_whole(&from.root, &indexed, &staged);
+        kinds.left_out += usize::from(!whole.is_empty());
+        assert!(
+            streamed == whole && found == whole.len(),
+            "seed {seed}: the paths left out differ ({} whole, {} streamed)",
+            whole.len(),
+            streamed.len()
+        );
+        entries.len()
+    }
+
+    /// Property 3 of the lane: on 48 generated repositories the stream readers give the facts
+    /// the whole reads gave (the gitlinks, the skip-worktree mark, the index's paths, the staged
+    /// entries and the unmerged mark, the intent-to-add filter, the nested repositories, the
+    /// paths `git add --all` leaves out).
+    #[test]
+    fn the_streamed_listings_give_the_facts_the_whole_reads_gave() {
+        let dir = Scratch::new("list-differential");
+        let mut entries = 0;
+        let mut kinds = Kinds::default();
+        for seed in 1..=48 {
+            entries += same_facts(&dir, seed, &mut kinds);
+        }
+        // (the cases are not empty, and each kind is among them: a generator that made nothing
+        // of a kind would hold nothing of it)
+        assert!(entries > 48 * 8, "{entries} entries in all");
+        let Kinds {
+            skip_worktree,
+            unmerged,
+            odd_mode,
+            nested,
+            left_nested,
+            left_out,
+        } = kinds;
+        assert!(
+            [
+                skip_worktree,
+                unmerged,
+                odd_mode,
+                nested,
+                left_nested,
+                left_out
+            ]
+            .iter()
+            .all(|count| *count > 0),
+            "kinds: skip-worktree {skip_worktree}, unmerged {unmerged}, 160755 {odd_mode}, nested in the index {nested}, nested left out {left_nested}, paths left out {left_out}"
+        );
+    }
+
+    /// The merge leaves nothing out on input it cannot trust: a staged record before the one
+    /// ahead of it, and an index listing out of order, are errors that name the order.
+    #[test]
+    fn a_listing_out_of_order_is_an_error_never_a_dropped_path() {
+        let dir = Scratch::new("list-order");
+        let mut indexed = Spill::new(dir.path(), "indexed").unwrap();
+        for path in [b"a".as_slice(), b"b", b"c"] {
+            indexed.push(path).unwrap();
+        }
+        let indexed = indexed.done().unwrap();
+        // (control: in order, `b` is staged, `a` and `c` are left out where they exist)
+        std::fs::write(dir.join("a"), "").unwrap();
+        std::fs::write(dir.join("c"), "").unwrap();
+        let mut keep = LeftOut::new(
+            dir.path().to_path_buf(),
+            &indexed,
+            Spill::new(dir.path(), "out").unwrap(),
+        )
+        .unwrap();
+        keep.raw(b"b").unwrap();
+        keep.pass_below(None).unwrap();
+        assert_eq!(
+            records_of(&keep.out.done().unwrap()),
+            [b"a".to_vec(), b"c".to_vec()],
+            "(control)"
+        );
+        let mut keep = LeftOut::new(
+            dir.path().to_path_buf(),
+            &indexed,
+            Spill::new(dir.path(), "out-2").unwrap(),
+        )
+        .unwrap();
+        keep.raw(b"c").unwrap();
+        assert_eq!(
+            keep.raw(b"b"),
+            Err(ListingStop::Order),
+            "a staged record out of order was taken"
+        );
+        let mut keep = Indexed {
+            skip_worktree: false,
+            unformed: false,
+            unordered: false,
+            last: Vec::new(),
+            spill: None,
+        };
+        keep.raw(b"H b").unwrap();
+        keep.raw(b"H a").unwrap();
+        assert!(keep.unordered, "an index listing out of order was taken");
+        let words = listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            ListingStop::Order,
+            "",
+            &options(),
+        )
+        .to_string();
+        assert!(
+            words.contains("out of the order Git writes them in"),
+            "{words}"
+        );
+    }
+
+    /// The `-t` listing: a skip-worktree record answers before a record not in the listing's
+    /// form, wherever each stands, and such a record alone is an error in the gitlinks'
+    /// listing's words.
+    #[test]
+    fn a_skip_worktree_mark_answers_before_a_record_not_in_the_listings_form() {
+        for records in [
+            [b"S a".as_slice(), b"H x//y"],
+            [b"H x//y", b"S a"],
+            [b"H x/../y", b"S a"],
+            [b"Q a", b"S b"],
+        ] {
+            let mut keep = Indexed {
+                skip_worktree: false,
+                unformed: false,
+                unordered: false,
+                last: Vec::new(),
+                spill: None,
+            };
+            for record in records {
+                keep.raw(record).unwrap();
+            }
+            assert!(
+                keep.skip_worktree && keep.unformed == (records[0] != b"S a"),
+                "a skip-worktree mark did not answer first ({} records)",
+                records.len()
+            );
+        }
+        let mut keep = Indexed {
+            skip_worktree: false,
+            unformed: false,
+            unordered: false,
+            last: Vec::new(),
+            spill: None,
+        };
+        keep.raw(b"H x//y").unwrap();
+        assert!(keep.unformed && !keep.skip_worktree);
+        let words = listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            ListingStop::Form,
+            "",
+            &options(),
+        )
+        .to_string();
+        assert!(
+            words.ends_with("git ls-files listed a record that is not in the form Git writes"),
+            "{words}"
+        );
+    }
+
+    /// A spill: made exclusively (a link at its name is not followed and is left as it is),
+    /// mode 0600, its name gone at once; past its bound it stops the listing, and a write that
+    /// fails stops it too, never a cut listing passed on.
+    #[test]
+    fn a_spill_has_no_name_is_the_users_alone_and_is_never_passed_on_cut() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        let dir = Scratch::new("list-spill");
+        let mut spill = Spill::new(dir.path(), "s").unwrap();
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "a spill kept its name"
+        );
+        assert_eq!(
+            spill.out.get_ref().metadata().unwrap().mode() & 0o777,
+            0o600
+        );
+        spill.push(b"one").unwrap();
+        spill.push(b"two").unwrap();
+        assert_eq!(
+            records_of(&spill.done().unwrap()),
+            [b"one".to_vec(), b"two".to_vec()]
+        );
+        // a link at the name: refused, and what it leads to is not made or written
+        symlink(dir.join("target"), dir.join("l")).unwrap();
+        assert!(Spill::new(dir.path(), "l").is_err(), "a link was followed");
+        assert!(!dir.join("target").exists(), "a link's target was made");
+        // the bound: a record past it stops the listing in the bound's words
+        let mut small = Spill::within(dir.path(), "small", 8).unwrap();
+        small.push(b"1234").unwrap();
+        assert_eq!(
+            small.push(b"1234"),
+            Err(ListingStop::Kept),
+            "a record past the spill's bound was taken"
+        );
+        let words = listing_stopped(
+            "git ls-files",
+            "git ls-files",
+            ListingStop::Kept,
+            "`git ls-files -t` lists more than 1 GiB of paths, the most a hook writes of a listing",
+            &options(),
+        )
+        .to_string();
+        assert!(
+            words.contains("the repository is too large for the hooks' Git reading"),
+            "{words}"
+        );
+        // a write that fails (a file opened for reading only): at the write or when it is
+        // flushed, never a spill taken as whole
+        std::fs::write(dir.join("ro"), "").unwrap();
+        let mut failing = Spill::of(std::fs::File::open(dir.join("ro")).unwrap(), SPILL_MOST);
+        let pushed = failing.push(b"short");
+        assert!(
+            pushed == Err(ListingStop::Spill) || failing.done().is_err(),
+            "a write that failed was taken"
+        );
+        let mut failing = Spill::of(std::fs::File::open(dir.join("ro")).unwrap(), SPILL_MOST);
+        assert_eq!(
+            failing.push(&vec![b'x'; 128 * 1024]),
+            Err(ListingStop::Spill),
+            "a long write that failed was taken"
+        );
+    }
+
+    /// The gitlinks' listing keeps every gitlink, checked out or not (the 256 counts the
+    /// checked-out ones as they are looked into), each path once; and a listing cut by the
+    /// deadline is Git's timeout, as before.
+    #[test]
+    fn every_gitlink_is_kept_once_and_a_listing_cut_by_the_deadline_is_a_timeout() {
+        let dir = Scratch::new("list-gitlinks");
+        let top = dir.join("r");
+        std::fs::create_dir(&top).unwrap();
+        git(&top, &[os("init"), os("-q")], b"");
+        std::fs::write(top.join("a"), "a\n").unwrap();
+        git(&top, &[os("add"), os("a")], b"");
+        git(&top, &[os("commit"), os("-qm"), os("a")], b"");
+        let head = String::from_utf8(git(&top, &[os("rev-parse"), os("HEAD")], b"")).unwrap();
+        let mut info = Vec::new();
+        for n in 0..300 {
+            info.extend_from_slice(format!("160000 {} 0\tsub{n:04}\0", head.trim()).as_bytes());
+        }
+        // an unmerged gitlink: its stages once
+        for stage in 1..=3 {
+            info.extend_from_slice(format!("160000 {} {stage}\tzz\0", head.trim()).as_bytes());
+        }
+        git(
+            &top,
+            &[os("update-index"), os("-z"), os("--index-info")],
+            &info,
+        );
+        let options = options();
+        let look = SubmoduleLook {
+            options: &options,
+            deadline: deadline_after(std::time::Duration::from_secs(60)),
+            left: SUBMODULES_CAP,
+        };
+        let found = look
+            .gitlinks(&top)
+            .expect("300 gitlinks not checked out were refused");
+        assert_eq!(found.len(), 301, "{} gitlinks kept", found.len());
+        assert_eq!(found.last().map(Vec::as_slice), Some(b"zz".as_slice()));
+        assert_eq!(
+            dirty_submodules(&top, &options).unwrap(),
+            Vec::<String>::new(),
+            "300 gitlinks not checked out were refused or found dirty"
+        );
+        assert!(has_gitlinks(&top, &options).unwrap());
+        // the cut made certain: a Git that sleeps before it runs, so it cannot have listed
+        // everything when the deadline is first looked at (the Claude reviewer's finding 1)
+        let sleeping = OsString::from(dir.join("sleeping-git"));
+        made_program(
+            Path::new(&sleeping),
+            "#!/bin/sh\nsleep 2\nexec git \"$@\"\n",
+        );
+        let slow = GitAcquireOptions {
+            git_program: sleeping,
+            ..options.clone()
+        };
+        let control = SubmoduleLook {
+            options: &slow,
+            deadline: deadline_after(std::time::Duration::from_secs(60)),
+            left: SUBMODULES_CAP,
+        };
+        assert_eq!(
+            control.gitlinks(&top).map(|found| found.len()),
+            Ok(301),
+            "(control) the sleeping Git did not list the gitlinks"
+        );
+        let cut = SubmoduleLook {
+            options: &slow,
+            deadline: deadline_after(std::time::Duration::from_millis(200)),
+            left: SUBMODULES_CAP,
+        };
+        assert!(
+            matches!(cut.gitlinks(&top), Err(GitAcquireError::TimedOut { .. })),
+            "a listing cut by the deadline was not a timeout"
+        );
+    }
+
+    /// A program at `path` with the text `body`, written by a child process: a file this process
+    /// had open for writing can still be busy when another test thread forks (ETXTBSY).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: writes a stand-in program through a child process"
+    )]
+    fn made_program(path: &Path, body: &str) {
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                body,
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the program was not made");
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod own_tree_look_tests {
+    //! Lane HOOKS-2, place 10 (register KI-401's investigation): the session's own working tree
+    //! whose `.git` cannot be looked at. Before, `exists()` made every failure "not there" and the
+    //! tree's `HEAD` reflog was passed over with no word. These run the real Git on a real
+    //! repository; only the look at each tree's directory and `.git` is given each failure (no
+    //! real file system condition makes that look fail while Git itself still works: the lane's
+    //! measurement A to E).
+    use super::*;
+    use deep_diff_forge_testkit::Scratch;
+    use std::path::PathBuf;
+
+    /// EACCES, ENOTDIR, EIO, ELOOP, ENAMETOOLONG: each with the number this system gives it.
+    #[cfg(target_os = "linux")]
+    const ERRNOS: [(&str, i32); 5] = [
+        ("EACCES", 13),
+        ("ENOTDIR", 20),
+        ("EIO", 5),
+        ("ELOOP", 40),
+        ("ENAMETOOLONG", 36),
+    ];
+    #[cfg(not(target_os = "linux"))]
+    const ERRNOS: [(&str, i32); 5] = [
+        ("EACCES", 13),
+        ("ENOTDIR", 20),
+        ("EIO", 5),
+        ("ELOOP", 62),
+        ("ENAMETOOLONG", 63),
+    ];
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn options() -> GitAcquireOptions {
+        GitAcquireOptions {
+            env: vec![
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ],
+            ..GitAcquireOptions::default()
+        }
+    }
+
+    /// A commit in `tree` that only its `HEAD` reflog names: committed, then the branch put back.
+    fn only_in_reflog(tree: &Path, name: &str) -> String {
+        std::fs::write(tree.join(name), name).unwrap();
+        git(tree, &["add", name]);
+        git(tree, &["commit", "-qm", name]);
+        let id = git(tree, &["rev-parse", "HEAD"]);
+        git(tree, &["reset", "-q", "--hard", "HEAD~1"]);
+        id
+    }
+
+    /// The main tree with a reflog-only commit `mine`; a linked tree `other` with a reflog-only
+    /// commit of its own; a tag on a third commit. Returns the main tree, the other tree and the
+    /// three ids.
+    fn project(dir: &Scratch) -> (PathBuf, PathBuf, [String; 3]) {
+        let top = dir.path().join("repo");
+        std::fs::create_dir(&top).unwrap();
+        git(&top, &["init", "-q"]);
+        std::fs::write(top.join("a"), "a").unwrap();
+        git(&top, &["add", "a"]);
+        git(&top, &["commit", "-qm", "base"]);
+        git(&top, &["commit", "-q", "--allow-empty", "-m", "tagged"]);
+        let tagged = git(&top, &["rev-parse", "HEAD"]);
+        git(&top, &["tag", "t"]);
+        git(&top, &["reset", "-q", "--hard", "HEAD~1"]);
+        let other = dir.path().join("other");
+        git(
+            &top,
+            &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+        );
+        let theirs = only_in_reflog(&other, "o");
+        let mine = only_in_reflog(&top, "m");
+        let top = std::fs::canonicalize(top).unwrap();
+        let other = std::fs::canonicalize(other).unwrap();
+        (top, other, [mine, theirs, tagged])
+    }
+
+    /// The real look, except that `failing` fails with `error()`.
+    fn failing_at(
+        failing: PathBuf,
+        error: impl Fn() -> std::io::Error,
+    ) -> impl Fn(&Path) -> std::io::Result<bool> {
+        move |path: &Path| {
+            if path == failing {
+                Err(error())
+            } else {
+                look_at(path)
+            }
+        }
+    }
+
+    /// The control: with the real look every source is read, the session's own reflog included,
+    /// and nothing is said.
+    #[test]
+    fn with_the_real_look_every_reflog_is_read() {
+        let dir = Scratch::new("own-tree-look-control");
+        let (top, _, [mine, theirs, tagged]) = project(&dir);
+        let (ids, unseen) = named_commits_looked(&top, Named::Own, &options(), &look_at).unwrap();
+        for id in [&mine, &theirs, &tagged] {
+            assert!(ids.contains(id), "{id} not found: {ids:?}");
+        }
+        assert_eq!(unseen, None);
+    }
+
+    /// Each failure of the look at the session's own `.git` (five system errors, one with no
+    /// number, and "not there"): the cause is given, in the system's words and bounded; the
+    /// commit only the own reflog names is not among the ids; every other source still is (the
+    /// other tree's reflog, the tag). The same failure at the own tree's directory: the same.
+    #[test]
+    fn a_look_at_the_own_tree_that_fails_is_given_as_a_cause_and_nothing_else_is_lost() {
+        let dir = Scratch::new("own-tree-look-fails");
+        let (top, _, [mine, theirs, tagged]) = project(&dir);
+        let mut errors: Vec<(String, Box<dyn Fn() -> std::io::Error>)> = ERRNOS
+            .iter()
+            .map(|(name, code)| {
+                let code = *code;
+                (
+                    (*name).to_owned(),
+                    Box::new(move || std::io::Error::from_raw_os_error(code))
+                        as Box<dyn Fn() -> std::io::Error>,
+                )
+            })
+            .collect();
+        errors.push((
+            "no errno".to_owned(),
+            Box::new(|| std::io::Error::other("a failure with no number")),
+        ));
+        errors.push((
+            "not there".to_owned(),
+            Box::new(|| std::io::Error::from(std::io::ErrorKind::NotFound)),
+        ));
+        for (name, error) in &errors {
+            for at in [top.join(".git"), top.clone()] {
+                let look = failing_at(at.clone(), error);
+                let (ids, unseen) =
+                    named_commits_looked(&top, Named::Own, &options(), &look).unwrap();
+                let cause = unseen.unwrap_or_else(|| panic!("{name} at {at:?}: no cause given"));
+                assert!(
+                    cause.len() < 300 && !cause.contains('\n'),
+                    "{name}: the cause is not bounded: {cause:?}"
+                );
+                let what = if at == top {
+                    "its directory"
+                } else {
+                    "its `.git`"
+                };
+                assert!(cause.starts_with(what), "{name}: {cause:?}");
+                if name == "not there" {
+                    assert!(cause.ends_with("is not there"), "{name}: {cause:?}");
+                } else {
+                    assert!(cause.contains(&error().to_string()), "{name}: {cause:?}");
+                }
+                assert!(!ids.contains(&mine), "{name}: the unseen reflog was read");
+                for id in [&theirs, &tagged] {
+                    assert!(ids.contains(id), "{name}: {id} of another source lost");
+                }
+            }
+        }
+    }
+
+    /// Another tree that is not there keeps its treatment ("gone": not usable, its reflog not
+    /// read) and is no cause of the session's own tree; one whose look fails for another cause
+    /// is not usable either, its cause kept with it.
+    #[test]
+    fn another_tree_not_there_is_gone_as_before_and_no_cause_of_the_own_tree() {
+        let dir = Scratch::new("own-tree-look-other");
+        let (top, other, [mine, theirs, tagged]) = project(&dir);
+        let gone = failing_at(other.join(".git"), || {
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        });
+        let (ids, unseen) = named_commits_looked(&top, Named::Own, &options(), &gone).unwrap();
+        assert_eq!(unseen, None);
+        assert!(ids.contains(&mine) && ids.contains(&tagged) && !ids.contains(&theirs));
+        let trees = worktrees_looked(&top, &options(), &gone).unwrap();
+        let listed = trees.iter().find(|tree| tree.path == other).unwrap();
+        assert!(!listed.usable);
+        assert_eq!(listed.unseen.as_deref(), Some("its `.git` is not there"));
+        let denied = failing_at(other.join(".git"), || std::io::Error::from_raw_os_error(13));
+        let trees = worktrees_looked(&top, &options(), &denied).unwrap();
+        let listed = trees.iter().find(|tree| tree.path == other).unwrap();
+        assert!(!listed.usable);
+        assert!(
+            listed
+                .unseen
+                .as_deref()
+                .is_some_and(|cause| cause.starts_with("its `.git` could not be looked at: ")),
+            "{listed:?}"
+        );
     }
 }

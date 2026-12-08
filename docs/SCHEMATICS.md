@@ -27,7 +27,7 @@ Status labels: **shipped** is everything in this list; **planned** (unowned) are
   `--cluster [--parallel serial|auto|N]` runs bounded parallel `patch` and `risk` lanes.
 - **Withdrawn 2026-10-31:** the `chain`, `cluster` and `loom` top-level subcommands, each refused
   with exit 2 and its replacement (`deep-diff-forge --help`, "WITHDRAWN").
-- **No shared cache:** the daemon holds bounded LRU sessions only (64 sessions / 128 MiB retained);
+- **No shared cache:** the daemon holds bounded LRU sessions only (64 sessions / 128 MiB accounted);
   `daemon.health` reports `cache_entries: 0` (`crates/deep-diff-forge-daemon/src/handler.rs`,
   decision D-03).
 
@@ -228,7 +228,7 @@ flowchart TB
     subgraph Outputs["Canonical ranking, diagnostics and gates"]
         Rank["rank.rs: deterministic score + tie-breakers -> deep-diff-forge.rank.v0 + build-time tool.scorer_sha256"]
         Diag["diagnostics.rs + vocabulary.rs -> deep-diff-forge.diagnostics.v0 (label@line, label@file, case repairs, agent/person audience)"]
-        Gate["fail_on.rs: --fail-on LIST -> exit 7 (fail_on_label, fail_on_truncated)"]
+        Gate["fail_on.rs: --fail-on LIST -> exit 7 (fail_on_label, fail_on_truncated, fail_on_unread)"]
         Page["daemon/pages.rs: byte-exact whole-diagnostic paging + document_sha256"]
     end
 
@@ -263,7 +263,7 @@ flowchart TB
 
     subgraph State["User state dir ($XDG_STATE_HOME/deep-diff-forge/hooks)"]
         Key["32-byte user key file -> RFC 2104 HMAC-SHA-256 (core::hmac_sha256_hex)"]
-        V13["deep-diff-forge.hook-state.v13 (strict version/migration policy, keyed finding/block/notice digests)"]
+        V14["deep-diff-forge.hook-state.v14 (strict version/migration policy, keyed finding/block/notice digests)"]
         BaseList["Session baseline commit list + bound project root and base commit"]
     end
 
@@ -284,16 +284,16 @@ flowchart TB
     end
 
     EV1 --> BaseList
-    EV1 --> V13
-    Key --> V13
+    EV1 --> V14
+    Key --> V14
 
-    EV2 --> V13
+    EV2 --> V14
     EV2 --> AdvDiag --> AdvOut
 
-    EV3 --> V13
+    EV3 --> V14
     EV3 --> BaseList
     EV3 --> Units --> Warden --> Decide
-    Decide --> V13
+    Decide --> V14
     Decide --> Log
     Log --> Tools
 ```
@@ -321,7 +321,7 @@ flowchart LR
     subgraph EngineBox["deep-diff-forge-daemon Engine (Protocol 3)"]
         Admit["admission.rs: 160 MiB shared read budget + 128 MiB FIFO in-flight cap (30 s wait)"]
         Dispatch["handler.rs dispatch: 17 JSON-RPC methods"]
-        Sessions["Sessions table: max 64 LRU / 128 MiB retained (cache_entries: 0)"]
+        Sessions["Sessions table: max 64 LRU / 128 MiB accounted (cache_entries: 0)"]
         Views["views.rs + pages.rs: byte-exact paging + unified invisible-char escaping"]
         Metrics["metrics.rs + exposition.rs: JSON + Prometheus metrics"]
     end
@@ -405,7 +405,7 @@ flowchart LR
 | Interactive TUI | `deep-diff-forge review` owns terminal event loop (ratatui). | Interactive review cockpit, mouse/keyboard, `--findings`, `--probe`. | Shipped. |
 | Local daemon | `deep-diff-forge daemon` serves JSON-RPC 2.0 over Unix socket. | Multi-client local sessions, Protocol 3, Prometheus/JSON metrics. | Shipped (opt-in; 8 data + 2 control slots, 160 MiB read / 128 MiB in-flight caps, 64 LRU sessions, `cache_entries: 0`). |
 | Stdio RPC / MCP | `deep-diff-forge rpc`, `deep-diff-forge mcp`. | Coding agents and scripts without a daemon (Python `StdioClient`, 9 MCP tools). | Shipped. |
-| Agent hooks | `deep-diff-forge agent hook session-start\|post-tool\|stop`. | Live Claude Code advice (`diagnostics.v0`), stop judging (`forge-warden`), ledger. | Shipped (`hook-state.v13`, `.git/deep-diff-forge/ledger.jsonl`). |
+| Agent hooks | `deep-diff-forge agent hook session-start\|post-tool\|stop`. | Live Claude Code advice (`diagnostics.v0`), stop judging (`forge-warden`), ledger. | Shipped (`hook-state.v14`, `.git/deep-diff-forge/ledger.jsonl`). |
 | Review council | `deep-diff-forge council prepare\|review\|gate\|status\|export-tuicr\|import-tuicr`. | Multi-provider adversarial review + rootless Podman gates + human journal. | Shipped (council exit codes `0`, `3`, `4`, `7`). |
 | Parallel lanes | `--cluster [--parallel serial\|auto\|N]` on `--stdin-patch` / `--git-*` / `<old> <new>`. | Bounded local parallelism over `patch` and `risk` dimensions. | Shipped (`cluster` top-level subcommand withdrawn 2026-10-31 -> exit 2). |
 | Chain / Loom runners | `deep-diff-forge chain`, `deep-diff-forge loom`. | Historical target subcommands. | Withdrawn 2026-10-31 -> exit 2 (`--jsonl` uses `pipeline` stages). |
@@ -445,7 +445,7 @@ deep-diff-forge/
 | CLI & machine schemas | Stable (`review.v0`, `rank.v0`, `diagnostics.v0`, `ddf.result.v1`, `findings.v0`) | `crates/deep-diff-forge-cli/src/{main,contract,refusal}.rs` | Humans, Bash, CI, coding agents. |
 | Daemon JSON-RPC 2.0 | Additive Protocol 3 (17 methods via `engine.methods`) | `crates/deep-diff-forge-daemon/src/{protocol,handler,pages,views}.rs` | Local daemons, `rpc`, SDKs. |
 | MCP stdio server | Dual-era (`2026-07-28` + legacy, 9 read-only tools) | `crates/deep-diff-forge-cli/src/mcp.rs` | Claude Code, Codex, MCP hosts. |
-| Agent hook & ledger | Versioned (`hook-state.v13`, ledger v1, 50 `ReasonClass` codes) | `crates/deep-diff-forge-cli/src/{hook,hook_run,ledger,reason,verdict_v2}.rs` | Claude Code hooks, `forge-warden`, branch verification. |
+| Agent hook & ledger | Versioned (`hook-state.v14`, ledger v1, 50 `ReasonClass` codes) | `crates/deep-diff-forge-cli/src/{hook,hook_run,ledger,reason,verdict_v2}.rs` | Claude Code hooks, `forge-warden`, branch verification. |
 | Review council & journal | Versioned (`decision.v1`, council exits `0`/`3`/`4`/`7`) | `crates/deep-diff-forge-review/src/{lib,model,journal,tuicr}.rs` | Adversarial review operators, `tuicr` users. |
 | Engine internals | Internal workspace APIs | `patch`, `graph`, `syntax`, `projection`, `pipeline`, `cluster`, `agent`, `learning` | Workspace crates only. |
 

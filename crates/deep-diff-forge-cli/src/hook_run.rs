@@ -48,12 +48,13 @@ use crate::hook::{
     self, Event, Finding, Holds, Input, Judged, StartBase, StopDecision, TreeJudged,
 };
 use deep_diff_forge_core::PatchLineKind;
-use deep_diff_forge_core::process::{Limits, run_bounded};
+use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
 use deep_diff_forge_patch::{
-    CommitAndParent, GitAcquireError, GitAcquireOptions, HeadState, InputGuards, JudgePatchError,
-    Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond, dirty_submodules,
-    file_at_commit, has_uncommitted_changes, head_contains, head_state, judge_patch_probed,
-    named_commits, repository_dirs, staged_patch, worktrees,
+    CommitAndParent, GitAcquireError, GitAcquireOptions, GitEnvironment, HeadState, InputGuards,
+    JudgePatchError, Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
+    dirty_submodules, file_at_commit, has_commits_beyond, has_uncommitted_changes, head_contains,
+    head_state, judge_patch_probed, named_commits, named_commits_seen, ref_snapshot,
+    refs_containing, repository_dirs, staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -178,24 +179,48 @@ impl Deadline {
         }
     }
 
-    /// Git options whose time limit is the time that is left, and with this deadline's
-    /// ceiling ([`Deadline::with_project`]).
+    /// Git options whose time limit is the time that is left, with this deadline's ceiling
+    /// ([`Deadline::with_project`]), started from the hooks' named environment
+    /// ([`hooks_git_environment`]) and with `LC_ALL=C` (lane HOOKS-ENV: Git's own words, which two
+    /// readings of the hooks look for, are the English ones on every call; before, only the
+    /// repository's discovery set it).
     fn git(self) -> GitAcquireOptions {
+        let mut env: Vec<(OsString, OsString)> = self
+            .ceiling
+            .map(|ceiling| {
+                (
+                    OsString::from("GIT_CEILING_DIRECTORIES"),
+                    ceiling.to_os_string(),
+                )
+            })
+            .into_iter()
+            .collect();
+        env.push((OsString::from("LC_ALL"), OsString::from("C")));
         GitAcquireOptions {
             time_limit: self.left(),
-            env: self
-                .ceiling
-                .map(|ceiling| {
-                    (
-                        OsString::from("GIT_CEILING_DIRECTORIES"),
-                        ceiling.to_os_string(),
-                    )
-                })
-                .into_iter()
-                .collect(),
+            env,
+            environment: hooks_git_environment().clone(),
             ..GitAcquireOptions::default()
         }
     }
+}
+
+/// What the hooks' own Git starts with (lane HOOKS-ENV, register KI-365, ruling 0 of the lane): a
+/// cleared environment with the names of `deep_diff_forge_core::git::hooks_environment` taken from
+/// the hook's own, read once a process; or, where the caller's `GIT_CONFIG_COUNT` set is not well
+/// formed, no Git at all, every call refused with words that name the variable. Before, the hooks'
+/// Git inherited the hook's whole environment less `ENV_REMOVED`, and an inherited variable outside
+/// that list could stop it before the judge (`GIT_CONFIG_PARAMETERS`, `GIT_ALLOC_LIMIT`, the two
+/// glob pathspec flags together; measured) or make it write a trace of its arguments and the
+/// scratch's paths into a file the variable named (`GIT_TRACE`).
+fn hooks_git_environment() -> &'static GitEnvironment {
+    static ONCE: std::sync::OnceLock<GitEnvironment> = std::sync::OnceLock::new();
+    ONCE.get_or_init(
+        || match deep_diff_forge_core::git::hooks_environment(std::env::vars_os()) {
+            Ok(kept) => GitEnvironment::Named(kept),
+            Err(words) => GitEnvironment::Refused(words),
+        },
+    )
 }
 
 /// The `GIT_CEILING_DIRECTORIES` the hook was started with, when it has one.
@@ -251,27 +276,33 @@ fn ceiling_without(ceiling: &OsStr, trees: &[PathBuf]) -> OsString {
 /// A Git failure in words that do not change from one hook to the next: the time limit of a
 /// call is whatever its hook had left, and a reason that named it would be a new reason at
 /// every tool call ([`notice`] tells each reason once).
+///
+/// A failing Git command is named with its exit status and a fixed sentence, never with Git's
+/// own words (lane C2 of 0.11.2, `SECURITY.md`'s threat table, row 6): its last `fatal:` or
+/// `error:` line was repeated, and it can quote a value of a file the repository's configuration
+/// includes from outside the agent's workspace (Vesper's M3 input, measured in C1 for
+/// `review.change`). `review.change` says the same since C1.
 fn git_words(error: &GitAcquireError) -> String {
     match error {
         GitAcquireError::TimedOut { command, .. } => {
             format!("`{command}` did not finish in the time a hook has and was stopped")
         }
-        // Git's reason is its `fatal:` or `error:` line; a hint it prints first used to be all
-        // that a message had room for (fifth independent review of the hooks, HR5-L-4).
         GitAcquireError::CommandFailed {
-            command, stderr, ..
+            command,
+            code,
+            stderr,
         } => {
-            let lines = || {
-                stderr
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
+            let ended = code.map_or_else(
+                || "was stopped by a signal".to_owned(),
+                |code| format!("exited with status {code}"),
+            );
+            // (one cause is said in DDF's own words, found in Git's: what a person can repair)
+            let owner = if stderr.contains("detected dubious ownership") {
+                ": Git refuses a repository of dubious ownership (another user owns it; see `git config safe.directory`)"
+            } else {
+                ""
             };
-            let reason = lines()
-                .rfind(|line| line.starts_with("fatal:") || line.starts_with("error:"))
-                .or_else(|| lines().next_back())
-                .unwrap_or("it wrote no reason");
-            format!("`{command}` failed: {reason}")
+            format!("`{command}` {ended}{owner} ({GIT_WORDS_KEPT})")
         }
         // (a refusal of the hooks' own, with its reason: "invalid Git selection:" in front
         // of it said nothing of it)
@@ -279,6 +310,21 @@ fn git_words(error: &GitAcquireError) -> String {
         other => other.to_string(),
     }
 }
+
+/// [`git_words`] for a patch that could not be made: a Git failure as [`git_words`] says it, the
+/// other causes in their own words.
+fn patch_words(error: &JudgePatchError) -> String {
+    match error {
+        JudgePatchError::Failed(error) | JudgePatchError::Unreadable { error, .. } => {
+            git_words(error)
+        }
+        other => other.to_string(),
+    }
+}
+
+/// What [`git_words`] says in place of Git's own words.
+const GIT_WORDS_KEPT: &str =
+    "Git's words are not repeated here: run the command in the repository to see them";
 
 /// `agent hook <event> --client claude […]`.
 pub(crate) fn run(args: &[String]) {
@@ -561,11 +607,17 @@ fn find(dir: &Path, deadline: Deadline) -> Found {
     if !dir.is_dir() {
         return Found::Gone;
     }
-    let mut options = deadline.git();
-    // Git's words are read below, so they must be the ones it was written with.
-    options
-        .env
-        .push((OsString::from("LC_ALL"), OsString::from("C")));
+    // No Git is started on a caller's `GIT_CONFIG_COUNT` set that is not well formed: its words
+    // are said as they are, without "Git could not say …" (ruling 1 of lane HOOKS-ENV, the
+    // Claude reviewer's finding 5).
+    if let GitEnvironment::Refused(words) = hooks_git_environment() {
+        return Found::Failed {
+            reason: words.clone(),
+            words: words.clone(),
+        };
+    }
+    // Git's words are read below: every hooks' Git call has `LC_ALL=C` ([`Deadline::git`]).
+    let options = deadline.git();
     match repository_dirs(dir, &options) {
         Ok(dirs) => placed(dir, dirs),
         Err(ref error @ GitAcquireError::CommandFailed { ref stderr, .. })
@@ -702,6 +754,40 @@ fn clear_stale(own: &Path) {
     }
 }
 
+/// [`clear_stale`] through the open directory `at` (lane HOOKS-ENV, register KI-366): its entries
+/// are listed, locked and removed through it, never by its name, so what is cleared is cleared in
+/// the directory that was checked, whatever its name names by then.
+fn clear_stale_at(at: &At) {
+    let Ok(names) = at.names(STALE_LOOKED_AT) else {
+        return;
+    };
+    let proc = Path::new("/proc/self").exists();
+    for (name, is_dir) in names {
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("tmp-")) else {
+            continue;
+        };
+        if !is_dir {
+            continue;
+        }
+        let ours = rest.strip_prefix('r').is_some_and(|hex| {
+            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        let name = Path::new(&name);
+        if ours {
+            if let Ok(lock) = at.lock_dir(name) {
+                let _ = at.remove_tree(name);
+                drop(lock);
+            }
+        } else if proc
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && !Path::new("/proc").join(rest).exists()
+        {
+            let _ = at.remove_tree(name);
+        }
+    }
+}
+
 /// Take the lock of the directory at `dir` without waiting, never through a link.
 fn lock_directory(dir: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, nix::errno::Errno> {
     use nix::fcntl::{Flock, FlockArg};
@@ -723,48 +809,104 @@ pub(crate) fn random_hex() -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// A directory of this process, removed when the hook is done, and locked while it is used
-/// (the lock, where the file system has locks). A hook that was killed leaves its directory
-/// behind, unlocked; the next hook of the repository removes it ([`clear_stale`]).
+/// A directory of this process, of mode 0700, removed when the hook is done, and locked while it
+/// is used (the lock, where the file system has locks), in the hooks' scratch directory
+/// ([`scratch_base_at`]). A hook that was killed leaves its directory behind, unlocked; the next
+/// hook removes it ([`clear_stale`]), whichever repository it judges.
 struct Scratch(
     PathBuf,
     #[expect(dead_code, reason = "held for its lock")] Option<nix::fcntl::Flock<std::fs::File>>,
+    /// The scratch directory it was made in, held open, and its own name there: it is removed
+    /// through that directory, whatever the name of the directory names by then (lane HOOKS-ENV,
+    /// register KI-366).
+    Option<(At, PathBuf)>,
 );
 
 impl Scratch {
-    fn new(own: &Path) -> Result<Self, String> {
+    /// A scratch directory of this process for a hook of the project at `place` (a stop's
+    /// directory `cwd`), in the hooks' scratch directory ([`scratch_base_at`]). The hooks' own directory under the project's Git
+    /// common directory is looked at (and made) as before, though no scratch is made there now:
+    /// a symbolic link or a file there still makes the hook refuse with its words, as it did
+    /// (nothing that refused before 0.11.2 is let through by the move); and what a build before
+    /// 0.11.2 left there (`tmp-…`) is cleared as before, never through a link.
+    fn new(place: &Place, cwd: Option<&Path>) -> Result<Self, String> {
+        own_directory(&place.own)?;
+        clear_stale(&place.own);
+        let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
+        Self::made(place, cwd, &named, nix::unistd::geteuid().as_raw(), || {})
+    }
+
+    /// [`Scratch::new`] for the scratch directory `named`, the effective user `euid`, and
+    /// `between` run once the scratch directory and its parent are open and checked and before
+    /// anything is written into it (a test's seam: [`scratch_base_at`]). The `.gitignore`, the
+    /// clearing of stale entries and the making of this process's directory are done through the
+    /// one handle the checks were made on (lane HOOKS-ENV, register KI-366); where the scratch
+    /// directory's name no longer names that directory once this process's directory is made in
+    /// it, that directory is removed again and the hook refuses.
+    fn made(
+        place: &Place,
+        cwd: Option<&Path>,
+        named: &Path,
+        euid: u32,
+        between: impl FnOnce(),
+    ) -> Result<Self, String> {
+        let at = scratch_base_at(place, cwd, named, euid, between)?;
+        let made = Self::new_at(at)?;
+        let replaced = made.2.as_ref().is_some_and(|(at, _)| !at.still_named());
+        if replaced {
+            let shown_at = made.2.as_ref().map(|(at, _)| shown(&at.name));
+            drop(made);
+            return Err(format!(
+                "the hooks' scratch directory {} was replaced while it was being made ready (another process moved it or put another at its name); nothing was judged in the one now there. Retry; if it happens again, find what replaces it",
+                shown_at.unwrap_or_default()
+            ));
+        }
+        Ok(made)
+    }
+
+    /// A scratch directory of this process directly in `own`, a directory of the hooks' own.
+    #[cfg(test)]
+    fn new_in(own: &Path) -> Result<Self, String> {
+        own_directory(own)?;
+        let at = At::open(own, false)
+            .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+        Self::new_at(at)
+    }
+
+    /// A scratch directory of this process in the open directory `at`: the stale entries of
+    /// killed hooks cleared ([`clear_stale_at`]) and the new directory made, locked and
+    /// checked, all through `at`.
+    fn new_at(at: At) -> Result<Self, String> {
         use nix::errno::Errno;
         use std::os::unix::fs::MetadataExt as _;
-        own_directory(own)?;
-        clear_stale(own);
+        clear_stale_at(&at);
         let made =
             |e: &dyn std::fmt::Display| format!("its scratch directory could not be made: {e}");
         for _ in 0..8 {
-            let dir = own.join(format!("{SCRATCH_PREFIX}{}", random_hex()));
-            // `create_dir`, not `create_dir_all`: a name that is taken is never used again, and
-            // a link standing there is not followed.
-            match std::fs::create_dir(&dir) {
+            let name = PathBuf::from(format!("{SCRATCH_PREFIX}{}", random_hex()));
+            // `mkdirat`, not `create_dir_all`: a name that is taken is never used again, and a
+            // link standing there is not followed. Mode 0700: the user's alone.
+            match at.make_dir(&name) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(made(&e)),
             }
-            match lock_directory(&dir) {
+            let dir = at.path(&name);
+            match at.lock_dir(&name) {
                 // The directory locked must be the one at the name: a hook clearing what was
-                // left may have taken the lock between `create_dir` and here, and removed it.
+                // left may have taken the lock between the making and here, and removed it.
                 Ok(lock)
-                    if std::fs::symlink_metadata(&dir).is_ok_and(|there| {
+                    if at.identity_of(&name).is_ok_and(|there| {
                         lock.metadata().is_ok_and(|held| {
-                            held.ino() == there.ino() && held.dev() == there.dev()
+                            (i128::from(held.dev()), i128::from(held.ino())) == there
                         })
                     }) =>
                 {
-                    return Ok(Self(dir, Some(lock)));
+                    return Ok(Self(dir, Some(lock), Some((at, name))));
                 }
                 Ok(_) | Err(Errno::EWOULDBLOCK | Errno::ENOENT) => {}
                 // a file system with no locks: as before 0.11.0, with no owner to tell
-                Err(Errno::ENOLCK | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
-                    return Ok(Self(dir, None));
-                }
+                Err(errno) if no_locks_here(errno) => return Ok(Self(dir, None, Some((at, name)))),
                 Err(errno) => return Err(made(&errno)),
             }
         }
@@ -782,8 +924,276 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        match &self.2 {
+            Some((at, name)) => {
+                let _ = at.remove_tree(name);
+            }
+            None => {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
     }
+}
+
+/// The name of the hooks' scratch directory beside their state directory
+/// (`deep-diff-forge/scratch` in the user's state directory).
+const SCRATCH_DIR: &str = "scratch";
+
+/// Where the hooks make their scratch repositories (lane C2.4 of 0.11.2, register KI-011):
+/// `deep-diff-forge/scratch` in the user's state directory, beside the sessions' state
+/// (`deep-diff-forge/hooks`, whose entries `agent check` leaves as they are), a directory of its
+/// own of mode 0700, made as the state directory is ([`state_dir_at`]). It was
+/// `deep-diff-forge/` under the judged repository's Git common directory, where whatever could
+/// write the Git directory could add a filter to a scratch repository's configuration between
+/// its `git init` and the staging, and a filter the tree's `.gitattributes` names then ran
+/// (measured on 0.11.1: in 12 to 20 of 20 tries per hook, a watcher on the directory).
+///
+/// It must lie outside every working tree the hook judges (the project's, and for a stop the
+/// tree of the repository its directory `cwd` is in: [`trees_to_judge`]), the project's Git
+/// directory and its common directory, as it resolves (ruling 0 of the lane: what the property
+/// needs). A state directory set inside one, or reached through a link into one, is refused with
+/// words, and no scratch is made in the repository instead. A state directory in another working
+/// tree of the same repository, which this hook does not judge, or in a working tree of another
+/// repository, is used as 0.11.1 used it (release 0.11.1, P5d's layouts, where the sessions'
+/// state is kept with a `.gitignore`): neither the judged tree nor the common directory leads to
+/// it. A process of the same user can still write it: it is out of an
+/// agent's reach only where the agent cannot write the user's state directory. The scratch
+/// repository still borrows the judged repository's object store (its alternates file).
+///
+/// The scratch directory is `named` (in the user's state directory) and the effective user
+/// `euid` ([`Scratch::new`] gives both; a test can give it a directory of its own that looks like
+/// another account's: ruling 2 of lane C2.4, the order, the owner asked before anything is
+/// written into the directory). The scratch directory comes
+/// back open: its parent `deep-diff-forge/` is opened and checked (owned by `euid`, and, where it
+/// was there before this hook, writable by neither its group nor others), the scratch directory
+/// is opened through it, no link followed at either name, and checked the same way from that
+/// handle; then `between` runs (a test's seam); then the `.gitignore` is made through the handle
+/// (lane HOOKS-ENV, register KI-366: before, owner and mode were read by name and the directory
+/// was opened and written by name again, and its parent was not checked).
+fn scratch_base_at(
+    place: &Place,
+    cwd: Option<&Path>,
+    named: &Path,
+    euid: u32,
+    between: impl FnOnce(),
+) -> Result<At, String> {
+    let named = named.to_path_buf();
+    // (the project's directories are as Git named them, resolved: `repository_dirs`; the linked
+    // trees as the repository records them, resolved as far as they exist: `linked_instances`)
+    let mut judged = vec![
+        ("working tree", place.top.clone()),
+        ("Git directory", place.git_dir.clone()),
+        ("common Git directory", place.common.clone()),
+    ];
+    // For a stop, the other tree of the repository its directory is in, which it judges too
+    // ([`trees_to_judge`]): the main working tree, where the common directory is its `.git` (as
+    // [`pair_of`] and `git worktree list` take it), or a linked one.
+    if let Some(cwd) = cwd.map(resolved) {
+        let mut others = Vec::new();
+        if place.common.file_name() == Some(OsStr::new(".git"))
+            && let Some(main) = place.common.parent()
+        {
+            others.push(main.to_path_buf());
+        }
+        let linked = linked_instances(&place.common);
+        // Every tree the stop judges must be in the refused set (ruling 1 of the lane, the Claude
+        // reviewer's C-L3): `trees_to_judge` reads the tree the stop is in from that tree's own
+        // records, while this list skips a tree whose records cannot be read and stops at
+        // [`TREES_READ`]. Where the list is not whole and the stop's directory is outside the
+        // project's tree (inside it, the tree it is in lies in the project's, which is refused
+        // already), whether the scratch would lie in the tree the stop judges cannot be told:
+        // refused.
+        let whole = linked.whole
+            && linked
+                .trees
+                .iter()
+                .all(|(top, _)| !top.as_os_str().is_empty());
+        if !whole && !cwd.starts_with(&place.top) {
+            return Err(format!(
+                "the working trees of the repository could not all be read (one whose records cannot be read, or more than {TREES_READ}), so whether the hooks' scratch directory {} lies in the tree this stop is in cannot be told. Make the repository's working-tree list complete and readable, then retry the stop",
+                shown(&named)
+            ));
+        }
+        others.extend(
+            linked
+                .trees
+                .into_iter()
+                .map(|(top, _)| top)
+                .filter(|top| !top.as_os_str().is_empty()),
+        );
+        // (the tree the directory is in is the innermost that holds it: a linked tree made
+        // inside the main tree's directory holds it before the main tree does)
+        others.push(place.top.clone());
+        if let Some(inner) = others
+            .into_iter()
+            .filter(|top| cwd.starts_with(top))
+            .max_by_key(|top| top.components().count())
+            .filter(|inner| *inner != place.top)
+        {
+            judged.push(("working tree the stop is in", inner));
+        }
+    }
+    let inside = |at: &Path| {
+        judged
+            .iter()
+            .find(|(_, dir)| at.starts_with(dir))
+            .map(|(what, dir)| scratch_inside_words(&named, what, dir))
+    };
+    // Before anything is made: as the path resolves as far as it exists, as it reads with its
+    // `.` and `..` taken out by name, and as the system takes them out, each `..` from where the
+    // part before it leads ([`through_links`]); refused where any lies inside. Where a part
+    // before a `..` does not exist yet, the system's reading is not known before it is made
+    // (ruling 1 of the lane, the Claude reviewer's C-L1: `<o>/link/../missing/..`, the link into
+    // the working tree, made `missing/` and the scratch directory in the tree before the check
+    // after the making refused): refused before anything is made. So nothing on the way to the
+    // scratch directory is made in a judged tree, the Git directory or the common directory before
+    // such a refusal (the hooks' own `deep-diff-forge/` under the common directory is made as
+    // before: `agent doctor --gate` leaves it, empty, as 0.11.1 does).
+    let Some(by_system) = through_links(&named) else {
+        return Err(format!(
+            "the hooks' scratch directory {} names a directory that does not exist yet before a `..`, so where it would be made cannot be told before it is made: set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory, without such a `..`",
+            shown(&named)
+        ));
+    };
+    if let Some(words) = inside(&resolved(&named))
+        .or_else(|| inside(&same_form(&named)))
+        .or_else(|| inside(&by_system))
+    {
+        return Err(words);
+    }
+    let at = opened_scratch(&named, euid)?;
+    // And as it resolves once it is there (a link put on the way in the meantime).
+    if let Some(words) = inside(&resolved(&named)) {
+        return Err(words);
+    }
+    between();
+    // The scratch directory's own `.gitignore` (ruling 1 of lane C2.4, C-M1; its words name the
+    // scratch since lane HOOKS-ENV): where the state directory lies in a working tree that no
+    // hook of this session judges (a home directory that is a dotfiles repository, or another
+    // tree of the project), Git leaves the scratch repositories, the patches given to the judge
+    // and the policies out of `git status` and `git add --all` of that tree. A directory that
+    // holds a `.git` gets none. One that cannot be made is said: the hook refuses.
+    ignore_scratch_at(&at).map_err(|e| {
+        format!(
+            "the hooks' scratch directory {} could not be given its .gitignore ({e}), which keeps the scratch repositories and the patches given to the judge out of a Git working tree it may lie in: make the directory writable, or set XDG_STATE_HOME to a writable absolute directory of the user's",
+            shown(&named)
+        )
+    })?;
+    Ok(at)
+}
+
+/// The hooks' scratch directory `base`, opened for [`scratch_base_at`]: its parent made where
+/// nothing stands at its name, opened with no link followed and checked from its handle (owned
+/// by `euid`; with its mode asked where it was there before), then the scratch directory made and
+/// opened through that handle, no link followed, and checked the same way; nothing is written
+/// into either.
+fn opened_scratch(base: &Path, euid: u32) -> Result<At, String> {
+    let parent = base
+        .parent()
+        .ok_or_else(|| "the hooks' scratch directory has no parent".to_owned())?;
+    // The parent is made (with what is missing above it) only where nothing stands at its name;
+    // whether it was there decides whether its mode is asked (one this hook makes now is the
+    // user's, made 0700 as requested).
+    let parent_was_there = std::fs::symlink_metadata(parent).is_ok();
+    if !parent_was_there {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Err(error) = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+        {
+            return Err(format!("its state directory could not be made: {error}"));
+        }
+    }
+    // The parent opened once with no link followed and checked from its handle before anything
+    // is made or written in it (ruling 1 of lane HOOKS-ENV, the Claude reviewer's finding 1:
+    // the scratch directory was made by its name, through a link at the parent, before the
+    // parent was refused); then the scratch directory made and opened through that handle and
+    // checked the same way, before anything is written into it (the `.gitignore` and the
+    // clearing of stale entries included).
+    let parent = At::open(parent, false)
+        .map_err(|e| not_own_dir_words("the hooks' state directory", parent, &e))?;
+    alone_at(
+        &parent,
+        euid,
+        parent_was_there,
+        "the hooks' state directory",
+    )?;
+    match parent.make_dir(Path::new(SCRATCH_DIR)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("its scratch directory could not be made: {e}")),
+    }
+    let at = parent
+        .open_in(Path::new(SCRATCH_DIR))
+        .map_err(|e| not_own_dir_words("the hooks' scratch directory", base, &e))?;
+    alone_at(&at, euid, true, "the hooks' scratch directory")?;
+    Ok(at)
+}
+
+/// What is said where the directory `dir` (`what`) cannot be opened as a directory of its own.
+fn not_own_dir_words(what: &str, dir: &Path, error: &std::io::Error) -> String {
+    format!(
+        "{what} {} could not be opened as a directory of its own (a symbolic link or a file stands there, or it cannot be read: {error}): {}",
+        shown(dir),
+        FRESH_STATE_REMEDY
+    )
+}
+
+/// The remedy for a hooks' directory that is a link, another account's, or not to be trusted
+/// (ruling 1 of lane HOOKS-ENV, Astra's finding 4: `chmod go-w` repairs the mode alone).
+const FRESH_STATE_REMEDY: &str = "use a fresh private absolute XDG_STATE_HOME outside the judged worktrees and Git directories, or have the owner replace the entry with a private directory owned by the hook user";
+
+/// The remedy for a real directory of the user's whose group or others can write it.
+const CHMOD_REMEDY: &str = "if this is a real directory you own and trust, remove group and other write access with `chmod go-w` on that directory; for contents you cannot trust, use a fresh private absolute XDG_STATE_HOME outside the judged worktrees and Git directories";
+
+/// Whether the open directory `at` (the hooks' state directory or their scratch directory,
+/// `what`) is the user's alone, from its handle: owned by `euid` (the effective user) and, with
+/// `mode`, writable by neither its group nor others; `Err` with the words where it is not (lane
+/// HOOKS-ENV, register KI-366: read from the handle that is then written through, not by name).
+fn alone_at(at: &At, euid: u32, mode: bool, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = at
+        .dir
+        .metadata()
+        .map_err(|e| format!("{what} {} could not be read: {e}", shown(&at.name)))?;
+    // (another account owns it: `chmod go-w` cannot give it to the hook user)
+    if found.uid() != euid {
+        return Err(format!(
+            "{what} {} is not the user's alone (another account owns it, so it could put another scratch directory in it): {FRESH_STATE_REMEDY}",
+            shown(&at.name)
+        ));
+    }
+    if mode && found.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{what} {} is not the user's alone (its group or others can write it, so another account could put another scratch directory in it): {CHMOD_REMEDY}",
+            shown(&at.name)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the hooks' scratch directory `base`, which exists, is the user's alone: owned by `euid`
+/// (the effective user) and writable by neither its group nor others; `Err` with the words where
+/// it is not. Asked in [`scratch_base_at`] before anything is written into it (ruling 1 of lane C2.4
+/// for the mode; ruling 2, the Claude reviewer measured in a user namespace that a directory
+/// another account owns was refused only after its `.gitignore` was written and that account's
+/// stale entry cleared, when the owner was asked after the making).
+#[cfg(test)]
+fn existing_scratch_alone(base: &Path, euid: u32) -> Result<(), String> {
+    let at = At::open(base, false)
+        .map_err(|e| format!("its scratch directory could not be read: {e}"))?;
+    alone_at(&at, euid, true, "the hooks' scratch directory")
+}
+
+/// What is said where the hooks' scratch directory `base` lies inside the project's `what` at
+/// `dir`, with the remedy [`inside_tree`] gives for the sessions' state.
+fn scratch_inside_words(base: &Path, what: &str, dir: &Path) -> String {
+    format!(
+        "the hooks' scratch directory {} lies inside the project's {what} {}. Set XDG_STATE_HOME to a writable absolute directory outside the named tree or Git directory. If XDG_STATE_HOME is unset, move HOME outside it",
+        shown(base),
+        shown(dir)
+    )
 }
 
 /// The commit a session's changes are measured from, as its first hook found it.
@@ -827,6 +1237,29 @@ struct Project {
     /// A session-start hook recorded this. Otherwise the base is only where `HEAD` was when
     /// the session's first hook ran.
     by_start: bool,
+    /// What the session's first hook recorded of the refs there were (state v14; lane
+    /// HOOKS-2, register KI-401): the snapshot a stop compares the refs with, to name a commit
+    /// with a recorded FAIL or HOLD that a ref which was absent or pointed elsewhere then leads to.
+    refs: Refs,
+}
+
+/// What a session's first hook recorded of every ref there was ([`Project::refs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refs {
+    /// A state of a schema before v14, which recorded none: its stops name no commit with a
+    /// recorded verdict, as before.
+    Before,
+    /// The snapshot is in the refs file beside the state ([`refs_file`]): its SHA-256 and its
+    /// number of lines, as for the tips, and the keyed digest that binds it to this session,
+    /// this repository, this schema and this start ([`refs_keyed`]).
+    Recorded {
+        sha256: String,
+        count: usize,
+        keyed: String,
+    },
+    /// None was recorded, for a reason that is the repository's (more refs than a start
+    /// records): said at every stop.
+    Unrecorded(String),
 }
 
 /// What one session remembers between hooks.
@@ -875,11 +1308,11 @@ struct State {
 }
 
 /// The schema this build writes: `deep-diff-forge.hook-state.v` and [`STATE_OWN`].
-pub(crate) const STATE_SCHEMA: &str = "deep-diff-forge.hook-state.v13";
+pub(crate) const STATE_SCHEMA: &str = "deep-diff-forge.hook-state.v14";
 /// What every schema of a state is named by, before its number ([`schema_number`]).
 const STATE_SCHEMA_PREFIX: &str = "deep-diff-forge.hook-state.v";
 /// The number of [`STATE_SCHEMA`].
-pub(crate) const STATE_OWN: u32 = 13;
+pub(crate) const STATE_OWN: u32 = 14;
 /// The oldest schema read: the one the last release wrote (0.9.0 and 0.10.0 write v10). A
 /// state of a schema below it is refused by its name ([`StateRefusal::Older`]); v9 was
 /// written only by builds before any release and is not read since 0.11.0.
@@ -889,7 +1322,12 @@ pub(crate) const STATE_FLOOR: u32 = 10;
 /// migration from its own number on, and the first hook that keeps state writes it in
 /// [`STATE_SCHEMA`] ([`Session::keep`]). Any change to the members of a state, to a member's
 /// type, grammar or meaning, or to the lines of the files beside it is a new number.
-const STATE_MIGRATIONS: &[(u32, Migration)] = &[(11, from_v10), (12, from_v11), (13, from_v12)];
+const STATE_MIGRATIONS: &[(u32, Migration)] = &[
+    (11, from_v10),
+    (12, from_v11),
+    (13, from_v12),
+    (14, from_v13),
+];
 /// A change from a state of one schema to one of the next ([`STATE_MIGRATIONS`]): the JSON
 /// of the state, or why it cannot be made (a damaged state).
 type Migration = fn(Value) -> Result<Value, &'static str>;
@@ -935,6 +1373,20 @@ fn from_v11(mut value: Value) -> Result<Value, &'static str> {
 )]
 fn from_v12(mut value: Value) -> Result<Value, &'static str> {
     value["guards"] = json!([]);
+    Ok(value)
+}
+
+/// v13 to v14: the project's record of the refs there were when the session began (lane
+/// HOOKS-2, register KI-401), as `"before"`: a session of a schema before v14 recorded none, and
+/// its stops name no commit with a recorded verdict, as before. All else is as it was.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a migration's form: a later one can find a state it cannot carry over"
+)]
+fn from_v13(mut value: Value) -> Result<Value, &'static str> {
+    if value["project"].is_object() {
+        value["project"]["refs"] = json!("before");
+    }
     Ok(value)
 }
 
@@ -1025,7 +1477,7 @@ const TREES_BYTES: usize = 256 * 1024;
 /// choose a file name.
 fn state_file(dir: &Path, session: &str) -> PathBuf {
     let hash = deep_diff_forge_core::sha256_hex(session.as_bytes());
-    dir.join(format!("session-{}.json", &hash[..32]))
+    dir.join(format!("session-{}.json", hook::short_id(&hash, 32)))
 }
 
 /// Where the state files of this user's sessions are: `deep-diff-forge/hooks` under an absolute
@@ -1117,8 +1569,18 @@ fn state_dir_at(named: Result<PathBuf, String>, make: bool) -> StateDir {
         Err(_) if !make => return StateDir::Own(dir),
         Err(_) => {}
     }
+    // The directories above are made with mode 0700 too (lane HOOKS-ENV, register KI-366): the
+    // hooks' `deep-diff-forge/` above the state and the scratch directory is checked to be
+    // writable by neither its group nor others once it is there, so it is not made by the umask
+    // (a umask of 002 made it 0775, and every later hook would refuse it).
     if let Some(parent) = dir.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
+        && let Err(error) = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+        }
     {
         return StateDir::None(Unmade::Above(error.to_string()));
     }
@@ -1268,6 +1730,7 @@ fn state_members(value: &Value) -> Result<State, &'static str> {
                         .filter(|count| no_baseline.is_none() || *count == 0)?,
                     no_baseline,
                     by_start: project["by_start"].as_bool()?,
+                    refs: refs_from(&project["refs"])?,
                 })
             };
             Some(read().ok_or("its project is not whole")?)
@@ -1305,6 +1768,48 @@ fn state_members(value: &Value) -> Result<State, &'static str> {
     })
 }
 
+/// [`Project::refs`] as a v14 state holds it: `"before"`, `{"sha256", "count", "keyed"}` or
+/// `{"unrecorded": reason}`; `None` for anything else (a damaged state).
+fn refs_from(value: &Value) -> Option<Refs> {
+    match value {
+        Value::String(before) if before == "before" => Some(Refs::Before),
+        Value::Object(members) if members.len() == 1 => {
+            let why = members
+                .get("unrecorded")?
+                .as_str()
+                .filter(|why| !why.is_empty())?;
+            Some(Refs::Unrecorded(why.to_owned()))
+        }
+        Value::Object(members) if members.len() == 3 => Some(Refs::Recorded {
+            sha256: members
+                .get("sha256")?
+                .as_str()
+                .filter(|digest| is_digest(digest))?
+                .to_owned(),
+            count: usize::try_from(members.get("count")?.as_u64()?).ok()?,
+            keyed: members
+                .get("keyed")?
+                .as_str()
+                .filter(|digest| is_digest(digest))?
+                .to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// [`Project::refs`] as a state holds it ([`refs_from`]).
+fn refs_value(refs: &Refs) -> Value {
+    match refs {
+        Refs::Before => json!("before"),
+        Refs::Recorded {
+            sha256,
+            count,
+            keyed,
+        } => json!({"sha256": sha256, "count": count, "keyed": keyed}),
+        Refs::Unrecorded(why) => json!({"unrecorded": why}),
+    }
+}
+
 fn state_text(state: &State) -> String {
     json!({
         "schema": STATE_SCHEMA,
@@ -1316,6 +1821,7 @@ fn state_text(state: &State) -> String {
             "tips_count": project.tips_count,
             "no_baseline": project.no_baseline,
             "by_start": project.by_start,
+            "refs": refs_value(&project.refs),
         })),
         "stops": state.stops,
         "reported": state.reported,
@@ -1414,8 +1920,7 @@ fn urandom_key() -> std::io::Result<[u8; 32]> {
 /// Put the new key `key` in place in `dir` (made already): written to a partial file of its
 /// own (mode 0600, made new, no link followed), then linked as `key`, which refuses a name
 /// that is there. When another hook put its key there first, that key is the hooks' key and is
-/// returned; a state this hook writes then names its own key, which the next hook finds is
-/// not the file's, and empties its keyed members ([`align_key`]).
+/// returned; [`Session::keep`] then writes nothing (its records are keyed with its own key).
 fn keep_key(dir: &Path, key: &[u8; 32]) -> Result<[u8; 32], String> {
     At::open(dir, true)
         .map_err(|error| format!("the hooks' key could not be kept: {error}"))
@@ -1451,6 +1956,11 @@ const IGNORE_FILE: &str = ".gitignore";
 const IGNORE_TEXT: &[u8] =
     b"# deep-diff-forge: the hooks' state of this user's sessions; no part of any commit.\n*\n";
 
+/// What that file holds in the hooks' scratch directory (since lane HOOKS-ENV: before, the
+/// sessions' words, which name another directory).
+const SCRATCH_IGNORE_TEXT: &[u8] =
+    b"# deep-diff-forge: the hooks' scratch directory (scratch repositories and the patches given to the judge); no part of any commit.\n*\n";
+
 /// Make the hooks' `.gitignore` ([`IGNORE_TEXT`]) in the open state directory `at` when none is
 /// there (release 0.11.1, P5d). Where the directory lies inside a Git working tree (a home
 /// directory that is a dotfiles repository, or another working tree of the session's own
@@ -1458,21 +1968,28 @@ const IGNORE_TEXT: &[u8] =
 /// `git add --all`, and a stop that judges that tree no longer judges them as the agent's
 /// change: before, it gave the judge the key and blocked on its random bytes with no change of
 /// the agent's. Files the tree's index lists are judged whatever it says
-/// ([`judge_patch_probed`]). Only [`Session::keep`] calls it, through the directory the
-/// session's lock was taken in, before it writes the key and the state ([`publish_ignore`]).
+/// ([`judge_patch_probed`]). [`Session::keep`] calls it, through the directory the session's
+/// lock was taken in, before it writes the key and the state ([`publish_ignore`]); and
+/// [`scratch_base_at`] for the hooks' scratch directory beside it (lane C2.4 of 0.11.2).
 fn ignore_everything_at(at: &At) {
+    let _ = publish_ignore(at, || {}, write_ignore);
+}
+
+/// [`ignore_everything_at`] for the hooks' scratch directory, with its own words
+/// ([`SCRATCH_IGNORE_TEXT`]), and its failure given back (lane HOOKS-ENV: it was silent).
+fn ignore_scratch_at(at: &At) -> std::io::Result<()> {
+    publish_ignore_text(at, SCRATCH_IGNORE_TEXT, || {}, write_ignore)
+}
+
+/// The write of [`ignore_everything_at`] and [`ignore_scratch_at`]: the bytes, or the test's
+/// failure.
+fn write_ignore(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let _ = publish_ignore(
-        at,
-        || {},
-        |file, bytes| {
-            #[cfg(test)]
-            if IGNORE_WRITE_FAILS.get() {
-                return Err(std::io::Error::other("a write of the test that fails"));
-            }
-            file.write_all(bytes)
-        },
-    );
+    #[cfg(test)]
+    if IGNORE_WRITE_FAILS.get() {
+        return Err(std::io::Error::other("a write of the test that fails"));
+    }
+    file.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -1501,6 +2018,16 @@ fn publish_ignore(
     between: impl FnOnce(),
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    publish_ignore_text(at, IGNORE_TEXT, between, write)
+}
+
+/// [`publish_ignore`] with the words `text`.
+fn publish_ignore_text(
+    at: &At,
+    text: &[u8],
+    between: impl FnOnce(),
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let name = Path::new(IGNORE_FILE);
     if at.has(name) || at.has(Path::new(".git")) {
         return Ok(());
@@ -1509,9 +2036,9 @@ fn publish_ignore(
     let published = at
         .file(&partial, At::NEW)
         .and_then(|mut file| {
-            write(&mut file, IGNORE_TEXT)?;
+            write(&mut file, text)?;
             let written = file.metadata()?.len();
-            if u64::try_from(IGNORE_TEXT.len()).ok() == Some(written) {
+            if u64::try_from(text.len()).ok() == Some(written) {
                 Ok(())
             } else {
                 Err(std::io::Error::other(format!(
@@ -1561,6 +2088,7 @@ fn clear_stale_ignores(at: &At) {
 /// moves the state directory away and puts another at its name while a hook holds the lock
 /// gets nothing written into the other. (The writes went by the directory's name, so they
 /// went into the other, while the lock stayed in the one moved away.)
+#[derive(Debug)]
 pub(crate) struct At {
     dir: std::fs::File,
     /// The name it was opened by: for what is said, and for [`At::still_named`].
@@ -1611,6 +2139,92 @@ impl At {
     /// The path of `file` in it, as it was named: for what is said.
     fn path(&self, file: &Path) -> PathBuf {
         self.name.join(file)
+    }
+
+    /// Open the directory `name` in it, no link followed at `name` (lane HOOKS-ENV).
+    fn open_in(&self, name: &Path) -> std::io::Result<Self> {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::fs::File::from(nix::fcntl::openat(
+            &self.dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?);
+        let found = dir.metadata()?;
+        Ok(Self {
+            dir,
+            name: self.name.join(name),
+            follow: false,
+            id: (found.dev(), found.ino()),
+        })
+    }
+
+    /// Make the directory `name` in it, mode 0700; refused where any name stands.
+    fn make_dir(&self, name: &Path) -> std::io::Result<()> {
+        Ok(nix::sys::stat::mkdirat(
+            &self.dir,
+            name,
+            nix::sys::stat::Mode::S_IRWXU,
+        )?)
+    }
+
+    /// Take the lock of the directory `name` in it without waiting, no link followed.
+    fn lock_dir(&self, name: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, nix::errno::Errno> {
+        use nix::fcntl::{Flock, FlockArg, OFlag};
+        let file = std::fs::File::from(nix::fcntl::openat(
+            &self.dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?);
+        Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, errno)| errno)
+    }
+
+    /// Its entries (at most `most`), each with whether it is a directory (a link is not), listed
+    /// through it.
+    fn names(&self, most: usize) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
+        use nix::fcntl::OFlag;
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut dir = nix::dir::Dir::openat(
+            &self.dir,
+            ".",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        let mut names = Vec::new();
+        for entry in dir.iter().take(most.saturating_add(2)) {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let name = std::ffi::OsStr::from_bytes(name).to_os_string();
+            let is_dir = match entry.file_type() {
+                Some(kind) => kind == nix::dir::Type::Directory,
+                None => self.is_dir(Path::new(&name)),
+            };
+            names.push((name, is_dir));
+            if names.len() == most {
+                break;
+            }
+        }
+        Ok(names)
+    }
+
+    /// Whether `name` in it is a directory (a link is not).
+    fn is_dir(&self, name: &Path) -> bool {
+        nix::sys::stat::fstatat(&self.dir, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|found| {
+                nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
+                    .contains(nix::sys::stat::SFlag::S_IFDIR)
+            })
+    }
+
+    /// Remove the directory `name` in it with all it holds, through it and the directories
+    /// opened under it (no link followed; [`remove_tree_at`]).
+    fn remove_tree(&self, name: &Path) -> std::io::Result<()> {
+        remove_tree_at(&self.dir, name)
     }
 
     /// Whether its name still names it.
@@ -1666,6 +2280,46 @@ impl At {
         )?)
     }
 
+    /// The directory's write turn (P5e, V2): an exclusive `flock` on the directory itself, waited
+    /// for at most `wait`, held while a hook looks at its lock's name and the state there and
+    /// writes ([`Session::keep`]), so that no two hooks of any session that take it write in it
+    /// at once. `Ok(None)` where the file system gives no lock on a directory (an answer of
+    /// [`no_locks_here`], or EBADF: over NFS an exclusive lock on a directory is refused, as it
+    /// is not open for writing; not measured on a real NFS): the hook then writes without a
+    /// turn, as before, and two saves can overlap there, the session's lock file locked or not.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the write turn: a hook waits a bounded time, in short sleeps, for another hook's write"
+    )]
+    fn write_turn(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<nix::fcntl::Flock<std::fs::File>>, String> {
+        use nix::errno::Errno;
+        use nix::fcntl::{Flock, FlockArg};
+        let until = Deadline::after(wait);
+        let cannot = |cause: &dyn std::fmt::Display| {
+            format!("the state directory's write turn cannot be had ({cause}); nothing was written")
+        };
+        let mut dir = self.dir.try_clone().map_err(|e| cannot(&e))?;
+        loop {
+            match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
+                Ok(turn) => return Ok(Some(turn)),
+                Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) if !until.left().is_zero() => {
+                    dir = back;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err((_, Errno::EWOULDBLOCK)) => {
+                    return Err("the state directory's write turn was not free within this hook's wait; nothing was written".to_owned());
+                }
+                Err((_, errno)) if no_locks_here(errno) || errno == Errno::EBADF => {
+                    return Ok(None);
+                }
+                Err((_, errno)) => return Err(cannot(&errno)),
+            }
+        }
+    }
+
     /// Whether it was opened through a symbolic link at its name.
     fn through_link(&self) -> bool {
         self.follow
@@ -1687,6 +2341,87 @@ impl At {
             Err(nix::errno::Errno::ENOENT)
         )
     }
+}
+
+/// One directory of a tree being removed by [`remove_tree_at`]: its handle, its name in the one
+/// above it, and the entries of it not yet removed.
+struct Level {
+    dir: std::fs::File,
+    name: std::ffi::OsString,
+    left: Vec<(std::ffi::OsString, bool)>,
+}
+
+/// Open the directory `name` in `parent` (no link followed) and list its entries, each with
+/// whether it is a directory (a link is not).
+fn level_at(parent: &impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> std::io::Result<Level> {
+    use nix::fcntl::OFlag;
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = std::fs::File::from(nix::fcntl::openat(
+        parent,
+        Path::new(name),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?);
+    let mut listing = nix::dir::Dir::openat(
+        &dir,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    let mut left = Vec::new();
+    for entry in listing.iter() {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let entry_name = std::ffi::OsStr::from_bytes(bytes).to_os_string();
+        let is_dir = match entry.file_type() {
+            Some(kind) => kind == nix::dir::Type::Directory,
+            None => nix::sys::stat::fstatat(
+                &dir,
+                Path::new(&entry_name),
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .is_ok_and(|found| {
+                nix::sys::stat::SFlag::from_bits_truncate(found.st_mode)
+                    .contains(nix::sys::stat::SFlag::S_IFDIR)
+            }),
+        };
+        left.push((entry_name, is_dir));
+    }
+    Ok(Level {
+        dir,
+        name: name.to_os_string(),
+        left,
+    })
+}
+
+/// Remove the directory `name` in the open directory `parent`, with all it holds: each entry
+/// through the directory opened above it, no link followed (a link is removed as a file), with no
+/// bound on the depth (ruling 1 of lane HOOKS-ENV, the Claude reviewer's finding 7: a bound of 64
+/// left a deeper stale entry for good). It walks down holding one handle per level it is in,
+/// iteratively, and removes each directory once it is empty.
+fn remove_tree_at(parent: &std::fs::File, name: &Path) -> std::io::Result<()> {
+    use nix::unistd::UnlinkatFlags;
+    let mut levels = vec![level_at(parent, name.as_os_str())?];
+    while let Some(top) = levels.last_mut() {
+        match top.left.pop() {
+            Some((entry, true)) => {
+                let below = level_at(&top.dir, &entry)?;
+                levels.push(below);
+            }
+            Some((entry, false)) => {
+                nix::unistd::unlinkat(&top.dir, Path::new(&entry), UnlinkatFlags::NoRemoveDir)?;
+            }
+            None => {
+                let done = levels.pop().expect("a level is there");
+                let above: &std::fs::File = levels.last().map_or(parent, |level| &level.dir);
+                nix::unistd::unlinkat(above, Path::new(&done.name), UnlinkatFlags::RemoveDir)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The member `trees` of a state ([`State::trees`]): an object whose keys are trees as
@@ -1890,6 +2625,88 @@ fn tips_file(state_file: &Path) -> PathBuf {
     state_file.with_extension("tips")
 }
 
+/// What a session's list of the refs there were that cannot be used means ([`load_list`]): the
+/// cause, which a stop's message can cut; the remedy is said apart ([`REFS_REMEDY`]).
+const REFS_SO: &str = "the standing line is not available";
+
+/// What to do about a session's list of the refs there were that cannot be used, said beside
+/// its UNJUDGED unit and never inside its cause, which a message can cut (lane HOOKS-2, ruling 1,
+/// row 10: Astra's words; "start a new session to have it named" was cut on two of the three
+/// damage cases she ran, and a new session does not name what was there when it began).
+const REFS_REMEDY: &str = "This session cannot compare refs with its start. A new session tracks future ref changes. To check existing commits, run `agent verify-branch BASE..HEAD` for a range containing them.";
+
+/// What a session's list of commits that cannot be read means ([`load_list`]).
+const LISTS_SO: &str = "which commits are the session's to judge is not known; start a new session to have its work judged (a new session begins at the commit HEAD names then: what this session committed before is not judged)";
+
+/// A session's refs file, beside its state file (state v14; lane HOOKS-2, register KI-401): one
+/// `<digest of a ref's name> <commit>` a line ([`ref_snapshot`]), sorted, each name once.
+fn refs_file(state_file: &Path) -> PathBuf {
+    state_file.with_extension("refs")
+}
+
+/// Whether `line` is a line of a refs file: a SHA-256 in hex, one space, a commit id.
+fn is_ref_line(line: &str) -> bool {
+    line.split_once(' ')
+        .is_some_and(|(name, commit)| is_digest(name) && is_commit_id(commit))
+}
+
+/// The tag of [`refs_keyed`]: the digest is of nothing else.
+const REFS_KEYED_TAG: &str = "deep-diff-forge.hook-refs-snapshot.v1";
+
+/// The version of a session's record of its refs that [`refs_keyed`] binds: the record's own,
+/// fixed, never the state's schema ([`STATE_SCHEMA`]), so that a later build whose state is of a
+/// newer schema still reads a v14 state's record of the refs (lane HOOKS-2, ruling 1, row 13:
+/// the Claude reviewer's L4).
+const REFS_RECORD_VERSION: &str = "deep-diff-forge.hook-refs-record.v1";
+
+/// The keyed digest that binds the text of a refs file to the session whose state file has the
+/// stem `session` (the digest of the session's id), to the repository of `project` (its
+/// identity and its top), to the record's own version [`REFS_RECORD_VERSION`] and to the
+/// session's start (the digest
+/// and count of the commits named then, which no later hook changes): HMAC-SHA-256 with the
+/// hooks' key ([`hook::keyed_hex`]) over each of them written after its length in eight bytes,
+/// big-endian, so that no two different sets of them give the same bytes (Vesper, answer 2 of
+/// lane HOOKS-2). It authenticates the snapshot to a hook that has the key; it does not
+/// authenticate the state around it, and a process of the same user that can read the key can
+/// make it.
+fn refs_keyed(text: &str, session: &str, project: &Project) -> String {
+    let count = project.tips_count.to_string();
+    let parts = [
+        text,
+        session,
+        project.id.as_str(),
+        project.top.as_str(),
+        REFS_RECORD_VERSION,
+        project.tips_sha256.as_str(),
+        count.as_str(),
+    ];
+    let mut framed = Vec::new();
+    for part in parts {
+        framed.extend_from_slice(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        framed.extend_from_slice(part.as_bytes());
+    }
+    hook::keyed_hex(REFS_KEYED_TAG, &framed)
+}
+
+/// The stem of a session's state file: the digest of the session's id that names its files.
+fn session_stem(state_file: &Path) -> String {
+    state_file
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// What a stop has of the refs there were when its session began ([`Session::refs_at_start`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartRefs {
+    /// A session of a schema before v14: none, and nothing is said.
+    Before,
+    /// None was recorded, and why.
+    Unrecorded(String),
+    /// Each ref's name digest with the commit it led to.
+    Listed(std::collections::BTreeMap<String, String>),
+}
+
 /// A session's file of judged commits, beside its state file: one `ID:outcome` a line, in
 /// the order the commits got their answer. It has no bound a session reaches: the state used
 /// to keep the last 4,096 and count what a forgotten one led to as judged, an ancestor that
@@ -1921,12 +2738,12 @@ fn load_list(
     (sha256, count): (&str, usize),
     whole: bool,
     valid: fn(&str) -> bool,
-    called: &str,
+    (called, so): (&str, &str),
 ) -> Result<Vec<String>, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let refused = |why: &str| {
         format!(
-            "this session's list of {called}, {}, {why}, so which commits are the session's to judge is not known; start a new session to have its work judged (a new session begins at the commit HEAD names then: what this session committed before is not judged)",
+            "this session's list of {called}, {}, {why}, so {so}",
             shown(path)
         )
     };
@@ -1945,12 +2762,12 @@ fn load_list(
     file.take(TIPS_CAP)
         .read_to_string(&mut text)
         .map_err(|e| refused(&format!("cannot be read ({e})")))?;
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if lines.len() < count || (whole && lines.len() != count) {
+    let read = text.lines().count();
+    if read < count || (whole && read != count) {
         return Err(refused("is not the list this session recorded"));
     }
     // What a hook wrote after the state it could not save is not the state's.
-    lines.truncate(count);
+    let lines: Vec<String> = text.lines().take(count).map(str::to_owned).collect();
     if tips_text(&lines).1 != sha256 || !lines.iter().all(|line| valid(line)) {
         return Err(refused("is not the list this session recorded"));
     }
@@ -1975,7 +2792,7 @@ fn load_tips(path: &Path, project: &Project) -> Result<Vec<String>, String> {
         (&project.tips_sha256, project.tips_count),
         true,
         is_commit_id,
-        "the commits that were there when it began",
+        ("the commits that were there when it began", LISTS_SO),
     )
 }
 
@@ -1992,10 +2809,12 @@ struct Session {
     upgrade: bool,
     /// The tips this hook recorded and has not written yet.
     tips: Option<Vec<String>>,
+    /// The lines of the refs file this hook recorded and has not written yet ([`refs_file`]).
+    refs: Option<Vec<String>>,
     /// The judged commits with what this hook added, not written yet.
     judged: Option<Vec<String>>,
     /// A key this hook drew because the state directory has none, put in place by the first
-    /// [`Session::keep`] ([`keep_key`]).
+    /// [`Session::keep`] that gets that far ([`keep_key`]), and pending until one did.
     new_key: Option<[u8; 32]>,
 }
 
@@ -2010,6 +2829,7 @@ impl Session {
             kept: None,
             upgrade: false,
             tips: None,
+            refs: None,
             judged: None,
             new_key: None,
         }
@@ -2045,6 +2865,7 @@ impl Session {
             kept,
             upgrade,
             tips: None,
+            refs: None,
             judged: None,
             new_key: new.then_some(key),
         };
@@ -2064,7 +2885,7 @@ impl Session {
                 (&list.0, list.1),
                 false,
                 is_judged_entry,
-                "the judged commits",
+                ("the judged commits", LISTS_SO),
             ) {
                 session.set_judged(lines.iter().map(|line| judged_line_v12(line)).collect());
             }
@@ -2086,7 +2907,20 @@ impl Session {
     /// the last look goes into the directory the lock was taken in, never into the other.
     /// Before the key and the state it makes the directory's `.gitignore` when none is there
     /// ([`ignore_everything_at`], P5d).
-    fn keep(&mut self, writable: &Writable<'_>) -> Result<(), String> {
+    ///
+    /// It writes in the state directory's write turn ([`At::write_turn`], waited for at most
+    /// `wait`) and, under it, only if at that one look the lock file's name names the lock this
+    /// hook holds, and only over the state this hook read (P5e, V2): a cleanup or another process
+    /// that removed or replaced the lock file let a second hook of the session take a lock and
+    /// write, and the first then wrote over it. A hook that finds otherwise writes nothing and
+    /// says why. The look is one moment: a removal undone before it (the same file back at the
+    /// name) or a change of the name after it is not seen; that hook is then the one writer, and
+    /// the hook whose lock the name no longer names writes nothing (review of P5e, A1). Nothing
+    /// at the state's name, where this hook read a state, is no other hook's write (hooks do not
+    /// remove a state): the state is written again, as before P5e (review of P5e, B2). Where the
+    /// directory gives no write turn ([`At::write_turn`]), the look and the comparison narrow the
+    /// race and do not close it.
+    fn keep(&mut self, writable: &Writable<'_>, wait: Duration) -> Result<(), String> {
         if self.nothing_to_keep() {
             return Ok(());
         }
@@ -2112,22 +2946,62 @@ impl Session {
                 shown(&self.dir)
             )
         };
+        // (held to the end of the writes)
+        let _turn = at.write_turn(wait).map_err(saved)?;
         if !at.still_named() {
             return Err(saved(format!("{}; nothing was written", moved())));
         }
+        if !writable.lock_named() {
+            return Err(saved(format!(
+                "the session's lock file in {} was removed or replaced while this hook held it (a cleanup or another process), and another hook may have kept the session's state since; nothing was written",
+                shown(&self.dir)
+            )));
+        }
         let name = |file: &Path| PathBuf::from(file.file_name().unwrap_or_default());
         let state = name(&self.file);
-        if let Some(number) = newer_there_at(at, &state) {
-            return Err(saved(newer_written(&self.file, number)));
+        match load_read_at(at, &state) {
+            Err(StateRefusal::Newer(number)) => {
+                return Err(saved(newer_written(&self.file, number)));
+            }
+            // (the state there is the one this hook read, or none where it read none; or none,
+            // removed since: no hook removes a state, and its lock is still the one named)
+            Ok(there)
+                if there
+                    .as_ref()
+                    .is_none_or(|(state, _)| Some(state) == self.kept.as_ref()) => {}
+            Ok(_) => {
+                return Err(saved(format!(
+                    "another hook kept this session's state in {} after this hook read it; nothing was written",
+                    shown(&self.dir)
+                )));
+            }
+            Err(refusal) => {
+                return Err(saved(format!(
+                    "this session's state file {} is no longer the state this hook read ({refusal}); nothing was written",
+                    shown(&self.file)
+                )));
+            }
         }
         ignore_everything_at(at);
-        if let Some(key) = self.new_key.take() {
-            keep_key_at(at, &key).map_err(saved)?;
+        // (the key stays pending until it is in place: a later keep tries it again, and a key
+        // that still cannot be put in place is that keep's error; review of P5e, R3-M1). Where
+        // another hook put its key in place first, what this hook keyed is under a key on no
+        // disk: nothing is written, and the key stays pending, so every later keep of this hook
+        // says so too (review of C1, Astra M1). The session's next hook reads the key in place.
+        if let Some(key) = self.new_key {
+            if keep_key_at(at, &key).map_err(saved)? != key {
+                return Err(saved(format!(
+                    "another hook put the hooks' key in place in {} first, and this hook's records are keyed with its own; no session state or lists were written",
+                    shown(&self.dir)
+                )));
+            }
+            self.new_key = None;
         }
         // (the state names the key its digests were made with)
         self.state.key_id = hook::current_key_id();
         let lists = [
             (name(&tips_file(&self.file)), &self.tips),
+            (name(&refs_file(&self.file)), &self.refs),
             (name(&judged_file(&self.file)), &self.judged),
         ];
         for (file, lines) in lists {
@@ -2146,6 +3020,7 @@ impl Session {
         self.kept = Some(self.state.clone());
         self.upgrade = false;
         self.tips = None;
+        self.refs = None;
         self.judged = None;
         Ok(())
     }
@@ -2153,17 +3028,18 @@ impl Session {
     /// Whether [`Session::keep`] has nothing to write.
     fn nothing_to_keep(&self) -> bool {
         self.tips.is_none()
+            && self.refs.is_none()
             && self.judged.is_none()
             && !self.upgrade
             && (self.kept.as_ref() == Some(&self.state)
                 || (self.kept.is_none() && self.state == State::default()))
     }
 
-    /// [`Session::keep`] in `turn`: with its token, or, when the turn gives none, why the
-    /// state is not kept (when there is anything to keep).
-    fn keep_in(&mut self, turn: &Turn) -> Result<(), String> {
+    /// [`Session::keep`] in `turn`, waiting at most `wait` for the write turn: with its token,
+    /// or, when the turn gives none, why the state is not kept (when there is anything to keep).
+    fn keep_in(&mut self, turn: &Turn, wait: Duration) -> Result<(), String> {
         match turn.writable() {
-            Some(writable) => self.keep(&writable),
+            Some(writable) => self.keep(&writable, wait),
             None if self.nothing_to_keep() => Ok(()),
             None => Err(turn.unkept()),
         }
@@ -2178,8 +3054,9 @@ impl Session {
     /// written back from the older copy: that brought a failure back that a stop had seen
     /// repaired and forgotten (seventh independent review of the hooks, HR7-L-4). `Ok(false)`
     /// when the lock could not be had in [`ADVICE_LOCK_WAIT`]: nothing is written.
-    fn keep_advice(&mut self, id: &str) -> Result<bool, String> {
+    fn keep_advice(&mut self, id: &str, deadline: Deadline) -> Result<bool, String> {
         let unchanged = self.tips.is_none()
+            && self.refs.is_none()
             && (self.kept.as_ref() == Some(&self.state)
                 || (self.kept.is_none() && self.state == State::default()));
         if unchanged {
@@ -2219,8 +3096,9 @@ impl Session {
         if self.state.project.is_none() {
             self.state.project = mine.project;
         } else {
-            // another hook recorded the session first: its tips are the session's
+            // another hook recorded the session first: its tips and refs are the session's
             self.tips = None;
+            self.refs = None;
         }
         keep_said(&mut self.state.reported, reported);
         for key in noticed {
@@ -2233,7 +3111,7 @@ impl Session {
                 self.state.guards.insert(key);
             }
         }
-        self.keep_in(&turn).map(|()| true)
+        self.keep_in(&turn, write_wait(deadline)).map(|()| true)
     }
 
     /// The session's tips: the ones this hook recorded and could not write yet, else the ones
@@ -2248,6 +3126,56 @@ impl Session {
         }
     }
 
+    /// The refs there were when the session began ([`Project::refs`]): the ones this hook
+    /// recorded and could not write yet, else the ones in its refs file, held against the state
+    /// (its digest and count) and against the keyed digest that binds them to this session, this
+    /// repository, this schema and this start ([`refs_keyed`]). `Err` says why the record cannot
+    /// be used: missing, cut, changed, malformed, or another session's, another repository's or
+    /// under another key.
+    fn refs_at_start(&self, project: &Project) -> Result<StartRefs, String> {
+        let (sha256, count, keyed) = match &project.refs {
+            Refs::Before => return Ok(StartRefs::Before),
+            Refs::Unrecorded(why) => return Ok(StartRefs::Unrecorded(why.clone())),
+            Refs::Recorded {
+                sha256,
+                count,
+                keyed,
+            } => (sha256, *count, keyed),
+        };
+        let file = refs_file(&self.file);
+        let lines = match &self.refs {
+            Some(lines) => lines.clone(),
+            None => load_list(
+                &file,
+                (sha256, count),
+                true,
+                is_ref_line,
+                ("the refs there were when it began", REFS_SO),
+            )?,
+        };
+        let not_its_own = || {
+            format!(
+                "this session's list of the refs there were when it began, {}, is not the one this session recorded (another session's, another repository's, or kept under another key), so {REFS_SO}",
+                shown(&file)
+            )
+        };
+        if refs_keyed(&tips_text(&lines).0, &session_stem(&self.file), project) != *keyed {
+            return Err(not_its_own());
+        }
+        let mut listed = std::collections::BTreeMap::new();
+        let mut last: Option<&str> = None;
+        for line in &lines {
+            let (name, commit) = line.split_once(' ').ok_or_else(not_its_own)?;
+            // (in the order a start writes them, each name once)
+            if last.is_some_and(|last| last >= name) {
+                return Err(not_its_own());
+            }
+            last = Some(name);
+            listed.insert(name.to_owned(), commit.to_owned());
+        }
+        Ok(StartRefs::Listed(listed))
+    }
+
     /// The commits of the session that have their answer: the ones this hook holds unwritten,
     /// else the ones the state names in the session's file of them (none: no file is read).
     fn judged(&self) -> Result<Vec<String>, String> {
@@ -2259,7 +3187,7 @@ impl Session {
                 (&self.state.judged_sha256, self.state.judged_count),
                 false,
                 is_judged_entry,
-                "the commits that were judged",
+                ("the commits that were judged", LISTS_SO),
             ),
         }
     }
@@ -2337,7 +3265,25 @@ struct Work {
 
 /// Record the project at `place` for a session that has none: the commit `HEAD` names, which
 /// repository it is, and the commits that were there (the tips, returned beside it).
-fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<String>>), Why> {
+/// With them, the lines of the session's refs file ([`refs_file`]) when the refs were recorded:
+/// `session` is the stem of the session's state file ([`session_stem`]), which the keyed digest
+/// of the refs binds them to ([`refs_keyed`]).
+fn record(place: &Place, session: &str, deadline: Deadline) -> Result<Recorded, Why> {
+    record_with(place, session, deadline, &ref_snapshot)
+}
+
+/// How a session's start lists its refs ([`ref_snapshot`]; the tests give it each way a listing
+/// can fail).
+type RefListing =
+    dyn Fn(&Path, &GitAcquireOptions) -> Result<Vec<(String, String)>, GitAcquireError>;
+
+/// [`record`], the refs listed by `snapshot`.
+fn record_with(
+    place: &Place,
+    session: &str,
+    deadline: Deadline,
+    snapshot: &RefListing,
+) -> Result<Recorded, Why> {
     let failed = |text: String| Why::new(ReasonClass::PlaceGitFailed, text);
     let Some(top) = place.top.to_str() else {
         return Err(failed("the project's path is not UTF-8".to_owned()));
@@ -2381,9 +3327,11 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
                     base,
                     tips_sha256: String::new(),
                     tips_count: 0,
+                    refs: Refs::Unrecorded(detail.clone()),
                     no_baseline: Some(detail),
                     by_start: false,
                 },
+                None,
                 None,
             ));
         }
@@ -2393,9 +3341,9 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
             return Err(Why::new(
                 git_class(&error),
                 format!(
-                    "the commits that are there as the session begins could not be listed, so its own could not be told from them: {} (`{} agent doctor --gate` checks this as the link `commits`; when it is ready, start a new session)",
+                    "the commits that are there as the session begins could not be listed, so its own could not be told from them: {} ({} checks this as the link `commits`; when it is ready, start a new session)",
                     git_words(&error),
-                    hook::this_binary()
+                    hook::command_named("agent doctor --gate")
                 ),
             ));
         }
@@ -2406,7 +3354,7 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
         ));
     }
     let listed = tips.as_deref().unwrap_or_default();
-    let project = Project {
+    let mut project = Project {
         top: top.to_owned(),
         id: place.id.clone(),
         base,
@@ -2414,9 +3362,74 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
         tips_count: listed.len(),
         no_baseline: None,
         by_start: false,
+        refs: Refs::Before,
     };
-    Ok((project, tips))
+    let refs = record_refs(&mut project, place, session, deadline, snapshot);
+    Ok((project, tips, refs))
 }
+
+/// The refs at a session's start, for [`record`]: the lines of the refs file when they were
+/// listed, with `project.refs` set to what is recorded of them.
+fn record_refs(
+    project: &mut Project,
+    place: &Place,
+    session: &str,
+    deadline: Deadline,
+    snapshot: &RefListing,
+) -> Option<Vec<String>> {
+    // Every local branch and remote-tracking ref and the commit it leads to (state v14; lane
+    // HOOKS-2, register KI-401): what a stop compares the refs with to name a commit with a
+    // recorded FAIL or HOLD that a ref which was absent or pointed elsewhere then leads to. It is advice: whatever keeps it from being made (more
+    // refs than a start records, a listing over its budget, a Git that fails, its own time) is
+    // recorded as why and said at every stop as "the standing line is not available", and
+    // nothing else of the record changes: the project, the base and the tips are recorded as
+    // without it (ruling 1 of the lane, row 1: a failed snapshot failed the whole start, and a
+    // stop the base blocked was UNJUDGED with its judge never run).
+    let options = deadline.sooner_by(SNAPSHOT_RESERVE).within(SNAPSHOT_TIME);
+    let found = if options.left().is_zero() {
+        Err(GitAcquireError::InvalidSelection {
+            detail: "no time was left for it at the session's start".to_owned(),
+        })
+    } else {
+        snapshot(&place.top, &options.git())
+    };
+    match found {
+        Ok(found) => {
+            let lines: Vec<String> = found
+                .into_iter()
+                .map(|(name, commit)| format!("{name} {commit}"))
+                .collect();
+            let (text, sha256) = tips_text(&lines);
+            project.refs = Refs::Recorded {
+                sha256,
+                count: lines.len(),
+                keyed: refs_keyed(&text, session, project),
+            };
+            Some(lines)
+        }
+        Err(GitAcquireError::InvalidSelection { detail }) => {
+            project.refs = Refs::Unrecorded(detail);
+            None
+        }
+        Err(error) => {
+            project.refs = Refs::Unrecorded(format!(
+                "the refs there were when this session began could not be listed: {}",
+                git_words(&error)
+            ));
+            None
+        }
+    }
+}
+
+/// The most of a session's start that its record of the refs takes ([`record`]).
+const SNAPSHOT_TIME: Duration = Duration::from_secs(3);
+/// What a session's start keeps for itself after its record of the refs: the snapshot never
+/// takes it ([`record`]).
+const SNAPSHOT_RESERVE: Duration = Duration::from_secs(3);
+
+/// What [`record`] records: the project, the tips and the refs (each `None` when there is no
+/// list of it to write).
+type Recorded = (Project, Option<Vec<String>>, Option<Vec<String>>);
 
 /// The sources of a `SessionStart` that go on with a conversation (F13.b): such a session that
 /// has no record of its own begins from the commit the last session of its working tree began
@@ -2487,7 +3500,7 @@ fn begin_in_ledger(
 /// What a session's start says when it wrote the project's baseline (F13.b): the project is
 /// recorded from the commit `HEAD` names, and what was there before is not judged.
 fn first_record_words(id: &str) -> String {
-    let short: String = id.chars().take(7).collect();
+    let short = hook::short_id(id, 7);
     format!(
         "- This start is the first record of this project in its ledger: the project is recorded from commit {short}, and commits that were in the repository before it are not judged by these hooks. The ledger is a file of the repository's Git directory that the agent can write; the pull request's judge is the boundary.\n"
     )
@@ -2551,10 +3564,11 @@ fn locate(input: &Input, session: &mut Session, deadline: Deadline) -> Located {
                 }
             }
         };
-        return match record(&place, deadline) {
-            Ok((project, tips)) => {
+        return match record(&place, &session_stem(&session.file), deadline) {
+            Ok((project, tips, refs)) => {
                 session.state.project = Some(project.clone());
                 session.tips = tips;
+                session.refs = refs;
                 Located::Here(Box::new(Work {
                     place,
                     project,
@@ -2619,8 +3633,13 @@ enum Subject {
     Nothing,
     /// Nothing, and that must be said.
     Unjudged(Why),
-    /// The commit the session began from, with the words a message says it in.
-    Range { base: String, words: String },
+    /// The commit the session began from, with the words a message says it in, and those the
+    /// advice after a tool call says it in ([`hook::advice_range_words`]).
+    Range {
+        base: String,
+        words: String,
+        advice: String,
+    },
 }
 
 const ORPHAN: &str = "this session began on a branch with no commit (an orphan branch) in a repository that has commits, so there is no commit to measure its changes from";
@@ -2638,6 +3657,11 @@ fn subject(work: &Work, deadline: Deadline) -> Subject {
                 words: format!(
                     "{}; {}",
                     hook::range_words(id, !work.project.by_start, moved),
+                    hook::ALREADY_THERE
+                ),
+                advice: format!(
+                    "{}; {}",
+                    hook::advice_range_words(id, !work.project.by_start, moved),
                     hook::ALREADY_THERE
                 ),
             }
@@ -2840,11 +3864,13 @@ fn excerpt(bytes: &[u8], policy: &str) -> Result<hook::Excerpt, String> {
     // the files and, within each kind, of the items is the document's.
     let refused = items.iter().filter(|i| i.code.is_empty()).count();
     let mut order = std::collections::HashMap::new();
-    for item in &items[refused..] {
+    for item in items.iter().skip(refused) {
         let next = order.len();
         order.entry(item.path.clone()).or_insert(next);
     }
-    items[refused..].sort_by_key(|i| (order[&i.path], !i.side.is_empty()));
+    if let Some(located) = items.get_mut(refused..) {
+        located.sort_by_key(|i| (order[&i.path], !i.side.is_empty()));
+    }
     let texts = document["texts"].as_object().into_iter().flatten();
     let cut = document["cut"].as_array().into_iter().flatten();
     Ok(hook::Excerpt {
@@ -3069,7 +4095,7 @@ fn not_made(error: JudgePatchError, called: &str, base: &str) -> (Why, Option<Re
                 class,
                 format!(
                     "{called} ({}) can no longer be read from the repository",
-                    base.chars().take(7).collect::<String>()
+                    hook::short_id(base, 7)
                 ),
             ),
             None,
@@ -3183,6 +4209,12 @@ const MARKS_KEPT: usize = 256;
 /// confirm a guessed reason without any key, and are removed when one is met: such a reason is
 /// said once more.
 fn said_beside(own: Option<&Path>, session: &str, reason: &str) -> Option<String> {
+    mark_said(own, session, reason).map(|()| hook::notice_output(reason, false))
+}
+
+/// The mark [`said_beside`] makes, by itself: `Some` when it was made now, so that what it
+/// stands for is said now (and not again).
+fn mark_said(own: Option<&Path>, session: &str, reason: &str) -> Option<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let own = own?;
     own_directory(own).ok()?;
@@ -3210,7 +4242,7 @@ fn said_beside(own: Option<&Path>, session: &str, reason: &str) -> Option<String
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(own.join(format!("said-{mark}")))
         .ok()
-        .map(|_| hook::notice_output(reason, false))
+        .map(|_| ())
 }
 
 /// A mark of a build before F6: `said-`, 16 lowercase hex digits, `-`, 16 more.
@@ -3268,19 +4300,22 @@ fn post_tool(input: &Input, args: &[String]) -> Option<String> {
         Ok(advice) => advice,
         Err(reason) => notice(&mut session.state, &reason),
     };
-    match session.keep_advice(&input.session) {
+    match session.keep_advice(&input.session, deadline) {
         Ok(true) => out,
         // Another hook of the session holds its state: nothing is written, so nothing is
         // said either. What would have been said is new again after the next tool call.
         Ok(false) => None,
         // What was to be said is not: the state would not remember it, and it would be said
-        // again after every tool call.
-        Err(why) => said_beside(
+        // again after every tool call. It is said that no advice was given because the session's
+        // state could not be recorded, and why: no more than the hook knows (review of P5e, B3,
+        // E2: the change may not have been read, nothing may have been found).
+        Err(why) => mark_said(
             own.or_else(|| own_without_state(input, deadline))
                 .as_deref(),
             &input.session,
             &why,
-        ),
+        )
+        .map(|()| hook::unrecorded_output(&why)),
     }
 }
 
@@ -3316,9 +4351,9 @@ fn advice_for(
     let (base, range) = match subject(work, deadline) {
         Subject::Nothing => return Ok(None),
         Subject::Unjudged(reason) => return Err(reason.text),
-        Subject::Range { base, words } => (base, words),
+        Subject::Range { base, advice, .. } => (base, advice),
     };
-    let scratch = Scratch::new(&work.place.own)?;
+    let scratch = Scratch::new(&work.place, None)?;
     let changed = change(
         &work.place.top,
         &base,
@@ -3428,7 +4463,7 @@ fn session_start(input: &Input, args: &[String]) -> Option<String> {
             "another hook of this session was running, so this start recorded nothing".to_owned()
         })
     } else {
-        session.keep_in(&turn).err()
+        session.keep_in(&turn, write_wait(deadline)).err()
     };
     // the checks that follow take time and write nothing of the session
     drop(turn);
@@ -3683,6 +4718,94 @@ fn first_by_name(
 /// The most characters of the judge's own error message a reason repeats.
 const JUDGE_WORDS: usize = 300;
 
+/// Git 2.56.1's `local_repo_env[]` (`environment.c` lines 84 to 101): the variables Git itself
+/// clears before it starts a Git process in another repository, because each points a Git at a
+/// repository, index, object store or command-scope configuration of the caller's.
+const LOCAL_REPO_ENV: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// Removed from a judge's start besides [`LOCAL_REPO_ENV`] and the product's `ENV_REMOVED` (ruling
+/// 1 of lane C2.4, Vesper's V-M2): `GIT_TEMPLATE_DIR`, with which a judge's own `git init` copied
+/// an outside template (measured).
+///
+/// Every other variable is left in the judge command's environment if that command is reached;
+/// `GIT_CEILING_DIRECTORIES` reached the judge as the hook was given it. The hook's own Git calls
+/// start from a cleared environment (since lane HOOKS-ENV, register KI-365) and get, as inherited,
+/// only `PATH`, `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+/// `GIT_CONFIG_NOSYSTEM`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_CEILING_DIRECTORIES` (replaced on
+/// the calls made for a found project, as below), `TMPDIR`, `GIT_EXEC_PATH`, every name beginning
+/// `LD_` or `DYLD_`, and the caller's `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and
+/// `GIT_CONFIG_VALUE_<n>` when that set is well formed; then what the product sets, `LC_ALL=C` on
+/// every call among it. A set that is not well formed (the count not unsigned decimal digits that
+/// fit the platform count, a pair below it not set, or another name beginning `GIT_CONFIG_KEY_` or
+/// `GIT_CONFIG_VALUE_` set) is refused. A malformed set starts no Git. The refusal may name
+/// environment variables and the numeric count. It does not echo the configuration key or its
+/// value. Measured with
+/// `agent check` on an ordinary repository (`each_measured_form_alone_leaves_the_judge_its_patch`,
+/// `every_variable_outside_the_named_list_never_reaches_the_hooks_git`,
+/// `a_config_count_set_is_kept_when_well_formed_and_refused_by_name_when_not`): with a malformed
+/// `GIT_CONFIG_PARAMETERS`, `GIT_GLOB_PATHSPECS=1` with `GIT_NOGLOB_PATHSPECS=1`,
+/// `GIT_ALLOC_LIMIT=1`, or every `GIT_*` name of Git 2.56.1's `environment.h` the hooks' Git does
+/// not keep, set at once, the judge received the patch it receives without them, and `GIT_TRACE`
+/// and `GIT_TRACE2_EVENT`
+/// wrote no trace; in 0.11.2 the first three stopped the hook before its judge and the trace
+/// variables made its Git write its arguments and the paths of its scratch repositories into the
+/// file they named. An operator who runs the hooks from an environment an agent can set trusts the
+/// kept names as `PATH` is trusted.
+const JUDGE_ALSO_REMOVED: [&str; 1] = ["GIT_TEMPLATE_DIR"];
+
+/// The names a judge is started without (lane C2.4 of 0.11.2, register KI-018): every name of
+/// [`LOCAL_REPO_ENV`], every name among `inherited` beginning with either prefix `GIT_CONFIG_KEY_` or
+/// `GIT_CONFIG_VALUE_` (compared as the name's bytes, so a name that is not UTF-8 is matched too:
+/// ruling 1 of the lane, Astra's A-M3),
+/// [`JUDGE_ALSO_REMOVED`] and the rest of the product's own `deep_diff_forge_core::git::ENV_REMOVED`.
+/// Nothing else is removed and nothing is set: `PATH`, `HOME`, `TMPDIR`, the locale, a proxy, a model's key and
+/// the protected scopes' `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` pass as before. A judge
+/// inherited the hook's whole environment, so an agent's `GIT_DIR` or `GIT_CONFIG_COUNT` reached
+/// a Git the judge starts (measured with a stand-in judge on the base of 0.11.2; forge-warden
+/// clears its children's environment itself, and its verdicts are the same either way).
+fn judge_env_removed(inherited: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let mut names: Vec<OsString> = LOCAL_REPO_ENV
+        .iter()
+        .chain(&JUDGE_ALSO_REMOVED)
+        .chain(deep_diff_forge_core::git::ENV_REMOVED)
+        .map(OsString::from)
+        .collect();
+    names.extend(inherited.filter(|name| {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = name.as_bytes();
+        bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_")
+    }));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// `command`, a program the hooks start that is not this product's Git, without the variables of
+/// [`judge_env_removed`] (the hook's environment less those). Four starts use it: the judge's run
+/// ([`run_judge`]), its usage ([`takes_bound_mode`]), its reading of a policy to accept
+/// ([`judge_reads`]) and the ranker a policy admits ([`advice_beyond`]).
+fn without_git_redirection(command: &mut std::process::Command) {
+    for name in judge_env_removed(std::env::vars_os().map(|(name, _)| name)) {
+        command.env_remove(name);
+    }
+}
+
 /// What the judge said when it gave no verdict: the `name` and `message` of the last JSON line
 /// on its error stream (`forge-warden.error.v1`), or that line as text.
 fn judge_words(stderr: &[u8]) -> Option<String> {
@@ -3701,14 +4824,83 @@ fn judge_words(stderr: &[u8]) -> Option<String> {
     if words.chars().count() <= JUDGE_WORDS {
         return Some(words);
     }
-    let mut kept: String = words.chars().take(JUDGE_WORDS - 1).collect();
+    let mut kept = hook::end_cut(&words, JUDGE_WORDS - 1);
     kept.push('…');
     Some(kept)
 }
 
 /// What one run of the judge gave: its exit code, its verdict document, what it said on its
-/// error stream, and the SHA-256 of the document.
-type Run = (Option<i32>, Option<Value>, Option<String>, Option<String>);
+/// error stream, the SHA-256 of the document, and, for a run that gave no exit code, why
+/// ([`Halt`]).
+type Run = (
+    Option<i32>,
+    Option<Value>,
+    Option<String>,
+    Option<String>,
+    Option<Halt>,
+);
+
+/// The words every run of the judge that gave no exit code had: the reason of
+/// [`ReasonClass::TimeJudgeStopped`].
+const JUDGE_STOPPED: &str = "the judge was stopped before it gave a verdict";
+
+/// Why a run of the judge gave no exit code: each way `run_bounded` ends a run without one, and a
+/// judge that a signal ended, which `run_bounded` returns as finished (register KI-391: a judge
+/// stopped at its output limit was said to have been stopped by time, "this run had 30.0
+/// seconds", after about a second; ruling 1 of lane CLI, row 5: so was a judge a signal ended).
+/// Each has its own words ([`Halt::words`]); the unit is UNJUDGED in every case, and its class
+/// stays [`ReasonClass::TimeJudgeStopped`] (register KI-397 is where the classes change).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Halt {
+    /// It ran past the time it had, or exited in time while a process outside its group still
+    /// held its output at the deadline: `run_bounded` gives both as one `TimedOut`, so the words
+    /// of the time it had, the caller's, cover both.
+    Time,
+    /// It wrote more than this many bytes on its standard output.
+    Output(u64),
+    /// It could not be started: the system's words.
+    Start(String),
+    /// Waiting for it or reading its output failed (`run_bounded` gives both as one `Io`): the
+    /// system's words.
+    Incomplete(String),
+    /// A signal ended it: the signal's number.
+    Signal(i32),
+}
+
+impl Halt {
+    fn of(stopped: &Stopped) -> Self {
+        match stopped {
+            Stopped::TimedOut { .. } => Self::Time,
+            Stopped::OutputLimit { limit_bytes } => Self::Output(*limit_bytes),
+            Stopped::Spawn(e) => Self::Start(e.to_string()),
+            Stopped::Io(e) => Self::Incomplete(e.to_string()),
+        }
+    }
+
+    /// `reason` (a unit's words that begin with [`JUDGE_STOPPED`]) with the cause in place of
+    /// those words, or `None` for [`Halt::Time`], whose words say the time the run had.
+    fn words(&self, reason: &str) -> Option<String> {
+        let rest = reason.strip_prefix(JUDGE_STOPPED)?;
+        let opening = match self {
+            Self::Time => return None,
+            Self::Output(limit) => format!(
+                "{JUDGE_STOPPED} (it wrote more than the {limit} bytes one run of the judge may write on its standard output)"
+            ),
+            Self::Start(why) => format!(
+                "the judge could not be started ({})",
+                deep_diff_forge_core::display_safe(why)
+            ),
+            Self::Incomplete(why) => format!(
+                "the judge run could not be completed ({})",
+                deep_diff_forge_core::display_safe(why)
+            ),
+            Self::Signal(signal) => {
+                format!("the judge was ended by signal {signal} before it gave a verdict")
+            }
+        };
+        Some(format!("{opening}{rest}"))
+    }
+}
 
 /// Run the judge once: its exit code, its verdict document and what it said on its error
 /// stream, when it gave any of them. It gets the time the hook has left, at most
@@ -3728,6 +4920,7 @@ fn run_judge(
     time: Duration,
 ) -> Run {
     let mut command = std::process::Command::new(judge);
+    without_git_redirection(&mut command);
     command
         .arg("check")
         .arg("--policy")
@@ -3762,14 +4955,28 @@ fn run_judge(
             let digest = verdict
                 .is_some()
                 .then(|| deep_diff_forge_core::sha256_hex(&done.stdout));
+            // (a judge a signal ended has no exit code: it said so by the time words, ruling 1
+            // of lane CLI, row 5)
+            let halt = done.status.code().is_none().then(|| {
+                Halt::Signal(
+                    std::os::unix::process::ExitStatusExt::signal(&done.status).unwrap_or(0),
+                )
+            });
             (
                 done.status.code(),
                 verdict,
                 judge_words(&done.stderr),
                 digest,
+                halt,
             )
         }
-        Err(stopped) => (None, None, Some(stopped.to_string()), None),
+        Err(stopped) => (
+            None,
+            None,
+            Some(stopped.to_string()),
+            None,
+            Some(Halt::of(&stopped)),
+        ),
     }
 }
 
@@ -3820,7 +5027,7 @@ fn bound_of(
 }
 
 /// Whether the judge `program` takes bound mode: its usage of `check` names `--repo`
-/// (forge-warden from its 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
+/// (forge-warden from its unreleased 0.3.0 line; the released 0.2.1 does not). Asked once a stop, in a
 /// bounded run; a judge that cannot be asked is judged as before.
 #[expect(
     clippy::disallowed_methods,
@@ -3828,6 +5035,7 @@ fn bound_of(
 )]
 fn takes_bound_mode(program: &Path, deadline: Deadline) -> bool {
     let mut command = std::process::Command::new(program);
+    without_git_redirection(&mut command);
     command.arg("check").arg("--help");
     let limits = Limits {
         time: deadline.left().min(Duration::from_secs(2)),
@@ -3859,16 +5067,13 @@ fn claims_of(judged: Judged, verdict: Option<&Value>, bound: &Bound) -> Judged {
         return judged;
     }
     let said = claims.map_or_else(String::new, |c| {
-        deep_diff_forge_core::display_safe(&c.to_string())
-            .chars()
-            .take(120)
-            .collect()
+        hook::end_cut(&deep_diff_forge_core::display_safe(&c.to_string()), 120)
     });
     Judged::Unjudged {
         reason: format!(
             "no verified verdict on this commit: the judge was asked about commit {} against its parent {} in bound mode, and its verdict claims another pair or none verified ({said})",
-            &bound.head[..12.min(bound.head.len())],
-            &bound.base[..12.min(bound.base.len())],
+            hook::short_id(&bound.head, 12),
+            hook::short_id(&bound.base, 12),
         ),
         class: ReasonClass::ChainNotAVerdict,
     }
@@ -4034,7 +5239,7 @@ impl<'a> Bench<'a> {
                 break;
             };
             ran = true;
-            let ((code, verdict, said, digest), refused) =
+            let ((code, verdict, said, digest, halt), refused) =
                 self.run_bound(&patch_file, ranker, bound, time, (after, part));
             *self.sealed.borrow_mut() = Some(crate::ledger::Seals {
                 policy: self.policy_sha256.clone(),
@@ -4052,8 +5257,13 @@ impl<'a> Bench<'a> {
             // A run that was stopped says what time it had, and why it was no more: "the
             // judge was stopped" did not name the cause (eighth independent review of the
             // hooks, HR8-L-2). Either the stop had little left, or the run had its part of
-            // what was left and the rest is kept for what is judged after it.
-            if code.is_none()
+            // what was left and the rest is kept for what is judged after it. A run stopped by
+            // another bound, or never started, says that instead (KI-391).
+            if let (Some(halt), Judged::Unjudged { reason, .. }) = (&halt, &mut last)
+                && let Some(words) = halt.words(reason)
+            {
+                *reason = words;
+            } else if code.is_none()
                 && let Judged::Unjudged { reason, .. } = &mut last
             {
                 let had = time.min(JUDGE_TIME).as_secs_f32();
@@ -4062,23 +5272,27 @@ impl<'a> Bench<'a> {
                     // kept for what is judged after it", where three of those were kept
                     // and the rest is this bound: eleventh independent review, HR11-L-6)
                     *reason = format!(
-                        "{reason} (this run had {had:.1} seconds, the most one run of the judge has)"
+                        "{reason} (this run had {} seconds, the most one run of the judge has)",
+                        hook::seconds(f64::from(had))
                     );
                 } else if time < left {
                     *reason = format!(
-                        "{reason} (this run had {had:.1} of the {:.1} seconds that were left of the stop's judging: the rest is kept for what is judged after it)",
-                        left.as_secs_f32()
+                        "{reason} (this run had {} of the {} seconds that were left of the stop's judging: the rest is kept for what is judged after it)",
+                        hook::seconds(f64::from(had)),
+                        hook::seconds(f64::from(left.as_secs_f32()))
                     );
                 } else if time < COMMIT_FLOOR {
                     *reason = format!(
-                        "{reason} (the stop had {had:.1} seconds left for this run of the judge: what came before took its time)"
+                        "{reason} (the stop had {} seconds left for this run of the judge: what came before took its time)",
+                        hook::seconds(f64::from(had))
                     );
                 } else {
                     // (a run that had all that was left, three seconds or more, was written
                     // with no time: "with the time it had" was not true of it, eleventh
                     // independent review of the hooks, HR11-L-6)
                     *reason = format!(
-                        "{reason} (this run had {had:.1} seconds, all that was left of the stop's judging)"
+                        "{reason} (this run had {} seconds, all that was left of the stop's judging)",
+                        hook::seconds(f64::from(had))
                     );
                 }
             }
@@ -4089,6 +5303,87 @@ impl<'a> Bench<'a> {
             }
         }
         (last, ran)
+    }
+}
+
+/// `judged` with the files of `patch` whose content was not read (register KI-353, lane HOOKS of
+/// 0.11.3), decided by the command line's own reading ([`crate::sealed_review`], the function
+/// `--stdin-patch` reads through, then [`crate::fail_on::unread_files`], by which `--fail-on`
+/// refuses), said in
+/// the hook's own words ([`crate::fail_on::unread_lines`]). The one change of answer is a pass to
+/// a hold: a pass of a patch with such a file is a hold of the hook's (`hold.unread`), not
+/// silent; a hold and a fail keep their answer and name the files beside the judge's words; no
+/// verdict, and a hold the hook keeps once, stay as they are. A patch that reading refuses is
+/// said so, with no file named or counted, and a pass of it is held. Before, a binary the ranker could not read was given to the judge as a `GIT
+/// binary patch` (an added file whole, a modified one as a delta) and whatever the judge's policy
+/// said of it was the stop's answer: under forge-warden 0.2.2's starter policy a modified binary
+/// with a credential appended passed in silence, where the command line's `--fail-on security`
+/// refuses it.
+fn with_unread(judged: Judged, patch: &[u8]) -> Judged {
+    if !matches!(
+        judged,
+        Judged::Pass | Judged::Hold { .. } | Judged::Fail { .. }
+    ) {
+        return judged;
+    }
+    let unread = unread_in(patch);
+    if !unread.any() {
+        return judged;
+    }
+    match judged {
+        // (whose hold it is is kept here, where it is known: the judge passed)
+        Judged::Pass => Judged::Hold {
+            rules: Vec::new(),
+            said: Vec::new(),
+            unread: hook::NotRead {
+                judge_passed: true,
+                ..unread
+            },
+        },
+        Judged::Hold { rules, said, .. } => Judged::Hold {
+            rules,
+            said,
+            unread,
+        },
+        Judged::Fail { rules, said, .. } => Judged::Fail {
+            rules,
+            said,
+            unread,
+        },
+        other => other,
+    }
+}
+
+/// The hook's words of the files of `patch` whose content was not read ([`with_unread`]), read
+/// by the command line's own reading ([`crate::sealed_review`], no input contract); none when
+/// every file was read. Before (`2a8ae3b6`) the hook read the patch as UTF-8 and then parsed it,
+/// where the command line decodes it file by file: a patch with one line that is not UTF-8 (a
+/// text file in another encoding, which `--stdin-patch` reads) was taken as not read at all, a
+/// pass of it was held, and the sentence that said so was counted as a file (the first readers
+/// of lane HOOKS, KI-353).
+fn unread_in(patch: &[u8]) -> hook::NotRead {
+    match crate::sealed_review(patch, crate::InputGuards::NONE) {
+        Ok(review) => {
+            let unread = crate::fail_on::unread_files(review.files());
+            hook::NotRead {
+                lines: if unread.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::fail_on::unread_lines(&unread)
+                },
+                files: unread.len(),
+                unknown: None,
+                judge_passed: false,
+            }
+        }
+        Err(error) => hook::NotRead {
+            lines: Vec::new(),
+            files: 0,
+            unknown: Some(format!(
+                "the change could not be read again by the command line's reading ({error})"
+            )),
+            judge_passed: false,
+        },
     }
 }
 
@@ -4711,6 +6006,9 @@ struct Stopping<'a> {
     deadline: Deadline,
     /// When that looking must be done: [`STOP_RESERVE`] before the stop's own deadline.
     look: Deadline,
+    /// The project has something a stop only looks at ([`has_more_to_look_at`]); without it the
+    /// submodules are not asked (no gitlink in the index, no `.gitmodules`).
+    more: bool,
     /// Which stop of the session this is, counted from one: what a commit that is asked about
     /// is marked with, so that the one asked about least recently can be found.
     number: u64,
@@ -4817,7 +6115,10 @@ fn instance_of(admin: &Path) -> Option<String> {
         Some((made.ino(), made.mtime(), made.mtime_nsec()))
     };
     let words = instance_words(dir.ino(), born, made)?;
-    Some(deep_diff_forge_core::sha256_hex(words.as_bytes())[..16].to_owned())
+    Some(hook::short_id(
+        &deep_diff_forge_core::sha256_hex(words.as_bytes()),
+        16,
+    ))
 }
 
 /// What a linked working tree is known by: the inode of its administrative directory with
@@ -4877,7 +6178,10 @@ fn tree_instance(place: &Place) -> String {
 fn by_path(top: &Path) -> String {
     format!(
         "x{}",
-        &deep_diff_forge_core::sha256_hex(top.as_os_str().as_encoded_bytes())[..15]
+        hook::short_id(
+            &deep_diff_forge_core::sha256_hex(top.as_os_str().as_encoded_bytes()),
+            15,
+        )
     )
 }
 
@@ -5294,15 +6598,16 @@ impl<'a> Judge<'a> {
             .all(|((_, ran), half)| *ran || matches!(half.bench, Some(Err(_))));
         let mut answers = answers.into_iter();
         let first = answers.next().map_or(Judged::Pass, |(answer, _)| answer);
-        match answers.next() {
+        let judged = match answers.next() {
             Some((second, _)) => united(first, second, &self.words()),
             None => first,
-        }
+        };
+        with_unread(judged, patch)
     }
 
     /// The words that name the two policies of the stop ([`Halves`]).
     fn words(&self) -> Halves {
-        let short = |id: &str| id.chars().take(7).collect::<String>();
+        let short = |id: &str| hook::short_id(id, 7);
         Halves {
             names: self.stop.names,
             base: match self.stop.first {
@@ -5559,7 +6864,13 @@ fn two_policies_said(words: &Halves) -> Option<String> {
 /// [`hook::ONE_OF_TWO`]. (T8 said "judged under two policies" here: ruling 5, F-O1, and the
 /// implementation review of L1b, F3.)
 fn no_verdict_said(other: Option<&str>, reason: &str) -> String {
-    let reason: String = reason.chars().take(NO_VERDICT_CHARS).collect();
+    // (the reason holds shown paths, such as the policy names of the two halves: its end cut
+    // never splits one; lane ESC, closing, ESC-CL-6)
+    let reason = if reason.chars().count() > NO_VERDICT_CHARS {
+        format!("{}…", hook::end_cut(reason, NO_VERDICT_CHARS - 1))
+    } else {
+        reason.to_owned()
+    };
     match other {
         Some(other) => format!(
             "{}under {other} it got no verdict: {reason}",
@@ -5647,13 +6958,29 @@ fn stricter(
             };
             Judged::Unjudged { reason, class }
         }
-        Judged::Fail { rules, mut said } => {
+        Judged::Fail {
+            rules,
+            mut said,
+            unread,
+        } => {
             said.extend(beside());
-            Judged::Fail { rules, said }
+            Judged::Fail {
+                rules,
+                said,
+                unread,
+            }
         }
-        Judged::Hold { rules, mut said } => {
+        Judged::Hold {
+            rules,
+            mut said,
+            unread,
+        } => {
             said.extend(beside());
-            Judged::Hold { rules, said }
+            Judged::Hold {
+                rules,
+                said,
+                unread,
+            }
         }
         other @ (Judged::Pass | Judged::Refused { .. }) => other,
     }
@@ -5712,27 +7039,39 @@ fn tie(first: Judged, second: Judged, (based, accepted): (&str, Option<&str>)) -
     };
     match (first, second) {
         (
-            Judged::Fail { rules, said },
+            Judged::Fail {
+                rules,
+                said,
+                unread,
+            },
             Judged::Fail {
                 rules: more,
                 said: also,
+                unread: also_unread,
             },
         ) => Judged::Fail {
             rules: rules_of(rules, more),
             said: said_of(said, also),
+            unread: unread.or(also_unread),
         },
         (
-            Judged::Hold { rules, said },
+            Judged::Hold {
+                rules,
+                said,
+                unread,
+            },
             Judged::Hold {
                 rules: more,
                 said: also,
+                unread: also_unread,
             },
         ) => Judged::Hold {
             rules: rules_of(rules, more),
             said: said_of(said, also),
+            unread: unread.or(also_unread),
         },
         (
-            Judged::Hold { rules, said },
+            Judged::Hold { rules, said, .. },
             Judged::Refused {
                 class,
                 sentence,
@@ -5747,7 +7086,7 @@ fn tie(first: Judged, second: Judged, (based, accepted): (&str, Option<&str>)) -
                 reason,
                 lines,
             },
-            Judged::Hold { rules, said },
+            Judged::Hold { rules, said, .. },
         ) => refused_over_held((rules, said), (class, sentence, reason, lines)),
         (
             Judged::Refused {
@@ -6032,7 +7371,15 @@ fn uncommitted_by(
 /// named when the session began) leads to. A commit that only a remote-tracking ref names was
 /// fetched and is not the session's; one that was in the repository when the session began is
 /// not the session's either, whatever the session then does with it.
-fn session_commits(stopping: &Stopping<'_>, tips: &[String]) -> Result<Vec<CommitAndParent>, Why> {
+///
+/// With them, why the `HEAD` reflog of the session's own working tree was not read, when it was
+/// not ([`named_commits_seen`]): the stop says it as a unit of its own ([`unseen_unit`]). Lane
+/// HOOKS-2, place 10: that reflog was passed over with no word when the tree's `.git` could not
+/// be looked at, and a commit only it named was not judged and not said.
+fn session_commits(
+    stopping: &Stopping<'_>,
+    tips: &[String],
+) -> Result<(Vec<CommitAndParent>, Option<String>), Why> {
     let top = &stopping.work.place.top;
     let words = |error: &GitAcquireError| {
         Why::new(
@@ -6043,8 +7390,8 @@ fn session_commits(stopping: &Stopping<'_>, tips: &[String]) -> Result<Vec<Commi
             ),
         )
     };
-    let sources =
-        named_commits(top, Named::Own, &stopping.deadline.git()).map_err(|e| words(&e))?;
+    let (sources, unseen) =
+        own_commits_seen(top, &stopping.deadline.git()).map_err(|e| words(&e))?;
     commits_beyond(
         top,
         &sources,
@@ -6052,7 +7399,251 @@ fn session_commits(stopping: &Stopping<'_>, tips: &[String]) -> Result<Vec<Commi
         &stopping.scratch.0.join("commits.list"),
         &stopping.deadline.git(),
     )
+    .map(|listed| (listed, unseen))
     .map_err(|e| words(&e))
+}
+
+/// [`named_commits_seen`] of the session's own kinds at a stop ([`session_commits`],
+/// [`with_frontier`]). In this crate's tests only, the look a test sets (`LOOK`) is how each
+/// working tree is looked at: a release binary has no such look, and nothing it reads (no
+/// environment variable, no file) can give one (lane HOOKS-2, ruling 1, row 7).
+fn own_commits_seen(
+    top: &Path,
+    options: &GitAcquireOptions,
+) -> Result<(Vec<String>, Option<String>), GitAcquireError> {
+    #[cfg(test)]
+    if let Some(look) = LOOK.with(std::cell::Cell::get) {
+        return deep_diff_forge_patch::named_commits_looked(top, Named::Own, options, &look);
+    }
+    named_commits_seen(top, Named::Own, options)
+}
+
+/// How a test of this crate has the working trees looked at ([`own_commits_seen`]); `None`:
+/// the system's look.
+#[cfg(test)]
+type Look = fn(&Path) -> std::io::Result<bool>;
+
+#[cfg(test)]
+thread_local! {
+    /// The look a test sets for [`own_commits_seen`] on its own thread.
+    static LOOK: std::cell::Cell<Option<Look>> = const { std::cell::Cell::new(None) };
+}
+
+/// The unit a stop says when the `HEAD` reflog of the session's own working tree `top` was not
+/// read (`cause`, [`session_commits`]): UNJUDGED, for what only that reflog names was not seen
+/// and no verdict is written for it; the commits found otherwise are judged all the same.
+fn unseen_unit(top: &Path, cause: &str) -> TreeJudged {
+    TreeJudged {
+        tag: String::new(),
+        what: "The commits of this session".to_owned(),
+        judged: Some(Judged::Unjudged {
+            reason: format!(
+                "not every commit of this session could be found: the HEAD reflog of its working tree {} was not read ({}), so a commit only that reflog names is not judged",
+                shown(top),
+                deep_diff_forge_core::display_safe(cause)
+            ),
+            class: ReasonClass::PlaceGitFailed,
+        }),
+        holds: Holds::Now,
+    }
+}
+
+/// The most of a stop's time that its standing line takes ([`standing_line`]), after the
+/// decision and never from the stop's reserve.
+const STANDING_TIME: Duration = Duration::from_secs(5);
+
+/// The unit a stop says when the record of the refs there were at the session's start cannot be
+/// used (`why`, [`Session::refs_at_start`]): UNJUDGED, never the silence of a session that had
+/// no record (Vesper, answer 1 of lane HOOKS-2).
+fn damaged_refs_unit(why: &str) -> TreeJudged {
+    TreeJudged {
+        tag: String::new(),
+        what: "The commits with a recorded verdict".to_owned(),
+        judged: Some(Judged::Unjudged {
+            reason: why.to_owned(),
+            class: ReasonClass::StateListsDamaged,
+        }),
+        holds: Holds::Now,
+    }
+}
+
+/// What a stop says, after its decision, of the commits that `agent verify-branch` would refuse
+/// today for a FAIL, FAIL STANDS or HOLD recorded in the project's ledger
+/// ([`crate::ledger::refused_held`], the verifier's own code: `refused`) and that a ref
+/// which was absent or pointed elsewhere when the session began leads to now, while that ref's
+/// starting value did not (lane HOOKS-2, register KI-401; Vesper's boundary, answer 1 of the
+/// lane): the standing line.
+///
+/// One note a commit, its full id and its class only, said as every note is: words beside the
+/// decision, never a unit, never a record, never a pass. A ref that already led to the commit at
+/// the start says nothing, even when it was deleted and made again or moved on over it (the
+/// state-delta boundary). Not named: a commit `asked` (judged in this session or at this stop).
+/// `start` is `None` where the record cannot be used: that is a unit of the stop
+/// ([`damaged_refs_unit`]), and nothing is said here. A session whose state is of a schema
+/// before v14 says nothing, as before.
+///
+/// The calls (ruling 1, row 2): for each such commit one listing of the refs that contain it,
+/// and for a ref that existed at the start one test whether its starting value led to the
+/// commit. Git's cost can depend on the history's shape (without a commit-graph, a test can walk
+/// the whole history); the calls share at most `deadline` (five seconds, before the stop's
+/// reserve), and the ledger's read has no separate time check. Whatever keeps the line from being made (no record at the start, a Git that fails,
+/// the line's own time, `deadline`) is said as "the standing line is not available", and
+/// nothing else of the stop changes.
+fn standing_line(
+    place: &Place,
+    start: Option<StartRefs>,
+    refused: &dyn Fn() -> Result<std::collections::BTreeMap<String, &'static str>, String>,
+    asked: &BTreeSet<String>,
+    deadline: Deadline,
+) -> Vec<Note> {
+    let what = "what this session's start recorded of its refs";
+    let unavailable = |why: String| {
+        vec![Note {
+            name: what.to_owned(),
+            text: format!(
+                "The standing line is not available: {}.",
+                deep_diff_forge_core::display_safe(&why)
+            ),
+            standing: 0,
+        }]
+    };
+    let start = match start {
+        None | Some(StartRefs::Before) => return Vec::new(),
+        Some(StartRefs::Unrecorded(why)) => return unavailable(why),
+        Some(StartRefs::Listed(start)) => start,
+    };
+    let held = match refused() {
+        Ok(held) => held,
+        Err(why) => return unavailable(format!("the project's ledger could not be read: {why}")),
+    };
+    let top = &place.top;
+    let out_of_time = || {
+        unavailable(
+            "the refs could not all be compared in the time left for this stop's standing line"
+                .to_owned(),
+        )
+    };
+    let mut named = Vec::new();
+    for (id, class) in held.iter().filter(|(id, _)| !asked.contains(*id)) {
+        if deadline.left().is_zero() {
+            return out_of_time();
+        }
+        let containing = match refs_containing(top, id, &deadline.git()) {
+            Ok(containing) => containing,
+            Err(GitAcquireError::TimedOut { .. }) => return out_of_time(),
+            Err(error) => {
+                return unavailable(format!(
+                    "the refs that lead to a commit could not be listed: {}",
+                    git_words(&error)
+                ));
+            }
+        };
+        let mut speaks = false;
+        for (name, now) in &containing {
+            speaks = match start.get(name) {
+                None => true,
+                Some(then) if then == now => false,
+                // (a ref that existed: its starting value did not lead to the commit)
+                Some(then) => {
+                    match has_commits_beyond(top, id, std::slice::from_ref(then), &deadline.git()) {
+                        Ok(beyond) => beyond,
+                        Err(GitAcquireError::TimedOut { .. }) => return out_of_time(),
+                        Err(error) => {
+                            return unavailable(format!(
+                                "a ref could not be compared with its value when this session began: {}",
+                                git_words(&error)
+                            ));
+                        }
+                    }
+                }
+            };
+            if speaks {
+                break;
+            }
+        }
+        if speaks {
+            named.push(Note {
+                name: "a commit with a recorded verdict".to_owned(),
+                text: format!(
+                    "Commit {id} has a recorded {class} in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
+                ),
+                standing: 0,
+            });
+        }
+    }
+    named
+}
+
+/// How [`session_units`] has the commits judged: the stop's tribunal ([`judge_commits`]), or a
+/// test's record of what it was given.
+type JudgeCommits<'a> = dyn FnMut(&[CommitAndParent], &mut Judging) -> Result<(), String> + 'a;
+
+/// The units of a stop's commits ([`judge_units`]): the session's commits ([`session_commits`])
+/// with the frontier's ([`with_frontier`]) given to `judge` (the stop's: [`judge_commits`]), or
+/// the unit that says why there is no list of them; then the unit that says the `HEAD` reflog of
+/// the session's own working tree was not read, when it was not ([`unseen_unit`]). One function
+/// from the listing to the units, so that a test drives the path whole with a look that fails
+/// (lane HOOKS-2, ruling 1, row 7: Vesper's falsifier).
+fn session_units(
+    stopping: &Stopping<'_>,
+    tips: &Tips,
+    out: &mut Judging,
+    judge: &mut JudgeCommits<'_>,
+) -> Result<(), String> {
+    // The session's commits: the ones something names now that none of the commits that
+    // were there when it began leads to. With no list of those, none can be told from the
+    // others, and that is said at every stop; what is not committed was judged above all
+    // the same.
+    let mut unseen = None;
+    let listed = match tips {
+        Tips::Listed(tips) => session_commits(stopping, tips).map(|(listed, own)| {
+            unseen = own;
+            with_frontier(
+                stopping,
+                listed,
+                &mut out.beside,
+                &mut out.frontier,
+                &mut unseen,
+            )
+        }),
+        // What follows from it stands first, and the whole has room in what a message shows
+        // of a reason ([`hook::REASON_CHARS`]): the cause stood first, and every stop of
+        // such a session read "… cannot be told from them: they are not." (eleventh
+        // independent review of the hooks, HR11-L-3).
+        // with the ledger's baseline, the frontier's commits; without, none (the base is
+        // unknown). Which of them are the session's own cannot be told: none is marked.
+        Tips::Stateless => Ok(with_frontier(
+            stopping,
+            Vec::new(),
+            &mut out.beside,
+            &mut BTreeSet::new(),
+            &mut unseen,
+        )),
+        Tips::Unavailable(why) => Err(Why::new(
+            ReasonClass::StateNoBaseline,
+            format!(
+                "not in this session, whatever is committed (what is not committed is judged): the commits that were there when it began could not be listed ({})",
+                deep_diff_forge_core::display_safe(why)
+            ),
+        )),
+    };
+    match listed {
+        Ok(listed) => judge(&listed, out)?,
+        Err(reason) => out.units.push(TreeJudged {
+            tag: String::new(),
+            what: "The commits of this session".to_owned(),
+            judged: Some(Judged::Unjudged {
+                reason: reason.text,
+                class: reason.class,
+            }),
+            holds: Holds::Now,
+        }),
+    }
+    if let Some(cause) = unseen {
+        out.units
+            .push(unseen_unit(&stopping.work.place.top, &cause));
+    }
+    Ok(())
 }
 
 /// The commits a stop judges (F13.b): the session's `listed`, and before them every commit the
@@ -6061,24 +7652,32 @@ fn session_commits(stopping: &Stopping<'_>, tips: &[String]) -> Result<Vec<Commi
 /// whose state was removed). With no baseline, or when Git cannot list them, `listed` alone, as
 /// before, and the second is said. Nothing is ever taken out of `listed`: a commit another
 /// session judged is judged by this one too when it is the session's own (a commit found by
-/// several sessions holds each once, L11).
+/// several sessions holds each once, L11). `unseen` gets why the `HEAD` reflog of the session's
+/// own working tree was not read, when the frontier's listing could not read it and nothing set
+/// it before ([`session_commits`]).
 fn with_frontier(
     stopping: &Stopping<'_>,
     listed: Vec<CommitAndParent>,
     beside: &mut Vec<Note>,
     ids: &mut BTreeSet<String>,
+    unseen: &mut Option<String>,
 ) -> Vec<CommitAndParent> {
     let Some(baseline) = &stopping.frontier.baseline else {
         return listed;
     };
     let top = &stopping.work.place.top;
     let git = stopping.deadline.git();
-    let wider = named_commits(top, Named::Own, &git).and_then(|sources| {
+    let wider = own_commits_seen(top, &git).and_then(|(sources, own)| {
         let list = stopping.scratch.0.join("frontier.list");
-        commits_beyond(top, &sources, &baseline.tips, &list, &git)
+        commits_beyond(top, &sources, &baseline.tips, &list, &git).map(|wider| (wider, own))
     });
     let wider = match wider {
-        Ok(wider) => wider,
+        Ok((wider, own)) => {
+            if unseen.is_none() {
+                *unseen = own;
+            }
+            wider
+        }
         Err(error) => {
             beside.push(Note {
                 name: "the project's frontier".to_owned(),
@@ -6244,7 +7843,7 @@ fn ledger_unreadable() -> Why {
 
 /// The first seven characters of a commit id, as the texts name a commit.
 fn seven(id: &str) -> String {
-    id.chars().take(7).collect()
+    hook::short_id(id, 7)
 }
 
 /// Why the accepted policy cannot be read when the project's policy record and its ledger
@@ -6258,7 +7857,7 @@ fn disagreement(binding: &crate::policy_record::Binding, now: &str) -> Why {
             "this project's policy record and its ledger disagree, so the accepted policy cannot be read: the record was made beside a first record of the ledger that named {}, and {now} (as after the ledger was removed or replaced) (`place.base_gone`)",
             binding.baseline_head.as_ref().map_or_else(
                 || "no commit".to_owned(),
-                |head| format!("commit {}", &head[..12])
+                |head| format!("commit {}", hook::short_id(head, 12))
             )
         ),
     )
@@ -6275,7 +7874,7 @@ fn now_words(
             "the ledger's first record now names {}",
             now.head.as_ref().map_or_else(
                 || "no commit".to_owned(),
-                |head| format!("commit {}", &head[..12])
+                |head| format!("commit {}", hook::short_id(head, 12))
             )
         ),
         Some(_) => "the ledger's first record now names that commit with other commits beside it"
@@ -6293,7 +7892,7 @@ fn applies(
     acceptance: &crate::policy_record::Acceptance,
     git: &GitAcquireOptions,
 ) -> Result<Result<Vec<u8>, String>, GitAcquireError> {
-    let commit = &acceptance.commit[..12];
+    let commit = &hook::short_id(&acceptance.commit, 12);
     let name = hook::shown_path(&acceptance.policy);
     Ok(
         match file_at_commit(&place.top, &acceptance.commit, &acceptance.policy, git)? {
@@ -6389,7 +7988,7 @@ fn accepted_policy(
     let mut sealed = BTreeSet::new();
     let mut none = NoAccepted::NullHead;
     if let Some(head) = &baseline.head {
-        let short = &head[..12];
+        let short = &hook::short_id(head, 12);
         // A shallow clone whose history may be cut before the baseline's commit: what lies
         // between is not known, so the accepted policy is not tied to HEAD (R6 c2). The cause
         // decides the words (the implementation review of L1b, F3): the commit is not in the
@@ -6463,7 +8062,7 @@ fn accepted_policy(
         let at = current.as_ref().map(|c| c.0.as_str());
         // first: is it of this tree's history at all (ruling 11, F3)? One of another branch is
         // never a disagreement and never fails the doctor's link
-        let short = &acceptance.commit[..12];
+        let short = &hook::short_id(&acceptance.commit, 12);
         match head_contains(&place.top, &acceptance.commit, &git) {
             Ok(true) => {}
             Ok(false) => {
@@ -6505,7 +8104,7 @@ fn accepted_policy(
                         format!(
                             "it is in this tree's history and does not follow from the accepted policy reached before it: it binds {} where an acceptance of commit {}, not in its history, bound {}",
                             hook::shown_path(&acceptance.policy),
-                            &previous[..12],
+                            hook::short_id(previous, 12),
                             hook::shown_path(&bound)
                         ),
                         false,
@@ -6599,9 +8198,12 @@ fn accepted_policy(
     if !disagreeing.is_empty() {
         let reached = current.as_ref().map_or_else(
             || "no accepted policy".to_owned(),
-            |c| format!("the one at commit {}", &c.1[..12]),
+            |c| format!("the one at commit {}", hook::short_id(&c.1, 12)),
         );
-        let commits: Vec<&str> = disagreeing.iter().map(|a| &a.commit[..12]).collect();
+        let commits: Vec<String> = disagreeing
+            .iter()
+            .map(|a| hook::short_id(&a.commit, 12))
+            .collect();
         let why = Why::new(
             ReasonClass::ChainPolicyMissing,
             format!(
@@ -7007,9 +8609,13 @@ fn mark_frontier(units: &mut [TreeJudged], frontier: &BTreeSet<String>) {
         let Some(rest) = unit.what.strip_prefix("Commit ") else {
             continue;
         };
-        let short: String = rest.chars().take(12).collect();
+        let short = hook::short_id(rest, 12);
         if short.len() == 12 && frontier.iter().any(|id| id.starts_with(&short)) {
-            unit.what = format!("Commit {short}{}{}", hook::FRONTIER_MARK, &rest[12..]);
+            unit.what = format!(
+                "Commit {short}{}{}",
+                hook::FRONTIER_MARK,
+                hook::id_after(rest, 12)
+            );
         }
     }
 }
@@ -7160,8 +8766,8 @@ const RULE_NAME_KEPT: usize = 64;
 /// named `builtin_<name>` at the later stops, a rule the judge does not have (S3.21.d).
 fn kept_reason(rules: &[hook::RuleOutcome], failed: bool) -> String {
     let plain = |text: &str, most: usize| -> String {
-        text.chars()
-            .take(most)
+        hook::end_cut(text, most)
+            .chars()
             .map(|c| {
                 if c.is_control() || ",;|".contains(c) {
                     '_'
@@ -7206,7 +8812,7 @@ fn reason_kept(kept: &str, all_held: bool) -> (Vec<hook::RuleOutcome>, ReasonCla
             .filter(|name| !name.is_empty())
             .take(RULES_KEPT + 1)
             .map(|name| hook::RuleOutcome {
-                id: name.chars().take(RULE_NAME_KEPT).collect(),
+                id: hook::end_cut(name, RULE_NAME_KEPT),
                 why: String::new(),
                 held,
                 violations: Vec::new(),
@@ -7280,6 +8886,21 @@ fn shallow_commits(common: &Path) -> Result<BTreeSet<String>, String> {
         Err(error) => Err(format!(
             "whether this clone is shallow could not be read ({error}), so a commit with no parent cannot be told from one whose parent the clone does not have"
         )),
+    }
+}
+
+/// What a later stop keeps of the hook's own words for a commit held before with the class
+/// `class`: a hold of the hook's alone keeps being the hook's, so that a later stop does not list
+/// it as held by the judge; a hold of the judge's with no rule stays the judge's. No file is
+/// named or counted again: which files, or whether they were known, is not kept, so the later
+/// stop says only the class's meaning, in the commit's line (ruling 2 row 1 of lane HOOKS,
+/// Astra: a coverage that was not known is never said again as files not read; KI-353).
+fn kept_unread(class: ReasonClass) -> hook::NotRead {
+    hook::NotRead {
+        lines: Vec::new(),
+        files: 0,
+        unknown: None,
+        judge_passed: class == ReasonClass::HoldUnread,
     }
 }
 
@@ -7369,13 +8990,28 @@ fn sorted_commits(
             Some(Answer::Fail(kept)) => {
                 let (rules, _) = reason_kept(kept, false);
                 let said = Vec::new();
-                units[at] = Some(from_before(id, Judged::Fail { rules, said }));
+                units[at] = Some(from_before(
+                    id,
+                    Judged::Fail {
+                        rules,
+                        said,
+                        unread: hook::NotRead::default(),
+                    },
+                ));
             }
             Some(Answer::Hold(kept)) => {
                 let (rules, class) = reason_kept(kept, true);
                 let named = rules.is_empty();
                 let said = Vec::new();
-                let mut unit = from_before(id, Judged::Hold { rules, said });
+                let unread = kept_unread(class);
+                let mut unit = from_before(
+                    id,
+                    Judged::Hold {
+                        rules,
+                        said,
+                        unread,
+                    },
+                );
                 // (with no rule, a later stop names it by its class, not by the judge's words)
                 if named {
                     unit.what = format!("{} (held: {})", unit.what, class.meaning());
@@ -7476,6 +9112,30 @@ fn not_asked(unit: &mut Option<TreeJudged>) {
     }
 }
 
+/// What is said, in front of its reason from before, of a commit that had no verdict before and
+/// was not asked about at a stop because the stop's judge could not be had there ([`not_asked_for`]).
+const NOT_ASKED_FOR: &str = "not asked at this stop (it keeps its turn):";
+
+/// Say of a commit's unit from before that this stop did not ask about it because its judge
+/// could not be had here, and why (`why`, this stop's reason): the commit keeps its turn and its
+/// attempts, and its class (what the ledger records of it) is the one it had (register KI-390,
+/// lane HOOKS of 0.11.3). Before, such a stop named the commit with its reason from before
+/// alone, so where no commit of the stop was new nothing said why none was asked.
+fn not_asked_for(unit: &mut Option<TreeJudged>, why: &Why) {
+    if let Some(TreeJudged {
+        judged: Some(Judged::Unjudged { reason, .. }),
+        ..
+    }) = unit
+        && !reason.starts_with(NOT_ASKED_FOR)
+        && !reason.starts_with(NOT_ASKED)
+    {
+        *reason = format!(
+            "{NOT_ASKED_FOR} {}; before: {reason}",
+            why.text.trim_end_matches('.')
+        );
+    }
+}
+
 /// Have the session's commits judged, each by its own change ([`judge_commit`]), and make a
 /// unit of every commit that has no pass: at every stop, not only at the one that first
 /// finds it.
@@ -7546,6 +9206,9 @@ fn judge_commits(
     let mut sealed: std::collections::BTreeMap<usize, Vec<Option<crate::ledger::Seals>>> =
         std::collections::BTreeMap::new();
     let mut waited: Vec<String> = Vec::new();
+    // the commits from before that this stop did not ask about because its judge could not be
+    // had here (register KI-390)
+    let mut left_waiting: Vec<usize> = Vec::new();
     for ask in asks {
         let at = ask.at;
         let commit = &listed[at];
@@ -7562,6 +9225,8 @@ fn judge_commits(
             waited.extend(ask.attempts.is_none().then(|| id.clone()));
             if out_of_time {
                 not_asked(&mut units[at]);
+            } else if ask.attempts.is_some() {
+                left_waiting.push(at);
             }
             continue;
         }
@@ -7600,6 +9265,9 @@ fn judge_commits(
             waits = Some(reason);
             waiting += usize::from(ask.attempts.is_none());
             waited.extend(ask.attempts.is_none().then(|| id.clone()));
+            if ask.attempts.is_some() {
+                left_waiting.push(at);
+            }
             continue;
         }
         let said = match &judged {
@@ -7702,6 +9370,16 @@ fn judge_commits(
             format!("n{attempts}@{}:{}", stopping.number, class.as_str()),
         ));
     }
+    // (KI-390) Where no commit new to this stop is counted with the reason the asking stopped,
+    // each commit from before that it left says it; where one is, that line says it, as before.
+    if waiting == 0
+        && !out_of_time
+        && let Some(why) = &waits
+    {
+        for at in left_waiting {
+            not_asked_for(&mut units[at], why);
+        }
+    }
     let first = out.units.len();
     let present = units.iter().enumerate().filter(|(_, unit)| unit.is_some());
     // (the class of a commit held before is in its line: the ledger records that one)
@@ -7757,15 +9435,21 @@ const LOOK_SHARE: Duration = Duration::from_millis(200);
 
 /// When a stop's judging must be done, and when its looking at what it only names: the
 /// second is [`STOP_RESERVE`] before the stop's own deadline, the first [`LOOK_TIME`] before
-/// that when the project has something to look at.
-fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline) {
+/// that when the project has something to look at; and whether it has ([`Stopping::more`]).
+/// Whether the index records a submodule is asked of Git, within [`LOOK_SHARE`]; an answer
+/// that cannot be had counts as yes.
+fn stop_deadlines(place: &Place, deadline: Deadline) -> (Deadline, Deadline, bool) {
     let look = deadline.sooner_by(STOP_RESERVE);
-    let judging = if has_more_to_look_at(place) {
+    let more = has_more_to_look_at(place, || {
+        deep_diff_forge_patch::has_gitlinks(&place.top, &look.within(LOOK_SHARE).git())
+            .unwrap_or(true)
+    });
+    let judging = if more {
         look.sooner_by(LOOK_TIME)
     } else {
         look
     };
-    (judging, look)
+    (judging, look, more)
 }
 
 /// The time one working tree's `git status` may take when `left` is left for looking and
@@ -7778,12 +9462,82 @@ fn look_share(left: Duration, trees: usize) -> Duration {
     (left / 2).max(left / u32::try_from(trees.max(1)).unwrap_or(u32::MAX))
 }
 
+/// A count of working trees a stop did not look at, as (how many trees, in how many of them a
+/// failure stands), with one tree more, in which a failure stands when `stands`.
+fn counted(count: (usize, usize), stands: bool) -> (usize, usize) {
+    (count.0 + 1, count.1 + usize::from(stands))
+}
+
+/// How many of the listed other working trees a stop looks at ([`Looks`]): those that are
+/// usable (a working tree still), [`OTHER_TREES`] at most. Each of them is a turn of the
+/// looking time; one tree too few gave a tree that hangs all six seconds (eighth independent
+/// review of the hooks, HR8-L-2), one too many left the last tree without the rest (review of
+/// lane `QA2d`, QA2D-CL-1: the count had no test of its own).
+fn to_look(usable: impl IntoIterator<Item = bool>) -> usize {
+    usable
+        .into_iter()
+        .filter(|usable| *usable)
+        .count()
+        .min(OTHER_TREES)
+}
+
+/// The looks a stop makes at the other working trees `others` ([`listed_others`]): one turn
+/// for each that is usable, [`OTHER_TREES`] at most ([`to_look`]). The one place the count is
+/// taken from the trees, so the caller has nothing to choose (review of lane `QA2d`, closing 3:
+/// a count over another collection, the whole listing, could be written at the call site and
+/// no test saw it).
+fn looks_for(others: &[(&Worktree, String, bool, Vec<String>)]) -> Looks {
+    Looks::new(to_look(others.iter().map(|(tree, _, _, _)| tree.usable)))
+}
+
+/// The turns of the looks at the other working trees ([`other_trees`]), with no clock: what
+/// is left of the looking time is given at each turn. `to_look` trees are still to be looked
+/// at, this one included; `late` counts the trees not looked at for lack of time
+/// ([`counted`]). What depends on the speed of the machine is only how much is left at each
+/// turn, so the rule is tested with chosen times (lane `QA2d` of 0.11.2: the stop's test of
+/// it asked how many trees a machine reached in six seconds).
+struct Looks {
+    to_look: usize,
+    late: (usize, usize),
+}
+
+impl Looks {
+    fn new(to_look: usize) -> Self {
+        Self {
+            to_look,
+            late: (0, 0),
+        }
+    }
+
+    /// The share of the time the next tree's look has when `left` is left ([`look_share`]),
+    /// or `None` when that is under [`LOOK_SHARE`]: then the tree is not looked at and is
+    /// counted as not reached. A share of exactly [`LOOK_SHARE`] is looked at.
+    fn turn(&mut self, left: Duration, stands: bool) -> Option<Duration> {
+        let share = look_share(left, self.to_look);
+        self.to_look = self.to_look.saturating_sub(1);
+        if share < LOOK_SHARE {
+            self.late = counted(self.late, stands);
+            return None;
+        }
+        Some(share)
+    }
+
+    /// A tree whose look did not end in its share: counted as not reached.
+    fn not_reached(&mut self, stands: bool) {
+        self.late = counted(self.late, stands);
+    }
+}
+
 /// Whether the project has anything a stop only looks at ([`LOOK_TIME`]): a linked working
-/// tree, or submodules.
-fn has_more_to_look_at(place: &Place) -> bool {
-    place.top.join(".gitmodules").exists()
-        || std::fs::read_dir(place.common.join("worktrees"))
-            .is_ok_and(|mut entries| entries.next().is_some())
+/// tree, or submodules: a `.gitmodules`, or else a gitlink in the index (`gitlinks`, asked
+/// last). This only sets aside time and decides whether the submodules are asked at all; which
+/// submodules there are, and with what filters, is read from the index's gitlinks (review of C2
+/// part one, C2-CL-H1: `.gitmodules` alone passed a repository added with `git add` over).
+fn has_more_to_look_at(place: &Place, gitlinks: impl FnOnce() -> bool) -> bool {
+    std::fs::read_dir(place.common.join("worktrees"))
+        .is_ok_and(|mut entries| entries.next().is_some())
+        || place.top.join(".gitmodules").exists()
+        || gitlinks()
 }
 
 /// A number of working trees, as a note names them.
@@ -7948,13 +9702,9 @@ fn other_trees(
         }
     };
     let others = listed_others(&trees, judged, (&place.common, linked, unlisted), blocked);
-    let mut to_look = others
-        .iter()
-        .filter(|(tree, _, _, _)| tree.usable)
-        .count()
-        .min(OTHER_TREES);
+    let mut looks = looks_for(&others);
     // (how many trees, in how many of them a failure stands)
-    let (mut looked_at, mut beyond, mut late) = (0_usize, (0_usize, 0_usize), (0_usize, 0_usize));
+    let (mut looked_at, mut beyond) = (0_usize, (0_usize, 0_usize));
     for (tree, id, stands, olds) in others {
         // That a failure stands is part of the tree's name here, so it is on the line that
         // counts these things at every stop: in the full text alone it was said once
@@ -8015,21 +9765,18 @@ fn other_trees(
         }
         looked_at += 1;
         if looked_at > OTHER_TREES {
-            beyond = (beyond.0 + 1, beyond.1 + usize::from(stands));
+            beyond = counted(beyond, stands);
             continue;
         }
-        let share = look_share(end.left(), to_look);
-        to_look = to_look.saturating_sub(1);
-        if share < LOOK_SHARE {
-            late = (late.0 + 1, late.1 + usize::from(stands));
+        let Some(share) = looks.turn(end.left(), stands) else {
             continue;
-        }
+        };
         match other_tree(stopping, (tree, &id), stands, looked_at, end.within(share)) {
             OtherTree::Nothing => {
                 out.clean.push(id);
                 out.clean.extend(olds);
             }
-            OtherTree::Late => late = (late.0 + 1, late.1 + usize::from(stands)),
+            OtherTree::Late => looks.not_reached(stands),
             OtherTree::Named(what, text) => said.push(Note {
                 name: name(what),
                 text: format!("{text}{standing}"),
@@ -8037,7 +9784,7 @@ fn other_trees(
             }),
         }
     }
-    said.extend(not_looked_at(late, beyond));
+    said.extend(not_looked_at(looks.late, beyond));
     said
 }
 
@@ -8276,6 +10023,32 @@ fn held_for_the_project(at: usize, count: usize, clean: impl FnOnce() -> bool) -
     } else {
         Duration::ZERO
     }
+}
+
+/// Whether the look at the project's tree ([`SECOND_TREE_LOOK`]) says it is clean: only an
+/// answer "nothing uncommitted" does. A look that cannot be done (Git failed, or did not end in
+/// its time) counts as a change, and the project's time is held back for it.
+fn known_clean(look: &Result<bool, GitAcquireError>) -> bool {
+    matches!(look, Ok(false))
+}
+
+/// What the runs of the tree at `at` of the `count` a stop judges leave of its judging for
+/// what is judged after them ([`After::Trees`]): what is held for the project's tree
+/// ([`held_for_the_project`]), twice in a stop that makes two runs a change (`two`), and
+/// `asks`, what the asks owed need ([`asks_kept`]). With no clock: how much is left when the
+/// run starts is the only part that depends on the machine, so the rule is tested with
+/// chosen times (lane `QA2d` of 0.11.2: the stop's test of it, HR10-L-2, needed a judge of 17
+/// seconds to end inside the run's time on the machine that ran it).
+fn kept_after_tree(
+    at: usize,
+    count: usize,
+    two: bool,
+    asks: Duration,
+    clean: impl FnOnce() -> bool,
+) -> Duration {
+    let later = held_for_the_project(at, count, clean);
+    let later = if two { later * 2 } else { later };
+    later + asks
 }
 
 /// Why a staged change has no verdict of its own at a stop ([`tree_units`]).
@@ -8547,7 +10320,9 @@ fn tree_units(
     // (the units are the uncommitted change and, when it has one, the staged change)
     for (at, unit) in units.iter().enumerate() {
         let (patch, kind, seals) = match named.get(at) {
-            Some((patch, kind, seals)) if unit.tag.ends_with(&kind[..1]) => {
+            Some((patch, kind, seals))
+                if kind.chars().next().is_some_and(|c| unit.tag.ends_with(c)) =>
+            {
                 (patch.clone(), *kind, seals.clone())
             }
             // (a cause that holds once is the uncommitted change's: F12)
@@ -8883,10 +10658,6 @@ fn once_again(
 /// With the units comes what must be said beside the verdict, each thing once in a session:
 /// a nested repository that was left out, another repository the session is in, a submodule
 /// with changes that are not committed in it, another working tree with changes.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one stop's units in their order: trees, then commits, then what is only looked at"
-)]
 fn judge_units(
     stopping: &Stopping<'_>,
     tips: &Tips,
@@ -8944,68 +10715,31 @@ fn judge_units(
         // its 35 seconds, and with a judge that took 17 it was UNJUDGED with 20 seconds
         // unused (tenth independent review of the hooks, HR10-L-2). One `git status`
         // answers, under a bound of its own; what cannot be found out counts as a change.
-        let later = held_for_the_project(at, count, || {
-            matches!(
-                has_uncommitted_changes(
-                    &place.top,
-                    &stopping.deadline.within(SECOND_TREE_LOOK).git()
-                ),
-                Ok(false)
-            )
+        let after = kept_after_tree(at, count, two, asks, || {
+            known_clean(&has_uncommitted_changes(
+                &place.top,
+                &stopping.deadline.within(SECOND_TREE_LOOK).git(),
+            ))
         });
-        let later = if two { later * 2 } else { later };
-        let after = later + asks;
         tree_units(&mut tribunal, &top, &id, found, blocked, after, &mut out);
     }
-    // The session's commits: the ones something names now that none of the commits that
-    // were there when it began leads to. With no list of those, none can be told from the
-    // others, and that is said at every stop; what is not committed was judged above all
-    // the same.
-    let listed = match tips {
-        Tips::Listed(tips) => session_commits(stopping, tips)
-            .map(|listed| with_frontier(stopping, listed, &mut out.beside, &mut out.frontier)),
-        // What follows from it stands first, and the whole has room in what a message shows
-        // of a reason ([`hook::REASON_CHARS`]): the cause stood first, and every stop of
-        // such a session read "… cannot be told from them: they are not." (eleventh
-        // independent review of the hooks, HR11-L-3).
-        // with the ledger's baseline, the frontier's commits; without, none (the base is
-        // unknown). Which of them are the session's own cannot be told: none is marked.
-        Tips::Stateless => Ok(with_frontier(
-            stopping,
-            Vec::new(),
-            &mut out.beside,
-            &mut BTreeSet::new(),
-        )),
-        Tips::Unavailable(why) => Err(Why::new(
-            ReasonClass::StateNoBaseline,
-            format!(
-                "not in this session, whatever is committed (what is not committed is judged): the commits that were there when it began could not be listed ({})",
-                deep_diff_forge_core::display_safe(why)
-            ),
-        )),
-    };
-    match listed {
-        Ok(listed) => {
-            let first = out.units.len();
-            judge_commits(stopping, &mut tribunal, &listed, known, &mut out)?;
-            let frontier = std::mem::take(&mut out.frontier);
-            mark_frontier(&mut out.units[first..], &frontier);
-            out.frontier = frontier;
+    // The session's commits, judged by the tribunal, the frontier's marked as such.
+    session_units(stopping, tips, &mut out, &mut |listed, out| {
+        let first = out.units.len();
+        judge_commits(stopping, &mut tribunal, listed, known, out)?;
+        let frontier = std::mem::take(&mut out.frontier);
+        if let Some(units) = out.units.get_mut(first..) {
+            mark_frontier(units, &frontier);
         }
-        Err(reason) => out.units.push(TreeJudged {
-            tag: String::new(),
-            what: "The commits of this session".to_owned(),
-            judged: Some(Judged::Unjudged {
-                reason: reason.text,
-                class: reason.class,
-            }),
-            holds: Holds::Now,
-        }),
-    }
+        out.frontier = frontier;
+        Ok(())
+    })?;
     // Last, in a time of its own: what is only looked at and named.
     let end = stopping.look.within(LOOK_TIME);
-    out.beside
-        .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    if stopping.more {
+        out.beside
+            .extend(submodules_with_changes(place, end.within(LOOK_TIME / 2)));
+    }
     let others = other_trees(
         stopping,
         (&judged, unfound.as_ref()),
@@ -9557,14 +11291,10 @@ fn shown_tree(top: &Path) -> String {
 
 /// What to say of the project's submodules that have changes not committed in them: the
 /// project's patch shows a submodule only as the commit it is at, so those changes are in no
-/// patch (second independent review of the hooks, HR2-M-3). Nothing is asked of Git when the
-/// project has no `.gitmodules` file.
+/// patch (second independent review of the hooks, HR2-M-3). Which submodules there are is read
+/// from the index's gitlinks by [`dirty_submodules`], `.gitmodules` or not: a repository added
+/// with `git add` and no `.gitmodules` line was passed over (review of C2 part one, C2-CL-H1).
 fn submodules_with_changes(place: &Place, deadline: Deadline) -> Vec<Note> {
-    // (no such file: no submodules. A file that cannot be looked at is not "no file": Git
-    // is asked, and says)
-    if matches!(place.top.join(".gitmodules").try_exists(), Ok(false)) {
-        return Vec::new();
-    }
     match dirty_submodules(&place.top, &deadline.git()) {
         Ok(paths) => paths
             .iter()
@@ -9599,19 +11329,131 @@ const SEAL_WORD: &str = "seal-rankers";
 /// end it: listing a directory and reading a file can block for as long as a file system
 /// likes, and a deadline that is only looked at between two reads does not bound that (review
 /// V4 round 5, on VD4R4-M-2).
+///
+/// Its deadline is the one its parent gives it on standard input ([`helper_deadline`]), on the
+/// clock both processes read, [`SEAL_MARGIN`] before the parent's kill. Before, it took its own
+/// eight seconds from its own start, later than its parent's kill by the time it took to start:
+/// a candidate past the time then lost the whole list, and the stop was UNJUDGED although this
+/// binary, offered first, had been hashed, instead of that candidate being refused by its name
+/// (register KI-387; measured with seven 200 MiB candidates: judged or UNJUDGED by which clock
+/// came first). With no deadline given (the helper run by hand) it has its own eight seconds,
+/// as before.
 fn seal_rankers(args: &[String]) {
-    let deadline = now() + RANKER_SEAL_LIMIT;
-    let list: Vec<Value> = rankers(args)
+    let deadline = helper_deadline_by(&now, &helper_deadline);
+    let list = sealed_list(&rankers(args), deadline, &file_sha256, &now);
+    emitln!("{}", Value::Array(list));
+}
+
+/// The helper's deadline: `clock` is read first, where its own eight seconds start, then `read`
+/// gives the moment its parent gives on standard input ([`helper_deadline`]), and the two are
+/// bounded by [`helper_bound`]. The order is the point: a parent that holds standard input open
+/// cannot give the helper more time (rulings 3 and 4 of lane HOOKS; Vesper and Astra).
+fn helper_deadline_by(
+    clock: &dyn Fn() -> std::time::Instant,
+    read: &dyn Fn() -> Option<std::time::Instant>,
+) -> std::time::Instant {
+    let started = clock();
+    helper_bound(read(), started)
+}
+
+/// The moment the helper stops hashing: the moment its parent `given` ([`helper_deadline`]), never
+/// later than its own [`RANKER_SEAL_LIMIT`] from its start at `started`; its own when none is given.
+fn helper_bound(
+    given: Option<std::time::Instant>,
+    started: std::time::Instant,
+) -> std::time::Instant {
+    let own = started + RANKER_SEAL_LIMIT;
+    given.map_or(own, |given| given.min(own))
+}
+
+/// The helper's list ([`seal_rankers`]): `hash` of each of `rankers` while `deadline` (on
+/// `clock`) has not passed. One that is not started before it has passed is refused with the
+/// words of a hash the deadline cut ([`NOT_HASHED_IN_TIME`]) and is not opened.
+fn sealed_list(
+    rankers: &[PathBuf],
+    deadline: std::time::Instant,
+    hash: &dyn Fn(&Path, std::time::Instant) -> Result<String, &'static str>,
+    clock: &dyn Fn() -> std::time::Instant,
+) -> Vec<Value> {
+    rankers
         .iter()
         .map(|ranker| {
             let path = ranker.to_str();
-            match file_sha256(ranker, deadline) {
+            let hashed = if clock() >= deadline {
+                Err(NOT_HASHED_IN_TIME)
+            } else {
+                hash(ranker, deadline)
+            };
+            match hashed {
                 Ok(digest) => json!({"path": path, "sha256": digest}),
                 Err(why) => json!({"path": path, "refused": why}),
             }
         })
-        .collect();
-    emitln!("{}", Value::Array(list));
+        .collect()
+}
+
+/// Why a candidate has no digest when the helper's time ran out before or while it was hashed.
+const NOT_HASHED_IN_TIME: &str = "could not be hashed in the time a hook has";
+
+/// How much earlier than its parent's kill the helper stops hashing, so that it can still print
+/// its list and be read (register KI-387): the list is a few hundred bytes, the helper looks at
+/// its deadline after every 64 KiB it hashes, and the parent looks at the helper every 5 ms
+/// (`core::process::run_bounded`). The parent's kill itself is unchanged.
+const SEAL_MARGIN: Duration = Duration::from_millis(500);
+
+/// The most bytes of standard input the helper reads for its deadline.
+const SEAL_INPUT: u64 = 64;
+
+/// The machine's monotonic clock in nanoseconds: the one clock the stop hook and its helper, two
+/// processes, both read (register KI-387). `None` when it cannot be read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the seal's shared clock door: the stop hook and its helper read one monotonic clock"
+)]
+fn shared_clock_ns() -> Option<u128> {
+    let read = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).ok()?;
+    let seconds = u128::try_from(read.tv_sec()).ok()?;
+    let nanos = u128::try_from(read.tv_nsec()).ok()?;
+    Some(seconds * 1_000_000_000 + nanos)
+}
+
+/// What the parent writes on the helper's standard input: the moment on the shared clock at
+/// which the helper stops hashing, [`SEAL_MARGIN`] before the parent's own kill at `limit`.
+/// Empty when the clock cannot be read (the helper then has its own eight seconds).
+fn helper_input(limit: Duration) -> Vec<u8> {
+    let Some(at) = shared_clock_ns() else {
+        return Vec::new();
+    };
+    let until = at + limit.saturating_sub(SEAL_MARGIN).as_nanos();
+    format!("{until}\n").into_bytes()
+}
+
+/// The deadline the parent gave on standard input ([`helper_input`]), on this process's clock;
+/// `None` when none was given or it is not one.
+fn helper_deadline() -> Option<std::time::Instant> {
+    let mut given = Vec::new();
+    std::io::stdin()
+        .take(SEAL_INPUT)
+        .read_to_end(&mut given)
+        .ok()?;
+    deadline_from(&given, shared_clock_ns()?, now())
+}
+
+/// [`helper_deadline`] from the bytes `given` (decimal digits and a newline), with the shared
+/// clock at `clock_ns` while this process's clock is at `here`. A deadline already past is
+/// `here`.
+fn deadline_from(
+    given: &[u8],
+    clock_ns: u128,
+    here: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let text = std::str::from_utf8(given).ok()?.strip_suffix('\n')?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let until: u128 = text.parse().ok()?;
+    let left = u64::try_from(until.saturating_sub(clock_ns)).ok()?;
+    Some(here + Duration::from_nanos(left))
 }
 
 /// The candidate rankers with the SHA-256 of each, or why one has none, in the order they are
@@ -9649,7 +11491,8 @@ fn sealed_rankers_by(
         stdout_bytes: 256 * 1024,
         stderr_bytes: 4 * 1024,
     };
-    let done = run_bounded(&mut command, b"", limits).map_err(|stopped| {
+    // (the helper's own deadline, [`SEAL_MARGIN`] before this kill: register KI-387)
+    let done = run_bounded(&mut command, &helper_input(limit), limits).map_err(|stopped| {
         format!("the rankers could not be listed and hashed in the time a hook has ({stopped})")
     })?;
     let list: Value = serde_json::from_slice(&done.stdout).unwrap_or(Value::Null);
@@ -9681,8 +11524,10 @@ fn now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
-/// The largest ranker that is hashed. A release build of this binary is a few megabytes and a
-/// debug build under a hundred; forge-warden itself refuses an executable over 512 MiB.
+/// The largest ranker that is hashed. A release build of this binary is about 10 MB (10,552,784
+/// bytes at `3ee44398`); a debug build was 132,034,456 bytes with the whole debug information
+/// and is 58,366,120 with line tables only (measured 2026-12-07, lane HOOKS of 0.11.3, register
+/// KI-388); forge-warden itself refuses an executable over 512 MiB.
 const RANKER_BYTES_CAP: u64 = 256 * 1024 * 1024;
 /// How long listing and hashing rankers may take in one hook, all candidates together: the
 /// helper that does it is killed when this has passed. It counts against the hook's one
@@ -9714,7 +11559,7 @@ fn file_sha256(path: &Path, deadline: std::time::Instant) -> Result<String, &'st
     let mut left = RANKER_BYTES_CAP;
     loop {
         if now() >= deadline {
-            return Err("could not be hashed in the time a hook has");
+            return Err(NOT_HASHED_IN_TIME);
         }
         let read = file.read(&mut piece).map_err(|_| "could not be read")?;
         if read == 0 {
@@ -9724,7 +11569,7 @@ fn file_sha256(path: &Path, deadline: std::time::Instant) -> Result<String, &'st
         left = left
             .checked_sub(u64::try_from(read).unwrap_or(u64::MAX))
             .ok_or("is over 256 MiB")?;
-        hasher.update(&piece[..read]);
+        hasher.update(piece.get(..read).unwrap_or_default());
     }
 }
 
@@ -9776,9 +11621,13 @@ fn counted_name(name: &str) -> String {
         .rfind(" (a failure stands")
         .map_or("", |at| &name[at..]);
     let room = NOTE_NAME.saturating_sub(said.chars().count() + 1);
-    let mut head: String = chars[..room].iter().collect();
-    if chars.get(room).is_some_and(|&c| c != ' ')
-        && let Some(at) = head.rfind(' ')
+    // (never inside a shown path or an escape, and back to a word's end only after the last
+    // quote: lane ESC, closing)
+    let mut head = hook::end_cut(name, room);
+    if name[head.len()..].chars().next().is_some_and(|c| c != ' ')
+        && let Some(at) = head
+            .rfind(' ')
+            .filter(|&at| head.rfind('"').is_none_or(|quote| at > quote))
     {
         head.truncate(at);
     }
@@ -9895,7 +11744,6 @@ mod lock {
     /// away again by a hook that leaves the session with no state (a stop where there is no
     /// repository), so that a session the hooks have nothing to do with leaves no file behind.
     pub(super) struct Held {
-        #[expect(dead_code, reason = "held for its lock")]
         lock: nix::fcntl::Flock<std::fs::File>,
         /// The directory the lock was taken in, open.
         at: At,
@@ -9906,18 +11754,30 @@ mod lock {
         state_name: PathBuf,
     }
 
+    impl Held {
+        /// Whether the lock file's name still names the file this lock is on (P5e, V2): a
+        /// cleanup or another process may have removed it, and another hook made a new one.
+        pub(super) fn named(&self) -> bool {
+            at_its_name(&self.lock, &self.at, &self.file).0
+        }
+    }
+
     impl Drop for Held {
         fn drop(&mut self) {
             // still locked here: whoever waits on this file finds another at its path, or
-            // none, and takes that one ([`session_lock`])
-            if !self.at.has(&self.state_name) {
+            // none, and takes that one ([`session_lock`]); only where the name names this lock's
+            // own file at the look (P5e, V2: after a cleanup took it, another hook may hold a new
+            // one at the name). A look, then a removal by the name: best effort. A process that
+            // changes the name between the two can have a new lock file removed; the next keep of
+            // the hook that holds it then writes nothing and says so (review of P5e, A1).
+            if !self.at.has(&self.state_name) && self.named() {
                 let _ = self.at.remove(&self.file);
             }
         }
     }
 
-    /// The state directory, open, where `flock` refused for another cause than another holder
-    /// ([`Turn::NoLocks`]).
+    /// The state directory, open, where `flock` refused with the answer of a file system that
+    /// has no locks ([`Turn::NoLocks`]).
     pub(super) struct NoFlock {
         at: At,
         state: PathBuf,
@@ -9927,9 +11787,9 @@ mod lock {
     pub(super) enum Turn {
         /// It has, for as long as this is held.
         Mine(Held),
-        /// `flock` refused the lock file for another cause than another holder: a file system
-        /// with no locks is the case this is for, and any other refusal is taken the same way.
-        /// The state is written without a lock, as before 0.11.1 (stated).
+        /// `flock` refused the lock file with the answer of a file system that has no locks
+        /// ([`super::no_locks_here`]). The state is written without a lock, as before 0.11.1
+        /// (stated). Until P5e any other refusal was taken the same way.
         NoLocks(NoFlock),
         /// Another hook of the session holds it and did not let go in the time given.
         Taken,
@@ -9938,7 +11798,9 @@ mod lock {
         /// says so too). Why, in the words a hook says of a state it could not keep.
         NoDirectory(String),
         /// The state directory is there, and the lock cannot be taken in it: the directory or
-        /// the session's lock file cannot be opened. No state is written. Why, as a cause.
+        /// the session's lock file cannot be opened, or `flock` refused the file for a cause that
+        /// is neither another holder nor a file system without locks (P5e, L1). No state is
+        /// written. Why, as a cause.
         Unlockable(String),
     }
 
@@ -9948,6 +11810,8 @@ mod lock {
     pub(super) struct Writable<'turn> {
         at: &'turn At,
         state: &'turn Path,
+        /// The lock held; none where the file system has no locks.
+        held: Option<&'turn Held>,
     }
 
     impl Writable<'_> {
@@ -9961,11 +11825,21 @@ mod lock {
             self.state
         }
 
+        /// Whether the lock this token came from is still the one at its name (P5e, V2;
+        /// always, where there are no locks).
+        pub(super) fn lock_named(&self) -> bool {
+            self.held.is_none_or(Held::named)
+        }
+
         /// A token for the state file `state` in `at` with no lock: for the unit tests of the
         /// writer alone.
         #[cfg(test)]
         pub(super) fn for_test<'turn>(at: &'turn At, state: &'turn Path) -> Writable<'turn> {
-            Writable { at, state }
+            Writable {
+                at,
+                state,
+                held: None,
+            }
         }
     }
 
@@ -9976,10 +11850,12 @@ mod lock {
                 Self::Mine(held) => Some(Writable {
                     at: &held.at,
                     state: &held.state,
+                    held: Some(held),
                 }),
                 Self::NoLocks(none) => Some(Writable {
                     at: &none.at,
                     state: &none.state,
+                    held: None,
                 }),
                 Self::Taken | Self::NoDirectory(_) | Self::Unlockable(_) => None,
             }
@@ -10030,7 +11906,16 @@ mod lock {
     /// directory is held open from before the lock file is opened ([`At`]), and the lock file
     /// is opened, checked and removed through it: the token it gives writes there.
     pub(super) fn session_lock(session: &str, wait: Duration) -> Turn {
-        lock_in(&super::sessions_dir(), session, wait, |_| {})
+        lock_in(&super::sessions_dir(), session, wait, |_| {}, exclusive)
+    }
+
+    /// What `flock` answered for a file: the lock, or the file back with the errno.
+    pub(super) type Flocked =
+        Result<nix::fcntl::Flock<std::fs::File>, (std::fs::File, nix::errno::Errno)>;
+
+    /// `flock(LOCK_EX | LOCK_NB)` of `file`: the call [`lock_in`] makes in a hook.
+    pub(super) fn exclusive(file: std::fs::File) -> Flocked {
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
     }
 
     /// Where [`lock_in`] stands when it calls its `between`: a seam where a test puts what
@@ -10047,7 +11932,9 @@ mod lock {
         Reopen,
     }
 
-    /// [`session_lock`] in the state directory `named` names; `between` runs at each [`Phase`].
+    /// [`session_lock`] in the state directory `named` names; `between` runs at each [`Phase`],
+    /// and `flock` is the call that locks the lock file ([`exclusive`] in a hook; a test puts an
+    /// errno there, which `between` cannot).
     ///
     /// A directory or a lock file that is not there when it is opened is looked for again, the
     /// directory decided again, until the wait is over: two first stops of a session make the
@@ -10059,7 +11946,10 @@ mod lock {
     /// the wait ends while the lock file taken is no longer at its name and none stands there
     /// (removed each time), that is said as the cause, not as another hook's lock (review of
     /// P5c round 3, L1); only a lock file another holds, or another file at its name, is
-    /// [`Turn::Taken`].
+    /// [`Turn::Taken`]. A lock file taken from its name is opened again after a pause, as every
+    /// other look again is (P5e, L3: a process that removed it at every turn kept the hook
+    /// turning at full speed for its whole wait). `flock` interrupted by a signal is tried again
+    /// within the wait (P5e, L1).
     #[expect(
         clippy::disallowed_methods,
         reason = "the session-lock door: a hook waits a bounded time, in short sleeps, for another hook of its session"
@@ -10069,8 +11959,10 @@ mod lock {
         session: &str,
         wait: Duration,
         between: impl Fn(Phase),
+        flock: impl Fn(std::fs::File) -> Flocked,
     ) -> Turn {
-        use nix::fcntl::{Flock, FlockArg, OFlag};
+        use nix::errno::Errno;
+        use nix::fcntl::OFlag;
         let until = Deadline::after(wait);
         let pause = || std::thread::sleep(Duration::from_millis(25));
         let gone = |error: &std::io::Error| {
@@ -10129,7 +12021,7 @@ mod lock {
             };
             loop {
                 between(Phase::Lock);
-                match Flock::lock(opened, FlockArg::LockExclusiveNonblock) {
+                match flock(opened) {
                     Ok(lock) => {
                         let (same, vanished) = at_its_name(&lock, &at, &file);
                         if same {
@@ -10145,6 +12037,7 @@ mod lock {
                         if until.left().is_zero() {
                             return vanished.map_or(Turn::Taken, Turn::Unlockable);
                         }
+                        pause();
                         between(Phase::Reopen);
                         opened = match open() {
                             Ok(again) => again,
@@ -10155,15 +12048,29 @@ mod lock {
                             Err(error) => return unopened(error),
                         };
                     }
-                    Err((back, nix::errno::Errno::EWOULDBLOCK)) if !until.left().is_zero() => {
+                    Err((back, Errno::EWOULDBLOCK | Errno::EINTR)) if !until.left().is_zero() => {
                         opened = back;
                         pause();
                     }
-                    Err((_, nix::errno::Errno::EWOULDBLOCK)) => return Turn::Taken,
-                    // a file system with no locks: as before
-                    Err(_) => return Turn::NoLocks(NoFlock { at, state }),
+                    Err((_, Errno::EWOULDBLOCK)) => return Turn::Taken,
+                    Err((_, errno)) => return refused(errno, at, &file, state),
                 }
             }
+        }
+    }
+
+    /// What a hook has where `flock` refused the session's lock file `file` in `at` with
+    /// `errno`, another holder aside (P5e, L1): a file system that has no locks, where the state
+    /// is written without one as before; for any other answer a lock that cannot be taken, with
+    /// the errno in the words (0.11.0 and 0.11.1 took every answer as no locks, and wrote).
+    fn refused(errno: nix::errno::Errno, at: At, file: &Path, state: PathBuf) -> Turn {
+        if super::no_locks_here(errno) {
+            Turn::NoLocks(NoFlock { at, state })
+        } else {
+            Turn::Unlockable(format!(
+                "the session's lock file {} cannot be locked ({errno})",
+                super::shown(&at.path(file))
+            ))
         }
     }
 
@@ -10195,6 +12102,41 @@ mod lock {
     }
 }
 use lock::{Turn, Writable, session_lock};
+
+/// Whether `flock` answered `errno` because the file system has no locks (P5e, L1): NFS
+/// without a lock manager (ENOLCK), a file system that does not support them (EOPNOTSUPP; on
+/// macOS also ENOTSUP, another number there), a FUSE file system (the document portal answers
+/// ENOSYS, measured). Any other answer is a refusal, not a file system without locks.
+fn no_locks_here(errno: nix::errno::Errno) -> bool {
+    use nix::errno::Errno;
+    // (on Linux ENOTSUP is EOPNOTSUPP)
+    #[cfg(target_vendor = "apple")]
+    if errno == Errno::ENOTSUP {
+        return true;
+    }
+    matches!(errno, Errno::ENOLCK | Errno::EOPNOTSUPP | Errno::ENOSYS)
+}
+
+/// How long [`Session::keep`] waits at most for the state directory's write turn
+/// ([`At::write_turn`]): another hook holds it for the milliseconds of its write.
+const WRITE_TURN_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a hook with `deadline` waits for the write turn: [`WRITE_TURN_WAIT`], or what is
+/// left of its time when that is less, but never under a tenth of a second, so that a stop
+/// whose judging took its time still has its turn after another hook's write.
+fn write_wait(deadline: Deadline) -> Duration {
+    turn_wait(deadline.left())
+}
+
+/// [`write_wait`] of a hook with `left` of its time.
+fn turn_wait(left: Duration) -> Duration {
+    WRITE_TURN_WAIT.min(left).max(WRITE_TURN_FLOOR)
+}
+
+/// The least [`write_wait`] gives: a stop past its time still waits this long for its write
+/// turn. With it an advice hook ends within [`ADVICE_LIMIT`], the session lock's
+/// [`ADVICE_LOCK_WAIT`] and this, under the five seconds its client waits (a test holds it).
+const WRITE_TURN_FLOOR: Duration = Duration::from_millis(100);
 
 /// What a stop says in a repository that has no commit: it has no base, so nothing in it is
 /// judged, and its files are in the project all the same. They are said, as everything is
@@ -10256,7 +12198,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
     }
     let _ = begin_in_ledger(input, &mut session, &mut work, deadline);
     // The project and the base are recorded before anything else can fail.
-    let mut unsaved = session.keep_in(&turn).err();
+    let mut unsaved = session.keep_in(&turn, write_wait(deadline)).err();
     let mut beside: Vec<Note> = Vec::new();
     let mut memory: Vec<String> = Vec::new();
     // what the project's ledger records of this stop (F11): a stop that judged nothing is one
@@ -10274,6 +12216,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         class,
         seals: None,
         blocked: false,
+        unread: 0,
     };
     let mut decision = match subject(&work, deadline) {
         Subject::Nothing => {
@@ -10289,7 +12232,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                 message: Some(hook::unjudged_message(&reason.text)),
             }
         }
-        Subject::Range { base, words } => {
+        Subject::Range { base, words, .. } => {
             // Without the commits that were there when the session began, its own cannot be
             // told from them; without the ones that were judged, they would be judged again.
             let lists = session
@@ -10342,9 +12285,10 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         frontier.passes_sealed_to(&sealed_to);
                     }
                     let second = accepted.second_half(&work.place, &base, &name, deadline);
-                    let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
+                    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd)))
+                        .map_err(scratch_failed)?;
                     let number = session.state.stops.saturating_add(1);
-                    let (judging, look) = stop_deadlines(&work.place, deadline);
+                    let (judging, look, more) = stop_deadlines(&work.place, deadline);
                     let stopping = Stopping {
                         work: &work,
                         cwd: &input.cwd,
@@ -10356,6 +12300,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         args,
                         deadline: judging,
                         look,
+                        more,
                         number,
                         recorded: &session.state.trees,
                         active: input.stop_hook_active,
@@ -10363,11 +12308,36 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     };
                     let mut judging = judge_units(&stopping, &tips, &known, &session.state.blocked)
                         .map_err(scratch_failed)?;
+                    // (KI-401: the commits with a recorded FAIL or HOLD that a ref which was absent
+                    // or pointed elsewhere at the start leads to, named as words only)
+                    let asked: BTreeSet<String> = (known.iter())
+                        .filter_map(|entry| entry.split(':').next())
+                        .chain(judging.commits.iter().map(|(id, _)| id.as_str()))
+                        .map(str::to_owned)
+                        .collect();
+                    let start_refs = session.refs_at_start(&work.project);
+                    if let Err(why) = &start_refs {
+                        judging.units.push(damaged_refs_unit(why));
+                        judging.beside.push(Note {
+                            name: "what to do about this session's record of its refs".to_owned(),
+                            text: REFS_REMEDY.to_owned(),
+                            standing: 0,
+                        });
+                    }
                     attribute(&work.place, &mut judging.units);
                     // Decided by what had blocked before this stop; then this stop is
                     // remembered.
                     let decision =
                         hook::decide_stop_trees(&judging.units, &session.state.blocked, &words);
+                    // (KI-401: after the decision, in a time of its own: ruling 1 of lane
+                    // HOOKS-2, row 2; nothing it finds or fails to find changes the decision)
+                    judging.beside.extend(standing_line(
+                        &work.place,
+                        start_refs.ok(),
+                        &|| crate::ledger::refused_held(&work.place.own),
+                        &asked,
+                        deadline.sooner_by(STOP_RESERVE).within(STANDING_TIME),
+                    ));
                     let blocks: Vec<bool> = (judging.units.iter())
                         .map(|unit| hook::blocks_now(unit, &session.state.blocked))
                         .collect();
@@ -10413,8 +12383,16 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         hook::room_beside(&decision).saturating_sub(lines_taken(&memory)),
     );
     notes.append(&mut memory);
-    if let Err(why) = session.keep_in(&turn) {
-        unsaved = Some(why);
+    // What a stop says and decides about saving follows its last keep (review of P5e, E1): a
+    // keep that writes the session's state clears an earlier keep's error (a write turn busy only
+    // at the first). Nothing to write leaves it. A new key the first keep could not put in place
+    // is still pending: this keep puts it in place before the state, or fails (R3-M1); one that
+    // lost to another hook's key fails every keep (review of C1, Astra M1).
+    let pending = !session.nothing_to_keep();
+    match session.keep_in(&turn, write_wait(deadline)) {
+        Ok(()) if pending => unsaved = None,
+        Ok(()) => {}
+        Err(why) => unsaved = Some(why),
     }
     // A state that cannot be saved must not hide the decision, and is said with it: the same
     // failure then blocks at every stop, which used to happen with no word of why
@@ -10427,21 +12405,28 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
         if input.stop_hook_active
             && let StopDecision::Block { reason } = &decision
         {
-            // (recorded as standing, with no blocked turn: F11)
-            for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-                (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
-                unit.blocked = false;
-            }
+            let failed = let_through(&mut records);
+            let (head, answer) = if failed {
+                (
+                    "FAIL STANDS. What this stop would have blocked is not blocked",
+                    "The judge's answer",
+                )
+            } else {
+                (
+                    "HOLD. What this stop would have held is not held",
+                    "What it would have said",
+                )
+            };
             decision = StopDecision::Allow {
                 message: Some(format!(
-                    "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook cannot keep its own record of what has blocked; it is left for a person. The judge's answer:\n{reason}"
+                    "deep-diff-forge: {head}, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives; it is left for a person. {answer}:\n{reason}"
                 )),
             };
         }
         // (where the lock cannot be taken, its cause leads instead: below)
         if turn.unlockable().is_none() {
             notes.push(format!(
-                "The hook could not keep its state ({}): the same failure can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
+                "The hook could not keep its state ({}): what blocked or held can block again, a commit can be judged again, and the commit this session began from may not be remembered.",
                 deep_diff_forge_core::display_safe(&why)
             ));
         }
@@ -10537,7 +12522,7 @@ fn attribute(place: &Place, units: &mut [TreeJudged]) {
         let Some(short) = unit
             .what
             .strip_prefix("Commit ")
-            .map(|rest| rest.chars().take(12).collect::<String>())
+            .map(|rest| hook::short_id(rest, 12))
         else {
             continue;
         };
@@ -10675,7 +12660,7 @@ fn stateless_head(
         ),
         Accepted::Policy { commit, .. } if two => format!(
             " The tree was judged under the policy at HEAD and under the project's accepted policy (the one at commit {}), whose files differ; the stricter answer stands.",
-            commit.chars().take(7).collect::<String>()
+            hook::short_id(commit, 7)
         ),
         Accepted::Unreadable(why) => format!(
             " The project's accepted policy cannot be had ({}): a change is UNJUDGED unless the policy at HEAD fails or holds it.",
@@ -10800,8 +12785,8 @@ fn stateless_stop(
     let commits = frontier.baseline.is_some() && why.class != ReasonClass::StateLockBusy;
     let two = matches!(second, Some(SecondHalf::Policy { .. }));
     let head = stateless_head(why, (accepted, two, &name), commits);
-    let scratch = Scratch::new(&work.place.own).map_err(scratch_failed)?;
-    let (judging, look) = stop_deadlines(&work.place, deadline);
+    let scratch = Scratch::new(&work.place, Some(Path::new(&input.cwd))).map_err(scratch_failed)?;
+    let (judging, look, more) = stop_deadlines(&work.place, deadline);
     let none = std::collections::BTreeMap::new();
     let no_commits = crate::ledger::Frontier::default();
     let stopping = Stopping {
@@ -10819,6 +12804,7 @@ fn stateless_stop(
         args,
         deadline: judging,
         look,
+        more,
         number: 1,
         recorded: &none,
         active: input.stop_hook_active,
@@ -10845,18 +12831,23 @@ fn stateless_stop(
         class: why.class,
         seals: None,
         blocked: false,
+        unread: 0,
     });
     if input.stop_hook_active
         && let StopDecision::Block { reason } = &decision
     {
-        for unit in records.iter_mut().filter(|unit| unit.outcome == "fail") {
-            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
-            unit.blocked = false;
-        }
-        decision = StopDecision::Allow {
-            message: Some(format!(
+        // (as a stop whose last save failed: [`let_through`]; review of C1, Astra M2)
+        let message = if let_through(&mut records) {
+            format!(
                 "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person, and it blocks again at the next turn's stop while it stands. The judge's answer:\n{reason}"
-            )),
+            )
+        } else {
+            format!(
+                "deep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and the hook has no state to remember what has blocked; it is left for a person. What it would have said:\n{reason}"
+            )
+        };
+        decision = StopDecision::Allow {
+            message: Some(message),
         };
     }
     let mut notes: Vec<String> = judging.beside.into_iter().map(|note| note.text).collect();
@@ -10896,6 +12887,24 @@ fn stateless_stop(
     Ok(hook::stop_output_with(&decision, said.as_deref()))
 }
 
+/// The records of a stop that follows a block and is let through, as it blocks nothing (F11): a
+/// failure that would have blocked is recorded as standing (`fail.unsaved_continuing`), and no
+/// unit has a blocked turn. `true` when a failure would have blocked (its message is FAIL
+/// STANDS); otherwise what would have blocked is a commit's hold for a label the judge does not
+/// know, said as a hold (review of P5e, R3-L1): a cause of the working tree that holds once never
+/// holds a stop that follows a block ([`hook::once_lines`]). Both a stop whose last save failed
+/// and a stop that works without the session's state ([`stateless_stop`]) use it.
+fn let_through(records: &mut [crate::ledger::Unit]) -> bool {
+    let failed = records.iter().any(|unit| unit.outcome == "fail");
+    for unit in records {
+        if unit.outcome == "fail" {
+            (unit.outcome, unit.class) = ("fail_stands", ReasonClass::FailUnsavedContinuing);
+        }
+        unit.blocked = false;
+    }
+    failed
+}
+
 /// The most a stop waits for the lock of the project's ledger (F11).
 const LEDGER_WAIT: Duration = Duration::from_millis(200);
 
@@ -10916,6 +12925,7 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
                 class: ReasonClass::Pass,
                 seals: seals.clone(),
                 blocked: false,
+                unread: 0,
             }),
         }
     }
@@ -10937,6 +12947,11 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
         } else {
             names
         };
+        let unread = match judged {
+            // (a number where the files were found; none when which files is not known)
+            Judged::Hold { unread, .. } | Judged::Fail { unread, .. } => unread.files,
+            _ => 0,
+        };
         for (name, seals) in names {
             let blocked = *blocks;
             out.push(Unit {
@@ -10945,6 +12960,7 @@ fn ledger_units(judging: &Judging, blocks: &[bool]) -> Vec<crate::ledger::Unit> 
                 class,
                 seals,
                 blocked,
+                unread,
             });
         }
     }
@@ -11087,8 +13103,8 @@ fn companion(
     let this = this.as_deref().and_then(Path::to_str);
     let mut close: Option<String> = None;
     let not_printed = format!(
-        "is not the command `{} agent setup --client claude --hooks` prints",
-        hook::this_binary()
+        "is not the command {} prints",
+        hook::command_named("agent setup --client claude --hooks")
     );
     for file in settings_files(&place.top) {
         let Some(settings) = settings(&file) else {
@@ -11109,13 +13125,13 @@ fn companion(
                 Some(_) if hook.matcher.is_some() => "has a matcher, so it does not run every time",
                 Some(_) => return Ok(file),
             };
-            close.get_or_insert(format!("{}: a {event} hook {why}", file.display()));
+            close.get_or_insert(format!("{}: a {event} hook {why}", shown(&file)));
         }
     }
     Err(close.unwrap_or_else(|| {
         format!(
-            "no Claude Code settings file registers a {event} hook of this program: {READ_HERE} (`{} agent setup --client claude --hooks` prints the block)",
-            hook::this_binary()
+            "No command-type {event} hook of this program was found in the readable settings checked for this project: {READ_HERE} ({} prints the block)",
+            hook::command_named("agent setup --client claude --hooks")
         )
     }))
 }
@@ -11153,7 +13169,7 @@ fn state_directory_check(place: Option<&Place>) -> GateCheck {
         "state_directory",
         found.is_ok(),
         match found {
-            Ok(dir) => format!("{}", dir.display()),
+            Ok(dir) => shown(&dir),
             Err(why) => why,
         },
     )
@@ -11171,8 +13187,8 @@ fn not_this_chain(
 ) -> Option<String> {
     let Some(read) = hook::stop_command(command) else {
         return Some(format!(
-            "is not the command `{} agent setup --client claude --hooks` prints (this program by its absolute path with the event stop and --client claude, then only --judge, --policy and --ranker-dir)",
-            hook::this_binary()
+            "is not the command {} prints (this program by its absolute path with the event stop and --client claude, then only --judge, --policy and --ranker-dir)",
+            hook::command_named("agent setup --client claude --hooks")
         ));
     };
     // The word itself, not what it leads to: a shell runs `A=ddf agent …` as the program
@@ -11246,7 +13262,7 @@ fn registered(
     judge: Option<&Path>,
     policy: &str,
     args: &[String],
-) -> Result<(PathBuf, Option<Value>), String> {
+) -> Result<(PathBuf, Option<Value>), Unregistered> {
     let mut close: Option<String> = None;
     for file in settings_files(&place.top) {
         let Some(settings) = settings(&file) else {
@@ -11256,23 +13272,53 @@ fn registered(
             match not_this_chain(&hook.command, judge, policy, args) {
                 None => return Ok((file, hook.timeout)),
                 Some(why) => {
-                    close.get_or_insert(format!("{}: a Stop hook {why}", file.display()));
+                    close.get_or_insert(format!("{}: a Stop hook {why}", shown(&file)));
                 }
             }
         }
     }
-    Err(close.unwrap_or_else(|| {
-        format!(
-            "no Claude Code settings file registers a stop hook: {READ_HERE} (`{} agent setup --client claude --hooks` prints the block)",
-            hook::this_binary()
-        )
-    }))
+    let found = close.is_some();
+    Err(Unregistered {
+        why: close.unwrap_or_else(|| {
+            format!(
+                "{NO_COMMAND_STOP_HOOK}: {READ_HERE} ({} prints the block)",
+                hook::command_named("agent setup --client claude --hooks")
+            )
+        }),
+        found,
+    })
 }
+
+/// Why [`registered`] found no stop hook of this chain: its words for `hooks_registered`, and
+/// whether a Stop hook was found at all (one that is not this chain's, or that could not be
+/// checked), which `hook_timeout` says (register KI-362: it said "no stop hook is registered"
+/// where one was).
+struct Unregistered {
+    why: String,
+    found: bool,
+}
+
+/// What `hooks_registered` says, before where it looked, where no Stop hook of type `command` was
+/// found: a hook of another type (`prompt`) or a settings file that cannot be read or parsed is
+/// not seen, so "no stop hook is registered" was more than the check knew (lane CLI-2, ruling 1
+/// row 3, Astra's words).
+const NO_COMMAND_STOP_HOOK: &str =
+    "No command-type Stop hook was found in the readable settings checked for this project";
+
+/// What `hook_timeout` says in the same state ([`NO_COMMAND_STOP_HOOK`]).
+const TIMEOUT_NONE: &str =
+    "no command-type Stop hook was found in the settings this check could read";
+
+/// What `hook_timeout` says where a Stop hook was found that `hooks_registered` did not take as
+/// this chain's: its timeout was not read.
+const TIMEOUT_NOT_READ: &str =
+    "hooks_registered did not take the Stop hook it found as this chain's (its detail says why)";
 
 /// Which settings the gate reads, for a link that found no hook: hooks that come from
 /// settings it does not read were "not registered" with no word of where it had looked
-/// (sixth independent review of the hooks, HR6-L-5).
-const READ_HERE: &str = "the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json were read; settings an administrator manages and hooks a plugin brings are not";
+/// (sixth independent review of the hooks, HR6-L-5). It names the locations checked, not files
+/// read: one can be absent or unreadable (lane CLI-2, ruling 2 row 1, Astra's words).
+const READ_HERE: &str = "settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks";
 
 /// The settings file that switches every hook off, if one does: the first of the files Claude
 /// Code reads, in its order of precedence, that sets `disableAllHooks` decides, and it says
@@ -11319,14 +13365,26 @@ pub(crate) struct SessionSeen {
     pub(crate) tips: Result<Vec<String>, String>,
     /// The commits of the session that have their answer.
     pub(crate) answered: Vec<String>,
+    /// Those of them whose recorded answer is not a pass: a hold, a fail or a final UNJUDGED, which
+    /// a stop reports without asking the judge again, and a no-verdict, which a stop asks about
+    /// again only in its turn and can leave UNJUDGED at the next stop.
+    pub(crate) answered_not_pass: Vec<String>,
+    /// Why a stop of the session cannot use its state (the state directory is not the user's own,
+    /// or the hooks' key cannot be used), so that it judges as a stateless stop does; `None`
+    /// where it can. Read as a stop reads them: no key is made, no link followed for writing.
+    pub(crate) unusable: Option<String>,
 }
 
 /// The state of `session`, read only: the file is opened for reading as every hook reads it
 /// ([`load_read`]); no lock is taken and nothing is made or written, the state directory
 /// included. `agent check` is no hook of the session and must leave its record as it is.
 pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
-    let dir = match state_dir(false) {
-        StateDir::Own(dir) | StateDir::NotOwn { dir, .. } => dir,
+    let (dir, not_own) = match state_dir(false) {
+        StateDir::Own(dir) => (dir, None),
+        StateDir::NotOwn { dir, .. } => {
+            let why = not_own_words(&dir);
+            (dir, Some(why))
+        }
         StateDir::None(why) => return Err(why.kept_words()),
     };
     let file = state_file(&dir, session);
@@ -11350,11 +13408,20 @@ pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
             list,
             false,
             is_judged_entry,
-            "the judged commits",
+            ("the judged commits", LISTS_SO),
         )?
     };
     Ok(SessionSeen {
         tips,
+        answered_not_pass: answered
+            .iter()
+            .filter_map(|entry| match answer(entry)? {
+                (_, Answer::Pass) => None,
+                (id, _) => Some(id.to_owned()),
+            })
+            .collect(),
+        // (a key a stop would make where there is none is no cause: nothing is made here)
+        unusable: not_own.or_else(|| hook_key(&dir, || Ok([0; 32])).err()),
         answered: answered
             .iter()
             .filter_map(|entry| Some(entry.split_once(':')?.0.to_owned()))
@@ -11388,25 +13455,74 @@ pub(crate) fn project_of(dir: &Path) -> Result<(PathBuf, String), String> {
 }
 
 /// How a stop of a session at `top` whose base is `base` differs from `agent check --session`
-/// by the project's accepted policy (release 0.11.1), which the check does not read: the stop
-/// also judges every unit under it where its file differs from the one at `base`, or cannot read
-/// it. `None` when the stop judges under the policy at `base` alone, as the check does.
-pub(crate) fn accepted_differs(top: &Path, base: &str, args: &[String]) -> Option<String> {
+/// by what it reads of the project that the check does not: the project lock (a stop that cannot
+/// take it has no accepted policy), the project's accepted policy (release 0.11.1: the stop also
+/// judges every unit under it where its file differs from the one at `base`, or cannot read it),
+/// and the edge of a shallow clone among `commits`, the commits the check judged (a stop gives
+/// such a commit no verdict). Empty when none of these applies.
+pub(crate) fn accepted_differs(
+    top: &Path,
+    base: &str,
+    args: &[String],
+    commits: &[String],
+) -> Vec<String> {
     let deadline = Deadline::after(GATE_LIMIT);
-    let place = place_of(top, deadline).ok()?;
+    let Ok(place) = place_of(top, deadline) else {
+        return Vec::new();
+    };
+    let mut said = Vec::new();
+    // (P5e: a stop that cannot take the project lock has no accepted policy, so what the policy
+    // at the base passes is UNJUDGED there; the doctor's look, which makes nothing. A lock another
+    // holds now is the doctor's "ready", but a stop waits for it only so long)
+    let held = std::cell::Cell::new(false);
+    let trouble = project_lock_trouble(&place.own, |file| {
+        let got = lock::exclusive(file);
+        held.set(matches!(got, Err((_, nix::errno::Errno::EWOULDBLOCK))));
+        got
+    });
+    if let Some(trouble) = trouble {
+        said.push(format!(
+            "a stop of this session cannot take the project lock, so {trouble}"
+        ));
+    } else if held.get() {
+        said.push(format!(
+            "another process holds the project lock now: a stop waits at most {} seconds for it, and if it is still held then, what the policy would pass is UNJUDGED at that stop",
+            PROJECT_LOCK_WAIT.as_secs()
+        ));
+    }
     let name = policy_name(args);
     let read = crate::ledger::frontier(&place.own);
     let accepted = project_policy(&place, read.as_ref().ok(), &name, deadline, None).accepted;
-    match accepted.second_half(&place, base, &name, deadline)? {
-        SecondHalf::Policy { commit, .. } => Some(format!(
+    match accepted.second_half(&place, base, &name, deadline) {
+        Some(SecondHalf::Policy { commit, .. }) => said.push(format!(
             "a stop of this session also judges every unit under the project's accepted policy (the one at commit {}), whose file differs from the one at the session's base, and the stricter answer stands; this check judges under the policy at the session's base alone",
-            commit.chars().take(7).collect::<String>()
+            hook::short_id(&commit, 7)
         )),
-        SecondHalf::Unreadable(why) => Some(format!(
+        Some(SecondHalf::Unreadable(why)) => said.push(format!(
             "a stop of this session cannot read the project's accepted policy ({}), so a unit that passes here is UNJUDGED at the stop",
             deep_diff_forge_core::display_safe(&why.text)
         )),
+        None => {}
     }
+    // (a commit at the edge of a shallow clone: its own change cannot be read, and a stop gives it
+    // no verdict; a true root commit is no such commit)
+    if !commits.is_empty() {
+        match shallow_commits(&place.common) {
+            Ok(edge) => {
+                let cut = commits.iter().filter(|id| edge.contains(*id)).count();
+                if cut > 0 {
+                    said.push(format!(
+                        "{cut} of the commits judged here are at the edge of this shallow clone: a stop cannot read their own change and gives them no verdict (`git fetch --unshallow` gets the history); this check judged each as if it added the whole tree"
+                    ));
+                }
+            }
+            Err(why) => said.push(format!(
+                "a stop of this session gives a commit with no parent no verdict here: {}",
+                deep_diff_forge_core::display_safe(&why)
+            )),
+        }
+    }
+    said
 }
 
 /// How many commits a stop of a session at `top` judges by the project's frontier (F13.b) that
@@ -11693,6 +13809,7 @@ fn policy_diff(
 fn judge_reads(program: &Path, path: &Path, deadline: Deadline) -> Result<(), AcceptRefused> {
     use deep_diff_forge_core::exit::{INVALID_INPUT, IO};
     let mut command = std::process::Command::new(program);
+    without_git_redirection(&mut command);
     command.arg("lint").arg(path).arg("--json");
     let limits = Limits {
         time: JUDGE_TIME.min(deadline.left()),
@@ -11755,7 +13872,7 @@ pub(crate) fn policy_accept_plan(
         ));
     }
     let commit = commit_of(&place, deadline, commit).map_err(|why| (INVALID_INPUT, why))?;
-    let short = &commit[..12];
+    let short = &hook::short_id(&commit, 12);
     match head_contains(&place.top, &commit, &deadline.git()) {
         Ok(true) => {}
         Ok(false) => {
@@ -11804,7 +13921,7 @@ pub(crate) fn policy_accept_plan(
     let same = name == bound
         && projected.derived.reached.is_none()
         && from.as_ref().is_some_and(|(digest, _)| *digest == to);
-    let scratch = Scratch::new(&place.own).map_err(|why| (IO, why))?;
+    let scratch = Scratch::new(&place, None).map_err(|why| (IO, why))?;
     // a fixed name in a directory of its own: a policy name is a repository path, whose length
     // as one file name can pass the system's limit (review A2-L1)
     let file = scratch
@@ -11836,7 +13953,7 @@ pub(crate) fn policy_accept_plan(
                     INVALID_INPUT,
                     format!(
                         "commit {short} does not have in its history commit {}, whose acceptance disagrees with the accepted policy reached: accept at a commit that has every disagreeing acceptance in its history",
-                        &earlier.commit[..12]
+                        hook::short_id(&earlier.commit, 12)
                     ),
                 ));
             }
@@ -11909,7 +14026,7 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
             INVALID_INPUT,
             format!(
                 "commit {} is no longer an ancestor of HEAD in {}: nothing was written",
-                &plan.commit[..12],
+                hook::short_id(&plan.commit, 12),
                 shown(&place.top)
             ),
         ));
@@ -11942,7 +14059,7 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
         Accepted::Policy { sha256, .. } if *sha256 == plan.to => format!(
             "Accepted: the policy {} at commit {} (sha256 {}) is now this project's accepted policy; one acceptance record was appended to {}. Units not yet judged are judged under it from the next stop; a commit a stop already passed under an earlier accepted policy keeps that pass, and no commit is verified by this.",
             hook::shown_path(&plan.name),
-            &plan.commit[..12],
+            hook::short_id(&plan.commit, 12),
             plan.to,
             plan.record
         ),
@@ -11954,27 +14071,50 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
     })
 }
 
-pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usize {
+/// How many commits a stop of the session judges by the project's frontier (F13.b) that a check
+/// of its own commits `mine` does not, with why the `HEAD` reflog of the working tree at `top`
+/// was not read when it was not ([`frontier_left_at`]); none when the project has no frontier or
+/// it cannot be read.
+pub(crate) fn frontier_left(
+    top: &Path,
+    mine: &[String],
+    args: &[String],
+) -> (usize, Option<String>) {
     let deadline = Deadline::after(GATE_LIMIT);
     let Ok(place) = place_of(top, deadline) else {
-        return 0;
+        return (0, None);
     };
     let Ok(mut frontier) = crate::ledger::frontier(&place.own) else {
-        return 0;
+        return (0, None);
     };
     let accepted =
         project_policy(&place, Some(&frontier), &policy_name(args), deadline, None).accepted;
     if let Some(sealed_to) = accepted.sealed_to() {
         frontier.passes_sealed_to(&sealed_to);
     }
-    let Some(baseline) = &frontier.baseline else {
-        return 0;
+    let Ok(scratch) = Scratch::new(&place, None) else {
+        return (0, None);
     };
-    let Ok(scratch) = own_directory(&place.own).and_then(|()| Scratch::new(&place.own)) else {
-        return 0;
+    frontier_left_at(&place, &frontier, mine, &scratch, deadline)
+}
+
+/// [`frontier_left`] of the project at `place` with its `frontier` read. The listing is the
+/// stop's ([`own_commits_seen`]), and so is what it says of a `HEAD` reflog it could not read:
+/// lane HOOKS-2, ruling 1, row 8 (the Claude reviewer's L3: here it was dropped, and `agent
+/// check --session` said nothing of a commit only that reflog names, which a stop says as an
+/// UNJUDGED unit).
+fn frontier_left_at(
+    place: &Place,
+    frontier: &crate::ledger::Frontier,
+    mine: &[String],
+    scratch: &Scratch,
+    deadline: Deadline,
+) -> (usize, Option<String>) {
+    let Some(baseline) = &frontier.baseline else {
+        return (0, None);
     };
     let git = deadline.git();
-    let wider = named_commits(&place.top, Named::Own, &git).and_then(|sources| {
+    let wider = own_commits_seen(&place.top, &git).and_then(|(sources, unseen)| {
         commits_beyond(
             &place.top,
             &sources,
@@ -11982,13 +14122,26 @@ pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usi
             &scratch.0.join("frontier.list"),
             &git,
         )
+        .map(|wider| (wider, unseen))
     });
-    wider.map_or(0, |wider| {
-        wider
+    wider.map_or((0, None), |(wider, unseen)| {
+        let left = wider
             .iter()
             .filter(|(id, _)| !mine.contains(id) && !frontier.judged.contains(id))
-            .count()
+            .count();
+        (left, unseen)
     })
+}
+
+/// What `agent check` says among the ways a stop of the session can differ when the `HEAD`
+/// reflog of its working tree was not read (`cause`): a stop says it as an UNJUDGED unit of its
+/// own ([`unseen_unit`]), which a check has no kind of unit for; as a difference it keeps
+/// `--require-pass` from exit 0, as that unit holds a stop (lane HOOKS-2, ruling 1, row 8).
+pub(crate) fn unseen_difference(cause: &str) -> String {
+    format!(
+        "the HEAD reflog of this working tree was not read ({}): a commit only that reflog names is judged by neither this check nor a stop, and a stop says so as an UNJUDGED unit of its own, which this check does not",
+        deep_diff_forge_core::display_safe(cause)
+    )
 }
 
 fn place_of(dir: &Path, deadline: Deadline) -> Result<Place, String> {
@@ -12019,20 +14172,26 @@ pub(crate) struct Checked {
     pub(crate) base: String,
     pub(crate) units: Vec<CheckedUnit>,
     pub(crate) session_commits: Option<Vec<String>>,
+    /// Why the `HEAD` reflog of the working tree was not read when the session's commits were
+    /// listed, when it was not ([`check_session_list`]).
+    pub(crate) unseen: Option<String>,
     pub(crate) linked: bool,
     /// Whether the run was recorded in the project's ledger, or why not: `None` when no judge
     /// ran, and then nothing is recorded (F11).
     pub(crate) recorded: Option<Result<(), String>>,
 }
 
-/// The units a stop judges, judged as it judges them, in its order: the uncommitted change of
-/// the working tree at `top` against the commit its `HEAD` names, the staged change when it is
-/// another, then each commit by its own patch (from its first parent): those of `range`
-/// (`A..B`, which must be one line of commits, each the parent of the next) or, with `tips` (a
-/// session's), the session's commits. With `tips` the range must hold only the session's
-/// commits. All in a scratch directory under the hooks' own directory, by the policy at the
-/// commit `base` names, with the judge and rankers `args` names; `no_judge` says why there is no
-/// judge to run, and then nothing is staged and nothing is looked up on `PATH`.
+/// The working-tree, staged and selected commit units the check reconstructs, in a stop's order:
+/// the uncommitted change of the working tree at `top` against the commit its `HEAD` names, the
+/// staged change when it is another, then each commit by its own patch (from its first parent):
+/// those of `range` (`A..B`, which must be one line of commits, each the parent of the next) or,
+/// with `tips` (a session's), the session's commits. With `tips` the range must hold only the
+/// session's commits. All in a scratch directory under the hooks' own directory, by the policy at
+/// the commit `base` names alone (a stop also judges under the project's accepted policy, and can
+/// reuse, defer or decline units: [`accepted_differs`] and `agent_check` name what is tracked of
+/// that), with the judge and rankers `args` names; `no_judge` says why there is no judge to run,
+/// and then no judge or ranker is looked up and no scratch staging begins (Git still resolves the
+/// repository and the revisions).
 #[expect(
     clippy::too_many_lines,
     reason = "the units in the stop's order: the tree, the index, then each commit"
@@ -12044,7 +14203,7 @@ pub(crate) fn check_units(
     no_judge: Option<&str>,
     range: Option<&str>,
     (tips, by): (Option<&[String]>, Option<&str>),
-) -> Result<Checked, String> {
+) -> Result<Checked, CheckFailed> {
     let deadline = Deadline::after(STOP_LIMIT);
     let place = place_of(top, deadline)?;
     let deadline = deadline.with_project(&place);
@@ -12053,34 +14212,38 @@ pub(crate) fn check_units(
         Ok(HeadState::Commit(id)) => id,
         Ok(HeadState::Unborn { .. }) => base.clone(),
         Err(e) => {
-            return Err(format!(
-                "the commit HEAD names could not be read: {}",
-                git_words(&e)
-            ));
+            return Err(
+                format!("the commit HEAD names could not be read: {}", git_words(&e)).into(),
+            );
         }
     };
     // A check that cannot judge makes nothing: with no judge nothing is staged.
     if let Some(why) = no_judge {
-        return Err(why.to_owned());
+        return Err(why.to_owned().into());
     }
-    let linked = worktrees(&place.top, &deadline.git()).is_ok_and(|trees| trees.len() > 1);
     // The hooks' own directory is removed again when this check made it and left it empty.
     let made_own = place.own.symlink_metadata().is_err();
-    let checked = (|| {
-        let scratch = Scratch::new(&place.own)?;
-        let session = match tips {
-            Some(tips) => {
-                let own = named_commits(&place.top, Named::Own, &deadline.git())
-                    .map_err(|e| format!("the commits could not be listed: {}", git_words(&e)))?;
-                Some(listed(
-                    &place,
-                    deadline,
-                    &scratch,
-                    (&own, tips),
-                    "session.list",
-                )?)
+    // (a link or a file at it is the check's reason, as before: [`Scratch::new`] asks it first)
+    own_directory(&place.own)?;
+    // Where the hooks' scratch directory cannot be had (inside the project: lane C2.4), the
+    // check refuses: it is not a check that judged nothing (answer (a) of C2.4-Q1).
+    let scratch = match Scratch::new(&place, None) {
+        Ok(scratch) => scratch,
+        Err(why) => {
+            if made_own {
+                let _ = std::fs::remove_dir(&place.own);
             }
-            None => None,
+            return Err(CheckFailed::Scratch(why));
+        }
+    };
+    let linked = worktrees(&place.top, &deadline.git()).is_ok_and(|trees| trees.len() > 1);
+    let checked = (|| {
+        let (session, unseen) = match tips {
+            Some(tips) => {
+                let (listed, unseen) = check_session_list(&place, deadline, &scratch, tips)?;
+                (Some(listed), unseen)
+            }
+            None => (None, None),
         };
         let commits = match range {
             Some(range) => range_line(&place, deadline, &scratch, range, session.as_deref())?,
@@ -12095,14 +14258,17 @@ pub(crate) fn check_units(
                 Bench::new(&place.top, &base, &scratch, args, &writable, deadline)
             }) {
                 Ok(bench) => {
-                    let judged = bench
-                        .judge(
-                            patch,
-                            "change.patch",
-                            (After::Trees(Duration::ZERO), Part::Alone),
-                            bound,
-                        )
-                        .0;
+                    let judged = with_unread(
+                        bench
+                            .judge(
+                                patch,
+                                "change.patch",
+                                (After::Trees(Duration::ZERO), Part::Alone),
+                                bound,
+                            )
+                            .0,
+                        patch,
+                    );
                     let admitted = bench.ranked_by.borrow_mut().take();
                     let other =
                         admitted
@@ -12157,7 +14323,7 @@ pub(crate) fn check_units(
                         None,
                         unjudged(Why::new(
                             patch_error_class(&e),
-                            format!("what is staged cannot be judged: {e}"),
+                            format!("what is staged cannot be judged: {}", patch_words(&e)),
                         )),
                     )),
                 }
@@ -12179,7 +14345,7 @@ pub(crate) fn check_units(
                     Ok(bytes) => judge(&bytes, bound.as_ref()),
                     Err(e) => unjudged(Why::new(
                         patch_error_class(&e),
-                        format!("the commit could not be read from Git: {e}"),
+                        format!("the commit could not be read from Git: {}", patch_words(&e)),
                     )),
                 };
             units.push(("commit", Some(id.clone()), judged));
@@ -12199,6 +14365,7 @@ pub(crate) fn check_units(
             base: base.clone(),
             units,
             session_commits: session.map(|list| list.into_iter().map(|(id, _)| id).collect()),
+            unseen,
             linked,
             recorded,
         })
@@ -12206,7 +14373,22 @@ pub(crate) fn check_units(
     if made_own {
         let _ = std::fs::remove_dir(&place.own);
     }
-    checked
+    checked.map_err(CheckFailed::Unjudged)
+}
+
+/// Why [`check_units`] judged nothing.
+pub(crate) enum CheckFailed {
+    /// A reason the check's document reports (`unjudged`).
+    Unjudged(String),
+    /// The hooks' scratch directory cannot be had ([`scratch_base_at`]): `agent check` refuses with
+    /// it, on stderr and with exit 3 (lane C2.4 of 0.11.2), never as a check that judged nothing.
+    Scratch(String),
+}
+
+impl From<String> for CheckFailed {
+    fn from(why: String) -> Self {
+        Self::Unjudged(why)
+    }
 }
 
 /// The labels this binary raises on `patch` that the ranker `ranker` does not, by path: what
@@ -12223,6 +14405,9 @@ fn advice_beyond(
     deadline: Deadline,
 ) -> Result<Vec<(String, String)>, String> {
     let mut command = std::process::Command::new(ranker);
+    // (started as the judge is, without the Git variables of [`judge_env_removed`]: ruling 1 of
+    // lane C2.4, Vesper's V-L1 and the Claude reviewer's C-L5)
+    without_git_redirection(&mut command);
     command.args(["--stdin-patch", "--rank", "--json"]);
     let limits = Limits {
         time: deadline.left().min(JUDGE_TIME),
@@ -12268,6 +14453,24 @@ fn commit_of(place: &Place, deadline: Deadline, rev: &str) -> Result<String, Str
 
 /// The commits `sources` lead to that none of `known` does, the oldest first, with their first
 /// parents (the list Git is given is the file `name` in the scratch directory).
+/// The session's commits for `agent check --session` ([`check_units`]): what the session's own
+/// kinds name ([`own_commits_seen`], as a stop lists them) beyond its `tips`, with why the
+/// `HEAD` reflog of the working tree was not read, when it was not (lane HOOKS-2, ruling 1,
+/// row 8: the cause was dropped here).
+fn check_session_list(
+    place: &Place,
+    deadline: Deadline,
+    scratch: &Scratch,
+    tips: &[String],
+) -> Result<(Vec<CommitAndParent>, Option<String>), String> {
+    let (own, unseen) = own_commits_seen(&place.top, &deadline.git())
+        .map_err(|e| format!("the commits could not be listed: {}", git_words(&e)))?;
+    Ok((
+        listed(place, deadline, scratch, (&own, tips), "session.list")?,
+        unseen,
+    ))
+}
+
 fn listed(
     place: &Place,
     deadline: Deadline,
@@ -12345,7 +14548,7 @@ pub(crate) fn branch_commits(dir: &Path, range: &str) -> Result<(PathBuf, Vec<St
     );
     let made_own = place.own.symlink_metadata().is_err();
     let ends = (std::slice::from_ref(&to), std::slice::from_ref(&from));
-    let commits = Scratch::new(&place.own)
+    let commits = Scratch::new(&place, None)
         .and_then(|scratch| listed(&place, deadline, &scratch, ends, "branch.list"));
     if made_own {
         let _ = std::fs::remove_dir(&place.own);
@@ -12483,7 +14686,81 @@ fn accepted_check(place: &Place, args: &[String], deadline: Deadline) -> GateChe
     facts.push(format!(
         "the binding and the acceptance history are in {path} ({holds}), a file any process running as this user can write: a local convention, not authentication"
     ));
+    if let Some(trouble) = project_lock_trouble(&place.own, lock::exclusive) {
+        ok = false;
+        facts.push(trouble);
+    }
     check("policy_accepted", ok, facts.join("; "))
+}
+
+/// Why no stop in the project whose hooks' own directory is `own` can take the project lock
+/// ([`crate::policy_record::lock`]), for the link `policy_accepted` (P5e): a stop then says
+/// UNJUDGED where the policy would pass, never a pass, and the doctor said "ready". `None` where
+/// a stop can take it: nothing there (a hook makes it), or a regular file that `flock` locks, or
+/// that another holds now. It is opened as a stop opens it, with no link followed and nothing
+/// made, and locked with `flock` (a test puts an errno there). What stands there is left as it
+/// is: it could be a trap.
+fn project_lock_trouble(
+    own: &Path,
+    flock: impl Fn(std::fs::File) -> lock::Flocked,
+) -> Option<String> {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::FileTypeExt as _;
+    let path = own.join(crate::policy_record::LOCK);
+    let unjudged =
+        |why: String| format!("every stop here that the policy would pass is UNJUDGED: {why}");
+    let kind = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(unjudged(format!(
+                "the project lock {} cannot be looked at ({e})",
+                shown(&path)
+            )));
+        }
+        Ok(found) => found.file_type(),
+    };
+    let what = if kind.is_file() {
+        None
+    } else if kind.is_dir() {
+        Some("a directory")
+    } else if kind.is_symlink() {
+        Some("a symbolic link")
+    } else if kind.is_fifo() {
+        Some("a FIFO")
+    } else {
+        Some("not a regular file")
+    };
+    if let Some(what) = what {
+        return Some(unjudged(format!(
+            "the project lock {} is {what}; a person removes it",
+            shown(&path)
+        )));
+    }
+    let opened = nix::fcntl::open(
+        &path,
+        OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    );
+    let file = match opened {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(errno) => {
+            return Some(unjudged(format!(
+                "the project lock {} cannot be opened ({errno})",
+                shown(&path)
+            )));
+        }
+    };
+    match flock(file) {
+        Ok(_) | Err((_, nix::errno::Errno::EWOULDBLOCK)) => None,
+        Err((_, errno)) if no_locks_here(errno) => Some(unjudged(format!(
+            "this file system has no file locks (the project lock {} cannot be locked: {errno})",
+            shown(&path)
+        ))),
+        Err((_, errno)) => Some(unjudged(format!(
+            "the project lock {} cannot be locked ({errno})",
+            shown(&path)
+        ))),
+    }
 }
 
 /// What [`gate_in`] found.
@@ -12523,7 +14800,7 @@ fn chain_checks(name: &str, verdict: &Result<ProbeVerdict, String>, bound: bool)
             match verdict {
                 Ok((ranker, code, read, _, _)) => format!(
                     "the judge gave a verdict (exit {code}) with ranker {}: {read}, read by this build, which reads {}",
-                    ranker.display(),
+                    shown(ranker),
                     crate::verdict_v2::READS
                 ),
                 Err(why) => why.clone(),
@@ -12651,7 +14928,7 @@ fn settings_checks(
         match &disabled {
             Some(Some(file)) => format!(
                 "{} sets disableAllHooks: no hook runs, whatever is registered",
-                file.display()
+                shown(file)
             ),
             Some(None) => "no settings file read here switches hooks off".to_owned(),
             None => not_checked("it needs the repository"),
@@ -12659,7 +14936,10 @@ fn settings_checks(
     );
     let registered = match place {
         Some(place) => registered(place, judge, policy, args),
-        None => Err(not_checked("it needs the repository")),
+        None => Err(Unregistered {
+            why: not_checked("it needs the repository"),
+            found: false,
+        }),
     };
     let timeout = registered.as_ref().map(|(_, timeout)| timeout.as_ref());
     let long_enough = match timeout {
@@ -12680,15 +14960,17 @@ fn settings_checks(
             Ok(Some(timeout)) => format!(
                 "the stop hook's timeout is {timeout}, under the {STOP_TIMEOUT_NEEDED} seconds a stop can take: the client would end the hook and drop its answer"
             ),
-            Err(_) => not_checked("no stop hook is registered"),
+            Err(Unregistered { found: true, .. }) => not_checked(TIMEOUT_NOT_READ),
+            Err(_) if place.is_none() => not_checked("it needs the repository"),
+            Err(_) => not_checked(TIMEOUT_NONE),
         },
     );
     let registered = check(
         "hooks_registered",
         registered.is_ok(),
         match &registered {
-            Ok((file, _)) => format!("{}", file.display()),
-            Err(why) => why.clone(),
+            Ok((file, _)) => shown(file),
+            Err(Unregistered { why, .. }) => why.clone(),
         },
     );
     let beside = |name: &'static str, event: &str, word: &str, without: &str| {
@@ -12700,7 +14982,7 @@ fn settings_checks(
             name,
             found.is_ok(),
             match found {
-                Ok(file) => format!("{}", file.display()),
+                Ok(file) => shown(&file),
                 Err(why) if why.starts_with(NOT_CHECKED) => why,
                 Err(why) => format!("{why}; {without}"),
             },
@@ -12747,7 +15029,7 @@ fn gate_in(
             id,
             format!(
                 "the commit this session began from ({})",
-                id.chars().take(7).collect::<String>()
+                hook::short_id(id, 7)
             ),
         ),
         None => ("HEAD", "HEAD".to_owned()),
@@ -12769,25 +15051,45 @@ fn gate_in(
             "repository",
             place.is_ok(),
             match place {
-                Ok(place) => format!("{}", place.top.display()),
+                Ok(place) => shown(&place.top),
                 Err(why) => why.to_owned(),
             },
         ),
     ];
     let place = place.ok();
     let name = policy_name(args);
-    let policy = place.and_then(|place| {
-        file_at_commit(&place.top, rev, &name, &deadline.git())
-            .ok()
-            .flatten()
-    });
+    // (where Git could not read the commit, or there is no repository, nothing is known of the
+    // file: "has no policy file" was said, also when the commit holds it, KI-377)
+    let read = place.map(|place| file_at_commit(&place.top, rev, &name, &deadline.git()));
+    let policy = read
+        .as_ref()
+        .and_then(|read| read.as_ref().ok().cloned().flatten());
     checks.push(check(
         "policy",
         policy.is_some(),
-        if policy.is_some() {
-            format!("{} at {at}", hook::shown_path(&name))
-        } else {
-            format!("{at} has no policy file {}", hook::shown_path(&name))
+        match &read {
+            Some(Ok(Some(_))) => format!("{} at {at}", hook::shown_path(&name)),
+            Some(Ok(None)) => format!("{at} has no policy file {}", hook::shown_path(&name)),
+            // (the reader's refusal that `HEAD` names no commit: as before where the branch has no
+            // commit yet; where `HEAD`'s commit cannot be read, Git's words, ruling 1 of lane CLI,
+            // row 9)
+            Some(Err(GitAcquireError::InvalidSelection { .. }))
+                if base.is_none()
+                    && place.is_some_and(|place| {
+                        matches!(
+                            head_state(&place.top, &deadline.git()),
+                            Ok(HeadState::Unborn { .. })
+                        )
+                    }) =>
+            {
+                format!("{at} has no policy file {}", hook::shown_path(&name))
+            }
+            Some(Err(error)) => format!(
+                "the policy file {} at {at} could not be read from Git: {}",
+                hook::shown_path(&name),
+                git_words(error)
+            ),
+            None => not_checked("it needs the repository"),
         },
     ));
     let program = match place {
@@ -12798,12 +15100,12 @@ fn gate_in(
         "judge",
         program.is_ok(),
         match &program {
-            Ok(path) => format!("{}", path.display()),
+            Ok(path) => shown(path),
             Err(why) => why.clone(),
         },
     ));
     let program = program.ok();
-    let scratch = place.map(|place| Scratch::new(&place.own));
+    let scratch = place.map(|place| Scratch::new(place, None));
     // (the start's probe runs on the project's accepted policy where it has one: `probed`)
     let probed = probed.map(<[u8]>::to_vec).or_else(|| policy.clone());
     let verdict = match (&scratch, &probed, &program) {
@@ -12865,12 +15167,12 @@ fn commits_check(place: Option<&Place>, deadline: Deadline) -> GateCheck {
 
 /// The version of forge-warden that a judge's document says wrote it, bounded and safe to show.
 fn judge_version(document: &Value) -> String {
-    let version: String = document["tool"]["version"]
-        .as_str()
-        .unwrap_or("of no stated version")
-        .chars()
-        .take(hook::SCHEMA_SHOWN)
-        .collect();
+    let version = hook::end_cut(
+        document["tool"]["version"]
+            .as_str()
+            .unwrap_or("of no stated version"),
+        hook::SCHEMA_SHOWN,
+    );
     deep_diff_forge_core::display_safe(&version).into_owned()
 }
 
@@ -12917,7 +15219,7 @@ fn probe(
             patch: &patch_sha256,
             ranker: &ranker_sha256,
         };
-        let (code, verdict, said, _) = run_judge(
+        let (code, verdict, said, _, halt) = run_judge(
             program,
             &policy_file,
             &patch_file,
@@ -12925,10 +15227,14 @@ fn probe(
             None,
             deadline.left(),
         );
-        match (
-            code,
-            hook::judged(code, verdict.as_ref(), said.as_deref(), sealed),
-        ) {
+        let mut judged = hook::judged(code, verdict.as_ref(), said.as_deref(), sealed);
+        // (the cause of a run that gave no exit code, as a stop says it: KI-391)
+        if let (Some(halt), Judged::Unjudged { reason, .. }) = (&halt, &mut judged)
+            && let Some(words) = halt.words(reason)
+        {
+            *reason = words;
+        }
+        match (code, judged) {
             (
                 Some(code),
                 Judged::Pass | Judged::Hold { .. } | Judged::Fail { .. } | Judged::Refused { .. },
@@ -13291,6 +15597,24 @@ mod tests {
                 ReasonClass::TimeJudgeStopped,
             ),
             (
+                "the judge was stopped before it gave a verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard output)"
+                    .to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
+                "the judge could not be started (No such file or directory (os error 2))"
+                    .to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
+                "the judge run could not be completed (x)".to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
+                "the judge was ended by signal 9 before it gave a verdict".to_owned(),
+                ReasonClass::TimeJudgeStopped,
+            ),
+            (
                 format!("the commit could not be read from Git: {}", git_words(&timed())),
                 ReasonClass::TimeGit,
             ),
@@ -13323,6 +15647,61 @@ mod tests {
         ] {
             assert_eq!(crate::hook::reason::class_of_words(&words), class, "{words}");
         }
+    }
+
+    /// Register KI-391: a run of the judge that gave no exit code says which way `run_bounded`
+    /// ended it, each in its own words, in place of the words every such run had; time is left
+    /// to the words of the time the run had, and what came after the opening words is kept.
+    #[test]
+    fn a_run_of_the_judge_with_no_exit_code_names_its_cause() {
+        let io = |words: &str| std::io::Error::other(words.to_owned());
+        assert_eq!(
+            Halt::of(&Stopped::TimedOut {
+                limit: Duration::from_secs(30)
+            }),
+            Halt::Time
+        );
+        assert_eq!(
+            Halt::of(&Stopped::OutputLimit {
+                limit_bytes: JUDGE_STDOUT
+            }),
+            Halt::Output(4_194_304)
+        );
+        assert_eq!(Halt::of(&Stopped::Spawn(io("s"))), Halt::Start("s".into()));
+        assert_eq!(
+            Halt::of(&Stopped::Io(io("r"))),
+            Halt::Incomplete("r".into())
+        );
+        assert_eq!(Halt::Time.words(JUDGE_STOPPED), None);
+        for (halt, said) in [
+            (
+                Halt::Output(4_194_304),
+                "the judge was stopped before it gave a verdict (it wrote more than the 4194304 bytes one run of the judge may write on its standard output); after",
+            ),
+            (
+                Halt::Start("No such file or directory (os error 2)".into()),
+                "the judge could not be started (No such file or directory (os error 2)); after",
+            ),
+            (
+                Halt::Incomplete("a\u{1b}b".into()),
+                "the judge run could not be completed (a\\x1bb); after",
+            ),
+            (
+                Halt::Signal(9),
+                "the judge was ended by signal 9 before it gave a verdict; after",
+            ),
+        ] {
+            let words = halt.words(&format!("{JUDGE_STOPPED}; after"));
+            assert_eq!(words.as_deref(), Some(said), "{halt:?}");
+            // the class a stop records for it stays the one of a stopped judge
+            assert_eq!(
+                crate::hook::reason::class_of_words(said),
+                ReasonClass::TimeJudgeStopped,
+                "{halt:?}"
+            );
+        }
+        // words that do not open with those of a stopped judge are not changed
+        assert_eq!(Halt::Output(1).words("the judge exited 9"), None);
     }
 
     /// Each reason a stop can end on as a whole carries its class (lane H2, the design's
@@ -13363,6 +15742,7 @@ mod tests {
             tips_count: 0,
             no_baseline: None,
             by_start: true,
+            refs: Refs::Before,
         };
         let deadline = Deadline::after(Duration::from_secs(5));
         let subject_class = |base: Base| match subject(
@@ -13388,6 +15768,7 @@ mod tests {
             kept: None,
             upgrade: false,
             tips: None,
+            refs: None,
             judged: None,
             new_key: None,
         };
@@ -13494,6 +15875,7 @@ mod tests {
             tips_count: 2,
             no_baseline: None,
             by_start: true,
+            refs: Refs::Before,
         }
     }
 
@@ -13532,6 +15914,7 @@ mod tests {
                     tips_count: 0,
                     no_baseline: None,
                     by_start: false,
+                    refs: Refs::Before,
                     ..project(base)
                 }),
                 ..State::default()
@@ -13547,7 +15930,7 @@ mod tests {
         // tips file is named by a whole SHA-256 and a count.
         let whole = json!({"top": "/r", "id": "2", "base": "none",
                            "tips_sha256": "0".repeat(64), "tips_count": 0,
-                           "no_baseline": null, "by_start": true});
+                           "no_baseline": null, "by_start": true, "refs": "before"});
         // Review V4 round 18, VD4R18-L-1: a project whose list of the commits that were
         // there could not be made says so, with the reason, and names no list: that is a
         // state of its own. A reason beside a list, a list with no digest and no reason,
@@ -13584,6 +15967,15 @@ mod tests {
         assert!(state_from(&with_project(&silent)).is_err());
         let with = |project: &Value| with_project(project);
         assert!(state_from(&with(&whole)).is_ok());
+        for refs in [
+            json!({"unrecorded": "more refs than a start records"}),
+            json!({"sha256": "1".repeat(64), "count": 3, "keyed": "2".repeat(64)}),
+        ] {
+            let mut project = whole.clone();
+            project["refs"] = refs;
+            let read = state_from(&with(&project)).unwrap();
+            assert_eq!(state_from(&state_text(&read)), Ok(read));
+        }
         for (member, value) in [
             ("top", json!("")),
             ("top", Value::Null),
@@ -13603,6 +15995,24 @@ mod tests {
             ("tips_count", json!("2")),
             ("tips_count", Value::Null),
             ("by_start", json!("yes")),
+            // the record of the refs at the start (v14, lane HOOKS-2): one of its three forms
+            ("refs", Value::Null),
+            ("refs", json!("after")),
+            ("refs", json!({"unrecorded": ""})),
+            ("refs", json!({"unrecorded": "why", "count": 1})),
+            ("refs", json!({"sha256": "0".repeat(64), "count": 1})),
+            (
+                "refs",
+                json!({"sha256": "x", "count": 1, "keyed": "0".repeat(64)}),
+            ),
+            (
+                "refs",
+                json!({"sha256": "0".repeat(64), "count": -1, "keyed": "0".repeat(64)}),
+            ),
+            (
+                "refs",
+                json!({"sha256": "0".repeat(64), "count": 1, "keyed": "0".repeat(63)}),
+            ),
         ] {
             let mut spoiled = whole.clone();
             spoiled[member] = value.clone();
@@ -13654,6 +16064,7 @@ mod tests {
                 tips_count: usize::MAX,
                 no_baseline: None,
                 by_start: false,
+                refs: Refs::Before,
             }),
             stops: u64::MAX,
             reported: (0..REPORTED_CAP).map(|n| hex(n, 64)).collect(),
@@ -13940,6 +16351,7 @@ mod tests {
         let mut late = State {
             project: Some(Project {
                 by_start: false,
+                refs: Refs::Before,
                 ..project(Base::Commit(COMMIT.to_owned()))
             }),
             ..State::default()
@@ -14662,6 +17074,7 @@ mod tests {
                     .collect(),
             }],
             said: Vec::new(),
+            unread: hook::NotRead::default(),
         }
     }
 
@@ -14980,6 +17393,7 @@ mod tests {
                         .collect(),
                 }],
                 said: Vec::new(),
+                unread: hook::NotRead::default(),
             })
         };
         // the lines of `now` that `then` does not have, or has with fewer items
@@ -15587,13 +18001,13 @@ mod tests {
                          "judged_sha256": "", "judged_count": 0, "trees": {}})
         .to_string();
         let (state, older) = state_read(&v10).unwrap();
-        assert!(older, "a v10 state is written back in v13");
+        assert!(older, "a v10 state is written back in v14");
         // (its unkeyed digests are emptied on the way: lane H3)
         assert_eq!(state.blocked, Vec::<String>::new());
         assert_eq!(state.stops, 3);
         let text = state_text(&state);
         assert!(
-            text.contains("\"schema\":\"deep-diff-forge.hook-state.v13\""),
+            text.contains("\"schema\":\"deep-diff-forge.hook-state.v14\""),
             "{text}"
         );
         assert_eq!(state_read(&text), Ok((state, false)));
@@ -15746,7 +18160,7 @@ mod tests {
         let dir = scratch.join("hooks");
         std::fs::create_dir(&dir).unwrap();
         let file = state_file(&dir, "s");
-        let newer = r#"{"schema":"deep-diff-forge.hook-state.v14","what":"a newer build's"}"#;
+        let newer = r#"{"schema":"deep-diff-forge.hook-state.v15","what":"a newer build's"}"#;
         std::fs::write(&file, newer).unwrap();
         let mut session = Session {
             dir: dir.clone(),
@@ -15759,14 +18173,17 @@ mod tests {
             upgrade: false,
             new_key: None,
             tips: Some(vec!["0123456789abcdef0123456789abcdef01234567".to_owned()]),
+            refs: None,
             judged: Some(vec![
                 "0123456789abcdef0123456789abcdef01234567:p".to_owned(),
             ]),
         };
         let at = At::open(&dir, false).unwrap();
-        let said = session.keep(&Writable::for_test(&at, &file)).unwrap_err();
+        let said = session
+            .keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT)
+            .unwrap_err();
         assert!(
-            said.contains("is now of schema v14, written by a newer deep-diff-forge")
+            said.contains("is now of schema v15, written by a newer deep-diff-forge")
                 && said.contains("nothing was written over it"),
             "{said}"
         );
@@ -15789,7 +18206,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(written.get());
-        assert!(said.to_string().contains("schema v14"), "{said}");
+        assert!(said.to_string().contains("schema v15"), "{said}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // and a state of this schema there is written over as before
@@ -16322,18 +18739,27 @@ mod tests {
         };
         let (top, git) = (root.join("p2"), root.join("p2/.git"));
         std::fs::create_dir_all(&git).unwrap();
-        assert!(!has_more_to_look_at(&place(&top, &git)));
+        let none = || false;
+        assert!(!has_more_to_look_at(&place(&top, &git), none));
         std::fs::create_dir(git.join("worktrees")).unwrap();
         assert!(
-            !has_more_to_look_at(&place(&top, &git)),
+            !has_more_to_look_at(&place(&top, &git), none),
             "an empty directory"
         );
         std::fs::write(top.join(".gitmodules"), "").unwrap();
-        assert!(has_more_to_look_at(&place(&top, &git)), "submodules alone");
+        assert!(
+            has_more_to_look_at(&place(&top, &git), none),
+            "submodules alone"
+        );
         std::fs::remove_file(top.join(".gitmodules")).unwrap();
+        // (review of C2 part one, C2-CL-H1: a gitlink with no `.gitmodules`)
+        assert!(
+            has_more_to_look_at(&place(&top, &git), || true),
+            "a gitlink alone"
+        );
         std::fs::create_dir(git.join("worktrees/t")).unwrap();
         assert!(
-            has_more_to_look_at(&place(&top, &git)),
+            has_more_to_look_at(&place(&top, &git), none),
             "a linked tree alone"
         );
     }
@@ -16542,6 +18968,62 @@ mod tests {
         assert_eq!(held_for_the_project(0, 1, never), Duration::ZERO);
         assert_eq!(held_for_the_project(1, 3, || false), COMMIT_FLOOR);
         assert_eq!(held_for_the_project(2, 3, never), Duration::ZERO);
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-262; tenth independent review of the hooks, HR10-L-2): what the
+    /// run on the change of the linked tree a stop is in leaves for what is judged after it
+    /// (the project's tree, then the owed asks): what the asks need, and the three seconds of
+    /// [`held_for_the_project`] only when the project's tree has a change, twice in a stop with
+    /// two runs a change. So, with chosen times in place of the machine's: of 30 seconds left,
+    /// that run has 27 when the project's tree is clean and 24 when it has a change.
+    #[test]
+    fn the_own_tree_s_run_leaves_for_the_project_s_tree_only_what_its_change_needs() {
+        let never =
+            || -> bool { panic!("the project's tree was looked at when no tree comes after") };
+        let asks = asks_kept(&[], false);
+        assert_eq!(asks, COMMIT_FLOOR);
+        assert_eq!(
+            kept_after_tree(0, 2, true, asks, || false),
+            asks + COMMIT_FLOOR * 2
+        );
+        assert_eq!(
+            kept_after_tree(0, 2, false, asks, || false),
+            asks + COMMIT_FLOOR
+        );
+        assert_eq!(kept_after_tree(0, 2, false, asks, || true), asks);
+        assert_eq!(kept_after_tree(0, 2, true, asks, || true), asks);
+        assert_eq!(kept_after_tree(1, 2, true, asks, never), asks);
+        let seconds = Duration::from_secs;
+        let run = |clean: bool| {
+            run_time(
+                seconds(30),
+                After::Trees(kept_after_tree(0, 2, false, asks, || clean)),
+            )
+        };
+        assert_eq!(run(true), Some(seconds(27)));
+        assert_eq!(run(false), Some(seconds(24)));
+        // At full precision, where six seconds are kept back: under nine left, the run has all
+        // of it (what is kept would leave it under three); from nine, the reserve is taken.
+        // The stop shows these to a tenth, so 8,951 to 8,999 ms are written "9.0" (review
+        // QA2d-A-M2: the integration test reads a shown 9.0 as all that was left).
+        let millis = Duration::from_millis;
+        let changed = After::Trees(kept_after_tree(0, 2, false, asks, || false));
+        for all in [8_949, 8_951, 8_999] {
+            assert_eq!(
+                run_time(millis(all), changed),
+                Some(millis(all)),
+                "{all} ms"
+            );
+        }
+        assert_eq!(run_time(millis(9_000), changed), Some(millis(3_000)));
+        // only "nothing uncommitted" is clean; a look that cannot be done (here: Git did not
+        // end in the look's two seconds) counts as a change
+        assert!(known_clean(&Ok(false)));
+        assert!(!known_clean(&Ok(true)));
+        assert!(!known_clean(&Err(GitAcquireError::TimedOut {
+            command: "git status",
+            limit_ms: 2000,
+        })));
     }
 
     /// Mutation run on `07df120`, `stop`: what the sentences about memory take of a
@@ -17181,6 +19663,138 @@ mod tests {
         assert_eq!(look_share(Duration::ZERO, 3), Duration::ZERO);
     }
 
+    /// Lane `QA2d` of 0.11.2 (KI-148): a tree that is not looked at is counted, one tree more,
+    /// with one failure more where one stands there. (Mutation run on `07df120`, `other_trees`:
+    /// `*` and `-` for `+` in these counts were caught by no test; the stop's test of them
+    /// rested on how many trees a machine reached in six seconds.)
+    #[test]
+    fn a_tree_not_looked_at_is_counted_with_the_failure_that_stands_in_it() {
+        assert_eq!(counted((2, 1), true), (3, 2));
+        assert_eq!(counted((2, 1), false), (3, 1));
+        assert_eq!(counted((0, 0), true), (1, 1));
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): the looks at the other working trees, with chosen times in
+    /// place of the machine's ([`Looks`]). Six trees and six seconds; each of the first four
+    /// looks takes all of its share (its `git status` hangs and is stopped at the share's end):
+    /// the shares are halves of what is left, 3, 1.5, 0.75 and 0.375 seconds; the fifth's would
+    /// be 0.1875, under the 200 ms a look is given at least, so it is not looked at; the sixth,
+    /// the last, has all that is left. The four whose look did not end and the fifth are
+    /// counted as not reached, with the failures that stand in them (in all but the fourth and
+    /// the sixth here).
+    #[test]
+    fn the_looks_halve_what_is_left_skip_a_share_under_the_floor_and_give_the_last_the_rest() {
+        let micros = Duration::from_micros;
+        let stands = [true, true, true, false, true, false];
+        let mut looks = Looks::new(stands.len());
+        let mut left = Duration::from_secs(6);
+        let mut shares = Vec::new();
+        for (n, stands) in stands.into_iter().enumerate() {
+            let share = looks.turn(left, stands);
+            shares.push(share);
+            if let Some(share) = share
+                && n < 4
+            {
+                left -= share;
+                looks.not_reached(stands);
+            }
+        }
+        assert_eq!(
+            shares,
+            [
+                Some(micros(3_000_000)),
+                Some(micros(1_500_000)),
+                Some(micros(750_000)),
+                Some(micros(375_000)),
+                None,
+                Some(micros(375_000)),
+            ],
+            "the shares of six trees in six seconds"
+        );
+        assert_eq!(
+            looks.late,
+            (5, 4),
+            "the trees not reached, and the failures in them"
+        );
+        // a tree that is looked at and whose look ends is not counted
+        let mut looks = Looks::new(1);
+        assert_eq!(looks.turn(micros(375_000), true), Some(micros(375_000)));
+        assert_eq!(looks.late, (0, 0));
+    }
+
+    /// Review of lane `QA2d`, QA2D-CL-1: the trees a stop looks at, of those it lists: the usable
+    /// ones, sixteen at most (`Looks::new(1)` or `max` for `min` here went through every other
+    /// test).
+    #[test]
+    fn the_looks_are_one_turn_for_each_usable_tree_sixteen_at_most() {
+        assert_eq!(to_look([true; 6]), 6);
+        assert_eq!(
+            to_look([true, false, true, false, true, true, true, true]),
+            6
+        );
+        assert_eq!(to_look([false; 3]), 0);
+        assert_eq!(to_look(std::iter::empty()), 0);
+        assert_eq!(to_look([true; 20]), OTHER_TREES);
+        assert_eq!(OTHER_TREES, 16);
+        assert_eq!(to_look(std::iter::repeat_n(true, 16).chain([false; 4])), 16);
+    }
+
+    /// Review of lane `QA2d`, closing 3: the looks are built from the listed other trees
+    /// themselves ([`looks_for`]): six usable trees are six turns, the first with half the
+    /// time; a tree that is no working tree any more is no turn; twenty are sixteen.
+    #[test]
+    fn the_looks_are_built_from_the_listed_trees_themselves() {
+        fn others(trees: &[Worktree]) -> Vec<(&Worktree, String, bool, Vec<String>)> {
+            trees
+                .iter()
+                .map(|tree| (tree, String::new(), true, Vec::new()))
+                .collect()
+        }
+        let trees: Vec<Worktree> = (0..20)
+            .map(|n| Worktree {
+                path: std::path::PathBuf::from(format!("/p/t{n}")),
+                head: None,
+                usable: true,
+                bare: false,
+                unseen: None,
+            })
+            .collect();
+        let mut six = looks_for(&others(&trees[..6]));
+        assert_eq!(six.to_look, 6);
+        assert_eq!(
+            six.turn(Duration::from_secs(6), true),
+            Some(Duration::from_secs(3))
+        );
+        let mut seven = trees[..7].to_vec();
+        seven[2].usable = false;
+        assert_eq!(looks_for(&others(&seven)).to_look, 6);
+        assert_eq!(looks_for(&others(&trees)).to_look, OTHER_TREES);
+        assert_eq!(looks_for(&others(&[])).to_look, 0);
+    }
+
+    /// Lane `QA2d` of 0.11.2 (KI-148): a share of exactly [`LOOK_SHARE`] is looked at, and one
+    /// under it is not and is counted (`==` or `<=` for `<` at the floor).
+    #[test]
+    fn a_share_of_exactly_the_floor_is_looked_at_and_one_under_it_is_counted() {
+        let mut looks = Looks::new(2);
+        assert_eq!(looks.turn(LOOK_SHARE * 2, true), Some(LOOK_SHARE));
+        assert_eq!(looks.late, (0, 0));
+        // the floor is 200 ms, by its literal (review QA2d-A-L1: 201 ms passed the line above)
+        assert_eq!(
+            Looks::new(2).turn(Duration::from_millis(400), true),
+            Some(Duration::from_millis(200))
+        );
+        let mut looks = Looks::new(2);
+        // (two trees with 398 ms: a share of 199 ms)
+        let under = Duration::from_millis(398);
+        assert!(under < LOOK_SHARE * 2);
+        assert_eq!(looks.turn(under, true), None);
+        assert_eq!(looks.late, (1, 1));
+        // the turn is counted down either way: the next tree is the last and has all
+        assert_eq!(looks.turn(under, false), Some(under));
+        assert_eq!(looks.late, (1, 1));
+    }
+
     /// Package P3 of 0.11.1 (rows 5 to 8 of the reading of the macOS CI run of 0.11.0): under
     /// a long path the counting line kept a name's path and cut its clauses ("(remembered at
     /// another directory, which s…"). Every form of a name a note of this build has, with a
@@ -17626,6 +20240,307 @@ mod tests {
         );
     }
 
+    // ---- Lane HOOKS of 0.11.3, register KI-387: one clock for the seal ----
+
+    /// KI-387, properties 1 and 4 of ruling 0, row 2: the parent gives its helper a deadline on
+    /// the shared clock [`SEAL_MARGIN`] before its own kill, and its own kill is the limit it
+    /// was given, no later: a helper that never prints is still ended at that limit and the
+    /// stop says so (the words of `the_helper_that_hashes_rankers_is_ended_at_the_deadline`).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the stand-in helpers are written by a child process, as executables must be"
+    )]
+    fn the_helper_is_given_a_deadline_before_its_parents_kill() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("seal-helper-clock");
+        let program = |name: &str, body: &str| {
+            let path = scratch.join(name);
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(&path)
+                .arg(body)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path
+        };
+        // it keeps what it was given on its input, and lists nothing
+        let given = scratch.join("given");
+        let keeps = program(
+            "keeps",
+            &format!("#!/bin/sh\ncat > '{}'\necho '[]'\n", given.display()),
+        );
+        let limit = Duration::from_secs(2);
+        let before = shared_clock_ns().expect("the shared clock can be read here");
+        assert_eq!(sealed_rankers_by(&keeps, &[], limit), Ok(Vec::new()));
+        let after = shared_clock_ns().unwrap();
+        let text = std::fs::read_to_string(&given).unwrap();
+        let until: u128 = text
+            .strip_suffix('\n')
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_else(|| panic!("the helper was given {text:?}"));
+        let ahead = limit.saturating_sub(SEAL_MARGIN).as_nanos();
+        assert!(
+            before + ahead <= until && until <= after + ahead,
+            "the helper's deadline is not the parent's limit less the margin: {} ns after the call began, {} ns after it ended (the margin leaves {ahead} ns)",
+            until.saturating_sub(before),
+            until.saturating_sub(after)
+        );
+        // the kill is the limit: a helper that never prints is ended there, not later, and the
+        // stop gets no list
+        let stalled = program("stalled", "#!/bin/sh\ncat > /dev/null\nsleep 30\n");
+        let started = now();
+        let ended = sealed_rankers_by(&stalled, &[], Duration::from_millis(300));
+        let waited = started.elapsed();
+        assert!(
+            ended.as_ref().is_err_and(|why| why.starts_with(
+                "the rankers could not be listed and hashed in the time a hook has ("
+            )),
+            "{ended:?}"
+        );
+        assert!(
+            waited >= Duration::from_millis(300) && waited < Duration::from_secs(10),
+            "the helper was ended after {waited:?}, not at its 300 ms"
+        );
+    }
+
+    /// KI-387, rulings 3 and 4 of lane HOOKS (Vesper and Astra): the helper's own eight seconds
+    /// start before it reads its input ([`helper_deadline_by`]), on a fake monotonic clock: no
+    /// machine time, no scheduling. Built at `722c4009` they started after the read.
+    #[test]
+    fn the_helpers_own_time_starts_before_it_reads_its_input() {
+        // ruling 4 of lane HOOKS (Astra's fix): the reader advances a fake monotonic clock by nine
+        // seconds and gives no deadline, as a parent that holds standard input open and then
+        // closes it; the helper's deadline is the instant it began plus its own eight seconds
+        let began = now();
+        let at = std::cell::Cell::new(began);
+        let clock = || at.get();
+        let read = || {
+            at.set(at.get() + Duration::from_secs(9));
+            None
+        };
+        assert_eq!(
+            helper_deadline_by(&clock, &read),
+            began + RANKER_SEAL_LIMIT,
+            "the helper's own eight seconds started after it read its input"
+        );
+    }
+
+    /// KI-387, ruling 2 row 6 of lane HOOKS (the Claude reviewer, "not checked"): the helper's
+    /// deadline is the moment its parent gives, never later than its own eight seconds: a moment
+    /// far ahead is bounded by them, a moment already past is now, none is its own. On the seam
+    /// ([`helper_bound`], the moments read as the helper reads them, [`deadline_from`]): no
+    /// machine time.
+    #[test]
+    fn a_far_moment_is_bounded_by_the_helpers_own_time_and_a_past_one_is_now() {
+        let here = now();
+        let clock = 5_000_000_000_u128;
+        let far = deadline_from(b"18000000000000000000\n", clock, here);
+        assert!(
+            far.is_some_and(|far| far > here + RANKER_SEAL_LIMIT),
+            "{far:?}"
+        );
+        assert_eq!(
+            helper_bound(far, here),
+            here + RANKER_SEAL_LIMIT,
+            "a moment far ahead is not bounded by the helper's own time"
+        );
+        let past = deadline_from(b"0\n", clock, here);
+        assert_eq!(past, Some(here));
+        assert_eq!(
+            helper_bound(past, here),
+            here,
+            "a moment already past is not now"
+        );
+        let near = here + Duration::from_secs(2);
+        assert_eq!(helper_bound(Some(near), here), near);
+        assert_eq!(
+            helper_bound(None, here),
+            here + RANKER_SEAL_LIMIT,
+            "with no moment the helper does not keep its own time"
+        );
+    }
+
+    /// KI-387, properties 2, 3 and 5 of ruling 0, row 2, on the helper's side: a candidate the
+    /// helper has no time left to start is refused by its name with the words of a hash the
+    /// deadline cut, and it is not opened (`hash` is not asked of it); the candidates hashed
+    /// before keep their digests, as `hash` gave them, and a refusal `hash` gives (not a regular
+    /// file, over the cap, not opened, cut by the deadline) is kept as it is. The clock here is
+    /// the test's own: no member depends on the host's load.
+    #[test]
+    fn a_ranker_the_helper_has_no_time_for_is_refused_by_name_and_not_opened() {
+        let start = now();
+        let deadline = start + Duration::from_secs(10);
+        let at = std::cell::Cell::new(start);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let clock = || at.get();
+        let hash = |path: &Path, given: std::time::Instant| -> Result<String, &'static str> {
+            assert_eq!(
+                given, deadline,
+                "a candidate was hashed under another deadline"
+            );
+            asked.borrow_mut().push(path.to_path_buf());
+            match path.to_str() {
+                // this one uses the rest of the time
+                Some("/b-slow") => {
+                    at.set(deadline);
+                    Err(NOT_HASHED_IN_TIME)
+                }
+                Some("/c-large") => Err("is over 256 MiB"),
+                Some(other) => Ok(format!("digest of {other}")),
+                None => Err("could not be opened"),
+            }
+        };
+        let rankers: Vec<PathBuf> = ["/a-this", "/c-large", "/b-slow", "/d-later", "/e-later"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let list = sealed_list(&rankers, deadline, &hash, &clock);
+        assert_eq!(
+            Value::Array(list),
+            json!([
+                {"path": "/a-this", "sha256": "digest of /a-this"},
+                {"path": "/c-large", "refused": "is over 256 MiB"},
+                {"path": "/b-slow", "refused": "could not be hashed in the time a hook has"},
+                {"path": "/d-later", "refused": "could not be hashed in the time a hook has"},
+                {"path": "/e-later", "refused": "could not be hashed in the time a hook has"},
+            ]),
+            "the helper's list: a candidate past its time is hashed, or not named as not hashed in time"
+        );
+        assert_eq!(
+            *asked.borrow(),
+            [
+                PathBuf::from("/a-this"),
+                PathBuf::from("/c-large"),
+                PathBuf::from("/b-slow")
+            ],
+            "a candidate was opened after the helper's time had run out"
+        );
+        // a deadline already past at the start: nothing is opened, everything is named
+        asked.borrow_mut().clear();
+        at.set(deadline);
+        let none = sealed_list(&rankers[..1], deadline, &hash, &clock);
+        assert_eq!(
+            Value::Array(none),
+            json!([{"path": "/a-this", "refused": "could not be hashed in the time a hook has"}])
+        );
+        assert!(asked.borrow().is_empty());
+    }
+
+    /// KI-387: the helper reads its deadline only in the form its parent writes it (decimal
+    /// digits and one newline, a moment on the shared clock); anything else is no deadline, and
+    /// the helper keeps its own eight seconds. A moment already past is now.
+    #[test]
+    fn the_helpers_deadline_is_read_only_in_the_form_its_parent_writes() {
+        let here = now();
+        let clock: u128 = 5_000_000_000;
+        assert_eq!(
+            deadline_from(b"5250000000\n", clock, here),
+            Some(here + Duration::from_millis(250))
+        );
+        assert_eq!(deadline_from(b"4000000000\n", clock, here), Some(here));
+        assert_eq!(deadline_from(b"5000000000\n", clock, here), Some(here));
+        for refused in [
+            &b""[..],
+            b"\n",
+            b"5250000000",
+            b"5250000000\n\n",
+            b" 5250000000\n",
+            b"+5250000000\n",
+            b"-1\n",
+            b"52500x0000\n",
+            b"5250000000\r\n",
+            b"\xff\n",
+            // past what a duration in nanoseconds holds
+            b"340282366920938463463374607431768211455\n",
+        ] {
+            assert_eq!(
+                deadline_from(refused, clock, here),
+                None,
+                "a deadline in another form than its parent writes was read: {refused:?}"
+            );
+        }
+        // the parent's own input has that form, with the margin taken off
+        let input = helper_input(Duration::from_secs(8));
+        let text = std::str::from_utf8(&input).unwrap();
+        assert!(
+            text.ends_with('\n') && text.trim_end().bytes().all(|b| b.is_ascii_digit()),
+            "{text:?}"
+        );
+        // a limit under the margin gives a moment that is already past, never a later one
+        let short = helper_input(Duration::from_millis(100));
+        let given = deadline_from(&short, shared_clock_ns().unwrap(), here);
+        assert_eq!(given, Some(here), "{short:?}");
+    }
+
+    /// KI-387, property 3 of ruling 0, row 2, on the judge's side: a ranker the helper refused
+    /// (here, not hashed in its time) is not offered to the judge; the one after it, which has
+    /// its digest, is, and the judge is told that ranker alone. The rule by which a verdict is
+    /// accepted is not touched (`not_a_verdict`).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the stand-in judge is written by a child process, as executables must be"
+    )]
+    fn a_ranker_the_helper_refused_is_not_offered_to_the_judge() {
+        let dir = deep_diff_forge_testkit::Scratch::new("seal-not-offered");
+        let log = dir.join("judge.log");
+        let judge = dir.join("judge");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = check ] && [ \"$2\" = --help ]; then exit 0; fi\nprintf 'ARGS %s\\n' \"$*\" >> '{}'\nexit 3\n",
+            log.display()
+        );
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&judge)
+            .arg(&body)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let own = dir.join("own");
+        let scratch = Scratch::new_in(&own).unwrap();
+        let known: Candidates = vec![
+            (
+                PathBuf::from("/late-ranker"),
+                Err(NOT_HASHED_IN_TIME.to_owned()),
+            ),
+            (PathBuf::from("/hashed-ranker"), Ok("a".repeat(64))),
+        ];
+        let args = vec!["--judge".to_owned(), judge.to_str().unwrap().to_owned()];
+        let bench = Bench::with_policy(
+            "warden.toml",
+            b"# a policy\n",
+            &scratch,
+            &args,
+            &[],
+            (Deadline::after(Duration::from_secs(30)), Some(known)),
+        )
+        .unwrap_or_else(|why| panic!("{}", why.text));
+        let (_, ran) = bench.judge(
+            b"diff --git a/x.rs b/x.rs\n",
+            "x.patch",
+            (After::Trees(Duration::ZERO), Part::Alone),
+            None,
+        );
+        assert!(
+            ran,
+            "the judge was not run for the ranker that has its digest"
+        );
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            asked.contains("--ranker /hashed-ranker") && !asked.contains("/late-ranker"),
+            "the judge was offered: {asked}"
+        );
+    }
+
     /// U1 rows S233 and S321 (lane T3a of 0.11.1): the waits SECURITY.md names are the ones the
     /// hooks use. A second stop of a session waits three seconds for the session's lock, and
     /// the helper that hashes the rankers is ended when eight seconds have passed. What each
@@ -17895,6 +20810,7 @@ mod tests {
             upgrade: false,
             new_key: None,
             tips: None,
+            refs: None,
             judged: None,
         };
         let names = |at: &Path| -> Vec<std::ffi::OsString> {
@@ -17914,14 +20830,14 @@ mod tests {
             );
         };
         let other_file = state_file(&other, "s");
-        let said = session.keep(&Writable::for_test(&other_at, &other_file));
+        let said = session.keep(&Writable::for_test(&other_at, &other_file), WRITE_TURN_WAIT);
         refused(
             said,
             "not of this session's state",
             "the token of another directory",
         );
         let another = state_file(&dir, "t");
-        let said = session.keep(&Writable::for_test(&at, &another));
+        let said = session.keep(&Writable::for_test(&at, &another), WRITE_TURN_WAIT);
         refused(
             said,
             "the lock held is the one of",
@@ -17932,7 +20848,7 @@ mod tests {
         let held = scratch.join("hooks-held");
         std::fs::rename(&dir, &held).unwrap();
         std::fs::create_dir(&dir).unwrap();
-        let said = session.keep(&Writable::for_test(&at, &file));
+        let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
         refused(
             said,
             "is no longer the directory the session's lock was taken in (another process moved it away or put another in its place while this hook ran); nothing was written",
@@ -17942,7 +20858,9 @@ mod tests {
         // (positive control) its own token, in its own directory
         std::fs::remove_dir(&dir).unwrap();
         std::fs::rename(&held, &dir).unwrap();
-        session.keep(&Writable::for_test(&at, &file)).unwrap();
+        session
+            .keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT)
+            .unwrap();
         assert_eq!(load(&file), Ok(Some(session.state.clone())));
     }
 
@@ -17966,17 +20884,23 @@ mod tests {
             (Phase::Reopen, "the open again after the name check"),
         ] {
             let (once, taken_away) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
-            let turn = lock::lock_in(&Ok(dir.clone()), "s", Duration::from_secs(2), |at| {
-                if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true) {
-                    std::fs::remove_file(&lock_file).unwrap();
-                }
-                if at == phase && once.replace(false) {
-                    std::fs::remove_dir(&dir).unwrap();
-                    if phase != Phase::Directory {
-                        std::fs::create_dir(&dir).unwrap();
+            let turn = lock::lock_in(
+                &Ok(dir.clone()),
+                "s",
+                Duration::from_secs(2),
+                |at| {
+                    if phase == Phase::Reopen && at == Phase::Lock && !taken_away.replace(true) {
+                        std::fs::remove_file(&lock_file).unwrap();
                     }
-                }
-            });
+                    if at == phase && once.replace(false) {
+                        std::fs::remove_dir(&dir).unwrap();
+                        if phase != Phase::Directory {
+                            std::fs::create_dir(&dir).unwrap();
+                        }
+                    }
+                },
+                lock::exclusive,
+            );
             assert!(!once.get(), "{what}: the moment was never reached");
             assert!(
                 matches!(turn, Turn::Mine(_)) && lock_file.is_file(),
@@ -17997,13 +20921,289 @@ mod tests {
         }
     }
 
+    /// A session `s`'s state in `dir` with `stops` stops, read from no file (P5e tests).
+    fn fresh_session(dir: &Path, stops: u64) -> Session {
+        Session {
+            dir: dir.to_path_buf(),
+            file: state_file(dir, "s"),
+            state: State {
+                stops,
+                ..State::default()
+            },
+            kept: None,
+            upgrade: false,
+            new_key: None,
+            tips: None,
+            refs: None,
+            judged: None,
+        }
+    }
+
+    /// P5e, V2: the held lock file is removed (a cleanup, another process) and a second hook
+    /// takes a lock on a new file at its name and keeps the session's state. The first hook then
+    /// writes nothing and says why, before the second's write and after it; the state at its name
+    /// is the second's. First the positive control: while the first holds, a second is refused.
+    #[test]
+    fn a_lock_file_removed_while_held_lets_the_first_hook_write_nothing() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-v2");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let lock_file = file.with_extension("lock");
+        let take = || {
+            lock::lock_in(
+                &Ok(dir.clone()),
+                "s",
+                Duration::ZERO,
+                |_| {},
+                lock::exclusive,
+            )
+        };
+        let first = take();
+        assert!(matches!(first, Turn::Mine(_)), "{}", turn_words(&first));
+        let busy = take();
+        assert!(
+            matches!(busy, Turn::Taken),
+            "(control) a second hook took the lock the first holds: {}",
+            turn_words(&busy)
+        );
+        std::fs::remove_file(&lock_file).unwrap();
+        let second = take();
+        assert!(matches!(second, Turn::Mine(_)), "{}", turn_words(&second));
+        let refused = |said: &Result<(), String>| {
+            said.as_ref()
+                .is_err_and(|said| said.contains("was removed or replaced while this hook held it"))
+        };
+        // the first writes before the second: it holds a lock that is no longer at its name
+        let mut a = fresh_session(&dir, 7);
+        let said = a.keep(&first.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            refused(&said),
+            "the first hook wrote after its lock file was removed: {said:?}"
+        );
+        assert_eq!(
+            load(&file),
+            Ok(None),
+            "the first hook's state is at its name"
+        );
+        let mut b = fresh_session(&dir, 2);
+        b.keep(&second.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        // and after the second's write, with what it read then
+        a.kept = load(&file).unwrap();
+        let said = a.keep(&first.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            refused(&said),
+            "the first hook wrote over the second's state after its lock file was removed: {said:?}"
+        );
+        assert_eq!(
+            load(&file),
+            Ok(Some(b.state.clone())),
+            "the state at its name is not the second hook's"
+        );
+    }
+
+    /// P5e, V2: a hook writes only over the state it read. Two copies read the same (no) state
+    /// under one lock; the first writes; the second, whose read is now old, writes nothing and
+    /// says why. (Control: read again, it writes.) Nor over a file that is no state any more.
+    #[test]
+    fn a_state_kept_by_another_since_it_was_read_is_not_written_over() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-cas");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let turn = lock::lock_in(
+            &Ok(dir.clone()),
+            "s",
+            Duration::ZERO,
+            |_| {},
+            lock::exclusive,
+        );
+        let (mut one, mut two) = (fresh_session(&dir, 4), fresh_session(&dir, 9));
+        one.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        let said = two.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.as_ref().is_err_and(|said| said
+                .contains("another hook kept this session's state in")
+                && said.contains("after this hook read it; nothing was written")),
+            "a state read before another hook's write was written over it: {said:?}"
+        );
+        assert_eq!(
+            load(&file),
+            Ok(Some(one.state.clone())),
+            "the first write was lost"
+        );
+        two.kept = load(&file).unwrap();
+        two.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        assert_eq!(
+            load(&file),
+            Ok(Some(two.state.clone())),
+            "(control) not written"
+        );
+        std::fs::write(&file, "not a state").unwrap();
+        two.state.stops += 1;
+        let said = two.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.as_ref()
+                .is_err_and(|said| said.contains("is no longer the state this hook read")),
+            "a file that is no state any more was written over: {said:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a state");
+    }
+
+    /// P5e, V2: a hook that leaves no state removes its lock file only where, at its look, that
+    /// name names the file it holds: after a cleanup removed it and a second hook made and holds a new
+    /// one, the first hook's end leaves the second's file, and a third is refused.
+    #[test]
+    fn a_hook_s_end_removes_only_its_own_lock_file() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-drop");
+        let dir = scratch.join("hooks");
+        let lock_file = state_file(&dir, "s").with_extension("lock");
+        let take = || {
+            lock::lock_in(
+                &Ok(dir.clone()),
+                "s",
+                Duration::ZERO,
+                |_| {},
+                lock::exclusive,
+            )
+        };
+        let first = take();
+        assert!(matches!(first, Turn::Mine(_)), "{}", turn_words(&first));
+        std::fs::remove_file(&lock_file).unwrap();
+        let second = take();
+        assert!(matches!(second, Turn::Mine(_)), "{}", turn_words(&second));
+        drop(first);
+        assert!(
+            lock_file.is_file(),
+            "the first hook's end removed the lock file the second holds"
+        );
+        let third = take();
+        assert!(
+            matches!(third, Turn::Taken),
+            "a third hook took the lock the second holds: {}",
+            turn_words(&third)
+        );
+        drop(second);
+        assert!(
+            !lock_file.exists(),
+            "(control) the second hook's end left its lock file"
+        );
+    }
+
+    /// P5e, V2: the state directory's write turn. While another hook holds it, a keep waits its
+    /// bound and writes nothing; (control) let go, the keep writes. The first assertion is also
+    /// the measurement, on each platform the suite runs on, that a directory can be locked there
+    /// (where it cannot, the turn falls back to none: this test then fails and says so).
+    #[test]
+    fn no_two_hooks_write_in_the_state_directory_at_once() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-turn");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let turn = lock::lock_in(
+            &Ok(dir.clone()),
+            "s",
+            Duration::ZERO,
+            |_| {},
+            lock::exclusive,
+        );
+        let mut session = fresh_session(&dir, 3);
+        let other = At::open(&dir, false).unwrap();
+        let held = other.write_turn(Duration::ZERO).unwrap();
+        assert!(
+            held.is_some(),
+            "(control) the state directory's write turn was not had on {}: a directory gives no lock there, and the turn falls back to none",
+            std::env::consts::OS
+        );
+        let said = session.keep(&turn.writable().unwrap(), Duration::from_millis(50));
+        assert!(
+            said.as_ref().is_err_and(|said| said.contains(
+                "the state directory's write turn was not free within this hook's wait; nothing was written"
+            )),
+            "a state was written while another hook held the directory's write turn: {said:?}"
+        );
+        assert_eq!(load(&file), Ok(None), "the state was written");
+        drop(held);
+        session
+            .keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        assert_eq!(load(&file), Ok(Some(session.state.clone())));
+    }
+
+    /// Review of P5e, B2: only the state file removed while a hook holds the session's lock (the
+    /// lock file stays, and is still its own): nothing there is no other hook's write (hooks do
+    /// not remove a state), so the hook writes its state, as 0.11.1 did; it said "another hook
+    /// kept this session's state", which was false, and the session lost its memory. (Control:
+    /// a different state there is still not written over.)
+    #[test]
+    fn a_state_removed_while_its_lock_is_held_is_written_again() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-p5e-removed-state");
+        let dir = scratch.join("hooks");
+        let file = state_file(&dir, "s");
+        let turn = lock::lock_in(
+            &Ok(dir.clone()),
+            "s",
+            Duration::ZERO,
+            |_| {},
+            lock::exclusive,
+        );
+        let mut first = fresh_session(&dir, 4);
+        first
+            .keep(&turn.writable().unwrap(), WRITE_TURN_WAIT)
+            .unwrap();
+        let mut again = fresh_session(&dir, 5);
+        again.kept = load(&file).unwrap();
+        let mut other = fresh_session(&dir, 6);
+        other.kept = load(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let said = again.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.is_ok() && load(&file) == Ok(Some(again.state.clone())),
+            "a state removed while its lock was held was not written again: {said:?}"
+        );
+        let said = other.keep(&turn.writable().unwrap(), WRITE_TURN_WAIT);
+        assert!(
+            said.as_ref()
+                .is_err_and(|said| said.contains("another hook kept this session's state in")),
+            "(control) a state kept since it was read was written over: {said:?}"
+        );
+    }
+
+    /// Review of P5e, D1: the wait for the write turn is a second, or what is left of the
+    /// hook's time when that is less, but never under [`WRITE_TURN_FLOOR`] (a stop past its time
+    /// still has its turn after another hook's write); and an advice hook still ends within the
+    /// five seconds its client waits (B3).
+    #[test]
+    fn the_write_turn_is_waited_for_within_the_hook_s_time_and_never_under_its_floor() {
+        assert_eq!(
+            write_wait(Deadline::after(Duration::from_secs(30))),
+            WRITE_TURN_WAIT
+        );
+        assert_eq!(
+            write_wait(Deadline::after(Duration::ZERO)),
+            Duration::from_millis(100),
+            "a hook past its time does not wait the floor for its write turn"
+        );
+        // (a wait between the floor and a second, from a fixed time left, not from a clock that
+        // may run on before it is read: review of P5e, E4)
+        assert_eq!(
+            turn_wait(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert!(
+            ADVICE_LIMIT + ADVICE_LOCK_WAIT + WRITE_TURN_FLOOR < Duration::from_secs(5),
+            "an advice hook can outlast the five seconds its client waits"
+        );
+    }
+
     /// Review of P5c round 3, L1 and L2: what is not there each time it is looked for ends the
     /// wait as a lock that cannot be taken, with its cause: the directory removed before its open,
     /// or the lock file taken from its name each time it is locked (that is no other hook's lock:
-    /// it was said as `state.lock_busy`). The wait ends on time (at most 100 ms past it; the
-    /// seam fails the test past a second, so a wait that never ends is a red assertion and not a
-    /// hang) and, where a directory is missing, pauses between looks (at most one look every
-    /// 25 ms or so).
+    /// it was said as `state.lock_busy`). The wait ends (the seam fails the test 30 s past it, so
+    /// a wait that never ends is a red assertion and not a hang: a guard, not a margin, review of
+    /// P5e, D3) and pauses between looks (at most one look every 25 ms or so), the look again after
+    /// the name check too (P5e, L3: it looked thousands of times in the wait). The bound on
+    /// looks is an upper bound: a slow machine only looks fewer times.
     #[test]
     fn what_is_gone_each_time_ends_the_wait_with_its_cause() {
         use lock::Phase;
@@ -18017,10 +21217,11 @@ mod tests {
         ] {
             let clock = Deadline::after(Duration::from_secs(60));
             let looks = std::cell::Cell::new(0_u32);
-            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, |at| {
+            let seam = |at: Phase| {
                 let spent = Duration::from_secs(60).saturating_sub(clock.left());
+                // (a guard against a wait that never ends, not a margin: review of P5e, D3)
                 assert!(
-                    spent <= wait + Duration::from_secs(1),
+                    spent <= wait + Duration::from_secs(30),
                     "{phase:?}: the looks did not end with the wait ({spent:?})"
                 );
                 if at == phase {
@@ -18030,7 +21231,8 @@ mod tests {
                         _ => std::fs::remove_file(&lock_file).unwrap(),
                     }
                 }
-            });
+            };
+            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, seam, lock::exclusive);
             let spent = Duration::from_secs(60).saturating_sub(clock.left());
             assert!(
                 matches!(&turn, Turn::Unlockable(why) if why.contains(cause)),
@@ -18038,15 +21240,115 @@ mod tests {
                 turn_words(&turn)
             );
             assert!(
-                spent <= wait + Duration::from_millis(100),
+                spent <= wait + Duration::from_secs(30),
                 "{phase:?}: the wait was {wait:?} and it took {spent:?}"
             );
-            // (the look again after the name check does not pause: a busy loop as in 0.11.0,
-            // left for the follow-up P5e by the orchestrator's ruling of round 4)
             assert!(
-                phase != Phase::Directory || looks.get() <= 30,
+                looks.get() <= 30,
                 "{phase:?}: {} looks in {wait:?}: the looks do not pause",
                 looks.get()
+            );
+        }
+    }
+
+    /// P5e (the project lock): what the doctor's link `policy_accepted` says of each answer of
+    /// `flock` for the project lock, put at its `flock`: another holder, or a lock had, is
+    /// nothing to say; the answers of a file system without locks say so; any other answer says
+    /// the lock cannot be taken, with the errno. Every stop that the policy would pass is then
+    /// UNJUDGED, which the link says first. (The shapes: `agent_hook.rs`.)
+    #[test]
+    fn the_doctor_says_why_no_stop_can_take_the_project_lock() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-doctor-project-lock");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert_eq!(
+            project_lock_trouble(&own, lock::exclusive),
+            None,
+            "(control) nothing there"
+        );
+        std::fs::write(own.join(crate::policy_record::LOCK), "").unwrap();
+        assert_eq!(
+            project_lock_trouble(&own, lock::exclusive),
+            None,
+            "(control) a regular file"
+        );
+        let unjudged = "every stop here that the policy would pass is UNJUDGED: ";
+        for (errno, said) in [
+            (Errno::EWOULDBLOCK, None),
+            (Errno::ENOSYS, Some("this file system has no file locks")),
+            (Errno::ENOLCK, Some("this file system has no file locks")),
+            (
+                Errno::EOPNOTSUPP,
+                Some("this file system has no file locks"),
+            ),
+            (Errno::EIO, Some("cannot be locked (EIO")),
+            (Errno::EBADF, Some("cannot be locked (EBADF")),
+        ] {
+            let trouble = project_lock_trouble(&own, |file| Err((file, errno)));
+            match said {
+                None => assert_eq!(trouble, None, "{errno}"),
+                Some(words) => assert!(
+                    trouble
+                        .as_ref()
+                        .is_some_and(|t| t.starts_with(unjudged) && t.contains(words)),
+                    "{errno}: the doctor did not say a stop cannot take the project lock: {trouble:?}"
+                ),
+            }
+        }
+    }
+
+    /// P5e, L1: what each answer of `flock` for the session's lock file makes of the turn,
+    /// through [`lock::lock_in`] with the answer put at its `flock`. Interrupted once, it is tried
+    /// again and the lock is had; interrupted at the end of the wait, it is a lock that cannot be
+    /// taken. The answers of a file system without locks are [`Turn::NoLocks`]; every other answer
+    /// is a lock that cannot be taken, with the errno in the words (0.11.0 and 0.11.1 took every
+    /// answer as no locks and wrote).
+    #[test]
+    fn each_answer_of_flock_makes_the_turn_it_means() {
+        use nix::errno::Errno;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-lock-errno");
+        let dir = scratch.join("hooks");
+        #[cfg_attr(
+            not(target_vendor = "apple"),
+            expect(unused_mut, reason = "one row more on macOS")
+        )]
+        let mut rows = vec![
+            (Errno::EINTR, true, "Mine"),
+            (Errno::EINTR, false, "Unlockable"),
+            (Errno::ENOLCK, false, "NoLocks"),
+            (Errno::EOPNOTSUPP, false, "NoLocks"),
+            (Errno::ENOSYS, false, "NoLocks"),
+            (Errno::EIO, false, "Unlockable"),
+            (Errno::EBADF, false, "Unlockable"),
+            (Errno::EINVAL, false, "Unlockable"),
+        ];
+        #[cfg(target_vendor = "apple")]
+        rows.push((Errno::ENOTSUP, false, "NoLocks"));
+        for (errno, once, meant) in rows {
+            let calls = std::cell::Cell::new(0_u32);
+            let flock = |file: std::fs::File| {
+                calls.set(calls.get() + 1);
+                if once && calls.get() > 1 {
+                    lock::exclusive(file)
+                } else {
+                    Err((file, errno))
+                }
+            };
+            // (once: a wait to try again in; every time: none, so the first answer is the end)
+            let wait = if once {
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            };
+            let turn = lock::lock_in(&Ok(dir.clone()), "s", wait, |_| {}, flock);
+            let words = turn_words(&turn);
+            assert!(calls.get() >= 1, "(control) {errno}: flock was not reached");
+            assert!(
+                words.starts_with(meant)
+                    && (meant != "Unlockable"
+                        || words.contains(&format!("cannot be locked ({errno})"))),
+                "{errno} (once: {once}): the turn is {words}, not {meant}"
             );
         }
     }
@@ -18074,15 +21376,18 @@ mod tests {
             upgrade: false,
             new_key: None,
             tips: None,
+            refs: None,
             judged: None,
         };
         let at = At::open(&dir, false).unwrap();
-        session().keep(&Writable::for_test(&at, &file)).unwrap();
+        session()
+            .keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT)
+            .unwrap();
         assert!(file.is_file(), "(control) the state was not written");
         std::fs::rename(&dir, scratch.join("hooks-away")).unwrap();
         std::os::unix::fs::symlink(&target, &dir).unwrap();
         let through = At::open(&dir, true).unwrap();
-        let said = session().keep(&Writable::for_test(&through, &file));
+        let said = session().keep(&Writable::for_test(&through, &file), WRITE_TURN_WAIT);
         assert!(
             said.as_ref().is_err_and(|said| said.contains(
                 "is not a directory of its own (a symbolic link or a file stands there)"
@@ -18090,6 +21395,127 @@ mod tests {
             "a state was kept through a link at the state directory: {said:?}"
         );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// Review of P5e, R3-M1: a new key that a keep could not put in place stays pending. Here a
+    /// directory stands at the key's name at the first keep (as one put there after the hook
+    /// looked for a key): that keep says why and writes no state. Taken away, the next keep puts
+    /// this hook's key in place and then the state, so the next hook reads the key the state was
+    /// written under. Left there, the next keep fails too, with the key's cause, and writes no
+    /// state. (Before: the first keep used the key up, and the next wrote the state with no key.)
+    #[test]
+    fn a_new_key_that_could_not_be_kept_is_kept_by_the_next_keep_or_fails_it() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-refused");
+        for row in ["refused once", "refused twice"] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                refs: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            std::fs::create_dir(dir.join(KEY_FILE)).unwrap();
+            let refused = |said: &Result<(), String>| {
+                said.as_ref().is_err_and(|said| {
+                    said.starts_with("its state could not be saved: the hooks' key file ")
+                        && said.ends_with(" is not a regular file")
+                })
+            };
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            assert!(
+                refused(&said) && !file.exists(),
+                "{row}: (control) the first keep was not refused at the key: {said:?}"
+            );
+            if row == "refused once" {
+                std::fs::remove_dir(dir.join(KEY_FILE)).unwrap();
+            }
+            let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+            if row == "refused once" {
+                assert!(
+                    said.is_ok() && std::fs::read(dir.join(KEY_FILE)).ok() == Some(vec![7; 32]),
+                    "{row}: the next keep did not put the pending key in place: {said:?}"
+                );
+                assert_eq!(
+                    hook_key(&dir, || Err(std::io::Error::other("no key drawn"))),
+                    Ok(([7; 32], false)),
+                    "{row}: the next hook does not read the key the state was kept under"
+                );
+                assert!(
+                    load(&file).is_ok_and(|kept| kept == Some(session.state.clone())),
+                    "{row}: the state was not kept"
+                );
+            } else {
+                assert!(
+                    refused(&said) && !file.exists(),
+                    "{row}: a keep that could not put the pending key in place said it kept the state: {said:?}"
+                );
+            }
+        }
+    }
+
+    /// Review of C1, Astra M1: a keep whose pending key is not the key in place (another hook of
+    /// any session put its own there first) writes no state, says so, and leaves that key as it
+    /// is; the key stays pending, so a later keep says so again. With no key there (the control)
+    /// the same keep puts its key in place and writes the state.
+    #[test]
+    fn a_keep_whose_key_lost_to_another_writes_nothing() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-key-lost");
+        for (row, other) in [
+            ("no key there", None),
+            ("another key there", Some([9_u8; 32])),
+        ] {
+            let dir = scratch.join(row.replace(' ', "-"));
+            std::fs::create_dir(&dir).unwrap();
+            if let Some(other) = other {
+                std::fs::write(dir.join(KEY_FILE), other).unwrap();
+            }
+            let file = state_file(&dir, "s");
+            let mut session = Session {
+                dir: dir.clone(),
+                file: file.clone(),
+                state: State {
+                    stops: 1,
+                    ..State::default()
+                },
+                kept: None,
+                upgrade: false,
+                new_key: Some([7; 32]),
+                tips: None,
+                refs: None,
+                judged: None,
+            };
+            let at = At::open(&dir, false).unwrap();
+            for keep in ["first keep", "second keep"] {
+                let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
+                if other.is_none() {
+                    assert!(
+                        said.is_ok() && file.exists(),
+                        "(control) {row}, {keep}: {said:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    said.as_ref().is_err_and(|said| said.starts_with(
+                        "its state could not be saved: another hook put the hooks' key in place in "
+                    ) && said.ends_with(
+                        " first, and this hook's records are keyed with its own; no session state or lists were written"
+                    )) && !file.exists(),
+                    "{row}, {keep}: a keep wrote a state under a key that is not the one in place: {said:?}"
+                );
+                assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), vec![9; 32]);
+            }
+        }
     }
 
     /// A write of a state of session `s` in the directory `dir` (a fresh `stops`, with a new key
@@ -18103,14 +21529,16 @@ mod tests {
                 stops,
                 ..State::default()
             },
-            kept: None,
+            // (a writer writes over the state it read: P5e, V2)
+            kept: load(&file).ok().flatten(),
             upgrade: false,
             new_key,
             tips: None,
+            refs: None,
             judged: None,
         };
         let at = At::open(dir, false).unwrap();
-        let said = session.keep(&Writable::for_test(&at, &file));
+        let said = session.keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT);
         assert!(
             said.is_ok() && load(&file).is_ok_and(|kept| kept == Some(session.state.clone())),
             "{row}: the state was not kept: {said:?}"
@@ -18162,7 +21590,8 @@ mod tests {
         let dir = scratch.join("earlier");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("key"), [7; 32]).unwrap();
-        std::fs::write(state_file(&dir, "s"), b"{}").unwrap();
+        // (a state the hooks read: a writer writes only over the state it read, P5e, V2)
+        std::fs::write(state_file(&dir, "s"), state_text(&State::default())).unwrap();
         keep_a_state("earlier", &dir, 2, None);
         assert_eq!(
             std::fs::read(dir.join(".gitignore")).ok().as_deref(),
@@ -18456,6 +21885,38 @@ mod tests {
         assert_eq!(git_words(&other), other.to_string());
     }
 
+    /// Lane C2 of 0.11.2 (threat table, row 6): a failing Git command is named with its exit
+    /// status, or the signal that stopped it, and a fixed sentence; none of Git's words.
+    #[test]
+    fn a_failing_git_command_is_named_without_gits_words() {
+        let failed = |code| GitAcquireError::CommandFailed {
+            command: "git diff",
+            code,
+            stderr: "hint: x\nfatal: bad numeric config value 'SECRET_7719' for 'diff.renamelimit'"
+                .to_owned(),
+        };
+        assert_eq!(
+            git_words(&failed(Some(128))),
+            format!("`git diff` exited with status 128 ({GIT_WORDS_KEPT})"),
+            "a hook repeated Git's words"
+        );
+        assert_eq!(
+            git_words(&failed(None)),
+            format!("`git diff` was stopped by a signal ({GIT_WORDS_KEPT})")
+        );
+        let owner = GitAcquireError::CommandFailed {
+            command: "git rev-parse",
+            code: Some(128),
+            stderr: "fatal: detected dubious ownership in repository at '/SECRET_PATH'".to_owned(),
+        };
+        let said = git_words(&owner);
+        assert!(
+            said.contains("Git refuses a repository of dubious ownership")
+                && !said.contains("SECRET"),
+            "{said}"
+        );
+    }
+
     /// Independent review of the hooks, HR-L-1: the scratch directory of a process that is
     /// gone is removed by the next hook of the repository; one of a process that lives, a
     /// file, a link and any other name are left alone.
@@ -18484,7 +21945,7 @@ mod tests {
             std::fs::create_dir(own.join(other)).unwrap();
         }
 
-        let made = Scratch::new(&own).unwrap();
+        let made = Scratch::new_in(&own).unwrap();
         // a new directory of its own under `own`, named `tmp-…` (the rest of the name is the
         // build's: a process id before 0.11.0, drawn at random since, F3.a)
         let mine = made.0.clone();
@@ -18520,10 +21981,10 @@ mod tests {
         let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-lock");
         let own = scratch.join("own");
         std::fs::create_dir(&own).unwrap();
-        let held = Scratch::new(&own).unwrap();
+        let held = Scratch::new_in(&own).unwrap();
         let left = own.join(format!("{SCRATCH_PREFIX}0123456789abcdef"));
         std::fs::create_dir_all(left.join("work")).unwrap();
-        let other = Scratch::new(&own).unwrap();
+        let other = Scratch::new_in(&own).unwrap();
         assert!(
             held.0.is_dir(),
             "a scratch directory whose lock is held was removed"
@@ -18545,6 +22006,334 @@ mod tests {
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
     }
 
+    /// Lane C2.4 of 0.11.2: a scratch directory is made with mode 0700 (the user's alone), now
+    /// that the scratch directories of every repository's hooks share one directory; a killed
+    /// hook's leftovers are so too.
+    #[test]
+    fn a_scratch_directory_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-mode");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        let made = Scratch::new_in(&own).unwrap();
+        assert_eq!(
+            std::fs::metadata(&made.0).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "a scratch directory is not the user's alone"
+        );
+    }
+
+    /// Lane C2.4 of 0.11.2, ruling 2 row 1: an existing scratch directory owned by another account
+    /// (here: an owner other than the uid asked about) is refused with the words, and the check
+    /// writes and removes nothing in it (its listing and another account's stale entry stay); the
+    /// user's own is accepted. The order (this check before anything is written) is held by
+    /// [`another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written`].
+    #[test]
+    fn an_existing_scratch_directory_of_another_account_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-other-owner");
+        let base = scratch.join("scratch");
+        std::fs::create_dir_all(base.join("tmp-r0123456789abcdef/work")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let me = std::fs::metadata(&base).unwrap().uid();
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&base)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        let refused = existing_scratch_alone(&base, me.wrapping_add(1));
+        assert_eq!(
+            listing(),
+            before,
+            "the other account's scratch directory was written into"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("is not the user's alone")),
+            "a scratch directory another account owns was taken: {refused:?}"
+        );
+        assert_eq!(existing_scratch_alone(&base, me), Ok(()), "(control)");
+    }
+
+    /// Lane C2.4 of 0.11.2, ruling 2 (the order, on any platform): the real [`scratch_base_at`]
+    /// with an effective user that is not the owner of the existing scratch directory (the test's
+    /// own directory then looks like another account's) refuses with the words before anything
+    /// is written into it: no `.gitignore`, the stale entry kept. The control, the owner as the
+    /// effective user, is accepted and gets its `.gitignore` (so the refused run reached the
+    /// directory the write would be made in).
+    #[test]
+    fn another_accounts_scratch_directory_is_refused_before_its_gitignore_is_written() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-other-owner-order");
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let place = Place {
+            top: repo.clone(),
+            own: repo.join(".git/deep-diff-forge"),
+            common: repo.join(".git"),
+            git_dir: repo.join(".git"),
+            id: "1".to_owned(),
+        };
+        let named = scratch.join("state/deep-diff-forge/scratch");
+        std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
+        std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = std::fs::metadata(&named).unwrap().uid();
+        let refused = scratch_base_at(&place, None, &named, owner.wrapping_add(1), || {});
+        assert!(
+            !named.join(".gitignore").exists(),
+            "the scratch directory's .gitignore was written before its owner was asked"
+        );
+        assert!(
+            named.join("tmp-r0123456789abcdef/work").is_dir(),
+            "the other account's stale entry was removed"
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("is not the user's alone")),
+            "a scratch directory another account owns was taken: {refused:?}"
+        );
+        let taken = scratch_base_at(&place, None, &named, owner, || {});
+        assert!(taken.is_ok(), "(control) {taken:?}");
+        assert!(
+            named.join(".gitignore").exists(),
+            "(control) the owner's scratch directory got no .gitignore"
+        );
+    }
+
+    /// A repository's place and a scratch directory `named` (`state/deep-diff-forge/scratch` in
+    /// `scratch`) made with mode 0700 under a parent of mode 0700, holding a stale entry, and the
+    /// effective user that owns them.
+    fn scratch_fixture(scratch: &deep_diff_forge_testkit::Scratch) -> (Place, PathBuf, u32) {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let place = Place {
+            top: repo.clone(),
+            own: repo.join(".git/deep-diff-forge"),
+            common: repo.join(".git"),
+            git_dir: repo.join(".git"),
+            id: "1".to_owned(),
+        };
+        let named = scratch.join("state/deep-diff-forge/scratch");
+        std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
+        for dir in [&named, &named.parent().unwrap().to_path_buf()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let owner = std::fs::metadata(&named).unwrap().uid();
+        (place, named, owner)
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Lane HOOKS-ENV (register KI-366): the scratch directory is opened once and checked from
+    /// that handle, and the `.gitignore`, the clearing of stale entries and the making of this
+    /// process's directory are done through it. Here the directory is moved away and another put
+    /// at its name between the check and the first write (the seam of [`scratch_base_at`]): the
+    /// one now at the name gets nothing (no `.gitignore`, its stale entry kept, no directory of
+    /// this process), the checked one gets what was done through the handle and loses again what
+    /// this process made in it, and the hook refuses. Before, the writes went by the name, into
+    /// the directory put there.
+    #[test]
+    fn a_scratch_directory_replaced_after_its_check_gets_nothing_and_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-replaced");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        let moved = named.with_file_name("scratch-moved");
+        let made = Scratch::made(&place, None, &named, owner, || {
+            std::fs::rename(&named, &moved).unwrap();
+            std::fs::create_dir_all(named.join("tmp-r0123456789abcdef/work")).unwrap();
+            std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o700)).unwrap();
+        });
+        assert_eq!(
+            names_in(&named),
+            ["tmp-r0123456789abcdef"],
+            "the directory put at the scratch directory's name was written into or cleared"
+        );
+        assert!(named.join("tmp-r0123456789abcdef/work").is_dir());
+        assert_eq!(
+            names_in(&moved),
+            [".gitignore"],
+            "the checked scratch directory did not get what was done through its handle, or kept what this process made"
+        );
+        assert!(
+            made.as_ref()
+                .is_err_and(|words| words.contains("was replaced while it was being made ready")),
+            "a scratch directory replaced after its check was used: {:?}",
+            made.as_ref().map(|made| made.0.clone())
+        );
+        // (control) with nothing replaced: made, in the directory at the name, and removed again
+        let (place, named, owner) = scratch_fixture(&deep_diff_forge_testkit::Scratch::new(
+            "hook-scratch-replaced-control",
+        ));
+        let made = Scratch::made(&place, None, &named, owner, || {}).unwrap();
+        assert_eq!(made.0.parent(), Some(named.as_path()));
+        assert!(made.0.is_dir());
+        let mine = made.0.clone();
+        drop(made);
+        assert!(!mine.exists());
+        assert_eq!(names_in(&named), [".gitignore"]);
+    }
+
+    /// Lane HOOKS-ENV (register KI-366): the scratch directory's parent `deep-diff-forge/` is
+    /// opened (no link followed) and checked from its handle before anything is written: one its
+    /// group or others can write (mode 0770, 0707), one another account owns (here: an owner
+    /// other than the uid asked about), and a link there are refused with words that name it,
+    /// and nothing is written into the scratch directory (no `.gitignore`, the stale entry kept).
+    /// Before, the parent was not checked and a link there was followed.
+    #[test]
+    fn a_state_directory_another_account_could_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (case, mode, other_owner) in [
+            ("group-writable", 0o770, false),
+            ("others-writable", 0o707, false),
+            ("another-owner", 0o700, true),
+        ] {
+            let scratch =
+                deep_diff_forge_testkit::Scratch::new(&format!("hook-scratch-parent-{case}"));
+            let (place, named, owner) = scratch_fixture(&scratch);
+            let parent = named.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+            let euid = if other_owner {
+                owner.wrapping_add(1)
+            } else {
+                owner
+            };
+            let refused = Scratch::made(&place, None, &named, euid, || {});
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|words| words.contains("the hooks' state directory")
+                        && words.contains("is not the user's alone")),
+                "{case}: a hooks' state directory another account could write was taken: {:?}",
+                refused.as_ref().map(|made| made.0.clone())
+            );
+            assert_eq!(
+                names_in(&named),
+                ["tmp-r0123456789abcdef"],
+                "{case}: the scratch directory was written into before its parent was refused"
+            );
+        }
+        // a link at the parent's name
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-parent-link");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        let parent = named.parent().unwrap().to_path_buf();
+        let real = scratch.join("elsewhere");
+        std::fs::rename(&parent, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &parent).unwrap();
+        let refused = Scratch::made(&place, None, &named, owner, || {});
+        assert!(
+            refused.as_ref().is_err_and(|words| words
+                .contains("could not be opened as a directory of its own")),
+            "a link at the hooks' state directory was followed: {:?}",
+            refused.as_ref().map(|made| made.0.clone())
+        );
+        assert_eq!(names_in(&real.join("scratch")), ["tmp-r0123456789abcdef"]);
+    }
+
+    /// Ruling 1 of lane HOOKS-ENV (the Claude reviewer's finding 1): the parent is opened and
+    /// checked before the scratch directory is made, and the scratch directory is made through
+    /// the parent's handle: with a link at `deep-diff-forge/` to an empty directory outside, the
+    /// hook refuses with the words, and nothing is made at the link's target. Before, an empty
+    /// `scratch/` was made there by its name before the refusal.
+    #[test]
+    fn a_link_at_the_state_directory_gets_nothing_made_through_it() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-parent-link-empty");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        let parent = named.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&parent).unwrap();
+        let target = scratch.join("outside");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &parent).unwrap();
+        let refused = Scratch::made(&place, None, &named, owner, || {});
+        assert!(
+            refused.as_ref().is_err_and(|words| words
+                .contains("could not be opened as a directory of its own")),
+            "a link at the hooks' state directory was followed: {:?}",
+            refused.as_ref().map(|made| made.0.clone())
+        );
+        assert_eq!(
+            names_in(&target),
+            Vec::<String>::new(),
+            "something was made through the link at the hooks' state directory before the refusal"
+        );
+    }
+
+    /// Ruling 1 of lane HOOKS-ENV (the Claude reviewer's finding 7): a stale scratch entry of a
+    /// killed hook is removed whatever its depth (here 70 levels; a bound of 64 left it for
+    /// good), through handles, no link followed: a link deep inside it to a file outside is
+    /// removed as a link and the file stays.
+    #[test]
+    fn a_stale_scratch_entry_of_any_depth_is_removed_and_no_link_in_it_is_followed() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-deep-stale");
+        let own = scratch.join("own");
+        std::fs::create_dir(&own).unwrap();
+        let outside = scratch.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "kept\n").unwrap();
+        let stale = own.join(format!("{SCRATCH_PREFIX}00000000000000aa"));
+        let mut deep = stale.clone();
+        for _ in 0..70 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f"), "f\n").unwrap();
+        std::os::unix::fs::symlink(&outside, deep.join("link")).unwrap();
+        let made = Scratch::new_in(&own).unwrap();
+        assert!(
+            !stale.exists(),
+            "a stale scratch entry 70 levels deep was not removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("kept"))
+                .ok()
+                .as_deref(),
+            Some("kept\n"),
+            "a link inside a stale scratch entry was followed"
+        );
+        drop(made);
+    }
+
+    /// Lane HOOKS-ENV (register KI-366): a scratch directory's `.gitignore` that cannot be made is
+    /// said (the hook refuses with words that name it), not silent; and the one made names the
+    /// scratch directory, not the sessions' state.
+    #[test]
+    fn a_scratch_gitignore_is_said_when_it_cannot_be_made_and_names_the_scratch() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-scratch-gitignore");
+        let (place, named, owner) = scratch_fixture(&scratch);
+        IGNORE_WRITE_FAILS.set(true);
+        let refused = Scratch::made(&place, None, &named, owner, || {});
+        IGNORE_WRITE_FAILS.set(false);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|words| words.contains("could not be given its .gitignore")),
+            "a scratch .gitignore that could not be made was silent: {:?}",
+            refused.as_ref().map(|made| made.0.clone())
+        );
+        assert!(!named.join(".gitignore").exists());
+        let made = Scratch::made(&place, None, &named, owner, || {}).unwrap();
+        let text = std::fs::read_to_string(named.join(".gitignore")).unwrap();
+        assert!(
+            text.contains("the hooks' scratch directory") && !text.contains("sessions"),
+            "{text}"
+        );
+        drop(made);
+    }
+
     /// Mutation run on the 0.9.0 code (S3.34.b), `trees_from`: a state's member `trees` with
     /// [`BLOCKED_CAP`] trees is read, and one with more is not (`>=` and `==` for `>` moved
     /// the bound by one).
@@ -18562,6 +22351,81 @@ mod tests {
             Some(BLOCKED_CAP)
         );
         assert_eq!(trees_from(&trees(BLOCKED_CAP + 1)), None);
+    }
+
+    /// Lane C2.4 of 0.11.2 (KI-018, ruling 0): the judge is started without every name of Git
+    /// 2.56.1's `local_repo_env[]` (`environment.c` lines 84 to 101, written out here so that a
+    /// later Git's addition is a visible diff), without every name it inherits that begins with
+    /// `GIT_CONFIG_KEY_` or `GIT_CONFIG_VALUE_` (numbered, not numbered, or not UTF-8: ruling 1,
+    /// A-M3), without `GIT_TEMPLATE_DIR` and the product's `ENV_REMOVED`; and with everything else
+    /// (a proxy, a key, `PATH`, `HOME`, `TMPDIR`, `GIT_CONFIG_GLOBAL`, a name such as
+    /// `GIT_CONFIG_KEYS` that only shares letters with the prefixes).
+    #[test]
+    fn the_judge_is_started_without_what_git_clears_for_another_repository() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let not_utf8 = OsString::from_vec(b"GIT_CONFIG_KEY_\xff".to_vec());
+        let inherited = [
+            OsString::from("GIT_CONFIG_KEY_0"),
+            OsString::from("GIT_CONFIG_VALUE_0"),
+            OsString::from("GIT_CONFIG_KEY_17"),
+            OsString::from("GIT_CONFIG_VALUE_17"),
+            OsString::from("GIT_CONFIG_KEY_LABEL"),
+            OsString::from("GIT_CONFIG_VALUE_LABEL"),
+            not_utf8.clone(),
+            OsString::from("GIT_CONFIG_GLOBAL"),
+            OsString::from("GIT_CONFIG_SYSTEM"),
+            OsString::from("GIT_CONFIG_KEYS"),
+            OsString::from("HTTPS_PROXY"),
+            OsString::from("PATH"),
+            OsString::from("HOME"),
+            OsString::from("TMPDIR"),
+        ];
+        let removed = judge_env_removed(inherited.into_iter());
+        let has = |name: &str| removed.iter().any(|n| n == name);
+        for name in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_GRAFT_FILE",
+            "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_17",
+            "GIT_CONFIG_VALUE_17",
+            "GIT_CONFIG_KEY_LABEL",
+            "GIT_CONFIG_VALUE_LABEL",
+            "GIT_TEMPLATE_DIR",
+        ] {
+            assert!(has(name), "the judge inherits {name}");
+        }
+        assert!(
+            removed.contains(&not_utf8),
+            "the judge inherits a name beginning with GIT_CONFIG_KEY_ that is not UTF-8"
+        );
+        for name in deep_diff_forge_core::git::ENV_REMOVED {
+            assert!(has(name), "the judge inherits {name}");
+        }
+        for name in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_KEYS",
+            "HTTPS_PROXY",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+        ] {
+            assert!(!has(name), "the judge is started without {name}");
+        }
     }
 
     /// Release 0.11.1, R1 and R7 (T-11): the answer of a unit judged under two policies. The
@@ -18589,10 +22453,12 @@ mod tests {
         let fail = |id: &str| Judged::Fail {
             rules: vec![rule(id, false, id)],
             said: vec![format!("note of {id}")],
+            unread: hook::NotRead::default(),
         };
         let hold = |id: &str| Judged::Hold {
             rules: vec![rule(id, true, id)],
             said: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let none = |reason: &str, class| Judged::Unjudged {
             reason: reason.to_owned(),
@@ -18659,7 +22525,10 @@ mod tests {
             ),
             (late.clone(), fail("no-secrets"), late_at_base.clone()),
         ] {
-            let Judged::Fail { rules, said: told } = united(first, second, &words) else {
+            let Judged::Fail {
+                rules, said: told, ..
+            } = united(first, second, &words)
+            else {
                 panic!("not a fail")
             };
             assert_eq!(rules, vec![rule("no-secrets", false, "no-secrets")]);
@@ -18679,6 +22548,7 @@ mod tests {
                     "note of no-secrets".to_owned(),
                     "judged under two policies: the one first recorded (commit aaaaaaa) and the one at HEAD (commit ccccccc); the stricter stands".to_owned()
                 ],
+                unread: hook::NotRead::default(),
             }
         );
         for (first, second) in [
@@ -18735,21 +22605,24 @@ mod tests {
                     "note of no-todo".to_owned(),
                     "note of no-secrets".to_owned()
                 ],
+                unread: hook::NotRead::default()
             }
         );
         let tied = united(hold("ci-is-owned"), hold("no-spawn"), &words);
         assert!(
-            matches!(&tied, Judged::Hold { rules, said } if rules.len() == 2 && said.is_empty())
+            matches!(&tied, Judged::Hold { rules, said, ..  } if rules.len() == 2 && said.is_empty())
         );
         assert_eq!(hook::class_of(&tied, false), ReasonClass::HoldRule);
         // one rule of both keeps the violations of both
         let one = Judged::Fail {
             rules: vec![rule("no-secrets", false, "a.rs")],
             said: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let other = Judged::Fail {
             rules: vec![rule("no-secrets", false, "b.rs")],
             said: Vec::new(),
+            unread: hook::NotRead::default(),
         };
         let Judged::Fail { rules, .. } = united(one, other, &words) else {
             panic!()
@@ -18768,6 +22641,7 @@ mod tests {
         let claims = Judged::Hold {
             rules: Vec::new(),
             said: vec!["note claims_unverified: c".to_owned()],
+            unread: hook::NotRead::default(),
         };
         let claims_told = united(claims.clone(), Judged::Pass, &words);
         assert_ne!(claims_told, claims);
@@ -18831,14 +22705,17 @@ mod tests {
             Judged::Fail {
                 rules: vec![rule("a", false)],
                 said: Vec::new(),
+                unread: hook::NotRead::default(),
             },
             Judged::Hold {
                 rules: vec![rule("b", true)],
                 said: Vec::new(),
+                unread: hook::NotRead::default(),
             },
             Judged::Hold {
                 rules: Vec::new(),
                 said: vec!["note claims_unverified: c".to_owned()],
+                unread: hook::NotRead::default(),
             },
             Judged::Refused {
                 class: ReasonClass::HoldVersionGap,
@@ -19059,6 +22936,7 @@ mod tests {
             class,
             seals: None,
             blocked: false,
+            unread: 0,
         };
         let mut records = vec![
             unit(&waits, "unjudged", ReasonClass::TimeNotAsked),
@@ -19081,6 +22959,570 @@ mod tests {
                 ("3".to_owned(), "fail.new"),
                 ("1".to_owned(), "chain.judge_exit"),
             ]
+        );
+    }
+
+    /// Lane HOOKS-2, place 10: when the `HEAD` reflog of the session's own working tree was not
+    /// read, the stop's unit for it is UNJUDGED with the cause in its words; the ledger gets the
+    /// stop's own `unjudged` record for it and no commit any verdict (no PASS, FAIL or HOLD); and
+    /// a stop with nothing else to say says that (never the empty answer).
+    #[test]
+    fn an_unread_own_reflog_is_an_unjudged_unit_and_no_verdict() {
+        let cause = "its `.git` could not be looked at: Permission denied (os error 13)";
+        let unit = unseen_unit(Path::new("/p/repo"), cause);
+        assert!(
+            matches!(
+                &unit.judged,
+                Some(Judged::Unjudged { reason, class: ReasonClass::PlaceGitFailed })
+                    if reason.contains("the HEAD reflog of its working tree \"/p/repo\" was not read")
+                        && reason.contains(cause)
+            ),
+            "{unit:?}"
+        );
+        assert_eq!(unit.holds, Holds::Now);
+        let judging = Judging {
+            units: vec![unit],
+            ..Judging::default()
+        };
+        let records = ledger_units(&judging, &[false]);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].outcome, "unjudged");
+        assert!(
+            matches!(records[0].name, crate::ledger::Name::Stop),
+            "{records:?}"
+        );
+        match hook::decide_stop_trees(&judging.units, &[], "the range") {
+            StopDecision::Allow {
+                message: Some(said),
+            } => {
+                assert!(said.starts_with("deep-diff-forge: UNJUDGED. "), "{said}");
+                assert!(said.contains(cause), "{said}");
+            }
+            other => panic!("not said as UNJUDGED: {other:?}"),
+        }
+    }
+
+    /// Lane HOOKS-2 (Vesper, answer 2): the keyed digest of a session's refs is over each of
+    /// its parts written after its length, so two sets of parts whose plain concatenation is
+    /// the same bytes (here the snapshot and the session's stem, and the repository's identity
+    /// and top) give two digests. (That it is keyed is held end to end: a snapshot rewritten
+    /// with a correct plain digest and count is refused, `agent_hook.rs`.)
+    #[test]
+    fn the_refs_digest_frames_each_part_and_is_keyed() {
+        let project = |id: &str, top: &str| Project {
+            top: top.to_owned(),
+            id: id.to_owned(),
+            base: Base::NoCommit,
+            tips_sha256: String::new(),
+            tips_count: 0,
+            no_baseline: None,
+            by_start: false,
+            refs: Refs::Before,
+        };
+        let (one, two) = (project("12", "/p"), project("1", "2/p"));
+        assert_eq!(
+            format!("{}{}{}{}", "ab", "c", one.id, one.top),
+            format!("{}{}{}{}", "a", "bc", two.id, two.top),
+            "the plain concatenations are the same bytes"
+        );
+        let first = refs_keyed("ab", "c", &one);
+        assert_ne!(first, refs_keyed("a", "bc", &two));
+        assert_ne!(first, refs_keyed("ab", "c", &two));
+        assert_ne!(first, refs_keyed("a", "bc", &one));
+        assert_eq!(
+            first,
+            refs_keyed("ab", "c", &one),
+            "the same parts, the same digest"
+        );
+    }
+
+    /// Lane HOOKS-2, ruling 1, row 13 (the Claude reviewer's L4): the keyed digest of a
+    /// session's refs binds the record's own version, a fixed literal written here, not the
+    /// state's schema: a later build of schema v15 computes the same digest of a v14 record.
+    #[test]
+    fn the_refs_digest_binds_the_records_own_version_not_the_schema() {
+        let project = Project {
+            top: "/p".to_owned(),
+            id: "1".to_owned(),
+            base: Base::NoCommit,
+            tips_sha256: "d".repeat(64),
+            tips_count: 3,
+            no_baseline: None,
+            by_start: true,
+            refs: Refs::Before,
+        };
+        let framed = |version: &str| {
+            let mut framed = Vec::new();
+            for part in ["text", "stem", "1", "/p", version, &"d".repeat(64), "3"] {
+                framed.extend_from_slice(&(part.len() as u64).to_be_bytes());
+                framed.extend_from_slice(part.as_bytes());
+            }
+            hook::keyed_hex("deep-diff-forge.hook-refs-snapshot.v1", &framed)
+        };
+        let digest = refs_keyed("text", "stem", &project);
+        assert_eq!(digest, framed("deep-diff-forge.hook-refs-record.v1"));
+        assert_ne!(digest, framed(STATE_SCHEMA), "the state's schema is bound");
+    }
+
+    /// A repository with one commit, for the members of lane HOOKS-2's ruling 1: its place.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn one_commit_place(scratch: &deep_diff_forge_testkit::Scratch) -> Place {
+        let top = scratch.join("repo");
+        std::fs::create_dir(&top).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ][..],
+        ] {
+            let done = std::process::Command::new("git")
+                .current_dir(&top)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(done.success(), "git {args:?}");
+        }
+        match find(&top, Deadline::after(Duration::from_secs(30))) {
+            Found::Tree(place) => place,
+            _ => panic!("no repository at {}", top.display()),
+        }
+    }
+
+    /// What fails, the failure, and the start of what a session's start records of it.
+    type Failure = (&'static str, fn() -> GitAcquireError, &'static str);
+
+    /// Lane HOOKS-2, ruling 1, row 1 (the Claude reviewer's H1): every way the start's record of
+    /// the refs can fail (a listing past its time, past its budget, a Git that fails, more refs
+    /// than a start records, no time left for it) is recorded as why, and nothing else of the
+    /// record changes: the project, its base and its tips are the ones a start whose snapshot
+    /// works records. Before, only a refusal was recorded; any other failure failed the whole
+    /// start, and every stop of that session was UNJUDGED with its judge never run. The listing
+    /// is given each failure here (no repository makes Git fail only there, or time out only
+    /// there); the more-refs case is also held end to end by `agent_hook.rs`.
+    #[test]
+    fn a_failed_ref_snapshot_costs_the_start_nothing_but_the_standing_line() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-snapshot-fails");
+        let place = one_commit_place(&scratch);
+        let time = || Deadline::after(Duration::from_secs(30));
+        let (whole, whole_tips, whole_refs) = record(&place, "session-x", time()).unwrap();
+        assert!(matches!(whole.refs, Refs::Recorded { .. }), "{whole:?}");
+        assert!(whole_refs.is_some());
+        let failures: [Failure; 4] = [
+            (
+                "past its time",
+                || GitAcquireError::TimedOut {
+                    command: "git for-each-ref",
+                    limit_ms: 3_000,
+                },
+                "the refs there were when this session began could not be listed: ",
+            ),
+            (
+                "past its budget",
+                || GitAcquireError::BudgetExceeded {
+                    limit_bytes: 201_326_592,
+                },
+                "the refs there were when this session began could not be listed: ",
+            ),
+            (
+                "a Git that fails",
+                || GitAcquireError::CommandFailed {
+                    command: "git for-each-ref",
+                    code: Some(128),
+                    stderr: "fatal: something".to_owned(),
+                },
+                "the refs there were when this session began could not be listed: ",
+            ),
+            (
+                "more refs than a start records",
+                || {
+                    GitAcquireError::InvalidSelection {
+                    detail: "the repository has more refs than a session's start records (100000 at most)".to_owned(),
+                }
+                },
+                "the repository has more refs than a session's start records (100000 at most)",
+            ),
+        ];
+        for (case, error, said) in failures {
+            let failing = move |_: &Path, _: &GitAcquireOptions| Err(error());
+            let (project, tips, refs) = record_with(&place, "session-x", time(), &failing)
+                .unwrap_or_else(|why| panic!("{case}: the start failed: {why:?}"));
+            assert_eq!(
+                (
+                    &project.top,
+                    &project.id,
+                    &project.base,
+                    &project.tips_sha256
+                ),
+                (&whole.top, &whole.id, &whole.base, &whole.tips_sha256),
+                "{case}"
+            );
+            assert_eq!(project.tips_count, whole.tips_count, "{case}");
+            assert_eq!(tips, whole_tips, "{case}");
+            assert!(refs.is_none(), "{case}");
+            assert!(
+                matches!(&project.refs, Refs::Unrecorded(why) if why.starts_with(said)),
+                "{case}: {:?}",
+                project.refs
+            );
+        }
+        // no time left for it: recorded as why, the listing not started
+        let never =
+            |_: &Path, _: &GitAcquireOptions| -> Result<Vec<(String, String)>, GitAcquireError> {
+                panic!("the listing was started with no time left for it")
+            };
+        let (project, tips, _) = record_with(
+            &place,
+            "session-x",
+            Deadline::after(SNAPSHOT_RESERVE / 2),
+            &never,
+        )
+        .unwrap();
+        assert_eq!(tips, whole_tips);
+        assert!(
+            matches!(&project.refs, Refs::Unrecorded(why) if why == "no time was left for it at the session's start"),
+            "{:?}",
+            project.refs
+        );
+    }
+
+    /// Lane HOOKS-2, ruling 1, rows 1 and 2: the standing line, made after the stop's decision,
+    /// says when it is not available and why, and says nothing else: with no time left for it
+    /// (its own bound), with a Git that fails (a commit with a verdict that the repository does
+    /// not have), and with no record at the start; with the record and nothing to name, nothing.
+    /// It returns words only: the decision was taken before it ran.
+    #[test]
+    fn the_standing_line_says_when_it_is_not_available_and_why() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-standing-unavailable");
+        let place = one_commit_place(&scratch);
+        let held = || {
+            Ok(std::collections::BTreeMap::from([(
+                "0".repeat(39) + "1",
+                "FAIL",
+            )]))
+        };
+        let start = || Some(StartRefs::Listed(std::collections::BTreeMap::new()));
+        let time = Deadline::after(Duration::from_secs(30));
+        let texts = |notes: Vec<Note>| notes.into_iter().map(|n| n.text).collect::<Vec<_>>();
+        let none = texts(standing_line(
+            &place,
+            start(),
+            &held,
+            &BTreeSet::new(),
+            Deadline::after(Duration::ZERO),
+        ));
+        assert_eq!(
+            none,
+            [
+                "The standing line is not available: the refs could not all be compared in the time left for this stop's standing line."
+            ]
+        );
+        let failed = texts(standing_line(
+            &place,
+            start(),
+            &held,
+            &BTreeSet::new(),
+            time,
+        ));
+        assert!(
+            failed.len() == 1
+                && failed[0].starts_with("The standing line is not available: the refs that lead to a commit could not be listed: "),
+            "{failed:?}"
+        );
+        let unrecorded = texts(standing_line(
+            &place,
+            Some(StartRefs::Unrecorded("why".to_owned())),
+            &held,
+            &BTreeSet::new(),
+            time,
+        ));
+        assert_eq!(unrecorded, ["The standing line is not available: why."]);
+        // the commit asked at this stop: nothing to do, nothing said
+        let asked = BTreeSet::from(["0".repeat(39) + "1"]);
+        assert_eq!(standing_line(&place, start(), &held, &asked, time).len(), 0);
+        assert_eq!(
+            standing_line(&place, None, &held, &BTreeSet::new(), time).len(),
+            0
+        );
+    }
+
+    /// Git in `top` with no user or system configuration, for the members of lane HOOKS-2's
+    /// ruling 1: what it printed, trimmed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn git_in(top: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(top)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Lane HOOKS-2, ruling 1, row 7 (Vesper's M2: the falsifier of place 10 through the real
+    /// path): a stop's commits from [`session_units`], which lists them ([`session_commits`]),
+    /// adds the frontier's ([`with_frontier`], with a baseline, so its own listing runs too) and
+    /// pushes the units, with the working trees looked at by a look that fails (the test-only
+    /// [`LOOK`]; a release binary has none). A commit only the `HEAD` reflog names (made on a
+    /// detached `HEAD`) and one a branch names: with the system's look (the control) both are
+    /// given to the judge and no unit says anything was not seen; with a look at the tree's
+    /// `.git` or at its directory that fails, the branch's commit is still given to the judge, the
+    /// reflog's is not (no verdict of any kind for it), and one UNJUDGED unit says why, in the
+    /// look's words.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scene, three looks, and what each gives the judge and the units"
+    )]
+    fn a_reflog_the_stop_could_not_read_is_an_unjudged_unit_through_the_real_path() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-unseen-real-path");
+        let place = one_commit_place(&scratch);
+        let top = place.top.clone();
+        let base = git_in(&top, &["rev-parse", "HEAD"]);
+        git_in(&top, &["checkout", "--quiet", "--detach"]);
+        git_in(
+            &top,
+            &[
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "only the reflog",
+            ],
+        );
+        let reflog_only = git_in(&top, &["rev-parse", "HEAD"]);
+        git_in(&top, &["checkout", "--quiet", "main"]);
+        let tree = format!("{base}^{{tree}}");
+        let branch = git_in(
+            &top,
+            &["commit-tree", "-p", &base, "-m", "a branch's", &tree],
+        );
+        git_in(&top, &["update-ref", "refs/heads/other", &branch]);
+        let work = Work {
+            place: place.clone(),
+            project: Project {
+                top: top.to_string_lossy().into_owned(),
+                id: place.id.clone(),
+                base: Base::Commit(base.clone()),
+                tips_sha256: String::new(),
+                tips_count: 1,
+                no_baseline: None,
+                by_start: true,
+                refs: Refs::Before,
+            },
+            fresh: false,
+        };
+        let hooks_scratch = Scratch::made(
+            &place,
+            None,
+            &scratch.join("hooks-scratch"),
+            nix::unistd::geteuid().as_raw(),
+            || {},
+        )
+        .unwrap();
+        let frontier = crate::ledger::Frontier {
+            baseline: Some(crate::ledger::Baseline {
+                tips: vec![base.clone()],
+                head: Some(base.clone()),
+            }),
+            ..crate::ledger::Frontier::default()
+        };
+        let none = std::collections::BTreeMap::new();
+        let deadline = Deadline::after(Duration::from_secs(30));
+        let stopping = Stopping {
+            work: &work,
+            cwd: "",
+            base: &base,
+            first: None,
+            second: None,
+            names: STOP_NAMES,
+            scratch: &hooks_scratch,
+            args: &[],
+            deadline,
+            look: deadline,
+            more: false,
+            number: 1,
+            recorded: &none,
+            active: false,
+            frontier: &frontier,
+        };
+        let looks: [(&str, Option<Look>, Option<&str>); 3] = [
+            ("the system's look (the control)", None, None),
+            (
+                "a look at its `.git` that fails",
+                Some(|path: &Path| {
+                    if path.ends_with(".git") {
+                        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                    } else {
+                        std::fs::metadata(path).map(|found| found.is_dir())
+                    }
+                }),
+                Some("its `.git` could not be looked at: permission denied"),
+            ),
+            (
+                "a look at its directory that fails",
+                Some(|_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))),
+                Some("its directory could not be looked at: permission denied"),
+            ),
+        ];
+        for (case, look, cause) in looks {
+            LOOK.with(|set| set.set(look));
+            let mut out = Judging::default();
+            let mut given: Vec<String> = Vec::new();
+            session_units(
+                &stopping,
+                &Tips::Listed(vec![base.clone()]),
+                &mut out,
+                &mut |listed, _| {
+                    given.extend(listed.iter().map(|(id, _)| id.clone()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            LOOK.with(|set| set.set(None));
+            assert!(
+                given.contains(&branch),
+                "{case}: the branch's commit was not given to the judge: {given:?}"
+            );
+            let unseen: Vec<&TreeJudged> = out
+                .units
+                .iter()
+                .filter(|unit| unit.what == "The commits of this session")
+                .collect();
+            match cause {
+                None => {
+                    assert!(given.contains(&reflog_only), "{case}: {given:?}");
+                    assert_eq!(unseen.len(), 0, "{case}: {:?}", out.units);
+                }
+                Some(cause) => {
+                    assert!(
+                        !given.contains(&reflog_only),
+                        "{case}: the commit only the reflog names was given to the judge"
+                    );
+                    assert_eq!(
+                        unseen.len(),
+                        1,
+                        "{case}: no unit says the reflog was not read: {:?}",
+                        out.units
+                    );
+                    let Some(Judged::Unjudged { reason, class }) = &unseen[0].judged else {
+                        panic!("{case}: the unit is not UNJUDGED: {:?}", unseen[0]);
+                    };
+                    assert_eq!(*class, ReasonClass::PlaceGitFailed, "{case}");
+                    assert!(
+                        reason.starts_with("not every commit of this session could be found: the HEAD reflog of its working tree ")
+                            && reason.contains(&format!("was not read ({cause}"))
+                            && reason.ends_with("so a commit only that reflog names is not judged"),
+                        "{case}: {reason}"
+                    );
+                    assert_eq!(unseen[0].holds, Holds::Now, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Lane HOOKS-2, ruling 1, row 8 (the Claude reviewer's L3): `agent check --session` lists the
+    /// session's commits ([`check_session_list`]) and the frontier's ([`frontier_left_at`]) as a
+    /// stop does, and keeps why the working tree's `HEAD` reflog was not read; `agent check` says
+    /// it among the ways a stop can differ ([`unseen_difference`], so `--require-pass` does not
+    /// exit 0), where both listings dropped it before. With the system's look (the control):
+    /// the commit only the reflog names is listed and no cause is kept; with a look at the
+    /// tree's `.git` that fails (the test-only [`LOOK`]): it is not listed, the branch's commit
+    /// is, and both listings keep the look's words.
+    #[test]
+    fn agent_check_keeps_why_a_reflog_was_not_read() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-check-unseen");
+        let place = one_commit_place(&scratch);
+        let top = place.top.clone();
+        let base = git_in(&top, &["rev-parse", "HEAD"]);
+        git_in(&top, &["checkout", "--quiet", "--detach"]);
+        git_in(
+            &top,
+            &[
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "only the reflog",
+            ],
+        );
+        let reflog_only = git_in(&top, &["rev-parse", "HEAD"]);
+        git_in(&top, &["checkout", "--quiet", "main"]);
+        let tree = format!("{base}^{{tree}}");
+        let branch = git_in(
+            &top,
+            &["commit-tree", "-p", &base, "-m", "a branch's", &tree],
+        );
+        git_in(&top, &["update-ref", "refs/heads/other", &branch]);
+        let hooks_scratch = Scratch::made(
+            &place,
+            None,
+            &scratch.join("hooks-scratch"),
+            nix::unistd::geteuid().as_raw(),
+            || {},
+        )
+        .unwrap();
+        let frontier = crate::ledger::Frontier {
+            baseline: Some(crate::ledger::Baseline {
+                tips: vec![base.clone()],
+                head: Some(base.clone()),
+            }),
+            ..crate::ledger::Frontier::default()
+        };
+        let deadline = Deadline::after(Duration::from_secs(30));
+        let failing: Look = |path: &Path| {
+            if path.ends_with(".git") {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                std::fs::metadata(path).map(|found| found.is_dir())
+            }
+        };
+        let cause = "its `.git` could not be looked at: permission denied";
+        for look in [None, Some(failing)] {
+            LOOK.with(|set| set.set(look));
+            let (listed, unseen) = check_session_list(
+                &place,
+                deadline,
+                &hooks_scratch,
+                std::slice::from_ref(&base),
+            )
+            .unwrap();
+            let (left, frontier_unseen) =
+                frontier_left_at(&place, &frontier, &[], &hooks_scratch, deadline);
+            LOOK.with(|set| set.set(None));
+            let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+            assert!(ids.contains(&branch.as_str()), "{ids:?}");
+            if look.is_none() {
+                assert!(ids.contains(&reflog_only.as_str()), "{ids:?}");
+                assert_eq!((unseen, frontier_unseen, left), (None, None, 2));
+            } else {
+                assert!(!ids.contains(&reflog_only.as_str()), "{ids:?}");
+                assert_eq!(unseen.as_deref(), Some(cause));
+                assert_eq!(frontier_unseen.as_deref(), Some(cause));
+                assert_eq!(left, 1);
+            }
+        }
+        assert_eq!(
+            unseen_difference(cause),
+            "the HEAD reflog of this working tree was not read (its `.git` could not be looked at: permission denied): a commit only that reflog names is judged by neither this check nor a stop, and a stop says so as an UNJUDGED unit of its own, which this check does not"
         );
     }
 }

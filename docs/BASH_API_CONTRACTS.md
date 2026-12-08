@@ -26,7 +26,11 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   lines. On an error or input refusal, `stdout` stays empty; verdict refusals
   print their JSON/text document first and then exit `7`.
 - No command prompts, except `review` (the interactive TUI cockpit, which exits
-  `6` without a terminal; use `review --probe` headless).
+  `6` without a terminal; use `review --probe` headless) and, from 0.11.1,
+  `agent policy-accept`, which asks for the new digest to be typed at a terminal.
+  If a new acceptance is needed and the command reaches the confirmation prompt,
+  without a terminal it refuses with exit `2` unless `--yes-from-pipe` lets it
+  read the digest from stdin.
 - Exit codes and exit-7 reason classes come from one registry in the binary:
   `deep-diff-forge schema exit-codes`.
 - `--json` prints one JSON document; `--jsonl` prints one JSON event per line.
@@ -87,7 +91,7 @@ deep-diff-forge explain signal unsafe_added --audience agent --json
 Every engine exit `7` leaves through `refusal.rs` and prints one `stderr` line
 per active refusal in registry order: `refused: <text> (<tag>)`. The text
 carries counts, flags, labels and class names only, never untrusted patch text.
-The same 11 classes are exposed by `schema exit-codes` (`refusals[]`),
+The same 12 classes are exposed by `schema exit-codes` (`refusals[]`),
 `explain 7 [--json]`, and the MCP tools `explain_exit_code` (code `7`) and
 `exit_code_registry`.
 
@@ -101,6 +105,7 @@ The same 11 classes are exposed by `schema exit-codes` (`refusals[]`),
 | `chain_not_ready` | `agent doctor` | `agent doctor` | `document` | `check_environment` | 0.9.0 |
 | `fail_on_label` | `--fail-on` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 |
 | `fail_on_truncated` | `--fail-on evidence_truncated` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.0 |
+| `fail_on_unread` | `--fail-on unread` | `--rank` and `--diagnostics` of `--stdin-patch`, `--git-*`, `<old> <new>` | `document` | `review_evidence` | 0.11.2 |
 | `require_pass_no_unit` | `--require-pass no_unit` | `agent check` | `document` | `review_evidence` | 0.11.0 |
 | `require_pass_not_pass` | `--require-pass not_pass` | `agent check` | `document` | `review_evidence` | 0.11.0 |
 | `branch_unverified` | `verify-branch` | `agent verify-branch` | `document` | `review_evidence` | 0.11.0 |
@@ -165,11 +170,15 @@ The `--require-files` and `--require-hunks` guards apply equally to `--git-*`,
 - Evaluates each ranked file's `signals[]` (never truncated evidence rows) and
   its `evidence_truncated` bit (always checked, regardless of `LIST`).
 - Prints the full ranking or diagnostics document to `stdout`, then exits `7`
-  with `fail_on_label` and/or `fail_on_truncated` on `stderr`, followed by up to
-  32 indented (`"  "`) escaped file lines (plus `  and N more files`).
+  with `fail_on_label`, `fail_on_truncated` and/or `fail_on_unread` on `stderr`,
+  each followed by up to 32 indented (`"  "`) escaped file lines (plus
+  `  and N more files`); `fail_on_unread` (a class or a security or integrity label
+  in `LIST`, and a file whose content was not read: a binary, a submodule pointer,
+  a rename or copy at 100 %) ends with a line of remedies; `--accept-unread KINDS`
+  turns the named kinds into a `note:`.
 
 ```bash
-deep-diff-forge --git-range main..HEAD --diagnostics --json --fail-on security,integrity
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity
 deep-diff-forge --git-staged --rank --json --require-files --require-hunks --fail-on security,check_suppressed
 ```
 
@@ -179,7 +188,7 @@ deep-diff-forge --git-staged --rank --json --require-files --require-hunks --fai
 - **`eval`**: `deep-diff-forge eval [--corpus DIR] [--json]` — scores ranking, code evidence and findings against `fixtures/eval` (73 cases and 155 declared items: 130 `known_miss` + 25 `known_false_positive`); prints `deep-diff-forge.eval.v0` and exits `7` (`eval_failed`) if any case fails.
 - **`bench`**: `deep-diff-forge bench [--quick] [--workload NAME]... [--json]` — times hot paths (5 repetitions with `--quick`, 15 default) and prints `deep-diff-forge.bench.v0`.
 - **`agent doctor`**: `deep-diff-forge agent doctor [--gate [--judge PATH] [--policy NAME] [--ranker-dir DIR]] [--json]` — checks in-process MCP/CLI/daemon parity (including `diagnostics_parity`) and, with `--gate`, hook/judge chain readiness; exits `7` (`chain_not_ready`) if a gate check fails (exit `101` if surfaces disagree).
-- **`agent check`**: `deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` — judges working tree, staged and commit units with the stop hook's judge/policy; `--require-pass` exits `7` (`require_pass_no_unit` or `require_pass_not_pass`).
+- **`agent check`**: `deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]` — judges working tree, staged and commit units with the registered stop hook's judge and the policy at the session's base (a stop also judges under the project's accepted policy and judges units this check may not: `stop.whole_answer` and `stop.differences` say so); `--require-pass` exits `7` (`require_pass_no_unit`, or `require_pass_not_pass` when a unit did not pass or, from 0.11.2, when every unit passed but the check found a difference it tracks between itself and a stop of the session, as without `--session`). Its exit `0` means that at least one unit was judged, every unit passed, and the check found none of the differences it tracks between itself and a stop of that session. It is not a promise of what the next stop decides: a stop's time, a judge whose verdict changes, a change between the check and the stop, the directory the stop runs in, and causes the check does not track remain (among them whether a stop can create a project lock that is not there, a listing of commits or of linked working trees that fails and is read as none, a Stop hook other than the first in the form `agent setup --hooks` prints (a second one, or one in settings the check does not read), and the directory the stop runs in (the Git directory, a nested repository)).
 - **`agent verify-branch`**: `deep-diff-forge agent verify-branch BASE..HEAD [--json]` — verifies every commit in `BASE..HEAD` against `.git/deep-diff-forge/ledger.jsonl`; exits `7` (`branch_unverified`) if any commit lacks a pass or clearance record (from 0.11.1, where the project has an accepted policy, a `pass` counts only when it is sealed to a digest that was the accepted policy, or has no seals (the record of a commit that changes nothing)).
 
 ## Machine Envelope (shipped)
@@ -340,7 +349,7 @@ Other shipped schemas: `deep-diff-forge.review-outline.v0` (`--outline`),
 `deep-diff-forge.agent-{setup,doctor,check,verify-branch}.v0`,
 `deep-diff-forge.signals.v0` (`schema signals`),
 `deep-diff-forge.signal-explain.v0` (`explain signal <label> --json`),
-`deep-diff-forge.hook-state.v13` (hook session state), `ddf.result.v1`
+`deep-diff-forge.hook-state.v14` (hook session state), `ddf.result.v1`
 (`envelope`), `ddf.exit-codes.v1` (`schema exit-codes`).
 
 ### Planner decision & progress event (planned, not implemented)
@@ -362,9 +371,10 @@ command correctness.
 # Machine-readable review of the working tree, untracked files included
 deep-diff-forge --git-working-tree --include-untracked --json
 
-# Risk-ranked review and diagnostics gate on a commit range
-deep-diff-forge --git-range main..HEAD --rank --json --require-files --require-hunks
-deep-diff-forge --git-range main..HEAD --diagnostics --json --fail-on security,integrity
+# Risk-ranked review and diagnostics gate on a commit range, from the merge base
+# (main..HEAD would also show, reversed, what main gained after the branch)
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --rank --json --require-files --require-hunks
+deep-diff-forge --git-range "$(git merge-base main HEAD)..HEAD" --diagnostics --json --fail-on security,integrity
 
 # Budgeted outline and targeted hunk inspection
 deep-diff-forge --git-staged --outline --max-bytes 16384
@@ -387,7 +397,7 @@ git diff | deep-diff-forge --stdin-patch --cluster --parallel 4 --json
 # Agent setup, parity/gate doctor, on-demand check and branch ledger verification
 deep-diff-forge agent setup --client claude --hooks --allow-repo "$PWD"
 deep-diff-forge agent doctor --gate --json
-deep-diff-forge agent check --require-pass --json
+deep-diff-forge agent check --session "$SESSION_ID" --require-pass --json
 deep-diff-forge agent verify-branch main..HEAD --json
 
 # Evaluation corpus and benchmarks
