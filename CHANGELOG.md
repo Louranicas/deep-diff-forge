@@ -344,20 +344,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   every listed item compared: line 2 of the evaluation corpus's own `evidence/python-nfkc-eval`
   (`result = ｅval(expr)`), a true item, which the evaluation corpus now expects (154 declared
   exceptions: 126 missed evidence items, three missed ranking pairs and 25 evidence false
-  positives). On 2,400 generated lines, 977 of them with a keyword spelled another way as a name
-  in a statement before the call, each beside what Python 3.15.2 and node v24.22.1 read, no call
-  either reaches was missed. Other measured false matches include: a letter past ASCII, or an escape
-  of one, beside a spelled token (`éｅval(y)`, `\u{e9}\u0065val(y)`), a `$` after a spelled
-  `XMLHttpRequest` or `child_process` (`new \u0058MLHttpRequest$()`), a combining mark before a
-  spelled token, and a fold to `_` at the start of a name (`＿_import__(`), which Python refuses
-  there (`r = \u0301subproceｓｓ.run(x)` and `m = ＿_import__(n)`: this lane's build reports each,
-  CPython 3.15.2 refuses each: "invalid character"). With no keyword rule, the second reading also
-  reports a call on a line the interpreter refuses because a keyword is spelled another way outside
-  the token: measured on this lane's build with CPython 3.15.2 (`compile`) and node v24.22.1
-  (`vm.Script`), `ａsync def ｔest_x(): pass` (removed: `test_removed`), `ｎot ｅval(y)`, `r = ｅval(y)
-  ｉf c ｅlse d`, `ｒeturn ｅval(y)`, `ａwait ｅval(y)`, `ｒaise ｅval(y)`, `r = \u0065val(y) \u0069f c;`
-  and `\u0072eturn \u0065val(y);` (`dynamic_eval`) are reported by it and by no release. (KI-394,
-  stated: a false item on text that is not a program.)
+  positives). On 2,400 generated lines, 823 of them with a keyword spelled another way as a name in
+  a statement before the call (and 154 with a longer name that holds one, `ｃlass_ = 1`), each beside
+  what Python 3.15.2 and node v24.22.1 read, no call either reaches was missed. Other measured false
+  matches include: a letter past ASCII, or an escape of one, beside a spelled token (`éｅval(y)`,
+  `\u{e9}\u0065val(y)`), a `$` after a spelled `XMLHttpRequest` or `child_process` (`new
+  \u0058MLHttpRequest$()`), a combining mark before a spelled token, and a fold to `_` at the start
+  of a name (`＿_import__(`), which Python refuses there. Two measured Python inputs illustrate these
+  limits. In the first, insert one U+0301 COMBINING ACUTE ACCENT immediately before the identifier
+  in `r = subproceｓｓ.run(x)`; the ranker reports `process_spawn`. In the second, `m = ＿_import__(n)`
+  begins the identifier with U+FF3F FULLWIDTH LOW LINE; the ranker reports `dynamic_eval`. CPython
+  3.15.2 rejects both inputs at that character. With the whole-line keyword rule removed, the second
+  reading can match source text that the interpreter rejects. The following fixtures contain a
+  differently spelled keyword outside the matched token. The removed Python definition produces
+  `test_removed`; the added expressions produce `dynamic_eval`. Measured on this lane's build,
+  CPython 3.15.2 (`compile`) or node v24.22.1 (`vm.Script`) rejects each, and no release reports
+  any: `ａsync def ｔest_x(): pass` (removed), `ｎot ｅval(y)`, `r = ｅval(y) ｉf c ｅlse d`, `ｒeturn
+  ｅval(y)`, `ａwait ｅval(y)`, `ｒaise ｅval(y)`, `r = \u0065val(y) \u0069f c;` and `\u0072eturn
+  \u0065val(y);`. (KI-394, stated: a false item on text that is not a program.)
 - **Reports less than 0.11.2:** nothing (the corpus figures above). A new item can still change
   which later items of a full list of 32 are shown, as any new item can. The file's signals and
   score use the full evidence before truncation. Each distinct evidence signal contributes its

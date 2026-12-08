@@ -1330,8 +1330,7 @@ mod tests {
     }
 
     /// Whether a marked token's literal parts stand as written: a name part may be another
-    /// spelling, a keyword or `True` may not. (The marks are made by hand here: a line that
-    /// spells a keyword gets no second reading at all, below.)
+    /// spelling, a keyword or `True` may not. (The marks are made by hand here.)
     #[test]
     fn literal_parts_stand_as_written() {
         // `raise NotImplementedError` with the marks of one spelled byte at `at`
