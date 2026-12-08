@@ -192,7 +192,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   reported: the compiler refuses the mark there, and a generator that takes it away leaves real
   unsafe code). A non-ASCII character outside `XID_Continue` remains a boundary for this name check.
   The existing ASCII boundary rules are unchanged. A token that begins with punctuation (`#[allow(`)
-  keeps the ASCII boundary; other languages are unchanged (register KI-379).
+  keeps the ASCII boundary; Python, JavaScript, TypeScript and Go keep the ASCII boundary
+  (register KI-379, a stated limit: lane UNI-2 below).
 - **Reports less than 0.11.2.** Where a character of `XID_Continue` past ASCII stands straight before
   a token of a Rust rule that begins with a name character (in a name a character able to start one
   began), or straight after one that ends with one, that occurrence no longer supplies the match;
@@ -218,9 +219,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `x.unwrap::<(r#unsafe, A, …)>()` with thirty `A` keeps its `panic_path_added`. `r#unsafeé` is the
   name `unsafeé` (only its `r#` is blanked), so `assert_eq!(r#unsafeé, unsafeé)` emits
   `trivial_assert`. At a recognized raw prefix, the unsafe rule suppresses the name in `r#unsafe`
-  when the following character is absent or does not continue a Rust name. A file-leading UTF-8 BOM
-  immediately before the prefix is a known exception: `r#unsafe!();` there still raises
-  `unsafe_added` (register KI-383).
+  when the following character is absent or does not continue a Rust name. A byte-order mark that
+  begins the line is handled by lane UNI-2 below (KI-383).
 - **Stated, open (KI-368, narrowed):** the secret rows read the line as written, strings and
   comments included, and keep their ASCII boundary, since a credential written straight after a
   letter past ASCII in a string or a comment is plausibly real and a hunk can begin inside a string.
@@ -228,6 +228,49 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   recognized by 0.8.3 receive its list priority. In the measured case, 33 false matches of a legacy
   form displace a later real unsafe location from the 32-item list. With the tested later form, that
   location remains listed. Both signals still contribute to the score.
+- `tool.scorer_sha256` changes. Consumers that pin the scorer should verify and explicitly admit the
+  new digest before accepting its output. To compare evidence across the upgrade, re-rank identical
+  patch bytes with both scorers and record both digests. Check `signals`, score and
+  `evidence_truncated` alongside the listed locations: a location can enter or leave a full list
+  when another item changes.
+
+### Changed (lane UNI-2: a byte-order mark before a raw prefix; the identifier boundary of Python, JavaScript and Go stated)
+
+- **A byte-order mark (U+FEFF) that begins a line is no part of a Rust name** (register KI-383): a
+  raw prefix right after it is recognized as at the line's start, so `<U+FEFF>r#unsafe!();` is the
+  raw name `unsafe` (OD-E). A U+FEFF later in a line is read as before. rustc skips a BOM at the
+  beginning of the source file; treating one at the beginning of later lines is this lexical
+  policy, not compiler equivalence. A shell or YAML comment after a file-leading mark is unchanged
+  (register KI-393).
+- **Reports less than 0.11.2.** `unsafe_added` for `r#unsafe` right after a U+FEFF that begins the
+  line: `<U+FEFF>r#unsafe!();` and `<U+FEFF>r#unsafe::f();` on an added line of a created or
+  modified Rust file when the mark is the first character of that line; every release from 0.8.3
+  to 0.11.2 reported them (measured on 0.8.3, 0.8.4, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2
+  candidate). The equality requires the BOM to be the complete prefix before `r#`; a BOM after
+  whitespace or other text, two BOMs, and a mid-line BOM do not activate this clause. A real unsafe
+  block on the same line is still reported. Removing a false location can leave the file score
+  unchanged; if the signal disappears entirely, its contribution drops out at the weight applicable
+  to that path.
+- **Reports more than 0.11.2:** nothing. This lane adds no detection rule. Removing earlier matches
+  can expose a previously unlisted location in the 32-item evidence list.
+- **Stated, open (KI-379, a stated limit).** Python, JavaScript, TypeScript and Go retain their
+  ASCII token-boundary checks. A non-ASCII letter beside a token does not by itself rule out a
+  match. The rest of the pattern must still match. For example, the ranker reports
+  `本self.skipTest(…)` and a call to `文eval(…)`. The spelling alone cannot tell whether the receiver
+  or alias performs the flagged operation. In the measured ASCII twin, the preceding `x` in `xself`
+  blocks the `self.skipTest(` match. None of the measured binaries
+  recognized the tested Python and JavaScript eval spellings when the normalization or escape
+  changed the literal token the rule looks for. Another recognizable part of a call can still
+  supply evidence (register KI-394). The floor of these languages is now held against a reading of
+  0.8.3's tokens of their own (a test's reference and the fuzz target `evidence_scan`), with no
+  exception.
+- **Stated, open (KI-368, narrowed): the twin in ASCII.** For the tested token-prefix forms, the
+  start of the line or a preceding byte other than an ASCII letter or digit satisfies the left
+  boundary. The private-key-header rule is separate. So a credential form after an ASCII `_` inside
+  a name (`x_` and a form) is read as one after a letter past ASCII, since 0.8.3. With the tested
+  legacy prefix, 33 such lines displace the later unsafe location for both joins. With the tested
+  later prefix, the unsafe location remains listed. Both signals still contribute to the score.
+  Measured on 0.8.3, 0.8.4, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2 candidate. Unchanged.
 - `tool.scorer_sha256` changes. Consumers that pin the scorer should verify and explicitly admit the
   new digest before accepting its output. To compare evidence across the upgrade, re-rank identical
   patch bytes with both scorers and record both digests. Check `signals`, score and
