@@ -2920,6 +2920,7 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         "hook_timeout's words: agent-hooks.md"
     );
     for (name, said) in [
+        ("READ_HERE", "followed by \""),
         ("NO_COMMAND_STOP_HOOK", "`hooks_registered` says \""),
         ("TIMEOUT_NONE", "`hook_timeout` says \"not checked: "),
     ] {
@@ -2962,7 +2963,7 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
     );
     let read = product_const(&main, "EVAL_DEFAULT_READ");
     assert!(
-        commands.contains(&format!("is not valid, by \"{read}\"")),
+        commands.contains(&format!("a case file missing), by \"{read}\"")),
         "eval's note for a corpus read: commands.md"
     );
     let given = product_const(&main, "EVAL_GIVEN_CORPUS");

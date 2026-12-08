@@ -12571,7 +12571,7 @@ fn companion(
     }
     Err(close.unwrap_or_else(|| {
         format!(
-            "no Claude Code settings file registers a {event} hook of this program: {READ_HERE} ({} prints the block)",
+            "No command-type {event} hook of this program was found in the readable settings checked for this project: {READ_HERE} ({} prints the block)",
             hook::command_named("agent setup --client claude --hooks")
         )
     }))
@@ -12757,8 +12757,9 @@ const TIMEOUT_NOT_READ: &str =
 
 /// Which settings the gate reads, for a link that found no hook: hooks that come from
 /// settings it does not read were "not registered" with no word of where it had looked
-/// (sixth independent review of the hooks, HR6-L-5).
-const READ_HERE: &str = "the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json were read; settings an administrator manages and hooks a plugin brings are not";
+/// (sixth independent review of the hooks, HR6-L-5). It names the locations checked, not files
+/// read: one can be absent or unreadable (lane CLI-2, ruling 2 row 1, Astra's words).
+const READ_HERE: &str = "settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks";
 
 /// The settings file that switches every hook off, if one does: the first of the files Claude
 /// Code reads, in its order of precedence, that sets `disableAllHooks` decides, and it says

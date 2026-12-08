@@ -596,7 +596,14 @@ changes (register KI-362, its six items of 2026-12-06).
   found in the readable settings checked for this project" where it said "no Claude Code settings
   file registers a stop hook", and `hook_timeout` "not checked: no command-type Stop hook was found
   in the settings this check could read" where it said "not checked: no stop hook is registered".
-  The links are not ready in each case and the exit status stays 7.
+  `start_hook_registered` and `advice_hook_registered` likewise say "No command-type SessionStart
+  (PostToolUse) hook of this program was found in the readable settings checked for this project"
+  where they said "no Claude Code settings file registers a … hook of this program" (also for a
+  settings file of mode 000, which they cannot read). The places these details name are now
+  "settings locations checked: the project's .claude/settings.local.json and .claude/settings.json
+  and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and
+  plugin hooks", where they said those files "were read". The links are not ready in each case
+  and the exit status stays 7.
 - **Reports differently than 0.11.2: `agent check --judge X` and `agent setup --hooks --judge X`,
   where X is not a regular file, say so in the same words.** Each unit's reason in `agent check`
   said "forge-warden was not found (install it, or name it with --judge PATH)" to someone who had
@@ -619,8 +626,9 @@ changes (register KI-362, its six items of 2026-12-06).
   selected path.** Outside a clone it said only "error: eval: MANIFEST.json: No such file or
   directory (os error 2)". Without `--corpus`, the error is now followed by "note: the default
   corpus is fixtures/eval under the current directory: run eval from a clone's root or give
-  --corpus DIR" where the corpus could not be read, and by "note: the corpus read is fixtures/eval
-  under the current directory" where it was read and is not valid; with `--corpus`, by "note:
+  --corpus DIR" where the manifest could not be read, and by "note: the corpus read is
+  fixtures/eval under the current directory" where the manifest was read (a corpus that is not
+  valid, or a case file missing); with `--corpus`, by "note:
   corpus path supplied with --corpus: DIR". The error line and the exit status stay; a scored
   failure (exit 7) prints no note.
 - **Reports differently than 0.11.2: `deploy status` says where its gates run.** It said "(not run

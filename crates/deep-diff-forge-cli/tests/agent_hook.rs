@@ -5087,7 +5087,7 @@ fn doctor_gate_checks_that_the_other_two_hooks_are_registered() {
     );
     assert!(
         detail(&doc, "start_hook_registered")
-            .contains("no Claude Code settings file registers a SessionStart hook of this program")
+            .contains("No command-type SessionStart hook of this program was found in the readable settings checked for this project")
             && detail(&doc, "start_hook_registered")
                 .contains("measured from its first tool call or stop, not from its start"),
         "{doc:#}"
@@ -22018,7 +22018,7 @@ fn the_settings_checks_say_they_found_no_command_type_stop_hook() {
         }
         assert!(
             detail(&doc, "hooks_registered").starts_with(
-                "No command-type Stop hook was found in the readable settings checked for this project: the project's .claude/settings.local.json"
+                "No command-type Stop hook was found in the readable settings checked for this project: settings locations checked: the project's .claude/settings.local.json"
             ),
             "{case}: hooks_registered"
         );
@@ -22026,6 +22026,88 @@ fn the_settings_checks_say_they_found_no_command_type_stop_hook() {
             detail(&doc, "hook_timeout"),
             "not checked: no command-type Stop hook was found in the settings this check could read",
             "{case}: hook_timeout"
+        );
+    }
+}
+
+/// Lane CLI-2, ruling 2 row 1 (Astra's M1, the Claude reviewer's C2): a settings file the check
+/// cannot read (mode 000) or cannot parse (a trailing comma) registers all three hooks of this
+/// program; the start and advice links said "no Claude Code settings file registers" the hook,
+/// and every link's detail said the files "were read". Each now says no command-type hook was
+/// found in the readable settings, and names the locations checked. The `ok` flags and exit 7
+/// are the base's; with the file readable again (mode 0600) the three links are ready.
+#[test]
+fn the_hook_links_say_what_they_could_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-unreadable-settings");
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    let user = home.join(".claude/settings.json");
+    let block = stop_hook_settings(&script);
+    let judge_arg = ["--judge", script.to_str().unwrap()];
+    let links = [
+        "hooks_registered",
+        "start_hook_registered",
+        "advice_hook_registered",
+    ];
+    let said = |event: &str| {
+        let what = if event == "Stop" {
+            "No command-type Stop hook".to_owned()
+        } else {
+            format!("No command-type {event} hook of this program")
+        };
+        format!(
+            "{what} was found in the readable settings checked for this project: settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks ("
+        )
+    };
+    // a trailing comma: the file cannot be parsed
+    let trailing = format!("{},", &block[..block.len() - 1]) + "}";
+    std::fs::write(&user, &block).unwrap();
+    let mut cases = vec![("a trailing comma", trailing)];
+    // mode 000: the file cannot be read (a process that reads it anyway, as root does, has no case)
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read(&user).is_err();
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+    if unreadable {
+        cases.push(("mode 000", String::new()));
+    }
+    // (every case is checked before any is asserted, so that a plant shows each case's words)
+    let mut wrong = Vec::new();
+    let checked: Vec<&str> = cases.iter().map(|(case, _)| *case).collect();
+    for (case, text) in cases {
+        if case == "mode 000" {
+            std::fs::write(&user, &block).unwrap();
+            std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o000)).unwrap();
+        } else {
+            std::fs::write(&user, &text).unwrap();
+        }
+        let (code, doc, _) = doctor_gate(&root, &home, &judge_arg);
+        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(code, 7, "{case}: {doc:#}");
+        let checks = gate_checks(&doc);
+        for name in links {
+            assert!(
+                checks.contains(&(name.to_owned(), false)),
+                "{case}: {name}: {doc:#}"
+            );
+        }
+        for (name, event) in links.iter().zip(["Stop", "SessionStart", "PostToolUse"]) {
+            if !detail(&doc, name).starts_with(&said(event)) {
+                wrong.push(format!("{case}: {name}: {}", detail(&doc, name)));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "cases checked {checked:?}; words: {wrong:#?}"
+    );
+    // the control: the same block, readable
+    std::fs::write(&user, &block).unwrap();
+    let (_, doc, _) = doctor_gate(&root, &home, &judge_arg);
+    let checks = gate_checks(&doc);
+    for name in links {
+        assert!(
+            checks.contains(&(name.to_owned(), true)),
+            "the control: {name}: {doc:#}"
         );
     }
 }

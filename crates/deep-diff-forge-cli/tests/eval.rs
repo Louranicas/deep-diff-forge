@@ -1056,7 +1056,7 @@ fn the_figures_in_the_documents_are_the_measured_ones() {
 /// nor `--corpus`. Its error now has a note after it: with `--corpus`, the path it was given
 /// (also a regular file, which is no directory); without it, where the corpus could not be read,
 /// the default corpus and how to reach it, and where it was read and is not valid (a manifest
-/// `{}`), that it read the default corpus. The error line and the exit status (3, 4) stay. A
+/// `{}`, or a case file missing: ruling 2 row 5), that it read the default corpus. The error line and the exit status (3, 4) stay. A
 /// scored failure (exit 7) prints no note. The control: the corpus of the repository is scored
 /// from its root.
 #[test]
@@ -1068,6 +1068,19 @@ fn an_eval_that_fails_names_its_corpus() {
     let damaged = Scratch::new("eval-damaged-corpus");
     std::fs::create_dir_all(damaged.join("fixtures/eval")).unwrap();
     std::fs::write(damaged.join("fixtures/eval/MANIFEST.json"), "{}").unwrap();
+    // (ruling 2 row 5, the Claude reviewer's C1: a clone's corpus with one case file missing)
+    let incomplete = Scratch::new("eval-incomplete-corpus");
+    for sub in ["", "ranking", "evidence", "findings"] {
+        let to = incomplete.join("fixtures/eval").join(sub);
+        std::fs::create_dir_all(&to).unwrap();
+        for entry in std::fs::read_dir(corpus().join(sub)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    std::fs::remove_file(incomplete.join("fixtures/eval/evidence/bash-dev-tcp.patch")).unwrap();
     let read_error = |os: &str| format!("error: eval: MANIFEST.json: {os}");
     for (cwd, args, code, error, note) in [
         (
@@ -1096,6 +1109,13 @@ fn an_eval_that_fails_names_its_corpus() {
             &["eval"],
             4,
             "error: eval: MANIFEST.json is not deep-diff-forge.eval-manifest.v0".to_owned(),
+            "note: the corpus read is fixtures/eval under the current directory".to_owned(),
+        ),
+        (
+            incomplete.path(),
+            &["eval"],
+            3,
+            "error: eval: evidence/bash-dev-tcp.patch: not a file of the corpus".to_owned(),
             "note: the corpus read is fixtures/eval under the current directory".to_owned(),
         ),
     ] {

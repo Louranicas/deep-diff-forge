@@ -1660,12 +1660,13 @@ fn bench_cmd(opts: &[String]) {
 }
 
 const EVAL_USAGE: &str = "deep-diff-forge eval [--corpus DIR] [--json]";
-/// What an `eval` that could not read its corpus without `--corpus` says after its error: which
-/// corpus it looked for, and how to reach it.
+/// What an `eval` without `--corpus` whose manifest could not be read says after its error:
+/// which corpus it looked for, and how to reach it.
 const EVAL_DEFAULT_CORPUS: &str = "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR";
-/// What an `eval` without `--corpus` whose corpus was read and is not valid says after its error
-/// (lane CLI-2, ruling 1 row 7, the Claude reviewer's words: the clone's-root advice does not fit
-/// a damaged corpus in a clone).
+/// What an `eval` without `--corpus` whose manifest was read says after any other error (a
+/// corpus that is not valid, a case file missing: lane CLI-2, ruling 1 row 7 and ruling 2 row 5,
+/// the Claude reviewer's words: the clone's-root advice does not fit a damaged corpus in a
+/// clone).
 const EVAL_DEFAULT_READ: &str =
     "note: the corpus read is fixtures/eval under the current directory";
 /// What an `eval` with `--corpus` says after its error, before the path it was given (Astra's
@@ -1695,7 +1696,7 @@ fn eval_cmd(opts: &[String]) {
             // (which corpus that was: the error names a file of it only; register KI-362)
             if let Some(dir) = &named {
                 eprintln!("{EVAL_GIVEN_CORPUS} {}", display_safe(dir));
-            } else if matches!(err, eval::EvalError::Read(_)) {
+            } else if err.manifest_unread() {
                 eprintln!("{EVAL_DEFAULT_CORPUS}");
             } else {
                 eprintln!("{EVAL_DEFAULT_READ}");
