@@ -3,12 +3,17 @@
 # whose cause is not measured is marked so. One test a line, by the name its test binary prints
 # and `--exact` matches: a test of this directory by its function name, as it is written after
 # `fn`; a unit test of a library by its path in that library (`module::tests::name`). `#` starts a
-# comment, and blank lines are skipped. `linux: <name>` lists an integration test of this crate,
-# by its unqualified name, that runs on Linux only (its own `cfg_attr(not(target_os = "linux"),
-# ignore …)` ignores it elsewhere; a unit test cannot carry the mark): on Linux it is as every
-# other entry; on another system the step requires it to run 0 times, and a list that marks a test
-# fails the step when `uname -s` fails or says nothing (lane LIST of 0.11.3, rulings 1, 2 and 4). No
-# other prefix is read.
+# comment, and blank lines are skipped. `linux: <name>` lists a test that runs on Linux only, its
+# own `cfg_attr(not(target_os = "linux"), ignore …)` ignoring it elsewhere: an integration test by
+# its name or a unit test by its path. On Linux it is as every other entry; on another system the
+# step requires its test target to list it as ignored and to run it 0 times; a list that marks a
+# test fails the step when `uname -s` fails or says nothing (lane LIST of 0.11.3, rulings 1 and 2).
+# No other prefix is read. Before either pass the step asks the compiled test targets which tests
+# they hold and which they ignore here (lane TESTS-1 of 0.11.3, KI-396): a name that is no test or
+# more than one, a marked test its target ignores on Linux, or one its target does not ignore
+# elsewhere fails the step before anything runs. (The test named below still reads a marked
+# name's attribute in Rust source, and refuses a marked unit test, until that reading is removed
+# from agent_hook.rs: KI-396's last part, after lane HOOKS-2.)
 #
 # Who reads it: the gate's test step, scripts/test_step.sh (the step `test` of ci.yml's job `gate`
 # and of scripts/ci_local.sh, and the step `test on macOS` of the job `macos`). It runs the
