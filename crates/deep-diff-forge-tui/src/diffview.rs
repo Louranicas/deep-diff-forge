@@ -15,7 +15,9 @@
 //! runs to a `··· N unchanged lines ···` marker. Rows are syntax-coloured via
 //! [`crate::paint`] (terminal-safe), tinted by change kind.
 
-use crate::cells::{DrawnChunks, drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_wrap};
+use crate::cells::{
+    DrawnChunks, drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_width_past, drawn_wrap,
+};
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
 use crate::theme::Palette;
@@ -920,7 +922,7 @@ fn inline_row_chunk(
     spans.extend(row_spans(lang, text, escaped, palette, base));
     if bg.is_some() {
         let text_width = inline_text_width(options);
-        let used = drawn_width(text);
+        let used = drawn_width_past(text, text_width);
         if used < text_width {
             spans.push(Span::styled(" ".repeat(text_width - used), base));
         }

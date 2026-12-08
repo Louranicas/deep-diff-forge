@@ -32,7 +32,31 @@ pub(crate) fn grapheme_cells(grapheme: &str) -> usize {
 /// control character and paints nothing).
 #[must_use]
 pub(crate) fn drawn_width(text: &str) -> usize {
+    // ASCII without segmenting it: every grapheme of ASCII text is one byte (the renderer's one
+    // cell), but `\r\n`, which holds control characters (nothing); so a byte is a cell unless it
+    // is a control character. The notes judged on every pair of every frame are ASCII.
+    if text.is_ascii() {
+        return text.bytes().filter(|b| !b.is_ascii_control()).count();
+    }
     text.graphemes(true).map(grapheme_cells).sum()
+}
+
+/// [`drawn_width`], counted only until it passes `limit` (it then returns a number over `limit`):
+/// a pad needs only to know whether the text fills its cells, and an unwrapped row's text is the
+/// whole line.
+#[must_use]
+pub(crate) fn drawn_width_past(text: &str, limit: usize) -> usize {
+    if text.is_ascii() {
+        return drawn_width(text);
+    }
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        used += grapheme_cells(grapheme);
+        if used > limit {
+            break;
+        }
+    }
+    used
 }
 
 /// The longest prefix of already-safe text that the renderer paints in `width` cells, without
@@ -184,6 +208,16 @@ mod tests {
         assert_eq!(drawn_wrap("", 4), [""]);
         assert_eq!(drawn_wrap("界界界", 1), ["?", "?", "?"]);
         assert_eq!(drawn_wrap("ab\tc", 3), ["ab ", "   ", "c"]);
+        // The ASCII count is the segmenting count.
+        for text in ["", "a b", "a\tb", "\r\n", "x\r\ny", "\u{1b}[0m", "\u{7f}z"] {
+            assert_eq!(
+                drawn_width(text),
+                text.graphemes(true).map(grapheme_cells).sum::<usize>(),
+                "{text:?}"
+            );
+        }
+        assert_eq!(drawn_width_past("界界界界", 3), 4);
+        assert_eq!(drawn_width_past("界界", 9), 4);
         for (text, width) in [
             ("", 3),
             ("abcdefg", 3),
