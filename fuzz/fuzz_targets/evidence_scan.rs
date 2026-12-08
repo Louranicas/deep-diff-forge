@@ -50,7 +50,8 @@
 use deep_diff_forge_core::PatchLineKind;
 use deep_diff_forge_daemon::views::{MAX_MAX_BYTES, Page, Selection, hunks, outline};
 use deep_diff_forge_graph::lexical::{
-    Language, RustLexerState, ScanState, code_view, has_token, rust_lexer_view,
+    Language, RustLexerState, ScanState, code_view, continues_rust_name, has_token,
+    rust_lexer_view, starts_rust_name,
 };
 use deep_diff_forge_graph::{
     CarriedShares, Evidence, EvidenceSignal, FileKinds, HunkLabels, MAX_EVIDENCE_PER_FILE,
@@ -331,7 +332,7 @@ fn one_text_in_hunks(pick: u8, text: &str) {
             ("Command::new", EvidenceSignal::ProcessSpawn),
         ] {
             assert!(
-                !has_token(&view, token)
+                !rust_token(&view, token)
                     || evidence
                         .iter()
                         .any(|e| e.signal == signal && e.side == Side::New && e.line == number),
@@ -341,6 +342,45 @@ fn one_text_in_hunks(pick: u8, text: &str) {
             );
         }
     }
+}
+
+/// Whether `token` stands in `view`, a view of a Rust line, as the released `has_token` reads it,
+/// less the floor's third listed exception (KI-368), which is the keyword's alone (lane UNI-3,
+/// KI-400; KI-404, the Claude reviewer of lane UNI-3): an `unsafe` that a Rust identifier
+/// continues past ASCII is part of that identifier: a character past ASCII that goes on a name
+/// stands straight before it, in a run that a character able to start a name began (the walk back
+/// passes characters that only go on a name), or straight after it. The same exception, by name
+/// and nothing wider, as the target `rust_hunk_places` (`of_0_8_3`); the characters are classed by
+/// the graph crate's table. Every other token (`Command::new`, `#[test]`) reads with `has_token`.
+fn rust_token(view: &str, token: &str) -> bool {
+    if token != "unsafe" {
+        return has_token(view, token);
+    }
+    let past_ascii_name =
+        |c: Option<char>| c.is_some_and(|c| !c.is_ascii() && continues_rust_name(c));
+    let continued_before = |at: usize| {
+        if !past_ascii_name(view[..at].chars().next_back()) {
+            return false;
+        }
+        let mut walk = view[..at].chars().rev();
+        loop {
+            match walk.next() {
+                Some(c) if starts_rust_name(c) => return true,
+                Some(c) if continues_rust_name(c) => {}
+                _ => return false,
+            }
+        }
+    };
+    let bytes = view.as_bytes();
+    let name_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    view.match_indices(token).any(|(at, _)| {
+        let end = at + token.len();
+        // The released ASCII boundaries (`has_token` for a token that ends with a name byte).
+        let ascii = (at == 0
+            || !(name_byte(bytes[at - 1]) || bytes[at - 1] == b'.' || bytes[at - 1] == b'$'))
+            && bytes.get(end).is_none_or(|b| !name_byte(*b));
+        ascii && !continued_before(at) && !past_ascii_name(view[end..].chars().next())
+    })
 }
 
 /// A rule token and the signal it is evidence of.
@@ -382,7 +422,7 @@ fn released_reading_is_found(file: &deep_diff_forge_core::ReviewFile) {
             let view = view.replace("r#unsafe", "        ");
             for (token, signal) in rules {
                 assert!(
-                    !has_token(&view, token)
+                    !rust_token(&view, token)
                         || evidence.iter().any(|e| {
                             e.hunk == hunk.id
                                 && e.signal == *signal
