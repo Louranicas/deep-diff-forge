@@ -328,12 +328,13 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
 - **A commit with a recorded verdict that this session's refs lead to** (from 0.11.3,
   register KI-401). Such a commit is not judged again (above), and a stop names it when a ref
   (a local branch, `refs/heads/*`, or a remote-tracking ref, `refs/remotes/*`; no tag, stash,
-  note or other ref, at the start and at a stop alike) this session created or changed leads to
-  it now and that ref's
-  value when the session began did not: "Commit <full id> has a recorded FAIL in this
-  project's ledger, and a ref this session created or moved leads to it now: it is not judged
-  again at a stop, and `agent verify-branch` refuses it until a person clears it." (FAIL STANDS
-  or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its recorded class are said, in
+  note or other ref, at the start and at a stop alike) qualifies. A ref that was absent or
+  pointed elsewhere when this session began now leads to this commit; its starting value did
+  not. Whichever session or working tree moved it, the line says the same: "Commit <full id>
+  has a recorded FAIL in this project's ledger: it is not judged again at a stop, and `agent
+  verify-branch` refuses it until a person clears it. A ref that was absent or pointed
+  elsewhere when this session began now leads to this commit; its starting value did not."
+  (FAIL STANDS or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its recorded class are said, in
   full once in the session and then counted at every stop while it is true. It is words beside
   the decision: it never holds a stop, is no unit of the session, writes nothing to the ledger,
   and names only a commit that `agent verify-branch` refuses today: an uncleared recorded
@@ -341,8 +342,8 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   commit out whatever the order of its records; a later PASS of the same commit does not, as
   the worst outcome stands). A ref that already led to the commit when
   the session began says nothing, even when it is deleted and made again or moved on over it
-  (the state-delta boundary): a session whose `main` already held a failed commit is not told
-  of it. A ref that did not exist at the start is one whose starting value did not lead to the
+  (the state-delta boundary). An unchanged ref produces no advisory. A different ref can still
+  produce one for the same commit. A ref that did not exist at the start is one whose starting value did not lead to the
   commit: a local branch the session creates at an unchanged `main` whose history holds a
   commit with a recorded FAIL names that commit, in full once in the session and then counted
   (`git branch fix` there: measured by the member

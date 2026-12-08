@@ -1239,7 +1239,7 @@ struct Project {
     by_start: bool,
     /// What the session's first hook recorded of the refs there were (state v14; lane
     /// HOOKS-2, register KI-401): the snapshot a stop compares the refs with, to name a commit
-    /// with a recorded FAIL or HOLD that a ref the session created or moved leads to.
+    /// with a recorded FAIL or HOLD that a ref which was absent or pointed elsewhere then leads to.
     refs: Refs,
 }
 
@@ -3370,9 +3370,9 @@ fn record_refs(
     deadline: Deadline,
     snapshot: &RefListing,
 ) -> Option<Vec<String>> {
-    // Every ref and the commit it leads to (state v14; lane HOOKS-2, register KI-401): what a
-    // stop compares the refs with to name a commit with a recorded FAIL or HOLD that a ref this
-    // session created or moved leads to. It is advice: whatever keeps it from being made (more
+    // Every local branch and remote-tracking ref and the commit it leads to (state v14; lane
+    // HOOKS-2, register KI-401): what a stop compares the refs with to name a commit with a
+    // recorded FAIL or HOLD that a ref which was absent or pointed elsewhere then leads to. It is advice: whatever keeps it from being made (more
     // refs than a start records, a listing over its budget, a Git that fails, its own time) is
     // recorded as why and said at every stop as "the standing line is not available", and
     // nothing else of the record changes: the project, the base and the tips are recorded as
@@ -7557,7 +7557,7 @@ fn standing_line(
             named.push(Note {
                 name: "a commit with a recorded verdict".to_owned(),
                 text: format!(
-                    "Commit {id} has a recorded {class} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it."
+                    "Commit {id} has a recorded {class} in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
                 ),
                 standing: 0,
             });
@@ -12300,8 +12300,8 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     };
                     let mut judging = judge_units(&stopping, &tips, &known, &session.state.blocked)
                         .map_err(scratch_failed)?;
-                    // (KI-401: the commits with a recorded FAIL or HOLD that a ref this session
-                    // created or moved leads to, named as words only)
+                    // (KI-401: the commits with a recorded FAIL or HOLD that a ref which was absent
+                    // or pointed elsewhere at the start leads to, named as words only)
                     let asked: BTreeSet<String> = (known.iter())
                         .filter_map(|entry| entry.split(':').next())
                         .chain(judging.commits.iter().map(|(id, _)| id.as_str()))

@@ -5921,7 +5921,7 @@ fn a_commit_is_judged_by_its_own_change_on_an_older_branch_after_a_pull_and_a_re
     // (lane HOOKS-2, register KI-401: `topic`, a ref this session made, leads to the pulled
     // commit, whose FAIL the ledger holds: that is named, and nothing else is said)
     let standing = format!(
-        "deep-diff-forge: Commit {pulled_id} has a recorded FAIL in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it.",
+        "deep-diff-forge: Commit {pulled_id} has a recorded FAIL in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not.",
         pulled_id = git(&root, &["rev-parse", &pulled]).trim()
     );
     assert_eq!(
@@ -22298,7 +22298,7 @@ fn a_commit_made_again_as_the_object_a_stop_failed_is_not_the_later_sessions() {
     let said = allowed(&stop_from(&root, "later", &script)).to_owned();
     assert!(
         said.contains(&format!(
-            "Commit {work} has a recorded FAIL in this project's ledger, and a ref this session created or moved leads to it now"
+            "Commit {work} has a recorded FAIL in this project's ledger:"
         )),
         "committed, pushed, the branch put back: {said}"
     );
@@ -22515,7 +22515,7 @@ fn a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named(
             let before = runs(&log);
             let decision = stop_from(&root, "s2", &script);
             let line = format!(
-                "Commit {work} has a recorded {outcome} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it."
+                "Commit {work} has a recorded {outcome} in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
             );
             let speaks = outcome != "PASS" && !shape.starts_with("history");
             if shape == "history-moved" {
@@ -22748,7 +22748,7 @@ fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
 /// `hook_run.rs`).
 fn standing_words(work: &str, class: &str) -> String {
     format!(
-        "Commit {work} has a recorded {class} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it."
+        "Commit {work} has a recorded {class} in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
     )
 }
 
