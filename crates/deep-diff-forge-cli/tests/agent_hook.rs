@@ -22678,6 +22678,15 @@ fn a_record_of_the_refs_that_cannot_be_used_is_said_and_never_silent() {
                     !said.contains(&work),
                     "{case}: named from a record it cannot use: {said}"
                 );
+                // the remedy whole, apart from the cause a message can cut (ruling 1, row 10)
+                assert!(
+                    said.lines().any(|line| line == "This session cannot compare refs with its start. A new session tracks future ref changes. To check existing commits, run `agent verify-branch BASE..HEAD` for a range containing them."),
+                    "{case}: the remedy is not said whole on a line of its own: {said}"
+                );
+                assert!(
+                    said.contains("so the standing line is not available"),
+                    "{case}: {said}"
+                );
             }
         }
     }
@@ -22928,7 +22937,10 @@ fn a_new_branch_at_a_main_that_holds_a_failed_commit_names_it_once() {
     assert!(first.contains(&standing_words(&work, "FAIL")), "{first}");
     let second = allowed(&stop_from(&root, "s2", &script)).to_owned();
     assert!(!second.contains(&work), "named in full again: {second}");
-    assert!(second.contains("a commit with a recorded verdict"), "not counted: {second}");
+    assert!(
+        second.contains("a commit with a recorded verdict"),
+        "not counted: {second}"
+    );
     assert_eq!(runs(&log), 1);
 }
 

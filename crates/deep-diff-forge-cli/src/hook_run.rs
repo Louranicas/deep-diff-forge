@@ -2625,8 +2625,15 @@ fn tips_file(state_file: &Path) -> PathBuf {
     state_file.with_extension("tips")
 }
 
-/// What a session's list of the refs there were that cannot be used means ([`load_list`]).
-const REFS_SO: &str = "a commit with a recorded FAIL or HOLD that a ref this session created or moved leads to cannot be named at its stops; start a new session to have it named";
+/// What a session's list of the refs there were that cannot be used means ([`load_list`]): the
+/// cause, which a stop's message can cut; the remedy is said apart ([`REFS_REMEDY`]).
+const REFS_SO: &str = "the standing line is not available";
+
+/// What to do about a session's list of the refs there were that cannot be used, said beside
+/// its UNJUDGED unit and never inside its cause, which a message can cut (lane HOOKS-2, ruling 1,
+/// row 10: Astra's words; "start a new session to have it named" was cut on two of the three
+/// damage cases she ran, and a new session does not name what was there when it began).
+const REFS_REMEDY: &str = "This session cannot compare refs with its start. A new session tracks future ref changes. To check existing commits, run `agent verify-branch BASE..HEAD` for a range containing them.";
 
 /// What a session's list of commits that cannot be read means ([`load_list`]).
 const LISTS_SO: &str = "which commits are the session's to judge is not known; start a new session to have its work judged (a new session begins at the commit HEAD names then: what this session committed before is not judged)";
@@ -12303,6 +12310,11 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     let start_refs = session.refs_at_start(&work.project);
                     if let Err(why) = &start_refs {
                         judging.units.push(damaged_refs_unit(why));
+                        judging.beside.push(Note {
+                            name: "what to do about this session's record of its refs".to_owned(),
+                            text: REFS_REMEDY.to_owned(),
+                            standing: 0,
+                        });
                     }
                     attribute(&work.place, &mut judging.units);
                     // Decided by what had blocked before this stop; then this stop is

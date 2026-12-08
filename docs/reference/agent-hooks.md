@@ -1824,9 +1824,11 @@ Stated limits, which the judge on the pull request covers:
     HEAD names then: what this session committed before is not judged)". A `.refs` that is not
     what a v14 state names (missing, cut, changed, a name twice, not bound to this session,
     repository and start under the hooks' key) is an UNJUDGED unit at every stop: "this
-    session's list of the refs there were when it began, …, …, so a commit with a recorded
-    FAIL or HOLD that a ref this session created or moved leads to cannot be named at its
-    stops; start a new session to have it named".
+    session's list of the refs there were when it began, …, …, so the standing line is not
+    available", and beside it, apart from that cause (which a message can cut), the remedy:
+    "This session cannot compare refs with its start. A new session tracks future ref
+    changes. To check existing commits, run `agent verify-branch BASE..HEAD` for a range
+    containing them." (said in full at the first such stop, then counted as every note is).
   - A newer state is never written over. A state of a schema above this build's own (a
     newer build of the hooks wrote it) is refused by its name: "this session's state file
     … is of schema v15, written by a newer deep-diff-forge; this one reads v10 to v14, and
