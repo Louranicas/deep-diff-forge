@@ -5482,17 +5482,18 @@ mod ds_tests {
     /// `uipc_send` checks only the sending socket's state, so a send between the peer's shutdown
     /// and its disconnect is taken; the worker then reads the end of file and ends. Elsewhere
     /// the member requires either a failed write whose error is the
-    /// closed connection's (a broken pipe, a reset, "not connected") or a write taken and the
-    /// worker ended cleanly; any other error fails it on every platform. One line goes to the
+    /// closed connection's (a broken pipe, a reset, "not connected") or a worker that ended
+    /// `Ok` (which `handle_connection` does only after its write was taken and its next read
+    /// found the end of file); any other error fails it on every platform. One line goes to the
     /// test's stderr past libtest's capture on every run, `L8A-MEASURE closed-client write:
-    /// rounds 10; ended as [BrokenPipe os 32 x10]`, so how often each platform takes the write is
-    /// read from every CI job's log.
+    /// rounds 10; ended as [BrokenPipe os 32 x10]` (`Ok xN` for workers that ended `Ok`), so how
+    /// often each platform takes the write is read from every CI job's log.
     #[test]
     fn stated_limit_l8a_a_disconnect_does_not_cancel_work() {
         let ends: Vec<Option<std::io::Error>> =
             (1..=L8A_ROUNDS).map(l8a_disconnect_round).collect();
         let how = |ended: &Option<std::io::Error>| match ended {
-            None => "write taken, then end of file".to_owned(),
+            None => "Ok".to_owned(),
             Some(e) => format!(
                 "{:?} os {}",
                 e.kind(),
