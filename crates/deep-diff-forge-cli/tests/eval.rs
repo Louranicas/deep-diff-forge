@@ -1112,17 +1112,20 @@ fn an_eval_that_fails_names_its_corpus() {
     // a scored failure is no corpus error: no note (a case's patch the parser refuses, as in
     // a_refused_case_is_reported_and_the_batch_continues)
     let copy = Copy::new("cli2-scored-failure");
-    let path = copy.0.join("evidence/bash-dev-tcp.patch");
-    let patch = std::fs::read_to_string(&path)
+    let case_file = copy.0.join("evidence/bash-dev-tcp.patch");
+    let patch = std::fs::read_to_string(&case_file)
         .unwrap()
         .replace("@@ -1,1 +1,3 @@\n set -eu\n", "@@ -5 +5,2 @@\n-set -eu\n");
-    std::fs::write(&path, &patch).unwrap();
+    std::fs::write(&case_file, &patch).unwrap();
     edit_case(&copy, "evidence/bash-dev-tcp", |c| {
         c["sha256"] = deep_diff_forge_core::sha256_hex(patch.as_bytes()).into();
     });
     let (code, _, stderr) = eval(&copy.0);
     assert_eq!(code, 7, "a scored failure: {stderr}");
-    assert!(!stderr.contains("note:"), "a scored failure prints no note: {stderr}");
+    assert!(
+        !stderr.contains("note:"),
+        "a scored failure prints no note: {stderr}"
+    );
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .current_dir(&root)

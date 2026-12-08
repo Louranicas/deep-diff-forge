@@ -22000,7 +22000,8 @@ fn the_settings_checks_say_they_found_no_command_type_stop_hook() {
     let (_scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-no-command-hook");
     std::fs::create_dir(home.join(".claude")).unwrap();
     let user = home.join(".claude/settings.json");
-    let prompt = json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "check the work"}]}]}});
+    let prompt =
+        json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "check the work"}]}]}});
     for (case, text) in [
         ("a prompt-type Stop hook", prompt.to_string()),
         ("an unparseable settings file", "{\"hooks\": ".to_owned()),
@@ -22010,7 +22011,10 @@ fn the_settings_checks_say_they_found_no_command_type_stop_hook() {
         assert_eq!(code, 7, "{case}: {doc:#}");
         let checks = gate_checks(&doc);
         for name in NOT_REGISTERED {
-            assert!(checks.contains(&(name.to_owned(), false)), "{case}: {name}: {doc:#}");
+            assert!(
+                checks.contains(&(name.to_owned(), false)),
+                "{case}: {name}: {doc:#}"
+            );
         }
         assert!(
             detail(&doc, "hooks_registered").starts_with(

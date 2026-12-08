@@ -504,8 +504,7 @@ fn one_existing_path_alone_is_a_comparison_with_one_path_not_an_unknown_command(
         )
     };
     let alone = "error: a direct comparison needs two paths";
-    let order =
-        "error: put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.";
+    let order = "error: put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.";
     for (args, first, word) in [
         (&["old.rs"][..], alone, "old.rs"),
         (&["tree"], alone, "tree"),
