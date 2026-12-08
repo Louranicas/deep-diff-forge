@@ -7557,7 +7557,7 @@ fn standing_line(
             named.push(Note {
                 name: "a commit with a recorded verdict".to_owned(),
                 text: format!(
-                    "Commit {id} has a recorded {class} in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
+                    "Commit {id} has a recorded {class} in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
                 ),
                 standing: 0,
             });

@@ -326,12 +326,14 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   file beside the state, which has no bound a session reaches, so a commit is asked about
   once in a session.
 - **A commit with a recorded verdict that this session's refs lead to** (from 0.11.3,
-  register KI-401). Such a commit is not judged again (above), and a stop names it when a ref
+  register KI-401). This advisory concerns a previously judged commit that the current session
+  does not itself judge. A commit in the current session's own work can still be judged and
+  block, even if another session already recorded a verdict for it. A stop names it when a ref
   (a local branch, `refs/heads/*`, or a remote-tracking ref, `refs/remotes/*`; no tag, stash,
   note or other ref, at the start and at a stop alike) qualifies. A ref that was absent or
   pointed elsewhere when this session began now leads to this commit; its starting value did
   not. Whichever session or working tree moved it, the line says the same: "Commit <full id>
-  has a recorded FAIL in this project's ledger: it is not judged again at a stop, and `agent
+  has a recorded FAIL in this project's ledger: this stop did not judge it again, and `agent
   verify-branch` refuses it until a person clears it. A ref that was absent or pointed
   elsewhere when this session began now leads to this commit; its starting value did not."
   (FAIL STANDS or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its recorded class are said, in

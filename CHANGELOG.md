@@ -9,7 +9,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 ### Changed (lane HOOKS-2: the silent stop, and commits that already have a verdict)
 
 - **A later session's stop names a commit with a recorded FAIL, FAIL STANDS or HOLD that a ref
-  which was absent or pointed elsewhere when the session began now leads to** (register KI-401). Such a commit is not judged again; 0.11.2
+  which was absent or pointed elsewhere when the session began now leads to** (register KI-401), one this stop does not itself judge (the session's own work is judged and can block as before); 0.11.2
   said nothing of it when a later session reset to it, merged it, pushed it or made the same
   object again. The stop now says "Commit <full id> has a recorded FAIL in this project's
   ledger: …" (its id and class only),

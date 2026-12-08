@@ -5921,7 +5921,7 @@ fn a_commit_is_judged_by_its_own_change_on_an_older_branch_after_a_pull_and_a_re
     // (lane HOOKS-2, register KI-401: `topic`, a ref this session made, leads to the pulled
     // commit, whose FAIL the ledger holds: that is named, and nothing else is said)
     let standing = format!(
-        "deep-diff-forge: Commit {pulled_id} has a recorded FAIL in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not.",
+        "deep-diff-forge: Commit {pulled_id} has a recorded FAIL in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not.",
         pulled_id = git(&root, &["rev-parse", &pulled]).trim()
     );
     assert_eq!(
@@ -22515,7 +22515,7 @@ fn a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named(
             let before = runs(&log);
             let decision = stop_from(&root, "s2", &script);
             let line = format!(
-                "Commit {work} has a recorded {outcome} in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
+                "Commit {work} has a recorded {outcome} in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
             );
             let speaks = outcome != "PASS" && !shape.starts_with("history");
             if shape == "history-moved" {
@@ -22748,7 +22748,7 @@ fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
 /// `hook_run.rs`).
 fn standing_words(work: &str, class: &str) -> String {
     format!(
-        "Commit {work} has a recorded {class} in this project's ledger: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
+        "Commit {work} has a recorded {class} in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
     )
 }
 
@@ -22942,6 +22942,35 @@ fn a_new_branch_at_a_main_that_holds_a_failed_commit_names_it_once() {
         "not counted: {second}"
     );
     assert_eq!(runs(&log), 1);
+}
+
+/// Lane HOOKS-2, ruling 1, row 13 (the Claude reviewer's note) and row 11 (Astra's M4): a commit
+/// another session failed that this session judges itself (made after this session began, so
+/// its own work) blocks again as the base blocks it, and the standing line does not name it
+/// beside that block: its own unit says it.
+#[test]
+fn the_standing_line_never_names_a_commit_the_stop_judges() {
+    let scratch = Scratch::new("hook-standing-asked");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    start(&root, "s1");
+    start(&root, "s2");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let _ = stop_from(&root, "s1", &script);
+    git(&root, &["reset", "--quiet", "--hard", &work]);
+    let reason = blocked(&stop_from(&root, "s2", &script)).to_owned();
+    assert!(
+        reason.contains(&format!("Commit {}: FAIL\n", &work[..12])),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("has a recorded FAIL in this project's ledger"),
+        "{reason}"
+    );
+    assert_eq!(runs(&log), 2);
 }
 
 // ---- Lane CLI-2 of 0.11.3 (register KI-362): its members, kept together here ----
