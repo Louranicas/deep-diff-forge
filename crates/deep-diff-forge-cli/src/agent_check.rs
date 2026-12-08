@@ -13,6 +13,17 @@ use deep_diff_forge_core::{display_safe, exit};
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// The text form's base line for a check that stopped before it judged (its `base` is null):
+/// why it stopped is the `UNJUDGED` line, its first. "not reported", not "not named": the user
+/// may have named a base that names no commit (lane CLI-2, ruling 1 row 6).
+const NO_BASE: &str =
+    "base: not reported: the check stopped before it judged (the UNJUDGED line above says why)";
+
+/// The words after `--judge X: ` for a judge named that is no regular file, in `agent check`'s
+/// unit reason and in `agent setup`'s refusal (`agent.rs`, `judged_options`): a directory or a
+/// dangling link is not "no such file" (lane CLI-2, ruling 1 row 1, Astra's words).
+pub(crate) const JUDGE_UNRESOLVED: &str = "could not resolve this path to a regular file";
+
 pub(crate) const CHECK_USAGE: &str = "deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]";
 
 /// Said when the check found a difference it tracks (each one in `stop.differences`).
@@ -153,6 +164,13 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
     };
     doc["project"] = json!(top.to_string_lossy());
     let (bench, no_judge) = installed(&top, args, &mut differs, &mut doc);
+    // (lane CLI-2, the ruling on its QUESTION 4: a judge named with --judge that is no regular
+    // file leaves every unit UNJUDGED, as before, and its reason says so in setup's words, not
+    // "forge-warden was not found (install it, or name it with --judge PATH)"; the stop's words
+    // stay)
+    let named_no_file = crate::flag_value(args, "--judge")
+        .filter(|named| !Path::new(named).is_file())
+        .map(|named| format!("--judge {}: {JUDGE_UNRESOLVED}", display_safe(&named)));
     let same_inputs = differs.is_empty();
     let tips = lists
         .as_ref()
@@ -181,7 +199,18 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         .units
         .iter()
         .map(|(kind, id, judged, other)| {
-            unit_with_advice(kind, id.as_deref(), judged, other.as_ref())
+            let mut unit = unit_with_advice(kind, id.as_deref(), judged, other.as_ref());
+            if let (
+                Some(words),
+                Judged::Unjudged {
+                    class: hook::reason::ReasonClass::ChainJudgeMissing,
+                    ..
+                },
+            ) = (&named_no_file, judged)
+            {
+                unit["reason"] = json!(words);
+            }
+            unit
         })
         .collect();
     // The units a stop of the session answers for that were not judged here.
@@ -542,11 +571,17 @@ fn text(doc: &Value) -> String {
         unit_text(unit, &mut out);
     }
     out.push(format!("project: {}", path(&doc["project"])));
-    out.push(format!(
-        "base: {} ({})",
-        word(&doc["base"]["commit"]),
-        word(&doc["base"]["from"])
-    ));
+    // (a check that stopped before it judged names no base: lane CLI-2, register KI-362; it said
+    // "base: none (none)")
+    if doc["base"].is_null() {
+        out.push(NO_BASE.to_owned());
+    } else {
+        out.push(format!(
+            "base: {} ({})",
+            word(&doc["base"]["commit"]),
+            word(&doc["base"]["from"])
+        ));
+    }
     out.push(format!(
         "judge: {}; policy: {}; ranker directory: {}; Stop hook: {}",
         path(&doc["judge"]["program"]),

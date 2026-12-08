@@ -956,7 +956,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     let judge_arg = ["--judge", script.to_str().unwrap()];
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("- Readiness checks failed: hooks_registered: no Claude Code settings file registers a stop hook"),
+        stdout.contains("- Readiness checks failed: hooks_registered: No command-type Stop hook was found in the readable settings checked for this project; "),
         "{stdout}"
     );
     std::fs::create_dir(home.join(".claude")).unwrap();
@@ -5113,7 +5113,7 @@ fn doctor_gate_checks_that_the_other_two_hooks_are_registered() {
     );
     assert!(
         detail(&doc, "start_hook_registered")
-            .contains("no Claude Code settings file registers a SessionStart hook of this program")
+            .contains("No command-type SessionStart hook of this program was found in the readable settings checked for this project")
             && detail(&doc, "start_hook_registered")
                 .contains("measured from its first tool call or stop, not from its start"),
         "{doc:#}"
@@ -22707,4 +22707,370 @@ fn more_refs_than_a_start_records_are_said_at_every_stop() {
             "{said}"
         );
     }
+}
+
+// ---- Lane CLI-2 of 0.11.3 (register KI-362): its members, kept together here ----
+
+/// [`doctor_gate`] with `env` added to its environment.
+fn doctor_gate_env(root: &Path, home: &Path, extra: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .current_dir(root)
+        .envs(ISOLATE)
+        .env("HOME", home)
+        .envs(env.iter().copied())
+        .args(["agent", "doctor", "--gate", "--json"])
+        .args(extra)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    )
+}
+
+/// Lane CLI-2, item 3: `hook_timeout` said "not checked: no stop hook is registered" where a Stop
+/// hook was registered and `hooks_registered` could not take it as this chain's (no judge was
+/// found to check it against, or it names another judge). It now says that `hooks_registered`
+/// did not take the hook it found; with nothing registered it keeps its words, and where the
+/// repository could not be read it says so, as `hooks_registered` does. Both links stay not
+/// ready and the exit status stays 7: words only. The control: with the judge the hook names,
+/// the timeout is read.
+#[test]
+fn hook_timeout_says_a_stop_hook_was_found_where_one_was() {
+    let (scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-hook-timeout");
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    let user = home.join(".claude/settings.json");
+    std::fs::write(&user, stop_hook_settings(&script)).unwrap();
+    let missing = scratch.join("no-such-judge");
+    let other = scratch.join("another-judge");
+    std::fs::write(&other, "").unwrap();
+    let found = "not checked: hooks_registered did not take the Stop hook it found as this chain's (its detail says why)";
+    for (judge, registered_says) in [
+        (
+            &missing,
+            "a Stop hook cannot be checked: no judge was found to check it against",
+        ),
+        (
+            &other,
+            "a Stop hook does not name, by its own absolute path, the judge checked here (--judge)",
+        ),
+    ] {
+        let (code, doc, _) = doctor_gate(&root, &home, &["--judge", judge.to_str().unwrap()]);
+        assert_eq!(code, 7, "{doc:#}");
+        let checks = gate_checks(&doc);
+        for name in NOT_REGISTERED {
+            assert!(
+                checks.contains(&(name.to_owned(), false)),
+                "{name}: {doc:#}"
+            );
+        }
+        assert!(
+            detail(&doc, "hooks_registered").ends_with(registered_says),
+            "hooks_registered: {doc:#}"
+        );
+        assert_eq!(
+            detail(&doc, "hook_timeout"),
+            found,
+            "a hook was found: {registered_says}"
+        );
+    }
+    // the control: the judge the hook names, so its timeout is read
+    let (_, doc, _) = doctor_gate(&root, &home, &["--judge", script.to_str().unwrap()]);
+    assert_eq!(
+        detail(&doc, "hook_timeout"),
+        "the stop hook sets no timeout: the client's own applies",
+        "the control"
+    );
+    // the repository is not read: neither link looked for a hook
+    let (code, doc) = doctor_gate_env(
+        &root,
+        &home,
+        &["--judge", script.to_str().unwrap()],
+        &[("GIT_CONFIG_COUNT", "1")],
+    );
+    assert_eq!(code, 7, "{doc:#}");
+    for name in NOT_REGISTERED {
+        assert_eq!(
+            detail(&doc, name),
+            "not checked: it needs the repository",
+            "no repository: {name}"
+        );
+    }
+    // nothing registered: the words stay
+    std::fs::remove_file(&user).unwrap();
+    let (code, doc, _) = doctor_gate(&root, &home, &["--judge", script.to_str().unwrap()]);
+    assert_eq!(code, 7, "{doc:#}");
+    assert_eq!(
+        detail(&doc, "hook_timeout"),
+        "not checked: no command-type Stop hook was found in the settings this check could read",
+        "nothing registered"
+    );
+}
+
+/// Lane CLI-2, ruling 1 row 3 (Astra's M3): a Stop hook of type `prompt`, or a settings file that
+/// cannot be parsed, is not seen by the check, which reads command hooks from the settings it can
+/// read; both links said that no stop hook is registered. They now say no command-type Stop hook
+/// was found in the settings they could read. Both links stay not ready and the exit status
+/// stays 7, as on the base.
+#[test]
+fn the_settings_checks_say_they_found_no_command_type_stop_hook() {
+    let (_scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-no-command-hook");
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    let user = home.join(".claude/settings.json");
+    let prompt =
+        json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "check the work"}]}]}});
+    for (case, text) in [
+        ("a prompt-type Stop hook", prompt.to_string()),
+        ("an unparseable settings file", "{\"hooks\": ".to_owned()),
+    ] {
+        std::fs::write(&user, text).unwrap();
+        let (code, doc, _) = doctor_gate(&root, &home, &["--judge", script.to_str().unwrap()]);
+        assert_eq!(code, 7, "{case}: {doc:#}");
+        let checks = gate_checks(&doc);
+        for name in NOT_REGISTERED {
+            assert!(
+                checks.contains(&(name.to_owned(), false)),
+                "{case}: {name}: {doc:#}"
+            );
+        }
+        assert!(
+            detail(&doc, "hooks_registered").starts_with(
+                "No command-type Stop hook was found in the readable settings checked for this project: settings locations checked: the project's .claude/settings.local.json"
+            ),
+            "{case}: hooks_registered"
+        );
+        assert_eq!(
+            detail(&doc, "hook_timeout"),
+            "not checked: no command-type Stop hook was found in the settings this check could read",
+            "{case}: hook_timeout"
+        );
+    }
+}
+
+/// Lane CLI-2, ruling 2 row 1 (Astra's M1, the Claude reviewer's C2): a settings file the check
+/// cannot read (mode 000) or cannot parse (a trailing comma) registers all three hooks of this
+/// program; the start and advice links said "no Claude Code settings file registers" the hook,
+/// and every link's detail said the files "were read". Each now says no command-type hook was
+/// found in the readable settings, and names the locations checked. The `ok` flags and exit 7
+/// are the base's; with the file readable again (mode 0600) the three links are ready.
+#[test]
+fn the_hook_links_say_what_they_could_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-unreadable-settings");
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    let user = home.join(".claude/settings.json");
+    let block = stop_hook_settings(&script);
+    let judge_arg = ["--judge", script.to_str().unwrap()];
+    let links = [
+        "hooks_registered",
+        "start_hook_registered",
+        "advice_hook_registered",
+    ];
+    let said = |event: &str| {
+        let what = if event == "Stop" {
+            "No command-type Stop hook".to_owned()
+        } else {
+            format!("No command-type {event} hook of this program")
+        };
+        format!(
+            "{what} was found in the readable settings checked for this project: settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks ("
+        )
+    };
+    // a trailing comma: the file cannot be parsed
+    let trailing = format!("{},", &block[..block.len() - 1]) + "}";
+    std::fs::write(&user, &block).unwrap();
+    let mut cases = vec![("a trailing comma", trailing)];
+    // mode 000: the file cannot be read (a process that reads it anyway, as root does, has no case)
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read(&user).is_err();
+    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+    if unreadable {
+        cases.push(("mode 000", String::new()));
+    }
+    // (every case is checked before any is asserted, so that a plant shows each case's words)
+    let mut wrong = Vec::new();
+    let checked: Vec<&str> = cases.iter().map(|(case, _)| *case).collect();
+    for (case, text) in cases {
+        if case == "mode 000" {
+            std::fs::write(&user, &block).unwrap();
+            std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o000)).unwrap();
+        } else {
+            std::fs::write(&user, &text).unwrap();
+        }
+        let (code, doc, _) = doctor_gate(&root, &home, &judge_arg);
+        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(code, 7, "{case}: {doc:#}");
+        let checks = gate_checks(&doc);
+        for name in links {
+            assert!(
+                checks.contains(&(name.to_owned(), false)),
+                "{case}: {name}: {doc:#}"
+            );
+        }
+        for (name, event) in links.iter().zip(["Stop", "SessionStart", "PostToolUse"]) {
+            if !detail(&doc, name).starts_with(&said(event)) {
+                wrong.push(format!("{case}: {name}: {}", detail(&doc, name)));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "cases checked {checked:?}; words: {wrong:#?}"
+    );
+    // the control: the same block, readable
+    std::fs::write(&user, &block).unwrap();
+    let (_, doc, _) = doctor_gate(&root, &home, &judge_arg);
+    let checks = gate_checks(&doc);
+    for name in links {
+        assert!(
+            checks.contains(&(name.to_owned(), true)),
+            "the control: {name}: {doc:#}"
+        );
+    }
+}
+
+/// Lane CLI-2, ruling 3 (Astra's CLI2-A-R3-M1): with ruling 2's longer words a session's start
+/// cut each missing-registration link at 400 characters inside the command that prints the hook
+/// block ("agent setup --client claude [cut here]"). The start now ends each such link at "found
+/// in the readable settings checked for this project" and says once after the list where it
+/// looked, what it excludes, and the whole command, in its code span, outside every link's cut.
+/// The three failing fixtures (a settings file of mode 000, a trailing comma, a prompt-type Stop
+/// hook) run from an installation path long enough that the old cut fell inside the command; the
+/// control is the same block readable, where no registration link fails.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "three failing fixtures and the control, each a state of one settings file, in turn"
+)]
+fn the_session_start_names_the_settings_and_the_setup_command_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-start-remedy");
+    // this program under a long installation path (a hard link, else a copy made by a child)
+    let deep = scratch.join(format!(
+        "{}/bin",
+        "an-installation-directory-with-a-long-name/".repeat(4)
+    ));
+    std::fs::create_dir_all(&deep).unwrap();
+    let exe = deep.join("deep-diff-forge");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_deep-diff-forge"), &exe).is_err() {
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+    }
+    let exe = std::fs::canonicalize(&exe).unwrap();
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    let user = home.join(".claude/settings.json");
+    // the block as `agent setup --hooks` prints it for the program at that path
+    let block =
+        stop_hook_settings(&script).replace(this_binary().to_str().unwrap(), exe.to_str().unwrap());
+    let prompt =
+        json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "check the work"}]}]}});
+    let start = || {
+        let mut child = Command::new(&exe)
+            .envs(ISOLATE)
+            .env("HOME", &home)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .args([
+                "agent",
+                "hook",
+                "session-start",
+                "--client",
+                "claude",
+                "--judge",
+            ])
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                input("SessionStart", &root, "cli2-remedy", false)
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stdout).unwrap(),
+        )
+    };
+    let setup = format!("`{} agent setup --client claude --hooks`", exe.display());
+    let line = format!(
+        "- Settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks. {setup} prints the hook block.\n"
+    );
+    let mut checked = Vec::new();
+    let mut wrong = Vec::new();
+    for case in ["mode 000", "a trailing comma", "a prompt-type Stop hook"] {
+        match case {
+            "mode 000" => {
+                std::fs::write(&user, &block).unwrap();
+                std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o000)).unwrap();
+                if std::fs::read(&user).is_ok() {
+                    // (a process that reads it anyway, as root does, has no such case)
+                    std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    continue;
+                }
+            }
+            "a trailing comma" => {
+                std::fs::write(&user, format!("{},}}", &block[..block.len() - 1])).unwrap();
+            }
+            _ => std::fs::write(&user, prompt.to_string()).unwrap(),
+        }
+        let (code, stdout) = start();
+        std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
+        checked.push(case);
+        if code != 0 {
+            wrong.push(format!("{case}: exit {code}"));
+        }
+        if stdout.matches(&line).count() != 1 {
+            wrong.push(format!(
+                "{case}: the settings and the whole setup command once: {stdout}"
+            ));
+        }
+        if stdout
+            .matches("agent setup --client claude --hooks")
+            .count()
+            != 1
+            || stdout.contains("[cut here]")
+        {
+            wrong.push(format!("{case}: one setup command and no cut: {stdout}"));
+        }
+        for name in [
+            "hooks_registered: No command-type Stop hook",
+            "start_hook_registered: No command-type SessionStart hook",
+            "advice_hook_registered: No command-type PostToolUse hook",
+        ] {
+            if !stdout.contains(name) {
+                wrong.push(format!("{case}: {name}: {stdout}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "cases checked {checked:?}; wrong: {wrong:#?}"
+    );
+    // the control: the block readable, no registration link fails, no such line
+    std::fs::write(&user, &block).unwrap();
+    let (code, stdout) = start();
+    assert_eq!(code, 0, "the control");
+    assert!(
+        !stdout.contains("Settings locations checked:")
+            && !stdout.contains("No command-type")
+            && !stdout.contains("_hook_registered:")
+            && !stdout.contains("hooks_registered:"),
+        "the control: {stdout}"
+    );
 }

@@ -107,7 +107,7 @@ compared. File headers therefore name the canonical path without its leading `/`
 (`a/home/me/old.rs`). Two different paths are Git's rename of the old file's canonical path to
 the new one's (status `renamed`, also when the names are equal and the directories differ), and
 the signals that read a path read the new file's canonical path. Put `--` first when a path is also a command name
-(`deep-diff-forge -- doctor notes.txt`).
+(`deep-diff-forge -- doctor notes.txt`). A lone unrecognized word naming a directory entry, including a dangling symbolic link, gets the two-path usage. If the next argument begins with a dash, the usage explains where to put the paths. Recognized command names still run as commands.
 
 | Refusal | Exit |
 | --- | --- |
@@ -115,7 +115,7 @@ the signals that read a path read the new file's canonical path. Put `--` first 
 | The path itself is a symbolic link, a directory, or a FIFO, socket or device (`old file refused: … is a directory, not a regular file`); a linked parent directory is resolved, not refused | 4 |
 | Git cannot open a file it was given, as when it is removed after the checks (`` `git diff --no-index` exited with status 1: error: Could not access … ``) | 3 |
 | Two files whose sizes together exceed the 64 MiB input budget, checked before Git reads them | 4 |
-| Fewer than two paths, an unknown option, or conflicting modes | 2 |
+| Fewer than two paths (`a direct comparison needs two paths`; from 0.11.3 also for an unrecognized first word that names a directory entry with nothing after it, and when the next argument begins with a dash `put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.`, where both were called an unknown command), an unknown option, or conflicting modes | 2 |
 | A first word that is neither a command nor an existing path, without `--` (`unknown command: …`) | 2 |
 
 Directories are out of scope: a tree comparison brings nested repositories, links and special
@@ -204,11 +204,11 @@ deep-diff-forge daemon {path|start [--foreground] [--allow-repo PATH]... [--log-
 ```bash
 deep-diff-forge findings verify --findings FILE [--require-all] [--require-findings] [--require-files] [--require-hunks]  # verified-agent-findings.md
 deep-diff-forge bench [--quick] [--workload NAME]... [--json]   # evaluation.md (deep-diff-forge.bench.v0)
-deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure); the default corpus is fixtures/eval under the current directory: run it from a clone's root or give --corpus DIR (else exit 3, MANIFEST.json not found)
+deep-diff-forge eval [--corpus DIR] [--json]                    # evaluation.md (deep-diff-forge.eval.v0; exit 7 on failure); the default corpus is fixtures/eval under the current directory: run it from a clone's root or give --corpus DIR (else exit 3, MANIFEST.json not found; from 0.11.3 the error is followed by "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR"; where the default corpus's manifest was read (a corpus that is not valid, or a case file missing), by "note: the corpus read is fixtures/eval under the current directory"; with --corpus, by "note: corpus path supplied with --corpus: DIR")
 deep-diff-forge learn status [--json]                 # local receipts, scores, trust verdict
 echo '<receipt>' | deep-diff-forge learn record --stdin
 deep-diff-forge analyze <patch-file> <base-dir> <candidate-dir>   # deep-diff-forge.analysis.v1
-deep-diff-forge deploy status [--json]                # declared maturity and gate stack; the gates it names run from a clone (scripts/ci_local.sh, or just ci)
+deep-diff-forge deploy status [--json]                # declared maturity and gate stack; the gates it names run from a clone (scripts/ci_local.sh, or just ci): from 0.11.3 it says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or just ci)"
 deep-diff-forge deploy release [--json]               # per-target publication posture
 deep-diff-forge deploy doctor [--json] [--socket PATH] # can this machine run the daemon and Git? exit 6 if not
 deep-diff-forge doctor                                # runtime, cache, state and socket paths
