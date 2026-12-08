@@ -1250,8 +1250,13 @@ enum Refs {
     /// recorded verdict, as before.
     Before,
     /// The snapshot is in the refs file beside the state ([`refs_file`]): its SHA-256 and its
-    /// number of lines, as for the tips.
-    Recorded { sha256: String, count: usize },
+    /// number of lines, as for the tips, and the keyed digest that binds it to this session,
+    /// this repository, this schema and this start ([`refs_keyed`]).
+    Recorded {
+        sha256: String,
+        count: usize,
+        keyed: String,
+    },
     /// None was recorded, for a reason that is the repository's (more refs than a start
     /// records): said at every stop.
     Unrecorded(String),
@@ -1763,7 +1768,7 @@ fn state_members(value: &Value) -> Result<State, &'static str> {
     })
 }
 
-/// [`Project::refs`] as a v14 state holds it: `"before"`, `{"sha256", "count"}` or
+/// [`Project::refs`] as a v14 state holds it: `"before"`, `{"sha256", "count", "keyed"}` or
 /// `{"unrecorded": reason}`; `None` for anything else (a damaged state).
 fn refs_from(value: &Value) -> Option<Refs> {
     match value {
@@ -1775,13 +1780,18 @@ fn refs_from(value: &Value) -> Option<Refs> {
                 .filter(|why| !why.is_empty())?;
             Some(Refs::Unrecorded(why.to_owned()))
         }
-        Value::Object(members) if members.len() == 2 => Some(Refs::Recorded {
+        Value::Object(members) if members.len() == 3 => Some(Refs::Recorded {
             sha256: members
                 .get("sha256")?
                 .as_str()
                 .filter(|digest| is_digest(digest))?
                 .to_owned(),
             count: usize::try_from(members.get("count")?.as_u64()?).ok()?,
+            keyed: members
+                .get("keyed")?
+                .as_str()
+                .filter(|digest| is_digest(digest))?
+                .to_owned(),
         }),
         _ => None,
     }
@@ -1791,7 +1801,11 @@ fn refs_from(value: &Value) -> Option<Refs> {
 fn refs_value(refs: &Refs) -> Value {
     match refs {
         Refs::Before => json!("before"),
-        Refs::Recorded { sha256, count } => json!({"sha256": sha256, "count": count}),
+        Refs::Recorded {
+            sha256,
+            count,
+            keyed,
+        } => json!({"sha256": sha256, "count": count, "keyed": keyed}),
         Refs::Unrecorded(why) => json!({"unrecorded": why}),
     }
 }
@@ -2629,6 +2643,45 @@ fn is_ref_line(line: &str) -> bool {
         .is_some_and(|(name, commit)| is_digest(name) && is_commit_id(commit))
 }
 
+/// The tag of [`refs_keyed`]: the digest is of nothing else.
+const REFS_KEYED_TAG: &str = "deep-diff-forge.hook-refs-snapshot.v1";
+
+/// The keyed digest that binds the text of a refs file to the session whose state file has the
+/// stem `session` (the digest of the session's id), to the repository of `project` (its
+/// identity and its top), to the schema [`STATE_SCHEMA`] and to the session's start (the digest
+/// and count of the commits named then, which no later hook changes): HMAC-SHA-256 with the
+/// hooks' key ([`hook::keyed_hex`]) over each of them written after its length in eight bytes,
+/// big-endian, so that no two different sets of them give the same bytes (Vesper, answer 2 of
+/// lane HOOKS-2). It authenticates the snapshot to a hook that has the key; it does not
+/// authenticate the state around it, and a process of the same user that can read the key can
+/// make it.
+fn refs_keyed(text: &str, session: &str, project: &Project) -> String {
+    let count = project.tips_count.to_string();
+    let parts = [
+        text,
+        session,
+        project.id.as_str(),
+        project.top.as_str(),
+        STATE_SCHEMA,
+        project.tips_sha256.as_str(),
+        count.as_str(),
+    ];
+    let mut framed = Vec::new();
+    for part in parts {
+        framed.extend_from_slice(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        framed.extend_from_slice(part.as_bytes());
+    }
+    hook::keyed_hex(REFS_KEYED_TAG, &framed)
+}
+
+/// The stem of a session's state file: the digest of the session's id that names its files.
+fn session_stem(state_file: &Path) -> String {
+    state_file
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// What a stop has of the refs there were when its session began ([`Session::refs_at_start`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartRefs {
@@ -3061,13 +3114,19 @@ impl Session {
 
     /// The refs there were when the session began ([`Project::refs`]): the ones this hook
     /// recorded and could not write yet, else the ones in its refs file, held against the state
-    /// (its digest and count). `Err` says why the record cannot be used: missing, cut, changed or
-    /// malformed.
+    /// (its digest and count) and against the keyed digest that binds them to this session, this
+    /// repository, this schema and this start ([`refs_keyed`]). `Err` says why the record cannot
+    /// be used: missing, cut, changed, malformed, or another session's, another repository's or
+    /// under another key.
     fn refs_at_start(&self, project: &Project) -> Result<StartRefs, String> {
-        let (sha256, count) = match &project.refs {
+        let (sha256, count, keyed) = match &project.refs {
             Refs::Before => return Ok(StartRefs::Before),
             Refs::Unrecorded(why) => return Ok(StartRefs::Unrecorded(why.clone())),
-            Refs::Recorded { sha256, count } => (sha256, *count),
+            Refs::Recorded {
+                sha256,
+                count,
+                keyed,
+            } => (sha256, *count, keyed),
         };
         let file = refs_file(&self.file);
         let lines = match &self.refs {
@@ -3082,10 +3141,13 @@ impl Session {
         };
         let not_its_own = || {
             format!(
-                "this session's list of the refs there were when it began, {}, is not the one this session recorded, so {REFS_SO}",
+                "this session's list of the refs there were when it began, {}, is not the one this session recorded (another session's, another repository's, or kept under another key), so {REFS_SO}",
                 shown(&file)
             )
         };
+        if refs_keyed(&tips_text(&lines).0, &session_stem(&self.file), project) != *keyed {
+            return Err(not_its_own());
+        }
         let mut listed = std::collections::BTreeMap::new();
         let mut last: Option<&str> = None;
         for line in &lines {
@@ -3189,8 +3251,10 @@ struct Work {
 
 /// Record the project at `place` for a session that has none: the commit `HEAD` names, which
 /// repository it is, and the commits that were there (the tips, returned beside it).
-/// With them, the lines of the session's refs file ([`refs_file`]) when the refs were recorded.
-fn record(place: &Place, deadline: Deadline) -> Result<Recorded, Why> {
+/// With them, the lines of the session's refs file ([`refs_file`]) when the refs were recorded:
+/// `session` is the stem of the session's state file ([`session_stem`]), which the keyed digest
+/// of the refs binds them to ([`refs_keyed`]).
+fn record(place: &Place, session: &str, deadline: Deadline) -> Result<Recorded, Why> {
     let failed = |text: String| Why::new(ReasonClass::PlaceGitFailed, text);
     let Some(top) = place.top.to_str() else {
         return Err(failed("the project's path is not UTF-8".to_owned()));
@@ -3281,9 +3345,11 @@ fn record(place: &Place, deadline: Deadline) -> Result<Recorded, Why> {
                 .into_iter()
                 .map(|(name, commit)| format!("{name} {commit}"))
                 .collect();
+            let (text, sha256) = tips_text(&lines);
             project.refs = Refs::Recorded {
-                sha256: tips_text(&lines).1,
+                sha256,
                 count: lines.len(),
+                keyed: refs_keyed(&text, session, &project),
             };
             Some(lines)
         }
@@ -3441,7 +3507,7 @@ fn locate(input: &Input, session: &mut Session, deadline: Deadline) -> Located {
                 }
             }
         };
-        return match record(&place, deadline) {
+        return match record(&place, &session_stem(&session.file), deadline) {
             Ok((project, tips, refs)) => {
                 session.state.project = Some(project.clone());
                 session.tips = tips;
@@ -15687,7 +15753,7 @@ mod tests {
         assert!(state_from(&with(&whole)).is_ok());
         for refs in [
             json!({"unrecorded": "more refs than a start records"}),
-            json!({"sha256": "1".repeat(64), "count": 3}),
+            json!({"sha256": "1".repeat(64), "count": 3, "keyed": "2".repeat(64)}),
         ] {
             let mut project = whole.clone();
             project["refs"] = refs;
@@ -15718,11 +15784,18 @@ mod tests {
             ("refs", json!("after")),
             ("refs", json!({"unrecorded": ""})),
             ("refs", json!({"unrecorded": "why", "count": 1})),
-            ("refs", json!({"sha256": "x", "count": 1})),
-            ("refs", json!({"sha256": "0".repeat(64), "count": -1})),
+            ("refs", json!({"sha256": "0".repeat(64), "count": 1})),
             (
                 "refs",
-                json!({"sha256": "0".repeat(64), "count": 1, "other": 1}),
+                json!({"sha256": "x", "count": 1, "keyed": "0".repeat(64)}),
+            ),
+            (
+                "refs",
+                json!({"sha256": "0".repeat(64), "count": -1, "keyed": "0".repeat(64)}),
+            ),
+            (
+                "refs",
+                json!({"sha256": "0".repeat(64), "count": 1, "keyed": "0".repeat(63)}),
             ),
         ] {
             let mut spoiled = whole.clone();
@@ -22711,5 +22784,39 @@ mod tests {
             }
             other => panic!("not said as UNJUDGED: {other:?}"),
         }
+    }
+
+    /// Lane HOOKS-2 (Vesper, answer 2): the keyed digest of a session's refs is over each of
+    /// its parts written after its length, so two sets of parts whose plain concatenation is
+    /// the same bytes (here the snapshot and the session's stem, and the repository's identity
+    /// and top) give two digests. (That it is keyed is held end to end: a snapshot rewritten
+    /// with a correct plain digest and count is refused, `agent_hook.rs`.)
+    #[test]
+    fn the_refs_digest_frames_each_part_and_is_keyed() {
+        let project = |id: &str, top: &str| Project {
+            top: top.to_owned(),
+            id: id.to_owned(),
+            base: Base::NoCommit,
+            tips_sha256: String::new(),
+            tips_count: 0,
+            no_baseline: None,
+            by_start: false,
+            refs: Refs::Before,
+        };
+        let (one, two) = (project("12", "/p"), project("1", "2/p"));
+        assert_eq!(
+            format!("{}{}{}{}", "ab", "c", one.id, one.top),
+            format!("{}{}{}{}", "a", "bc", two.id, two.top),
+            "the plain concatenations are the same bytes"
+        );
+        let first = refs_keyed("ab", "c", &one);
+        assert_ne!(first, refs_keyed("a", "bc", &two));
+        assert_ne!(first, refs_keyed("ab", "c", &two));
+        assert_ne!(first, refs_keyed("a", "bc", &one));
+        assert_eq!(
+            first,
+            refs_keyed("ab", "c", &one),
+            "the same parts, the same digest"
+        );
     }
 }

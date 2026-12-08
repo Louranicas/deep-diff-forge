@@ -286,10 +286,13 @@ Stated limits by row:
   `core.excludesFile` named there was not read by a hook). Open until Git is confined.
 - **L7a** (row 7): an agent that runs as the user can edit everything the hooks read and keep;
   the hooks guard against honest mistakes ("Not a boundary", under Agent hooks).
-  Two cases of it are stated where they are built (0.11.3, lane HOOKS-2). A same-user
-  rewrite/downgrade of the session's state can suppress the advisory line that names a commit
-  with a recorded FAIL or HOLD (register KI-401); the line is not authoritative, tamper-proof or
-  a branch gate. The project's ledger is same-user-writable evidence, not an authenticated
+  Two cases of it are stated where they are built (0.11.3, lane HOOKS-2). The session's record
+  of the refs there were when it began is bound by an HMAC-SHA-256 under the hooks' key; that
+  HMAC does not authenticate the surrounding plain state or cross a same-UID boundary. In
+  particular, a same-user process that can read the key can forge it, and a same-user
+  rewrite/downgrade of the state can suppress the advisory line that names a commit with a
+  recorded FAIL or HOLD (register KI-401); the line is not authoritative, tamper-proof or a
+  branch gate. The project's ledger is same-user-writable evidence, not an authenticated
   authority: its records carry no binding, and it does not preserve which cause stopped a judge
   run that gave no exit code (register KI-397). `agent verify-branch` and the independent judge
   on the pull request remain the enforcement path.

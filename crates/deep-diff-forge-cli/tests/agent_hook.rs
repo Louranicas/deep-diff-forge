@@ -18711,10 +18711,16 @@ fn a_new_key_says_and_blocks_again_and_never_less() {
         "a new key forgot nothing: the advice was {said:?}"
     );
     assert_eq!(advice(), "");
-    // the failure blocks once more, and then stands
+    // the failure blocks once more, and then stands; the record of the refs at the start was
+    // bound under the old key and is UNJUDGED now, with the failure standing beside it (lane
+    // HOOKS-2, register KI-401: a binding that cannot be checked is said, never silent)
     blocked(&stop_as(&root, "s", &script, false));
+    let said = allowed(&stop_as(&root, "s", &script, false)).to_owned();
     assert!(
-        allowed(&stop_as(&root, "s", &script, false)).starts_with("deep-diff-forge: FAIL STANDS. ")
+        said.starts_with("deep-diff-forge: UNJUDGED. ")
+            && said.contains("this session's list of the refs there were when it began")
+            && said.contains("which stands"),
+        "{said}"
     );
     // a cause that holds once: held, then not; a new key: held again
     git(&root, &["checkout", "--quiet", "--", "a.rs"]);
@@ -22535,8 +22541,10 @@ fn standing_scene(name: &str) -> (Scratch, PathBuf, PathBuf, String) {
 }
 
 /// The state's record of the refs at the start, and its file, damaged or replaced (lane HOOKS-2,
-/// register KI-401; Vesper's conditions): a state of v14 whose snapshot is missing, cut, or
-/// holding a name twice gives the visible UNJUDGED unit with the cause, never the silence of
+/// register KI-401; Vesper's conditions): a state of v14 whose snapshot is missing, cut,
+/// rewritten with a correct plain SHA-256 and count but without the hooks' key, copied with its
+/// record from another session of the same repository or from a session of another repository,
+/// or holding a name twice gives the visible UNJUDGED unit with the cause, never the silence of
 /// a session that had no record; the commit is not named from such a record. A state of a
 /// schema before v14 (`"before"`) says nothing, as before. The control, in the same run: the
 /// record as the start left it names the commit.
@@ -22550,7 +22558,24 @@ fn a_record_of_the_refs_that_cannot_be_used_is_said_and_never_silent() {
     };
     let digest = |text: &str| deep_diff_forge_core::sha256_hex(text.as_bytes());
     let damaged = "this session's list of the refs there were when it began";
-    for case in ["control", "deleted", "cut", "a name twice", "before v14"] {
+    // another repository's session, for "another repository"
+    let (other_refs, other_record) = {
+        let (_scratch, _, _, _) = scene("other-repository");
+        (
+            std::fs::read_to_string(refs_of("s2")).unwrap(),
+            read(&state_of("s2"))["project"]["refs"].clone(),
+        )
+    };
+    for case in [
+        "control",
+        "deleted",
+        "cut",
+        "rewritten without the key",
+        "another session",
+        "another repository",
+        "a name twice",
+        "before v14",
+    ] {
         let (_scratch, root, script, work) = scene(&case.replace(' ', "-"));
         let (state, refs) = (state_of("s2"), refs_of("s2"));
         let mut value = read(&state);
@@ -22560,13 +22585,30 @@ fn a_record_of_the_refs_that_cannot_be_used_is_said_and_never_silent() {
         match case {
             "deleted" => std::fs::remove_file(&refs).unwrap(),
             "cut" => std::fs::write(&refs, &text[..text.len() - 10]).unwrap(),
-            "a name twice" => {
+            "rewritten without the key" | "a name twice" => {
                 let mut changed: Vec<String> = lines.iter().map(|&l| l.to_owned()).collect();
-                changed.push(changed[0].clone());
+                if case == "a name twice" {
+                    changed.push(changed[0].clone());
+                } else {
+                    // the first ref said to have led to another commit
+                    let (name, _) = changed[0].split_once(' ').unwrap();
+                    changed[0] = format!("{name} {}", "0".repeat(40));
+                }
                 let new: String = changed.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
                 std::fs::write(&refs, &new).unwrap();
                 value["project"]["refs"]["sha256"] = json!(digest(&new));
                 value["project"]["refs"]["count"] = json!(changed.len());
+                std::fs::write(&state, value.to_string()).unwrap();
+            }
+            "another session" => {
+                // s1's record and file, in s2's place (the same repository)
+                std::fs::copy(refs_of("s1"), &refs).unwrap();
+                value["project"]["refs"] = read(&state_of("s1"))["project"]["refs"].clone();
+                std::fs::write(&state, value.to_string()).unwrap();
+            }
+            "another repository" => {
+                std::fs::write(&refs, &other_refs).unwrap();
+                value["project"]["refs"] = other_record.clone();
                 std::fs::write(&state, value.to_string()).unwrap();
             }
             "before v14" => {

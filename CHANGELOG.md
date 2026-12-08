@@ -16,8 +16,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   as words beside the decision: it holds no stop and writes nothing to the ledger. A ref that
   already led to the commit when the session began stays silent. The session's first hook
   records every ref's name digest and commit (at most 100,000) in a file beside the state, bound
-  by its SHA-256 and its count; the state's schema is v14 (v13 states are read and say nothing,
-  as before). A v14 record that is missing or changed gives an UNJUDGED unit with the cause.
+  by its SHA-256, its count and an HMAC-SHA-256 under the hooks' key; the state's schema is v14
+  (v13 states are read and say nothing, as before). A v14 record that is missing, changed or
+  another session's gives an UNJUDGED unit with the cause. The HMAC does not cross a same-UID
+  boundary (SECURITY.md, L7a).
 - **The session's own working tree that cannot be looked at is UNJUDGED, never absent.** A
   failure to look at that tree's directory or `.git` made a stop pass over its `HEAD` reflog with
   no word; a commit only that reflog named was neither judged nor said. Now the stop says

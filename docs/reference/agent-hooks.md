@@ -340,11 +340,15 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   of it. The refs are recorded by the session's first hook: each ref's whole name as a SHA-256
   under its own tag, with the commit it leads to, sorted, each name once, at most 100,000 (a
   repository with more records why, and every stop says it), in a file beside the state
-  (`session-….refs`) whose SHA-256 and count the state (schema v14) holds. A v14 state whose
-  record or file is missing, cut or malformed gives an UNJUDGED unit with the cause, never
-  silence; a state of a schema before v14 says nothing, as before. A same-user rewrite/downgrade
-  of the state can suppress the advisory line. The line is advice, not authoritative, not
-  tamper-proof and not a branch gate:
+  (`session-….refs`) whose SHA-256 and count the state (schema v14) holds, with an HMAC-SHA-256
+  under the hooks' key over the file, the session, the repository, the schema and the start,
+  each part length-framed. A v14 state whose record or file is missing, cut, malformed,
+  rewritten, another session's or another repository's gives an UNJUDGED unit with the cause,
+  never silence; a state of a schema before v14 says nothing, as before. The HMAC
+  authenticates the snapshot to a hook that has the expected key; it does not authenticate the
+  surrounding plain state or cross a same-UID boundary. In particular, a same-user process that
+  can read the key can forge it, and a same-user rewrite/downgrade of the state can suppress the
+  advisory line. The line is advice, not authoritative, not tamper-proof and not a branch gate:
   `agent verify-branch` and the independent judge on the pull request remain the enforcement
   path.
 - **How much one stop judges, and a commit that gets no verdict.** The uncommitted and
@@ -1791,8 +1795,8 @@ Stated limits, which the judge on the pull request covers:
     cut, changed, or with a line that is not one) is refused with the same cost in its own
     words: "start a new session to have its work judged (a new session begins at the commit
     HEAD names then: what this session committed before is not judged)". A `.refs` that is not
-    what a v14 state names (missing, cut, changed, a name twice) is an UNJUDGED unit at every
-    stop: "this
+    what a v14 state names (missing, cut, changed, a name twice, not bound to this session,
+    repository and start under the hooks' key) is an UNJUDGED unit at every stop: "this
     session's list of the refs there were when it began, …, …, so a commit with a recorded
     FAIL or HOLD that a ref this session created or moved leads to cannot be named at its
     stops; start a new session to have it named".
@@ -1840,7 +1844,7 @@ Stated limits, which the judge on the pull request covers:
     named: a build that writes v12 refuses a v13 state as newer, at every hook, and keeps it.
     v14 adds the project's `refs` (the record of the refs there were when the session began:
     `"before"` for a state read from v13 or older, whose stops name no commit with a recorded
-    verdict, as before; `{"sha256", "count"}` for a `.refs` beside it; or
+    verdict, as before; `{"sha256", "count", "keyed"}` for a `.refs` beside it; or
     `{"unrecorded": reason}`): a build that writes v13 refuses a v14 state as newer, and keeps
     it.
   - Keyed history (v12, rule V8). No file of the state directory holds text from the patch,
