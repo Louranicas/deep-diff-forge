@@ -248,7 +248,7 @@ Stated limits by row:
   `.gitignore` inside the repository can hold a read until the 30-second Git limit when its
   input does not arrive, and the read then ends in the time-out error; nothing outside the roots
   is read.
-- **L2f** (row 2): an untracked directory this process may not search is skipped after a search of the directory and a lookup of its `.git` both fail with EACCES (since C2.10b; the search is asked of the directory itself with the effective credentials and without following a link, `faccessat` with `X_OK`, `AT_EACCESS` and `AT_SYMLINK_NOFOLLOW`, from its parent opened as a directory without following a link, `O_DIRECTORY | O_NOFOLLOW`; only a raw EACCES counts) on the condition that the Git this server starts runs as this
+- **L2f** (row 2): an untracked directory this process may not search is skipped after a search of the directory and a lookup of its `.git` both fail with EACCES (since C2.10b; the search is asked of the directory itself with the effective credentials and without following a link, `faccessat` with `X_OK`, `AT_EACCESS` and `AT_SYMLINK_NOFOLLOW`, from its parent opened as a directory without following its final component if that component is a link, `O_DIRECTORY | O_NOFOLLOW` (an earlier component replaced concurrently: L3b); only a raw EACCES counts) on the condition that the Git this server starts runs as this
   process runs: the same effective user and group ids, supplementary groups, file-system ids,
   capabilities, security-module domain, root directory and mount and user namespaces, with no
   set-id, file-capability or policy transition when Git is executed. By reading
@@ -282,7 +282,7 @@ Stated limits by row:
 - **L3a** (row 3): a filter written into the repository's configuration after the server listed
   its filters runs (measured).
 - **L3b** (row 3): a checked path replaced by a link during a call is read, the answer naming the
-  path under the root (measured). A change of a gitlink entry's type in either direction between the look and Git's read (a regular file or a symbolic link that becomes a directory, or a directory that becomes either) is the same stated limit (since C2.8b). A directory on the way to a compared path that is replaced by a link, or a link there retargeted, between the look and Git's open is read the same way (since C2.10). An untracked link retargeted to a FIFO between the look and Git's read is read the same way (since C2.10). An untracked `.git`, or what it names, changed between the look and Git's listing is read the same way (since C2.10). An untracked directory made searchable between the look and Git's listing is read the same way (since C2.10b; not measured).
+  path under the root (measured). A change of a gitlink entry's type in either direction between the look and Git's read (a regular file or a symbolic link that becomes a directory, or a directory that becomes either) is the same stated limit (since C2.8b). A directory on the way to a compared path that is replaced by a link, or a link there retargeted, between the look and Git's open is read the same way (since C2.10). An untracked link retargeted to a FIFO between the look and Git's read is read the same way (since C2.10). An untracked `.git`, or what it names, changed between the look and Git's listing is read the same way (since C2.10). An untracked directory made searchable, or the directory, or the directory above it, changed between the look and Git's listing is read the same way (since C2.10b; not measured).
 - **L4a** (row 4): the roots are the only grant: any client of the server reads every change
   under them.
 - **L4b** (row 4): over stdio a request has no deadline of its own; each Git call of a
@@ -1930,7 +1930,7 @@ says when it closed:
   `a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory`). An untracked directory
   this process may not search is passed and not entered (since C2.10b, register KI-327; 0.11.1
   answered, the earlier 0.11.2 refused it as not looked at) where all three hold, each decided on
-  the raw errno: `lstat` of it finds a directory; the kernel refuses this process, by its effective credentials, a search of it (its parent opened as a directory without following a link, `O_DIRECTORY | O_NOFOLLOW`, and `faccessat(…, X_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW)` on the directory itself, not followed if it is a link, fails with EACCES); `lstat` of its `.git` fails with EACCES. Git,
+  the raw errno: `lstat` of it finds a directory; the kernel refuses this process, by its effective credentials, a search of it (its parent opened as a directory without following its final component if that component is a link, `O_DIRECTORY | O_NOFOLLOW` (an earlier component replaced concurrently: L3b), and `faccessat(…, X_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW)` on the directory itself, not followed if it is a link, fails with EACCES); `lstat` of its `.git` fails with EACCES. Git,
   started by this server, cannot then look at its `.git` or open anything under it either
   (measured with Git 2.56.1 by the shim and the inotify watch of lane C2.10b, no `strace` on the
   measuring machine: for modes 000 and 0400 and another owner's closed directory, Git's listing
