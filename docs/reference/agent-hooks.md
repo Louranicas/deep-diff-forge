@@ -333,10 +333,13 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   value when the session began did not: "Commit <full id> has a recorded FAIL in this
   project's ledger, and a ref this session created or moved leads to it now: it is not judged
   again at a stop, and `agent verify-branch` refuses it until a person clears it." (FAIL STANDS
-  or HOLD in place of FAIL, as recorded). Only its full id and its recorded class are said, in
+  or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its recorded class are said, in
   full once in the session and then counted at every stop while it is true. It is words beside
   the decision: it never holds a stop, is no unit of the session, writes nothing to the ledger,
-  and never names a commit whose records are passes. A ref that already led to the commit when
+  and names only a commit that `agent verify-branch` refuses today: an uncleared recorded
+  FAIL, FAIL STANDS or HOLD, decided by the verifier's own code (a clearance record takes a
+  commit out whatever the order of its records; a later PASS of the same commit does not, as
+  the worst outcome stands). A ref that already led to the commit when
   the session began says nothing, even when it is deleted and made again or moved on over it
   (the state-delta boundary): a session whose `main` already held a failed commit is not told
   of it. The refs are recorded by the session's first hook: each local branch's and

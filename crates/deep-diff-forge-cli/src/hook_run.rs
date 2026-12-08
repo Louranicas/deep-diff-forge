@@ -7427,8 +7427,9 @@ fn damaged_refs_unit(why: &str) -> TreeJudged {
     }
 }
 
-/// What a stop says, after its decision, of the commits that already have a FAIL, FAIL STANDS
-/// or HOLD recorded in the project's ledger ([`crate::ledger::Frontier::held_as`]) and that a ref
+/// What a stop says, after its decision, of the commits that `agent verify-branch` would refuse
+/// today for a FAIL, FAIL STANDS or HOLD recorded in the project's ledger
+/// ([`crate::ledger::refused_held`], the verifier's own code: `refused`) and that a ref
 /// which was absent or pointed elsewhere when the session began leads to now, while that ref's
 /// starting value did not (lane HOOKS-2, register KI-401; Vesper's boundary, answer 1 of the
 /// lane): the standing line.
@@ -7450,7 +7451,7 @@ fn damaged_refs_unit(why: &str) -> TreeJudged {
 fn standing_line(
     place: &Place,
     start: Option<StartRefs>,
-    frontier: &crate::ledger::Frontier,
+    refused: &dyn Fn() -> Result<std::collections::BTreeMap<String, &'static str>, String>,
     asked: &BTreeSet<String>,
     deadline: Deadline,
 ) -> Vec<Note> {
@@ -7470,7 +7471,10 @@ fn standing_line(
         Some(StartRefs::Unrecorded(why)) => return unavailable(why),
         Some(StartRefs::Listed(start)) => start,
     };
-    let held = &frontier.held_as;
+    let held = match refused() {
+        Ok(held) => held,
+        Err(why) => return unavailable(format!("the project's ledger could not be read: {why}")),
+    };
     let top = &place.top;
     let out_of_time = || {
         unavailable(format!(
@@ -12265,7 +12269,7 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     judging.beside.extend(standing_line(
                         &work.place,
                         start_refs.ok(),
-                        &frontier,
+                        &|| crate::ledger::refused_held(&work.place.own),
                         &asked,
                         deadline.sooner_by(STOP_RESERVE).within(STANDING_TIME),
                     ));
@@ -23059,15 +23063,19 @@ mod tests {
     fn the_standing_line_says_when_it_is_not_available_and_why() {
         let scratch = deep_diff_forge_testkit::Scratch::new("hook-standing-unavailable");
         let place = one_commit_place(&scratch);
-        let mut frontier = crate::ledger::Frontier::default();
-        frontier.held_as.insert("0".repeat(39) + "1", "FAIL");
+        let held = || {
+            Ok(std::collections::BTreeMap::from([(
+                "0".repeat(39) + "1",
+                "FAIL",
+            )]))
+        };
         let start = || Some(StartRefs::Listed(std::collections::BTreeMap::new()));
         let time = Deadline::after(Duration::from_secs(30));
         let texts = |notes: Vec<Note>| notes.into_iter().map(|n| n.text).collect::<Vec<_>>();
         let none = texts(standing_line(
             &place,
             start(),
-            &frontier,
+            &held,
             &BTreeSet::new(),
             Deadline::after(Duration::ZERO),
         ));
@@ -23080,7 +23088,7 @@ mod tests {
         let failed = texts(standing_line(
             &place,
             start(),
-            &frontier,
+            &held,
             &BTreeSet::new(),
             time,
         ));
@@ -23092,19 +23100,16 @@ mod tests {
         let unrecorded = texts(standing_line(
             &place,
             Some(StartRefs::Unrecorded("why".to_owned())),
-            &frontier,
+            &held,
             &BTreeSet::new(),
             time,
         ));
         assert_eq!(unrecorded, ["The standing line is not available: why."]);
         // the commit asked at this stop: nothing to do, nothing said
         let asked = BTreeSet::from(["0".repeat(39) + "1"]);
+        assert_eq!(standing_line(&place, start(), &held, &asked, time).len(), 0);
         assert_eq!(
-            standing_line(&place, start(), &frontier, &asked, time).len(),
-            0
-        );
-        assert_eq!(
-            standing_line(&place, None, &frontier, &BTreeSet::new(), time).len(),
+            standing_line(&place, None, &held, &BTreeSet::new(), time).len(),
             0
         );
     }

@@ -22808,6 +22808,96 @@ fn the_standing_line_reads_local_branches_and_remote_tracking_refs_only() {
     }
 }
 
+/// Lane HOOKS-2, ruling 1, row 5 (Astra's M1, the Claude reviewer's L1): the standing line names
+/// a commit only while `agent verify-branch` refuses it, as the verifier's own code decides.
+/// Each case pins the later session's stop and the verifier together, on the commit `work`
+/// whose ledger records come in this order:
+/// - a FAIL alone: named; `verify-branch` exits 7;
+/// - a FAIL, then a clearance record: not named; exits 0 (named before this row, while the
+///   verifier exited 0);
+/// - a clearance record, then a FAIL: not named; exits 0;
+/// - a HOLD, then a clearance record: not named; exits 0;
+/// - a FAIL, then a PASS of the same commit (a later session's own work): named as FAIL; exits 7
+///   (the worst outcome stands).
+#[test]
+fn the_standing_line_names_a_commit_only_while_verify_branch_refuses_it() {
+    let clearance = |root: &Path, work: &str| {
+        use std::io::Write as _;
+        let mut ledger = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/deep-diff-forge/ledger.jsonl"))
+            .unwrap();
+        writeln!(
+            ledger,
+            "{{\"v\":1,\"kind\":\"clearance\",\"unit\":\"commit:{work}\"}}"
+        )
+        .unwrap();
+    };
+    for case in [
+        "a FAIL alone",
+        "a FAIL then a clearance",
+        "a clearance then a FAIL",
+        "a HOLD then a clearance",
+        "a FAIL then a PASS",
+    ] {
+        let scratch = Scratch::new("hook-standing-verifier");
+        let root = repository(&scratch);
+        let hold = case.starts_with("a HOLD");
+        let (script, _, exit_file) = judge(
+            &scratch,
+            &verdict(
+                if hold { "hold" } else { "fail" },
+                "no-silent-suppression",
+                "check_suppressed",
+                "a.rs",
+            ),
+        );
+        std::fs::write(&exit_file, if hold { "8" } else { "7" }).unwrap();
+        let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        start(&root, "s1");
+        // (a session begun before the commit: the commit is its own work)
+        start(&root, "own");
+        git(&root, &["checkout", "--quiet", "-b", "feature"]);
+        silence_a_lint(&root);
+        let work = commit_at_a_fixed_date(&root, "work");
+        git(&root, &["checkout", "--quiet", "main"]);
+        if case == "a clearance then a FAIL" {
+            clearance(&root, &work);
+        }
+        let _ = stop_from(&root, "s1", &script);
+        match case {
+            "a FAIL then a clearance" | "a HOLD then a clearance" => clearance(&root, &work),
+            "a FAIL then a PASS" => {
+                std::fs::write(&exit_file, "0").unwrap();
+                git(&root, &["reset", "--quiet", "--hard", &work]);
+                assert_eq!(
+                    stop_from(&root, "own", &script),
+                    Value::Null,
+                    "{case}: the PASS"
+                );
+                git(&root, &["reset", "--quiet", "--hard", &base]);
+                std::fs::write(&exit_file, "7").unwrap();
+            }
+            _ => {}
+        }
+        git(&root, &["branch", "--quiet", "-D", "feature"]);
+        start(&root, "s2");
+        git(&root, &["branch", "made", &work]);
+        let decision = stop_from(&root, "s2", &script);
+        let (code, doc, _) = verify_branch(&root, &format!("{base}..{work}"));
+        let refused = case == "a FAIL alone" || case == "a FAIL then a PASS";
+        assert_eq!(code, if refused { 7 } else { 0 }, "{case}: {doc}");
+        if refused {
+            assert!(
+                allowed(&decision).contains(&standing_words(&work, "FAIL")),
+                "{case}: {decision}"
+            );
+        } else {
+            assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());
+        }
+    }
+}
+
 // ---- Lane CLI-2 of 0.11.3 (register KI-362): its members, kept together here ----
 
 /// [`doctor_gate`] with `env` added to its environment.

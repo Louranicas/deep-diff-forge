@@ -288,9 +288,6 @@ pub(crate) struct Frontier {
     /// The commits a stop record failed or held (`fail`, `fail_stands`, `hold`): each is out of
     /// the frontier whatever its seals.
     pub(crate) held: std::collections::BTreeSet<String>,
-    /// For each commit in `held`, its last such record's outcome as a stop says it: `FAIL`,
-    /// `FAIL STANDS` or `HOLD` (lane HOOKS-2, register KI-401: the class the standing line names).
-    pub(crate) held_as: std::collections::BTreeMap<String, &'static str>,
     /// The commits a stop record passed, each with the policy digest of every such record
     /// (`None`: a record with no seals, which a stop writes for a commit that changes nothing,
     /// so that no policy judges it).
@@ -480,12 +477,6 @@ pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
                             .push(sealed.map(str::to_owned));
                     } else {
                         out.held.insert(id.to_owned());
-                        let said = match record["outcome"].as_str() {
-                            Some("fail") => "FAIL",
-                            Some("fail_stands") => "FAIL STANDS",
-                            _ => "HOLD",
-                        };
-                        out.held_as.insert(id.to_owned(), said);
                     }
                 }
             }
@@ -765,6 +756,48 @@ fn verdict(
         "verified": cleared || outcome == "pass", "records": stops.count(),
         "agent_checks": checks, "passes_not_accepted": not_accepted,
     })
+}
+
+/// The commits a stop's standing line may name (lane HOOKS-2, ruling 1, row 5): each commit
+/// that `agent verify-branch` would refuse today and whose worst recorded outcome is a FAIL,
+/// FAIL STANDS or HOLD, with that outcome as a stop says it. Decided by [`verdict`], the
+/// verifier's own code, over the records of each commit: a clearance record verifies a commit
+/// whatever the order of the records, and a later PASS does not undo a FAIL (the worst outcome
+/// is kept). Before, the line was taken from the last non-pass record and named a cleared commit
+/// as refused while the verifier exited 0 (Astra's M1, the Claude reviewer's L1).
+///
+/// # Errors
+/// The ledger cannot be read as the verifier reads it ([`whole`]).
+pub(crate) fn refused_held(
+    own: &Path,
+) -> Result<std::collections::BTreeMap<String, &'static str>, String> {
+    let records = whole(own)?;
+    let mut by_unit: std::collections::BTreeMap<&str, Vec<&Value>> =
+        std::collections::BTreeMap::new();
+    for record in &records {
+        if let Some(id) = record["unit"]
+            .as_str()
+            .and_then(|unit| unit.strip_prefix("commit:"))
+            .filter(|id| is_commit_id(id))
+        {
+            by_unit.entry(id).or_default().push(record);
+        }
+    }
+    let mut refused = std::collections::BTreeMap::new();
+    for (id, list) in by_unit {
+        let said = verdict(&list, id, None);
+        if said["verified"] == true {
+            continue;
+        }
+        let class = match said["outcome"].as_str() {
+            Some("fail") => "FAIL",
+            Some("fail_stands") => "FAIL STANDS",
+            Some("hold") => "HOLD",
+            _ => continue,
+        };
+        refused.insert(id.to_owned(), class);
+    }
+    Ok(refused)
 }
 
 /// The text form of `agent verify-branch`.
