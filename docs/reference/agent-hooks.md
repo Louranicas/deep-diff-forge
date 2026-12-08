@@ -338,13 +338,22 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   the session began says nothing, even when it is deleted and made again or moved on over it
   (the state-delta boundary): a session whose `main` already held a failed commit is not told
   of it. The refs are recorded by the session's first hook: each ref's whole name as a SHA-256
-  under its own tag, with the commit it leads to, sorted, each name once, at most 100,000 (a
-  repository with more records why, and every stop says it), in a file beside the state
+  under its own tag, with the commit it leads to, sorted, each name once, at most 100,000
+  (counted by Git before anything is read whole), in a file beside the state
   (`session-….refs`) whose SHA-256 and count the state (schema v14) holds, with an HMAC-SHA-256
   under the hooks' key over the file, the session, the repository, the schema and the start,
   each part length-framed. A v14 state whose record or file is missing, cut, malformed,
   rewritten, another session's or another repository's gives an UNJUDGED unit with the cause,
-  never silence; a state of a schema before v14 says nothing, as before. The HMAC
+  never silence; a state of a schema before v14 says nothing, as before. Whatever else keeps
+  the line from being made says so and changes nothing else of the start or the stop: more refs
+  than a start records, a listing past its budget, past its own 3 seconds (never the start's
+  last 3) or a Git that fails at the start is recorded as why, and the session's project, base
+  and tips are recorded as without it; at a stop, the line is made after the decision, in 5
+  seconds of its own (never the stop's reserve), with one `git for-each-ref --contains` per
+  commit with a recorded verdict and one ancestry test per ref that existed at the start, so its
+  cost follows those commits and refs, never the history's length. Each of these is said at
+  every stop as "The standing line is not available: <cause>."; the units, the judge's runs,
+  the ledger's records and the decision are what they are without it. The HMAC
   authenticates the snapshot to a hook that has the expected key; it does not authenticate the
   surrounding plain state or cross a same-UID boundary. In particular, a same-user process that
   can read the key can forge it, and a same-user rewrite/downgrade of the state can suppress the
