@@ -15,10 +15,12 @@
 use crate::theme::Palette;
 use deep_diff_forge_core::display_safe;
 use deep_diff_forge_projection::expand_tabs;
-use deep_diff_forge_syntax::{Language, highlight};
+use deep_diff_forge_syntax::{HighlightClass, Language, highlight};
 use ratatui::style::Style;
 use ratatui::text::Span;
 use std::borrow::Cow;
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A single, fully-escaped span for arbitrary untrusted text (paths, labels).
 #[must_use]
@@ -85,29 +87,53 @@ fn color_clean(
     if spans.is_empty() {
         return vec![Span::styled(text.to_string(), base)];
     }
+    whole_graphemes(text, &spans)
+        .into_iter()
+        .map(|(range, class)| {
+            let style = class.map_or(base, |class| base.fg(palette.class_color(class)));
+            Span::styled(text[range].to_string(), style)
+        })
+        .collect()
+}
+
+/// The spans of `text` as `(bytes, class)`, gaps between tokens unclassed, every grapheme whole in
+/// one span (lane TUI-W row 2; Vesper's answer 6). The renderer cuts each span into graphemes on
+/// its own, so a highlight boundary inside a cluster left its marks first in the next span, where
+/// they were drawn in no cell (`let x = 1` U+0301 `;` showed `1`), and the cockpit's one width,
+/// counted on the whole row, would not have been the renderer's. A boundary inside a grapheme
+/// moves to the grapheme's end: the span holding the grapheme's first scalar (its base) holds the
+/// whole grapheme and gives its style to the marks after the base; a leading grapheme with no base
+/// keeps its own span. Every byte of `text` is in exactly one range, in order, none empty; spans
+/// that are unsorted, overlapping or out of range are left to the gaps, as before.
+fn whole_graphemes(
+    text: &str,
+    spans: &[deep_diff_forge_syntax::HighlightSpan],
+) -> Vec<(Range<usize>, Option<HighlightClass>)> {
+    let bounds: Vec<usize> = text
+        .grapheme_indices(true)
+        .map(|(at, _)| at)
+        .chain([text.len()])
+        .collect();
+    // The first grapheme boundary at or after `at` (`at` is at most the text's length).
+    let snap = |at: usize| bounds[bounds.partition_point(|&b| b < at)];
     let mut out = Vec::with_capacity(spans.len() * 2 + 1);
-    let mut cursor = 0usize;
+    let mut cursor = 0;
     for hs in spans {
-        // Defensive against unsorted/overlapping/out-of-range spans: skip rather
-        // than panic. `str::get` returns None on a non-char boundary.
-        if hs.start < cursor || hs.start > hs.end || hs.end > text.len() {
+        if hs.start > hs.end || hs.end > text.len() {
             continue;
         }
-        if hs.start > cursor
-            && let Some(gap) = text.get(cursor..hs.start)
-        {
-            out.push(Span::styled(gap.to_string(), base));
+        let (start, end) = (snap(hs.start), snap(hs.end));
+        if start < cursor || start >= end {
+            continue;
         }
-        if let Some(tok) = text.get(hs.start..hs.end) {
-            let color = palette.class_color(hs.class);
-            out.push(Span::styled(tok.to_string(), base.fg(color)));
-            cursor = hs.end;
+        if start > cursor {
+            out.push((cursor..start, None));
         }
+        out.push((start..end, Some(hs.class)));
+        cursor = end;
     }
-    if cursor < text.len()
-        && let Some(rest) = text.get(cursor..)
-    {
-        out.push(Span::styled(rest.to_string(), base));
+    if cursor < text.len() {
+        out.push((cursor..text.len(), None));
     }
     out
 }
@@ -239,5 +265,146 @@ mod tests {
             "        return 1"
         );
         assert_eq!(safe_span("a\tb.rs", Style::default()).content, "a    b.rs");
+    }
+
+    use deep_diff_forge_syntax::{HighlightClass as C, HighlightSpan};
+
+    fn span(start: usize, end: usize, class: C) -> HighlightSpan {
+        HighlightSpan { start, end, class }
+    }
+
+    /// The properties of [`whole_graphemes`] on `text` and `spans`: every byte exactly once, in
+    /// order, no empty range, every boundary a grapheme boundary, and every grapheme in the range
+    /// of the span (or gap) that held its first scalar.
+    fn check_whole(text: &str, spans: &[HighlightSpan]) -> Vec<(Range<usize>, Option<C>)> {
+        let out = whole_graphemes(text, spans);
+        let mut at = 0;
+        for (range, _) in &out {
+            assert_eq!(range.start, at, "{text:?} {out:?}");
+            assert!(range.end > range.start, "{text:?} {out:?}");
+            at = range.end;
+        }
+        assert_eq!(at, text.len(), "{text:?} {out:?}");
+        let bounds: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+        for (range, class) in &out {
+            assert!(bounds.contains(&range.start), "{text:?} {out:?}");
+            // The first scalar of each grapheme in the range had this class (or none) before.
+            for (g, _) in text[range.clone()].grapheme_indices(true) {
+                let first = range.start + g;
+                let before = spans
+                    .iter()
+                    .filter(|s| s.start <= s.end && s.end <= text.len())
+                    .find(|s| s.start <= first && first < s.end)
+                    .map(|s| s.class);
+                if let Some(before) = before {
+                    // A token that kept its base keeps its class; a token wholly inside an
+                    // earlier grapheme was given to that grapheme's span.
+                    assert!(
+                        *class == Some(before)
+                            || spans.iter().any(|s| s.class == before && s.start > first),
+                        "{text:?} {out:?} at {first}"
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Lane TUI-W row 2 (Vesper's answer 6): several style boundaries inside one grapheme, a
+    /// leading mark with no base, an emoji ZWJ cluster, the highlighted-token case.
+    #[test]
+    fn every_span_holds_whole_graphemes() {
+        // e with three marks, a boundary before each mark: one grapheme, the base's class.
+        let text = "e\u{301}\u{300}\u{302}x";
+        let out = check_whole(
+            text,
+            &[
+                span(0, 1, C::Keyword),
+                span(1, 3, C::Type),
+                span(3, 5, C::Number),
+                span(5, 7, C::Comment),
+            ],
+        );
+        assert_eq!(out, [(0..7, Some(C::Keyword)), (7..8, None)]);
+        // A leading mark keeps its own span; the letter after it is its own grapheme.
+        let out = check_whole("\u{301}x", &[span(0, 2, C::Type), span(2, 3, C::Number)]);
+        assert_eq!(out, [(0..2, Some(C::Type)), (2..3, Some(C::Number))]);
+        // An emoji ZWJ sequence split by a token boundary at the joiner: one span.
+        let zwj = "\u{1F468}\u{200D}\u{1F469}!";
+        let out = check_whole(zwj, &[span(0, 4, C::Type), span(4, 11, C::Number)]);
+        assert_eq!(out, [(0..11, Some(C::Type)), (11..12, None)]);
+        // The highlighted-token case: a mark after a number token goes with the number.
+        let out = check_whole(
+            "1\u{301};",
+            &[span(0, 1, C::Number), span(3, 4, C::Operator)],
+        );
+        assert_eq!(out, [(0..3, Some(C::Number)), (3..4, Some(C::Operator))]);
+        // Malformed spans stay with the gaps.
+        let out = check_whole("abc", &[span(2, 1, C::Number), span(1, 9, C::Type)]);
+        assert_eq!(out, [(0..3, None)]);
+    }
+
+    /// The same properties over random texts and random token sets (a fixed seed).
+    #[test]
+    fn whole_graphemes_keep_every_byte_once_on_random_input() {
+        let units = [
+            "a",
+            "1",
+            " ",
+            "\u{301}",
+            "\u{300}",
+            "\u{200D}",
+            "\u{1F468}",
+            "\u{FE0F}",
+            "界",
+            "\u{FF76}",
+            "\u{FF9E}",
+            "\u{1100}",
+            "\u{1161}",
+            "\u{11A8}",
+            "\u{600}",
+            ";",
+            "    ",
+        ];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (n as u64)).unwrap()
+        };
+        for _ in 0..3000 {
+            let text: String = (0..next(12)).map(|_| units[next(units.len())]).collect();
+            let mut cuts: Vec<usize> = (0..next(6))
+                .map(|_| next(text.len() + 1))
+                .filter(|&c| text.is_char_boundary(c))
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            let classes = [C::Keyword, C::Type, C::Number, C::Comment];
+            let spans: Vec<HighlightSpan> = cuts
+                .windows(2)
+                .map(|w| span(w[0], w[1], classes[next(4)]))
+                .collect();
+            check_whole(&text, &spans);
+        }
+    }
+
+    /// The highlighted-token case through the product's spans: a tab beside a cluster, the mark
+    /// after a number drawn with the number, nothing lost.
+    #[test]
+    fn a_mark_after_a_token_is_in_its_bases_span() {
+        let p = palette();
+        let raw = "\tlet x = 1\u{301};\te\u{301}";
+        let spans = themed_spans(Language::Rust, raw, &p, Style::default());
+        assert_eq!(joined(&spans), "    let x = 1\u{301};    e\u{301}");
+        assert!(
+            spans.iter().any(|s| s.content.contains("1\u{301}")),
+            "{spans:?}"
+        );
+        assert!(
+            spans.iter().all(|s| !s.content.starts_with('\u{301}')),
+            "{spans:?}"
+        );
     }
 }

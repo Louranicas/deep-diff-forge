@@ -417,4 +417,37 @@ mod tests {
             }
         }
     }
+
+    /// Lane TUI-W row 2 in the frame: a mark after a highlighted number token is drawn in the
+    /// number's cell, inline and side by side, wrap off and on (before, the renderer met it first
+    /// in the next span and drew it in no cell).
+    #[test]
+    fn a_mark_after_a_highlighted_token_is_drawn() {
+        let patch = "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-let x = 1\u{301};\n+let x = 1\u{300};\n";
+        for side in [false, true] {
+            for wrap in [false, true] {
+                let mut app = ReviewApp::from_review(&parse(patch).unwrap());
+                if side {
+                    app.handle(AppEvent::ToggleLayout);
+                }
+                if wrap {
+                    app.handle(AppEvent::ToggleWrap);
+                }
+                let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+                terminal.draw(|out| crate::ui::render(out, &app)).unwrap();
+                let buf = terminal.backend().buffer();
+                let symbols: Vec<&str> = buf
+                    .content()
+                    .iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect();
+                for mark in ["1\u{301}", "1\u{300}"] {
+                    assert!(
+                        symbols.contains(&mark),
+                        "side {side}, wrap {wrap}: {mark:?}"
+                    );
+                }
+            }
+        }
+    }
 }
