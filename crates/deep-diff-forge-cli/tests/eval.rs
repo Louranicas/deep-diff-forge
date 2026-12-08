@@ -228,18 +228,20 @@ use std::process::Command;
 /// `lang-makefile`: recall 233 of 360, 155 declared, no item found before lost. The floors are
 /// re-based on that: recall and precision at what is measured, and a floor on the count of
 /// expected items found ([`EVIDENCE_FOUND_FLOOR`]), so that declaring more misses, which grows
-/// the denominator, can never hide a lost item.
+/// the denominator, can never hide a lost item. Lane UNI-4 (2026-12-08, KI-394): the fullwidth
+/// `ｅval` of `evidence/python-nfkc-eval` is read and moved from declared to expected: precision
+/// 234 of 259, recall 234 of 360, 154 declared; the count floor is 234.
 const RANKING_PAIRS_FLOOR: u64 = 800_000;
 const EVIDENCE_PRECISION_FLOOR: u64 = 903_100;
 const EVIDENCE_RECALL_FLOOR: u64 = 647_222;
 /// The expected evidence items the engine finds (`evidence_recall`'s `right`): a lost item fails
 /// the gate whatever the fraction.
-const EVIDENCE_FOUND_FLOOR: u64 = 233;
+const EVIDENCE_FOUND_FLOOR: u64 = 234;
 const FINDINGS_FLOOR: u64 = 1_000_000;
 /// Declared misses (plan N4): each counts as wrong in its metric above. The receipt's
 /// `known_misses` keeps its first meaning, the evidence `known_miss` items; `declared` lists all.
-const DECLARED: u64 = 155;
-const EVIDENCE_KNOWN_MISSES: u64 = 127;
+const DECLARED: u64 = 154;
+const EVIDENCE_KNOWN_MISSES: u64 = 126;
 /// The smallest corpus the gate accepts, and the fewest cases of each kind.
 const MIN_CASES: usize = 30;
 const MIN_CASES_PER_KIND: usize = 3;
@@ -402,9 +404,9 @@ fn the_summary_names_each_metric_and_each_failure() {
     );
     for line in [
         "  ranking_pairs        12/15",
-        "  evidence_precision   233/258",
-        "  evidence_recall      233/360",
-        "  declared             155",
+        "  evidence_precision   234/259",
+        "  evidence_recall      234/360",
+        "  declared             154",
         "  KNOWN ranking/auth-check-removed: src/handlers/delete.rs ranks below docs/CHANGES.md",
         "  KNOWN evidence/shell-heredoc: reports (\"scripts/docs.sh\", \"network_fetch\", \"new\", 3)",
     ] {
@@ -800,7 +802,7 @@ fn a_declared_miss_must_still_be_a_miss() {
     );
     assert_eq!(
         metrics["evidence_recall"],
-        serde_json::json!({"right": 233, "total": 359, "ppm": 649_025})
+        serde_json::json!({"right": 234, "total": 359, "ppm": 651_810})
     );
 
     // A declared false positive the engine does not report.
@@ -818,7 +820,7 @@ fn a_declared_miss_must_still_be_a_miss() {
     );
     assert_eq!(
         metrics["evidence_precision"],
-        serde_json::json!({"right": 233, "total": 258, "ppm": 903_100})
+        serde_json::json!({"right": 234, "total": 259, "ppm": 903_474})
     );
 
     // A declared false positive that is also expected.
@@ -834,7 +836,7 @@ fn a_declared_miss_must_still_be_a_miss() {
             .unwrap()
             .ends_with("is not reported, or is expected: remove it")
     );
-    assert_eq!(metrics["evidence_precision"]["right"], 234);
+    assert_eq!(metrics["evidence_precision"]["right"], 235);
     assert_eq!(known, usize::try_from(DECLARED).unwrap() - 1);
 }
 
@@ -1049,4 +1051,119 @@ fn the_figures_in_the_documents_are_the_measured_ones() {
     }
     let cases = format!("`fixtures/eval` ({} cases,", receipt["cases"]);
     assert!(gate.contains(&cases), "{cases} in: {gate}");
+}
+
+/// Register KI-362, lane CLI-2, item 5 and ruling 1 row 7: `eval` outside a clone said only
+/// "error: eval: MANIFEST.json: No such file or directory (os error 2)", naming neither the corpus
+/// nor `--corpus`. Its error now has a note after it: with `--corpus`, the path it was given
+/// (also a regular file, which is no directory); without it, where the corpus could not be read,
+/// the default corpus and how to reach it, and where it was read and is not valid (a manifest
+/// `{}`, or a case file missing: ruling 2 row 5), that it read the default corpus. The error line and the exit status (3, 4) stay. A
+/// scored failure (exit 7) prints no note. The control: the corpus of the repository is scored
+/// from its root.
+#[test]
+fn an_eval_that_fails_names_its_corpus() {
+    let empty = Scratch::new("eval-no-corpus");
+    let missing = empty.join("nowhere");
+    let file = empty.join("corpus-file");
+    std::fs::write(&file, "x\n").unwrap();
+    let damaged = Scratch::new("eval-damaged-corpus");
+    std::fs::create_dir_all(damaged.join("fixtures/eval")).unwrap();
+    std::fs::write(damaged.join("fixtures/eval/MANIFEST.json"), "{}").unwrap();
+    // (ruling 2 row 5, the Claude reviewer's C1: a clone's corpus with one case file missing)
+    let incomplete = Scratch::new("eval-incomplete-corpus");
+    for sub in ["", "ranking", "evidence", "findings"] {
+        let to = incomplete.join("fixtures/eval").join(sub);
+        std::fs::create_dir_all(&to).unwrap();
+        for entry in std::fs::read_dir(corpus().join(sub)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    std::fs::remove_file(incomplete.join("fixtures/eval/evidence/bash-dev-tcp.patch")).unwrap();
+    let read_error = |os: &str| format!("error: eval: MANIFEST.json: {os}");
+    for (cwd, args, code, error, note) in [
+        (
+            empty.path(),
+            &["eval"][..],
+            3,
+            read_error("No such file or directory (os error 2)"),
+            "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR".to_owned(),
+        ),
+        (
+            empty.path(),
+            &["eval", "--corpus", missing.to_str().unwrap()],
+            3,
+            read_error("No such file or directory (os error 2)"),
+            format!("note: corpus path supplied with --corpus: {}", missing.display()),
+        ),
+        (
+            empty.path(),
+            &["eval", "--corpus", file.to_str().unwrap()],
+            3,
+            read_error("Not a directory (os error 20)"),
+            format!("note: corpus path supplied with --corpus: {}", file.display()),
+        ),
+        (
+            damaged.path(),
+            &["eval"],
+            4,
+            "error: eval: MANIFEST.json is not deep-diff-forge.eval-manifest.v0".to_owned(),
+            "note: the corpus read is fixtures/eval under the current directory".to_owned(),
+        ),
+        (
+            incomplete.path(),
+            &["eval"],
+            3,
+            "error: eval: evidence/bash-dev-tcp.patch: not a file of the corpus".to_owned(),
+            "note: the corpus read is fixtures/eval under the current directory".to_owned(),
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(stderr, format!("{error}\n{note}\n"), "{args:?}: the note");
+    }
+    // a scored failure is no corpus error: no note (a case's patch the parser refuses, as in
+    // a_refused_case_is_reported_and_the_batch_continues)
+    let copy = Copy::new("cli2-scored-failure");
+    let case_file = copy.0.join("evidence/bash-dev-tcp.patch");
+    let patch = std::fs::read_to_string(&case_file)
+        .unwrap()
+        .replace("@@ -1,1 +1,3 @@\n set -eu\n", "@@ -5 +5,2 @@\n-set -eu\n");
+    std::fs::write(&case_file, &patch).unwrap();
+    edit_case(&copy, "evidence/bash-dev-tcp", |c| {
+        c["sha256"] = deep_diff_forge_core::sha256_hex(patch.as_bytes()).into();
+    });
+    let (code, _, stderr) = eval(&copy.0);
+    assert_eq!(code, 7, "a scored failure: {stderr}");
+    assert!(
+        !stderr.contains("note:"),
+        "a scored failure prints no note: {stderr}"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .current_dir(&root)
+        .args(["eval", "--json"])
+        .output()
+        .expect("run");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the control: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // (ruling 1 row 8, the Claude reviewer's L6: a run that scored its corpus prints no note)
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("note:"),
+        "the control prints no note: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

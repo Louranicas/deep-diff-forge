@@ -50,6 +50,17 @@ cargo test --workspace --locked
 git diff | target/debug/deep-diff-forge review     # see your own change in the cockpit
 ```
 
+Debug builds carry line tables only (`[profile.dev] debug = "line-tables-only"` in `Cargo.toml`).
+The test profile inherits line-tables-only debug information. The measured backtrace retained file
+and line for all seven displayed frames. Two crate function names lost their module path. Use full
+debug information to inspect crate locals and types.
+The hook tests hash the debug binary at every stop, within the 8 s the stop allows its ranker
+seal (register KI-367). Under the measured 64-loop load the old debug seal reached its 8 s limit;
+the new helper averaged 4.943 s.
+To step through with variables, build with the whole debug information for that session:
+`CARGO_PROFILE_DEV_DEBUG=true cargo build -p deep-diff-forge-cli` (into another
+`CARGO_TARGET_DIR` if you do not want the next ordinary build to rebuild everything).
+
 Start with the [README](README.md), then [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for
 how the 14 crates fit together (plus `deep-diff-forge-testkit`, test-only and never published).
 
@@ -68,11 +79,11 @@ RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --worksp
 
 `just gate-feature` runs formatting, compilation, clippy, pedantic clippy, workspace tests and
 the contract probes; `just docs` runs the rustdoc check above, and `just gate-release` runs both.
-`scripts/ci_local.sh` (or `just ci`) runs all 36 steps of the local gate (replicating the
+`scripts/ci_local.sh` (or `just ci`) runs all 37 steps of the local gate (replicating the
 `secrets`, `msrv`, `gate` and `supply-chain` CI jobs on pinned Rust 1.99.1 plus Rust 1.88.0 for
-MSRV, along with the four local-only steps including the diagnostics contract and the
-forge-warden contract matrix); it does not replay the Podman sandbox, diff-mutation or bench
-jobs. `just install-hooks` installs the versioned gitleaks pre-push hook
+MSRV, along with the five local-only steps including the diagnostics contract, the forge-warden
+contract matrix and the council's planted-breach suite against real Podman, a `SKIP` where Podman
+or the gate image is missing); it does not replay CI's diff-mutation or bench jobs. `just install-hooks` installs the versioned gitleaks pre-push hook
 (`scripts/hooks/pre-push`), which refuses a push that adds a secret.
 
 What the gates enforce, and what we ask in review:

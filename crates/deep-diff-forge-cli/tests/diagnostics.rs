@@ -155,7 +155,9 @@ fn evidence_cases() -> Vec<(&'static str, &'static str, String, Vec<String>)> {
         (
             "build_hook",
             "package.json",
-            format!("  \"t\": \"{}\",", token()),
+            // A form release 0.8.3 read (`AKIA`), so that its 33 rows are that release's and
+            // fill the list; a `glpat-` form came in 0.10.0 and takes no such place (KI-337).
+            format!("  \"t\": \"{}{}{}\",", "AK", "IA", "Q".repeat(16)),
             vec![s("  \"postinstall\": \"node x.js\",")],
         ),
         (

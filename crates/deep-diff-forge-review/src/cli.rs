@@ -11,9 +11,23 @@ use deep_diff_forge_core::exit;
 use std::path::Path;
 
 /// Execute council CLI arguments, returning a machine-readable result and appropriate exit code.
+/// A refusal whose message has lines after its first (the mount points of a mount refusal, the path
+/// of an unreadable receipt) prints those lines on stderr, each shown safely, and refuses with its
+/// first line: the CLI shows only both ends of a long refusal (lane CN closing, row 4).
 /// # Errors
 /// Refuses unknown flags, invalid JSON, stale artifacts and execution without --execute.
 pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
+    dispatch_command(args).map_err(|ReviewFailure(message)| match message.split_once('\n') {
+        Some((first, details)) => {
+            for line in details.lines() {
+                eprintln!("  {}", deep_diff_forge_core::display_safe(line));
+            }
+            ReviewFailure(first.to_owned())
+        }
+        None => ReviewFailure(message),
+    })
+}
+fn dispatch_command(args: &[String]) -> Result<(String, i32)> {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -21,6 +35,12 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
         return Ok((HELP.into(), exit::COUNCIL_COMPLETED));
     }
     let command = args.first().map_or("help", String::as_str);
+    if matches!(command, "review" | "gate" | "export-tuicr" | "import-tuicr")
+        && let Some(code) = start_without_inherited_descriptors()?
+    {
+        // The re-started controller has printed its result; this one exits as it exited.
+        return Ok((String::new(), code));
+    }
     match command {
         // A template for `prepare` to read, not a result: `Request` refuses unknown fields.
         "example" if args.len() == 1 => output(&example(), true),
@@ -41,6 +61,17 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
                 }
             };
             let result = run_reviewer(Path::new(&args[1]), &args[2], round)?;
+            // Only a provider that ran and failed or timed out, with no protocol error, is told
+            // which names it had: one that never started (`Unavailable`) had none, and a stale,
+            // over-long or malformed answer is not the environment's doing.
+            if matches!(result.outcome, Outcome::Failed | Outcome::TimedOut)
+                && let Some(remedy) = crate::execution::provider_remedy(
+                    &std::fs::canonicalize(&args[1])?,
+                    &result.job,
+                )
+            {
+                eprintln!("council review {}: {remedy}", result.job);
+            }
             stamped("review", &result, result.outcome == Outcome::Passed)
         }
         "gate" if args.len() == 4 && args[3] == "--execute" => {
@@ -60,6 +91,113 @@ pub fn dispatch(args: &[String]) -> Result<(String, i32)> {
             "invalid council command or missing explicit --execute; use council help".into(),
         )),
     }
+}
+/// The variable a re-started controller carries: the process id of the controller that started it.
+/// No program the council starts is given it (lane CN closing, row 6).
+pub(crate) const RESTARTED_BY: &str = "DDF_COUNCIL_RESTARTED_BY";
+/// A command that starts other programs (a provider and its `--version` run, Podman, tuicr) runs
+/// in a controller that holds no descriptor but 0, 1 and 2 (lane CN round 2, row 1), so none of
+/// them is started with one. The descriptors a controller opens itself are close-on-exec (Rust's
+/// standard library opens each so); the ones it was started with may not be, and would reach every
+/// program it starts. Closing or marking one in place needs a descriptor made from a number, which
+/// is `unsafe`, forbidden in this workspace. So a controller that holds any re-starts itself
+/// through `posix_spawn` with a close action for each, waits, and exits as the re-started one
+/// exited. The closing runs in the child between fork and exec, before the child has a thread or
+/// opens a file: race-free whatever this controller's threads do. Returns the re-started
+/// controller's exit status (128 plus the signal that ended it), or `None` where this controller
+/// holds no inherited descriptor and goes on. The re-started controller finds none and goes on;
+/// one that still finds one refuses rather than re-starting again.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the descriptor door: reads the re-start marker, re-starts the controller and waits for it"
+)]
+fn start_without_inherited_descriptors() -> Result<Option<i32>> {
+    use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn};
+    use nix::sys::wait::{WaitStatus, waitpid};
+    use std::os::unix::ffi::OsStringExt as _;
+    let inherited = inherited_descriptors()?;
+    if let Some(starter) = std::env::var_os(RESTARTED_BY) {
+        // Stop when the controller that waits for this one stops.
+        #[cfg(target_os = "linux")]
+        nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM).map_err(spawn_failure)?;
+        require(
+            starter.to_str() == Some(nix::unistd::getppid().to_string().as_str()),
+            "council: DDF_COUNCIL_RESTARTED_BY is set in the caller's environment but names no controller waiting for this one (it marks a controller the council re-started itself): unset it",
+        )?;
+        require(
+            inherited.is_empty(),
+            format!(
+                "council: descriptors {inherited:?} stayed open after the controller re-started itself without them; no program is started with them"
+            ),
+        )?;
+        return Ok(None);
+    }
+    if inherited.is_empty() {
+        return Ok(None);
+    }
+    let c_string = |bytes: Vec<u8>| {
+        std::ffi::CString::new(bytes)
+            .map_err(|_| ReviewFailure("council: an argument or variable holds a NUL byte".into()))
+    };
+    let args = std::env::args_os()
+        .map(|arg| c_string(arg.into_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut env = std::env::vars_os()
+        .filter(|(key, _)| key != RESTARTED_BY)
+        .map(|(key, value)| {
+            let mut pair = key.into_vec();
+            pair.push(b'=');
+            pair.extend(value.into_vec());
+            c_string(pair)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    env.push(c_string(
+        format!("{RESTARTED_BY}={}", nix::unistd::getpid()).into_bytes(),
+    )?);
+    let mut actions = PosixSpawnFileActions::init().map_err(spawn_failure)?;
+    for descriptor in &inherited {
+        actions.add_close(*descriptor).map_err(spawn_failure)?;
+    }
+    let attributes = PosixSpawnAttr::init().map_err(spawn_failure)?;
+    // Linux names this very executable even if its file was replaced since it started.
+    let program = if cfg!(target_os = "linux") {
+        std::path::PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe()?
+    };
+    let child = posix_spawn(program.as_path(), &actions, &attributes, &args, &env)
+        .map_err(spawn_failure)?;
+    loop {
+        match waitpid(child, None) {
+            Ok(WaitStatus::Exited(_, code)) => return Ok(Some(code)),
+            Ok(WaitStatus::Signaled(_, signal, _)) => {
+                return Ok(Some(128_i32.saturating_add(signal as i32)));
+            }
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(error) => return Err(spawn_failure(error)),
+        }
+    }
+}
+/// The descriptors above 2 this process holds, from `/dev/fd` (Linux and macOS list a process's
+/// own there); the listing's own descriptor is closed again by the time they are returned.
+fn inherited_descriptors() -> Result<Vec<std::os::fd::RawFd>> {
+    let listed: Vec<std::os::fd::RawFd> = std::fs::read_dir("/dev/fd")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    Ok(listed
+        .into_iter()
+        .filter(|fd| {
+            *fd > 2
+                && Path::new(&format!("/dev/fd/{fd}"))
+                    .symlink_metadata()
+                    .is_ok()
+        })
+        .collect())
+}
+fn spawn_failure(error: nix::errno::Errno) -> ReviewFailure {
+    ReviewFailure(format!(
+        "council: could not re-start the controller without its inherited descriptors: {error}"
+    ))
 }
 const HELP: &str = "council example | prepare <request.json> <new-run-dir> | status <run-dir> | review <run-dir> <reviewer-id> <independent|challenge> --execute | gate <run-dir> <format|check|clippy|pedantic|tests|antipatterns|fuzz|mutation> --execute | import <run-dir> <report.json> | export-tuicr <run-dir> --session <tuicr-session.json> [--allow-review-level] [--execute] | import-tuicr <run-dir> --session <tuicr-session.json> [--execute]\n";
 /// The schema of a council result that had none: `deep-diff-forge.council-<command>.v1`, for

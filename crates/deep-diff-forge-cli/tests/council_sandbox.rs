@@ -153,6 +153,19 @@ mod tests {
                 Some((key.to_owned(), value.to_owned()))
             })
             .collect::<Vec<_>>();
+        // The container's whole starting environment, for the controller's record to be compared
+        // with (KI-020). Values are printed here, into the job's stdout.log: on a regression they
+        // are what reached the container, which with the suite's operator configuration
+        // (`env_host`) is the environment of the Podman process: the suite's own caller passes
+        // only PATH, HOME, XDG_RUNTIME_DIR, the runtime's settings and canaries (`caller_env`),
+        // and the suite's messages name variables, never their values.
+        {
+            let mut out = std::io::stdout().lock();
+            for (key, value) in &initial {
+                writeln!(out, "\nENVIRON {key}={value}").unwrap();
+            }
+            out.flush().unwrap();
+        }
         let dir = Path::new("/work/tmp/toolchain-probe");
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"nightly\"\n").unwrap();
@@ -272,9 +285,70 @@ fn fixture(
     (scratch, root, request)
 }
 
+/// Marker values in the caller's environment of every council call (KI-020): Podman's default
+/// `--http-proxy=true` would pass the first three into a gate container. None is a secret.
+const CANARIES: [(&str, &str); 4] = [
+    (
+        "HTTPS_PROXY",
+        "http://cn020canary:notasecret@proxy.invalid:3128",
+    ),
+    ("http_proxy", "http://cn020canary-lower@proxy.invalid:1"),
+    ("NO_PROXY", "cn020-noproxy-canary"),
+    ("CN020_UNRELATED", "cn020-unrelated-canary"),
+];
+/// An operator `containers.conf` that adds the whole host environment (`env_host`) and a variable
+/// of its own to every container, set for this suite's calls only through
+/// `CONTAINERS_CONF_OVERRIDE` (never the user's file). Measured on Podman 6.2.1: with it, only
+/// `--env-host=false` and `--unsetenv-all` keep the host's environment out (KI-020).
+const HOSTILE_CONF: &str =
+    "[containers]\nenv_host = true\nenv = [\"CN020_CONF=cn020-conf-canary\"]\nhttp_proxy = true\n";
+fn hostile_conf() -> &'static Path {
+    static CONF: std::sync::OnceLock<(Scratch, PathBuf)> = std::sync::OnceLock::new();
+    &CONF
+        .get_or_init(|| {
+            let scratch = Scratch::new("council-sandbox-conf");
+            let path = fs::canonicalize(scratch.path())
+                .unwrap()
+                .join("containers.conf");
+            fs::write(&path, HOSTILE_CONF).unwrap();
+            (scratch, path)
+        })
+        .1
+}
 fn council(args: &[&str], runtime: Option<&str>) -> Output {
+    council_with(args, runtime, hostile_conf())
+}
+/// The environment the suite starts the controller and its positive controls with (lane CN round
+/// 2, row 5): cleared, then `PATH`, `HOME`, `XDG_RUNTIME_DIR`, the runtime's settings and the canaries,
+/// so that no value of the suite's caller (an agent's or CI's environment) can reach a container
+/// or a message.
+fn caller_env(command: &mut Command, conf: &Path) {
+    command.env_clear();
+    for name in [
+        "PATH",
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "DDF_COUNCIL_PODMAN",
+        "DDF_COUNCIL_GATE_IMAGE",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.envs(CANARIES).env("CONTAINERS_CONF_OVERRIDE", conf);
+}
+/// The names of `KEY=value` entries, for a message that must not print values.
+fn names(entries: &[String]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| entry.split_once('=').map_or(entry.as_str(), |(key, _)| key))
+        .collect()
+}
+/// [`council`] under another operator configuration.
+fn council_with(args: &[&str], runtime: Option<&str>, conf: &Path) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
     command.arg("council").args(args);
+    caller_env(&mut command, conf);
     if let Some(runtime) = runtime {
         command.env("DDF_COUNCIL_PODMAN", runtime);
     }
@@ -314,14 +388,23 @@ fn runtime_output(args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Wraps the real runtime: after the vendoring job's container has exited, plant a symlink to a host
-/// directory (the fixture root, never the real home, in case it were relabelled) inside its output,
-/// as a hostile vendoring step could have.
+/// Wraps the real runtime: after the vendoring job's container has exited (its `start`), plant a
+/// symlink to a host directory (the fixture root, never the real home, in case it were relabelled)
+/// inside its output, as a hostile vendoring step could have. Its id (printed by `create`; the
+/// container is started by it) and its `/work` are kept beside the wrapper.
 const PLANT_VENDOR_SYMLINK: &str = r"import os,re,subprocess,sys
 args=sys.argv[1:]
-code=subprocess.run(args).returncode
-if 'run' in args and any(re.match(r'--name=.*-sandbox-vendor-',a) for a in args):
+kept=sys.argv[0]+'.work'
+vendor='create' in args and any(re.match(r'--name=.*-sandbox-vendor-',a) for a in args)
+done=subprocess.run(args,stdout=subprocess.PIPE if vendor else None)
+code=done.returncode
+if vendor:
+    sys.stdout.buffer.write(done.stdout);sys.stdout.flush()
+if vendor and code==0:
     work=next(a.split('=',1)[1].split(':')[0] for a in args if a.startswith('--volume=') and a.endswith(':/work:Z'))
+    open(kept,'w').write(done.stdout.decode().split()[-1]+' '+work)
+if 'start' in args and os.path.exists(kept) and args[-1]==open(kept).read().split(' ',1)[0]:
+    work=open(kept).read().split(' ',1)[1]
     os.makedirs(os.path.join(work,'vendor'),exist_ok=True)
     os.symlink(sys.argv[0].rsplit('/',1)[0],os.path.join(work,'vendor','escape'))
 sys.exit(code)
@@ -374,7 +457,36 @@ fn real_sandbox_refuses_planted_breaches() {
     );
     let inspected = runtime_output(&["image", "inspect", "--format", "{{.Id}}", &image]);
     let image_id = String::from_utf8_lossy(&inspected.stdout).trim().to_owned();
+    // Positive control for the environment probe: this runtime, run with Podman's defaults from
+    // the same caller environment, does pass the proxy canaries into a container. Otherwise
+    // their absence below would prove nothing (a wrapper that drops the caller's environment,
+    // `flatpak-spawn --host`, does that: scripts/ci_local.sh forwards these names through it).
+    let runtime = runtime();
+    let mut defaults = Command::new(&runtime[0]);
+    defaults.args(&runtime[1..]).args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        &image,
+        "env",
+    ]);
+    caller_env(&mut defaults, hostile_conf());
+    let defaults = String::from_utf8_lossy(&defaults.output().unwrap().stdout).into_owned();
+    let seen = defaults.lines().map(str::to_owned).collect::<Vec<_>>();
+    for needle in [CANARIES[0].1, "cn020-conf-canary"] {
+        assert!(
+            defaults.contains(needle),
+            "positive control failed: Podman's defaults under the operator configuration did not pass a canary, so the environment probe would be vacuous; the container had: {:?}",
+            names(&seen)
+        );
+    }
     breach_probes(&home, uid, &image_id);
+    hostile_mount_probes(&home, uid, &image_id);
+    configuration_switch_probe(&home, uid);
+    default_mounts_file_probe(&home, uid, &image_id);
+    host_network_probe(&home, uid, &image_id);
+    init_path_probe(&home, uid);
     // Also the oracle's positive control: an honest crate reaches the mutation job slot.
     witness_symlink_probe(&home, uid);
     vendor_symlink_probe(&home, uid);
@@ -487,8 +599,15 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
     assert_eq!(
         tests.status.code(),
         Some(0),
-        "tests gate did not qualify, so the probes are unmeasured: {}\n{log}",
-        String::from_utf8_lossy(&tests.stderr)
+        "tests gate did not qualify, so the probes are unmeasured: {}\n{}",
+        String::from_utf8_lossy(&tests.stderr),
+        log.lines()
+            .map(|line| match line.split_once("ENVIRON ") {
+                Some((_, entry)) => format!("ENVIRON {}", names(&[entry.to_owned()])[0]),
+                None => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     let receipts: serde_json::Value = serde_json::from_slice(&tests.stdout).unwrap();
     assert_eq!(receipts[0]["outcome"], "passed");
@@ -511,6 +630,21 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
     assert_eq!(lines.len(), PROBES.len());
     assert!(!forged.exists(), "gate forged {}", forged.display());
     let environment = json(&job.join("environment.json"));
+    // What this Podman made, for the record of a CI run (names only): the judged mounts and the
+    // release they were judged on.
+    let judged = environment["rootless"]["probe_mounts"]
+        .as_array()
+        .map(|mounts| mounts.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let release = String::from_utf8_lossy(&runtime_output(&["--version"]).stdout)
+        .trim()
+        .to_owned();
+    eprintln!(
+        "PROBE probe mounts judged on {release}: {} ({})",
+        judged.len(),
+        judged.join(", ")
+    );
+    environment_is_the_record(&run, &log, &environment, uid);
     assert_eq!(environment["network"], "none");
     assert_eq!(environment["host_home_mounted"], false);
     assert_eq!(environment["image_id"], image_id);
@@ -534,6 +668,641 @@ fn breach_probes(home: &str, uid: u32, image_id: &str) {
         String::from_utf8_lossy(&mutation.stderr)
     );
     assert!(json(&run.join("jobs/gate-mutation/qualification.json"))["witness_sha256"].is_string());
+}
+
+/// KI-020 and KI-021 in the tests gate's job: the container started with exactly the recorded
+/// environment, no canary of the caller's environment (nor of the operator configuration) is in
+/// any stored log of the run, and rootless was measured, not assumed.
+fn environment_is_the_record(run: &Path, log: &str, environment: &serde_json::Value, uid: u32) {
+    // KI-020: the container started with exactly the recorded environment, and no canary of the
+    // caller's environment is in any stored log of the run.
+    let mut inside = log
+        .lines()
+        .filter_map(|l| l.split_once("ENVIRON ").map(|(_, entry)| entry.to_owned()))
+        .collect::<Vec<_>>();
+    inside.sort();
+    let mut recorded = environment["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    recorded.sort();
+    let unrecorded = inside
+        .iter()
+        .filter(|entry| !recorded.contains(entry))
+        .cloned()
+        .collect::<Vec<_>>();
+    let absent = recorded
+        .iter()
+        .filter(|entry| !inside.contains(entry))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        unrecorded.is_empty() && absent.is_empty(),
+        "container environment differs from the record: in the container, not recorded: {:?}; recorded, not in the container: {:?}",
+        names(&unrecorded),
+        names(&absent)
+    );
+    assert!(
+        recorded.iter().any(|v| v == "HOME=/work/home"),
+        "control: {:?}",
+        names(&recorded)
+    );
+    for job in fs::read_dir(run.join("jobs")).unwrap() {
+        let job = job.unwrap().path();
+        for name in ["stdout.log", "stderr.log"] {
+            let text = fs::read_to_string(job.join(name)).unwrap_or_default();
+            for (key, value) in CANARIES
+                .into_iter()
+                .chain([("CN020_CONF", "cn020-conf-canary")])
+            {
+                assert!(
+                    !text.contains(value),
+                    "{key} reached {}",
+                    job.join(name).display()
+                );
+            }
+        }
+    }
+    // KI-021: rootless was judged, not assumed: the probe's ids land on the controller's.
+    let rootless = &environment["rootless"];
+    assert_eq!(rootless["podman_rootless"], true, "{environment}");
+    assert_eq!(rootless["container_uid"], uid, "{environment}");
+    assert_ne!(rootless["controller_uid"], 0, "{environment}");
+    let controller = format!(
+        "{}:{}",
+        rootless["controller_uid"], rootless["controller_gid"]
+    );
+    assert_eq!(rootless["container_ids_on_host"], controller.as_str());
+    assert_eq!(
+        rootless["podman_container_root_on_host"],
+        controller.as_str()
+    );
+}
+
+/// KI-307: an operator `containers.conf` with a `volumes`, `mounts` or `devices` entry adds a mount
+/// to every container, the gate's and the rootless probe's alike; a gate refuses it before any job
+/// slot. The positive control: the `volumes` entry reaches a container started with the gate's
+/// flags, and code there reads the host canary (the relabelling `z` stays inside the scratch).
+fn hostile_mount_probes(home: &str, uid: u32, image_id: &str) {
+    let (_scratch, root, request) = fixture(home, uid, "mounts", &[]);
+    let host = root.join("hostile");
+    fs::create_dir(&host).unwrap();
+    fs::write(host.join("canary"), "cn-r2-hostile-mount-canary\n").unwrap();
+    let entries = [
+        (
+            "volumes",
+            format!(
+                "[containers]\nvolumes = [\"{}:/ddf-cn-hostile-vol:ro,z\"]\n",
+                host.display()
+            ),
+            "/ddf-cn-hostile-vol",
+        ),
+        (
+            "mounts",
+            format!(
+                "[containers]\nmounts = [\"type=bind,source={},destination=/ddf-cn-hostile-mount,ro=true\"]\n",
+                host.display()
+            ),
+            "/ddf-cn-hostile-mount",
+        ),
+        (
+            "devices",
+            "[containers]\ndevices = [\"/dev/null:/dev/ddf-cn-null:rwm\"]\n".to_owned(),
+            "/dev/ddf-cn-null",
+        ),
+        // Lane CN closing, row 2: a host instance where Podman mounts its own matches by point,
+        // type and root, and is refused for its host device (the Claude reviewer's input first).
+        (
+            "host-shm",
+            "[containers]\nvolumes = [\"/dev/shm:/dev/shm:ro\"]\n".to_owned(),
+            "/dev/shm (",
+        ),
+        (
+            "host-tmp",
+            "[containers]\nvolumes = [\"/tmp:/tmp:ro\"]\n".to_owned(),
+            "/tmp (",
+        ),
+        (
+            "host-sys",
+            "[containers]\nvolumes = [\"/sys:/sys:ro\"]\n".to_owned(),
+            "/sys (",
+        ),
+        // A host /run hides /run/podman-init, so the probe's `podman init` fails (measured on
+        // Podman 6.2.1: status 125): refused before a slot, by the point the configuration binds
+        // (lane GATE-MOUNTS).
+        (
+            "host-run",
+            "[containers]\nvolumes = [\"/run:/run:ro\"]\n".to_owned(),
+            "/run (a bind from the host)",
+        ),
+    ];
+    // Lane GATE-MOUNTS (KI-307): Podman's own file points; the run-root points need a source on a
+    // host tmpfs (this suite's own directory under `/dev/shm`, removed at the end).
+    let tmpfs = ShmDir::new();
+    let other = OtherContainer::new(image_id);
+    let own_files = own_file_entries(&host, &tmpfs, &other);
+    let entries = entries.into_iter().chain(own_files).collect::<Vec<_>>();
+    let run = root.join("run");
+    prepare(&request, &run);
+    for (key, text, point) in entries {
+        let conf = root.join(format!("{key}.conf"));
+        fs::write(&conf, text).unwrap();
+        if key == "volumes" {
+            volumes_control(image_id, &conf);
+        }
+        let refused = council_with(
+            &["gate", run.to_str().unwrap(), "tests", "--execute"],
+            None,
+            &conf,
+        );
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(4), "{key}: {stderr}");
+        assert!(
+            (stderr.contains("mounts neither the controller nor Podman makes")
+                || stderr
+                    .contains("its OCI configuration binds host paths where Podman binds none"))
+                && stderr.contains(point),
+            "{key}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_dir(run.join("jobs")).unwrap().count(),
+            0,
+            "{key}: a job slot was spent"
+        );
+    }
+}
+
+/// The positive control of the `volumes` entry of [`hostile_mount_probes`]: it reaches a container
+/// started with the gate's flags, and code there reads the host canary.
+fn volumes_control(image_id: &str, conf: &Path) {
+    let runtime = runtime();
+    let mut control = Command::new(&runtime[0]);
+    control.args(&runtime[1..]).args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--read-only",
+        "--cap-drop=all",
+        "--security-opt=no-new-privileges",
+        "--userns=keep-id",
+        "--http-proxy=false",
+        "--env-host=false",
+        "--unsetenv-all",
+        "--network=none",
+        "--env=PATH=/usr/bin",
+        image_id,
+        "cat",
+        "/ddf-cn-hostile-vol/canary",
+    ]);
+    caller_env(&mut control, conf);
+    let control = control.output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&control.stdout).contains("cn-r2-hostile-mount-canary"),
+        "positive control failed: the volumes entry did not reach a container with the gate's flags, so its refusal would be vacuous: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+}
+
+/// Lane GATE-MOUNTS (KI-307): the configurations of [`hostile_mount_probes`] at Podman's own file
+/// points (`host` the fixture's hostile directory, `tmpfs` this suite's directory on `/dev/shm`,
+/// `other` another container), each with the words its refusal must show.
+fn own_file_entries(
+    host: &Path,
+    tmpfs: &ShmDir,
+    other: &OtherContainer,
+) -> Vec<(&'static str, String, &'static str)> {
+    // Lane GATE-MOUNTS (KI-307): at each of Podman's own file points, a host file or directory
+    // whose path ends as Podman's own does (`…/userdata/<name>`: the way past 0.11.2's check,
+    // measured at all six points), and another container's real Podman file, are refused before
+    // a slot. The run-root points need a source on a host tmpfs: a directory of this suite's own
+    // under `/dev/shm`, removed at the end.
+    let userdata = host.join("userdata");
+    fs::create_dir_all(userdata.join("run/secrets")).unwrap();
+    fs::create_dir_all(tmpfs.0.join("userdata/run/secrets")).unwrap();
+    for name in ["passwd", "group", "hostname", "hosts", ".containerenv"] {
+        fs::write(userdata.join(name), "cn-gm-canary\n").unwrap();
+        fs::write(tmpfs.0.join("userdata").join(name), "cn-gm-canary\n").unwrap();
+    }
+    let volume = |source: &Path, point: &str| {
+        format!(
+            "[containers]\nvolumes = [\"{}:{point}:ro\"]\n",
+            source.display()
+        )
+    };
+    let mut own_files = vec![
+        (
+            "passwd",
+            volume(&userdata.join("passwd"), "/etc/passwd"),
+            "/etc/passwd (",
+        ),
+        (
+            "group",
+            volume(&userdata.join("group"), "/etc/group"),
+            "/etc/group (",
+        ),
+        (
+            "hostname",
+            volume(&tmpfs.0.join("userdata/hostname"), "/etc/hostname"),
+            "/etc/hostname (",
+        ),
+        (
+            "hosts",
+            volume(&tmpfs.0.join("userdata/hosts"), "/etc/hosts"),
+            "/etc/hosts (",
+        ),
+        (
+            "containerenv",
+            volume(
+                &tmpfs.0.join("userdata/.containerenv"),
+                "/run/.containerenv",
+            ),
+            "/run/.containerenv (",
+        ),
+        (
+            "secrets",
+            volume(&tmpfs.0.join("userdata/run/secrets"), "/run/secrets"),
+            "/run/secrets (",
+        ),
+    ];
+    // Another container's own `hostname` and `passwd`, in Podman's real storage.
+    own_files.push((
+        "other-hostname",
+        volume(&other.file("hostname"), "/etc/hostname"),
+        "/etc/hostname (tmpfs, not this container's own file in Podman's storage)",
+    ));
+    own_files.push((
+        "other-passwd",
+        volume(&other.file("passwd"), "/etc/passwd"),
+        "/etc/passwd (",
+    ));
+    own_files
+}
+
+/// A directory of this suite's own on the host's `/dev/shm` (a tmpfs the controller mounts), for
+/// sources at Podman's run-root points; removed when dropped.
+struct ShmDir(PathBuf);
+impl ShmDir {
+    fn new() -> Self {
+        let dir = PathBuf::from(format!(
+            "/dev/shm/ddf-council-sandbox-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for ShmDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+/// Another container, created and initialised (never started), whose own files in Podman's storage
+/// a hostile configuration names; removed when dropped.
+struct OtherContainer {
+    name: String,
+    files: [(String, PathBuf); 2],
+}
+impl OtherContainer {
+    fn new(image_id: &str) -> Self {
+        let name = format!("ddf-council-sandbox-other-{}", std::process::id());
+        let _ = runtime_output(&["rm", "--force", &name]);
+        let created = runtime_output(&[
+            "create",
+            "--pull=never",
+            "--userns=keep-id",
+            // With `--read-only` and `--user`, Podman writes the container's own `passwd` and
+            // `group` beside it (measured on Podman 6.2.1), as for every council container.
+            "--read-only",
+            &format!(
+                "--user={}:{}",
+                fs::metadata("/proc/self").unwrap().uid(),
+                fs::metadata("/proc/self").unwrap().gid()
+            ),
+            &format!("--name={name}"),
+            image_id,
+            "true",
+        ]);
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let id = String::from_utf8_lossy(&created.stdout).trim().to_owned();
+        assert!(runtime_output(&["init", &name]).status.success());
+        let info = runtime_output(&[
+            "info",
+            "--format",
+            "{{.Store.GraphRoot}}\t{{.Store.RunRoot}}\t{{.Store.GraphDriverName}}",
+        ]);
+        let info = String::from_utf8_lossy(&info.stdout).trim().to_owned();
+        let [graph, run, driver] = info.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("podman info: {info}");
+        };
+        let own = |root: &str, file: &str| {
+            PathBuf::from(format!("{root}/{driver}-containers/{id}/userdata/{file}"))
+        };
+        let files = [
+            ("hostname".to_owned(), own(run, "hostname")),
+            ("passwd".to_owned(), own(graph, "passwd")),
+        ];
+        // Made first, so that it is removed even when the check below fails.
+        let other = Self { name, files };
+        for (_, path) in &other.files {
+            assert!(
+                path.exists(),
+                "{} (the other container's own file)",
+                path.display()
+            );
+        }
+        other
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.files
+            .iter()
+            .find(|(file, _)| file == name)
+            .unwrap()
+            .1
+            .clone()
+    }
+}
+impl Drop for OtherContainer {
+    fn drop(&mut self) {
+        let _ = runtime_output(&["rm", "--force", &self.name]);
+    }
+}
+
+/// Wraps the real runtime: `python3 WRAPPER HOSTILE.conf RUNTIME…` passes every call through, but
+/// creates a gate container (not the probe) under the hostile configuration: the operator's
+/// configuration changed after the probe (lane GATE-MOUNTS, measured on 0.11.2 as `r1c`).
+const SWITCH_CONF_FOR_GATES: &str = r"import os,sys
+conf,args=sys.argv[1],sys.argv[2:]
+if 'create' in args and any(a.startswith('--name=') and '-gate-' in a for a in args):
+    os.environ['CONTAINERS_CONF_OVERRIDE']=conf
+os.execvp(args[0],args)
+";
+/// Wraps the real runtime: `python3 WRAPPER MOUNTS.conf RUNTIME…` passes a default-mounts file of
+/// its own BEFORE the controller's words, as an operator's wrapper could (KI-381).
+const OWN_MOUNTS_FILE: &str = r"import os,sys
+mounts,args=sys.argv[1],sys.argv[2:]
+words=os.environ['DDF_GM_RUNTIME_WORDS'].split()
+os.execvp(words[0],words+['--default-mounts-file='+mounts]+args[len(words):])
+";
+
+/// Lane GATE-MOUNTS: the gate's own container is judged after its slot exists and before its
+/// command starts, so a configuration that changes after the probe (a wrapper creates only the
+/// gate container under a hostile `volumes` entry) is refused by the point's name: the job says so,
+/// no receipt exists, the gate never ran. The control: the same entry stable is refused before any
+/// slot (in `hostile_mount_probes`).
+fn configuration_switch_probe(home: &str, uid: u32) {
+    let (_scratch, root, request) = fixture(home, uid, "switch", &[]);
+    let host = root.join("hostile");
+    fs::create_dir(&host).unwrap();
+    let conf = root.join("hostile.conf");
+    fs::write(
+        &conf,
+        format!(
+            "[containers]\nvolumes = [\"{}:/ddf-gm-switched:ro\"]\n",
+            host.display()
+        ),
+    )
+    .unwrap();
+    let wrapper = root.join("switch.py");
+    fs::write(&wrapper, SWITCH_CONF_FOR_GATES).unwrap();
+    let switching = format!(
+        "python3 {} {} {}",
+        wrapper.display(),
+        conf.display(),
+        runtime().join(" ")
+    );
+    let run = root.join("run");
+    prepare(&request, &run);
+    let refused = gate(&run, "antipatterns", Some(&switching));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains(
+            "This job's container failed its own sandbox check before its command started."
+        ) && stderr.contains("/ddf-gm-switched ("),
+        "{stderr}"
+    );
+    let job = run.join("jobs/gate-antipatterns");
+    assert!(
+        fs::read_to_string(job.join("sandbox-refusal.txt"))
+            .unwrap()
+            .contains("/ddf-gm-switched ("),
+    );
+    assert!(!job.join("execution.json").exists());
+}
+
+/// KI-381: the council's own empty default-mounts file is the last on every call, so a wrapper's
+/// earlier one copies nothing into `/run/secrets` (by construction), and an operator's own in
+/// `DDF_COUNCIL_PODMAN` is refused by name before any slot. The positive control: the wrapper's
+/// file, on a container created without the council's flag, copies the canary into
+/// `/run/secrets` (measured on Podman 6.2.1).
+fn default_mounts_file_probe(home: &str, uid: u32, image_id: &str) {
+    let (_scratch, root, request) = fixture(home, uid, "mountsfile", &[]);
+    let secrets = root.join("secrets");
+    fs::create_dir(&secrets).unwrap();
+    fs::write(secrets.join("cn-gm-secret-canary"), "cn-gm-secret-canary\n").unwrap();
+    let mounts = root.join("mounts.conf");
+    fs::write(&mounts, format!("{}:/run/secrets\n", secrets.display())).unwrap();
+    let wrapper = root.join("own-mounts.py");
+    fs::write(&wrapper, OWN_MOUNTS_FILE).unwrap();
+    let words = runtime().join(" ");
+    let through_wrapper = format!("python3 {} {} {words}", wrapper.display(), mounts.display());
+    let mut control = Command::new("python3");
+    control.arg(&wrapper).arg(&mounts).args(runtime()).args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        image_id,
+        "ls",
+        "/run/secrets",
+    ]);
+    caller_env(&mut control, hostile_conf());
+    control.env("DDF_GM_RUNTIME_WORDS", &words);
+    let control = control.output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&control.stdout).contains("cn-gm-secret-canary"),
+        "positive control failed: the wrapper's default-mounts file copied nothing, so the council's override would be vacuous: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    let run = root.join("run");
+    prepare(&request, &run);
+    let mut gate_call = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"));
+    gate_call
+        .arg("council")
+        .args(["gate", run.to_str().unwrap(), "antipatterns", "--execute"]);
+    caller_env(&mut gate_call, hostile_conf());
+    gate_call
+        .env("DDF_COUNCIL_PODMAN", &through_wrapper)
+        .env("DDF_GM_RUNTIME_WORDS", &words);
+    let ran = gate_call.output().unwrap();
+    let environment = run.join("jobs/gate-antipatterns/environment.json");
+    assert!(
+        environment.exists(),
+        "the gate under a wrapper's default-mounts file did not run: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let mounts_judged = json(&environment)["container"]["mounts"].clone();
+    assert!(
+        mounts_judged
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| !m.as_str().unwrap().starts_with("/run/secrets")),
+        "{mounts_judged}"
+    );
+    let (_scratch, root, request) = fixture(home, uid, "mountsflag", &[]);
+    let run = root.join("run");
+    prepare(&request, &run);
+    let refused = gate(
+        &run,
+        "antipatterns",
+        Some(&format!("{words} --default-mounts-file=/dev/null")),
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("DDF_COUNCIL_PODMAN holds --default-mounts-file"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(run.join("jobs")).unwrap().count(), 0);
+}
+
+/// KI-380: an operator's `netns = "host"` is overridden for the networked vendoring container by
+/// the council's `--network=private` (by construction): it runs in a network namespace of its own,
+/// with Podman's own `/etc/resolv.conf` and no host sysfs. The positive control: a container
+/// created without a network flag under the same configuration joins the caller's network
+/// namespace (measured on Podman 6.2.1).
+fn host_network_probe(home: &str, uid: u32, image_id: &str) {
+    let (_scratch, root, request) = fixture(home, uid, "netns", &[]);
+    let conf = root.join("netns.conf");
+    fs::write(&conf, "[containers]\nnetns = \"host\"\n").unwrap();
+    let runtime = runtime();
+    let mut control = Command::new(&runtime[0]);
+    control.args(&runtime[1..]).args([
+        "run",
+        "--rm",
+        "--pull=never",
+        image_id,
+        "readlink",
+        "/proc/self/ns/net",
+    ]);
+    caller_env(&mut control, &conf);
+    let control = control.output().unwrap();
+    let mine = fs::read_link("/proc/self/ns/net").unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&control.stdout).trim(),
+        mine.to_str().unwrap(),
+        "positive control failed: netns = \"host\" did not put a container in this namespace, so the override would be vacuous: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    let run = root.join("run");
+    prepare(&request, &run);
+    let check = council_with(
+        &["gate", run.to_str().unwrap(), "check", "--execute"],
+        None,
+        &conf,
+    );
+    let vendor = run.join("jobs/sandbox-vendor/environment.json");
+    assert!(
+        vendor.exists(),
+        "the vendoring job did not run under netns = \"host\": {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let container = json(&vendor)["container"].clone();
+    // The vendoring container's own namespace, measured, is not this process's (the control's).
+    let theirs = container["network_namespace"].as_str().unwrap_or_default();
+    assert!(
+        theirs.starts_with("net:[") && theirs != mine.to_str().unwrap(),
+        "{container}"
+    );
+    assert_eq!(
+        container["controller_network_namespace"],
+        mine.to_str().unwrap()
+    );
+    let judged = container["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        judged.iter().any(|m| m == "/etc/resolv.conf tmpfs"),
+        "{judged:?}"
+    );
+    assert!(
+        judged.iter().all(|m| !m.starts_with("/sys/kernel")),
+        "{judged:?}"
+    );
+}
+
+/// Lane CN closing, row 1: an operator `containers.conf` `init_path` (here a harmless script in the
+/// scratch directory) is mounted at `/run/podman-init` in the probe as in every gate, accepted
+/// there once, and recorded with its identity as the controller sees it; the gate runs (its
+/// control). On `SELinux` the script is relabelled `container_file_t` (inside the scratch only).
+fn init_path_probe(home: &str, uid: u32) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let (_scratch, root, request) = fixture(home, uid, "init", &[]);
+    let init = root.join("ddf-cn-init.sh");
+    fs::write(
+        &init,
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n[ \"$1\" = \"--\" ] && shift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&init, fs::Permissions::from_mode(0o755)).unwrap();
+    let relabel = Command::new("chcon")
+        .args(["-t", "container_file_t"])
+        .arg(&init)
+        .output();
+    eprintln!(
+        "PROBE init_path chcon: {}",
+        match relabel {
+            Ok(done) if done.status.success() => "relabelled container_file_t".to_owned(),
+            Ok(done) => format!(
+                "not applied (status {:?}): no SELinux here, or not permitted",
+                done.status.code()
+            ),
+            Err(error) => format!("not run: {error}"),
+        }
+    );
+    let conf = root.join("init.conf");
+    fs::write(
+        &conf,
+        format!("[containers]\ninit_path = \"{}\"\n", init.display()),
+    )
+    .unwrap();
+    let run = root.join("run");
+    prepare(&request, &run);
+    let format = council_with(
+        &["gate", run.to_str().unwrap(), "format", "--execute"],
+        None,
+        &conf,
+    );
+    // The control: the gate ran (passed or failed on the fixture's formatting), not refused.
+    assert!(
+        matches!(format.status.code(), Some(0 | 7))
+            && run.join("jobs/gate-format/environment.json").exists(),
+        "control: the gate with a planted init program did not run: {}",
+        String::from_utf8_lossy(&format.stderr)
+    );
+    let recorded = json(&run.join("jobs/gate-format/environment.json"))["rootless"]["init"].clone();
+    assert!(
+        recorded["source_root"]
+            .as_str()
+            .is_some_and(|source| source.ends_with("/ddf-cn-init.sh")),
+        "{recorded}"
+    );
+    assert_eq!(
+        recorded["controller_identity"]["inode"],
+        fs::metadata(&init).unwrap().ino(),
+        "{recorded}"
+    );
 }
 
 /// A witness reached through a container-written directory symlink is refused, not followed.

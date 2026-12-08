@@ -48,7 +48,11 @@ fn status_human_shows_maturity_name() {
     let (code, stdout, _) = run(&["deploy", "status"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("L9 (Learning)"));
-    assert!(stdout.contains("not run by this command; run them with: just ci"));
+    // (register KI-362, lane CLI-2: it said "run them with: just ci" to a user of the binary)
+    assert!(stdout.contains(
+        "gates:    identity, format, compile, lint, test, fixture, contract (not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or just ci)\n"
+    ));
+    assert!(!stdout.contains("run them with: just ci"));
 }
 
 #[test]
