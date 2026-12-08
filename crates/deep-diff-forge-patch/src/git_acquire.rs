@@ -2959,9 +2959,35 @@ fn search_refused(
 /// `AT_EACCESS | AT_SYMLINK_NOFOLLOW`, so a link put in `dir`'s place after its `lstat` is asked
 /// about itself and not through. Ruling 1 on row 0 (Vesper's M1): an EACCES counts only when
 /// the object that answered it is a directory, asked after the access result through the same
-/// parent descriptor. With `AT_SYMLINK_NOFOLLOW` rustix makes no `faccessat` fallback where the
-/// kernel lacks `faccessat2` (Linux before 5.8): ENOSYS there, and the directory stays refused.
+/// parent descriptor. With `AT_SYMLINK_NOFOLLOW` rustix's Linux raw backend makes no `faccessat`
+/// fallback where the kernel lacks `faccessat2` (Linux before 5.8): ENOSYS there, and the
+/// directory stays refused.
 fn search_of(dir: &Path) -> std::io::Result<()> {
+    search_through(
+        dir,
+        |parent, name, flags| {
+            rustix::fs::accessat(parent, name, rustix::fs::Access::EXEC_OK, flags)
+        },
+        || {},
+    )
+}
+
+/// [`search_of`]'s steps, with its two seams passed in (ruling 2 on row 0 of lane PIDX, Vesper's
+/// M1 and L1: a deterministic seam around the two operations): `access` makes the access call
+/// (given the held parent descriptor, `dir`'s name and the flags), and `after_denial` runs after
+/// it has answered EACCES and before the type check. [`search_of`], the only caller outside the
+/// tests, passes the real `accessat` and a hook that does nothing, so nothing a release binary
+/// reads (no environment variable, file or global) changes what the search check does; the tests
+/// pass an `access` that records its flags and a hook that replaces `dir`.
+fn search_through(
+    dir: &Path,
+    mut access: impl FnMut(
+        &rustix::fd::OwnedFd,
+        &std::ffi::OsStr,
+        rustix::fs::AtFlags,
+    ) -> rustix::io::Result<()>,
+    mut after_denial: impl FnMut(),
+) -> std::io::Result<()> {
     use rustix::fs::{AtFlags, OFlags};
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return Err(std::io::Error::other("no parent to ask from"));
@@ -2972,12 +2998,7 @@ fn search_of(dir: &Path) -> std::io::Result<()> {
         rustix::fs::Mode::empty(),
     )
     .map_err(|_| std::io::Error::other("the parent could not be opened"))?;
-    match rustix::fs::accessat(
-        &parent,
-        name,
-        rustix::fs::Access::EXEC_OK,
-        AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
-    ) {
+    match access(&parent, name, AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW) {
         // Lane PIDX, ruling 1 on row 0 (Vesper's M1, her fix as she wrote it): the object that
         // answered EACCES is asked its type through the same parent descriptor, without following
         // it, after the access result; anything but a directory is an error with no errno (a
@@ -2985,6 +3006,7 @@ fn search_of(dir: &Path) -> std::io::Result<()> {
         // too: measured on Linux 7.3; so can a link whose own mode denies the search, where a
         // link's own mode is honoured). A directory replaced after this look is L3b.
         Err(rustix::io::Errno::ACCESS) => {
+            after_denial();
             let still_a_directory = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|found| rustix::fs::FileType::from_raw_mode(found.st_mode).is_dir());
             if still_a_directory {
@@ -4903,6 +4925,168 @@ mod runner_tests {
         }
         std::fs::remove_file(top.join("fifo000")).unwrap();
         assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// One case of [`the_type_check_follows_the_access_denial_and_sees_a_replacement`]: `dir` (a
+    /// mode-000 directory) searched through [`search_through`] with the real `accessat`; the hook
+    /// after the denial replaces `dir` by `replacement` ("file", "fifo", "link" to `shut`, or
+    /// nothing). Returns the search's result and whether the hook ran.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: `mkfifo` makes the FIFO that replaces the directory"
+    )]
+    fn replaced_after_denial(
+        dir: &Path,
+        replacement: Option<&str>,
+        shut: &Path,
+    ) -> (std::io::Result<()>, bool) {
+        let mut ran = false;
+        let search = search_through(
+            dir,
+            |parent, name, flags| {
+                rustix::fs::accessat(parent, name, rustix::fs::Access::EXEC_OK, flags)
+            },
+            || {
+                ran = true;
+                let Some(kind) = replacement else { return };
+                std::fs::remove_dir(dir).unwrap();
+                match kind {
+                    "file" => std::fs::write(dir, "f\n").unwrap(),
+                    "fifo" => assert!(
+                        std::process::Command::new("mkfifo")
+                            .arg(dir)
+                            .status()
+                            .is_ok_and(|done| done.success()),
+                        "mkfifo"
+                    ),
+                    _ => std::os::unix::fs::symlink(shut, dir).unwrap(),
+                }
+                if kind != "link" {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+                }
+            },
+        );
+        (search, ran)
+    }
+
+    /// Lane PIDX, ruling 2 on row 0 (Vesper's M1 of her confirming read, her falsifier): the type
+    /// check follows the access denial. Through the seam of [`search_through`], after the real
+    /// access call has answered EACCES for a mode-000 directory `D`, the hook replaces `D` by a
+    /// mode-000 regular file, a mode-000 FIFO or a link to a mode-000 directory; the real no-follow
+    /// `statat` through the held parent descriptor then runs. Named assertion: the replacement
+    /// gives no raw EACCES and is not passed (plant: the type check moved before the access call:
+    /// the replacement is passed with EACCES). The control, no replacement: passed. Each case runs
+    /// on its own thread under a bound of five seconds with the member's own non-blocking writer
+    /// (nothing here opens the FIFO: `statat` does not), and every fixture is removed at the end.
+    #[test]
+    fn the_type_check_follows_the_access_denial_and_sees_a_replacement() {
+        use rustix::fs::{Mode, OFlags};
+        let dir = Scratch::new("pidx-seam-order");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let errno = std::io::Error::from_raw_os_error;
+        let shut = top.join("shut000");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let bound = std::time::Duration::from_secs(5);
+        let mut got = Vec::new();
+        for (n, (member, replacement)) in [
+            ("(control) no replacement", None),
+            ("a mode-000 regular file", Some("file")),
+            ("a mode-000 FIFO", Some("fifo")),
+            ("a link to a mode-000 directory", Some("link")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let d = top.join(format!("D{n}"));
+            std::fs::create_dir(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let (sent, answer) = std::sync::mpsc::channel();
+            let (at, to) = (d.clone(), shut.clone());
+            let asking = std::thread::spawn(move || {
+                let _ = sent.send(replaced_after_denial(&at, replacement, &to));
+            });
+            let (search, ran) = if let Ok(done) = answer.recv_timeout(bound) {
+                done
+            } else {
+                got.push(format!(
+                    "{member}: the search check was held past {bound:?}"
+                ));
+                drop(rustix::fs::open(
+                    &d,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ));
+                let Ok(done) = answer.recv_timeout(bound) else {
+                    got.push(format!("{member}: still held after the member's writer"));
+                    continue;
+                };
+                done
+            };
+            asking.join().unwrap();
+            let passed = search_refused(&Ok(true), &search, &errno(EACCES));
+            if !ran {
+                got.push(format!(
+                    "{member}: NOT RUN: the access call did not answer EACCES ({search:?})"
+                ));
+            } else if replacement.is_none() {
+                if !passed {
+                    got.push(format!("{member}: expected passed=true, got {search:?}"));
+                }
+            } else if search.as_ref().err().and_then(std::io::Error::raw_os_error) == Some(EACCES)
+                || passed
+            {
+                got.push(format!(
+                    "{member}, put in D after the access denial: the type check did not see it \
+                     (a raw EACCES or passed: {search:?})"
+                ));
+            }
+            if replacement != Some("link") {
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            if replacement == Some("fifo") {
+                std::fs::remove_file(&d).unwrap();
+            }
+        }
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// Lane PIDX, ruling 2 on row 0 (Vesper's L1 of her confirming read): the access call asks
+    /// about `D` itself: through the seam of [`search_through`] its flags are recorded, and they
+    /// carry `AT_SYMLINK_NOFOLLOW` and `AT_EACCESS` (plant: `AT_SYMLINK_NOFOLLOW` removed from the
+    /// call: red by this assertion's words); a mode-000 directory is still passed.
+    #[test]
+    fn the_access_call_asks_about_the_directory_itself_with_the_effective_credentials() {
+        use rustix::fs::AtFlags;
+        let dir = Scratch::new("pidx-seam-flags");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let d = top.join("D");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut asked = Vec::new();
+        let search = search_through(
+            &d,
+            |parent, name, flags| {
+                asked.push(flags);
+                rustix::fs::accessat(parent, name, rustix::fs::Access::EXEC_OK, flags)
+            },
+            || {},
+        );
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            asked.len() == 1 && asked[0].contains(AtFlags::SYMLINK_NOFOLLOW),
+            "the access call's flags {asked:?} lack AT_SYMLINK_NOFOLLOW"
+        );
+        assert!(
+            asked[0].contains(AtFlags::EACCESS),
+            "the access call's flags {asked:?} lack AT_EACCESS"
+        );
+        let errno = std::io::Error::from_raw_os_error;
+        assert!(
+            search_refused(&Ok(true), &search, &errno(EACCES)),
+            "a mode-000 directory was not passed: {search:?}"
+        );
     }
 
     /// Lane PIDX, ruling 1 on row 0 (Vesper's M1), macOS only, where a link's own mode is
