@@ -317,6 +317,73 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `unsafe_added` keyword check still recognizes when `unsafe` is part of a longer Rust identifier.
 - `tool.scorer_sha256` changes.
 
+### Changed (lane UNI-4: a Python or JavaScript call whose name is spelled another way is read; four limits stated)
+
+- **A Python or JavaScript call whose name is spelled another way is reported** (register KI-394).
+  Python reads an identifier by its NFKC form, so `ｅval(y)`, `𝐞val(y)` and `ſubprocess.run(x)` call
+  `eval` and use `subprocess` (Python 3.15.2's `ast` reads those names); JavaScript reads an escape in
+  a name as its letter, so `\u0065val(y)` and `\u{65}val(y)` call `eval` (node v24.22.1 reaches it).
+  No release from 0.8.3 to the 0.11.2 candidate reported these (measured on six binaries). A second
+  reading of each Python line that holds a character past ASCII, and of each JavaScript or TypeScript
+  line that holds `\u`, now reads the tokens of the rules that read code with their name parts in
+  such a spelling: a Python character whose NFKC form is ASCII name text (a table of 944 characters
+  printed and checked by `scripts/nfkc_ascii_table.py` from the pinned Unicode 18.0.0 files), a
+  JavaScript escape (`\uXXXX` or `\u{…}`) that spells an ASCII letter, digit, `_` or `$`. Every other
+  byte of a token (a keyword, `True`, `new`, `true`, punctuation) is read only as written, and a line
+  on which the reading would spell a keyword of the language gets no second reading: Python 3.15.2
+  refuses `ｒaise NotImplementedError`, `ｄef test_x` and `ａsync def test_x`, node v24.22.1 refuses
+  `\u006eew Function` and `c\u0061tch`. The plain reading is kept: an item either reading finds is
+  one item, and an item only the second reading finds is new, never one release 0.8.3 listed, so it
+  never takes the place of one of those in the list of 32.
+- **Reports more than 0.11.2.** Those calls (`dynamic_eval`, `process_spawn`, `network_fetch`,
+  `test_removed`, `test_skipped`, `trivial_assert`, `stub_added`, as each rule's tokens are spelled).
+  On the comparison corpus (7,715 patches) one item more and none less against the 0.11.2 candidate,
+  the integration base and the published 0.11.1, plain and with every listed item compared: line 2 of
+  the evaluation corpus's own `evidence/python-nfkc-eval` (`result = ｅval(expr)`), a true item, which
+  the evaluation corpus now expects (154 declared misses, 126 of them evidence items). On 2,400
+  generated lines, each beside what Python 3.15.2 and node v24.22.1 read, no call either reaches was
+  missed. Its false items are of the classes stated below and in KI-379: a letter past ASCII, or an
+  escape of one, beside a spelled token (`éｅval(y)`, `\u{e9}\u0065val(y)`), and a `$` after a spelled
+  `XMLHttpRequest` or `child_process` (`new \u0058MLHttpRequest$()`).
+- **Reports less than 0.11.2:** nothing (the corpus figures above). A new item can still change which
+  later items of a full list of 32 are shown, as any new item can; the score and `signals` count
+  every item.
+- **Stated: the table's Unicode version.** The table is Unicode 18.0.0's. Python 3.15.2 has Unicode
+  17.0.0 and refuses a name holding U+209D, U+209E or U+209F (subscript w, y, z), which this reading
+  reads as `w`, `y`, `z`: a false item at most. The table is not described as Python's own: a test
+  holds it equal to Python 3.15.2's answer for every other character.
+- **Stated, not built: a module named in a string with escapes.** `require("child\u005fprocess")` and
+  `require("\x63hild_process")` are reported by no release; node requires `child_process` in each. A
+  string is data, and a name assembled or escaped inside one is the documented limit of a call
+  assembled at run time from strings.
+- **Stated, open (KI-393), for the readers.** In shell and YAML a `#` starts a comment only at the
+  start of a word (after an ASCII blank, or in shell after `;`, `&`, `|` or `(`). Any other character
+  straight before it, a U+FEFF or another invisible character included, makes the rest of the line
+  code for the matchers. bash 5.3.15 reads such a line as code too (a command named by that
+  character and `#`); PyYAML 6.0.3 reads it as a mapping key, except that a U+FEFF at the very start
+  of the file makes the first line a comment there, which the matchers read as code (KI-393).
+  GitHub's workflow parser was not measured.
+- **Stated, open (KI-405), for the readers; by make's manual; make was not run.** A `Makefile` is read
+  with the shell's comment rule, so `FOO = a# curl http://x/y` raises `network_fetch` on every release
+  measured (0.8.3 to the 0.11.2 candidate), where make, by its manual, reads `#` and what follows as a
+  comment outside a recipe.
+- **Stated, open (KI-395), for the readers.** In JavaScript and TypeScript, `$` after
+  `XMLHttpRequest` or `child_process`, and an identifier escape that spells a name character next to
+  a token (`\u{61}eval(`, `XMLHttpRequest\u0041`), do not stop a match, though node reads one longer
+  name; `\u{e9}eval(` is KI-379's case spelled with an escape (KI-395). Measured on the build of this
+  lane, the second reading adds to this family where the token itself is spelled with an escape:
+  `new \u0058MLHttpRequest$()`, `new \u0058MLHttpRequest\u{24}()`, `new \u0058MLHttpRequest\u0024()`,
+  `\u0063hild_process$.exec(c)` and `x = \u{e9}\u0065val(y)` are reported by it and by no release;
+  `new \u0058MLHttpRequest\u0041()` is not (the escape is read as `A`).
+- **Stated, a design limit (KI-399), for Luke.** A flagged module, callable or receiver bound to
+  another name is reported where a line holds the flagged token and nowhere else: measured on every
+  release from 0.8.3 to the 0.11.2 candidate, each line added alone, `import subprocess as sp` and `sp.run(x)`,
+  `xself.skipTest("fixture")`, `const e = eval; e(y);`, `window.fetch(u)`, `import osexec "os/exec"` and
+  `osexec.Command(y)`, `use std::process::{Command as XCommand};` and `XCommand::new("sh")` raise
+  nothing, while a JavaScript `require("child_process")` and a Rust `use
+  std::process::Command as XCommand;` raise `process_spawn` on their own line. There is no parser in
+  the evidence path; reading bindings would need one for each language, and the file around the hunk.
+
 ### Fixed
 
 - **What lane GATE's cuts left open in its tests is closed** (lane GATE-2, register KI-371; tests

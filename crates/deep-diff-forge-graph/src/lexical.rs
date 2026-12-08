@@ -55,6 +55,8 @@
 //!   the language reads as that name (Python's NFKC `ｅval`, JavaScript's escaped `\u0065val`)
 //!   is matched only by a second reading of the line that adds to this one (`evidence`,
 //!   KI-394); a module named in a string with escapes is not.
+//! - A name bound to a flagged module, callable or receiver (`import subprocess as sp`, a
+//!   renamed `self`, `use … as`) is read only where a line holds the flagged token itself (KI-399).
 //! - JSX text, a regex right after `if (…)`, a `case` inside a shell `$(…)` that a construct
 //!   above it confuses, and message text in a shell `${x:-…}` are read approximately.
 //!
