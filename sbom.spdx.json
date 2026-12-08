@@ -1,13 +1,13 @@
 {
   "SPDXID": "SPDXRef-DOCUMENT",
   "creationInfo": {
-    "created": "2026-12-08T00:31:40Z",
+    "created": "2026-12-08T07:38:24Z",
     "creators": [
       "Tool: deep-diff-forge scripts/security/generate_spdx_sbom.py"
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/9c2ee7b361c87dce006a4f8297931d9f",
+  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/e0106fc61b02757f8d32a26f9eb228c1",
   "name": "deep-diff-forge-cargo-lock-sbom",
   "packages": [
     {
@@ -3541,6 +3541,11 @@
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-signal-hook-90e1840f419317b3",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-unicode-segmentation-50bc3c61e7242234",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
