@@ -415,8 +415,8 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   `--judge PATH`, so the program is chosen by whoever installs the hooks and not at every stop
   by `PATH`. From 0.11.0 `agent setup --hooks` also takes `--judge PATH`, `--policy NAME` and
   `--ranker-dir DIR` and writes them into the session-start and stop commands (the judge and
-  the directory by their absolute paths, a judge that is no file and a directory that does
-  not exist refused with exit 2); give `agent doctor --gate` the same values, since it
+  the directory by their absolute paths, a judge that is no regular file refused with "--judge X: could not resolve this path to a regular file" (from 0.11.3; before, "--judge X: no such file", also for a directory or a dangling link) and a directory that does
+  not exist refused, each with exit 2); give `agent doctor --gate` the same values, since it
   compares them with the registered stop's: the judge by its absolute path, the policy by
   its name, and the ranker directory by the directory a stop lists (its path with every
   link resolved, so a relative path, a trailing `/` or a link to that directory is the
@@ -937,7 +937,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   session began); with a session a range may hold only those. The judge, the policy and the
   ranker directory are those of the first `Stop` hook in the form `agent setup --hooks`
   prints, in the settings the gate reads (each can be replaced with its option); the judge is
-  never looked up on `PATH`. A `--judge` that is not a regular file (a word without a `/` is a path from the current directory too, not a name looked up on `PATH`) does not stop the check: every unit is UNJUDGED with the reason "--judge X: no such file", setup's words for the same value (from 0.11.3; before, "forge-warden was not found (install it, or name it with --judge PATH)"), no ledger record is written, and the check exits 0, or 7 with `--require-pass`. With `--session ID` (the id Claude Code gives the hooks) the
+  never looked up on `PATH`. A `--judge` that is not a regular file (a word without a `/` is a path from the current directory too, not a name looked up on `PATH`) does not stop the check: every unit is UNJUDGED with the reason "--judge X: could not resolve this path to a regular file", setup's words for the same value (from 0.11.3; before, "forge-warden was not found (install it, or name it with --judge PATH)"), no ledger record is written, and the check exits 0, or 7 with `--require-pass`. With `--session ID` (the id Claude Code gives the hooks) the
   policy is read at the base that session recorded, and its state file, its list of the
   commits there when it began and its list of answered commits are opened for reading only:
   no lock is taken and nothing in the state directory is made or changed. Without a session

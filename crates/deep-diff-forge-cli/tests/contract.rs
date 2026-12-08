@@ -2840,14 +2840,20 @@ fn the_reference_quotes_the_readiness_and_advice_words_the_code_writes() {
     );
 }
 
+/// Lane CLI-2 (register KI-362): the product code of `source`, the part before its
+/// `#[cfg(test)] mod tests`.
+fn product_part(source: &str) -> &str {
+    source
+        .find("#[cfg(test)]\nmod tests")
+        .map_or(source, |at| &source[..at])
+}
+
 /// Lane CLI-2 (register KI-362): the string literal of the constant `name` in the product code of
 /// `source` (the part before its `#[cfg(test)] mod tests`, so that a test's expected string is
 /// never taken for it), without its quotes; a literal continued over lines with `\` is joined
 /// as the compiler joins it.
 fn product_const(source: &str, name: &str) -> String {
-    let product = source
-        .find("#[cfg(test)]\nmod tests")
-        .map_or(source, |at| &source[..at]);
+    let product = product_part(source);
     let start = format!("const {name}: &str =");
     let at = product
         .find(&start)
@@ -2911,16 +2917,18 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
     // base line of a check that judged nothing
     let check = repo_text("crates/deep-diff-forge-cli/src/agent_check.rs");
     let agent = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
-    let no_file = product_const(&check, "NO_SUCH_FILE");
+    let unresolved = product_const(&check, "JUDGE_UNRESOLVED");
     assert!(
-        agent.contains(&format!("\"--judge {{}}: {no_file}\"")),
+        product_part(&agent).contains("crate::agent_check::JUDGE_UNRESOLVED"),
         "agent check's words are setup's: agent.rs"
     );
     assert!(
-        hooks.contains(&format!(
-            "the reason \"--judge X: {no_file}\", setup's words"
-        )),
+        hooks.contains(&format!("the reason \"--judge X: {unresolved}\"")),
         "agent check's judge words: agent-hooks.md"
+    );
+    assert!(
+        hooks.contains(&format!("refused with \"--judge X: {unresolved}\"")),
+        "setup's judge words: agent-hooks.md"
     );
     let no_base = product_const(&check, "NO_BASE");
     assert!(

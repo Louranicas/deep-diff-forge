@@ -2595,11 +2595,12 @@ exit 0
 // ---- Lane CLI-2 of 0.11.3 (register KI-362, item 4): its members, kept together here ----
 
 /// Lane CLI-2, the ruling on its QUESTION 4: `agent check --judge X` where X is not a regular
-/// file (a name that does not exist, an absolute path that does not exist, a directory, a bare
-/// word that names a program on `PATH`) goes on as before: every unit UNJUDGED, no ledger record
+/// file (a name that does not exist, an absolute path that does not exist, a directory, a
+/// dangling link, a bare word that names a program on `PATH`) goes on as before: every unit UNJUDGED, no ledger record
 /// (`ledger: null`), exit 0, and 7 with `--require-pass`. Only the unit's reason changed: it says
-/// setup's words for the same value, "--judge X: no such file", where it said "forge-warden was
-/// not found (install it, or name it with --judge PATH)" to someone who named it. A bare word is
+/// setup's words for the same value, "--judge X: could not resolve this path to a regular file"
+/// (ruling 1 row 1), where it said "forge-warden was not found (install it, or name it with
+/// --judge PATH)" to someone who named it. A bare word is
 /// a path from the current directory and is never looked up on `PATH`: the program of that name
 /// on `PATH` does not run. The control: the judge the hook names judges the unit.
 #[test]
@@ -2620,10 +2621,13 @@ fn a_judge_named_that_is_no_file_is_said_in_setup_s_words() {
     );
     let missing = scratch.join("no-such-judge");
     let directory = scratch.join("home");
+    let dangling = scratch.join("dangling-judge");
+    std::os::unix::fs::symlink(scratch.join("nowhere"), &dangling).unwrap();
     for (named, path) in [
         ("nonexist", None),
         (missing.to_str().unwrap(), None),
         (directory.to_str().unwrap(), None),
+        (dangling.to_str().unwrap(), None),
         ("forge-warden", Some(on_path.as_path())),
     ] {
         let doc = check_json(&home, &root, &["--judge", named], path);
@@ -2636,7 +2640,7 @@ fn a_judge_named_that_is_no_file_is_said_in_setup_s_words() {
             assert_eq!(unit["outcome"], "unjudged", "{named}: {unit:#}");
             assert_eq!(
                 unit["reason"],
-                format!("--judge {named}: no such file"),
+                format!("--judge {named}: could not resolve this path to a regular file"),
                 "{named}: the reason"
             );
         }
@@ -2644,7 +2648,7 @@ fn a_judge_named_that_is_no_file_is_said_in_setup_s_words() {
         assert_eq!((code, stderr.as_str()), (0, ""), "{named}: {stdout}");
         assert!(
             stdout.starts_with(&format!(
-                "The uncommitted change: UNJUDGED: --judge {named}: no such file\n"
+                "The uncommitted change: UNJUDGED: --judge {named}: could not resolve this path to a regular file\n"
             )),
             "{named}: the text form: {stdout}"
         );
@@ -2677,7 +2681,10 @@ fn a_stop_whose_hook_names_a_missing_judge_keeps_its_words() {
         stdout.contains("forge-warden was not found (install it, or name it with --judge PATH)"),
         "{stdout}"
     );
-    assert!(!stdout.contains("no such file"), "{stdout}");
+    assert!(
+        !stdout.contains("could not resolve this path to a regular file"),
+        "{stdout}"
+    );
 }
 
 /// Lane CLI-2, item 4's second half: a check that stops before it judges (no judge: the

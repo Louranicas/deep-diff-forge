@@ -585,10 +585,12 @@ changes (register KI-362, its six items of 2026-12-06).
   the Stop hook it found as this chain's (its detail says why)"; where the repository could not be
   read it says "not checked: it needs the repository", as `hooks_registered` does; with no Stop
   hook registered its words stay. The link is not ready in each case and the exit status stays 7.
-- **Reports differently than 0.11.2: `agent check --judge X`, where X is not a regular file, says
-  so in setup's words.** Each unit's reason said "forge-warden was not found (install it, or name
-  it with --judge PATH)" to someone who had named it; it now says "--judge X: no such file", the
-  words `agent setup --hooks` refuses the same value with. The check goes on as before: every unit
+- **Reports differently than 0.11.2: `agent check --judge X` and `agent setup --hooks --judge X`,
+  where X is not a regular file, say so in the same words.** Each unit's reason in `agent check`
+  said "forge-warden was not found (install it, or name it with --judge PATH)" to someone who had
+  named it; it now says "--judge X: could not resolve this path to a regular file". `agent setup
+  --hooks` refused the same value with "--judge X: no such file", also where X is a directory or a
+  dangling link; it now refuses it with the same words as the check, exit 2 as before. The check goes on as before: every unit
   UNJUDGED, no ledger record, exit 0, and 7 with `--require-pass` (a refusal before the check was
   considered and not made: it would change an exit status). A word without a `/` is a path from
   the current directory, as before, and is not looked up on `PATH`. A stop whose hook names a judge

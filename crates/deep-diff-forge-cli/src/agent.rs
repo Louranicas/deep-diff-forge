@@ -209,7 +209,11 @@ fn judged_options(args: &[String], hooks: bool) -> Vec<(&'static str, String)> {
         Ok(path) => Some(path.to_string_lossy().into_owned()),
         Err(_) => match crate::flag_value(args, "--judge") {
             Some(named) => {
-                setup_refused(&format!("--judge {}: no such file", display_safe(&named)))
+                setup_refused(&format!(
+                    "--judge {}: {}",
+                    display_safe(&named),
+                    crate::agent_check::JUDGE_UNRESOLVED
+                ))
             }
             None => None,
         },

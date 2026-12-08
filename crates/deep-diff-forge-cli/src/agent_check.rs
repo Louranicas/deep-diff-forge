@@ -18,9 +18,10 @@ use std::path::Path;
 const NO_BASE: &str =
     "base: not named: the check judged nothing (the UNJUDGED line above says why)";
 
-/// The words after `--judge X: ` for a judge named that is no regular file: setup's words for the
-/// same value (`agent.rs`, `judged_options`).
-const NO_SUCH_FILE: &str = "no such file";
+/// The words after `--judge X: ` for a judge named that is no regular file, in `agent check`'s
+/// unit reason and in `agent setup`'s refusal (`agent.rs`, `judged_options`): a directory or a
+/// dangling link is not "no such file" (lane CLI-2, ruling 1 row 1, Astra's words).
+pub(crate) const JUDGE_UNRESOLVED: &str = "could not resolve this path to a regular file";
 
 pub(crate) const CHECK_USAGE: &str = "deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]";
 
@@ -168,7 +169,7 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
     // stay)
     let named_no_file = crate::flag_value(args, "--judge")
         .filter(|named| !Path::new(named).is_file())
-        .map(|named| format!("--judge {}: {NO_SUCH_FILE}", display_safe(&named)));
+        .map(|named| format!("--judge {}: {JUDGE_UNRESOLVED}", display_safe(&named)));
     let same_inputs = differs.is_empty();
     let tips = lists
         .as_ref()
