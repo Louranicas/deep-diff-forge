@@ -1660,8 +1660,17 @@ fn bench_cmd(opts: &[String]) {
 }
 
 const EVAL_USAGE: &str = "deep-diff-forge eval [--corpus DIR] [--json]";
-/// What an `eval` that failed without `--corpus` says after its error: which corpus it read.
+/// What an `eval` that could not read its corpus without `--corpus` says after its error: which
+/// corpus it looked for, and how to reach it.
 const EVAL_DEFAULT_CORPUS: &str = "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR";
+/// What an `eval` without `--corpus` whose corpus was read and is not valid says after its error
+/// (lane CLI-2, ruling 1 row 7, the Claude reviewer's words: the clone's-root advice does not fit
+/// a damaged corpus in a clone).
+const EVAL_DEFAULT_READ: &str =
+    "note: the corpus read is fixtures/eval under the current directory";
+/// What an `eval` with `--corpus` says after its error, before the path it was given (Astra's
+/// words: the path need not be a directory).
+const EVAL_GIVEN_CORPUS: &str = "note: corpus path supplied with --corpus:";
 
 /// `eval`: score the engine against the labelled corpus in DIR (default `fixtures/eval`) and
 /// print `deep-diff-forge.eval.v0` (`--json`) or a summary, which lists each declared miss. Exit 0
@@ -1685,12 +1694,11 @@ fn eval_cmd(opts: &[String]) {
             eprintln!("error: eval: {}", display_safe(&err.to_string()));
             // (which corpus that was: the error names a file of it only; register KI-362)
             if let Some(dir) = &named {
-                eprintln!(
-                    "note: the corpus is the directory --corpus names: {}",
-                    display_safe(dir)
-                );
-            } else {
+                eprintln!("{EVAL_GIVEN_CORPUS} {}", display_safe(dir));
+            } else if matches!(err, eval::EvalError::Read(_)) {
                 eprintln!("{EVAL_DEFAULT_CORPUS}");
+            } else {
+                eprintln!("{EVAL_DEFAULT_READ}");
             }
             std::process::exit(match err {
                 eval::EvalError::Read(_) | eval::EvalError::Encoding(_) => exit::IO,

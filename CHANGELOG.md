@@ -615,11 +615,14 @@ changes (register KI-362, its six items of 2026-12-06).
   `--base`; it now says "base: not reported: the check stopped before it judged (the UNJUDGED line
   above says why)". The `--json` form keeps `base: null`. A judge named with `--judge` that cannot
   be used is not such a stop: the check can still have a resolved base and unjudged units.
-- **Reports differently than 0.11.2: an `eval` that fails names its corpus.** Outside a clone it
-  said only "error: eval: MANIFEST.json: No such file or directory (os error 2)". The error is now
-  followed by "note: the default corpus is fixtures/eval under the current directory: run eval
-  from a clone's root or give --corpus DIR", or, with `--corpus`, "note: the corpus is the
-  directory --corpus names: DIR". The error line and the exit status stay.
+- **Reports differently than 0.11.2: an eval that cannot read or validate its corpus names the
+  selected path.** Outside a clone it said only "error: eval: MANIFEST.json: No such file or
+  directory (os error 2)". Without `--corpus`, the error is now followed by "note: the default
+  corpus is fixtures/eval under the current directory: run eval from a clone's root or give
+  --corpus DIR" where the corpus could not be read, and by "note: the corpus read is fixtures/eval
+  under the current directory" where it was read and is not valid; with `--corpus`, by "note:
+  corpus path supplied with --corpus: DIR". The error line and the exit status stay; a scored
+  failure (exit 7) prints no note.
 - **Reports differently than 0.11.2: `deploy status` says where its gates run.** It said "(not run
   by this command; run them with: just ci)" to a user of the binary, who has no justfile; it now
   says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or

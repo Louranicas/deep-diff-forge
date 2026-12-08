@@ -1051,44 +1051,78 @@ fn the_figures_in_the_documents_are_the_measured_ones() {
     assert!(gate.contains(&cases), "{cases} in: {gate}");
 }
 
-/// Register KI-362, lane CLI-2, item 5: `eval` outside a clone said only "error: eval:
-/// MANIFEST.json: No such file or directory (os error 2)", naming neither the corpus nor
-/// `--corpus`. Its error now has a note after it: without `--corpus`, the default corpus and how
-/// to reach it; with it, the directory it named. The error line and the exit status (3) stay.
-/// The control: the corpus of the repository is scored from its root.
+/// Register KI-362, lane CLI-2, item 5 and ruling 1 row 7: `eval` outside a clone said only
+/// "error: eval: MANIFEST.json: No such file or directory (os error 2)", naming neither the corpus
+/// nor `--corpus`. Its error now has a note after it: with `--corpus`, the path it was given
+/// (also a regular file, which is no directory); without it, where the corpus could not be read,
+/// the default corpus and how to reach it, and where it was read and is not valid (a manifest
+/// `{}`), that it read the default corpus. The error line and the exit status (3, 4) stay. A
+/// scored failure (exit 7) prints no note. The control: the corpus of the repository is scored
+/// from its root.
 #[test]
 fn an_eval_that_fails_names_its_corpus() {
     let empty = Scratch::new("eval-no-corpus");
     let missing = empty.join("nowhere");
-    for (args, note) in [
+    let file = empty.join("corpus-file");
+    std::fs::write(&file, "x\n").unwrap();
+    let damaged = Scratch::new("eval-damaged-corpus");
+    std::fs::create_dir_all(damaged.join("fixtures/eval")).unwrap();
+    std::fs::write(damaged.join("fixtures/eval/MANIFEST.json"), "{}").unwrap();
+    let read_error = |os: &str| format!("error: eval: MANIFEST.json: {os}");
+    for (cwd, args, code, error, note) in [
         (
+            empty.path(),
             &["eval"][..],
+            3,
+            read_error("No such file or directory (os error 2)"),
             "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR".to_owned(),
         ),
         (
+            empty.path(),
             &["eval", "--corpus", missing.to_str().unwrap()],
-            format!(
-                "note: the corpus is the directory --corpus names: {}",
-                missing.display()
-            ),
+            3,
+            read_error("No such file or directory (os error 2)"),
+            format!("note: corpus path supplied with --corpus: {}", missing.display()),
+        ),
+        (
+            empty.path(),
+            &["eval", "--corpus", file.to_str().unwrap()],
+            3,
+            read_error("Not a directory (os error 20)"),
+            format!("note: corpus path supplied with --corpus: {}", file.display()),
+        ),
+        (
+            damaged.path(),
+            &["eval"],
+            4,
+            "error: eval: MANIFEST.json is not deep-diff-forge.eval-manifest.v0".to_owned(),
+            "note: the corpus read is fixtures/eval under the current directory".to_owned(),
         ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
-            .current_dir(empty.path())
+            .current_dir(cwd)
             .args(args)
             .output()
             .expect("run");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(3), "{args:?}: {stderr}");
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
         assert!(out.stdout.is_empty(), "{args:?}");
-        assert_eq!(
-            stderr,
-            format!(
-                "error: eval: MANIFEST.json: No such file or directory (os error 2)\n{note}\n"
-            ),
-            "{args:?}: the note"
-        );
+        assert_eq!(stderr, format!("{error}\n{note}\n"), "{args:?}: the note");
     }
+    // a scored failure is no corpus error: no note (a case's patch the parser refuses, as in
+    // a_refused_case_is_reported_and_the_batch_continues)
+    let copy = Copy::new("cli2-scored-failure");
+    let path = copy.0.join("evidence/bash-dev-tcp.patch");
+    let patch = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("@@ -1,1 +1,3 @@\n set -eu\n", "@@ -5 +5,2 @@\n-set -eu\n");
+    std::fs::write(&path, &patch).unwrap();
+    edit_case(&copy, "evidence/bash-dev-tcp", |c| {
+        c["sha256"] = deep_diff_forge_core::sha256_hex(patch.as_bytes()).into();
+    });
+    let (code, _, stderr) = eval(&copy.0);
+    assert_eq!(code, 7, "a scored failure: {stderr}");
+    assert!(!stderr.contains("note:"), "a scored failure prints no note: {stderr}");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .current_dir(&root)

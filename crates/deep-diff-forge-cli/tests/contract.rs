@@ -2960,6 +2960,16 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         commands.contains(&format!("the error is followed by \"{corpus}\"")),
         "eval's note: commands.md"
     );
+    let read = product_const(&main, "EVAL_DEFAULT_READ");
+    assert!(
+        commands.contains(&format!("is not valid, by \"{read}\"")),
+        "eval's note for a corpus read: commands.md"
+    );
+    let given = product_const(&main, "EVAL_GIVEN_CORPUS");
+    assert!(
+        commands.contains(&format!("with --corpus, by \"{given} DIR\"")),
+        "eval's note for --corpus: commands.md"
+    );
     // item 6: where deploy status says the gates run
     let gates = product_const(&main, "DEPLOY_GATES_RUN");
     assert!(
