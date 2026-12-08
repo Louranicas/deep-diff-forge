@@ -22683,29 +22683,55 @@ fn a_record_of_the_refs_that_cannot_be_used_is_said_and_never_silent() {
     }
 }
 
-/// The record of the refs when there are more than a start records (100,000): the start records
-/// why, and every stop of the session says it (lane HOOKS-2, register KI-401). The refs are
-/// written into `packed-refs` directly.
+/// The record of the refs when it cannot be made at the start (lane HOOKS-2, register KI-401;
+/// ruling 1, row 1, the Claude reviewer's H1): the start records the session all the same, its
+/// stops judge as the base does (a failing commit blocks, then stands; the judge runs once), and
+/// every stop says "the standing line is not available" and why. Two repositories, the refs
+/// written into `packed-refs` directly at the base commit: 100,001 short names (more refs than a
+/// start records), and the reviewer's shape, 130,000 names of 1,529 bytes, whose named listing
+/// passed 192 MiB and failed the whole start before (base: BLOCK, then FAIL STANDS, the judge
+/// run once; the build before this row: every stop UNJUDGED, the judge never run). Both are
+/// counted now (`--count`), so both are more refs than a start records.
 #[test]
-fn more_refs_than_a_start_records_are_said_at_every_stop() {
-    let scratch = Scratch::new("hook-refs-past-the-bound");
-    let root = repository(&scratch);
-    let (script, _, _) = failing_judge(&scratch);
-    let head = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
-    let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
-    for n in 0..100_001 {
-        use std::fmt::Write as _;
-        let _ = writeln!(packed, "{head} refs/heads/b{n:06}");
-    }
-    std::fs::write(root.join(".git/packed-refs"), packed).unwrap();
-    start(&root, "s");
-    for _ in 0..2 {
-        let said = allowed(&stop_from(&root, "s", &script)).to_owned();
+fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
+    for (refs, name_bytes) in [(100_001_usize, 0_usize), (130_000, 1_529)] {
+        let case = format!("{refs} refs of {name_bytes} bytes");
+        let scratch = Scratch::new("hook-refs-past-the-bound");
+        let root = repository(&scratch);
+        let (script, log, _) = failing_judge(&scratch);
+        let head = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for n in 0..refs {
+            use std::fmt::Write as _;
+            let name = format!("refs/heads/b{n:06}");
+            let padding = "x".repeat(name_bytes.saturating_sub(name.len()));
+            let _ = writeln!(packed, "{head} {name}{padding}");
+        }
+        std::fs::write(root.join(".git/packed-refs"), packed).unwrap();
+        start(&root, "s");
+        silence_a_lint(&root);
+        git(&root, &["commit", "--quiet", "-am", "work"]);
+        let work = short(&root, "HEAD");
+        let first = stop_from(&root, "s", &script);
+        let reason = blocked(&first);
         assert!(
-            said.contains("were not recorded (the repository has more refs than a session's start records (100000 at most))")
-                || said.contains("what this session's start recorded of its refs"),
-            "{said}"
+            reason.contains(&format!("Commit {work}: FAIL\n")),
+            "{case}: {reason}"
         );
+        assert!(
+            reason.contains("The standing line is not available: the repository has more refs than a session's start records (100000 at most)."),
+            "{case}: {reason}"
+        );
+        let second = allowed(&stop_from(&root, "s", &script)).to_owned();
+        assert!(
+            second.starts_with("deep-diff-forge: FAIL STANDS. "),
+            "{case}: {second}"
+        );
+        assert!(
+            second.contains("what this session's start recorded of its refs"),
+            "{case}: the second stop does not count it: {second}"
+        );
+        assert_eq!(runs(&log), 1, "{case}");
     }
 }
 

@@ -2106,28 +2106,63 @@ pub fn ref_snapshot(
     repo: &Path,
     options: &GitAcquireOptions,
 ) -> Result<Vec<(String, String)>, GitAcquireError> {
+    listed_refs(repo, options, &[])
+}
+
+/// The refs of the repository containing `repo` whose commit `commit` leads to now, as
+/// [`ref_snapshot`] lists them (`git for-each-ref --contains`): what a stop compares with the
+/// refs there were when its session began, for one commit with a recorded verdict (lane HOOKS-2,
+/// ruling 1, row 2: a test per commit with a verdict, never a walk of every moved ref's history).
+///
+/// # Errors
+/// As [`ref_snapshot`]; `commit` not a full commit id is refused.
+pub fn refs_containing(
+    repo: &Path,
+    commit: &str,
+    options: &GitAcquireOptions,
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    if !is_object_id(commit) {
+        return Err(refused("a commit id in the list is not one"));
+    }
+    let contains = format!("--contains={commit}");
+    listed_refs(repo, options, &[OsStr::new(&contains)])
+}
+
+/// [`ref_snapshot`] with `extra` options of `git for-each-ref` before its patterns.
+fn listed_refs(
+    repo: &Path,
+    options: &GitAcquireOptions,
+    extra: &[&OsStr],
+) -> Result<Vec<(String, String)>, GitAcquireError> {
     let runner = Runner {
         options,
         cwd: repo.to_path_buf(),
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
     };
-    let listing = runner.run(
-        "git for-each-ref",
-        &[
-            OsStr::new("for-each-ref"),
-            OsStr::new(
-                "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00",
-            ),
-        ],
-        &[0],
-        NAMED_LISTING_CAP,
-    )?;
+    // (one more than the bound, so that a repository past it is known without its whole listing)
+    let count = format!("--count={}", SNAPSHOT_REFS_CAP + 1);
+    let mut args = vec![
+        OsStr::new("for-each-ref"),
+        OsStr::new(&count),
+        OsStr::new(
+            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00",
+        ),
+    ];
+    args.extend_from_slice(extra);
+    let listing = runner.run("git for-each-ref", &args, &[0], NAMED_LISTING_CAP)?;
     let unreadable = || refused("git for-each-ref wrote a line that cannot be read");
     let mut found = Vec::new();
+    let mut listed = 0_usize;
     // each record is the format, a zero byte, and the newline Git ends a line with
     let mut rest = listing.as_slice();
     while !rest.is_empty() {
+        listed += 1;
+        if listed > SNAPSHOT_REFS_CAP {
+            return Err(refused(format!(
+                "the repository has more refs than a session's start records ({SNAPSHOT_REFS_CAP} at most)"
+            )));
+        }
         let end = rest
             .windows(2)
             .position(|pair| pair == b"\0\n")
@@ -2149,11 +2184,6 @@ pub fn ref_snapshot(
             .ok_or_else(unreadable)?;
         if name.is_empty() {
             return Err(unreadable());
-        }
-        if found.len() == SNAPSHOT_REFS_CAP {
-            return Err(refused(format!(
-                "the repository has more refs than a session's start records ({SNAPSHOT_REFS_CAP} at most)"
-            )));
         }
         found.push((ref_name_digest(name), commit.to_owned()));
     }

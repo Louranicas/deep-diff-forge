@@ -52,9 +52,9 @@ use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
 use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, GitEnvironment, HeadState, InputGuards,
     JudgePatchError, Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
-    dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains, head_state,
-    judge_patch_probed, named_commits, named_commits_seen, ref_snapshot, repository_dirs,
-    staged_patch, worktrees,
+    dirty_submodules, file_at_commit, has_commits_beyond, has_uncommitted_changes, head_contains,
+    head_state, judge_patch_probed, named_commits, named_commits_seen, ref_snapshot,
+    refs_containing, repository_dirs, staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -3255,6 +3255,21 @@ struct Work {
 /// `session` is the stem of the session's state file ([`session_stem`]), which the keyed digest
 /// of the refs binds them to ([`refs_keyed`]).
 fn record(place: &Place, session: &str, deadline: Deadline) -> Result<Recorded, Why> {
+    record_with(place, session, deadline, &ref_snapshot)
+}
+
+/// How a session's start lists its refs ([`ref_snapshot`]; the tests give it each way a listing
+/// can fail).
+type RefListing =
+    dyn Fn(&Path, &GitAcquireOptions) -> Result<Vec<(String, String)>, GitAcquireError>;
+
+/// [`record`], the refs listed by `snapshot`.
+fn record_with(
+    place: &Place,
+    session: &str,
+    deadline: Deadline,
+    snapshot: &RefListing,
+) -> Result<Recorded, Why> {
     let failed = |text: String| Why::new(ReasonClass::PlaceGitFailed, text);
     let Some(top) = place.top.to_str() else {
         return Err(failed("the project's path is not UTF-8".to_owned()));
@@ -3335,11 +3350,36 @@ fn record(place: &Place, session: &str, deadline: Deadline) -> Result<Recorded, 
         by_start: false,
         refs: Refs::Before,
     };
+    let refs = record_refs(&mut project, place, session, deadline, snapshot);
+    Ok((project, tips, refs))
+}
+
+/// The refs at a session's start, for [`record`]: the lines of the refs file when they were
+/// listed, with `project.refs` set to what is recorded of them.
+fn record_refs(
+    project: &mut Project,
+    place: &Place,
+    session: &str,
+    deadline: Deadline,
+    snapshot: &RefListing,
+) -> Option<Vec<String>> {
     // Every ref and the commit it leads to (state v14; lane HOOKS-2, register KI-401): what a
     // stop compares the refs with to name a commit with a recorded FAIL or HOLD that a ref this
-    // session created or moved leads to. A refusal (more refs than a start records) is recorded
-    // as such and said at every stop; any other failure records nothing, as for the tips.
-    let refs = match ref_snapshot(&place.top, &deadline.git()) {
+    // session created or moved leads to. It is advice: whatever keeps it from being made (more
+    // refs than a start records, a listing over its budget, a Git that fails, its own time) is
+    // recorded as why and said at every stop as "the standing line is not available", and
+    // nothing else of the record changes: the project, the base and the tips are recorded as
+    // without it (ruling 1 of the lane, row 1: a failed snapshot failed the whole start, and a
+    // stop the base blocked was UNJUDGED with its judge never run).
+    let options = deadline.sooner_by(SNAPSHOT_RESERVE).within(SNAPSHOT_TIME);
+    let found = if options.left().is_zero() {
+        Err(GitAcquireError::InvalidSelection {
+            detail: "no time was left for it at the session's start".to_owned(),
+        })
+    } else {
+        snapshot(&place.top, &options.git())
+    };
+    match found {
         Ok(found) => {
             let lines: Vec<String> = found
                 .into_iter()
@@ -3349,7 +3389,7 @@ fn record(place: &Place, session: &str, deadline: Deadline) -> Result<Recorded, 
             project.refs = Refs::Recorded {
                 sha256,
                 count: lines.len(),
-                keyed: refs_keyed(&text, session, &project),
+                keyed: refs_keyed(&text, session, project),
             };
             Some(lines)
         }
@@ -3358,17 +3398,20 @@ fn record(place: &Place, session: &str, deadline: Deadline) -> Result<Recorded, 
             None
         }
         Err(error) => {
-            return Err(Why::new(
-                git_class(&error),
-                format!(
-                    "the refs that are there as the session begins could not be listed: {}",
-                    git_words(&error)
-                ),
+            project.refs = Refs::Unrecorded(format!(
+                "the refs there were when this session began could not be listed: {}",
+                git_words(&error)
             ));
+            None
         }
-    };
-    Ok((project, tips, refs))
+    }
 }
+
+/// The most of a session's start that its record of the refs takes ([`record`]).
+const SNAPSHOT_TIME: Duration = Duration::from_secs(3);
+/// What a session's start keeps for itself after its record of the refs: the snapshot never
+/// takes it ([`record`]).
+const SNAPSHOT_RESERVE: Duration = Duration::from_secs(3);
 
 /// What [`record`] records: the project, the tips and the refs (each `None` when there is no
 /// list of it to write).
@@ -7365,116 +7408,125 @@ fn unseen_unit(top: &Path, cause: &str) -> TreeJudged {
     }
 }
 
-/// What a stop says of the commits that already have a FAIL, FAIL STANDS or HOLD recorded in
-/// the project's ledger ([`crate::ledger::Frontier::held_as`]) and that a ref this session
-/// created or changed leads to now while that ref's value at the session's start did not
-/// (lane HOOKS-2, register KI-401; Vesper's boundary, answer 1 of the lane). Such a commit is
-/// neither the session's (the start's tips lead to it) nor judged again (it has a verdict), and
-/// a later session that reset to it, merged it, pushed it or made it again was told nothing.
-///
-/// One note a commit, its full id and its class only, said as every note is (in full once in
-/// the session, then counted at every stop while true): words beside the decision, never a unit
-/// that holds, never a record, never a pass. A ref that already led to the commit at the start
-/// says nothing, even when it was deleted and made again or moved on over it: the line speaks of
-/// what this session changed (the state-delta boundary). Not named: a commit `asked` (judged in
-/// this session or at this stop: its own unit says it). A session whose state is of a schema
-/// before v14 says nothing, as before; one whose start recorded none says why at every stop; one
-/// whose record cannot be used (`start` is `Err`) gets an UNJUDGED unit with the cause, never
-/// the silence of a session that had no record. The refs now, and what each moved ref leads to,
-/// are read in the stop's time for looking; what cannot be read is said.
-fn standing_verdicts(
-    stopping: &Stopping<'_>,
-    start: Result<StartRefs, String>,
-    asked: &BTreeSet<String>,
-) -> (Vec<Note>, Option<TreeJudged>) {
-    let what = "what this session's start recorded of its refs";
-    let start = match start {
-        Ok(StartRefs::Before) => return (Vec::new(), None),
-        Ok(StartRefs::Unrecorded(why)) => {
-            return (
-                vec![Note {
-                    name: what.to_owned(),
-                    text: format!(
-                        "The refs there were when this session began were not recorded ({}): a commit with a recorded FAIL or HOLD that a ref this session created or moved leads to is not named at its stops.",
-                        deep_diff_forge_core::display_safe(&why)
-                    ),
-                    standing: 0,
-                }],
-                None,
-            );
-        }
-        Ok(StartRefs::Listed(start)) => start,
-        Err(why) => {
-            return (
-                Vec::new(),
-                Some(TreeJudged {
-                    tag: String::new(),
-                    what: "The commits with a recorded verdict".to_owned(),
-                    judged: Some(Judged::Unjudged {
-                        reason: why,
-                        class: ReasonClass::StateListsDamaged,
-                    }),
-                    holds: Holds::Now,
-                }),
-            );
-        }
-    };
-    let held = &stopping.frontier.held_as;
-    if held.keys().all(|id| asked.contains(id)) {
-        return (Vec::new(), None);
+/// The most of a stop's time that its standing line takes ([`standing_line`]), after the
+/// decision and never from the stop's reserve.
+const STANDING_TIME: Duration = Duration::from_secs(5);
+
+/// The unit a stop says when the record of the refs there were at the session's start cannot be
+/// used (`why`, [`Session::refs_at_start`]): UNJUDGED, never the silence of a session that had
+/// no record (Vesper, answer 1 of lane HOOKS-2).
+fn damaged_refs_unit(why: &str) -> TreeJudged {
+    TreeJudged {
+        tag: String::new(),
+        what: "The commits with a recorded verdict".to_owned(),
+        judged: Some(Judged::Unjudged {
+            reason: why.to_owned(),
+            class: ReasonClass::StateListsDamaged,
+        }),
+        holds: Holds::Now,
     }
-    let top = &stopping.work.place.top;
-    let git = stopping.look.git();
-    let cannot = |error: &GitAcquireError| {
+}
+
+/// What a stop says, after its decision, of the commits that already have a FAIL, FAIL STANDS
+/// or HOLD recorded in the project's ledger ([`crate::ledger::Frontier::held_as`]) and that a ref
+/// which was absent or pointed elsewhere when the session began leads to now, while that ref's
+/// starting value did not (lane HOOKS-2, register KI-401; Vesper's boundary, answer 1 of the
+/// lane): the standing line.
+///
+/// One note a commit, its full id and its class only, said as every note is: words beside the
+/// decision, never a unit, never a record, never a pass. A ref that already led to the commit at
+/// the start says nothing, even when it was deleted and made again or moved on over it (the
+/// state-delta boundary). Not named: a commit `asked` (judged in this session or at this stop).
+/// `start` is `None` where the record cannot be used: that is a unit of the stop
+/// ([`damaged_refs_unit`]), and nothing is said here. A session whose state is of a schema
+/// before v14 says nothing, as before.
+///
+/// The cost follows the commits with a verdict and the refs that lead to them, never the
+/// history's length (ruling 1, row 2): for each such commit one listing of the refs that contain
+/// it, and for a ref that existed at the start one test whether its starting value led to the
+/// commit. Whatever keeps the line from being made (no record at the start, a Git that fails,
+/// the line's own time, `deadline`) is said as "the standing line is not available", and
+/// nothing else of the stop changes.
+fn standing_line(
+    place: &Place,
+    start: Option<StartRefs>,
+    frontier: &crate::ledger::Frontier,
+    asked: &BTreeSet<String>,
+    deadline: Deadline,
+) -> Vec<Note> {
+    let what = "what this session's start recorded of its refs";
+    let unavailable = |why: String| {
         vec![Note {
             name: what.to_owned(),
             text: format!(
-                "The refs could not be compared with the ones there were when this session began ({}): a commit with a recorded FAIL or HOLD that a ref this session created or moved leads to may not be named.",
-                git_words(error)
+                "The standing line is not available: {}.",
+                deep_diff_forge_core::display_safe(&why)
             ),
             standing: 0,
         }]
     };
-    let now = match ref_snapshot(top, &git) {
-        Ok(now) => now,
-        Err(error) => return (cannot(&error), None),
+    let start = match start {
+        None | Some(StartRefs::Before) => return Vec::new(),
+        Some(StartRefs::Unrecorded(why)) => return unavailable(why),
+        Some(StartRefs::Listed(start)) => start,
     };
-    // each ref made or moved since the start, with what it led to then (none: made since)
-    let mut moved: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    for (name, commit) in now {
-        match start.get(&name) {
-            Some(then) if *then == commit => {}
-            then => {
-                moved.insert((commit, then.cloned()));
+    let held = &frontier.held_as;
+    let top = &place.top;
+    let out_of_time = || {
+        unavailable(format!(
+            "the refs could not all be compared with the ones there were when this session began in the {} seconds this stop has for it",
+            STANDING_TIME.as_secs()
+        ))
+    };
+    let mut named = Vec::new();
+    for (id, class) in held.iter().filter(|(id, _)| !asked.contains(*id)) {
+        if deadline.left().is_zero() {
+            return out_of_time();
+        }
+        let containing = match refs_containing(top, id, &deadline.git()) {
+            Ok(containing) => containing,
+            Err(GitAcquireError::TimedOut { .. }) => return out_of_time(),
+            Err(error) => {
+                return unavailable(format!(
+                    "the refs that lead to a commit could not be listed: {}",
+                    git_words(&error)
+                ));
+            }
+        };
+        let mut speaks = false;
+        for (name, now) in &containing {
+            speaks = match start.get(name) {
+                None => true,
+                Some(then) if then == now => false,
+                // (a ref that existed: its starting value did not lead to the commit)
+                Some(then) => {
+                    match has_commits_beyond(top, id, std::slice::from_ref(then), &deadline.git()) {
+                        Ok(beyond) => beyond,
+                        Err(GitAcquireError::TimedOut { .. }) => return out_of_time(),
+                        Err(error) => {
+                            return unavailable(format!(
+                                "a ref could not be compared with its value when this session began: {}",
+                                git_words(&error)
+                            ));
+                        }
+                    }
+                }
+            };
+            if speaks {
+                break;
             }
         }
-    }
-    let list = stopping.scratch.0.join("standing.list");
-    let mut found: BTreeSet<&String> = BTreeSet::new();
-    for (commit, then) in &moved {
-        let known: Vec<String> = then.iter().cloned().collect();
-        match commits_beyond(top, std::slice::from_ref(commit), &known, &list, &git) {
-            Ok(beyond) => found.extend(
-                beyond
-                    .iter()
-                    .filter_map(|(id, _)| held.get_key_value(id).map(|(id, _)| id))
-                    .filter(|id| !asked.contains(*id)),
-            ),
-            Err(error) => return (cannot(&error), None),
+        if speaks {
+            named.push(Note {
+                name: "a commit with a recorded verdict".to_owned(),
+                text: format!(
+                    "Commit {id} has a recorded {class} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it."
+                ),
+                standing: 0,
+            });
         }
     }
-    let named = found
-        .into_iter()
-        .map(|id| Note {
-            name: "a commit with a recorded verdict".to_owned(),
-            text: format!(
-                "Commit {id} has a recorded {} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it.",
-                held[id]
-            ),
-            standing: 0,
-        })
-        .collect();
-    (named, None)
+    named
 }
 
 /// The commits a stop judges (F13.b): the session's `listed`, and before them every commit the
@@ -12199,15 +12251,24 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                         .chain(judging.commits.iter().map(|(id, _)| id.as_str()))
                         .map(str::to_owned)
                         .collect();
-                    let (named, damaged) =
-                        standing_verdicts(&stopping, session.refs_at_start(&work.project), &asked);
-                    judging.beside.extend(named);
-                    judging.units.extend(damaged);
+                    let start_refs = session.refs_at_start(&work.project);
+                    if let Err(why) = &start_refs {
+                        judging.units.push(damaged_refs_unit(why));
+                    }
                     attribute(&work.place, &mut judging.units);
                     // Decided by what had blocked before this stop; then this stop is
                     // remembered.
                     let decision =
                         hook::decide_stop_trees(&judging.units, &session.state.blocked, &words);
+                    // (KI-401: after the decision, in a time of its own: ruling 1 of lane
+                    // HOOKS-2, row 2; nothing it finds or fails to find changes the decision)
+                    judging.beside.extend(standing_line(
+                        &work.place,
+                        start_refs.ok(),
+                        &frontier,
+                        &asked,
+                        deadline.sooner_by(STOP_RESERVE).within(STANDING_TIME),
+                    ));
                     let blocks: Vec<bool> = (judging.units.iter())
                         .map(|unit| hook::blocks_now(unit, &session.state.blocked))
                         .collect();
@@ -22852,6 +22913,199 @@ mod tests {
             first,
             refs_keyed("ab", "c", &one),
             "the same parts, the same digest"
+        );
+    }
+
+    /// A repository with one commit, for the members of lane HOOKS-2's ruling 1: its place.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: builds a real repository with Git"
+    )]
+    fn one_commit_place(scratch: &deep_diff_forge_testkit::Scratch) -> Place {
+        let top = scratch.join("repo");
+        std::fs::create_dir(&top).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ][..],
+        ] {
+            let done = std::process::Command::new("git")
+                .current_dir(&top)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(done.success(), "git {args:?}");
+        }
+        match find(&top, Deadline::after(Duration::from_secs(30))) {
+            Found::Tree(place) => place,
+            _ => panic!("no repository at {}", top.display()),
+        }
+    }
+
+    /// What fails, the failure, and the start of what a session's start records of it.
+    type Failure = (&'static str, fn() -> GitAcquireError, &'static str);
+
+    /// Lane HOOKS-2, ruling 1, row 1 (the Claude reviewer's H1): every way the start's record of
+    /// the refs can fail (a listing past its time, past its budget, a Git that fails, more refs
+    /// than a start records, no time left for it) is recorded as why, and nothing else of the
+    /// record changes: the project, its base and its tips are the ones a start whose snapshot
+    /// works records. Before, only a refusal was recorded; any other failure failed the whole
+    /// start, and every stop of that session was UNJUDGED with its judge never run. The listing
+    /// is given each failure here (no repository makes Git fail only there, or time out only
+    /// there); the more-refs case is also held end to end by `agent_hook.rs`.
+    #[test]
+    fn a_failed_ref_snapshot_costs_the_start_nothing_but_the_standing_line() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-snapshot-fails");
+        let place = one_commit_place(&scratch);
+        let time = || Deadline::after(Duration::from_secs(30));
+        let (whole, whole_tips, whole_refs) = record(&place, "session-x", time()).unwrap();
+        assert!(matches!(whole.refs, Refs::Recorded { .. }), "{whole:?}");
+        assert!(whole_refs.is_some());
+        let failures: [Failure; 4] = [
+            (
+                "past its time",
+                || GitAcquireError::TimedOut {
+                    command: "git for-each-ref",
+                    limit_ms: 3_000,
+                },
+                "the refs there were when this session began could not be listed: ",
+            ),
+            (
+                "past its budget",
+                || GitAcquireError::BudgetExceeded {
+                    limit_bytes: 201_326_592,
+                },
+                "the refs there were when this session began could not be listed: ",
+            ),
+            (
+                "a Git that fails",
+                || GitAcquireError::CommandFailed {
+                    command: "git for-each-ref",
+                    code: Some(128),
+                    stderr: "fatal: something".to_owned(),
+                },
+                "the refs there were when this session began could not be listed: ",
+            ),
+            (
+                "more refs than a start records",
+                || {
+                    GitAcquireError::InvalidSelection {
+                    detail: "the repository has more refs than a session's start records (100000 at most)".to_owned(),
+                }
+                },
+                "the repository has more refs than a session's start records (100000 at most)",
+            ),
+        ];
+        for (case, error, said) in failures {
+            let failing = move |_: &Path, _: &GitAcquireOptions| Err(error());
+            let (project, tips, refs) = record_with(&place, "session-x", time(), &failing)
+                .unwrap_or_else(|why| panic!("{case}: the start failed: {why:?}"));
+            assert_eq!(
+                (
+                    &project.top,
+                    &project.id,
+                    &project.base,
+                    &project.tips_sha256
+                ),
+                (&whole.top, &whole.id, &whole.base, &whole.tips_sha256),
+                "{case}"
+            );
+            assert_eq!(project.tips_count, whole.tips_count, "{case}");
+            assert_eq!(tips, whole_tips, "{case}");
+            assert!(refs.is_none(), "{case}");
+            assert!(
+                matches!(&project.refs, Refs::Unrecorded(why) if why.starts_with(said)),
+                "{case}: {:?}",
+                project.refs
+            );
+        }
+        // no time left for it: recorded as why, the listing not started
+        let never =
+            |_: &Path, _: &GitAcquireOptions| -> Result<Vec<(String, String)>, GitAcquireError> {
+                panic!("the listing was started with no time left for it")
+            };
+        let (project, tips, _) = record_with(
+            &place,
+            "session-x",
+            Deadline::after(SNAPSHOT_RESERVE / 2),
+            &never,
+        )
+        .unwrap();
+        assert_eq!(tips, whole_tips);
+        assert!(
+            matches!(&project.refs, Refs::Unrecorded(why) if why == "no time was left for it at the session's start"),
+            "{:?}",
+            project.refs
+        );
+    }
+
+    /// Lane HOOKS-2, ruling 1, rows 1 and 2: the standing line, made after the stop's decision,
+    /// says when it is not available and why, and says nothing else: with no time left for it
+    /// (its own bound), with a Git that fails (a commit with a verdict that the repository does
+    /// not have), and with no record at the start; with the record and nothing to name, nothing.
+    /// It returns words only: the decision was taken before it ran.
+    #[test]
+    fn the_standing_line_says_when_it_is_not_available_and_why() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-standing-unavailable");
+        let place = one_commit_place(&scratch);
+        let mut frontier = crate::ledger::Frontier::default();
+        frontier.held_as.insert("0".repeat(39) + "1", "FAIL");
+        let start = || Some(StartRefs::Listed(std::collections::BTreeMap::new()));
+        let time = Deadline::after(Duration::from_secs(30));
+        let texts = |notes: Vec<Note>| notes.into_iter().map(|n| n.text).collect::<Vec<_>>();
+        let none = texts(standing_line(
+            &place,
+            start(),
+            &frontier,
+            &BTreeSet::new(),
+            Deadline::after(Duration::ZERO),
+        ));
+        assert_eq!(
+            none,
+            [
+                "The standing line is not available: the refs could not all be compared with the ones there were when this session began in the 5 seconds this stop has for it."
+            ]
+        );
+        let failed = texts(standing_line(
+            &place,
+            start(),
+            &frontier,
+            &BTreeSet::new(),
+            time,
+        ));
+        assert!(
+            failed.len() == 1
+                && failed[0].starts_with("The standing line is not available: the refs that lead to a commit could not be listed: "),
+            "{failed:?}"
+        );
+        let unrecorded = texts(standing_line(
+            &place,
+            Some(StartRefs::Unrecorded("why".to_owned())),
+            &frontier,
+            &BTreeSet::new(),
+            time,
+        ));
+        assert_eq!(unrecorded, ["The standing line is not available: why."]);
+        // the commit asked at this stop: nothing to do, nothing said
+        let asked = BTreeSet::from(["0".repeat(39) + "1"]);
+        assert_eq!(
+            standing_line(&place, start(), &frontier, &asked, time).len(),
+            0
+        );
+        assert_eq!(
+            standing_line(&place, None, &frontier, &BTreeSet::new(), time).len(),
+            0
         );
     }
 }
