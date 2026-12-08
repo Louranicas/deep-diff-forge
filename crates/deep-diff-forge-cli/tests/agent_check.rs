@@ -2656,6 +2656,26 @@ fn a_judge_named_that_is_no_file_is_said_in_setup_s_words() {
         assert_eq!(code, 7, "{named}: --require-pass: {stderr}");
     }
     assert!(!ran.exists(), "the forge-warden on PATH ran");
+    // a unit refused before judge selection keeps its own reason (ruling 1 row 2): the base
+    // commit has no policy file
+    let bare = scratch.join("repo-without-policy");
+    std::fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "--quiet"]);
+    std::fs::write(bare.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    git(&bare, &["add", "--all"]);
+    git(&bare, &["commit", "--quiet", "-m", "base"]);
+    silence_a_lint(&bare);
+    let doc = check_json(&home, &bare, &["--judge", "nonexist"], None);
+    assert_eq!(doc["ledger"], Value::Null, "no ledger record: no policy");
+    let units = doc["units"].as_array().unwrap();
+    assert!(!units.is_empty(), "no policy: {doc:#}");
+    for unit in units {
+        assert_eq!(unit["outcome"], "unjudged", "no policy: {unit:#}");
+        assert_eq!(
+            unit["reason"], "the base commit has no policy file \"warden.toml\"",
+            "no policy: a unit refused earlier keeps its own reason"
+        );
+    }
     // the control: the judge the Stop hook names
     let doc = check_json(&home, &root, &[], None);
     assert_eq!(doc["units"][0]["outcome"], "fail", "the control: {doc:#}");

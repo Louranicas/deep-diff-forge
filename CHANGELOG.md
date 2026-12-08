@@ -590,9 +590,11 @@ changes (register KI-362, its six items of 2026-12-06).
   said "forge-warden was not found (install it, or name it with --judge PATH)" to someone who had
   named it; it now says "--judge X: could not resolve this path to a regular file". `agent setup
   --hooks` refused the same value with "--judge X: no such file", also where X is a directory or a
-  dangling link; it now refuses it with the same words as the check, exit 2 as before. The check goes on as before: every unit
-  UNJUDGED, no ledger record, exit 0, and 7 with `--require-pass` (a refusal before the check was
-  considered and not made: it would change an exit status). A word without a `/` is a path from
+  dangling link; it now refuses it with the same words as the check, exit 2 as before. The check goes on as before. A unit that reaches judge selection is
+  UNJUDGED if the named path cannot be resolved to a regular file. Its reason names that path. A
+  unit refused earlier keeps its own reason. No ledger record is written, and the exit status is 0,
+  and 7 with `--require-pass` (a refusal before the check was considered and not made: it would
+  change an exit status). A word without a `/` is a path from
   the current directory, as before, and is not looked up on `PATH`. A stop whose hook names a judge
   that is no file keeps its words.
 - **Reports differently than 0.11.2: a check that judged nothing names no base.** Where `agent

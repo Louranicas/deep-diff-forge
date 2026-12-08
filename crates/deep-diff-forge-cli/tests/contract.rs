@@ -2923,7 +2923,9 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         "agent check's words are setup's: agent.rs"
     );
     assert!(
-        hooks.contains(&format!("the reason \"--judge X: {unresolved}\"")),
+        hooks.contains(&format!(
+            "Its reason names that path: \"--judge X: {unresolved}\""
+        )),
         "agent check's judge words: agent-hooks.md"
     );
     assert!(
