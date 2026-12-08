@@ -1504,6 +1504,10 @@ Stated limits, which the judge on the pull request covers:
   says so as UNJUDGED ("not every commit of this session could be found"), with the system's
   words; the commits found otherwise are judged, and no verdict is recorded for what was not
   seen (lane HOOKS-2 of 0.11.3; before, that reflog was passed over in silence).
+- A ref or a tag that leads to no commit (a tag of a tree or of a blob) and a reflog whose
+  name leads to no commit now name nothing a stop judges, and nothing is said of them. A
+  commit the session's start recorded that the repository no longer has is passed over when
+  the session's commits are listed: what it led to then counts as the session's and is judged.
 - Work in a copy of the repository, and anything in a repository that is not the session's
   project: named where the hook sees it, not judged.
 - `git worktree repair` run in a copy of a linked tree before anything blocked in the tree
