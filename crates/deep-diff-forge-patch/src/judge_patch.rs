@@ -2080,6 +2080,13 @@ fn named_commits_looked(
 /// of at most 130 bytes a ref, a snapshot is at most about 13 MB.
 pub const SNAPSHOT_REFS_CAP: usize = 100_000;
 
+/// The refs a snapshot reads, the same at a session's start and at its stops ([`ref_snapshot`],
+/// [`refs_containing`]): the local branches and the remote-tracking refs, and nothing else
+/// (Vesper's M1 in lane HOOKS-2's review: tags, the stash, notes, `replace`, `bisect` and any
+/// other ref under `refs/` spoke before, while the ruling and the reference said local and
+/// remote-tracking).
+pub const SNAPSHOT_DOMAIN: [&str; 2] = ["refs/heads", "refs/remotes"];
+
 /// The tag of the digest of a ref's name in a snapshot ([`ref_snapshot`]).
 const REF_NAME_TAG: &[u8] = b"deep-diff-forge.ref-name.v1\0";
 
@@ -2092,16 +2099,16 @@ pub fn ref_name_digest(name: &[u8]) -> String {
     deep_diff_forge_core::sha256_hex(&bytes)
 }
 
-/// What every ref of the repository containing `repo` leads to now (lane HOOKS-2, register
-/// KI-401): for each ref that leads to a commit (a tag followed one step, as [`named_commits`]
-/// follows it), the digest of its name ([`ref_name_digest`]) and the commit's id; sorted by the
-/// digest, each name once. Every ref is read: branches, tags, the stash, remote-tracking refs
-/// and any other under `refs/`. A ref that leads to no commit (a tag of a tree or a blob) is
-/// not in it.
+/// What every local branch and remote-tracking ref of the repository containing `repo` leads to
+/// now ([`SNAPSHOT_DOMAIN`]; lane HOOKS-2, register KI-401): for each that leads to a commit, the
+/// digest of its name ([`ref_name_digest`]) and the commit's id; sorted by the digest, each name
+/// once. At most [`SNAPSHOT_REFS_CAP`] refs, counted by Git (`--count`) before anything is read
+/// whole.
 ///
 /// # Errors
 /// Any [`GitAcquireError`] from running Git; a listing that cannot be read; a name given twice;
 /// more than [`SNAPSHOT_REFS_CAP`] refs (each a refusal, [`GitAcquireError::InvalidSelection`]).
+/// A session's start records each as why, and nothing else of the start changes.
 pub fn ref_snapshot(
     repo: &Path,
     options: &GitAcquireOptions,
@@ -2150,6 +2157,7 @@ fn listed_refs(
         ),
     ];
     args.extend_from_slice(extra);
+    args.extend(SNAPSHOT_DOMAIN.iter().map(OsStr::new));
     let listing = runner.run("git for-each-ref", &args, &[0], NAMED_LISTING_CAP)?;
     let unreadable = || refused("git for-each-ref wrote a line that cannot be read");
     let mut found = Vec::new();

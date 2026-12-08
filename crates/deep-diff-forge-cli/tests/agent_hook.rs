@@ -22735,6 +22735,79 @@ fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
     }
 }
 
+/// The standing line's words for `work` with its `class`, as a stop says it (`standing_line` in
+/// `hook_run.rs`).
+fn standing_words(work: &str, class: &str) -> String {
+    format!(
+        "Commit {work} has a recorded {class} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it."
+    )
+}
+
+/// A FAIL recorded by session s1 for `work` on `feature`, `feature` then deleted, and session s2
+/// begun on `main` at the base: nothing of s2 leads to `work` yet.
+fn standing_scene_clean(name: &str) -> (Scratch, PathBuf, PathBuf, String) {
+    let scratch = Scratch::new(&format!("hook-refs-{name}"));
+    let root = repository(&scratch);
+    let (script, _, _) = failing_judge(&scratch);
+    start(&root, "s1");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let _ = stop_from(&root, "s1", &script);
+    git(&root, &["branch", "--quiet", "-D", "feature"]);
+    start(&root, "s2");
+    (scratch, root, script, work)
+}
+
+/// Lane HOOKS-2, ruling 1, row 4 (Vesper's M1): the refs the standing line reads are the local
+/// branches and the remote-tracking refs, and nothing else, at the start and at a stop alike. A
+/// ref made in the later session that leads to the commit with the recorded FAIL: a local branch
+/// and a remote-tracking ref are named; a lightweight tag, an annotated tag, `refs/stash`, a note
+/// ref, a `replace` ref and a ref of a tool's own are not (each said nothing before this lane;
+/// each spoke on the lane's first build).
+#[test]
+fn the_standing_line_reads_local_branches_and_remote_tracking_refs_only() {
+    let cases: [(&str, &[&str], bool); 8] = [
+        ("a local branch", &["branch", "made"], true),
+        (
+            "a remote-tracking ref",
+            &["update-ref", "refs/remotes/origin/made"],
+            true,
+        ),
+        ("a tag", &["tag", "made"], false),
+        (
+            "an annotated tag",
+            &["tag", "-a", "-m", "made", "made"],
+            false,
+        ),
+        ("the stash", &["update-ref", "refs/stash"], false),
+        ("a note ref", &["update-ref", "refs/notes/made"], false),
+        ("a replace ref", &["update-ref", "refs/replace/made"], false),
+        ("a tool's own ref", &["update-ref", "refs/tool/made"], false),
+    ];
+    for (case, args, speaks) in cases {
+        let label: String = case
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let (_scratch, root, script, work) = standing_scene_clean(&label);
+        let mut made: Vec<&str> = args.to_vec();
+        made.push(&work);
+        git(&root, &made);
+        let decision = stop_from(&root, "s2", &script);
+        if speaks {
+            let said = allowed(&decision);
+            assert!(
+                said.contains(&standing_words(&work, "FAIL")),
+                "{case}: {said}"
+            );
+        } else {
+            assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());
+        }
+    }
+}
+
 // ---- Lane CLI-2 of 0.11.3 (register KI-362): its members, kept together here ----
 
 /// [`doctor_gate`] with `env` added to its environment.

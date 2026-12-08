@@ -48,10 +48,11 @@ pub use git_raw::{
 pub use guards::{InputGuards, has_reviewable_hunks};
 pub use judge_patch::{
     CommitAndParent, HeadState, JudgePatch, JudgePatchError, NAMED_COMMITS_CAP, Named, Opens,
-    RefTips, SNAPSHOT_REFS_CAP, Worktree, commit_patch, commits_beyond, dirty_submodules,
-    file_at_commit, has_commits_beyond, has_gitlinks, has_uncommitted_changes, head_contains,
-    head_state, judge_patch, judge_patch_probed, merge_base, named_commits, named_commits_seen,
-    ref_name_digest, ref_snapshot, ref_tips, refs_containing, staged_patch, worktrees,
+    RefTips, SNAPSHOT_DOMAIN, SNAPSHOT_REFS_CAP, Worktree, commit_patch, commits_beyond,
+    dirty_submodules, file_at_commit, has_commits_beyond, has_gitlinks, has_uncommitted_changes,
+    head_contains, head_state, judge_patch, judge_patch_probed, merge_base, named_commits,
+    named_commits_seen, ref_name_digest, ref_snapshot, ref_tips, refs_containing, staged_patch,
+    worktrees,
 };
 pub use parser::{ParseOptions, parse, parse_decoded, parse_with};
 pub use render::{old_path, render_unified};

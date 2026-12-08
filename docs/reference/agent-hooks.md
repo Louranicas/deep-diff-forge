@@ -327,7 +327,9 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   once in a session.
 - **A commit with a recorded verdict that this session's refs lead to** (from 0.11.3,
   register KI-401). Such a commit is not judged again (above), and a stop names it when a ref
-  (local or remote-tracking) this session created or changed leads to it now and that ref's
+  (a local branch, `refs/heads/*`, or a remote-tracking ref, `refs/remotes/*`; no tag, stash,
+  note or other ref, at the start and at a stop alike) this session created or changed leads to
+  it now and that ref's
   value when the session began did not: "Commit <full id> has a recorded FAIL in this
   project's ledger, and a ref this session created or moved leads to it now: it is not judged
   again at a stop, and `agent verify-branch` refuses it until a person clears it." (FAIL STANDS
@@ -337,7 +339,8 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   and never names a commit whose records are passes. A ref that already led to the commit when
   the session began says nothing, even when it is deleted and made again or moved on over it
   (the state-delta boundary): a session whose `main` already held a failed commit is not told
-  of it. The refs are recorded by the session's first hook: each ref's whole name as a SHA-256
+  of it. The refs are recorded by the session's first hook: each local branch's and
+  remote-tracking ref's whole name as a SHA-256
   under its own tag, with the commit it leads to, sorted, each name once, at most 100,000
   (counted by Git before anything is read whole), in a file beside the state
   (`session-….refs`) whose SHA-256 and count the state (schema v14) holds, with an HMAC-SHA-256
