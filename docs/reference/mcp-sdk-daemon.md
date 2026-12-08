@@ -29,14 +29,17 @@ defines): a process that can write under an allowed root while a call runs can h
 written into the configuration after that run, or a checked path replaced by a link read (a
 repository outside the roots, named by the path under the root); do not allow a root that a
 process you trust less than the server can write. A file under a root is in scope by its name
-there: an untracked hard link to a file that also has a name outside the roots is read. A
-`working_tree` read of `review_change` is refused while any tracked path has an absolute name too
-long for the system (4,096 bytes or more on Linux, 1,024 on macOS), and a `staged` or `range` read
-when it compares such a path or one under such a directory: the refusal says so; check the
-repository out at a shorter path (`SECURITY.md`, L2g). An index entry marked skip-worktree or
-assume-unchanged whose path has become a directory whose `.git` leads outside the roots refuses a
-`working_tree` read, although Git would not look at it (L2h). An untracked directory the server's
-account may not search is not looked into and does not refuse the read (L2f). Every tool declares an
+there: an untracked hard link to a file that also has a name outside the roots is read. A review of
+`review_change` is refused when a filesystem lookup it needs fails because the path is too long for
+the system (4,096 bytes or more on Linux, 1,024 on macOS) or one of its components is (more than 255
+bytes): a `working_tree` read looks up the tracked paths, a `staged` or `range` read the paths it
+compares. A shorter checkout can help when the full path is too long; the refusal names both causes
+(`SECURITY.md`, L2g). A working-tree review refuses if a tracked path marked skip-worktree or
+assume-unchanged has become a directory whose Git metadata leads outside the allowed roots. Even if
+the tracked comparison skips that path, Git’s untracked listing can inspect it. (L2h.) The directory
+check can skip a directory the server cannot search. If Git lists a child whose metadata the server
+cannot inspect, a working-tree review that includes untracked files still refuses. (L2f.) Every tool
+declares an
 `outputSchema`. The patch tools' results always carry `schema`, `input_sha256` and `tool`, so an
 agent can check which bytes an answer is about. A full result arrives twice, as
 `structuredContent` and as a text copy, because the MCP specification asks servers to keep the
