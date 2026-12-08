@@ -186,7 +186,7 @@ def py_read(line, token):
 def released_item(binary, home, row):
     """Whether `binary` reports the row's signal on its line (line 2 of the side)."""
     language, side, line, _token, signal = row[:5]
-    path = "src/a.py" if language == "python" else "src/a.js"
+    path = {"python": "src/a.py", "javascript": "src/a.js", "typescript": "src/a.ts"}[language]
     sign, header = ("+", "@@ -1,1 +1,2 @@") if side == "new" else ("-", "@@ -1,2 +1,1 @@")
     patch = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{header}\n x\n{sign}{line}\n"
     env = {"PATH": "/usr/bin:/bin", "HOME": home, "XDG_CONFIG_HOME": home, "XDG_DATA_HOME": home,
@@ -249,6 +249,22 @@ def main():
         rows.append(("python", "new", line, token, signal, truth, "none", truth == "read"))
     rows.append(("python", "new", "r = \uff58eval(y)", "eval(", "dynamic_eval",
                  py_read("r = \uff58eval(y)", "eval("), "plain379", py_read("r = eval(y)", "eval(") == "read"))
+    # Lane UNI-4 ruling 1, rows 3 and 6: a keyword spelled another way beside a spelled call (the
+    # Claude reviewer's six Python lines; Python reads such a word as a name there), and a
+    # combining mark before a spelled token (class mark: owed where the twin is read)
+    for line, token, signal in [
+        ("\uff41nd = 1; r = \uff45val(y)", "eval(", "dynamic_eval"),
+        ("x.\uff49f = \uff45val(y)", "eval(", "dynamic_eval"),
+        ("d = dict(\uff43lass=\uff45val(y))", "eval(", "dynamic_eval"),
+        ("\uff49n = \uff45val(y)", "eval(", "dynamic_eval"),
+        ("\u672c\uff49f = \uff45val(y)", "eval(", "dynamic_eval"),
+        ("\uff41s = 1; r = \u017fubprocess.run(x)", "subprocess.", "process_spawn"),
+    ]:
+        truth = py_read(line, token)
+        rows.append(("python", "new", line, token, signal, truth, "none", truth == "read"))
+    rows.append(("python", "new", "r = \u0301subproce\uff53\uff53.run(x)", "subprocess.", "process_spawn",
+                 py_read("r = \u0301subproce\uff53\uff53.run(x)", "subprocess."), "mark",
+                 py_read("r = subproce\uff53\uff53.run(x)", "subprocess.") == "read"))
     # JavaScript
     js_before = [("", "none"), (" ", "none"), ("x", "none"), ("$", "none"), ("_", "none"), ("é", "ki379"),
                  ("\\u0078", "none"), ("\\u{78}", "ki395"), ("\\u{24}", "ki395"), ("\\u0024", "none"),
@@ -279,6 +295,22 @@ def main():
             plain_only = b in (BS + "u{78}", BS + "u{24}") or a == BS + "u0041"
             cls = cb if cb != "none" else ca
             js.append(["javascript", side, line, token, signal, name, cls, twin, v == token or not plain_only])
+    # Lane UNI-4 ruling 1, row 3: the Claude reviewer's seven JavaScript and TypeScript lines (an
+    # escaped reserved word as a property, a key, a name or before `$`, beside an escaped call)
+    # and Vesper's line; node reads such a word as a name there
+    for language, line, token, signal, name in [
+        ("javascript", "x.\\u0069f = 1; r = \\u0065val(y);", "eval(", "dynamic_eval", "eval"),
+        ("typescript", "x.\\u0069f = 1; r = \\u0065val(y);", "eval(", "dynamic_eval", "eval"),
+        ("javascript", "var o = {\\u0069n: 1}; r = \\u0065val(y);", "eval(", "dynamic_eval", "eval"),
+        ("javascript", "o.\\u006eew = \\u0065val(y);", "eval(", "dynamic_eval", "eval"),
+        ("javascript", "r = \\u0065val(y); o.\\u0074his = 1;", "eval(", "dynamic_eval", "eval"),
+        ("javascript", "\\u0069f$ = 1; r = \\u0065val(y);", "eval(", "dynamic_eval", "eval"),
+        ("javascript", "var l\\u0065t = 1; r = \\u0065val(y);", "eval(", "dynamic_eval", "eval"),
+        ("javascript", "const cp = \\u0072equire(\"child_process\"); x.\\u0069f = 1;", "child_process",
+         "process_spawn", "require"),
+        ("javascript", "x.\\u0069f; r = \\u0065val(y);", "eval(", "dynamic_eval", "eval"),
+    ]:
+        js.append([language, "new", line, token, signal, name, "none", line, True])
     script = r"""
 const vm = require('vm');
 const rows = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -286,7 +318,7 @@ const out = [];
 for (const [src, name] of rows) {
   const seen = [];
   const st = (n) => function (...a) { seen.push(n); return { exec: st(n + '.exec'), toBe: st(n + '().toBe') }; };
-  const ctx = { c: 1, u: 1, o: {}, y: 1, f: () => {},
+  const ctx = { c: 1, u: 1, o: {}, x: {}, y: 1, f: () => {}, require: st('require'),
     child_process: { exec: st('child_process') }, execSync: st('execSync'), spawnSync: st('spawnSync'),
     execFileSync: st('execFileSync'), fetch: st('fetch'), XMLHttpRequest: st('XMLHttpRequest'),
     http: { request: st('http.request') }, https: { request: st('https.request') }, eval: st('eval'),

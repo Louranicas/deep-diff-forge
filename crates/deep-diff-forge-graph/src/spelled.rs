@@ -120,102 +120,10 @@ pub(crate) fn python(code: &str) -> Option<Spelled> {
             changed.extend(std::iter::repeat_n(false, c.len_utf8()));
         }
     }
-    if !any || spells_a_keyword(&text, &changed, PYTHON_KEYWORDS) {
+    if !any {
         return None;
     }
     Some(Spelled::new(text, changed, None))
-}
-
-/// The keywords of Python 3.15.2 (`keyword.kwlist`; the soft keywords are names).
-pub(crate) const PYTHON_KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
-
-/// The reserved words of ECMA-262 (with `true`, `false`, `null`, and those of strict code), and
-/// `from`, a keyword in an import that node v24.22.1 refuses escaped.
-pub(crate) const JS_KEYWORDS: &[&str] = &[
-    "await",
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "import",
-    "in",
-    "instanceof",
-    "new",
-    "null",
-    "return",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-    "yield",
-    "let",
-    "static",
-    "implements",
-    "interface",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "from",
-];
-
-/// Whether a run of ASCII name characters of `text` that the pass wrote in part (`changed`) is
-/// one of `keywords`. Such a line gets no second reading: a keyword cannot be spelled so where
-/// the language reads a keyword (Python 3.15.2 refuses `ｄef` and `ａsync def`, node v24.22.1
-/// refuses an escaped `new`), and where the language reads it as a name (`x = ａnd` is the name
-/// `and` to Python, `x.\u0069f` a property to node) the line is left to the plain reading, which
-/// reads it as written. One pass over the text.
-fn spells_a_keyword(text: &str, changed: &[bool], keywords: &[&str]) -> bool {
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        if !(bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
-            at += 1;
-            continue;
-        }
-        let start = at;
-        while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
-            at += 1;
-        }
-        let spelled = changed
-            .get(start..at)
-            .is_some_and(|run| run.contains(&true));
-        if spelled
-            && text
-                .get(start..at)
-                .is_some_and(|run| keywords.contains(&run))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// The ASCII name text that Python reads `c` as, when `c` is past ASCII and in [`NFKC_ASCII`].
@@ -287,9 +195,6 @@ pub(crate) fn javascript(code: &str, raw: &str) -> Option<Spelled> {
         return None;
     }
     let text = String::from_utf8(text).ok()?;
-    if spells_a_keyword(&text, &changed, JS_KEYWORDS) {
-        return None;
-    }
     // What the view does not keep of the line (a comment cut at its start) follows as written.
     let raw = raw_out
         .and_then(|mut out| {
@@ -1446,27 +1351,17 @@ mod tests {
         assert!(literals_kept("{eval}(", 4, &folded.changed));
     }
 
-    /// A line on which the pass would spell a keyword of the language gets no second reading
-    /// (Python 3.15.2 refuses `ｄef` and `ａsync def`; node v24.22.1 an escaped `new`): a
-    /// keyword spelled anywhere on it, `True` too; a soft keyword (`ｍatch`) is a name.
+    /// A line that spells a keyword of the language is read a second time like any other line
+    /// (Vesper, lane UNI-4 review 1, M1: no whole-line rule; Python 3.15.2 runs
+    /// `ａnd = 1; r = ｅval(y)`, node v24.22.1 `x.\u0069f; r = \u0065val(y)`): a spelled keyword
+    /// is kept out of a match only where it is a literal part of the matched token
+    /// ([`literals_kept`]).
     #[test]
-    fn a_line_that_spells_a_keyword_gets_no_second_reading() {
-        for line in [
-            "\u{ff52}aise NotImplementedError",
-            "\u{ff41}sync def \u{ff54}est_x(): pass",
-            "assert \u{ff34}rue",
-            "x = \u{ff41}nd; \u{ff45}val(y)",
-        ] {
-            assert_eq!(python(line), None, "{line}");
-        }
-        assert!(python("\u{ff4d}atch = \u{ff45}val(y)").is_some());
-        for line in [
-            "r = \\u006eew Function(\"x\")",
-            "x.\\u0069f = \\u0065val(y)",
-        ] {
-            assert_eq!(javascript(line, line), None, "{line}");
-        }
-        assert!(javascript("x.\\u0069ff = \\u0065val(y)", "").is_some());
+    fn a_line_that_spells_a_keyword_is_read_a_second_time_too() {
+        let folded = python("\u{ff41}nd = 1; r = \u{ff45}val(y)").expect("a fold");
+        assert_eq!(folded.text, "and = 1; r = eval(y)");
+        let decoded = javascript("x.\\u0069f; r = \\u0065val(y)", "").expect("a decode");
+        assert_eq!(decoded.text, "x.if; r = eval(y)");
     }
 
     /// The table ascends (the search needs it), every character in it is past ASCII, and no

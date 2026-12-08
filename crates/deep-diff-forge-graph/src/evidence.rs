@@ -17987,11 +17987,6 @@ mod tests {
         }
         // `from` is no reserved word, but in an import it is a keyword node v24.22.1 refuses
         // escaped ("'from' must not contain escaped characters")
-        // the product's lists, which decide which lines get no second reading, are these
-        assert_eq!(crate::spelled::PYTHON_KEYWORDS, PYTHON_KEYWORDS);
-        let mut js: Vec<&str> = JS_RESERVED.to_vec();
-        js.push("from");
-        assert_eq!(crate::spelled::JS_KEYWORDS, js);
         for (marked, name) in IMPORT_KEYWORDS.iter().zip(IMPORT_NAMES) {
             assert!(crate::spelled::marks(marked, name), "{marked} {name}");
             let keyword = JS_RESERVED.contains(&name) || name == "from";
@@ -18065,8 +18060,10 @@ mod tests {
         }
     }
 
-    /// Vesper's condition 1, her negatives: a keyword, `new` or `True` spelled another way gains
-    /// no item (Python 3.15.2 and node v24.22.1 refuse those lines).
+    /// Vesper's condition 1, her negatives: a keyword, `new` or `True` spelled another way as a
+    /// literal part of a token gains no item (Python 3.15.2 and node v24.22.1 refuse those lines).
+    /// `ａsync def ｔest_x` is no longer among them: a stated false item (lane UNI-4 ruling 1; the
+    /// member `what_the_second_reading_reports_on_text_the_interpreter_refuses`).
     #[test]
     fn a_keyword_spelled_another_way_gains_no_item() {
         // Each gains nothing: its items are the plain reading's, which every release from 0.8.3
@@ -18085,12 +18082,6 @@ mod tests {
                 "src/a.py",
                 Side::Old,
                 "\u{ff44}ef \u{ff54}est_x(): pass",
-                None,
-            ),
-            (
-                "src/a.py",
-                Side::Old,
-                "\u{ff41}sync def \u{ff54}est_x(): pass",
                 None,
             ),
             (
@@ -18130,6 +18121,95 @@ mod tests {
                 spelled_items(path, side, line),
                 plain,
                 "{path}: {line:?}: a keyword so spelled gained an item"
+            );
+        }
+    }
+
+    /// Lane UNI-4 ruling 1, row 2 (Vesper's members, verbatim: "Positive Python:
+    /// `ａnd = 1; r = ｅval(y)` must report `dynamic_eval`"; "Positive JavaScript: an accepted
+    /// property form such as `x.\u0069f; r = \u0065val(y)` must still report `dynamic_eval`"), and
+    /// Astra's fixture: a name `ａnd` assigned and `self.ｓkipTest("fixture")` called, on one line as
+    /// on two. Python 3.15.2 and node v24.22.1 run each (the reference table holds their answers):
+    /// a keyword spelled outside a token's marked span vetoes nothing.
+    #[test]
+    fn a_spelled_keyword_beside_a_spelled_call_leaves_the_call_read() {
+        assert!(
+            spelled_items("src/a.py", Side::New, "\u{ff41}nd = 1; r = \u{ff45}val(y)").contains(&(
+                S::DynamicEval,
+                Side::New,
+                2
+            )),
+            "Python: a spelled `and` beside a spelled call vetoed the call"
+        );
+        assert!(
+            spelled_items("src/a.js", Side::New, "x.\\u0069f; r = \\u0065val(y);").contains(&(
+                S::DynamicEval,
+                Side::New,
+                2
+            )),
+            "JavaScript: an escaped `if` beside an escaped call vetoed the call"
+        );
+        let one_line = added(
+            "tests/test_a.py",
+            &["\u{ff41}nd = 1; self.\u{ff53}kipTest(\"fixture\")"],
+        );
+        let two_lines = added(
+            "tests/test_a.py",
+            &["\u{ff41}nd = 1", "self.\u{ff53}kipTest(\"fixture\")"],
+        );
+        assert!(
+            signals(&one_line).contains(&S::TestSkipped),
+            "Astra's fixture on one line: no test_skipped"
+        );
+        assert!(
+            signals(&two_lines).contains(&S::TestSkipped),
+            "Astra's fixture on two lines: no test_skipped"
+        );
+    }
+
+    /// Lane UNI-4 ruling 1, rows 4 and 6: what the second reading reports on text the interpreter
+    /// refuses, a stated limit. Each line is refused by Python 3.15.2 (`compile`) and reported
+    /// by this build and by no release: a spelled keyword outside the token (`ａsync def ｔest_x`,
+    /// `ｎot ｅval(y)`, `r = ｅval(y) ｉf c ｅlse d`), a fold to `_` at the start of a name, which
+    /// Python refuses there (`m = ＿_import__(n)`), and a combining mark before a spelled token
+    /// (`r = ́subproceｓｓ.run(x)`, the KI-379 rule for a mark that starts no name).
+    #[test]
+    fn what_the_second_reading_reports_on_text_the_interpreter_refuses() {
+        for (path, side, line, signal) in [
+            (
+                "src/a.py",
+                Side::Old,
+                "\u{ff41}sync def \u{ff54}est_x(): pass",
+                S::TestRemoved,
+            ),
+            (
+                "src/a.py",
+                Side::New,
+                "\u{ff4e}ot \u{ff45}val(y)",
+                S::DynamicEval,
+            ),
+            (
+                "src/a.py",
+                Side::New,
+                "r = \u{ff45}val(y) \u{ff49}f c \u{ff45}lse d",
+                S::DynamicEval,
+            ),
+            (
+                "src/a.py",
+                Side::New,
+                "m = \u{ff3f}_import__(n)",
+                S::DynamicEval,
+            ),
+            (
+                "src/a.py",
+                Side::New,
+                "r = \u{301}subproce\u{ff53}\u{ff53}.run(x)",
+                S::ProcessSpawn,
+            ),
+        ] {
+            assert!(
+                spelled_items(path, side, line).contains(&(signal, side, 2)),
+                "the stated limit no longer holds: {line:?} is not reported"
             );
         }
     }
@@ -18346,10 +18426,10 @@ mod tests {
                 panic!("a row of nine fields: {row}");
             };
             let line = json_string(line);
-            let path = if language == "python" {
-                "src/a.py"
-            } else {
-                "src/a.js"
+            let path = match language {
+                "python" => "src/a.py",
+                "typescript" => "src/a.ts",
+                _ => "src/a.js",
             };
             let side = if side == "old" { Side::Old } else { Side::New };
             let signal = S::ALL

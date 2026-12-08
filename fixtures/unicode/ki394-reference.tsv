@@ -804,6 +804,13 @@ python	new	"x = \"\uff45val(y)\""	eval(	dynamic_eval	not	none	none	none
 python	new	"x = 1  # \uff45val(y)"	eval(	dynamic_eval	not	none	none	none
 python	new	"r = x\uff45val(y)"	eval(	dynamic_eval	not	none	none	none
 python	new	"r = \uff58eval(y)"	eval(	dynamic_eval	not	plain379	item	item
+python	new	"\uff41nd = 1; r = \uff45val(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"x.\uff49f = \uff45val(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"d = dict(\uff43lass=\uff45val(y))"	eval(	dynamic_eval	read	none	item	none
+python	new	"\uff49n = \uff45val(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"\u672c\uff49f = \uff45val(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"\uff41s = 1; r = \u017fubprocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = \u0301subproce\uff53\uff53.run(x)"	subprocess.	process_spawn	refused	mark	item	none
 javascript	new	"child_process.exec(c);"	child_process	process_spawn	read	none	item	item
 javascript	new	"\\u0063hild_process.exec(c);"	child_process	process_spawn	read	none	item	none
 javascript	new	"\\u{63}hild_process.exec(c);"	child_process	process_spawn	read	none	item	none
@@ -1429,3 +1436,12 @@ javascript	new	"\\u{24}as\\u0073ert.ok(t\\u0072ue);"	assert.ok(true)	trivial_ass
 javascript	new	"\\u0078\\u{61}sser\\u{74}.\\u006f\\u006b(t\\u{72}u\\u0065);"	assert.ok(true)	trivial_assert	refused	none	none	none
 javascript	new	"as\\u{73}ert.o\\u006b(tr\\u{75}e);"	assert.ok(true)	trivial_assert	refused	none	none	none
 javascript	new	"xassert.ok(t\\u0072ue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"x.\\u0069f = 1; r = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
+typescript	new	"x.\\u0069f = 1; r = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"var o = {\\u0069n: 1}; r = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"o.\\u006eew = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = \\u0065val(y); o.\\u0074his = 1;"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"\\u0069f$ = 1; r = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"var l\\u0065t = 1; r = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"const cp = \\u0072equire(\"child_process\"); x.\\u0069f = 1;"	child_process	process_spawn	read	none	item	none
+javascript	new	"x.\\u0069f; r = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
