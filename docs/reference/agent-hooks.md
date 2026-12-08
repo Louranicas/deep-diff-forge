@@ -1031,7 +1031,9 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   is not a pass (a hold, a fail or a final UNJUDGED, reported as it was, or no verdict yet,
   asked about again only in its turn); no commit judged here is at the edge of a shallow clone
   (a stop gives it no verdict; a true root commit is no such commit); and the project has no
-  linked working tree (a stop from inside one also judges that tree). Then the answer ends with
+  linked working tree (a stop from inside one also judges that tree); and, from 0.11.3, the `HEAD`
+  reflog of the working tree could be read when the session's commits and the frontier's were
+  listed (a stop says it as an UNJUDGED unit of its own). Then the answer ends with
   "The check found no tracked difference between its units and inputs and those of a stop of
   this session. The next stop can still decide differently." Otherwise it ends with "The check
   could not establish that its units and inputs match a stop of this session. See the listed
@@ -1548,7 +1550,13 @@ Stated limits, which the judge on the pull request covers:
   there for a moment, or refused by the system), that tree's reflog is not read, and the stop
   says so as UNJUDGED ("not every commit of this session could be found"), with the system's
   words; the commits found otherwise are judged, and no verdict is recorded for what was not
-  seen (lane HOOKS-2 of 0.11.3; before, that reflog was passed over in silence).
+  seen (lane HOOKS-2 of 0.11.3; before, that reflog was passed over in silence). `agent check
+  --session` lists the session's commits and the frontier's as a stop does and says the same
+  cause among the ways a stop can differ ("the HEAD reflog of this working tree was not read
+  (…): a commit only that reflog names is judged by neither this check nor a stop, and a stop
+  says so as an UNJUDGED unit of its own, which this check does not"), so `--require-pass`
+  does not exit 0 with it: a check has no unit of that kind, and a difference is what it says of
+  a unit a stop has and it does not.
 - A ref or a tag that leads to no commit (a tag of a tree or of a blob) and a reflog whose
   name leads to no commit now name nothing a stop judges, and nothing is said of them. A
   commit the session's start recorded that the repository no longer has is passed over when

@@ -14051,27 +14051,50 @@ pub(crate) fn policy_accept_write(plan: &AcceptPlan) -> Result<String, AcceptRef
     })
 }
 
-pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usize {
+/// How many commits a stop of the session judges by the project's frontier (F13.b) that a check
+/// of its own commits `mine` does not, with why the `HEAD` reflog of the working tree at `top`
+/// was not read when it was not ([`frontier_left_at`]); none when the project has no frontier or
+/// it cannot be read.
+pub(crate) fn frontier_left(
+    top: &Path,
+    mine: &[String],
+    args: &[String],
+) -> (usize, Option<String>) {
     let deadline = Deadline::after(GATE_LIMIT);
     let Ok(place) = place_of(top, deadline) else {
-        return 0;
+        return (0, None);
     };
     let Ok(mut frontier) = crate::ledger::frontier(&place.own) else {
-        return 0;
+        return (0, None);
     };
     let accepted =
         project_policy(&place, Some(&frontier), &policy_name(args), deadline, None).accepted;
     if let Some(sealed_to) = accepted.sealed_to() {
         frontier.passes_sealed_to(&sealed_to);
     }
-    let Some(baseline) = &frontier.baseline else {
-        return 0;
-    };
     let Ok(scratch) = Scratch::new(&place, None) else {
-        return 0;
+        return (0, None);
+    };
+    frontier_left_at(&place, &frontier, mine, &scratch, deadline)
+}
+
+/// [`frontier_left`] of the project at `place` with its `frontier` read. The listing is the
+/// stop's ([`own_commits_seen`]), and so is what it says of a `HEAD` reflog it could not read:
+/// lane HOOKS-2, ruling 1, row 8 (the Claude reviewer's L3: here it was dropped, and `agent
+/// check --session` said nothing of a commit only that reflog names, which a stop says as an
+/// UNJUDGED unit).
+fn frontier_left_at(
+    place: &Place,
+    frontier: &crate::ledger::Frontier,
+    mine: &[String],
+    scratch: &Scratch,
+    deadline: Deadline,
+) -> (usize, Option<String>) {
+    let Some(baseline) = &frontier.baseline else {
+        return (0, None);
     };
     let git = deadline.git();
-    let wider = named_commits(&place.top, Named::Own, &git).and_then(|sources| {
+    let wider = own_commits_seen(&place.top, &git).and_then(|(sources, unseen)| {
         commits_beyond(
             &place.top,
             &sources,
@@ -14079,13 +14102,26 @@ pub(crate) fn frontier_left(top: &Path, mine: &[String], args: &[String]) -> usi
             &scratch.0.join("frontier.list"),
             &git,
         )
+        .map(|wider| (wider, unseen))
     });
-    wider.map_or(0, |wider| {
-        wider
+    wider.map_or((0, None), |(wider, unseen)| {
+        let left = wider
             .iter()
             .filter(|(id, _)| !mine.contains(id) && !frontier.judged.contains(id))
-            .count()
+            .count();
+        (left, unseen)
     })
+}
+
+/// What `agent check` says among the ways a stop of the session can differ when the `HEAD`
+/// reflog of its working tree was not read (`cause`): a stop says it as an UNJUDGED unit of its
+/// own ([`unseen_unit`]), which a check has no kind of unit for; as a difference it keeps
+/// `--require-pass` from exit 0, as that unit holds a stop (lane HOOKS-2, ruling 1, row 8).
+pub(crate) fn unseen_difference(cause: &str) -> String {
+    format!(
+        "the HEAD reflog of this working tree was not read ({}): a commit only that reflog names is judged by neither this check nor a stop, and a stop says so as an UNJUDGED unit of its own, which this check does not",
+        deep_diff_forge_core::display_safe(cause)
+    )
 }
 
 fn place_of(dir: &Path, deadline: Deadline) -> Result<Place, String> {
@@ -14116,6 +14152,9 @@ pub(crate) struct Checked {
     pub(crate) base: String,
     pub(crate) units: Vec<CheckedUnit>,
     pub(crate) session_commits: Option<Vec<String>>,
+    /// Why the `HEAD` reflog of the working tree was not read when the session's commits were
+    /// listed, when it was not ([`check_session_list`]).
+    pub(crate) unseen: Option<String>,
     pub(crate) linked: bool,
     /// Whether the run was recorded in the project's ledger, or why not: `None` when no judge
     /// ran, and then nothing is recorded (F11).
@@ -14179,19 +14218,12 @@ pub(crate) fn check_units(
     };
     let linked = worktrees(&place.top, &deadline.git()).is_ok_and(|trees| trees.len() > 1);
     let checked = (|| {
-        let session = match tips {
+        let (session, unseen) = match tips {
             Some(tips) => {
-                let own = named_commits(&place.top, Named::Own, &deadline.git())
-                    .map_err(|e| format!("the commits could not be listed: {}", git_words(&e)))?;
-                Some(listed(
-                    &place,
-                    deadline,
-                    &scratch,
-                    (&own, tips),
-                    "session.list",
-                )?)
+                let (listed, unseen) = check_session_list(&place, deadline, &scratch, tips)?;
+                (Some(listed), unseen)
             }
-            None => None,
+            None => (None, None),
         };
         let commits = match range {
             Some(range) => range_line(&place, deadline, &scratch, range, session.as_deref())?,
@@ -14313,6 +14345,7 @@ pub(crate) fn check_units(
             base: base.clone(),
             units,
             session_commits: session.map(|list| list.into_iter().map(|(id, _)| id).collect()),
+            unseen,
             linked,
             recorded,
         })
@@ -14400,6 +14433,24 @@ fn commit_of(place: &Place, deadline: Deadline, rev: &str) -> Result<String, Str
 
 /// The commits `sources` lead to that none of `known` does, the oldest first, with their first
 /// parents (the list Git is given is the file `name` in the scratch directory).
+/// The session's commits for `agent check --session` ([`check_units`]): what the session's own
+/// kinds name ([`own_commits_seen`], as a stop lists them) beyond its `tips`, with why the
+/// `HEAD` reflog of the working tree was not read, when it was not (lane HOOKS-2, ruling 1,
+/// row 8: the cause was dropped here).
+fn check_session_list(
+    place: &Place,
+    deadline: Deadline,
+    scratch: &Scratch,
+    tips: &[String],
+) -> Result<(Vec<CommitAndParent>, Option<String>), String> {
+    let (own, unseen) = own_commits_seen(&place.top, &deadline.git())
+        .map_err(|e| format!("the commits could not be listed: {}", git_words(&e)))?;
+    Ok((
+        listed(place, deadline, scratch, (&own, tips), "session.list")?,
+        unseen,
+    ))
+}
+
 fn listed(
     place: &Place,
     deadline: Deadline,
@@ -23338,5 +23389,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lane HOOKS-2, ruling 1, row 8 (the Claude reviewer's L3): `agent check --session` lists the
+    /// session's commits ([`check_session_list`]) and the frontier's ([`frontier_left_at`]) as a
+    /// stop does, and keeps why the working tree's `HEAD` reflog was not read; `agent check` says
+    /// it among the ways a stop can differ ([`unseen_difference`], so `--require-pass` does not
+    /// exit 0), where both listings dropped it before. With the system's look (the control):
+    /// the commit only the reflog names is listed and no cause is kept; with a look at the
+    /// tree's `.git` that fails (the test-only [`LOOK`]): it is not listed, the branch's commit
+    /// is, and both listings keep the look's words.
+    #[test]
+    fn agent_check_keeps_why_a_reflog_was_not_read() {
+        let scratch = deep_diff_forge_testkit::Scratch::new("hook-check-unseen");
+        let place = one_commit_place(&scratch);
+        let top = place.top.clone();
+        let base = git_in(&top, &["rev-parse", "HEAD"]);
+        git_in(&top, &["checkout", "--quiet", "--detach"]);
+        git_in(
+            &top,
+            &[
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "only the reflog",
+            ],
+        );
+        let reflog_only = git_in(&top, &["rev-parse", "HEAD"]);
+        git_in(&top, &["checkout", "--quiet", "main"]);
+        let tree = format!("{base}^{{tree}}");
+        let branch = git_in(
+            &top,
+            &["commit-tree", "-p", &base, "-m", "a branch's", &tree],
+        );
+        git_in(&top, &["update-ref", "refs/heads/other", &branch]);
+        let hooks_scratch = Scratch::made(
+            &place,
+            None,
+            &scratch.join("hooks-scratch"),
+            nix::unistd::geteuid().as_raw(),
+            || {},
+        )
+        .unwrap();
+        let frontier = crate::ledger::Frontier {
+            baseline: Some(crate::ledger::Baseline {
+                tips: vec![base.clone()],
+                head: Some(base.clone()),
+            }),
+            ..crate::ledger::Frontier::default()
+        };
+        let deadline = Deadline::after(Duration::from_secs(30));
+        let failing: Look = |path: &Path| {
+            if path.ends_with(".git") {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                std::fs::metadata(path).map(|found| found.is_dir())
+            }
+        };
+        let cause = "its `.git` could not be looked at: permission denied";
+        for look in [None, Some(failing)] {
+            LOOK.with(|set| set.set(look));
+            let (listed, unseen) = check_session_list(
+                &place,
+                deadline,
+                &hooks_scratch,
+                std::slice::from_ref(&base),
+            )
+            .unwrap();
+            let (left, frontier_unseen) =
+                frontier_left_at(&place, &frontier, &[], &hooks_scratch, deadline);
+            LOOK.with(|set| set.set(None));
+            let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+            assert!(ids.contains(&branch.as_str()), "{ids:?}");
+            if look.is_none() {
+                assert!(ids.contains(&reflog_only.as_str()), "{ids:?}");
+                assert_eq!((unseen, frontier_unseen, left), (None, None, 2));
+            } else {
+                assert!(!ids.contains(&reflog_only.as_str()), "{ids:?}");
+                assert_eq!(unseen.as_deref(), Some(cause));
+                assert_eq!(frontier_unseen.as_deref(), Some(cause));
+                assert_eq!(left, 1);
+            }
+        }
+        assert_eq!(
+            unseen_difference(cause),
+            "the HEAD reflog of this working tree was not read (its `.git` could not be looked at: permission denied): a commit only that reflog names is judged by neither this check nor a stop, and a stop says so as an UNJUDGED unit of its own, which this check does not"
+        );
     }
 }

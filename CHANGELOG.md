@@ -27,7 +27,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   failure to look at that tree's directory or `.git` made a stop pass over its `HEAD` reflog with
   no word; a commit only that reflog named was neither judged nor said. Now the stop says
   "not every commit of this session could be found …" with the system's words, judges what it
-  found otherwise, and records no verdict for what it did not see.
+  found otherwise, and records no verdict for what it did not see. `agent check --session` says
+  the same cause among the ways a stop can differ (it was dropped there and in the frontier's
+  count), so `--require-pass` does not exit 0 with it.
 - **Stated:** the ledger does not preserve which cause stopped a judge run that gave no exit code
   (register KI-397): all share `time.judge_stopped`; only the stop's message distinguishes them.
 - **Tests:** a hook member that wants an answer from a stop and gets none now prints what every

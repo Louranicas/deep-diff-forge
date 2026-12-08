@@ -32,18 +32,24 @@ const NOT_WHOLE: &str = "The check could not establish that its units and inputs
 const EQUAL: &str = "The check found no tracked difference between its units and inputs and those of a stop of this session. The next stop can still decide differently.";
 
 /// What a stop of the session judges by the project's frontier (F13.b) that this check, which
-/// judges the session's own commits, does not. `args` name the policy as the stop is given it.
+/// judges the session's own commits, does not; with why the `HEAD` reflog of the working tree
+/// was not read when the frontier was listed, when it was not (lane HOOKS-2, ruling 1, row 8).
+/// `args` name the policy as the stop is given it.
 fn frontier_said(
     top: &std::path::Path,
     mine: Option<&[String]>,
     args: &[String],
-) -> Option<String> {
-    let left = crate::hook_run::frontier_left(top, mine?, args);
-    (left > 0).then(|| {
+) -> (Option<String>, Option<String>) {
+    let Some(mine) = mine else {
+        return (None, None);
+    };
+    let (left, unseen) = crate::hook_run::frontier_left(top, mine, args);
+    let said = (left > 0).then(|| {
         format!(
             "a stop of this session also judges {left} commits the project's ledger has no verdict for, made after it first recorded the project (a session that ended before its stop left them); this check does not"
         )
-    })
+    });
+    (said, unseen)
 }
 
 pub(crate) fn run(args: &[String]) {
@@ -246,11 +252,12 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         }
     }
     if session.is_some() {
-        differs.extend(frontier_said(
-            &top,
-            checked.session_commits.as_deref(),
-            &bench,
-        ));
+        let (frontier, unseen) = frontier_said(&top, checked.session_commits.as_deref(), &bench);
+        differs.extend(frontier);
+        // (one line for the working tree's HEAD reflog, whichever listing could not read it)
+        if let Some(cause) = checked.unseen.as_ref().or(unseen.as_ref()) {
+            differs.push(crate::hook_run::unseen_difference(cause));
+        }
         // (release 0.11.1: a stop also judges under the project's accepted policy; and what a stop
         // reads of the project first: the project lock, the edge of a shallow clone)
         let commits: Vec<String> = checked
