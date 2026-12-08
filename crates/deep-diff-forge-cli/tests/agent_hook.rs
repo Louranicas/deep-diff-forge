@@ -22701,7 +22701,8 @@ fn a_record_of_the_refs_that_cannot_be_used_is_said_and_never_silent() {
 /// passed 192 MiB and failed the whole start before (base: BLOCK, then FAIL STANDS, the judge
 /// run once; the build before this row: every stop UNJUDGED, the judge never run). Both are
 /// counted now (`--count`), so both are more refs than a start records, unless the listing runs
-/// past its own time first (a loaded machine), which is said as its cause instead.
+/// past its own time first (a loaded machine) or no time is left for it at all (a slow one),
+/// which is said as its cause instead.
 #[test]
 fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
     for (refs, name_bytes) in [(100_001_usize, 0_usize), (130_000, 1_529)] {
@@ -22728,12 +22729,21 @@ fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
             reason.contains(&format!("Commit {work}: FAIL\n")),
             "{case}: {reason}"
         );
-        // (more refs than a start records; or, on a loaded machine, the listing past its own 3
-        // seconds, which stops before it has counted them: gate gate-r1-1 of the lane, on the
-        // 100,001 short names in a debug build. Either cause, and nothing else of the stop.)
+        // Every cause a session's start can truly give for a snapshot it could not make: more
+        // refs than a start records; on a loaded machine, the listing past its own 3 seconds,
+        // which stops before it has counted them (gate gate-r1-1 of the lane, on the 100,001
+        // short names in a debug build); on a slow one, no time left for the listing at all
+        // (CI run 48017112056, macOS, the 130,000 long names). Any one of the three, and
+        // nothing else of the stop. (`--count` is held by the patch crate's unit member
+        // `the_ref_listing_is_counted_by_git_before_it_is_read`.)
+        let causes = [
+            "the repository has more refs than a session's start records (100000 at most)",
+            "the refs there were when this session began could not be listed: `git for-each-ref` did not finish in the time a hook has and was stopped",
+            "no time was left for it at the session's start",
+        ];
         assert!(
-            reason.contains("The standing line is not available: the repository has more refs than a session's start records (100000 at most).")
-                || reason.contains("The standing line is not available: the refs there were when this session began could not be listed: `git for-each-ref` did not finish in the time a hook has and was stopped."),
+            causes.iter().any(|cause| reason
+                .contains(&format!("The standing line is not available: {cause}."))),
             "{case}: {reason}"
         );
         let second = allowed(&stop_from(&root, "s", &script)).to_owned();
