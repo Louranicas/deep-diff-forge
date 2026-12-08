@@ -22912,10 +22912,10 @@ fn the_standing_line_names_a_commit_only_while_verify_branch_refuses_it() {
                 allowed(&decision).contains(&standing_words(&work, "FAIL")),
                 "{case}: {decision}"
             );
-            let said = allowed(&second).to_owned();
-            assert!(
-                !said.contains(&work) && said.contains("a commit with a recorded verdict"),
-                "{case}: the second stop does not count it: {said}"
+            assert_eq!(
+                allowed(&second),
+                "deep-diff-forge: 1 thing in this project is not judged: a commit with a recorded verdict.",
+                "{case}"
             );
         } else {
             assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());

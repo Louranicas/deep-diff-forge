@@ -372,11 +372,13 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   eligible recorded commits: one containing-ref listing per uncleared held commit and, for a
   changed ref that existed at the start, one ancestry comparison. Its Git calls share up to five
   seconds of the time remaining before the stop's four-second reserve. Reading and classifying
-  the ledger has no separate time check. Git answers these from the repository's commit-graph
-  when it has one (Git's automatic maintenance writes one); without one, a test can walk the
-  whole history: on 1,000,000 commits with one committer date and no commit-graph, one commit
-  with a recorded verdict added about 2.7 seconds to every stop. Past its time the stop says
-  so, and the decision stands. A supported registered Stop timeout is at least 50 seconds
+  the ledger has no separate time check. A usable commit-graph can speed up these
+  queries. On the measured million-commit fixture with one committer date and 20 branches at the
+  commits just before one with a recorded verdict, the containing-ref listing took 2.67–2.77
+  seconds without a commit-graph and 0.00 seconds at the timer's precision after one was
+  written; with none or one such branch, nothing measurable. If the comparison times out, the
+  hook adds an advisory note under the usual display limits and keeps the decision already
+  taken. A supported registered Stop timeout is at least 50 seconds
   (setup prints 60). The HMAC
   authenticates the snapshot to a hook that has the expected key; it does not authenticate the
   surrounding plain state or cross a same-UID boundary. In particular, a same-user process that
