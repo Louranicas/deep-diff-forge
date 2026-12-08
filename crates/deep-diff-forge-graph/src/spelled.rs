@@ -24,8 +24,8 @@
 //! letters for three bytes); a decoded JavaScript line is never longer than the line. The marks
 //! are one byte for each byte written, and the raw line of an import ([`Spelled::raw`]) one more
 //! copy of the line at most. So a line read this way holds at most four bytes for each of its
-//! own beside it (a test holds it with the reading's own count, `bytes_peak`), and the cost is
-//! linear in its length.
+//! own beside it (a test holds it with the reading's own retained-buffer capacity count,
+//! `bytes_peak`: not an allocator's or the process's peak), and the cost is linear in its length.
 
 /// The text of the second reading of one line.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,7 +39,8 @@ pub(crate) struct Spelled {
     /// is read from the raw line); `None` for Python, and when the raw line does not hold the
     /// replaced bytes where the code view does.
     pub(crate) raw: Option<String>,
-    /// Counts the bytes this reading holds while it is alive (`bytes_peak`).
+    /// Counts the capacity of the buffers this reading allocated, from their allocation until it
+    /// is dropped (`bytes_peak`).
     _held: Held,
 }
 
@@ -49,8 +50,9 @@ std::thread_local! {
     static HELD_BYTES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// The bytes one second reading holds (its text, its marks, its raw line, as allocated), counted
-/// while it is alive.
+/// The capacity of the buffers one second reading allocates (its text, its marks, its raw line),
+/// counted from their allocation, whether or not the line turns out to need a second reading,
+/// until they are dropped.
 #[derive(Debug, PartialEq, Eq)]
 struct Held(usize);
 
@@ -74,10 +76,12 @@ impl Drop for Held {
     }
 }
 
-/// The most bytes that second readings alive at one time have held on this thread since the
-/// last call, which begins the count again: the allocations of [`python`] and [`javascript`]
-/// (the capacity of each buffer they keep, and of the list of replacements a JavaScript line
-/// makes on the way). For tests that hold the bound of the module's documentation.
+/// The reading's own retained-buffer capacity count: the most bytes of buffer capacity that
+/// second readings alive at one time had allocated on this thread since the last call, which
+/// begins the count again (the text, marks and raw-line buffers of [`python`] and
+/// [`javascript`], counted when they are allocated, so a line that folds nothing is counted
+/// too). It is not an allocator's or the process's peak. For tests that hold the bound of the
+/// module's documentation.
 #[cfg(test)]
 pub(crate) fn bytes_peak() -> usize {
     HELD_BYTES.with(|count| {
@@ -85,18 +89,6 @@ pub(crate) fn bytes_peak() -> usize {
         count.set((alive, alive));
         peak
     })
-}
-
-impl Spelled {
-    fn new(text: String, changed: Vec<bool>, raw: Option<String>) -> Self {
-        let bytes = text.capacity() + changed.capacity() + raw.as_ref().map_or(0, String::capacity);
-        Self {
-            text,
-            changed,
-            raw,
-            _held: Held::of(bytes),
-        }
-    }
 }
 
 /// The second reading of a Python code view, or `None` when no character of it is in
@@ -107,6 +99,7 @@ pub(crate) fn python(code: &str) -> Option<Spelled> {
     }
     // The bound: no character's text is longer than twice its UTF-8 length.
     let room = code.len().checked_mul(2)?;
+    let held = Held::of(room.checked_mul(2)?);
     let mut text = String::with_capacity(room);
     let mut changed: Vec<bool> = Vec::with_capacity(room);
     let mut any = false;
@@ -120,10 +113,12 @@ pub(crate) fn python(code: &str) -> Option<Spelled> {
             changed.extend(std::iter::repeat_n(false, c.len_utf8()));
         }
     }
-    if !any {
-        return None;
-    }
-    Some(Spelled::new(text, changed, None))
+    any.then_some(Spelled {
+        text,
+        changed,
+        raw: None,
+        _held: held,
+    })
 }
 
 /// The ASCII name text that Python reads `c` as, when `c` is past ASCII and in [`NFKC_ASCII`].
@@ -152,6 +147,7 @@ pub(crate) fn javascript(code: &str, raw: &str) -> Option<Spelled> {
     if !bytes.windows(2).any(|pair| pair == b"\\u") {
         return None;
     }
+    let held = Held::of(bytes.len().checked_mul(2)?.checked_add(raw.len())?);
     let mut text: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut changed: Vec<bool> = Vec::with_capacity(bytes.len());
     // The raw line with the same replacements, made in the same pass: the code the view keeps
@@ -202,7 +198,12 @@ pub(crate) fn javascript(code: &str, raw: &str) -> Option<Spelled> {
             Some(out)
         })
         .and_then(|out| String::from_utf8(out).ok());
-    Some(Spelled::new(text, changed, raw))
+    Some(Spelled {
+        text,
+        changed,
+        raw,
+        _held: held,
+    })
 }
 
 /// What starts at a backslash and a `u`.

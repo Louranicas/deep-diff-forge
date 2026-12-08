@@ -17934,12 +17934,25 @@ mod tests {
     /// fail. The import rule's keywords are marked the same way ([`IMPORT_KEYWORDS`]).
     #[test]
     fn every_python_and_js_token_has_its_name_parts_marked() {
-        for (language, scope, table, keywords) in [
-            (Language::Python, PYTHON, SPELLED_PYTHON, PYTHON_KEYWORDS),
-            (Language::JavaScript, JS, SPELLED_JS, JS_RESERVED),
+        // a rule of every file that reads code by tokens would reach Python and JavaScript files
+        // with no marked forms (the Claude reviewer, lane UNI-4 review 1, L3): none may exist
+        for rule in RULES {
+            assert!(
+                !(rule.scope == Scope::Any
+                    && rule.view == View::Code
+                    && matches!(rule.matches, Match::Tokens(_))),
+                "a rule of any file reads code by tokens: {:?}",
+                rule.signal
+            );
+        }
+        for (language, table, keywords) in [
+            (Language::Python, SPELLED_PYTHON, PYTHON_KEYWORDS),
+            (Language::JavaScript, SPELLED_JS, JS_RESERVED),
         ] {
             let mut used = vec![false; table.len()];
-            for rule in RULES.iter().filter(|r| r.scope == Scope::Languages(scope)) {
+            let admits =
+                |r: &&Rule| matches!(r.scope, Scope::Languages(ls) if ls.contains(&language));
+            for rule in RULES.iter().filter(admits) {
                 let Match::Tokens(tokens) = rule.matches else {
                     continue;
                 };
@@ -18502,9 +18515,11 @@ mod tests {
     /// Vesper's condition 6: a fixed linear bound on hostile lines. Time: each line's cost at two
     /// sizes sixteen times apart ([`growth`]) up to 1.3 MiB, for a line of fold characters
     /// spelling calls, a line of the character with the longest fold (`Ⅷ`, three bytes to
-    /// four letters), and a line of dense malformed JavaScript escapes. Memory: the bytes the
-    /// second reading holds at once ([`crate::spelled`]'s own count of what it allocates) stay
-    /// within four for each byte of the line, as its documentation says.
+    /// four letters), and a line of dense malformed JavaScript escapes. Memory: the reading's own
+    /// retained-buffer capacity count ([`crate::spelled`]'s `bytes_peak`, not an allocator's or
+    /// the process's peak) stays within four bytes for each byte of the line, as its
+    /// documentation says, on those three lines and on a line that folds nothing (`é` repeated:
+    /// its buffers are counted from their allocation).
     #[test]
     fn hostile_second_reading_lines_rank_in_linear_time_and_bounded_memory() {
         const SIZE: usize = 1_363_148; // 1.3 MiB
@@ -18528,7 +18543,7 @@ mod tests {
         for (line, cost) in costs {
             cost.assert_linear(&line);
         }
-        for (path, unit) in units {
+        for (path, unit) in units.into_iter().chain([("src/a.py", "\u{e9}")]) {
             let line = unit.repeat(SIZE / unit.len());
             let file = added(path, &[line.as_str()]);
             let _ = crate::spelled::bytes_peak();
@@ -18537,7 +18552,7 @@ mod tests {
             assert!(peak > 0, "{path}: the second reading read the line");
             assert!(
                 peak <= 4 * line.len(),
-                "{path}: {unit:?}: the second reading held {peak} bytes for a line of {}",
+                "{path}: {unit:?}: the second reading's buffers held {peak} bytes for a line of {}",
                 line.len()
             );
         }
