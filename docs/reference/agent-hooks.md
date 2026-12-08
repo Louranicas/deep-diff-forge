@@ -1873,13 +1873,13 @@ a stop that judged nothing), it writes the code now. The commits a stop says "fr
 recorded with the class their kept words say; a reason kept with no words this build wrote is
 `chain.judge_exit`.
 
-`time.judge_stopped` is the code of every run of the judge that gave no exit code: one ended
-at its time limit, one that wrote past its output limit, one that could not be started, one
-ended by a signal, and one whose output could not be read. The stop's own words name which
-(since 0.11.3); the ledger's record does not, and `agent verify-branch` refuses each such
-commit as unjudged (exit 7). The ledger is evidence kept where the agent can write (the
-project's frontier, above): its records carry no binding of their own (register KI-397, a
-stated limit).
+`time.judge_stopped` is the code of every run of the judge that gave no exit code. The ledger
+does not preserve which no-exit-code cause occurred: timeout, output limit, spawn/I/O failure
+and signal share `time.judge_stopped`; only the contemporaneous stop message distinguishes them
+(since 0.11.3), and consumers must not infer a cause from the ledger. Each such commit is
+UNJUDGED, and `agent verify-branch` refuses it (exit 7). The ledger is same-user-writable
+evidence, not an authenticated authority: its records carry no binding of their own (the
+project's frontier, above; register KI-397, a stated limit).
 
 | Code | The stop prints | Holds a stop |
 |---|---|---|
