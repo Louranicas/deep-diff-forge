@@ -390,8 +390,9 @@ fn real(views: &[String], signal: &str, at: usize) -> bool {
 /// by name and nothing wider:
 /// - OD-E: an `unsafe` that is the name of a raw identifier, `r#unsafe` at a recognized raw
 ///   prefix (nothing before the `r`, or a character that is no ASCII name byte and not past
-///   ASCII, or one of the compiler's five white space characters past ASCII) with no character
-///   after it that goes on a name.
+///   ASCII, or one of the compiler's five white space characters past ASCII, or a byte-order
+///   mark U+FEFF that begins the line: KI-383, lane UNI-2) with no character after it that goes
+///   on a name.
 /// - KI-368: a token that a Rust identifier continues past ASCII: a character past ASCII that
 ///   goes on a name stands straight before a token that begins with a name character, in a run
 ///   that a character able to start a name began (the walk back passes characters that only go
@@ -411,11 +412,12 @@ fn of_0_8_3(view: &str, token: &str) -> bool {
         let Some(before) = view[..at].strip_suffix("r#") else {
             return false;
         };
-        let starts = match before.chars().next_back() {
-            None => true,
-            Some(c) if c.is_ascii() => !(c.is_ascii_alphanumeric() || c == '_'),
-            Some(c) => WHITE.contains(&c),
-        };
+        let starts = before == "\u{feff}"
+            || match before.chars().next_back() {
+                None => true,
+                Some(c) if c.is_ascii() => !(c.is_ascii_alphanumeric() || c == '_'),
+                Some(c) => WHITE.contains(&c),
+            };
         starts
             && !view[at + token.len()..]
                 .chars()
