@@ -758,6 +758,30 @@ const LINKS_SHOWN: usize = 4;
 const LINK_CHARS: usize = 400;
 const LINK_CUT: &str = " [cut here]";
 
+/// Where a missing-registration link's detail ends in a session's start (the `Stop`,
+/// `SessionStart` and `PostToolUse` links of `agent doctor --gate` whose detail begins
+/// [`REGISTRATION_MISSING`]): the settings it checked, their exclusions and the command that
+/// prints the hook block are said once after the list ([`SETTINGS_CHECKED`]), outside each
+/// link's cut, which with the longer words of lane CLI-2's ruling 2 cut the command in the middle
+/// (ruling 3, Astra's CLI2-A-R3-M1).
+const REGISTRATION_SEEN: &str = "found in the readable settings checked for this project";
+/// How such a detail begins (`hook_run.rs`, `registered` and `companion`).
+const REGISTRATION_MISSING: &str = "No command-type ";
+/// What the start says once after its list where a missing-registration link is shown, before
+/// the command that prints the hook block (Astra's words).
+const SETTINGS_CHECKED: &str = "Settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks.";
+
+/// A missing-registration link's detail as a session's start shows it: up to and including
+/// [`REGISTRATION_SEEN`]; `None` for every other detail, which keeps its own words and cut.
+fn registration_excerpt(detail: &str) -> Option<String> {
+    if !detail.starts_with(REGISTRATION_MISSING) {
+        return None;
+    }
+    detail
+        .split_once(REGISTRATION_SEEN)
+        .map(|(head, _)| format!("{head}{REGISTRATION_SEEN}"))
+}
+
 /// What the start's first rule adds from release 0.11.1 (text T1): each change is judged under
 /// the project's accepted policy too, where its file differs from the one at the session's base.
 const ACCEPTED_TOO: &str = " and, where the project's ledger and policy record name an accepted policy whose file differs from it, against that one too, the stricter answer standing; a change that could not be judged under both is never a pass: it is UNJUDGED unless the policy it was judged under fails or holds it";
@@ -814,7 +838,8 @@ pub(crate) fn contract(
                     .iter()
                     .take(LINKS_SHOWN)
                     .map(|(name, detail)| {
-                        let safe = display_safe(detail);
+                        let excerpt = registration_excerpt(detail);
+                        let safe = display_safe(excerpt.as_deref().unwrap_or(detail));
                         let mut detail = end_cut(&safe, LINK_CHARS);
                         if safe.chars().nth(LINK_CHARS).is_some() {
                             detail = detail.trim_end().to_owned();
@@ -850,6 +875,18 @@ pub(crate) fn contract(
                     "- Readiness checks failed: {}. {doctor} checks every link.",
                     links()
                 );
+                // (once, after the list: what each missing-registration link no longer repeats)
+                if not_ready
+                    .iter()
+                    .take(LINKS_SHOWN)
+                    .any(|(_, detail)| registration_excerpt(detail).is_some())
+                {
+                    let _ = writeln!(
+                        text,
+                        "- {SETTINGS_CHECKED} {} prints the hook block.",
+                        command_named("agent setup --client claude --hooks")
+                    );
+                }
             }
             if dirty && !resumed {
                 text.push_str("- The working tree already differs from that commit: what was uncommitted when this session began is judged together with your changes.\n");
@@ -5212,7 +5249,7 @@ mod tests {
     /// before, byte for byte; a path with a backtick, a newline, ESC, a quote, an apostrophe or a
     /// character that is not ASCII leaves the span to the plain program name and stands beside it
     /// as a shown path, so the message holds the span's two backticks and no control character.
-    /// And every command of this program in a hook's words goes through it (seven sites).
+    /// And every command of this program in a hook's words goes through it (eight sites).
     #[test]
     fn a_command_span_holds_this_program_s_path_only_when_no_character_can_close_it() {
         const WORDS: &str = "agent doctor --gate";
@@ -5271,7 +5308,8 @@ mod tests {
             + include_str!("hook_run.rs")
                 .matches(concat!("command_named", "(\""))
                 .count();
-        assert_eq!(sites, 7, "the sites that name a command of this program");
+        // (eight from lane CLI-2's ruling 3: the setup command a session's start says once)
+        assert_eq!(sites, 8, "the sites that name a command of this program");
     }
 
     /// Lane ESC, review 1, ESC-CL-6: where a message's words did not fit, its callers cut it at

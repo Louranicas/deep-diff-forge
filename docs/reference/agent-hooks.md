@@ -415,8 +415,8 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   `--judge PATH`, so the program is chosen by whoever installs the hooks and not at every stop
   by `PATH`. From 0.11.0 `agent setup --hooks` also takes `--judge PATH`, `--policy NAME` and
   `--ranker-dir DIR` and writes them into the session-start and stop commands (the judge and
-  the directory by their absolute paths, a judge that is no file and a directory that does
-  not exist refused with exit 2); give `agent doctor --gate` the same values, since it
+  the directory by their absolute paths, a judge that is no regular file refused with "--judge X: could not resolve this path to a regular file" (from 0.11.3; before, "--judge X: no such file", also for a directory or a dangling link) and a directory that does
+  not exist refused, each with exit 2); give `agent doctor --gate` the same values, since it
   compares them with the registered stop's: the judge by its absolute path, the policy by
   its name, and the ranker directory by the directory a stop lists (its path with every
   link resolved, so a relative path, a trailing `/` or a link to that directory is the
@@ -904,7 +904,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   settings read are the project's `.claude/settings.local.json` and `.claude/settings.json`
   and the user's `~/.claude/settings.json`; settings an administrator manages are not read.
   A link that cannot be checked because an earlier one is missing is reported as not ready,
-  never as fine. Exit 0 only when every link is ready, otherwise 7 (the contract asked for is
+  never as fine. `hook_timeout` reads the timeout of the Stop hook `hooks_registered` takes. Both read only Stop hooks of type `command` in the settings files they can read: a hook of another type (`prompt`) or a settings file that cannot be read or parsed is not seen. Where none is found, `hooks_registered` says "No command-type Stop hook was found in the readable settings checked for this project" followed by "settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks" and the command that prints the block (`start_hook_registered` and `advice_hook_registered` say the same of their hooks: "No command-type SessionStart hook of this program was found …", "No command-type PostToolUse hook of this program was found …"; a settings file of mode 000, which the check cannot read, is not seen either), and `hook_timeout` says "not checked: no command-type Stop hook was found in the settings this check could read" (from 0.11.3; before, "no Claude Code settings file registers a stop hook" and "not checked: no stop hook is registered"). Where a command-type Stop hook was found that `hooks_registered` did not take (no judge was found to check it against, or it is not this chain's), `hook_timeout` says "not checked: hooks_registered did not take the Stop hook it found as this chain's (its detail says why)" (from 0.11.3; before, "not checked: no stop hook is registered"). Exit 0 only when every link is ready, otherwise 7 (the contract asked for is
   not met). Stderr then carries `error: the chain is not ready: …` followed by
   `refused: N checks failed (agent doctor)`, also when the reader of stdout has gone. In `--json` the checks are named `git`, `repository`, `policy`, `judge`, `chain`,
   `policy_protects_itself`, `claims_verified`, `patch`, `commits`, `state_directory`, `hooks_enabled`,
@@ -920,7 +920,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   file is not tested),
   after the checks `agent doctor` always makes (`mcp_handshake`, `review_parity`, `rank_parity`,
   `diagnostics_parity` and `views`). It takes the same `--judge`, `--policy` and
-  `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time it has and says what they show: "the judge answered the readiness probe" where every one of them is ready, or where the only ones that are not are `policy_protects_itself` and `claims_verified`, which it then names as weak checks (a later change can still be one the judge refuses); "PostToolUse advice is not registered. The stop readiness checks passed." where `advice_hook_registered` is the only one; otherwise "Readiness checks failed: …" with each. Where a check is not ready, the doctor's `error:` line says the same.
+  `--ranker-dir` as the stop hook. The start of a session runs the same checks in the time it has and says what they show: "the judge answered the readiness probe" where every one of them is ready, or where the only ones that are not are `policy_protects_itself` and `claims_verified`, which it then names as weak checks (a later change can still be one the judge refuses); "PostToolUse advice is not registered. The stop readiness checks passed." where `advice_hook_registered` is the only one; otherwise "Readiness checks failed: …" with each. The start shows at most four links, each detail cut at 400 characters; from 0.11.3 a missing-registration link's detail (`hooks_registered`, `start_hook_registered`, `advice_hook_registered` beginning "No command-type") ends there at "found in the readable settings checked for this project", and the start says once after the list "Settings locations checked: the project's .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and plugin hooks." followed by the command that prints the hook block, whole, and "prints the hook block."; the doctor's details keep the locations and the command each. Where a check is not ready, the doctor's `error:` line says the same.
 - **`agent check` judges, on demand, the working-tree, staged and selected commit units the
   check reconstructs, with the selected judge and base policy** (0.11.0; which judge and which
   base, with a session, by default and by an option, as below).
@@ -937,11 +937,11 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   session began); with a session a range may hold only those. The judge, the policy and the
   ranker directory are those of the first `Stop` hook in the form `agent setup --hooks`
   prints, in the settings the gate reads (each can be replaced with its option); the judge is
-  never looked up on `PATH`. With `--session ID` (the id Claude Code gives the hooks) the
+  never looked up on `PATH`. A `--judge` that is not a regular file (a word without a `/` is a path from the current directory too, not a name looked up on `PATH`) does not stop the check. A unit that reaches judge selection is UNJUDGED if the named path cannot be resolved to a regular file. Its reason names that path: "--judge X: could not resolve this path to a regular file", setup's words for the same value (from 0.11.3; before, "forge-warden was not found (install it, or name it with --judge PATH)"). A unit refused earlier keeps its own reason. No ledger record is written, and the check exits 0, or 7 with `--require-pass`. With `--session ID` (the id Claude Code gives the hooks) the
   policy is read at the base that session recorded, and its state file, its list of the
   commits there when it began and its list of answered commits are opened for reading only:
   no lock is taken and nothing in the state directory is made or changed. Without a session
-  the policy is read at `--base REV`, else at `HEAD`, and the answer names that base.
+  the policy is read at `--base REV`, else at `HEAD`, and the answer names that base. A check that stops before it judges (no judge configured: no `--judge` and no registered Stop hook that names one; a session with no state or no base; a base or a range that is refused) has `base` null, and its text form says "base: not reported: the check stopped before it judged (the UNJUDGED line above says why)" (from 0.11.3; before, "base: none (none)"). A judge named with `--judge` that cannot be used is not such a stop: the check can still have a resolved base and unjudged units.
   `--json` prints `deep-diff-forge.agent-check.v0`: `project`, `session` (`state_file`,
   `base_recorded_by`: `session_start` or `first_hook`), `base` (`commit`, `from`: `session`,
   `--base` or `HEAD`), `judge` (`program`, `policy`, `ranker_dir`, `stop_hook`: the settings
