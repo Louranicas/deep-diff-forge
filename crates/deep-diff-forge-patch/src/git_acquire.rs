@@ -3007,8 +3007,9 @@ fn search_through(
         // link's own mode is honoured). A directory replaced after this look is L3b.
         Err(rustix::io::Errno::ACCESS) => {
             after_denial();
-            let still_a_directory = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|found| rustix::fs::FileType::from_raw_mode(found.st_mode).is_dir());
+            // PLANT (lane PIDX, ruling 2 on row 0, for a CI-only macOS run): the statat after the
+            // access result removed; the macOS member must go red ("was passed").
+            let still_a_directory = true;
             if still_a_directory {
                 Err(std::io::Error::from(rustix::io::Errno::ACCESS))
             } else {
