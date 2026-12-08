@@ -2950,15 +2950,17 @@ fn search_refused(
 /// parent that cannot be opened is an error with no errno: no search refusal is established.
 ///
 /// Lane PIDX, row 0 (KI-403; the fix of the Claude reviewer of lane C2.10b, L2, as he wrote it):
-/// the parent is opened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, so a FIFO, a link
-/// or anything but a directory put in the parent's place after the walk fails the open at once
-/// (ENOTDIR on Linux 7.3 for a FIFO, a link to a directory and a regular file, measured) and
-/// never blocks it (a plain read-only open of a FIFO with no writer waits for one); and `dir`
-/// is asked about with `AT_EACCESS | AT_SYMLINK_NOFOLLOW`, so a link put in `dir`'s place after
-/// its `lstat` is asked about itself and not through (on Linux a link's own search is granted:
-/// never EACCES, so never passed). With `AT_SYMLINK_NOFOLLOW` rustix makes no `faccessat`
-/// fallback where the kernel lacks `faccessat2` (Linux before 5.8): ENOSYS there, and the
-/// directory stays refused.
+/// the parent is opened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, as a directory and
+/// without following its final component if that component is a link (an earlier component
+/// replaced concurrently is the stated limit L3b), so a FIFO, a link or anything but a directory
+/// put in the parent's place after the walk fails the open at once (ENOTDIR on Linux 7.3 for a
+/// FIFO, a link to a directory and a regular file, measured) and never blocks it (a plain
+/// read-only open of a FIFO with no writer waits for one); and `dir` is asked about with
+/// `AT_EACCESS | AT_SYMLINK_NOFOLLOW`, so a link put in `dir`'s place after its `lstat` is asked
+/// about itself and not through. Ruling 1 on row 0 (Vesper's M1): an EACCES counts only when
+/// the object that answered it is a directory, asked after the access result through the same
+/// parent descriptor. With `AT_SYMLINK_NOFOLLOW` rustix makes no `faccessat` fallback where the
+/// kernel lacks `faccessat2` (Linux before 5.8): ENOSYS there, and the directory stays refused.
 fn search_of(dir: &Path) -> std::io::Result<()> {
     use rustix::fs::{AtFlags, OFlags};
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -2970,13 +2972,31 @@ fn search_of(dir: &Path) -> std::io::Result<()> {
         rustix::fs::Mode::empty(),
     )
     .map_err(|_| std::io::Error::other("the parent could not be opened"))?;
-    rustix::fs::accessat(
+    match rustix::fs::accessat(
         &parent,
         name,
         rustix::fs::Access::EXEC_OK,
         AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .map_err(std::io::Error::from)
+    ) {
+        // Lane PIDX, ruling 1 on row 0 (Vesper's M1, her fix as she wrote it): the object that
+        // answered EACCES is asked its type through the same parent descriptor, without following
+        // it, after the access result; anything but a directory is an error with no errno (a
+        // mode-000 regular file or FIFO put in `dir`'s place after its `lstat` answers EACCES
+        // too: measured on Linux 7.3; so can a link whose own mode denies the search, where a
+        // link's own mode is honoured). A directory replaced after this look is L3b.
+        Err(rustix::io::Errno::ACCESS) => {
+            let still_a_directory = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|found| rustix::fs::FileType::from_raw_mode(found.st_mode).is_dir());
+            if still_a_directory {
+                Err(std::io::Error::from(rustix::io::Errno::ACCESS))
+            } else {
+                Err(std::io::Error::other(
+                    "the object that refused the search is not a directory",
+                ))
+            }
+        }
+        searched => searched.map_err(std::io::Error::from),
+    }
 }
 
 /// Whether this process may search the directory `dir`, as Git's `access(dir, X_OK)` asks of the
@@ -4794,6 +4814,144 @@ mod runner_tests {
         std::fs::remove_file(&fifo).unwrap();
         std::fs::set_permissions(real.join("D"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// Lane PIDX, ruling 1 on row 0 (Vesper's M1): an EACCES counts only when the object that
+    /// answered it is a directory. A mode-000 regular file and a mode-000 FIFO at `D` (what a
+    /// replacement after `D`'s `lstat` leaves there) are decided with `kind` a directory (the
+    /// stale type) and the real search of the object: not passed; (control) a mode-000
+    /// directory: passed. Each case first asks the kernel itself and requires EACCES there, so the
+    /// member cannot pass without the case it names (plant: the `statat` after the access result
+    /// removed: the file and the FIFO are passed). Nothing here opens the FIFO (`accessat` and
+    /// `statat` do not); each search still runs under a bound of five seconds with the member's
+    /// own non-blocking writer, and the FIFO is removed at the end.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: `mkfifo` makes the FIFO put in the directory's place"
+    )]
+    fn an_eacces_from_an_object_that_is_not_a_directory_is_not_passed() {
+        use rustix::fs::{Access, AtFlags, Mode, OFlags};
+        let dir = Scratch::new("pidx-eacces-not-a-directory");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let errno = std::io::Error::from_raw_os_error;
+        std::fs::create_dir(top.join("dir000")).unwrap();
+        std::fs::write(top.join("file000"), "f\n").unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(top.join("fifo000"))
+                .status()
+                .is_ok_and(|done| done.success()),
+            "mkfifo"
+        );
+        let mode = |name: &str, m: u32| {
+            std::fs::set_permissions(top.join(name), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        for name in ["dir000", "file000", "fifo000"] {
+            mode(name, 0o000);
+        }
+        let bound = std::time::Duration::from_secs(5);
+        let mut got = Vec::new();
+        for (member, name, passed) in [
+            ("(control) a mode-000 directory", "dir000", true),
+            ("a mode-000 regular file", "file000", false),
+            ("a mode-000 FIFO", "fifo000", false),
+        ] {
+            let kernel = rustix::fs::accessat(
+                rustix::fs::CWD,
+                top.join(name),
+                Access::EXEC_OK,
+                AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+            );
+            if kernel != Err(rustix::io::Errno::ACCESS) {
+                got.push(format!(
+                    "{member}: NOT RUN: the kernel's own answer was {kernel:?}, not EACCES"
+                ));
+                continue;
+            }
+            let (sent, answer) = std::sync::mpsc::channel();
+            let at = top.join(name);
+            let asking = std::thread::spawn(move || {
+                let _ = sent.send(search_of(&at));
+            });
+            let search = if let Ok(search) = answer.recv_timeout(bound) {
+                search
+            } else {
+                got.push(format!(
+                    "{member}: the search check was held past {bound:?}"
+                ));
+                drop(rustix::fs::open(
+                    top.join(name),
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ));
+                let Ok(search) = answer.recv_timeout(bound) else {
+                    got.push(format!("{member}: still held after the member's writer"));
+                    continue;
+                };
+                search
+            };
+            asking.join().unwrap();
+            if search_refused(&Ok(true), &search, &errno(EACCES)) != passed {
+                got.push(format!(
+                    "{member}: expected passed={passed}, the search check gave {search:?}"
+                ));
+            }
+        }
+        for name in ["dir000", "file000", "fifo000"] {
+            mode(name, 0o755);
+        }
+        std::fs::remove_file(top.join("fifo000")).unwrap();
+        assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// Lane PIDX, ruling 1 on row 0 (Vesper's M1), macOS only, where a link's own mode is
+    /// honoured: a link at `D` whose own mode is made 000 (`fchmodat` with `AT_SYMLINK_NOFOLLOW`,
+    /// the call behind `lchmod`), decided with `kind` a directory (the stale type): not passed.
+    /// It cannot pass without having run: the link's own mode must read back as 000 and the
+    /// kernel's own no-follow search of it must answer EACCES, else it fails with "NOT RUN" and
+    /// what it got (plant: the `statat` after the access result removed: the link is passed).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_whose_own_mode_denies_the_search_is_not_passed_on_macos() {
+        use rustix::fs::{Access, AtFlags, Mode};
+        let dir = Scratch::new("pidx-link-own-mode");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let errno = std::io::Error::from_raw_os_error;
+        std::fs::create_dir(top.join("target")).unwrap();
+        std::os::unix::fs::symlink(top.join("target"), top.join("link")).unwrap();
+        let set = rustix::fs::chmodat(
+            rustix::fs::CWD,
+            top.join("link"),
+            Mode::empty(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        );
+        let own =
+            std::fs::symlink_metadata(top.join("link")).map(|found| found.permissions().mode());
+        let kernel = rustix::fs::accessat(
+            rustix::fs::CWD,
+            top.join("link"),
+            Access::EXEC_OK,
+            AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+        );
+        let search = search_of(&top.join("link"));
+        let passed = search_refused(&Ok(true), &search, &errno(EACCES));
+        let seen = format!(
+            "lchmod {set:?}; the link's own mode {own:?}; the kernel's no-follow search {kernel:?}; \
+             search_of {search:?}"
+        );
+        assert!(
+            set.is_ok() && own.as_ref().is_ok_and(|m| m & 0o777 == 0),
+            "NOT RUN: the link's own mode could not be made 000: {seen}"
+        );
+        assert!(
+            kernel == Err(rustix::io::Errno::ACCESS),
+            "NOT RUN: the link's own mode is not honoured by the search: {seen}"
+        );
+        assert!(
+            !passed,
+            "a link whose own mode denies the search was passed: {seen}"
+        );
     }
 
     /// Lane STREAM, row 2 (KI-035, ruling R2-3): the walk's bound is 1,000,000 entries, and the
