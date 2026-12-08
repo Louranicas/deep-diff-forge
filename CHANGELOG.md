@@ -571,12 +571,14 @@ changes (register KI-362, its six items of 2026-12-06).
   review_change reads no repository, so review a patch with the tools that follow." The patch
   tools' sentence begins "To review a patch cheaply". `initialize` and `server/discover` give the
   same text. 851 bytes before; 1089 with `--allow-repo`, 986 without.
-- **Reports differently than 0.11.2: one existing path alone is a comparison with one path.**
-  `deep-diff-forge old.rs`, where `old.rs` exists, said "unknown command: old.rs"; one word alone
-  that names an existing path (a file or a directory), also with an option after it, now says
-  "error: a direct comparison needs two paths", "note: old.rs names an existing path, not a
-  command" and the comparison's usage line. Exit 2, as before; a word that names nothing is still
-  an unknown command.
+- **Reports differently than 0.11.2: an unrecognized first word that names a directory entry gets
+  the comparison's usage.** `deep-diff-forge old.rs`, where `old.rs` exists, said "unknown command:
+  old.rs". Such a word (a file, a directory, a dangling symbolic link) with nothing after it now
+  says "error: a direct comparison needs two paths"; with an argument after it (`old.rs --rank
+  new.rs`, `old.rs -second`, `old.rs -- new.rs`) it says "error: put OLD and NEW before the output
+  options. If NEW begins with a dash, use -- OLD NEW."; each is followed by "note: old.rs names an
+  existing path, not a command" and the comparison's usage line. Exit 2, as before; recognized
+  command names still run as commands, and a word that names nothing is still an unknown command.
 - **Reports differently than 0.11.2: `agent doctor --gate`'s `hook_timeout` says a Stop hook was
   found where one was, and both settings checks say what they looked for.** With the block `agent
   setup --client claude --hooks` prints registered and no judge found, `hook_timeout` said "not

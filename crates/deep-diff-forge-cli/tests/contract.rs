@@ -2905,6 +2905,12 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         commands.contains(&format!("Fewer than two paths (`{two}`;")),
         "the one-path refusal: commands.md"
     );
+    let first = product_const(&pair, "PATHS_FIRST");
+    let first = first.strip_prefix("error: ").unwrap_or(&first);
+    assert!(
+        commands.contains(&format!("with an argument after it `{first}`")),
+        "the paths-first refusal: commands.md"
+    );
     // item 3: what hook_timeout says where a Stop hook was found and not taken
     let hooks = flat("docs/reference/agent-hooks.md");
     let hook_run = repo_text("crates/deep-diff-forge-cli/src/hook_run.rs");

@@ -30,11 +30,18 @@ pub(crate) const USAGE: &str =
 /// command", register KI-362).
 pub(crate) const TWO_PATHS: &str = "error: a direct comparison needs two paths";
 
-/// The refusal of a first word that is no command but names an existing path, with nothing
-/// after it that a second path could be: [`TWO_PATHS`], what the word is, and the usage. Exit 2,
-/// as for an unknown command.
-pub(crate) fn one_path(word: &str) -> ! {
-    eprintln!("{TWO_PATHS}");
+/// The refusal of a first word that is no command but names an existing path where
+/// [`requested`] saw no second path right after it, with an argument after it: the two paths may
+/// both be there, an option between them or a second path that begins with a dash (lane CLI-2,
+/// ruling 1 row 4, Astra's words).
+pub(crate) const PATHS_FIRST: &str =
+    "error: put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.";
+
+/// The refusal of a first word that is no command but names an existing path: [`TWO_PATHS`]
+/// where nothing follows it, [`PATHS_FIRST`] where an argument does (`followed`), then what the
+/// word is and the usage. Exit 2, as for an unknown command.
+pub(crate) fn one_path(word: &str, followed: bool) -> ! {
+    eprintln!("{}", if followed { PATHS_FIRST } else { TWO_PATHS });
     eprintln!(
         "note: {} names an existing path, not a command",
         display_safe_bounded(word, 200)
