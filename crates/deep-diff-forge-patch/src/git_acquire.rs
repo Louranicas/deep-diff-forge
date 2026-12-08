@@ -2941,23 +2941,40 @@ fn search_refused(
 }
 
 /// The kernel's answer, by this process's effective credentials, to whether it may search the
-/// directory `dir`: `faccessat(<dir's parent>, <dir's name>, X_OK, AT_EACCESS)` through `rustix`
-/// (by reading `rustix` 1.1.6: on Linux its raw backend makes the `faccessat2` system call, and
-/// only where the kernel lacks it (ENOSYS) and the real and effective ids are equal the
-/// `faccessat` one; otherwise it answers ENOSYS. On macOS it calls the C library's `faccessat`
-/// where it exists, else answers ENOSYS. No path reads mode bits in place of the kernel). A
+/// directory `dir`: `faccessat(<dir's parent>, <dir's name>, X_OK, AT_EACCESS |
+/// AT_SYMLINK_NOFOLLOW)` through `rustix` (by reading `rustix` 1.1.6: on Linux its raw backend
+/// makes the `faccessat2` system call, and where the kernel lacks it (ENOSYS) answers ENOSYS:
+/// its `faccessat` fallback takes `AT_EACCESS` alone. On macOS it calls the C library's
+/// `faccessat` where it exists, else answers ENOSYS; by reading XNU's `faccessat`, both flags
+/// are accepted there. No path reads mode bits in place of the kernel). A
 /// parent that cannot be opened is an error with no errno: no search refusal is established.
+///
+/// Lane PIDX, row 0 (KI-403; the fix of the Claude reviewer of lane C2.10b, L2, as he wrote it):
+/// the parent is opened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, so a FIFO, a link
+/// or anything but a directory put in the parent's place after the walk fails the open at once
+/// (ENOTDIR on Linux 7.3 for a FIFO, a link to a directory and a regular file, measured) and
+/// never blocks it (a plain read-only open of a FIFO with no writer waits for one); and `dir`
+/// is asked about with `AT_EACCESS | AT_SYMLINK_NOFOLLOW`, so a link put in `dir`'s place after
+/// its `lstat` is asked about itself and not through (on Linux a link's own search is granted:
+/// never EACCES, so never passed). With `AT_SYMLINK_NOFOLLOW` rustix makes no `faccessat`
+/// fallback where the kernel lacks `faccessat2` (Linux before 5.8): ENOSYS there, and the
+/// directory stays refused.
 fn search_of(dir: &Path) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, OFlags};
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return Err(std::io::Error::other("no parent to ask from"));
     };
-    let parent = std::fs::File::open(parent)
-        .map_err(|_| std::io::Error::other("the parent could not be opened"))?;
+    let parent = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| std::io::Error::other("the parent could not be opened"))?;
     rustix::fs::accessat(
         &parent,
         name,
         rustix::fs::Access::EXEC_OK,
-        rustix::fs::AtFlags::EACCESS,
+        AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
     )
     .map_err(std::io::Error::from)
 }
@@ -4651,6 +4668,131 @@ mod runner_tests {
         }
         mode(&shut, 0o755);
         mode(&readonly, 0o755);
+        assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// Lane PIDX, row 0 (KI-403; the Claude reviewer of lane C2.10b, L2): the search check asks
+    /// about the directory itself, never through a link put in its place after its `lstat`. Each
+    /// case is decided as [`git_cannot_search`] would decide it had `lstat` found a directory
+    /// before the swap and the `.git` look failed with EACCES. A directory of mode 000 or 0400:
+    /// passed (the kernel's EACCES); 0100 and 0755: not passed (searchable); a link to a directory
+    /// of mode 000 or 0400, to one of 0755, and a dangling link: not passed (plant: the check's
+    /// `AT_SYMLINK_NOFOLLOW` removed: a link to a 000 directory is passed).
+    #[test]
+    fn the_search_check_asks_about_the_directory_itself_and_never_through_a_link() {
+        let dir = Scratch::new("pidx-search-nofollow");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let errno = std::io::Error::from_raw_os_error;
+        let mode = |at: &Path, m: u32| {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let modes = [0o000, 0o400, 0o100, 0o755];
+        for m in modes {
+            std::fs::create_dir(top.join(format!("d{m:04o}"))).unwrap();
+        }
+        for (link, to) in [
+            ("link-to-0000", top.join("d0000")),
+            ("link-to-0400", top.join("d0400")),
+            ("link-to-0755", top.join("d0755")),
+            ("link-dangling", top.join("absent")),
+        ] {
+            std::os::unix::fs::symlink(to, top.join(link)).unwrap();
+        }
+        for m in modes {
+            mode(&top.join(format!("d{m:04o}")), m);
+        }
+        let mut got = Vec::new();
+        for (member, name, passed) in [
+            ("000", "d0000", true),
+            ("0400", "d0400", true),
+            ("0100", "d0100", false),
+            ("0755", "d0755", false),
+            ("a link to a 000 directory", "link-to-0000", false),
+            ("a link to a 0400 directory", "link-to-0400", false),
+            ("a link to a 0755 directory", "link-to-0755", false),
+            ("a dangling link", "link-dangling", false),
+        ] {
+            let search = search_of(&top.join(name));
+            if search_refused(&Ok(true), &search, &errno(EACCES)) != passed {
+                got.push(format!(
+                    "{member}: expected passed={passed}, the search check gave {search:?}"
+                ));
+            }
+        }
+        for m in modes {
+            mode(&top.join(format!("d{m:04o}")), 0o755);
+        }
+        assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// Lane PIDX, row 0 (KI-403; the Claude reviewer of lane C2.10b, L2): a FIFO put in the
+    /// parent's place does not hold the search check, and a link in the parent's place is not
+    /// opened through. The parent of a directory `D` of mode 000 is, in turn: (control) that
+    /// directory itself: passed, the kernel's EACCES; a link to it: not passed; a FIFO with no
+    /// writer: not passed, and answered within the member's bound of five seconds (plant: the
+    /// parent opened with `std::fs::File::open` again: the link is passed and the FIFO holds the
+    /// check). A held check is freed by the member's own writer (a non-blocking open of the FIFO
+    /// for writing), and the FIFO is removed at the end.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: `mkfifo` makes the FIFO put in the parent's place"
+    )]
+    fn a_fifo_or_a_link_in_the_parent_s_place_neither_holds_nor_passes_the_search_check() {
+        use rustix::fs::{Mode, OFlags};
+        let dir = Scratch::new("pidx-parent-fifo");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let errno = std::io::Error::from_raw_os_error;
+        let real = top.join("real");
+        std::fs::create_dir_all(real.join("D")).unwrap();
+        std::os::unix::fs::symlink(&real, top.join("link")).unwrap();
+        let fifo = top.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|done| done.success()),
+            "mkfifo"
+        );
+        std::fs::set_permissions(real.join("D"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let bound = std::time::Duration::from_secs(5);
+        let mut got = Vec::new();
+        for (member, parent, passed) in [
+            ("(control) a directory", real.clone(), true),
+            ("a link to that directory", top.join("link"), false),
+            ("a FIFO with no writer", fifo.clone(), false),
+        ] {
+            let (sent, answer) = std::sync::mpsc::channel();
+            let asking = std::thread::spawn(move || {
+                let _ = sent.send(search_of(&parent.join("D")));
+            });
+            let search = if let Ok(search) = answer.recv_timeout(bound) {
+                search
+            } else {
+                got.push(format!(
+                    "{member}: the search check was held past {bound:?}"
+                ));
+                // the member's own writer: it ends a read-only open waiting on the FIFO
+                drop(rustix::fs::open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ));
+                let Ok(search) = answer.recv_timeout(bound) else {
+                    got.push(format!("{member}: still held after the member's writer"));
+                    continue;
+                };
+                search
+            };
+            asking.join().unwrap();
+            if search_refused(&Ok(true), &search, &errno(EACCES)) != passed {
+                got.push(format!(
+                    "{member}: expected passed={passed}, the search check gave {search:?}"
+                ));
+            }
+        }
+        std::fs::remove_file(&fifo).unwrap();
+        std::fs::set_permissions(real.join("D"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(got.is_empty(), "{}", got.join("\n"));
     }
 
