@@ -288,6 +288,9 @@ pub(crate) struct Frontier {
     /// The commits a stop record failed or held (`fail`, `fail_stands`, `hold`): each is out of
     /// the frontier whatever its seals.
     pub(crate) held: std::collections::BTreeSet<String>,
+    /// For each commit in `held`, its last such record's outcome as a stop says it: `FAIL`,
+    /// `FAIL STANDS` or `HOLD` (lane HOOKS-2, register KI-401: the class the standing line names).
+    pub(crate) held_as: std::collections::BTreeMap<String, &'static str>,
     /// The commits a stop record passed, each with the policy digest of every such record
     /// (`None`: a record with no seals, which a stop writes for a commit that changes nothing,
     /// so that no policy judges it).
@@ -477,6 +480,12 @@ pub(crate) fn frontier(own: &Path) -> Result<Frontier, String> {
                             .push(sealed.map(str::to_owned));
                     } else {
                         out.held.insert(id.to_owned());
+                        let said = match record["outcome"].as_str() {
+                            Some("fail") => "FAIL",
+                            Some("fail_stands") => "FAIL STANDS",
+                            _ => "HOLD",
+                        };
+                        out.held_as.insert(id.to_owned(), said);
                     }
                 }
             }

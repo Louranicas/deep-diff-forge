@@ -16,7 +16,7 @@ and `crates/deep-diff-forge-core/src/exit.rs` at `v0.11.0`:
   `bench`, and the complete Claude Code agent integration
   (`agent setup --hooks`, `agent doctor --gate`, `agent check`,
   `agent verify-branch`, `agent hook`, from 0.11.1 `agent policy-accept`, hook state
-  `deep-diff-forge.hook-state.v13`
+  `deep-diff-forge.hook-state.v14`
   and the project outcome ledger under `.git/deep-diff-forge/ledger.jsonl`).
 - **Withdrawn** (exit `2` with replacement): `chain`, `cluster`, `loom`.
 - **Not built:** commands listed under [Not built](#not-built-planned-unless-marked-withdrawn).
@@ -167,14 +167,14 @@ deep-diff-forge agent doctor --gate    # verifies MCP/CLI/daemon parity + judge/
 | `PostToolUse` | `agent hook post-tool --client claude [--policy NAME]` | 5 s | **Advice only, never blocks.** Diffs the working tree since session base and surfaces new `diagnostics.v0` items with `audience == "agent"` in classes `security` and `integrity` (omitting `shape` and `floor_only` items), up to 20 items / ~5,600 bytes per turn, once per session. Also flags edits to guard files (policy file, `.gitattributes`, CI workflows, lint/Cargo configs, `.claude/settings*.json`; up to 8 per advice) before items. |
 | `Stop` | `agent hook stop --client claude …` | 60 s (45 s internal budget, 30 s per judge run) | Evaluates units in order: uncommitted tree, staged change (if distinct), linked worktree changes, session commits (oldest first), and unjudged project frontier commits via external `forge-warden` (`forge-warden.verdict.v2` / `.v3`). Prints nothing only when every unit passes. **Only a `fail` blocks the stop** (and each failing line blocks once; repeats report `FAIL STANDS`). Missing judge/policy/ranker reports `UNJUDGED`, never a pass. |
 
-### Session State (`deep-diff-forge.hook-state.v13`)
+### Session State (`deep-diff-forge.hook-state.v14`)
 
 - **Location:** `$XDG_STATE_HOME/deep-diff-forge/hooks/` (else
   `~/.local/state/deep-diff-forge/hooks/`), mode `0700`.
-- **Schema & migrations (`hook_run.rs`):** writes `deep-diff-forge.hook-state.v13`
-  (`STATE_OWN = 13`) and automatically migrates states from `STATE_FLOOR = 10`
-  (0.9.0/0.10.0) through `v11` → `v12` → `v13`. Older schemas (`< 10`) or newer
-  schemas (`> 13`) fail closed into stateless fallback judging (`state.older` /
+- **Schema & migrations (`hook_run.rs`):** writes `deep-diff-forge.hook-state.v14`
+  (`STATE_OWN = 14`) and automatically migrates states from `STATE_FLOOR = 10`
+  (0.9.0/0.10.0) through `v11` → `v12` → `v13` → `v14`. Older schemas (`< 10`) or newer
+  schemas (`> 14`) fail closed into stateless fallback judging (`state.older` /
   `state.newer`) so a stop still judges the working tree.
 - **Keyed history:** since `v12`, digests stored in hook state (`reported`,
   `noticed`, `blocked`, plus `guards` added in `v13`) are keyed with HMAC-SHA-256
@@ -298,7 +298,7 @@ Guarantees that hold in `v0.11.0`:
   and zero patch-text echo on parse errors.
 - `findings verify` / `verify_findings` verifies anchors/lines/freshness and
   marks accepted findings `source: "agent"` (`claim_verified: false`).
-- `agent hook` keeps session state in `hook-state.v13` and appends outcomes to
+- `agent hook` keeps session state in `hook-state.v14` and appends outcomes to
   `.git/deep-diff-forge/ledger.jsonl`.
 
 ## Bash Integration Patterns

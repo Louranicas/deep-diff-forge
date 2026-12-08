@@ -53,8 +53,8 @@ use deep_diff_forge_patch::{
     CommitAndParent, GitAcquireError, GitAcquireOptions, GitEnvironment, HeadState, InputGuards,
     JudgePatchError, Named, RepositoryDirs, SealedReview, Worktree, commit_patch, commits_beyond,
     dirty_submodules, file_at_commit, has_uncommitted_changes, head_contains, head_state,
-    judge_patch_probed, named_commits, named_commits_seen, repository_dirs, staged_patch,
-    worktrees,
+    judge_patch_probed, named_commits, named_commits_seen, ref_snapshot, repository_dirs,
+    staged_patch, worktrees,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -1237,6 +1237,24 @@ struct Project {
     /// A session-start hook recorded this. Otherwise the base is only where `HEAD` was when
     /// the session's first hook ran.
     by_start: bool,
+    /// What the session's first hook recorded of the refs there were (state v14; lane
+    /// HOOKS-2, register KI-401): the snapshot a stop compares the refs with, to name a commit
+    /// with a recorded FAIL or HOLD that a ref the session created or moved leads to.
+    refs: Refs,
+}
+
+/// What a session's first hook recorded of every ref there was ([`Project::refs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refs {
+    /// A state of a schema before v14, which recorded none: its stops name no commit with a
+    /// recorded verdict, as before.
+    Before,
+    /// The snapshot is in the refs file beside the state ([`refs_file`]): its SHA-256 and its
+    /// number of lines, as for the tips.
+    Recorded { sha256: String, count: usize },
+    /// None was recorded, for a reason that is the repository's (more refs than a start
+    /// records): said at every stop.
+    Unrecorded(String),
 }
 
 /// What one session remembers between hooks.
@@ -1285,11 +1303,11 @@ struct State {
 }
 
 /// The schema this build writes: `deep-diff-forge.hook-state.v` and [`STATE_OWN`].
-pub(crate) const STATE_SCHEMA: &str = "deep-diff-forge.hook-state.v13";
+pub(crate) const STATE_SCHEMA: &str = "deep-diff-forge.hook-state.v14";
 /// What every schema of a state is named by, before its number ([`schema_number`]).
 const STATE_SCHEMA_PREFIX: &str = "deep-diff-forge.hook-state.v";
 /// The number of [`STATE_SCHEMA`].
-pub(crate) const STATE_OWN: u32 = 13;
+pub(crate) const STATE_OWN: u32 = 14;
 /// The oldest schema read: the one the last release wrote (0.9.0 and 0.10.0 write v10). A
 /// state of a schema below it is refused by its name ([`StateRefusal::Older`]); v9 was
 /// written only by builds before any release and is not read since 0.11.0.
@@ -1299,7 +1317,12 @@ pub(crate) const STATE_FLOOR: u32 = 10;
 /// migration from its own number on, and the first hook that keeps state writes it in
 /// [`STATE_SCHEMA`] ([`Session::keep`]). Any change to the members of a state, to a member's
 /// type, grammar or meaning, or to the lines of the files beside it is a new number.
-const STATE_MIGRATIONS: &[(u32, Migration)] = &[(11, from_v10), (12, from_v11), (13, from_v12)];
+const STATE_MIGRATIONS: &[(u32, Migration)] = &[
+    (11, from_v10),
+    (12, from_v11),
+    (13, from_v12),
+    (14, from_v13),
+];
 /// A change from a state of one schema to one of the next ([`STATE_MIGRATIONS`]): the JSON
 /// of the state, or why it cannot be made (a damaged state).
 type Migration = fn(Value) -> Result<Value, &'static str>;
@@ -1345,6 +1368,20 @@ fn from_v11(mut value: Value) -> Result<Value, &'static str> {
 )]
 fn from_v12(mut value: Value) -> Result<Value, &'static str> {
     value["guards"] = json!([]);
+    Ok(value)
+}
+
+/// v13 to v14: the project's record of the refs there were when the session began (lane
+/// HOOKS-2, register KI-401), as `"before"`: a session of a schema before v14 recorded none, and
+/// its stops name no commit with a recorded verdict, as before. All else is as it was.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a migration's form: a later one can find a state it cannot carry over"
+)]
+fn from_v13(mut value: Value) -> Result<Value, &'static str> {
+    if value["project"].is_object() {
+        value["project"]["refs"] = json!("before");
+    }
     Ok(value)
 }
 
@@ -1688,6 +1725,7 @@ fn state_members(value: &Value) -> Result<State, &'static str> {
                         .filter(|count| no_baseline.is_none() || *count == 0)?,
                     no_baseline,
                     by_start: project["by_start"].as_bool()?,
+                    refs: refs_from(&project["refs"])?,
                 })
             };
             Some(read().ok_or("its project is not whole")?)
@@ -1725,6 +1763,39 @@ fn state_members(value: &Value) -> Result<State, &'static str> {
     })
 }
 
+/// [`Project::refs`] as a v14 state holds it: `"before"`, `{"sha256", "count"}` or
+/// `{"unrecorded": reason}`; `None` for anything else (a damaged state).
+fn refs_from(value: &Value) -> Option<Refs> {
+    match value {
+        Value::String(before) if before == "before" => Some(Refs::Before),
+        Value::Object(members) if members.len() == 1 => {
+            let why = members
+                .get("unrecorded")?
+                .as_str()
+                .filter(|why| !why.is_empty())?;
+            Some(Refs::Unrecorded(why.to_owned()))
+        }
+        Value::Object(members) if members.len() == 2 => Some(Refs::Recorded {
+            sha256: members
+                .get("sha256")?
+                .as_str()
+                .filter(|digest| is_digest(digest))?
+                .to_owned(),
+            count: usize::try_from(members.get("count")?.as_u64()?).ok()?,
+        }),
+        _ => None,
+    }
+}
+
+/// [`Project::refs`] as a state holds it ([`refs_from`]).
+fn refs_value(refs: &Refs) -> Value {
+    match refs {
+        Refs::Before => json!("before"),
+        Refs::Recorded { sha256, count } => json!({"sha256": sha256, "count": count}),
+        Refs::Unrecorded(why) => json!({"unrecorded": why}),
+    }
+}
+
 fn state_text(state: &State) -> String {
     json!({
         "schema": STATE_SCHEMA,
@@ -1736,6 +1807,7 @@ fn state_text(state: &State) -> String {
             "tips_count": project.tips_count,
             "no_baseline": project.no_baseline,
             "by_start": project.by_start,
+            "refs": refs_value(&project.refs),
         })),
         "stops": state.stops,
         "reported": state.reported,
@@ -2539,6 +2611,35 @@ fn tips_file(state_file: &Path) -> PathBuf {
     state_file.with_extension("tips")
 }
 
+/// What a session's list of the refs there were that cannot be used means ([`load_list`]).
+const REFS_SO: &str = "a commit with a recorded FAIL or HOLD that a ref this session created or moved leads to cannot be named at its stops; start a new session to have it named";
+
+/// What a session's list of commits that cannot be read means ([`load_list`]).
+const LISTS_SO: &str = "which commits are the session's to judge is not known; start a new session to have its work judged (a new session begins at the commit HEAD names then: what this session committed before is not judged)";
+
+/// A session's refs file, beside its state file (state v14; lane HOOKS-2, register KI-401): one
+/// `<digest of a ref's name> <commit>` a line ([`ref_snapshot`]), sorted, each name once.
+fn refs_file(state_file: &Path) -> PathBuf {
+    state_file.with_extension("refs")
+}
+
+/// Whether `line` is a line of a refs file: a SHA-256 in hex, one space, a commit id.
+fn is_ref_line(line: &str) -> bool {
+    line.split_once(' ')
+        .is_some_and(|(name, commit)| is_digest(name) && is_commit_id(commit))
+}
+
+/// What a stop has of the refs there were when its session began ([`Session::refs_at_start`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartRefs {
+    /// A session of a schema before v14: none, and nothing is said.
+    Before,
+    /// None was recorded, and why.
+    Unrecorded(String),
+    /// Each ref's name digest with the commit it led to.
+    Listed(std::collections::BTreeMap<String, String>),
+}
+
 /// A session's file of judged commits, beside its state file: one `ID:outcome` a line, in
 /// the order the commits got their answer. It has no bound a session reaches: the state used
 /// to keep the last 4,096 and count what a forgotten one led to as judged, an ancestor that
@@ -2570,12 +2671,12 @@ fn load_list(
     (sha256, count): (&str, usize),
     whole: bool,
     valid: fn(&str) -> bool,
-    called: &str,
+    (called, so): (&str, &str),
 ) -> Result<Vec<String>, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let refused = |why: &str| {
         format!(
-            "this session's list of {called}, {}, {why}, so which commits are the session's to judge is not known; start a new session to have its work judged (a new session begins at the commit HEAD names then: what this session committed before is not judged)",
+            "this session's list of {called}, {}, {why}, so {so}",
             shown(path)
         )
     };
@@ -2624,7 +2725,7 @@ fn load_tips(path: &Path, project: &Project) -> Result<Vec<String>, String> {
         (&project.tips_sha256, project.tips_count),
         true,
         is_commit_id,
-        "the commits that were there when it began",
+        ("the commits that were there when it began", LISTS_SO),
     )
 }
 
@@ -2641,6 +2742,8 @@ struct Session {
     upgrade: bool,
     /// The tips this hook recorded and has not written yet.
     tips: Option<Vec<String>>,
+    /// The lines of the refs file this hook recorded and has not written yet ([`refs_file`]).
+    refs: Option<Vec<String>>,
     /// The judged commits with what this hook added, not written yet.
     judged: Option<Vec<String>>,
     /// A key this hook drew because the state directory has none, put in place by the first
@@ -2659,6 +2762,7 @@ impl Session {
             kept: None,
             upgrade: false,
             tips: None,
+            refs: None,
             judged: None,
             new_key: None,
         }
@@ -2694,6 +2798,7 @@ impl Session {
             kept,
             upgrade,
             tips: None,
+            refs: None,
             judged: None,
             new_key: new.then_some(key),
         };
@@ -2713,7 +2818,7 @@ impl Session {
                 (&list.0, list.1),
                 false,
                 is_judged_entry,
-                "the judged commits",
+                ("the judged commits", LISTS_SO),
             ) {
                 session.set_judged(lines.iter().map(|line| judged_line_v12(line)).collect());
             }
@@ -2829,6 +2934,7 @@ impl Session {
         self.state.key_id = hook::current_key_id();
         let lists = [
             (name(&tips_file(&self.file)), &self.tips),
+            (name(&refs_file(&self.file)), &self.refs),
             (name(&judged_file(&self.file)), &self.judged),
         ];
         for (file, lines) in lists {
@@ -2847,6 +2953,7 @@ impl Session {
         self.kept = Some(self.state.clone());
         self.upgrade = false;
         self.tips = None;
+        self.refs = None;
         self.judged = None;
         Ok(())
     }
@@ -2854,6 +2961,7 @@ impl Session {
     /// Whether [`Session::keep`] has nothing to write.
     fn nothing_to_keep(&self) -> bool {
         self.tips.is_none()
+            && self.refs.is_none()
             && self.judged.is_none()
             && !self.upgrade
             && (self.kept.as_ref() == Some(&self.state)
@@ -2881,6 +2989,7 @@ impl Session {
     /// when the lock could not be had in [`ADVICE_LOCK_WAIT`]: nothing is written.
     fn keep_advice(&mut self, id: &str, deadline: Deadline) -> Result<bool, String> {
         let unchanged = self.tips.is_none()
+            && self.refs.is_none()
             && (self.kept.as_ref() == Some(&self.state)
                 || (self.kept.is_none() && self.state == State::default()));
         if unchanged {
@@ -2920,8 +3029,9 @@ impl Session {
         if self.state.project.is_none() {
             self.state.project = mine.project;
         } else {
-            // another hook recorded the session first: its tips are the session's
+            // another hook recorded the session first: its tips and refs are the session's
             self.tips = None;
+            self.refs = None;
         }
         keep_said(&mut self.state.reported, reported);
         for key in noticed {
@@ -2949,6 +3059,47 @@ impl Session {
         }
     }
 
+    /// The refs there were when the session began ([`Project::refs`]): the ones this hook
+    /// recorded and could not write yet, else the ones in its refs file, held against the state
+    /// (its digest and count). `Err` says why the record cannot be used: missing, cut, changed or
+    /// malformed.
+    fn refs_at_start(&self, project: &Project) -> Result<StartRefs, String> {
+        let (sha256, count) = match &project.refs {
+            Refs::Before => return Ok(StartRefs::Before),
+            Refs::Unrecorded(why) => return Ok(StartRefs::Unrecorded(why.clone())),
+            Refs::Recorded { sha256, count } => (sha256, *count),
+        };
+        let file = refs_file(&self.file);
+        let lines = match &self.refs {
+            Some(lines) => lines.clone(),
+            None => load_list(
+                &file,
+                (sha256, count),
+                true,
+                is_ref_line,
+                ("the refs there were when it began", REFS_SO),
+            )?,
+        };
+        let not_its_own = || {
+            format!(
+                "this session's list of the refs there were when it began, {}, is not the one this session recorded, so {REFS_SO}",
+                shown(&file)
+            )
+        };
+        let mut listed = std::collections::BTreeMap::new();
+        let mut last: Option<&str> = None;
+        for line in &lines {
+            let (name, commit) = line.split_once(' ').ok_or_else(not_its_own)?;
+            // (in the order a start writes them, each name once)
+            if last.is_some_and(|last| last >= name) {
+                return Err(not_its_own());
+            }
+            last = Some(name);
+            listed.insert(name.to_owned(), commit.to_owned());
+        }
+        Ok(StartRefs::Listed(listed))
+    }
+
     /// The commits of the session that have their answer: the ones this hook holds unwritten,
     /// else the ones the state names in the session's file of them (none: no file is read).
     fn judged(&self) -> Result<Vec<String>, String> {
@@ -2960,7 +3111,7 @@ impl Session {
                 (&self.state.judged_sha256, self.state.judged_count),
                 false,
                 is_judged_entry,
-                "the commits that were judged",
+                ("the commits that were judged", LISTS_SO),
             ),
         }
     }
@@ -3038,7 +3189,8 @@ struct Work {
 
 /// Record the project at `place` for a session that has none: the commit `HEAD` names, which
 /// repository it is, and the commits that were there (the tips, returned beside it).
-fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<String>>), Why> {
+/// With them, the lines of the session's refs file ([`refs_file`]) when the refs were recorded.
+fn record(place: &Place, deadline: Deadline) -> Result<Recorded, Why> {
     let failed = |text: String| Why::new(ReasonClass::PlaceGitFailed, text);
     let Some(top) = place.top.to_str() else {
         return Err(failed("the project's path is not UTF-8".to_owned()));
@@ -3082,9 +3234,11 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
                     base,
                     tips_sha256: String::new(),
                     tips_count: 0,
+                    refs: Refs::Unrecorded(detail.clone()),
                     no_baseline: Some(detail),
                     by_start: false,
                 },
+                None,
                 None,
             ));
         }
@@ -3107,7 +3261,7 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
         ));
     }
     let listed = tips.as_deref().unwrap_or_default();
-    let project = Project {
+    let mut project = Project {
         top: top.to_owned(),
         id: place.id.clone(),
         base,
@@ -3115,9 +3269,44 @@ fn record(place: &Place, deadline: Deadline) -> Result<(Project, Option<Vec<Stri
         tips_count: listed.len(),
         no_baseline: None,
         by_start: false,
+        refs: Refs::Before,
     };
-    Ok((project, tips))
+    // Every ref and the commit it leads to (state v14; lane HOOKS-2, register KI-401): what a
+    // stop compares the refs with to name a commit with a recorded FAIL or HOLD that a ref this
+    // session created or moved leads to. A refusal (more refs than a start records) is recorded
+    // as such and said at every stop; any other failure records nothing, as for the tips.
+    let refs = match ref_snapshot(&place.top, &deadline.git()) {
+        Ok(found) => {
+            let lines: Vec<String> = found
+                .into_iter()
+                .map(|(name, commit)| format!("{name} {commit}"))
+                .collect();
+            project.refs = Refs::Recorded {
+                sha256: tips_text(&lines).1,
+                count: lines.len(),
+            };
+            Some(lines)
+        }
+        Err(GitAcquireError::InvalidSelection { detail }) => {
+            project.refs = Refs::Unrecorded(detail);
+            None
+        }
+        Err(error) => {
+            return Err(Why::new(
+                git_class(&error),
+                format!(
+                    "the refs that are there as the session begins could not be listed: {}",
+                    git_words(&error)
+                ),
+            ));
+        }
+    };
+    Ok((project, tips, refs))
 }
+
+/// What [`record`] records: the project, the tips and the refs (each `None` when there is no
+/// list of it to write).
+type Recorded = (Project, Option<Vec<String>>, Option<Vec<String>>);
 
 /// The sources of a `SessionStart` that go on with a conversation (F13.b): such a session that
 /// has no record of its own begins from the commit the last session of its working tree began
@@ -3253,9 +3442,10 @@ fn locate(input: &Input, session: &mut Session, deadline: Deadline) -> Located {
             }
         };
         return match record(&place, deadline) {
-            Ok((project, tips)) => {
+            Ok((project, tips, refs)) => {
                 session.state.project = Some(project.clone());
                 session.tips = tips;
+                session.refs = refs;
                 Located::Here(Box::new(Work {
                     place,
                     project,
@@ -7107,6 +7297,118 @@ fn unseen_unit(top: &Path, cause: &str) -> TreeJudged {
         }),
         holds: Holds::Now,
     }
+}
+
+/// What a stop says of the commits that already have a FAIL, FAIL STANDS or HOLD recorded in
+/// the project's ledger ([`crate::ledger::Frontier::held_as`]) and that a ref this session
+/// created or changed leads to now while that ref's value at the session's start did not
+/// (lane HOOKS-2, register KI-401; Vesper's boundary, answer 1 of the lane). Such a commit is
+/// neither the session's (the start's tips lead to it) nor judged again (it has a verdict), and
+/// a later session that reset to it, merged it, pushed it or made it again was told nothing.
+///
+/// One note a commit, its full id and its class only, said as every note is (in full once in
+/// the session, then counted at every stop while true): words beside the decision, never a unit
+/// that holds, never a record, never a pass. A ref that already led to the commit at the start
+/// says nothing, even when it was deleted and made again or moved on over it: the line speaks of
+/// what this session changed (the state-delta boundary). Not named: a commit `asked` (judged in
+/// this session or at this stop: its own unit says it). A session whose state is of a schema
+/// before v14 says nothing, as before; one whose start recorded none says why at every stop; one
+/// whose record cannot be used (`start` is `Err`) gets an UNJUDGED unit with the cause, never
+/// the silence of a session that had no record. The refs now, and what each moved ref leads to,
+/// are read in the stop's time for looking; what cannot be read is said.
+fn standing_verdicts(
+    stopping: &Stopping<'_>,
+    start: Result<StartRefs, String>,
+    asked: &BTreeSet<String>,
+) -> (Vec<Note>, Option<TreeJudged>) {
+    let what = "what this session's start recorded of its refs";
+    let start = match start {
+        Ok(StartRefs::Before) => return (Vec::new(), None),
+        Ok(StartRefs::Unrecorded(why)) => {
+            return (
+                vec![Note {
+                    name: what.to_owned(),
+                    text: format!(
+                        "The refs there were when this session began were not recorded ({}): a commit with a recorded FAIL or HOLD that a ref this session created or moved leads to is not named at its stops.",
+                        deep_diff_forge_core::display_safe(&why)
+                    ),
+                    standing: 0,
+                }],
+                None,
+            );
+        }
+        Ok(StartRefs::Listed(start)) => start,
+        Err(why) => {
+            return (
+                Vec::new(),
+                Some(TreeJudged {
+                    tag: String::new(),
+                    what: "The commits with a recorded verdict".to_owned(),
+                    judged: Some(Judged::Unjudged {
+                        reason: why,
+                        class: ReasonClass::StateListsDamaged,
+                    }),
+                    holds: Holds::Now,
+                }),
+            );
+        }
+    };
+    let held = &stopping.frontier.held_as;
+    if held.keys().all(|id| asked.contains(id)) {
+        return (Vec::new(), None);
+    }
+    let top = &stopping.work.place.top;
+    let git = stopping.look.git();
+    let cannot = |error: &GitAcquireError| {
+        vec![Note {
+            name: what.to_owned(),
+            text: format!(
+                "The refs could not be compared with the ones there were when this session began ({}): a commit with a recorded FAIL or HOLD that a ref this session created or moved leads to may not be named.",
+                git_words(error)
+            ),
+            standing: 0,
+        }]
+    };
+    let now = match ref_snapshot(top, &git) {
+        Ok(now) => now,
+        Err(error) => return (cannot(&error), None),
+    };
+    // each ref made or moved since the start, with what it led to then (none: made since)
+    let mut moved: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for (name, commit) in now {
+        match start.get(&name) {
+            Some(then) if *then == commit => {}
+            then => {
+                moved.insert((commit, then.cloned()));
+            }
+        }
+    }
+    let list = stopping.scratch.0.join("standing.list");
+    let mut found: BTreeSet<&String> = BTreeSet::new();
+    for (commit, then) in &moved {
+        let known: Vec<String> = then.iter().cloned().collect();
+        match commits_beyond(top, std::slice::from_ref(commit), &known, &list, &git) {
+            Ok(beyond) => found.extend(
+                beyond
+                    .iter()
+                    .filter_map(|(id, _)| held.get_key_value(id).map(|(id, _)| id))
+                    .filter(|id| !asked.contains(*id)),
+            ),
+            Err(error) => return (cannot(&error), None),
+        }
+    }
+    let named = found
+        .into_iter()
+        .map(|id| Note {
+            name: "a commit with a recorded verdict".to_owned(),
+            text: format!(
+                "Commit {id} has a recorded {} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it.",
+                held[id]
+            ),
+            standing: 0,
+        })
+        .collect();
+    (named, None)
 }
 
 /// The commits a stop judges (F13.b): the session's `listed`, and before them every commit the
@@ -11824,6 +12126,17 @@ fn stop(input: &Input, args: &[String]) -> Result<Option<String>, Why> {
                     };
                     let mut judging = judge_units(&stopping, &tips, &known, &session.state.blocked)
                         .map_err(scratch_failed)?;
+                    // (KI-401: the commits with a recorded FAIL or HOLD that a ref this session
+                    // created or moved leads to, named as words only)
+                    let asked: BTreeSet<String> = (known.iter())
+                        .filter_map(|entry| entry.split(':').next())
+                        .chain(judging.commits.iter().map(|(id, _)| id.as_str()))
+                        .map(str::to_owned)
+                        .collect();
+                    let (named, damaged) =
+                        standing_verdicts(&stopping, session.refs_at_start(&work.project), &asked);
+                    judging.beside.extend(named);
+                    judging.units.extend(damaged);
                     attribute(&work.place, &mut judging.units);
                     // Decided by what had blocked before this stop; then this stop is
                     // remembered.
@@ -12869,7 +13182,7 @@ pub(crate) fn session_seen(session: &str) -> Result<SessionSeen, String> {
             list,
             false,
             is_judged_entry,
-            "the judged commits",
+            ("the judged commits", LISTS_SO),
         )?
     };
     Ok(SessionSeen {
@@ -15147,6 +15460,7 @@ mod tests {
             tips_count: 0,
             no_baseline: None,
             by_start: true,
+            refs: Refs::Before,
         };
         let deadline = Deadline::after(Duration::from_secs(5));
         let subject_class = |base: Base| match subject(
@@ -15172,6 +15486,7 @@ mod tests {
             kept: None,
             upgrade: false,
             tips: None,
+            refs: None,
             judged: None,
             new_key: None,
         };
@@ -15278,6 +15593,7 @@ mod tests {
             tips_count: 2,
             no_baseline: None,
             by_start: true,
+            refs: Refs::Before,
         }
     }
 
@@ -15316,6 +15632,7 @@ mod tests {
                     tips_count: 0,
                     no_baseline: None,
                     by_start: false,
+                    refs: Refs::Before,
                     ..project(base)
                 }),
                 ..State::default()
@@ -15331,7 +15648,7 @@ mod tests {
         // tips file is named by a whole SHA-256 and a count.
         let whole = json!({"top": "/r", "id": "2", "base": "none",
                            "tips_sha256": "0".repeat(64), "tips_count": 0,
-                           "no_baseline": null, "by_start": true});
+                           "no_baseline": null, "by_start": true, "refs": "before"});
         // Review V4 round 18, VD4R18-L-1: a project whose list of the commits that were
         // there could not be made says so, with the reason, and names no list: that is a
         // state of its own. A reason beside a list, a list with no digest and no reason,
@@ -15368,6 +15685,15 @@ mod tests {
         assert!(state_from(&with_project(&silent)).is_err());
         let with = |project: &Value| with_project(project);
         assert!(state_from(&with(&whole)).is_ok());
+        for refs in [
+            json!({"unrecorded": "more refs than a start records"}),
+            json!({"sha256": "1".repeat(64), "count": 3}),
+        ] {
+            let mut project = whole.clone();
+            project["refs"] = refs;
+            let read = state_from(&with(&project)).unwrap();
+            assert_eq!(state_from(&state_text(&read)), Ok(read));
+        }
         for (member, value) in [
             ("top", json!("")),
             ("top", Value::Null),
@@ -15387,6 +15713,17 @@ mod tests {
             ("tips_count", json!("2")),
             ("tips_count", Value::Null),
             ("by_start", json!("yes")),
+            // the record of the refs at the start (v14, lane HOOKS-2): one of its three forms
+            ("refs", Value::Null),
+            ("refs", json!("after")),
+            ("refs", json!({"unrecorded": ""})),
+            ("refs", json!({"unrecorded": "why", "count": 1})),
+            ("refs", json!({"sha256": "x", "count": 1})),
+            ("refs", json!({"sha256": "0".repeat(64), "count": -1})),
+            (
+                "refs",
+                json!({"sha256": "0".repeat(64), "count": 1, "other": 1}),
+            ),
         ] {
             let mut spoiled = whole.clone();
             spoiled[member] = value.clone();
@@ -15438,6 +15775,7 @@ mod tests {
                 tips_count: usize::MAX,
                 no_baseline: None,
                 by_start: false,
+                refs: Refs::Before,
             }),
             stops: u64::MAX,
             reported: (0..REPORTED_CAP).map(|n| hex(n, 64)).collect(),
@@ -15724,6 +16062,7 @@ mod tests {
         let mut late = State {
             project: Some(Project {
                 by_start: false,
+                refs: Refs::Before,
                 ..project(Base::Commit(COMMIT.to_owned()))
             }),
             ..State::default()
@@ -17373,13 +17712,13 @@ mod tests {
                          "judged_sha256": "", "judged_count": 0, "trees": {}})
         .to_string();
         let (state, older) = state_read(&v10).unwrap();
-        assert!(older, "a v10 state is written back in v13");
+        assert!(older, "a v10 state is written back in v14");
         // (its unkeyed digests are emptied on the way: lane H3)
         assert_eq!(state.blocked, Vec::<String>::new());
         assert_eq!(state.stops, 3);
         let text = state_text(&state);
         assert!(
-            text.contains("\"schema\":\"deep-diff-forge.hook-state.v13\""),
+            text.contains("\"schema\":\"deep-diff-forge.hook-state.v14\""),
             "{text}"
         );
         assert_eq!(state_read(&text), Ok((state, false)));
@@ -17532,7 +17871,7 @@ mod tests {
         let dir = scratch.join("hooks");
         std::fs::create_dir(&dir).unwrap();
         let file = state_file(&dir, "s");
-        let newer = r#"{"schema":"deep-diff-forge.hook-state.v14","what":"a newer build's"}"#;
+        let newer = r#"{"schema":"deep-diff-forge.hook-state.v15","what":"a newer build's"}"#;
         std::fs::write(&file, newer).unwrap();
         let mut session = Session {
             dir: dir.clone(),
@@ -17545,6 +17884,7 @@ mod tests {
             upgrade: false,
             new_key: None,
             tips: Some(vec!["0123456789abcdef0123456789abcdef01234567".to_owned()]),
+            refs: None,
             judged: Some(vec![
                 "0123456789abcdef0123456789abcdef01234567:p".to_owned(),
             ]),
@@ -17554,7 +17894,7 @@ mod tests {
             .keep(&Writable::for_test(&at, &file), WRITE_TURN_WAIT)
             .unwrap_err();
         assert!(
-            said.contains("is now of schema v14, written by a newer deep-diff-forge")
+            said.contains("is now of schema v15, written by a newer deep-diff-forge")
                 && said.contains("nothing was written over it"),
             "{said}"
         );
@@ -17577,7 +17917,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(written.get());
-        assert!(said.to_string().contains("schema v14"), "{said}");
+        assert!(said.to_string().contains("schema v15"), "{said}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // and a state of this schema there is written over as before
@@ -20181,6 +20521,7 @@ mod tests {
             upgrade: false,
             new_key: None,
             tips: None,
+            refs: None,
             judged: None,
         };
         let names = |at: &Path| -> Vec<std::ffi::OsString> {
@@ -20304,6 +20645,7 @@ mod tests {
             upgrade: false,
             new_key: None,
             tips: None,
+            refs: None,
             judged: None,
         }
     }
@@ -20745,6 +21087,7 @@ mod tests {
             upgrade: false,
             new_key: None,
             tips: None,
+            refs: None,
             judged: None,
         };
         let at = At::open(&dir, false).unwrap();
@@ -20789,6 +21132,7 @@ mod tests {
                 upgrade: false,
                 new_key: Some([7; 32]),
                 tips: None,
+                refs: None,
                 judged: None,
             };
             let at = At::open(&dir, false).unwrap();
@@ -20859,6 +21203,7 @@ mod tests {
                 upgrade: false,
                 new_key: Some([7; 32]),
                 tips: None,
+                refs: None,
                 judged: None,
             };
             let at = At::open(&dir, false).unwrap();
@@ -20900,6 +21245,7 @@ mod tests {
             upgrade: false,
             new_key,
             tips: None,
+            refs: None,
             judged: None,
         };
         let at = At::open(dir, false).unwrap();

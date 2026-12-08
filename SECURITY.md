@@ -286,6 +286,13 @@ Stated limits by row:
   `core.excludesFile` named there was not read by a hook). Open until Git is confined.
 - **L7a** (row 7): an agent that runs as the user can edit everything the hooks read and keep;
   the hooks guard against honest mistakes ("Not a boundary", under Agent hooks).
+  Two cases of it are stated where they are built (0.11.3, lane HOOKS-2). A same-user
+  rewrite/downgrade of the session's state can suppress the advisory line that names a commit
+  with a recorded FAIL or HOLD (register KI-401); the line is not authoritative, tamper-proof or
+  a branch gate. The project's ledger is same-user-writable evidence, not an authenticated
+  authority: its records carry no binding, and it does not preserve which cause stopped a judge
+  run that gave no exit code (register KI-397). `agent verify-branch` and the independent judge
+  on the pull request remain the enforcement path.
 - **L8a** (row 8): another process of the same user is not isolated from the daemon, the hooks,
   their state or the repository.
 - **L12a** (row 12): a program that decodes the JSON strings must make them safe to show.

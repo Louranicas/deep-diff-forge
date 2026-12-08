@@ -2073,6 +2073,95 @@ fn named_commits_looked(
     Ok((found.into_iter().collect(), unseen))
 }
 
+/// The most refs a session's start snapshot records ([`ref_snapshot`]); a repository with more
+/// is refused, and the session records why instead (lane HOOKS-2, register KI-401). With a line
+/// of at most 130 bytes a ref, a snapshot is at most about 13 MB.
+pub const SNAPSHOT_REFS_CAP: usize = 100_000;
+
+/// The tag of the digest of a ref's name in a snapshot ([`ref_snapshot`]).
+const REF_NAME_TAG: &[u8] = b"deep-diff-forge.ref-name.v1\0";
+
+/// The digest a snapshot gives the ref named `name` (its whole name, as Git writes it): the
+/// SHA-256 of `deep-diff-forge.ref-name.v1`, a zero byte and the name. No name is kept as text.
+#[must_use]
+pub fn ref_name_digest(name: &[u8]) -> String {
+    let mut bytes = REF_NAME_TAG.to_vec();
+    bytes.extend_from_slice(name);
+    deep_diff_forge_core::sha256_hex(&bytes)
+}
+
+/// What every ref of the repository containing `repo` leads to now (lane HOOKS-2, register
+/// KI-401): for each ref that leads to a commit (a tag followed one step, as [`named_commits`]
+/// follows it), the digest of its name ([`ref_name_digest`]) and the commit's id; sorted by the
+/// digest, each name once. Every ref is read: branches, tags, the stash, remote-tracking refs
+/// and any other under `refs/`. A ref that leads to no commit (a tag of a tree or a blob) is
+/// not in it.
+///
+/// # Errors
+/// Any [`GitAcquireError`] from running Git; a listing that cannot be read; a name given twice;
+/// more than [`SNAPSHOT_REFS_CAP`] refs (each a refusal, [`GitAcquireError::InvalidSelection`]).
+pub fn ref_snapshot(
+    repo: &Path,
+    options: &GitAcquireOptions,
+) -> Result<Vec<(String, String)>, GitAcquireError> {
+    let runner = Runner {
+        options,
+        cwd: repo.to_path_buf(),
+        deadline: deadline_after(options.time_limit),
+        config_env: Vec::new(),
+    };
+    let listing = runner.run(
+        "git for-each-ref",
+        &[
+            OsStr::new("for-each-ref"),
+            OsStr::new(
+                "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00",
+            ),
+        ],
+        &[0],
+        NAMED_LISTING_CAP,
+    )?;
+    let unreadable = || refused("git for-each-ref wrote a line that cannot be read");
+    let mut found = Vec::new();
+    // each record is the format, a zero byte, and the newline Git ends a line with
+    let mut rest = listing.as_slice();
+    while !rest.is_empty() {
+        let end = rest
+            .windows(2)
+            .position(|pair| pair == b"\0\n")
+            .ok_or_else(unreadable)?;
+        let record = &rest[..end];
+        rest = &rest[end + 2..];
+        let mut fields = record.splitn(5, |byte| *byte == b' ');
+        let mut field = || fields.next().ok_or_else(unreadable);
+        let (kind, id, peeled_kind, peeled, name) =
+            (field()?, field()?, field()?, field()?, field()?);
+        let commit = match (kind, peeled_kind) {
+            (b"commit", _) => id,
+            (b"tag", b"commit") => peeled,
+            _ => continue,
+        };
+        let commit = std::str::from_utf8(commit)
+            .ok()
+            .filter(|id| is_object_id(id))
+            .ok_or_else(unreadable)?;
+        if name.is_empty() {
+            return Err(unreadable());
+        }
+        if found.len() == SNAPSHOT_REFS_CAP {
+            return Err(refused(format!(
+                "the repository has more refs than a session's start records ({SNAPSHOT_REFS_CAP} at most)"
+            )));
+        }
+        found.push((ref_name_digest(name), commit.to_owned()));
+    }
+    found.sort_unstable();
+    if found.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(refused("git for-each-ref named a ref twice"));
+    }
+    Ok(found)
+}
+
 /// One commit with its first parent (`None` for a commit that has no parent).
 pub type CommitAndParent = (String, Option<String>);
 

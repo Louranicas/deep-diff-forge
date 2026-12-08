@@ -204,7 +204,7 @@ regular file is exit 4, and stays so until the input changes.
 | Integration | Status | Contract |
 | --- | --- | --- |
 | CI and scripts | shipped | Exit codes and exit-7 reason classes from the registry (`schema exit-codes`); JSON on stdout; diagnostics on stderr. |
-| Agent tools | shipped | `--json` (`review.v0`, `rank.v0`, `diagnostics.v0`, `cluster.v0`, `findings.v0`), `--outline` / `--hunks`, `--jsonl` (`diff.file` events), `envelope` (`ddf.result.v1`), `mcp` (9 tools), `agent {setup,doctor,check,verify-branch,policy-accept,hook}` (state `hook-state.v13`). |
+| Agent tools | shipped | `--json` (`review.v0`, `rank.v0`, `diagnostics.v0`, `cluster.v0`, `findings.v0`), `--outline` / `--hunks`, `--jsonl` (`diff.file` events), `envelope` (`ddf.result.v1`), `mcp` (9 tools), `agent {setup,doctor,check,verify-branch,policy-accept,hook}` (state `hook-state.v14`). |
 | Claude Code | shipped | `claude-code-contract`; machine commands need no TTY; `agent setup --client claude --hooks`; see [CLAUDE_CODE_BASH_CLI.md](CLAUDE_CODE_BASH_CLI.md). |
 | Bash | shipped | See [BASH_API_CONTRACTS.md](BASH_API_CONTRACTS.md). |
 | Unix filters | partly shipped | Explicit stdin modes (`--stdin-patch`, `learn record --stdin`, `findings verify`). Withdrawn (`chain-contract`): the `rank`, `annotate` and `render` subcommands, served by flags. `ingest` and `plan` are not built and have no owner. |
@@ -496,7 +496,7 @@ requirements and residual risks.
 | --- | --- | --- |
 | Runtime socket & lock | `$XDG_RUNTIME_DIR/deep-diff-forge/deep-diff-forge.sock` (`<socket>.lock`) | shipped |
 | Learning store | `$XDG_STATE_HOME/deep-diff-forge/learning/`, else `~/.local/state/deep-diff-forge/learning/` | shipped |
-| Hook session state (`hook-state.v13`) | `$XDG_STATE_HOME/deep-diff-forge/hooks/`, else `~/.local/state/deep-diff-forge/hooks/` | shipped |
+| Hook session state (`hook-state.v14`) | `$XDG_STATE_HOME/deep-diff-forge/hooks/`, else `~/.local/state/deep-diff-forge/hooks/` | shipped |
 | Project outcome ledger (`v: 1`) | `<git-common-dir>/deep-diff-forge/ledger.jsonl` (typically `.git/deep-diff-forge/ledger.jsonl`, mode `0600`, plus `ledger.salt`) | shipped |
 | Cache directory | `$XDG_CACHE_HOME/deep-diff-forge/`, else `~/.cache/deep-diff-forge/` | `doctor` reports it; nothing is written there today |
 | Config | `$XDG_CONFIG_HOME/deep-diff-forge/config.toml` | planned; no config file is read |
@@ -534,7 +534,7 @@ carry their own versioned schema names:
 | `deep-diff-forge.review-outline.v0` / `deep-diff-forge.review-hunks.v0` | `--outline`, `--hunks`, `review.outline`, `review.hunks`, `review.change`, MCP | Budgeted, cursor-paged review views |
 | `deep-diff-forge.review-summary.v0` / `deep-diff-forge.rank-summary.v0` | MCP `review_patch` / `rank_patch` over 256 KiB | Bounded MCP summaries with the same seal: the tool result, both copies, at most 256 KiB (the JSON-RPC line adds about 150 bytes); `selected_truncated: true` when a `selected` name was cut or left out; what does not fit is counted in `omitted_files`, a path over 4,096 bytes is cut (`path_truncated: true`) |
 | `deep-diff-forge.daemon-metrics.v0` | `daemon metrics`, `daemon.metrics` | Runtime counters & 24-bucket latency histograms (`--format prometheus` renders text 0.0.4) |
-| `deep-diff-forge.hook-state.v13` | `agent hook {session-start,post-tool,stop}` | Per-session hook state (`STATE_OWN = 13`, `STATE_FLOOR = 10`, HMAC-SHA-256 keyed history, guard-file tracking) |
+| `deep-diff-forge.hook-state.v14` | `agent hook {session-start,post-tool,stop}` | Per-session hook state (`STATE_OWN = 14`, `STATE_FLOOR = 10`, HMAC-SHA-256 keyed history, guard-file tracking) |
 | `deep-diff-forge.agent-{setup,doctor,check,verify-branch}.v0` | `agent {setup,doctor,check,verify-branch} --json` | Agent integration & branch verification documents |
 | `ddf.result.v1` / `ddf.exit-codes.v1` | `envelope`, `schema result`, `schema exit-codes` | Command envelope and exit-code + exit-7 refusal registry |
 | `deep-diff-forge.signals.v0` / `deep-diff-forge.signal-explain.v0` | `schema signals`, `explain signal <label> --json` | 27-signal vocabulary and per-signal remedy/substitute explanations |

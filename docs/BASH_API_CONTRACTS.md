@@ -349,7 +349,7 @@ Other shipped schemas: `deep-diff-forge.review-outline.v0` (`--outline`),
 `deep-diff-forge.agent-{setup,doctor,check,verify-branch}.v0`,
 `deep-diff-forge.signals.v0` (`schema signals`),
 `deep-diff-forge.signal-explain.v0` (`explain signal <label> --json`),
-`deep-diff-forge.hook-state.v13` (hook session state), `ddf.result.v1`
+`deep-diff-forge.hook-state.v14` (hook session state), `ddf.result.v1`
 (`envelope`), `ddf.exit-codes.v1` (`schema exit-codes`).
 
 ### Planner decision & progress event (planned, not implemented)

@@ -12,7 +12,7 @@
 > **Status `v0.11.0`.** Shipped: **15 workspace crates** (**14 published** plus the dev-only,
 > unpublished `deep-diff-forge-testkit`), 42-shape Git header conformance and `judge_patch`,
 > dual-reader 27-signal risk ranking (`rank.v0` with `tool.scorer_sha256`) and `diagnostics.v0`,
-> agent hooks (`hook-state.v13`, RFC 2104 HMAC-SHA-256 keyed history, `.git/deep-diff-forge/`
+> agent hooks (`hook-state.v14`, RFC 2104 HMAC-SHA-256 keyed history, `.git/deep-diff-forge/`
 > ledger, `forge-warden` verdict v2/v3 loop), daemon Engine Protocol 3 (17 JSON-RPC methods),
 > dual-era stdio MCP (9 read-only tools), Rust and Python SDKs, local learning receipts,
 > interactive TUI cockpit, adversarial review council (with append-only `decisions.jsonl`
@@ -276,7 +276,7 @@ flowchart LR
      wait) and always exits 0 to the client (never exit 2) so infrastructure errors report visibly
      rather than silently blocking.
    - Per-session state lives under `$XDG_STATE_HOME/deep-diff-forge/hooks/` with schema
-     `deep-diff-forge.hook-state.v13` and a strict version/migration policy. Every remembered text
+     `deep-diff-forge.hook-state.v14` and a strict version/migration policy. Every remembered text
      digest (finding, failing line, noticed cause) is an RFC 2104 HMAC-SHA-256 keyed digest
      (`core::hmac_sha256_hex`) derived from a 32-byte user key file.
    - Post-tool advice sources findings from `diagnostics.v0` and tracks guard-file edits. Stop
