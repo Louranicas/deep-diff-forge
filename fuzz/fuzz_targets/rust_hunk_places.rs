@@ -393,10 +393,13 @@ fn real(views: &[String], signal: &str, at: usize) -> bool {
 ///   ASCII, or one of the compiler's five white space characters past ASCII, or a byte-order
 ///   mark U+FEFF that begins the line: KI-383, lane UNI-2) with no character after it that goes
 ///   on a name.
-/// - KI-368: a token that a Rust identifier continues past ASCII: a character past ASCII that
-///   goes on a name stands straight before a token that begins with a name character, in a run
-///   that a character able to start a name began (the walk back passes characters that only go
-///   on a name), or straight after a token that ends with a name character.
+/// - KI-368, for the keyword `unsafe` alone (lane UNI-3, KI-400): a Rust identifier that
+///   continues `unsafe` past ASCII: a character past ASCII that goes on a name stands straight
+///   before it, in a run that a character able to start a name began (the walk back passes
+///   characters that only go on a name), or straight after it. The tokens of names a program
+///   can bind (`Command::new`, `process::Command`, `reqwest::`, `ureq::`, `TcpStream::connect`,
+///   `UdpSocket::bind`) have no exception: a longer name may be an alias of the flagged item,
+///   and they are read with the released ASCII boundaries beside any character past ASCII.
 ///
 /// The characters are classed by the graph crate's table (`continues_rust_name`,
 /// `starts_rust_name`), which the target `rust_code_view` holds to the compiler's lexer.
@@ -453,8 +456,8 @@ fn of_0_8_3(view: &str, token: &str) -> bool {
             || !(name_byte(bytes[at - 1]) || bytes[at - 1] == b'.' || bytes[at - 1] == b'$'))
             && (!ends_in_name || bytes.get(end).is_none_or(|b| !name_byte(*b)));
         let od_e = token == "unsafe" && raw_name(at);
-        let ki_368 =
-            (begins_in_name && continued_before(at)) || (ends_in_name && continued_after(end));
+        let ki_368 = token == "unsafe"
+            && ((begins_in_name && continued_before(at)) || (ends_in_name && continued_after(end)));
         ascii && !od_e && !ki_368
     })
 }
