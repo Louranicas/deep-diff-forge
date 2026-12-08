@@ -2159,7 +2159,7 @@ fn a_reftable_submodule_is_refused_where_it_needs_a_walk_and_answered_where_abso
 /// reftable rule was not general).
 fn submodule_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review.",
+        "repo {}: This server could not establish that the working-tree paths Git may treat as repositories satisfy its allowed-root checks, so it refuses this working-tree review.",
         sent.display()
     )
 }
@@ -4537,7 +4537,7 @@ fn an_assume_unchanged_or_skip_worktree_entry_over_a_repository_is_refused_as_st
 /// too long for this system (lane C2.10b, KI-328).
 fn too_long_refusal(sent: &Path) -> String {
     format!(
-        "repo {}: a path in the working tree, or a directory on the way to one, has an absolute name too long for this system (4,096 bytes or more on Linux, 1,024 on macOS), so this server could not look at it and refuses the read: check the repository out at a shorter path; a staged or range review answers when no path it compares is that long",
+        "repo {}: A filesystem lookup needed for this review failed because the path or one of its components is too long. A shorter checkout can help when the full path is too long. A staged or range review may succeed if it avoids the failing lookup.",
         sent.display()
     )
 }
@@ -4819,4 +4819,97 @@ fn a_sparse_checkout_entry_git_unmarks_over_an_outside_repository_is_refused() {
             ),
         }
     }
+}
+
+/// Lane C2.10b, ruling 1 row 6 (Astra's M2 and her two component fixtures): a lookup can fail on
+/// one component's length (255 bytes on Linux and macOS) while the whole path is short, so the
+/// refusal names both causes. Members: a committed gitlink whose last component is 256 bytes (a
+/// path of about 330 bytes); a committed file under a 256-byte directory component; each
+/// recorded in the index only (no file system holds such a name), then a short commit. The
+/// working tree refused with and without untracked files with the sentence; the index answered;
+/// the range of the short commit answered; the file's own commit, which compares it, refused.
+#[test]
+fn a_component_too_long_to_look_at_is_refused_with_the_sentence() {
+    let blob = |r: &Path| {
+        let out = Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(r)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", r)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                child.stdin.take().unwrap().write_all(b"f\n")?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let mut got = Vec::new();
+    for (form, file) in [("gitlink", false), ("directory component", true)] {
+        let r = two_commits(&format!(
+            "c210b-component-{}",
+            if file { "dir" } else { "gitlink" }
+        ));
+        let long = "c".repeat(256);
+        let entry = if file {
+            format!("100644,{},{long}/f", blob(&r.0))
+        } else {
+            let head = String::from_utf8(
+                Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&r.0)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned();
+            format!("160000,{head},{long}")
+        };
+        git(&r.0, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(&r.0, &["commit", "-qm", "long component"]);
+        std::fs::write(r.0.join("src/lib.rs"), "fn a() {}\nfn short() {}\n").unwrap();
+        git(&r.0, &["commit", "-qam", "short"]);
+        let sentence = too_long_refusal(&r.0);
+        let asks = [
+            (
+                "working tree",
+                json!({"repo": r.0, "selection": "working_tree"}),
+                true,
+            ),
+            (
+                "working tree with untracked",
+                json!({"repo": r.0, "selection": "working_tree", "include_untracked": true}),
+                true,
+            ),
+            ("staged", json!({"repo": r.0, "selection": "staged"}), false),
+            (
+                "range of the short commit",
+                json!({"repo": r.0, "selection": "range", "range": "HEAD~1..HEAD"}),
+                false,
+            ),
+            (
+                "range of the long commit",
+                json!({"repo": r.0, "selection": "range", "range": "HEAD~2..HEAD~1"}),
+                file,
+            ),
+        ];
+        for (read, params, refused) in asks {
+            let answer = asked_within(&r.0, params)
+                .unwrap_or_else(|| panic!("{form}, {read}: no answer within 60 s"));
+            match (answer, refused) {
+                (Ok(_), false) => {}
+                (Err(e), true) if e.code == INVALID_PARAMS && e.message == sentence => {}
+                (Ok(_), true) => got.push(format!(
+                    "{form}, {read}: answered, expected the long-name refusal"
+                )),
+                (Err(e), _) => got.push(format!("{form}, {read}: {}", e.message)),
+            }
+        }
+    }
+    assert!(got.is_empty(), "{}", got.join("\n"));
 }
