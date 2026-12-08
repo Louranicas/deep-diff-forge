@@ -22833,6 +22833,9 @@ fn the_standing_line_reads_local_branches_and_remote_tracking_refs_only() {
 /// - a HOLD, then a clearance record: not named; exits 0;
 /// - a FAIL, then a PASS of the same commit (a later session's own work): named as FAIL; exits 7
 ///   (the worst outcome stands).
+///
+/// The second stop of the same session is asserted too (ruling 2, row 6): the two refused cases
+/// are counted, the three cleared ones stay silent.
 #[test]
 fn the_standing_line_names_a_commit_only_while_verify_branch_refuses_it() {
     let clearance = |root: &Path, work: &str| {
@@ -22901,13 +22904,27 @@ fn the_standing_line_names_a_commit_only_while_verify_branch_refuses_it() {
         let (code, doc, _) = verify_branch(&root, &format!("{base}..{work}"));
         let refused = case == "a FAIL alone" || case == "a FAIL then a PASS";
         assert_eq!(code, if refused { 7 } else { 0 }, "{case}: {doc}");
+        // the second stop of the same session (ruling 2, row 6: Astra): the refused commit is
+        // counted, not named again; a cleared one stays unsaid
+        let second = stop_from(&root, "s2", &script);
         if refused {
             assert!(
                 allowed(&decision).contains(&standing_words(&work, "FAIL")),
                 "{case}: {decision}"
             );
+            let said = allowed(&second).to_owned();
+            assert!(
+                !said.contains(&work) && said.contains("a commit with a recorded verdict"),
+                "{case}: the second stop does not count it: {said}"
+            );
         } else {
             assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());
+            assert_eq!(
+                second,
+                Value::Null,
+                "{case}: the second stop{}",
+                what_the_hooks_did()
+            );
         }
     }
 }

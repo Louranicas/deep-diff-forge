@@ -1976,6 +1976,7 @@ fn same_tree(listed: &Path, repo: &Path) -> bool {
 ///
 /// # Errors
 /// As [`named_commits`].
+#[doc(hidden)]
 pub fn named_commits_looked(
     repo: &Path,
     which: Named,
@@ -2140,6 +2141,58 @@ pub fn refs_containing(
     listed_refs(repo, options, &[OsStr::new(&contains)])
 }
 
+/// The arguments of [`listed_refs`]'s `git for-each-ref`: `--count` one more than the bound,
+/// so that a repository past it is known without its whole listing (a listing of every name was
+/// past its budget before it was counted: lane HOOKS-2, ruling 1, row 1), the format, `extra`,
+/// then [`SNAPSHOT_DOMAIN`].
+fn listed_refs_args(extra: &[&OsStr]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "for-each-ref".into(),
+        format!("--count={}", SNAPSHOT_REFS_CAP + 1).into(),
+        "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00".into(),
+    ];
+    args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+    args.extend(SNAPSHOT_DOMAIN.iter().map(OsString::from));
+    args
+}
+
+/// Lane HOOKS-2, ruling 2, row 7 (the Claude reviewer's N2): the listing of a session's refs is
+/// counted by Git before it is read whole, at the start and at a stop, whatever the machine's
+/// load; the end-to-end member takes either cause a loaded machine can give.
+#[cfg(test)]
+mod listing_args_tests {
+    use super::listed_refs_args;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_ref_listing_is_counted_by_git_before_it_is_read() {
+        let format =
+            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00";
+        assert_eq!(
+            listed_refs_args(&[]),
+            [
+                "for-each-ref",
+                "--count=100001",
+                format,
+                "refs/heads",
+                "refs/remotes"
+            ]
+        );
+        let contains = OsStr::new("--contains=0123456789012345678901234567890123456789");
+        assert_eq!(
+            listed_refs_args(&[contains]),
+            [
+                OsStr::new("for-each-ref"),
+                OsStr::new("--count=100001"),
+                OsStr::new(format),
+                contains,
+                OsStr::new("refs/heads"),
+                OsStr::new("refs/remotes"),
+            ]
+        );
+    }
+}
+
 /// [`ref_snapshot`] with `extra` options of `git for-each-ref` before its patterns.
 fn listed_refs(
     repo: &Path,
@@ -2152,17 +2205,8 @@ fn listed_refs(
         deadline: deadline_after(options.time_limit),
         config_env: Vec::new(),
     };
-    // (one more than the bound, so that a repository past it is known without its whole listing)
-    let count = format!("--count={}", SNAPSHOT_REFS_CAP + 1);
-    let mut args = vec![
-        OsStr::new("for-each-ref"),
-        OsStr::new(&count),
-        OsStr::new(
-            "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname) %(refname)%00",
-        ),
-    ];
-    args.extend_from_slice(extra);
-    args.extend(SNAPSHOT_DOMAIN.iter().map(OsStr::new));
+    let args = listed_refs_args(extra);
+    let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let listing = runner.run("git for-each-ref", &args, &[0], NAMED_LISTING_CAP)?;
     let unreadable = || refused("git for-each-ref wrote a line that cannot be read");
     let mut found = Vec::new();
