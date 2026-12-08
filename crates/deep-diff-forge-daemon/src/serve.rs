@@ -5417,7 +5417,7 @@ mod ds_tests {
     /// a measurement (as `client_reads_the_answer_after_a_connection_reset`'s ten). Lane TESTS-1's
     /// CI-only commit for the macOS run sets 200 here (KI-402). A constant of this test: nothing
     /// else reads it.
-    const L8A_ROUNDS: usize = 10;
+    const L8A_ROUNDS: usize = 200;
 
     /// One round of [`stated_limit_l8a_a_disconnect_does_not_cancel_work`]: a request whose work
     /// has started (it is running, held in a test hook) loses its client, shut down both ways and
