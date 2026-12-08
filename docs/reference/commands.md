@@ -107,7 +107,7 @@ compared. File headers therefore name the canonical path without its leading `/`
 (`a/home/me/old.rs`). Two different paths are Git's rename of the old file's canonical path to
 the new one's (status `renamed`, also when the names are equal and the directories differ), and
 the signals that read a path read the new file's canonical path. Put `--` first when a path is also a command name
-(`deep-diff-forge -- doctor notes.txt`). An unrecognized first word that names a directory entry, including a dangling symbolic link, gets the comparison usage. Recognized command names still run as commands. Put the two paths before the output options.
+(`deep-diff-forge -- doctor notes.txt`). A lone unrecognized word naming a directory entry, including a dangling symbolic link, gets the two-path usage. If the next argument begins with a dash, the usage explains where to put the paths. Recognized command names still run as commands.
 
 | Refusal | Exit |
 | --- | --- |
@@ -115,7 +115,7 @@ the signals that read a path read the new file's canonical path. Put `--` first 
 | The path itself is a symbolic link, a directory, or a FIFO, socket or device (`old file refused: … is a directory, not a regular file`); a linked parent directory is resolved, not refused | 4 |
 | Git cannot open a file it was given, as when it is removed after the checks (`` `git diff --no-index` exited with status 1: error: Could not access … ``) | 3 |
 | Two files whose sizes together exceed the 64 MiB input budget, checked before Git reads them | 4 |
-| Fewer than two paths (`a direct comparison needs two paths`; from 0.11.3 also for an unrecognized first word that names a directory entry with nothing after it, and with an argument after it `put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.`, where both were called an unknown command), an unknown option, or conflicting modes | 2 |
+| Fewer than two paths (`a direct comparison needs two paths`; from 0.11.3 also for an unrecognized first word that names a directory entry with nothing after it, and when the next argument begins with a dash `put OLD and NEW before the output options. If NEW begins with a dash, use -- OLD NEW.`, where both were called an unknown command), an unknown option, or conflicting modes | 2 |
 | A first word that is neither a command nor an existing path, without `--` (`unknown command: …`) | 2 |
 
 Directories are out of scope: a tree comparison brings nested repositories, links and special

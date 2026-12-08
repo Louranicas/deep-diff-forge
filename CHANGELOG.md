@@ -574,11 +574,11 @@ changes (register KI-362, its six items of 2026-12-06).
   smallest returnable item exceeds max_bytes, the page can exceed the budget and is marked
   over_budget." `initialize` and `server/discover` give the same text. 851 bytes before; 1180 with
   `--allow-repo`, 1077 without.
-- **Reports differently than 0.11.2: an unrecognized first word that names a directory entry gets
-  the comparison's usage.** `deep-diff-forge old.rs`, where `old.rs` exists, said "unknown command:
+- **Reports differently than 0.11.2: a lone unrecognized word naming a directory entry gets the
+  comparison usage.** `deep-diff-forge old.rs`, where `old.rs` exists, said "unknown command:
   old.rs". Such a word (a file, a directory, a dangling symbolic link) with nothing after it now
-  says "error: a direct comparison needs two paths"; with an argument after it (`old.rs --rank
-  new.rs`, `old.rs -second`, `old.rs -- new.rs`) it says "error: put OLD and NEW before the output
+  says "error: a direct comparison needs two paths"; when the next argument begins with a dash
+  (`old.rs --rank new.rs`, `old.rs -second`, `old.rs -- new.rs`) it says "error: put OLD and NEW before the output
   options. If NEW begins with a dash, use -- OLD NEW."; each is followed by "note: old.rs names an
   existing path, not a command" and the comparison's usage line. Exit 2, as before; recognized
   command names still run as commands, and a word that names nothing is still an unknown command.
@@ -605,9 +605,10 @@ changes (register KI-362, its six items of 2026-12-06).
   plugin hooks", where they said those files "were read". The links are not ready in each case
   and the exit status stays 7.
 - **Reports differently than 0.11.2: `agent check --judge X` and `agent setup --hooks --judge X`,
-  where X is not a regular file, say so in the same words.** Each unit's reason in `agent check`
-  said "forge-warden was not found (install it, or name it with --judge PATH)" to someone who had
-  named it; it now says "--judge X: could not resolve this path to a regular file". `agent setup
+  where X is not a regular file, say so in the same words.** For a unit that reached judge
+  selection, `agent check` previously said "forge-warden was not found (install it, or name it with
+  --judge PATH)" even when the caller named the path. It now says "--judge X: could not resolve this
+  path to a regular file". `agent setup
   --hooks` refused the same value with "--judge X: no such file", also where X is a directory or a
   dangling link; it now refuses it with the same words as the check, exit 2 as before. The check goes on as before. A unit that reaches judge selection is
   UNJUDGED if the named path cannot be resolved to a regular file. Its reason names that path. A

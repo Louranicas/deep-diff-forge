@@ -2908,7 +2908,9 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
     let first = product_const(&pair, "PATHS_FIRST");
     let first = first.strip_prefix("error: ").unwrap_or(&first);
     assert!(
-        commands.contains(&format!("with an argument after it `{first}`")),
+        commands.contains(&format!(
+            "when the next argument begins with a dash `{first}`"
+        )),
         "the paths-first refusal: commands.md"
     );
     // item 3: what hook_timeout says where a Stop hook was found and not taken

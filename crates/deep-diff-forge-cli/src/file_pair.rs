@@ -31,7 +31,7 @@ pub(crate) const USAGE: &str =
 pub(crate) const TWO_PATHS: &str = "error: a direct comparison needs two paths";
 
 /// The refusal of a first word that is no command but names an existing path where
-/// [`requested`] saw no second path right after it, with an argument after it: the two paths may
+/// [`requested`] saw no second path right after it, the next argument beginning with a dash: the two paths may
 /// both be there, an option between them or a second path that begins with a dash (lane CLI-2,
 /// ruling 1 row 4, Astra's words).
 pub(crate) const PATHS_FIRST: &str =
