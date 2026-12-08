@@ -258,7 +258,7 @@ Stated limits by row:
   security policy that gives Git another domain at `exec`.
 - **L2g** (row 2): a review is refused when a filesystem lookup this server needs for it fails
   because the path or one of its components is too long (a whole path of 4,096 bytes or more on
-  Linux, 1,024 on macOS; a component of more than 255 bytes), with a sentence that names both
+  Linux, 1,024 on macOS; a component exceeding the filesystem's name limit), with a sentence that names both
   causes: a shorter checkout helps only when the whole path is too long, and a staged or range
   review may succeed if it avoids the failing lookup (since C2.10b; 0.11.1 answered: measured by
   lane C2.10b, whose scan of 509 local repositories found no tracked path longer than 348 bytes,
@@ -1868,7 +1868,7 @@ says when it closed:
   do), and every directory on the way to each, from the working tree's top, is looked at by
   `lstat`: a symbolic link that resolves outside the roots, or does not resolve, refuses the read
   with one sentence naming the path as sent; a directory that cannot be looked at, or the time limit, refuses it as not looked
-  at; a lookup that fails because the path (4,096 bytes or more by its absolute name, where Git names it relative to the top) or one of its components (more than 255 bytes) is too long refuses it with a sentence naming both causes (since C2.10b, stated limit L2g). With untracked files each untracked path is looked at the
+  at; a lookup that fails because the path (4,096 bytes or more by its absolute name, where Git names it relative to the top) or one of its components (exceeding the filesystem's name limit) is too long refuses it with a sentence naming both causes (since C2.10b, stated limit L2g). With untracked files each untracked path is looked at the
   same way. Git opens `<directory>/.gitattributes` through a link on the way to a path it
   compares, in every selection, also where the link is the working tree's and the path history's;
   0.11.1 read an outside file there (it changed labels, hunk sections and order) and a FIFO there

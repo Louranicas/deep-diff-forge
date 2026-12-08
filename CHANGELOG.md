@@ -21,7 +21,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   refused, as is a `.git` file this account may not read.
 - **Reports differently: a path or a component too long to look at.** Where a filesystem lookup
   a review needs fails because the path is too long for the system (4,096 bytes or more on
-  Linux, 1,024 on macOS) or one of its components is (more than 255 bytes), the read is refused
+  Linux, 1,024 on macOS) or a component exceeds the filesystem's name limit, the read is refused
   as before, now with "A filesystem lookup needed for this review failed because the path or one
   of its components is too long. A shorter checkout can help when the full path is too long. A
   staged or range review may succeed if it avoids the failing lookup." Before, a working-tree

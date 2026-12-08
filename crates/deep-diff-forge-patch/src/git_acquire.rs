@@ -4475,15 +4475,6 @@ mod runner_tests {
         deadline_after(std::time::Duration::from_secs(60))
     }
 
-    /// Lane C2.10b (KI-327; Vesper's answer to the design question): a directory is passed as one
-    /// Git cannot search only when all three hold, each on the raw errno: `lstat(dir)` a directory;
-    /// the kernel refuses a search of `dir` itself (`EACCES` on a name in it); the `.git` look
-    /// failed with `EACCES`. Members: mode 000 and 0400 with `EACCES`: passed; `EPERM`, `ELOOP`,
-    /// `ENOTDIR`, `ENAMETOOLONG` and `EIO` at the `.git` look of the same directory: not passed;
-    /// `EACCES` at the `.git` look of a directory the kernel lets this process search (what an ACL
-    /// that denies reading `.git`'s attributes and allows the search gives on macOS): not passed
-    /// (plant: condition 2 removed or replaced by success turns this red); `EACCES` where `dir`
-    /// is not there or is a regular file: not passed (plant: condition 1 removed).
     /// One case of [`the_search_decision_takes_eacces_only_from_each_of_the_three_results`]: its
     /// name, the three results, whether the directory is passed.
     type Case = (
@@ -4582,6 +4573,15 @@ mod runner_tests {
         assert!(got.is_empty(), "{}", got.join("\n"));
     }
 
+    /// Lane C2.10b (KI-327; Vesper's answer to the design question): a directory is passed as one
+    /// Git cannot search only when all three hold, each on the raw errno: `lstat(dir)` a directory;
+    /// the kernel refuses a search of `dir` itself (`faccessat(…, X_OK, AT_EACCESS)` fails with
+    /// EACCES); the `.git` look failed with `EACCES`. Members: mode 000 and 0400 with `EACCES`: passed; `EPERM`, `ELOOP`,
+    /// `ENOTDIR`, `ENAMETOOLONG` and `EIO` at the `.git` look of the same directory: not passed;
+    /// `EACCES` at the `.git` look of a directory the kernel lets this process search (what an ACL
+    /// that denies reading `.git`'s attributes and allows the search gives on macOS): not passed
+    /// (plant: condition 2 removed or replaced by success turns this red); `EACCES` where `dir`
+    /// is not there or is a regular file: not passed (plant: condition 1 removed).
     #[test]
     fn a_directory_is_passed_as_unsearchable_only_on_eacces_and_a_search_the_kernel_refuses() {
         use std::os::unix::fs::PermissionsExt as _;

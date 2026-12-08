@@ -4822,10 +4822,11 @@ fn a_sparse_checkout_entry_git_unmarks_over_an_outside_repository_is_refused() {
 }
 
 /// Lane C2.10b, ruling 1 row 6 (Astra's M2 and her two component fixtures): a lookup can fail on
-/// one component's length (255 bytes on Linux and macOS) while the whole path is short, so the
-/// refusal names both causes. Members: a committed gitlink whose last component is 256 bytes (a
-/// path of about 330 bytes); a committed file under a 256-byte directory component; each
-/// recorded in the index only (no file system holds such a name), then a short commit. The
+/// one component's length while the whole path is short, so the refusal names both causes. The
+/// two index entries each contain a 256-byte ASCII component. On the measured filesystem the
+/// component limit was 255 bytes. Members: a committed gitlink whose last component is 256 bytes
+/// (a path of about 330 bytes); a committed file under a 256-byte directory component; each
+/// recorded in the index only, then a short commit. The
 /// working tree refused with and without untracked files with the sentence; the index answered;
 /// the range of the short commit answered; the file's own commit, which compares it, refused.
 #[test]

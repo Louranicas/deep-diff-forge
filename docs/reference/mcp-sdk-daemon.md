@@ -31,8 +31,7 @@ repository outside the roots, named by the path under the root); do not allow a 
 process you trust less than the server can write. A file under a root is in scope by its name
 there: an untracked hard link to a file that also has a name outside the roots is read. A review of
 `review_change` is refused when a filesystem lookup it needs fails because the path is too long for
-the system (4,096 bytes or more on Linux, 1,024 on macOS) or one of its components is (more than 255
-bytes): a `working_tree` read looks up the tracked paths, a `staged` or `range` read the paths it
+the system (4,096 bytes or more on Linux, 1,024 on macOS) or a component exceeds the filesystem's name limit: a `working_tree` read looks up the tracked paths, a `staged` or `range` read the paths it
 compares. A shorter checkout can help when the full path is too long; the refusal names both causes
 (`SECURITY.md`, L2g). A working-tree review refuses if a tracked path marked skip-worktree or
 assume-unchanged has become a directory whose Git metadata leads outside the allowed roots. Even if
