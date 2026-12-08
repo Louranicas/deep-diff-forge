@@ -6127,7 +6127,9 @@ mod tests {
     /// In a Python, JavaScript or Go file the items of the signals that release read by token and
     /// import rules come from this module's own candidates over every changed line
     /// ([`tokens_of_0_8_3`], lane UNI-2): the reference does not take its items from the product's
-    /// reading of 0.8.3; it shares that reading's view and table.
+    /// reading of 0.8.3; it shares the view ([`code_view`]) and the table ([`RELEASED_RULES`]) of
+    /// the product's reading of 0.8.4 ([`hunk_matches_in`]), while the product's marks read
+    /// today's [`RULES`] for the signals 0.8.3 had ([`texts_found`]).
     fn found_by_0_8_3(hunk: &PatchHunk, kind: &FileKind) -> Vec<(Side, S, u32)> {
         let rules: Vec<&Rule> = RELEASED_RULES
             .iter()
@@ -10499,10 +10501,13 @@ mod tests {
     /// changed line ([`tokens_of_0_8_3`]): its own candidates and ASCII boundary test over the
     /// product's view of 0.8.3 ([`code_view`]) and its table ([`RELEASED_RULES`]), not a filter
     /// on the product's reading. An item is marked released exactly when that reading alone
-    /// finds it, in both directions. The table is shared, so an edit of it is invisible here:
-    /// what holds the table is the corpus comparison against the published 0.8.3
-    /// (`tools/lost3.py`), and, for three, three and two tokens of these languages, the fuzz
-    /// target `evidence_scan`, whose token list is its own copy.
+    /// finds it, in both directions. The product marks an item as 0.8.3's outside Rust by today's
+    /// [`RULES`] for the signals 0.8.3 had ([`texts_found`]), and this reference reads
+    /// [`RELEASED_RULES`]: an edit of either token list shows here (lane UNI-2's plant R1-P2), an
+    /// edit made to both alike does not. What holds the lists against 0.8.3 itself is the corpus
+    /// comparison against the published 0.8.3 (`lost3.py` of the comparison corpus) and, for
+    /// three, three and two tokens of these languages, the fuzz target `evidence_scan`, whose
+    /// token list is its own copy.
     #[test]
     fn the_bounded_list_holds_every_item_0_8_3_listed_in_python_js_and_go() {
         use std::fmt::Write as _;
