@@ -1,0 +1,1431 @@
+# written by scripts/ki394_reference.py with CPython 3.15.2 and node v24.22.1; floor: deep-diff-forge 0.11.2; seed 20261208
+# language	side	line (JSON)	token	signal	reader	class	owed	released
+python	new	"r = subprocess.run(x)"	subprocess.	process_spawn	read	none	item	item
+python	new	"r = \uff53ubprocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = \ud835\udc2cubprocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = s\uff55bprocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = s\ud835\udc2ebprocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = su\uff42process.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = su\ud835\udc1bprocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = sub\uff50rocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = sub\ud835\udc29rocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subp\uff52ocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subp\ud835\udc2bocess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subpr\uff4fcess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subpr\ud835\udc28cess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subpro\uff43ess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subpro\ud835\udc1cess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subproc\uff45ss.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subproc\ud835\udc1ess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subproce\uff53s.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subproce\ud835\udc2cs.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subproces\uff53.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = subproces\ud835\udc2c.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = \u0301\uff53\uff55b\ud835\udc29\uff52\ud835\udc28c\u2091s\ud835\udc2c.run(x)"	subprocess.	process_spawn	refused	mark	item	none
+python	new	"r = \u672c\ud835\udc2c\uff55\uff42\uff50\ud835\udc2bo\uff43ess.run(x)"	subprocess.	process_spawn	not	ki379	item	none
+python	new	"r = \uff53\uff55\uff42\uff50\uff52o\uff43\uff45\uff53\uff53.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = \u00e9s\ud835\udc2eb\uff50\uff52o\uff43\uff45\ud835\udc2c\uff53.run(x)"	subprocess.	process_spawn	not	ki379	item	none
+python	new	"r = xs\ud835\udc2e\uff42pr\uff4fc\ud835\udc1e\ud835\udc2cs.run(x)"	subprocess.	process_spawn	not	none	none	none
+python	new	"r = \u0301subproce\uff53\uff53.run(x)"	subprocess.	process_spawn	refused	mark	item	none
+python	new	"r = _\uff53u\ud835\udc1b\uff50\ud835\udc2bo\uff43es\uff53.run(x)"	subprocess.	process_spawn	not	none	none	none
+python	new	"r = \u672cs\uff55\uff42\ud835\udc29\uff52\uff4fc\ud835\udc1ess.run(x)"	subprocess.	process_spawn	not	ki379	item	none
+python	new	"r = \u0301s\ud835\udc2ebpr\ud835\udc28c\u2091\uff53s.run(x)"	subprocess.	process_spawn	refused	mark	item	none
+python	new	"r =  \u017f\uff55\uff42p\ud835\udc2b\ud835\udc28\uff43ess.run(x)"	subprocess.	process_spawn	read	none	item	none
+python	new	"r = xs\uff55bproc\ud835\udc1e\uff53\ud835\udc2c.run(x)"	subprocess.	process_spawn	not	none	none	none
+python	new	"r = \uff58\u017f\uff55\uff42\ud835\udc29roc\uff45\uff53\u017f.run(x)"	subprocess.	process_spawn	not	plain379	none	none
+python	new	"r = os.system(c)"	os.system(	process_spawn	read	none	item	item
+python	new	"r = \uff4fs.system(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = \ud835\udc28s.system(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = o\uff53.system(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = o\ud835\udc2c.system(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.\uff53ystem(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.\ud835\udc2cystem(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.s\uff59stem(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.s\ud835\udc32stem(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.sy\uff53tem(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.sy\ud835\udc2ctem(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.sys\uff54em(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.sys\ud835\udc2dem(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.syst\uff45m(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.syst\ud835\udc1em(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.syste\uff4d(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = os.syste\ud835\udc26(c)"	os.system(	process_spawn	read	none	item	none
+python	new	"r = .os.\ud835\udc2cy\ud835\udc2cte\uff4d(c)"	os.system(	process_spawn	refused	none	none	none
+python	new	"r = xo\uff53.\uff53y\ud835\udc2c\uff54e\uff4d(c)"	os.system(	process_spawn	not	none	none	none
+python	new	"r = \u0301\uff4fs.\ud835\udc2c\ud835\udc32\uff53te\uff4d(c)"	os.system(	process_spawn	refused	mark	item	none
+python	new	"r = \u0301\uff4f\uff53.s\ud835\udc32s\uff54\u212fm(c)"	os.system(	process_spawn	refused	mark	item	none
+python	new	"r = \uff58\uff4fs.syst\uff45\ud835\udc26(c)"	os.system(	process_spawn	not	plain379	none	none
+python	new	"r = .\uff4f\ud835\udc2c.\ud835\udc2c\uff59\uff53\ud835\udc2de\uff4d(c)"	os.system(	process_spawn	refused	none	none	none
+python	new	"r = xo\u017f.s\uff59s\uff54\ud835\udc1em(c)"	os.system(	process_spawn	not	none	none	none
+python	new	"r = \u0301\uff4f\uff53.s\uff59\uff53t\uff45\uff4d(c)"	os.system(	process_spawn	refused	mark	item	none
+python	new	"r = \u0301\uff4f\uff53.syst\ud835\udc1em(c)"	os.system(	process_spawn	refused	mark	item	none
+python	new	"r = \u672c\uff4f\ud835\udc2c.\ud835\udc2c\ud835\udc32s\uff54em(c)"	os.system(	process_spawn	not	ki379	item	none
+python	new	"r = xo\uff53.sy\ud835\udc2ctem(c)"	os.system(	process_spawn	not	none	none	none
+python	new	"r = \uff58o\uff53.\uff53\ud835\udc32st\uff45m(c)"	os.system(	process_spawn	not	plain379	none	none
+python	new	"r = os.popen(c)"	os.popen(	process_spawn	read	none	item	item
+python	new	"r = \uff4fs.popen(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = \ud835\udc28s.popen(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = o\uff53.popen(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = o\ud835\udc2c.popen(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.\uff50open(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.\ud835\udc29open(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.p\uff4fpen(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.p\ud835\udc28pen(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.po\uff50en(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.po\ud835\udc29en(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.pop\uff45n(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.pop\ud835\udc1en(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.pope\uff4e(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = os.pope\ud835\udc27(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = x\ud835\udc28s.pope\uff4e(c)"	os.popen(	process_spawn	not	none	none	none
+python	new	"r = .\uff4f\uff53.po\uff50e\uff4e(c)"	os.popen(	process_spawn	refused	none	none	none
+python	new	"r = xo\uff53.po\ud835\udc29\u2091n(c)"	os.popen(	process_spawn	not	none	none	none
+python	new	"r = \u0301o\uff53.\ud835\udc29o\uff50e\ud835\udc27(c)"	os.popen(	process_spawn	refused	mark	item	none
+python	new	"r = \uff58o\uff53.po\uff50en(c)"	os.popen(	process_spawn	not	plain379	none	none
+python	new	"r = .\ud835\udc28s.\ud835\udc29\uff4fp\u212fn(c)"	os.popen(	process_spawn	refused	none	none	none
+python	new	"r =  os.\uff50o\uff50\ud835\udc1en(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = \uff4f\uff53.\ud835\udc29\uff4f\uff50e\uff4e(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = \u00e9\uff4f\uff53.\uff50\uff4fp\u2091n(c)"	os.popen(	process_spawn	not	ki379	item	none
+python	new	"r = xo\u017f.p\uff4fp\uff45n(c)"	os.popen(	process_spawn	not	none	none	none
+python	new	"r = \uff4fs.\ud835\udc29op\ud835\udc1e\uff4e(c)"	os.popen(	process_spawn	read	none	item	none
+python	new	"r = .os.\uff50o\ud835\udc29\ud835\udc1en(c)"	os.popen(	process_spawn	refused	none	none	none
+python	new	"r = os.execv(p, a)"	os.exec*	process_spawn	read	none	item	item
+python	new	"r = \uff4fs.execv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = \ud835\udc28s.execv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = o\uff53.execv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = o\ud835\udc2c.execv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.\uff45xecv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.\ud835\udc1execv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.e\uff58ecv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.e\ud835\udc31ecv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.ex\uff45cv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.ex\ud835\udc1ecv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.exe\uff43v(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = os.exe\ud835\udc1cv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = o\ud835\udc2c.e\uff58\ud835\udc1ecv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = .\ud835\udc28\ud835\udc2c.execv(p, a)"	os.exec*	process_spawn	refused	none	none	none
+python	new	"r =  os.\uff45\uff58\uff45cv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = \uff4f\ud835\udc2c.\uff45\uff58\ud835\udc1ecv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = \uff58os.\uff45x\uff45cv(p, a)"	os.exec*	process_spawn	not	plain379	none	none
+python	new	"r = o\u017f.\u2091xe\uff43v(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = _o\uff53.\uff45xe\uff43v(p, a)"	os.exec*	process_spawn	not	none	none	none
+python	new	"r =  \ud835\udc28s.\u212fxe\ud835\udc1cv(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = xos.\ud835\udc1ex\ud835\udc1e\ud835\udc1cv(p, a)"	os.exec*	process_spawn	not	none	none	none
+python	new	"r =  o\uff53.\uff45\uff58\ud835\udc1e\uff43v(p, a)"	os.exec*	process_spawn	read	none	item	none
+python	new	"r = _os.\uff45\uff58ecv(p, a)"	os.exec*	process_spawn	not	none	none	none
+python	new	"r = xo\uff53.\uff45\uff58\u2091cv(p, a)"	os.exec*	process_spawn	not	none	none	none
+python	new	"r = os.spawnl(0, p)"	os.spawn*	process_spawn	read	none	item	item
+python	new	"r = \uff4fs.spawnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = \ud835\udc28s.spawnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = o\uff53.spawnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = o\ud835\udc2c.spawnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.\uff53pawnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.\ud835\udc2cpawnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.s\uff50awnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.s\ud835\udc29awnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.sp\uff41wnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.sp\ud835\udc1awnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.spa\uff57nl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.spa\ud835\udc30nl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.spaw\uff4el(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = os.spaw\ud835\udc27l(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = \uff58o\uff53.sp\uff41\uff57\uff4el(0, p)"	os.spawn*	process_spawn	not	plain379	none	none
+python	new	"r = \u0301\uff4f\ud835\udc2c.\u017fp\ud835\udc1a\ud835\udc30\ud835\udc27l(0, p)"	os.spawn*	process_spawn	refused	mark	item	none
+python	new	"r = \u00e9\ud835\udc28s.sp\ud835\udc1a\uff57\uff4el(0, p)"	os.spawn*	process_spawn	not	ki379	item	none
+python	new	"r = xo\ud835\udc2c.s\uff50aw\uff4el(0, p)"	os.spawn*	process_spawn	not	none	none	none
+python	new	"r =  os.s\uff50awnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = .\uff4fs.\uff53\uff50\uff41wnl(0, p)"	os.spawn*	process_spawn	refused	none	none	none
+python	new	"r = _o\uff53.\uff53pa\ud835\udc30\ud835\udc27l(0, p)"	os.spawn*	process_spawn	not	none	none	none
+python	new	"r = \uff4fs.spawnl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = xo\uff53.\uff53\uff50awnl(0, p)"	os.spawn*	process_spawn	not	none	none	none
+python	new	"r = _\uff4fs.\ud835\udc2c\ud835\udc29\ud835\udc1awnl(0, p)"	os.spawn*	process_spawn	not	none	none	none
+python	new	"r =  o\uff53.\uff53p\uff41\ud835\udc30nl(0, p)"	os.spawn*	process_spawn	read	none	item	none
+python	new	"r = .o\u017f.\uff53p\uff41w\ud835\udc27l(0, p)"	os.spawn*	process_spawn	refused	none	none	none
+python	new	"r = pty.spawn(c)"	pty.spawn(	process_spawn	read	none	item	item
+python	new	"r = \uff50ty.spawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = \ud835\udc29ty.spawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = p\uff54y.spawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = p\ud835\udc2dy.spawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pt\uff59.spawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pt\ud835\udc32.spawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.\uff53pawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.\ud835\udc2cpawn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.s\uff50awn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.s\ud835\udc29awn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.sp\uff41wn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.sp\ud835\udc1awn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.spa\uff57n(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.spa\ud835\udc30n(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.spaw\uff4e(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = pty.spaw\ud835\udc27(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = \u672cp\uff54\ud835\udc32.\uff53pawn(c)"	pty.spawn(	process_spawn	not	ki379	item	none
+python	new	"r = \u0301p\uff54\uff59.\uff53p\ud835\udc1aw\ud835\udc27(c)"	pty.spawn(	process_spawn	refused	mark	item	none
+python	new	"r = \uff58p\uff54y.s\uff50\uff41wn(c)"	pty.spawn(	process_spawn	not	plain379	none	none
+python	new	"r =  \uff50ty.spaw\ud835\udc27(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = _pty.s\ud835\udc29\ud835\udc1awn(c)"	pty.spawn(	process_spawn	not	none	none	none
+python	new	"r = \uff58pty.\ud835\udc2c\uff50aw\uff4e(c)"	pty.spawn(	process_spawn	not	plain379	none	none
+python	new	"r = .pt\uff59.spawn(c)"	pty.spawn(	process_spawn	refused	none	none	none
+python	new	"r = \uff58p\ud835\udc2d\uff59.spa\ud835\udc30\ud835\udc27(c)"	pty.spawn(	process_spawn	not	plain379	none	none
+python	new	"r = _pty.\uff53pa\uff57n(c)"	pty.spawn(	process_spawn	not	none	none	none
+python	new	"r = \uff50t\ud835\udc32.\uff53\uff50awn(c)"	pty.spawn(	process_spawn	read	none	item	none
+python	new	"r = \u672cp\uff54\ud835\udc32.spa\uff57n(c)"	pty.spawn(	process_spawn	not	ki379	item	none
+python	new	"r = \uff58\ud835\udc29ty.sp\uff41wn(c)"	pty.spawn(	process_spawn	not	plain379	none	none
+python	new	"r = requests.get(u)"	requests.	network_fetch	read	none	item	item
+python	new	"r = \uff52equests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = \ud835\udc2bequests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = r\uff45quests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = r\ud835\udc1equests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = re\uff51uests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = re\ud835\udc2auests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = req\uff55ests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = req\ud835\udc2eests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = requ\uff45sts.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = requ\ud835\udc1ests.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = reque\uff53ts.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = reque\ud835\udc2cts.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = reques\uff54s.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = reques\ud835\udc2ds.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = request\uff53.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = request\ud835\udc2c.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = .\uff52\uff45qu\uff45s\ud835\udc2ds.get(u)"	requests.	network_fetch	refused	none	none	none
+python	new	"r =  r\uff45\ud835\udc2auest\uff53.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = _\ud835\udc2be\uff51ue\u017f\ud835\udc2ds.get(u)"	requests.	network_fetch	not	none	none	none
+python	new	"r = \u0301\ud835\udc2beque\uff53t\ud835\udc2c.get(u)"	requests.	network_fetch	refused	mark	item	none
+python	new	"r = x\uff52\uff45\ud835\udc2au\u2091\uff53\uff54\uff53.get(u)"	requests.	network_fetch	not	none	none	none
+python	new	"r = x\ud835\udc2bequests.get(u)"	requests.	network_fetch	not	none	none	none
+python	new	"r =  r\ud835\udc1e\uff51u\uff45\uff53\uff54s.get(u)"	requests.	network_fetch	read	none	item	none
+python	new	"r = \uff58r\uff45\uff51\uff55\u2091sts.get(u)"	requests.	network_fetch	not	plain379	none	none
+python	new	"r = \u672c\uff52equ\uff45\ud835\udc2c\uff54\uff53.get(u)"	requests.	network_fetch	not	ki379	item	none
+python	new	"r = \uff58req\uff55e\ud835\udc2c\ud835\udc2d\ud835\udc2c.get(u)"	requests.	network_fetch	not	plain379	none	none
+python	new	"r = x\ud835\udc2be\uff51\uff55\u212f\ud835\udc2c\uff54\u017f.get(u)"	requests.	network_fetch	not	none	none	none
+python	new	"r = \u672cr\ud835\udc1e\uff51u\uff45st\uff53.get(u)"	requests.	network_fetch	not	ki379	item	none
+python	new	"import urllib.request"	urllib.request	network_fetch	read	none	item	item
+python	new	"import \uff55rllib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import \ud835\udc2erllib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import u\uff52llib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import u\ud835\udc2bllib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import ur\uff4clib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import ur\ud835\udc25lib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import url\uff4cib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import url\ud835\udc25ib.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urll\uff49b.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urll\ud835\udc22b.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urlli\uff42.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urlli\ud835\udc1b.request"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.\uff52equest"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.\ud835\udc2bequest"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.r\uff45quest"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.r\ud835\udc1equest"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.re\uff51uest"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.re\ud835\udc2auest"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.req\uff55est"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.req\ud835\udc2eest"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.requ\uff45st"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.requ\ud835\udc1est"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.reque\uff53t"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.reque\ud835\udc2ct"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.reques\uff54"	urllib.request	network_fetch	read	none	item	none
+python	new	"import urllib.reques\ud835\udc2d"	urllib.request	network_fetch	read	none	item	none
+python	new	"import \uff58ur\uff4cli\uff42.re\ud835\udc2a\ud835\udc2e\uff45st"	urllib.request	network_fetch	not	plain379	none	none
+python	new	"import \uff55rllib.\uff52\ud835\udc1eque\uff53\uff54"	urllib.request	network_fetch	read	none	item	none
+python	new	"import \uff58urll\u2170b.\uff52eq\uff55\uff45s\uff54"	urllib.request	network_fetch	not	plain379	none	none
+python	new	"import x\uff55\ud835\udc2bl\ud835\udc25\ud835\udc22\uff42.reque\uff53t"	urllib.request	network_fetch	not	none	none	none
+python	new	"import .\uff55rl\uff4c\u2170b.\uff52\uff45quest"	urllib.request	network_fetch	refused	none	none	none
+python	new	"import \u00e9\ud835\udc2er\uff4c\uff4c\u2170\ud835\udc1b.\uff52eq\uff55\ud835\udc1es\ud835\udc2d"	urllib.request	network_fetch	not	ki379	item	none
+python	new	"import url\ud835\udc25i\uff42.\uff52\ud835\udc1eq\uff55e\u017ft"	urllib.request	network_fetch	read	none	item	none
+python	new	"import _\uff55\uff52l\uff4c\ud835\udc22b.r\u212fq\uff55es\uff54"	urllib.request	network_fetch	not	none	none	none
+python	new	"import \u00e9u\uff52\uff4c\ud835\udc25i\ud835\udc1b.re\uff51u\u212fst"	urllib.request	network_fetch	not	ki379	item	none
+python	new	"import .\ud835\udc2e\uff52lli\uff42.\uff52\uff45qu\ud835\udc1e\u017ft"	urllib.request	network_fetch	refused	none	none	none
+python	new	"import \u672c\ud835\udc2e\uff52\uff4cl\uff49\uff42.\uff52\uff45qu\u212fs\uff54"	urllib.request	network_fetch	not	ki379	item	none
+python	new	"import \u00e9\uff55r\uff4c\ud835\udc25\ud835\udc22b.reque\uff53\uff54"	urllib.request	network_fetch	not	ki379	item	none
+python	new	"import http.client"	http.client	network_fetch	read	none	item	item
+python	new	"import \uff48ttp.client"	http.client	network_fetch	read	none	item	none
+python	new	"import \ud835\udc21ttp.client"	http.client	network_fetch	read	none	item	none
+python	new	"import h\uff54tp.client"	http.client	network_fetch	read	none	item	none
+python	new	"import h\ud835\udc2dtp.client"	http.client	network_fetch	read	none	item	none
+python	new	"import ht\uff54p.client"	http.client	network_fetch	read	none	item	none
+python	new	"import ht\ud835\udc2dp.client"	http.client	network_fetch	read	none	item	none
+python	new	"import htt\uff50.client"	http.client	network_fetch	read	none	item	none
+python	new	"import htt\ud835\udc29.client"	http.client	network_fetch	read	none	item	none
+python	new	"import http.\uff43lient"	http.client	network_fetch	read	none	item	none
+python	new	"import http.\ud835\udc1client"	http.client	network_fetch	read	none	item	none
+python	new	"import http.c\uff4cient"	http.client	network_fetch	read	none	item	none
+python	new	"import http.c\ud835\udc25ient"	http.client	network_fetch	read	none	item	none
+python	new	"import http.cl\uff49ent"	http.client	network_fetch	read	none	item	none
+python	new	"import http.cl\ud835\udc22ent"	http.client	network_fetch	read	none	item	none
+python	new	"import http.cli\uff45nt"	http.client	network_fetch	read	none	item	none
+python	new	"import http.cli\ud835\udc1ent"	http.client	network_fetch	read	none	item	none
+python	new	"import http.clie\uff4et"	http.client	network_fetch	read	none	item	none
+python	new	"import http.clie\ud835\udc27t"	http.client	network_fetch	read	none	item	none
+python	new	"import http.clien\uff54"	http.client	network_fetch	read	none	item	none
+python	new	"import http.clien\ud835\udc2d"	http.client	network_fetch	read	none	item	none
+python	new	"import \u00e9h\uff54t\uff50.c\ud835\udc25\ud835\udc22ent"	http.client	network_fetch	not	ki379	item	none
+python	new	"import \u0301\ud835\udc21ttp.\ud835\udc1c\uff4c\uff49\u212fnt"	http.client	network_fetch	refused	mark	item	none
+python	new	"import \u672c\ud835\udc21\uff54tp.\ud835\udc1c\uff4c\ud835\udc22ent"	http.client	network_fetch	not	ki379	item	none
+python	new	"import .http.cli\uff45n\uff54"	http.client	network_fetch	refused	none	none	none
+python	new	"import \u0301h\ud835\udc2dtp.\ud835\udc1cl\uff49\uff45\ud835\udc27t"	http.client	network_fetch	refused	mark	item	none
+python	new	"import \u0301\uff48tt\uff50.cli\uff45\ud835\udc27t"	http.client	network_fetch	refused	mark	item	none
+python	new	"import \uff58http.client"	http.client	network_fetch	not	plain379	item	item
+python	new	"import \u00e9\uff48t\uff54p.c\ud835\udc25i\u212fn\ud835\udc2d"	http.client	network_fetch	not	ki379	item	none
+python	new	"import _\ud835\udc21tt\uff50.cli\uff45nt"	http.client	network_fetch	not	none	none	none
+python	new	"import h\uff54tp.c\uff4c\ud835\udc22e\uff4e\uff54"	http.client	network_fetch	read	none	item	none
+python	new	"import \u672c\ud835\udc21t\uff54p.cl\ud835\udc22\u212fn\uff54"	http.client	network_fetch	not	ki379	item	none
+python	new	"import  h\uff54\uff54\uff50.clie\uff4et"	http.client	network_fetch	read	none	item	none
+python	new	"s = socket.socket()"	socket.socket(	network_fetch	read	none	item	item
+python	new	"s = \uff53ocket.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = \ud835\udc2cocket.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = s\uff4fcket.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = s\ud835\udc28cket.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = so\uff43ket.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = so\ud835\udc1cket.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = soc\uff4bet.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = soc\ud835\udc24et.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = sock\uff45t.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = sock\ud835\udc1et.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socke\uff54.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socke\ud835\udc2d.socket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.\uff53ocket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.\ud835\udc2cocket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.s\uff4fcket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.s\ud835\udc28cket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.so\uff43ket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.so\ud835\udc1cket()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.soc\uff4bet()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.soc\ud835\udc24et()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.sock\uff45t()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.sock\ud835\udc1et()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.socke\uff54()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = socket.socke\ud835\udc2d()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"s = \u0301\uff53ock\u2091t.\ud835\udc2co\uff43\uff4b\ud835\udc1e\ud835\udc2d()"	socket.socket(	network_fetch	refused	mark	item	none
+python	new	"s = \u672c\u017f\uff4f\uff43\ud835\udc24\uff45\uff54.\uff53ock\ud835\udc1et()"	socket.socket(	network_fetch	not	ki379	item	none
+python	new	"s = \u0301\u017f\uff4fc\ud835\udc24e\ud835\udc2d.\u017fo\uff43ke\ud835\udc2d()"	socket.socket(	network_fetch	refused	mark	item	none
+python	new	"s = \uff58\uff53oc\uff4bet.\uff53ocket()"	socket.socket(	network_fetch	not	plain379	none	none
+python	new	"s = .\u017f\uff4f\uff43ke\uff54.s\uff4fc\uff4bet()"	socket.socket(	network_fetch	refused	none	none	none
+python	new	"s = \u0301s\ud835\udc28cket.\uff53\ud835\udc28c\uff4bet()"	socket.socket(	network_fetch	refused	mark	item	none
+python	new	"s = .s\uff4fc\ud835\udc24e\uff54.so\uff43k\ud835\udc1e\uff54()"	socket.socket(	network_fetch	refused	none	none	none
+python	new	"s = .s\ud835\udc28\uff43\uff4bet.so\uff43ket()"	socket.socket(	network_fetch	refused	none	none	none
+python	new	"s = \uff58\uff53\uff4f\ud835\udc1c\uff4b\uff45t.s\uff4f\uff43\uff4b\uff45\uff54()"	socket.socket(	network_fetch	not	plain379	none	none
+python	new	"s = \u672c\u017f\uff4f\uff43\uff4b\u2091t.s\ud835\udc28cket()"	socket.socket(	network_fetch	not	ki379	item	none
+python	new	"s = \u00e9\ud835\udc2coc\uff4b\uff45t.\uff53o\uff43ke\ud835\udc2d()"	socket.socket(	network_fetch	not	ki379	item	none
+python	new	"s = \u017f\uff4fck\uff45t.\ud835\udc2coc\uff4bet()"	socket.socket(	network_fetch	read	none	item	none
+python	new	"r = eval(y)"	eval(	dynamic_eval	read	none	item	item
+python	new	"r = \uff45val(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = \ud835\udc1eval(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = e\uff56al(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = e\ud835\udc2fal(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = ev\uff41l(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = ev\ud835\udc1al(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = eva\uff4c(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = eva\ud835\udc25(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = .\uff45v\uff41l(y)"	eval(	dynamic_eval	refused	none	none	none
+python	new	"r = \uff58e\uff56\uff41\uff4c(y)"	eval(	dynamic_eval	not	plain379	none	none
+python	new	"r = \uff58\uff45val(y)"	eval(	dynamic_eval	not	plain379	none	none
+python	new	"r = \uff58ev\ud835\udc1al(y)"	eval(	dynamic_eval	not	plain379	none	none
+python	new	"r = \u2091va\uff4c(y)"	eval(	dynamic_eval	read	none	item	none
+python	new	"r = .\uff45val(y)"	eval(	dynamic_eval	refused	none	none	none
+python	new	"r = \uff58\u212fv\uff41\uff4c(y)"	eval(	dynamic_eval	not	plain379	none	none
+python	new	"r = \uff58eva\uff4c(y)"	eval(	dynamic_eval	not	plain379	none	none
+python	new	"r = \u00e9\uff45\uff56al(y)"	eval(	dynamic_eval	not	ki379	item	none
+python	new	"r = _eval(y)"	eval(	dynamic_eval	not	none	none	none
+python	new	"r = \uff58ev\uff41l(y)"	eval(	dynamic_eval	not	plain379	none	none
+python	new	"r = .\ud835\udc1e\uff56\ud835\udc1a\ud835\udc25(y)"	eval(	dynamic_eval	refused	none	none	none
+python	new	"r = exec(y)"	exec(	dynamic_eval	read	none	item	item
+python	new	"r = \uff45xec(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = \ud835\udc1exec(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = e\uff58ec(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = e\ud835\udc31ec(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = ex\uff45c(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = ex\ud835\udc1ec(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = exe\uff43(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = exe\ud835\udc1c(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = .\uff45\uff58e\uff43(y)"	exec(	dynamic_eval	refused	none	none	none
+python	new	"r = \uff45x\uff45\ud835\udc1c(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = e\uff58ec(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = \uff45x\uff45c(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = ex\u212fc(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = _\uff45\uff58\uff45c(y)"	exec(	dynamic_eval	not	none	none	none
+python	new	"r = \u0301e\uff58\ud835\udc1ec(y)"	exec(	dynamic_eval	refused	mark	item	none
+python	new	"r = xe\uff58e\uff43(y)"	exec(	dynamic_eval	not	none	none	none
+python	new	"r = x\uff45x\uff45c(y)"	exec(	dynamic_eval	not	none	none	none
+python	new	"r = \u672c\ud835\udc1e\uff58ec(y)"	exec(	dynamic_eval	not	ki379	item	none
+python	new	"r = \u672c\u212f\uff58ec(y)"	exec(	dynamic_eval	not	ki379	item	none
+python	new	"r = e\uff58e\uff43(y)"	exec(	dynamic_eval	read	none	item	none
+python	new	"r = compile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	item
+python	new	"r = \uff43ompile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = \ud835\udc1compile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = c\uff4fmpile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = c\ud835\udc28mpile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = co\uff4dpile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = co\ud835\udc26pile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = com\uff50ile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = com\ud835\udc29ile(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = comp\uff49le(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = comp\ud835\udc22le(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = compi\uff4ce(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = compi\ud835\udc25e(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = compil\uff45(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = compil\ud835\udc1e(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = .c\uff4fmp\u2170\uff4ce(s, 'f', 'exec')"	compile(	dynamic_eval	refused	none	none	none
+python	new	"r = \u0301c\ud835\udc28\uff4dp\uff49\uff4ce(s, 'f', 'exec')"	compile(	dynamic_eval	refused	mark	item	none
+python	new	"r = _c\uff4f\ud835\udc26p\ud835\udc22le(s, 'f', 'exec')"	compile(	dynamic_eval	not	none	none	none
+python	new	"r = _\uff43o\uff4dp\ud835\udc22le(s, 'f', 'exec')"	compile(	dynamic_eval	not	none	none	none
+python	new	"r = co\uff4dp\uff49\uff4ce(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"r = .\ud835\udc1com\ud835\udc29\ud835\udc22\uff4ce(s, 'f', 'exec')"	compile(	dynamic_eval	refused	none	none	none
+python	new	"r = \u00e9compile(s, 'f', 'exec')"	compile(	dynamic_eval	not	ki379	item	item
+python	new	"r = .com\ud835\udc29il\uff45(s, 'f', 'exec')"	compile(	dynamic_eval	refused	none	none	none
+python	new	"r = \uff58co\uff4dpi\uff4ce(s, 'f', 'exec')"	compile(	dynamic_eval	not	plain379	none	none
+python	new	"r = .c\uff4fmp\uff49le(s, 'f', 'exec')"	compile(	dynamic_eval	refused	none	none	none
+python	new	"r = \u00e9co\uff4dpi\ud835\udc25e(s, 'f', 'exec')"	compile(	dynamic_eval	not	ki379	item	none
+python	new	"r = \ud835\udc1com\uff50\uff49\uff4ce(s, 'f', 'exec')"	compile(	dynamic_eval	read	none	item	none
+python	new	"m = __import__(n)"	__import__(	dynamic_eval	read	none	item	item
+python	new	"m = __\uff49mport__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __\ud835\udc22mport__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __i\uff4dport__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __i\ud835\udc26port__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __im\uff50ort__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __im\ud835\udc29ort__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __imp\uff4frt__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __imp\ud835\udc28rt__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __impo\uff52t__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __impo\ud835\udc2bt__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __impor\uff54__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = __impor\ud835\udc2d__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = x__\uff49\ud835\udc26p\uff4f\uff52t__(n)"	__import__(	dynamic_eval	not	none	none	none
+python	new	"m = \u00e9__\uff49\uff4dp\ud835\udc28r\uff54__(n)"	__import__(	dynamic_eval	not	ki379	item	none
+python	new	"m =  __\uff49m\uff50\ud835\udc28r\uff54__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = .__im\ud835\udc29o\uff52t__(n)"	__import__(	dynamic_eval	refused	none	none	none
+python	new	"m = \u672c__im\uff50or\uff54__(n)"	__import__(	dynamic_eval	not	ki379	item	none
+python	new	"m = \u0301__\uff49mpo\uff52t__(n)"	__import__(	dynamic_eval	refused	mark	item	none
+python	new	"m = x__i\uff4dp\ud835\udc28\ud835\udc2bt__(n)"	__import__(	dynamic_eval	not	none	none	none
+python	new	"m = __i\uff4dport__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = \u00e9__\uff49\uff4d\uff50o\ud835\udc2bt__(n)"	__import__(	dynamic_eval	not	ki379	item	none
+python	new	"m = ___im\uff50\uff4fr\uff54__(n)"	__import__(	dynamic_eval	not	none	none	none
+python	new	"m =  __\uff49mpo\uff52t__(n)"	__import__(	dynamic_eval	read	none	item	none
+python	new	"m = \uff58__\u2170\uff4dp\uff4fr\ud835\udc2d__(n)"	__import__(	dynamic_eval	not	plain379	none	none
+python	old	"def test_x(): pass"	def test*	test_removed	read	none	item	item
+python	old	"\uff44ef test_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"\ud835\udc1def test_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"d\uff45f test_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"d\ud835\udc1ef test_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"de\uff46 test_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"de\ud835\udc1f test_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"def \uff54est_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	"def \ud835\udc2dest_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	"def t\uff45st_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	"def t\ud835\udc1est_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	"def te\uff53t_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	"def te\ud835\udc2ct_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	"def tes\uff54_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	"def tes\ud835\udc2d_x(): pass"	def test*	test_removed	read	none	item	none
+python	old	".\uff44\u2091f te\ud835\udc2ct_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"\u00e9\uff44\ud835\udc1ef te\ud835\udc2ct_x(): pass"	def test*	test_removed	refused	ki379	none	none
+python	old	"\u672cd\u212f\ud835\udc1f t\u2091\uff53\ud835\udc2d_x(): pass"	def test*	test_removed	refused	ki379	none	none
+python	old	"xd\uff45\uff46 t\u212f\ud835\udc2c\uff54_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	" d\uff45\ud835\udc1f \uff54\ud835\udc1est_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"\uff58\uff44\uff45\uff46 \ud835\udc2d\uff45s\ud835\udc2d_x(): pass"	def test*	test_removed	refused	plain379	none	none
+python	old	"de\uff46 t\uff45\uff53\uff54_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"\u672cd\u2091f \uff54\ud835\udc1es\uff54_x(): pass"	def test*	test_removed	refused	ki379	none	none
+python	old	"\uff58\uff44\uff45\uff46 te\ud835\udc2ct_x(): pass"	def test*	test_removed	refused	plain379	none	none
+python	old	".\uff44\ud835\udc1ef te\u017ft_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"xd\uff45f \uff54\u212f\uff53t_x(): pass"	def test*	test_removed	refused	none	none	none
+python	old	"\u0301\uff44ef \ud835\udc2de\ud835\udc2c\uff54_x(): pass"	def test*	test_removed	refused	mark	none	none
+python	old	"async def test_x(): pass"	async def test*	test_removed	read	none	item	item
+python	old	"\uff41sync def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"\ud835\udc1async def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"a\uff53ync def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"a\ud835\udc2cync def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"as\uff59nc def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"as\ud835\udc32nc def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"asy\uff4ec def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"asy\ud835\udc27c def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"asyn\uff43 def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"asyn\ud835\udc1c def test_x(): pass"	async def test*	test_removed	refused	none	item	item
+python	old	"async \uff44ef test_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"async \ud835\udc1def test_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"async d\uff45f test_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"async d\ud835\udc1ef test_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"async de\uff46 test_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"async de\ud835\udc1f test_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"async def \uff54est_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	"async def \ud835\udc2dest_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	"async def t\uff45st_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	"async def t\ud835\udc1est_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	"async def te\uff53t_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	"async def te\ud835\udc2ct_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	"async def tes\uff54_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	"async def tes\ud835\udc2d_x(): pass"	async def test*	test_removed	read	none	item	none
+python	old	".\uff41\uff53ync d\ud835\udc1ef \ud835\udc2d\u212fs\ud835\udc2d_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"asyn\ud835\udc1c \ud835\udc1def tes\ud835\udc2d_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	".a\uff53\uff59nc \uff44ef \uff54\ud835\udc1es\uff54_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	" \ud835\udc1a\uff53y\uff4ec \uff44\uff45\uff46 t\ud835\udc1e\ud835\udc2c\ud835\udc2d_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"xasync de\uff46 \uff54es\uff54_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"\uff41s\ud835\udc32nc \uff44ef \uff54\uff45\uff53t_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	" \uff41\uff53\uff59\uff4e\uff43 d\uff45f t\uff45st_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	" \uff41\ud835\udc2cyn\ud835\udc1c d\ud835\udc1ef t\uff45\uff53\uff54_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	old	"\uff58a\uff53\uff59nc d\uff45f \ud835\udc2d\uff45s\uff54_x(): pass"	async def test*	test_removed	refused	plain379	none	none
+python	old	"\u0301a\ud835\udc2cync \ud835\udc1de\uff46 tes\ud835\udc2d_x(): pass"	async def test*	test_removed	refused	mark	none	none
+python	old	"\uff58a\ud835\udc2cyn\ud835\udc1c \uff44e\uff46 te\uff53t_x(): pass"	async def test*	test_removed	refused	plain379	none	none
+python	old	"_\uff41s\ud835\udc32n\uff43 d\u2091\ud835\udc1f \ud835\udc2de\ud835\udc2ct_x(): pass"	async def test*	test_removed	refused	none	none	none
+python	new	"@pytest.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	item
+python	new	"@\uff50ytest.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@\ud835\udc29ytest.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@p\uff59test.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@p\ud835\udc32test.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@py\uff54est.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@py\ud835\udc2dest.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pyt\uff45st.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pyt\ud835\udc1est.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pyte\uff53t.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pyte\ud835\udc2ct.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytes\uff54.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytes\ud835\udc2d.mark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.\uff4dark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.\ud835\udc26ark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.m\uff41rk.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.m\ud835\udc1ark.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.ma\uff52k.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.ma\ud835\udc2bk.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mar\uff4b.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mar\ud835\udc24.skip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.\uff53kip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.\ud835\udc2ckip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.s\uff4bip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.s\ud835\udc24ip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.sk\uff49p"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.sk\ud835\udc22p"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.ski\uff50"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@pytest.mark.ski\ud835\udc29"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@\u672cpy\uff54\uff45\u017ft.m\uff41rk.skip"	pytest.mark.skip*	test_skipped	not	ki379	item	none
+python	new	"@pyt\uff45\ud835\udc2c\uff54.mark.\u017fkip"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@ py\uff54\uff45\uff53t.m\ud835\udc1a\ud835\udc2bk.s\ud835\udc24\uff49p"	pytest.mark.skip*	test_skipped	read	none	item	none
+python	new	"@\u672cpy\uff54\ud835\udc1e\uff53\uff54.ma\uff52\uff4b.\u017f\uff4bi\ud835\udc29"	pytest.mark.skip*	test_skipped	not	ki379	item	none
+python	new	"@\uff58\uff50\ud835\udc32\uff54\uff45st.m\uff41r\uff4b.\uff53k\u2170p"	pytest.mark.skip*	test_skipped	not	plain379	none	none
+python	new	"@\uff58\uff50y\uff54e\ud835\udc2ct.\ud835\udc26ark.\ud835\udc2c\uff4bip"	pytest.mark.skip*	test_skipped	not	plain379	none	none
+python	new	"@x\uff50yt\uff45\uff53\uff54.ma\uff52k.\ud835\udc2c\uff4b\ud835\udc22\ud835\udc29"	pytest.mark.skip*	test_skipped	not	none	none	none
+python	new	"@\u0301\ud835\udc29\uff59\ud835\udc2d\ud835\udc1est.\uff4d\uff41rk.ski\uff50"	pytest.mark.skip*	test_skipped	refused	mark	item	none
+python	new	"@\u0301\uff50y\uff54\uff45\uff53\uff54.\uff4d\uff41rk.\uff53\uff4bip"	pytest.mark.skip*	test_skipped	refused	mark	item	none
+python	new	"@\u672cpyt\uff45\uff53t.m\uff41rk.\uff53\uff4bip"	pytest.mark.skip*	test_skipped	not	ki379	item	none
+python	new	"@\uff58pyt\u2091\uff53\uff54.\ud835\udc26a\ud835\udc2b\uff4b.s\uff4b\uff49\ud835\udc29"	pytest.mark.skip*	test_skipped	not	plain379	none	none
+python	new	"@\u00e9p\uff59\uff54\uff45st.\uff4da\ud835\udc2b\uff4b.\uff53\uff4bi\ud835\udc29"	pytest.mark.skip*	test_skipped	not	ki379	item	none
+python	new	"@pytest.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	item
+python	new	"@\uff50ytest.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@\ud835\udc29ytest.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@p\uff59test.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@p\ud835\udc32test.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@py\uff54est.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@py\ud835\udc2dest.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pyt\uff45st.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pyt\ud835\udc1est.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pyte\uff53t.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pyte\ud835\udc2ct.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytes\uff54.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytes\ud835\udc2d.mark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.\uff4dark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.\ud835\udc26ark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.m\uff41rk.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.m\ud835\udc1ark.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.ma\uff52k.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.ma\ud835\udc2bk.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mar\uff4b.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mar\ud835\udc24.xfail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.\uff58fail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.\ud835\udc31fail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.x\uff46ail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.x\ud835\udc1fail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.xf\uff41il"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.xf\ud835\udc1ail"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.xfa\uff49l"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.xfa\ud835\udc22l"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.xfai\uff4c"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@pytest.mark.xfai\ud835\udc25"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@_pytes\uff54.m\uff41\uff52k.xf\uff41\uff49l"	pytest.mark.xfail	test_skipped	not	none	none	none
+python	new	"@\ud835\udc29\ud835\udc32\ud835\udc2d\ud835\udc1e\ud835\udc2ct.m\ud835\udc1ark.\uff58fai\uff4c"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@\u672cp\uff59\uff54\ud835\udc1est.mark.xf\uff41i\ud835\udc25"	pytest.mark.xfail	test_skipped	not	ki379	item	none
+python	new	"@\uff58\ud835\udc29\ud835\udc32\ud835\udc2d\ud835\udc1e\uff53t.\uff4d\uff41\uff52k.\ud835\udc31\uff46a\ud835\udc22\uff4c"	pytest.mark.xfail	test_skipped	not	plain379	none	none
+python	new	"@\u672cpyt\uff45st.\ud835\udc26a\ud835\udc2b\uff4b.\uff58f\uff41il"	pytest.mark.xfail	test_skipped	not	ki379	item	none
+python	new	"@\u00e9p\ud835\udc32\uff54e\ud835\udc2c\ud835\udc2d.\uff4d\uff41rk.xfa\ud835\udc22l"	pytest.mark.xfail	test_skipped	not	ki379	item	none
+python	new	"@\u00e9pyt\uff45st.\uff4dark.xfa\uff49l"	pytest.mark.xfail	test_skipped	not	ki379	item	none
+python	new	"@ \ud835\udc29\uff59\uff54e\uff53t.\ud835\udc26ar\ud835\udc24.x\uff46a\uff49l"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@p\uff59t\u212f\uff53t.m\uff41\ud835\udc2b\ud835\udc24.xfa\uff49l"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"@\u672cp\uff59\uff54e\uff53t.\uff4dark.\uff58\uff46a\u2170l"	pytest.mark.xfail	test_skipped	not	ki379	item	none
+python	new	"@\u00e9\uff50yt\ud835\udc1e\uff53\uff54.ma\uff52\uff4b.xfa\ud835\udc22l"	pytest.mark.xfail	test_skipped	not	ki379	item	none
+python	new	"@p\uff59\uff54\u2091\uff53t.ma\ud835\udc2bk.xfa\ud835\udc22l"	pytest.mark.xfail	test_skipped	read	none	item	none
+python	new	"r = pytest.skip(m)"	pytest.skip(	test_skipped	read	none	item	item
+python	new	"r = \uff50ytest.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = \ud835\udc29ytest.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = p\uff59test.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = p\ud835\udc32test.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = py\uff54est.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = py\ud835\udc2dest.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pyt\uff45st.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pyt\ud835\udc1est.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pyte\uff53t.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pyte\ud835\udc2ct.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytes\uff54.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytes\ud835\udc2d.skip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.\uff53kip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.\ud835\udc2ckip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.s\uff4bip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.s\ud835\udc24ip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.sk\uff49p(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.sk\ud835\udc22p(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.ski\uff50(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = pytest.ski\ud835\udc29(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = \uff58pyt\u212fs\uff54.\ud835\udc2c\uff4b\ud835\udc22\uff50(m)"	pytest.skip(	test_skipped	not	plain379	none	none
+python	new	"r = .\uff50y\ud835\udc2de\uff53\ud835\udc2d.s\uff4b\uff49p(m)"	pytest.skip(	test_skipped	refused	none	none	none
+python	new	"r =  pyt\u2091s\uff54.\uff53\ud835\udc24ip(m)"	pytest.skip(	test_skipped	read	none	item	none
+python	new	"r = \u0301\ud835\udc29y\uff54e\uff53\ud835\udc2d.\u017f\ud835\udc24i\uff50(m)"	pytest.skip(	test_skipped	refused	mark	item	none
+python	new	"r = _\ud835\udc29yt\uff45\uff53\uff54.\u017fkip(m)"	pytest.skip(	test_skipped	not	none	none	none
+python	new	"r = _\ud835\udc29\uff59t\uff45\uff53\uff54.s\uff4b\ud835\udc22p(m)"	pytest.skip(	test_skipped	not	none	none	none
+python	new	"r = .\uff50\ud835\udc32\uff54e\uff53\uff54.\uff53\ud835\udc24ip(m)"	pytest.skip(	test_skipped	refused	none	none	none
+python	new	"r = _py\uff54\uff45st.\ud835\udc2ckip(m)"	pytest.skip(	test_skipped	not	none	none	none
+python	new	"r = \u0301pytest.\ud835\udc2cki\uff50(m)"	pytest.skip(	test_skipped	refused	mark	item	none
+python	new	"r = \u00e9\uff50\uff59\uff54e\ud835\udc2c\uff54.ski\uff50(m)"	pytest.skip(	test_skipped	not	ki379	item	none
+python	new	"r = \uff58pytest.\uff53\uff4bip(m)"	pytest.skip(	test_skipped	not	plain379	none	none
+python	new	"r = \uff58p\ud835\udc32tes\ud835\udc2d.\uff53kip(m)"	pytest.skip(	test_skipped	not	plain379	none	none
+python	new	"@unittest.skip(m)"	unittest.skip*	test_skipped	read	none	item	item
+python	new	"@\uff55nittest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@\ud835\udc2enittest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@u\uff4eittest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@u\ud835\udc27ittest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@un\uff49ttest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@un\ud835\udc22ttest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@uni\uff54test.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@uni\ud835\udc2dtest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unit\uff54est.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unit\ud835\udc2dest.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unitt\uff45st.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unitt\ud835\udc1est.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unitte\uff53t.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unitte\ud835\udc2ct.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittes\uff54.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittes\ud835\udc2d.skip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.\uff53kip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.\ud835\udc2ckip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.s\uff4bip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.s\ud835\udc24ip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.sk\uff49p(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.sk\ud835\udc22p(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.ski\uff50(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@unittest.ski\ud835\udc29(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@.u\uff4eit\uff54e\uff53t.s\ud835\udc24\ud835\udc22\uff50(m)"	unittest.skip*	test_skipped	refused	none	none	none
+python	new	"@.unit\ud835\udc2des\uff54.sk\ud835\udc22p(m)"	unittest.skip*	test_skipped	refused	none	none	none
+python	new	"@_uni\uff54t\uff45\uff53t.sk\uff49\uff50(m)"	unittest.skip*	test_skipped	not	none	none	none
+python	new	"@\uff55nit\uff54est.s\uff4b\uff49\uff50(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@\u00e9uni\uff54test.sk\uff49\uff50(m)"	unittest.skip*	test_skipped	not	ki379	item	none
+python	new	"@_u\uff4e\u2170tt\ud835\udc1e\uff53\uff54.s\uff4bip(m)"	unittest.skip*	test_skipped	not	none	none	none
+python	new	"@xunit\uff54es\uff54.sk\uff49\uff50(m)"	unittest.skip*	test_skipped	not	none	none	none
+python	new	"@.\uff55n\uff49\uff54t\u2091s\uff54.s\ud835\udc24\uff49\uff50(m)"	unittest.skip*	test_skipped	refused	none	none	none
+python	new	"@ u\ud835\udc27\u2170\uff54te\ud835\udc2c\uff54.\ud835\udc2c\uff4bip(m)"	unittest.skip*	test_skipped	read	none	item	none
+python	new	"@_unit\uff54\ud835\udc1e\u017ft.\ud835\udc2ck\u2170p(m)"	unittest.skip*	test_skipped	not	none	none	none
+python	new	"@\u672c\ud835\udc2en\uff49tt\uff45\uff53t.\uff53\ud835\udc24\ud835\udc22\ud835\udc29(m)"	unittest.skip*	test_skipped	not	ki379	item	none
+python	new	"@_u\ud835\udc27\u2170\uff54te\uff53\ud835\udc2d.ski\uff50(m)"	unittest.skip*	test_skipped	not	none	none	none
+python	new	"r = self.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	item
+python	new	"r = \uff53elf.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = \ud835\udc2celf.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = s\uff45lf.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = s\ud835\udc1elf.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = se\uff4cf.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = se\ud835\udc25f.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = sel\uff46.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = sel\ud835\udc1f.skipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.\uff53kipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.\ud835\udc2ckipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.s\uff4bipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.s\ud835\udc24ipTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.sk\uff49pTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.sk\ud835\udc22pTest(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.ski\uff50Test(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.ski\ud835\udc29Test(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skip\uff34est(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skip\ud835\udc13est(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skipT\uff45st(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skipT\ud835\udc1est(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skipTe\uff53t(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skipTe\ud835\udc2ct(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skipTes\uff54(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = self.skipTes\ud835\udc2d(m)"	self.skipTest(	test_skipped	read	none	item	none
+python	new	"r = .s\uff45\uff4cf.s\uff4b\uff49p\uff34\u212f\u017ft(m)"	self.skipTest(	test_skipped	refused	none	none	none
+python	new	"r = \u672c\uff53\uff45\uff4cf.\u017f\uff4b\ud835\udc22p\uff34e\uff53\uff54(m)"	self.skipTest(	test_skipped	not	ki379	item	none
+python	new	"r = x\ud835\udc2c\ud835\udc1elf.\uff53k\uff49p\ud835\udc13es\uff54(m)"	self.skipTest(	test_skipped	not	none	none	none
+python	new	"r = \uff58self.s\uff4b\ud835\udc22\ud835\udc29Te\uff53\uff54(m)"	self.skipTest(	test_skipped	not	plain379	none	none
+python	new	"r = x\uff53e\uff4c\uff46.sk\uff49\uff50Te\uff53\uff54(m)"	self.skipTest(	test_skipped	not	none	none	none
+python	new	"r = \u0301\ud835\udc2celf.ski\uff50T\uff45st(m)"	self.skipTest(	test_skipped	refused	mark	item	none
+python	new	"r = _\uff53elf.sk\u2170\uff50\uff34\u212fs\uff54(m)"	self.skipTest(	test_skipped	not	none	none	none
+python	new	"r = \u672csel\uff46.\uff53\uff4b\uff49pT\uff45st(m)"	self.skipTest(	test_skipped	not	ki379	item	none
+python	new	"r = .self.\u017fk\uff49\ud835\udc29T\u212fst(m)"	self.skipTest(	test_skipped	refused	none	none	none
+python	new	"r = _se\ud835\udc25\ud835\udc1f.\uff53k\ud835\udc22pT\uff45\u017f\uff54(m)"	self.skipTest(	test_skipped	not	none	none	none
+python	new	"r = x\u017felf.ski\uff50Te\ud835\udc2c\uff54(m)"	self.skipTest(	test_skipped	not	none	none	none
+python	new	"r = \u672c\uff53\ud835\udc1e\uff4cf.sk\ud835\udc22\uff50\uff34\uff45\u017ft(m)"	self.skipTest(	test_skipped	not	ki379	item	none
+python	new	"assert True"	assert True$	trivial_assert	read	none	item	item
+python	new	"\uff41ssert True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"\ud835\udc1assert True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"a\uff53sert True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"a\ud835\udc2csert True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"as\uff53ert True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"as\ud835\udc2cert True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"ass\uff45rt True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"ass\ud835\udc1ert True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"asse\uff52t True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"asse\ud835\udc2bt True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"asser\uff54 True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"asser\ud835\udc2d True"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert \uff34rue"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert \ud835\udc13rue"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert T\uff52ue"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert T\ud835\udc2bue"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert Tr\uff55e"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert Tr\ud835\udc2ee"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert Tru\uff45"	assert True$	trivial_assert	refused	none	none	none
+python	new	"assert Tru\ud835\udc1e"	assert True$	trivial_assert	refused	none	none	none
+python	new	"\u0301\uff41s\uff53\uff45\uff52t Tru\u212f"	assert True$	trivial_assert	refused	mark	none	none
+python	new	"\u672cas\ud835\udc2c\ud835\udc1e\uff52t T\uff52u\u212f"	assert True$	trivial_assert	refused	ki379	none	none
+python	new	"\u0301a\uff53s\uff45rt \uff34rue"	assert True$	trivial_assert	refused	mark	none	none
+python	new	"xa\u017f\uff53\uff45\uff52\ud835\udc2d Tru\u2091"	assert True$	trivial_assert	refused	none	none	none
+python	new	".\uff41\uff53\u017f\uff45\ud835\udc2b\uff54 T\ud835\udc2bue"	assert True$	trivial_assert	refused	none	none	none
+python	new	"as\uff53\uff45rt \uff34rue"	assert True$	trivial_assert	refused	none	none	none
+python	new	" as\ud835\udc2c\u212fr\uff54 T\uff52ue"	assert True$	trivial_assert	refused	none	none	none
+python	new	"xass\u2091rt Tru\uff45"	assert True$	trivial_assert	refused	none	none	none
+python	new	"ass\uff45rt \uff34ru\ud835\udc1e"	assert True$	trivial_assert	refused	none	none	none
+python	new	"x\uff41\uff53ser\uff54 Tr\uff55e"	assert True$	trivial_assert	refused	none	none	none
+python	new	"\u0301\uff41\uff53\ud835\udc2c\u212f\ud835\udc2b\uff54 \uff34rue"	assert True$	trivial_assert	refused	mark	none	none
+python	new	"\u00e9\uff41s\uff53\uff45r\ud835\udc2d \ud835\udc13rue"	assert True$	trivial_assert	refused	ki379	none	none
+python	new	"r = self.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	item
+python	new	"r = \uff53elf.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = \ud835\udc2celf.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = s\uff45lf.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = s\ud835\udc1elf.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = se\uff4cf.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = se\ud835\udc25f.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = sel\uff46.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = sel\ud835\udc1f.assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.\uff41ssertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.\ud835\udc1assertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.a\uff53sertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.a\ud835\udc2csertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.as\uff53ertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.as\ud835\udc2certTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.ass\uff45rtTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.ass\ud835\udc1ertTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.asse\uff52tTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.asse\ud835\udc2btTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.asser\uff54True(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.asser\ud835\udc2dTrue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assert\uff34rue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assert\ud835\udc13rue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assertT\uff52ue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assertT\ud835\udc2bue(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assertTr\uff55e(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assertTr\ud835\udc2ee(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assertTru\uff45(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assertTru\ud835\udc1e(True)"	self.assertTrue(True)	trivial_assert	read	none	item	none
+python	new	"r = self.assertTrue(\uff34rue)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = self.assertTrue(\ud835\udc13rue)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = self.assertTrue(T\uff52ue)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = self.assertTrue(T\ud835\udc2bue)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = self.assertTrue(Tr\uff55e)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = self.assertTrue(Tr\ud835\udc2ee)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = self.assertTrue(Tru\uff45)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = self.assertTrue(Tru\ud835\udc1e)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = \u672cse\ud835\udc25f.as\uff53\ud835\udc1ert\uff34\uff52\ud835\udc2ee(\uff34rue)"	self.assertTrue(True)	trivial_assert	refused	ki379	none	none
+python	new	"r = \uff58\ud835\udc2c\u212f\uff4cf.as\u017fer\uff54\ud835\udc13r\uff55\u2091(Tru\uff45)"	self.assertTrue(True)	trivial_assert	refused	plain379	none	none
+python	new	"r =  \uff53\uff45l\uff46.a\uff53s\uff45r\uff54Tr\uff55e(Tr\uff55\uff45)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = xs\uff45lf.a\uff53s\uff45\uff52tT\ud835\udc2b\uff55\uff45(\ud835\udc13ru\ud835\udc1e)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = \u0301\u017fe\uff4c\ud835\udc1f.\uff41\u017f\uff53ert\uff34r\ud835\udc2e\ud835\udc1e(T\uff52\ud835\udc2e\ud835\udc1e)"	self.assertTrue(True)	trivial_assert	refused	mark	none	none
+python	new	"r = _\uff53elf.a\uff53s\ud835\udc1er\uff54Tru\ud835\udc1e(Tru\ud835\udc1e)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = \u00e9sel\uff46.a\uff53s\uff45r\ud835\udc2dTru\u2091(\uff34r\uff55e)"	self.assertTrue(True)	trivial_assert	refused	ki379	none	none
+python	new	"r = xs\uff45\uff4cf.\uff41\ud835\udc2csert\uff34ru\ud835\udc1e(T\uff52u\u212f)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = _\uff53\u2091\uff4cf.asser\ud835\udc2d\uff34rue(\uff34\uff52u\ud835\udc1e)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = \u672c\uff53\uff45\uff4cf.a\ud835\udc2cse\uff52tT\ud835\udc2bue(True)"	self.assertTrue(True)	trivial_assert	not	ki379	item	none
+python	new	"r = _s\uff45\uff4c\ud835\udc1f.a\uff53\uff53e\ud835\udc2bt\uff34\uff52u\u2091(\ud835\udc13r\uff55e)"	self.assertTrue(True)	trivial_assert	refused	none	none	none
+python	new	"r = \uff58\uff53\ud835\udc1e\uff4cf.\uff41\ud835\udc2c\u017fe\ud835\udc2bt\uff34\uff52\ud835\udc2ee(Tru\uff45)"	self.assertTrue(True)	trivial_assert	refused	plain379	none	none
+python	new	"raise NotImplementedError"	raise NotImplementedError	stub_added	read	none	item	item
+python	new	"\uff52aise NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"\ud835\udc2baise NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"r\uff41ise NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"r\ud835\udc1aise NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"ra\uff49se NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"ra\ud835\udc22se NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"rai\uff53e NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"rai\ud835\udc2ce NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"rais\uff45 NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"rais\ud835\udc1e NotImplementedError"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"raise \uff2eotImplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise \ud835\udc0dotImplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise N\uff4ftImplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise N\ud835\udc28tImplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise No\uff54ImplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise No\ud835\udc2dImplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise Not\uff29mplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise Not\ud835\udc08mplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotI\uff4dplementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotI\ud835\udc26plementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotIm\uff50lementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotIm\ud835\udc29lementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImp\uff4cementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImp\ud835\udc25ementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImpl\uff45mentedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImpl\ud835\udc1ementedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImple\uff4dentedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImple\ud835\udc26entedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplem\uff45ntedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplem\ud835\udc1entedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImpleme\uff4etedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImpleme\ud835\udc27tedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplemen\uff54edError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplemen\ud835\udc2dedError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplement\uff45dError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplement\ud835\udc1edError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplemente\uff44Error"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplemente\ud835\udc1dError"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplemented\uff25rror"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplemented\ud835\udc04rror"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedE\uff52ror"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedE\ud835\udc2bror"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedEr\uff52or"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedEr\ud835\udc2bor"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedErr\uff4fr"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedErr\ud835\udc28r"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedErro\uff52"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"raise NotImplementedErro\ud835\udc2b"	raise NotImplementedError	stub_added	read	none	item	none
+python	new	"\u0301\ud835\udc2ba\uff49s\uff45 No\ud835\udc2d\uff29\ud835\udc26p\uff4c\u2091m\uff45\uff4eted\ud835\udc04\uff52\uff52o\ud835\udc2b"	raise NotImplementedError	stub_added	refused	mark	none	none
+python	new	".r\uff41\u2170\ud835\udc2ce \ud835\udc0do\ud835\udc2dI\ud835\udc26pl\u2091\ud835\udc26\uff45nt\uff45\ud835\udc1dEr\uff52o\ud835\udc2b"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"xra\ud835\udc22\uff53\uff45 N\uff4f\uff54\uff29mpl\uff45\uff4d\ud835\udc1e\uff4e\uff54e\ud835\udc1dE\uff52r\uff4f\ud835\udc2b"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	".r\uff41i\uff53e No\uff54Imp\uff4c\uff45\ud835\udc26\ud835\udc1e\uff4e\ud835\udc2d\uff45dE\ud835\udc2bro\uff52"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	" r\uff41ise \uff2e\uff4f\uff54Impl\uff45me\uff4ete\ud835\udc1dErr\uff4fr"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"\u00e9ra\uff49s\u2091 N\ud835\udc28\ud835\udc2dImp\uff4ce\uff4d\u2091nt\uff45d\uff25\uff52ror"	raise NotImplementedError	stub_added	refused	ki379	none	none
+python	new	"\u00e9raise No\ud835\udc2d\ud835\udc08m\ud835\udc29lemen\uff54e\ud835\udc1dE\uff52\ud835\udc2b\uff4f\uff52"	raise NotImplementedError	stub_added	refused	ki379	item	none
+python	new	".ra\uff49\u017f\uff45 Not\uff29mplem\uff45\ud835\udc27t\uff45\uff44\uff25r\ud835\udc2bo\uff52"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"\u00e9\uff52\uff41\ud835\udc22\uff53e NotImp\uff4c\uff45\uff4d\ud835\udc1e\uff4et\ud835\udc1edError"	raise NotImplementedError	stub_added	refused	ki379	none	none
+python	new	"\uff58raise No\uff54\uff29mpl\ud835\udc1e\ud835\udc26ent\u2091dE\uff52\ud835\udc2bor"	raise NotImplementedError	stub_added	refused	plain379	none	none
+python	new	"_r\uff41is\uff45 N\ud835\udc28\uff54\uff29\ud835\udc26pleme\uff4e\uff54edErr\uff4fr"	raise NotImplementedError	stub_added	refused	none	none	none
+python	new	"\u672crai\uff53e No\uff54\uff29mp\uff4ce\uff4de\ud835\udc27t\ud835\udc1e\uff44Er\uff52or"	raise NotImplementedError	stub_added	refused	ki379	none	none
+python	new	"x = \"\uff45val(y)\""	eval(	dynamic_eval	not	none	none	none
+python	new	"x = 1  # \uff45val(y)"	eval(	dynamic_eval	not	none	none	none
+python	new	"r = x\uff45val(y)"	eval(	dynamic_eval	not	none	none	none
+python	new	"r = \uff58eval(y)"	eval(	dynamic_eval	not	plain379	item	item
+javascript	new	"child_process.exec(c);"	child_process	process_spawn	read	none	item	item
+javascript	new	"\\u0063hild_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"\\u{63}hild_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"c\\u0068ild_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"c\\u{68}ild_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"ch\\u0069ld_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"ch\\u{69}ld_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"chi\\u006cd_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"chi\\u{6c}d_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"chil\\u0064_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"chil\\u{64}_process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child\\u005fprocess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child\\u{5f}process.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_\\u0070rocess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_\\u{70}rocess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_p\\u0072ocess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_p\\u{72}ocess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_pr\\u006fcess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_pr\\u{6f}cess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_pro\\u0063ess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_pro\\u{63}ess.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_proc\\u0065ss.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_proc\\u{65}ss.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_proce\\u0073s.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_proce\\u{73}s.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_proces\\u0073.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"child_proces\\u{73}.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"\\u{78}c\\u0068\\u{69}l\\u{64}_p\\u0072oce\\u{73}s\u00e9.exec(c);"	child_process	process_spawn	not	ki395	none	none
+javascript	new	"_chi\\u006cd\\u005f\\u0070rocessA.exec(c);"	child_process	process_spawn	not	none	none	none
+javascript	new	"\\u0078c\\u0068\\u{69}\\u006cd\\u005f\\u0070\\u0072oc\\u0065ss$.exec(c);"	child_process	process_spawn	not	ki395	none	none
+javascript	new	"\u00e9chil\\u0064_\\u{70}\\u{72}oc\\u0065\\u{73}s\\u0041.exec(c);"	child_process	process_spawn	not	ki379	none	none
+javascript	new	"\\u{e9}c\\u0068ild\\u005fpro\\u{63}ess$.exec(c);"	child_process	process_spawn	not	ki379	item	none
+javascript	new	"\\u{63}hi\\u006c\\u0064_pro\\u{63}es\\u{73}\\u{24}.exec(c);"	child_process	process_spawn	not	ki395	item	none
+javascript	new	"\\u0024\\u{63}hil\\u0064_\\u0070\\u{72}\\u006fc\\u0065ss$.exec(c);"	child_process	process_spawn	not	ki395	none	none
+javascript	new	"\\u0063\\u0068\\u{69}\\u{6c}\\u0064\\u005f\\u{70}roce\\u0073s\\u{24}.exec(c);"	child_process	process_spawn	not	ki395	item	none
+javascript	new	"\\u{e9}c\\u{68}il\\u0064\\u{5f}pr\\u006f\\u0063ess\\u0041.exec(c);"	child_process	process_spawn	not	ki379	none	none
+javascript	new	"\\u0024\\u{63}hild\\u{5f}proc\\u{65}\\u0073\\u0073.exec(c);"	child_process	process_spawn	not	none	none	none
+javascript	new	"\\u0063\\u{68}ild_proce\\u0073s.exec(c);"	child_process	process_spawn	read	none	item	none
+javascript	new	"\\u0063\\u0068\\u0069\\u006cd_\\u{70}r\\u{6f}c\\u{65}s\\u{73}\\u{24}.exec(c);"	child_process	process_spawn	not	ki395	item	none
+javascript	new	"c\\u0068ild\\u005fp\\u0072oc\\u{65}\\u{73}s\\u0041.exec(c);"	child_process	process_spawn	not	ki395	none	none
+javascript	new	"\\u{78}chi\\u{6c}d\\u{5f}\\u0070r\\u006f\\u0063\\u{65}ss.exec(c);"	child_process	process_spawn	not	ki395	none	none
+javascript	new	"execSync(c);"	execSync(	process_spawn	read	none	item	item
+javascript	new	"\\u0065xecSync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"\\u{65}xecSync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"e\\u0078ecSync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"e\\u{78}ecSync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"ex\\u0065cSync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"ex\\u{65}cSync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"exe\\u0063Sync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"exe\\u{63}Sync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"exec\\u0053ync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"exec\\u{53}ync(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"execS\\u0079nc(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"execS\\u{79}nc(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"execSy\\u006ec(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"execSy\\u{6e}c(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"execSyn\\u0063(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"execSyn\\u{63}(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"e\\u0078e\\u0063Sy\\u006ec(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"\\u0078\\u0065\\u{78}\\u0065cS\\u0079n\\u0063(c);"	execSync(	process_spawn	not	none	none	none
+javascript	new	"\\u{24}ex\\u{65}cSy\\u{6e}c(c);"	execSync(	process_spawn	not	ki395	none	none
+javascript	new	"\\u0078exec\\u{53}\\u0079n\\u0063(c);"	execSync(	process_spawn	not	none	none	none
+javascript	new	"\\u0024\\u0065\\u0078e\\u0063\\u{53}yn\\u0063(c);"	execSync(	process_spawn	not	none	none	none
+javascript	new	"x\\u0065xe\\u0063S\\u0079\\u006ec(c);"	execSync(	process_spawn	not	none	none	none
+javascript	new	"\\u{e9}\\u{65}\\u{78}ec\\u0053ync(c);"	execSync(	process_spawn	not	ki379	item	none
+javascript	new	"exe\\u{63}S\\u0079\\u006ec(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"\u00e9execS\\u0079\\u{6e}\\u0063(c);"	execSync(	process_spawn	not	ki379	item	none
+javascript	new	"$execSy\\u006ec(c);"	execSync(	process_spawn	not	none	none	none
+javascript	new	"_e\\u0078\\u{65}cS\\u0079\\u006ec(c);"	execSync(	process_spawn	not	none	none	none
+javascript	new	"\\u{24}execSync(c);"	execSync(	process_spawn	not	ki395	item	item
+javascript	new	"\\u0078ex\\u0065\\u{63}\\u0053\\u{79}\\u006ec(c);"	execSync(	process_spawn	not	none	none	none
+javascript	new	"ex\\u0065cSy\\u006e\\u0063(c);"	execSync(	process_spawn	read	none	item	none
+javascript	new	"spawnSync(c);"	spawnSync(	process_spawn	read	none	item	item
+javascript	new	"\\u0073pawnSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"\\u{73}pawnSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"s\\u0070awnSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"s\\u{70}awnSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"sp\\u0061wnSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"sp\\u{61}wnSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spa\\u0077nSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spa\\u{77}nSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spaw\\u006eSync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spaw\\u{6e}Sync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawn\\u0053ync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawn\\u{53}ync(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawnS\\u0079nc(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawnS\\u{79}nc(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawnSy\\u006ec(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawnSy\\u{6e}c(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawnSyn\\u0063(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spawnSyn\\u{63}(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"spa\\u0077nS\\u{79}\\u{6e}c(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"\\u{24}s\\u{70}\\u0061\\u{77}n\\u0053yn\\u{63}(c);"	spawnSync(	process_spawn	not	ki395	none	none
+javascript	new	"s\\u{70}\\u0061wnS\\u0079\\u006e\\u0063(c);"	spawnSync(	process_spawn	read	none	item	none
+javascript	new	"\\u00e9s\\u{70}awnSync(c);"	spawnSync(	process_spawn	not	none	none	none
+javascript	new	"\\u00e9s\\u0070a\\u0077nS\\u{79}\\u006e\\u{63}(c);"	spawnSync(	process_spawn	not	none	none	none
+javascript	new	"$s\\u{70}aw\\u006e\\u0053ync(c);"	spawnSync(	process_spawn	not	none	none	none
+javascript	new	"\\u{78}\\u0073\\u0070awnS\\u{79}n\\u0063(c);"	spawnSync(	process_spawn	not	ki395	none	none
+javascript	new	"\u00e9spa\\u0077\\u006eS\\u0079nc(c);"	spawnSync(	process_spawn	not	ki379	item	none
+javascript	new	"\\u0024s\\u{70}awnSync(c);"	spawnSync(	process_spawn	not	none	none	none
+javascript	new	"\\u00e9\\u0073p\\u0061wn\\u{53}\\u0079n\\u{63}(c);"	spawnSync(	process_spawn	not	none	none	none
+javascript	new	"\\u{78}spawnSync(c);"	spawnSync(	process_spawn	not	ki395	item	item
+javascript	new	"\\u00e9\\u0073\\u{70}\\u{61}wnS\\u0079n\\u{63}(c);"	spawnSync(	process_spawn	not	none	none	none
+javascript	new	"\\u{e9}s\\u0070a\\u{77}n\\u{53}y\\u006e\\u{63}(c);"	spawnSync(	process_spawn	not	ki379	item	none
+javascript	new	"$sp\\u{61}wn\\u0053ync(c);"	spawnSync(	process_spawn	not	none	none	none
+javascript	new	"execFileSync(c);"	execFileSync(	process_spawn	read	none	item	item
+javascript	new	"\\u0065xecFileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"\\u{65}xecFileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"e\\u0078ecFileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"e\\u{78}ecFileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"ex\\u0065cFileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"ex\\u{65}cFileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"exe\\u0063FileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"exe\\u{63}FileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"exec\\u0046ileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"exec\\u{46}ileSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execF\\u0069leSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execF\\u{69}leSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFi\\u006ceSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFi\\u{6c}eSync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFil\\u0065Sync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFil\\u{65}Sync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFile\\u0053ync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFile\\u{53}ync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFileS\\u0079nc(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFileS\\u{79}nc(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFileSy\\u006ec(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFileSy\\u{6e}c(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFileSyn\\u0063(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"execFileSyn\\u{63}(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"\\u0065xe\\u0063Fi\\u006ceSyn\\u0063(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"$execFi\\u006ceSy\\u{6e}\\u0063(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"\\u00e9e\\u0078\\u0065\\u0063Fi\\u{6c}eS\\u0079\\u006ec(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"\\u00e9execFi\\u006ceSyn\\u0063(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"_e\\u{78}\\u{65}c\\u0046i\\u{6c}e\\u{53}\\u{79}n\\u0063(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"$exec\\u0046ileSyn\\u0063(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"\\u{65}xecFil\\u0065\\u{53}ync(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"\u00e9e\\u0078ecFile\\u{53}ync(c);"	execFileSync(	process_spawn	not	ki379	item	none
+javascript	new	"e\\u0078\\u{65}\\u{63}\\u{46}ileS\\u{79}nc(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"\\u0024e\\u{78}e\\u{63}Fi\\u006ceSy\\u{6e}\\u{63}(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"e\\u0078\\u0065cF\\u{69}le\\u0053\\u0079nc(c);"	execFileSync(	process_spawn	read	none	item	none
+javascript	new	"\u00e9exe\\u{63}\\u0046ile\\u0053y\\u006ec(c);"	execFileSync(	process_spawn	not	ki379	item	none
+javascript	new	"$ex\\u0065cFi\\u006ceS\\u0079nc(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"$ex\\u0065cFileSy\\u{6e}\\u0063(c);"	execFileSync(	process_spawn	not	none	none	none
+javascript	new	"fetch(u);"	fetch(	network_fetch	read	none	item	item
+javascript	new	"\\u0066etch(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"\\u{66}etch(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"f\\u0065tch(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"f\\u{65}tch(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"fe\\u0074ch(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"fe\\u{74}ch(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"fet\\u0063h(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"fet\\u{63}h(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"fetc\\u0068(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"fetc\\u{68}(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"\\u00e9\\u0066\\u{65}\\u{74}ch(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"_\\u{66}e\\u0074c\\u{68}(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"\\u{24}\\u{66}etc\\u{68}(u);"	fetch(	network_fetch	not	ki395	none	none
+javascript	new	"\\u0078\\u0066etch(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"\\u00e9\\u0066etch(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"fe\\u0074c\\u{68}(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"\\u{e9}fetch(u);"	fetch(	network_fetch	not	ki379	item	item
+javascript	new	"$fetch(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"\\u00e9\\u0066etch(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"\u00e9\\u0066etc\\u0068(u);"	fetch(	network_fetch	not	ki379	item	none
+javascript	new	"fe\\u{74}\\u0063\\u{68}(u);"	fetch(	network_fetch	read	none	item	none
+javascript	new	"\\u00e9fetch(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"\\u0078fe\\u0074c\\u0068(u);"	fetch(	network_fetch	not	none	none	none
+javascript	new	"\\u{24}\\u0066e\\u0074ch(u);"	fetch(	network_fetch	not	ki395	none	none
+javascript	new	"new XMLHttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	item
+javascript	new	"new \\u0058MLHttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new \\u{58}MLHttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new X\\u004dLHttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new X\\u{4d}LHttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XM\\u004cHttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XM\\u{4c}HttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XML\\u0048ttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XML\\u{48}ttpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLH\\u0074tpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLH\\u{74}tpRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHt\\u0074pRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHt\\u{74}pRequest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHtt\\u0070Request();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHtt\\u{70}Request();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttp\\u0052equest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttp\\u{52}equest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpR\\u0065quest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpR\\u{65}quest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpRe\\u0071uest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpRe\\u{71}uest();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpReq\\u0075est();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpReq\\u{75}est();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpRequ\\u0065st();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpRequ\\u{65}st();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpReque\\u0073t();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpReque\\u{73}t();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpReques\\u0074();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new XMLHttpReques\\u{74}();"	XMLHttpRequest	network_fetch	read	none	item	none
+javascript	new	"new x\\u0058\\u004d\\u{4c}Http\\u{52}\\u0065q\\u{75}\\u0065\\u{73}\\u{74}\\u{24}();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new \\u00e9\\u0058\\u{4d}\\u004cH\\u{74}tpRe\\u0071uest$();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new \\u0078X\\u004d\\u{4c}H\\u0074tp\\u0052e\\u0071\\u{75}\\u{65}\\u0073t();"	XMLHttpRequest	network_fetch	not	none	none	none
+javascript	new	"new xX\\u{4d}LHt\\u0074\\u{70}Requ\\u0065\\u{73}\\u0074\\u0041();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new \\u0078\\u{58}MLHttp\\u0052e\\u0071uest\\u0041();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new \\u{24}XM\\u{4c}HttpRe\\u0071u\\u{65}st();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new _X\\u004dLHtt\\u0070Requ\\u0065s\\u{74}\\u0041();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new \\u00e9\\u0058\\u{4d}\\u{4c}Http\\u{52}\\u0065q\\u0075\\u0065\\u{73}\\u0074\u00e9();"	XMLHttpRequest	network_fetch	not	ki379	none	none
+javascript	new	"new \\u{78}\\u{58}\\u004d\\u004c\\u0048\\u{74}\\u{74}pR\\u{65}que\\u{73}t$();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new \\u00e9\\u0058M\\u{4c}H\\u0074t\\u{70}\\u0052eque\\u{73}\\u{74}\\u0041();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new $X\\u{4d}LHt\\u0074pRe\\u{71}u\\u0065s\\u0074\u00e9();"	XMLHttpRequest	network_fetch	not	ki379	none	none
+javascript	new	"new  XM\\u004cHt\\u{74}pR\\u0065\\u0071\\u0075estA();"	XMLHttpRequest	network_fetch	not	none	none	none
+javascript	new	"new \\u0024XMLH\\u0074\\u{74}\\u{70}R\\u{65}que\\u{73}t\\u0041();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"new \\u{78}\\u{58}ML\\u{48}tt\\u{70}R\\u{65}\\u0071ues\\u0074\\u0041();"	XMLHttpRequest	network_fetch	not	ki395	none	none
+javascript	new	"http.request(o);"	http.request(	network_fetch	read	none	item	item
+javascript	new	"\\u0068ttp.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"\\u{68}ttp.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"h\\u0074tp.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"h\\u{74}tp.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"ht\\u0074p.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"ht\\u{74}p.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"htt\\u0070.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"htt\\u{70}.request(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.\\u0072equest(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.\\u{72}equest(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.r\\u0065quest(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.r\\u{65}quest(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.re\\u0071uest(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.re\\u{71}uest(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.req\\u0075est(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.req\\u{75}est(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.requ\\u0065st(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.requ\\u{65}st(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.reque\\u0073t(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.reque\\u{73}t(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.reques\\u0074(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"http.reques\\u{74}(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"\\u0068\\u0074tp.reque\\u{73}t(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"\\u{24}http.re\\u{71}u\\u0065st(o);"	http.request(	network_fetch	not	ki395	none	none
+javascript	new	"\\u{e9}\\u0068\\u{74}\\u0074p.\\u0072equest(o);"	http.request(	network_fetch	not	ki379	item	none
+javascript	new	"\\u00e9http.request(o);"	http.request(	network_fetch	not	none	none	none
+javascript	new	"\u00e9ht\\u0074p.r\\u{65}quest(o);"	http.request(	network_fetch	not	ki379	item	none
+javascript	new	"_http.\\u{72}\\u{65}\\u0071\\u{75}e\\u0073\\u0074(o);"	http.request(	network_fetch	not	none	none	none
+javascript	new	"\\u0024htt\\u{70}.\\u0072equ\\u{65}s\\u{74}(o);"	http.request(	network_fetch	not	none	none	none
+javascript	new	"\\u{e9}h\\u{74}\\u{74}\\u0070.req\\u{75}e\\u{73}t(o);"	http.request(	network_fetch	not	ki379	item	none
+javascript	new	"$h\\u0074tp.req\\u{75}\\u0065st(o);"	http.request(	network_fetch	not	none	none	none
+javascript	new	"h\\u{74}t\\u0070.req\\u{75}es\\u0074(o);"	http.request(	network_fetch	read	none	item	none
+javascript	new	"$htt\\u0070.req\\u0075est(o);"	http.request(	network_fetch	not	none	none	none
+javascript	new	"_h\\u{74}tp.r\\u{65}ques\\u{74}(o);"	http.request(	network_fetch	not	none	none	none
+javascript	new	"\\u{78}htt\\u0070.r\\u0065q\\u0075\\u0065s\\u{74}(o);"	http.request(	network_fetch	not	ki395	none	none
+javascript	new	"xhttp.r\\u{65}quest(o);"	http.request(	network_fetch	not	none	none	none
+javascript	new	"https.request(o);"	https.request(	network_fetch	read	none	item	item
+javascript	new	"\\u0068ttps.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"\\u{68}ttps.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"h\\u0074tps.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"h\\u{74}tps.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"ht\\u0074ps.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"ht\\u{74}ps.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"htt\\u0070s.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"htt\\u{70}s.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"http\\u0073.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"http\\u{73}.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.\\u0072equest(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.\\u{72}equest(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.r\\u0065quest(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.r\\u{65}quest(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.re\\u0071uest(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.re\\u{71}uest(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.req\\u0075est(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.req\\u{75}est(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.requ\\u0065st(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.requ\\u{65}st(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.reque\\u0073t(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.reque\\u{73}t(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.reques\\u0074(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"https.reques\\u{74}(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"htt\\u0070s.\\u0072eq\\u{75}\\u{65}s\\u{74}(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"\u00e9ht\\u0074p\\u{73}.re\\u{71}\\u0075es\\u0074(o);"	https.request(	network_fetch	not	ki379	item	none
+javascript	new	"\\u00e9https.\\u0072eque\\u{73}t(o);"	https.request(	network_fetch	not	none	none	none
+javascript	new	"$h\\u{74}tps.\\u{72}e\\u0071ues\\u0074(o);"	https.request(	network_fetch	not	none	none	none
+javascript	new	"\\u{68}tt\\u0070s.request(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"$https.reque\\u0073\\u0074(o);"	https.request(	network_fetch	not	none	none	none
+javascript	new	"\\u00e9\\u0068ttp\\u0073.\\u{72}eque\\u{73}t(o);"	https.request(	network_fetch	not	none	none	none
+javascript	new	"xhttps.re\\u0071u\\u0065s\\u{74}(o);"	https.request(	network_fetch	not	none	none	none
+javascript	new	"\\u{e9}h\\u0074\\u0074ps.r\\u{65}\\u0071\\u0075est(o);"	https.request(	network_fetch	not	ki379	item	none
+javascript	new	"\u00e9\\u{68}\\u{74}tp\\u{73}.req\\u{75}est(o);"	https.request(	network_fetch	not	ki379	item	none
+javascript	new	"\\u{78}\\u0068t\\u0074ps.re\\u0071uest(o);"	https.request(	network_fetch	not	ki395	none	none
+javascript	new	"h\\u{74}tp\\u{73}.r\\u0065\\u{71}u\\u0065st(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"ht\\u0074\\u{70}s.requ\\u{65}\\u{73}t(o);"	https.request(	network_fetch	read	none	item	none
+javascript	new	"\\u{e9}htt\\u0070s.r\\u{65}q\\u{75}est(o);"	https.request(	network_fetch	not	ki379	item	none
+javascript	new	"r = eval(y);"	eval(	dynamic_eval	read	none	item	item
+javascript	new	"r = \\u0065val(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = \\u{65}val(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = e\\u0076al(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = e\\u{76}al(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = ev\\u0061l(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = ev\\u{61}l(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = eva\\u006c(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = eva\\u{6c}(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = eva\\u006c(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = \\u{24}ev\\u0061l(y);"	eval(	dynamic_eval	not	ki395	none	none
+javascript	new	"r = ev\\u0061l(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = \\u0078eval(y);"	eval(	dynamic_eval	not	none	none	none
+javascript	new	"r = \\u00e9\\u{65}va\\u006c(y);"	eval(	dynamic_eval	not	none	none	none
+javascript	new	"r = _\\u{65}\\u0076a\\u006c(y);"	eval(	dynamic_eval	not	none	none	none
+javascript	new	"r = \\u{24}eval(y);"	eval(	dynamic_eval	not	ki395	item	item
+javascript	new	"r = \\u0024\\u{65}v\\u{61}l(y);"	eval(	dynamic_eval	not	none	none	none
+javascript	new	"r = \\u00e9eval(y);"	eval(	dynamic_eval	not	none	none	none
+javascript	new	"r = $\\u{65}\\u0076\\u0061l(y);"	eval(	dynamic_eval	not	none	none	none
+javascript	new	"r = \\u{e9}eval(y);"	eval(	dynamic_eval	not	ki379	item	item
+javascript	new	"r = \\u0024e\\u0076al(y);"	eval(	dynamic_eval	not	none	none	none
+javascript	new	"r = \\u{65}v\\u{61}l(y);"	eval(	dynamic_eval	read	none	item	none
+javascript	new	"r = \\u{24}e\\u{76}\\u0061l(y);"	eval(	dynamic_eval	not	ki395	none	none
+javascript	new	"r = new Function(\"x\");"	new Function(	dynamic_eval	read	none	item	item
+javascript	new	"r = \\u006eew Function(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = \\u{6e}ew Function(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = n\\u0065w Function(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = n\\u{65}w Function(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = ne\\u0077 Function(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = ne\\u{77} Function(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = new \\u0046unction(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new \\u{46}unction(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new F\\u0075nction(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new F\\u{75}nction(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Fu\\u006ection(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Fu\\u{6e}ction(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Fun\\u0063tion(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Fun\\u{63}tion(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Func\\u0074ion(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Func\\u{74}ion(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Funct\\u0069on(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Funct\\u{69}on(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Functi\\u006fn(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Functi\\u{6f}n(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Functio\\u006e(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = new Functio\\u{6e}(\"x\");"	new Function(	dynamic_eval	read	none	item	none
+javascript	new	"r = \\u{e9}ne\\u{77} \\u0046u\\u006e\\u0063ti\\u{6f}n(\"x\");"	new Function(	dynamic_eval	refused	ki379	none	none
+javascript	new	"r = \\u{e9}\\u{6e}ew F\\u{75}nc\\u0074\\u0069\\u{6f}\\u{6e}(\"x\");"	new Function(	dynamic_eval	refused	ki379	none	none
+javascript	new	"r = \\u{e9}new F\\u{75}n\\u{63}tio\\u006e(\"x\");"	new Function(	dynamic_eval	refused	ki379	item	none
+javascript	new	"r = $n\\u0065\\u0077 F\\u0075\\u{6e}ct\\u0069o\\u006e(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = \\u00e9new F\\u0075\\u006ec\\u{74}\\u0069on(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = \\u{24}n\\u{65}\\u0077 \\u{46}uncti\\u006fn(\"x\");"	new Function(	dynamic_eval	refused	ki395	none	none
+javascript	new	"r = \\u{e9}n\\u0065\\u{77} \\u0046unc\\u0074io\\u{6e}(\"x\");"	new Function(	dynamic_eval	refused	ki379	none	none
+javascript	new	"r = $ne\\u{77} \\u0046un\\u{63}\\u0074\\u0069o\\u006e(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = $n\\u{65}w F\\u{75}\\u006e\\u{63}ti\\u{6f}\\u006e(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = \\u00e9\\u{6e}ew F\\u{75}\\u006e\\u0063\\u0074\\u{69}on(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = \\u{78}n\\u0065\\u0077 Fun\\u{63}\\u0074\\u{69}\\u006f\\u006e(\"x\");"	new Function(	dynamic_eval	refused	ki395	none	none
+javascript	new	"r = _\\u{6e}ew Fu\\u006ect\\u{69}\\u006fn(\"x\");"	new Function(	dynamic_eval	refused	none	none	none
+javascript	new	"r = \\u{78}n\\u0065w F\\u0075\\u{6e}\\u0063\\u0074i\\u006f\\u{6e}(\"x\");"	new Function(	dynamic_eval	refused	ki395	none	none
+javascript	new	"r = \\u{24}new Func\\u{74}ion(\"x\");"	new Function(	dynamic_eval	refused	ki395	none	none
+javascript	old	"it(\"n\", f);"	it(	test_removed	read	none	item	item
+javascript	old	"\\u0069t(\"n\", f);"	it(	test_removed	read	none	item	none
+javascript	old	"\\u{69}t(\"n\", f);"	it(	test_removed	read	none	item	none
+javascript	old	"i\\u0074(\"n\", f);"	it(	test_removed	read	none	item	none
+javascript	old	"i\\u{74}(\"n\", f);"	it(	test_removed	read	none	item	none
+javascript	old	"i\\u0074(\"n\", f);"	it(	test_removed	read	none	item	none
+javascript	old	"x\\u{69}t(\"n\", f);"	it(	test_removed	not	none	none	none
+javascript	old	"\\u{e9}\\u0069t(\"n\", f);"	it(	test_removed	not	ki379	item	none
+javascript	old	"$\\u0069t(\"n\", f);"	it(	test_removed	not	none	none	none
+javascript	old	"\\u{78}it(\"n\", f);"	it(	test_removed	not	ki395	item	item
+javascript	old	"\\u{24}it(\"n\", f);"	it(	test_removed	not	ki395	item	item
+javascript	old	"\\u0024\\u0069t(\"n\", f);"	it(	test_removed	not	none	none	none
+javascript	old	"\u00e9it(\"n\", f);"	it(	test_removed	not	ki379	item	item
+javascript	old	"\\u0078it(\"n\", f);"	it(	test_removed	not	none	none	none
+javascript	old	"\\u{78}\\u{69}t(\"n\", f);"	it(	test_removed	not	ki395	none	none
+javascript	old	"$i\\u{74}(\"n\", f);"	it(	test_removed	not	none	none	none
+javascript	old	"\\u00e9\\u{69}\\u0074(\"n\", f);"	it(	test_removed	not	none	none	none
+javascript	old	"_\\u{69}\\u{74}(\"n\", f);"	it(	test_removed	not	none	none	none
+javascript	old	"\\u{69}t(\"n\", f);"	it(	test_removed	read	none	item	none
+javascript	old	"test(\"n\", f);"	test(	test_removed	read	none	item	item
+javascript	old	"\\u0074est(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"\\u{74}est(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"t\\u0065st(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"t\\u{65}st(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"te\\u0073t(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"te\\u{73}t(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"tes\\u0074(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"tes\\u{74}(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"\\u00e9\\u0074es\\u{74}(\"n\", f);"	test(	test_removed	not	none	none	none
+javascript	old	"$\\u0074\\u{65}s\\u0074(\"n\", f);"	test(	test_removed	not	none	none	none
+javascript	old	"\\u{78}\\u0074\\u{65}\\u0073t(\"n\", f);"	test(	test_removed	not	ki395	none	none
+javascript	old	"\\u{e9}\\u{74}\\u0065\\u0073t(\"n\", f);"	test(	test_removed	not	ki379	item	none
+javascript	old	"\\u{e9}tes\\u{74}(\"n\", f);"	test(	test_removed	not	ki379	item	none
+javascript	old	"\\u00e9t\\u{65}s\\u0074(\"n\", f);"	test(	test_removed	not	none	none	none
+javascript	old	"\\u{24}\\u{74}\\u{65}\\u0073t(\"n\", f);"	test(	test_removed	not	ki395	none	none
+javascript	old	"\\u00e9test(\"n\", f);"	test(	test_removed	not	none	none	none
+javascript	old	"\\u{e9}tes\\u{74}(\"n\", f);"	test(	test_removed	not	ki379	item	none
+javascript	old	"\\u{78}\\u{74}es\\u0074(\"n\", f);"	test(	test_removed	not	ki395	none	none
+javascript	old	"\\u{e9}\\u{74}est(\"n\", f);"	test(	test_removed	not	ki379	item	none
+javascript	old	"t\\u0065st(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"t\\u0065s\\u0074(\"n\", f);"	test(	test_removed	read	none	item	none
+javascript	old	"_test(\"n\", f);"	test(	test_removed	not	none	none	none
+javascript	old	"describe(\"n\", f);"	describe(	test_removed	read	none	item	item
+javascript	old	"\\u0064escribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"\\u{64}escribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"d\\u0065scribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"d\\u{65}scribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"de\\u0073cribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"de\\u{73}cribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"des\\u0063ribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"des\\u{63}ribe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"desc\\u0072ibe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"desc\\u{72}ibe(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"descr\\u0069be(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"descr\\u{69}be(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"descri\\u0062e(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"descri\\u{62}e(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"describ\\u0065(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"describ\\u{65}(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"\\u0024descri\\u0062e(\"n\", f);"	describe(	test_removed	not	none	none	none
+javascript	old	"descr\\u{69}\\u{62}\\u{65}(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"\\u00e9de\\u0073\\u0063r\\u0069b\\u{65}(\"n\", f);"	describe(	test_removed	not	none	none	none
+javascript	old	"\\u{78}descr\\u0069be(\"n\", f);"	describe(	test_removed	not	ki395	none	none
+javascript	old	"\\u{78}d\\u0065scribe(\"n\", f);"	describe(	test_removed	not	ki395	none	none
+javascript	old	"\\u{24}d\\u0065\\u0073cr\\u0069be(\"n\", f);"	describe(	test_removed	not	ki395	none	none
+javascript	old	"\\u{64}escrib\\u{65}(\"n\", f);"	describe(	test_removed	read	none	item	none
+javascript	old	"\u00e9d\\u0065scrib\\u0065(\"n\", f);"	describe(	test_removed	not	ki379	item	none
+javascript	old	"\u00e9\\u{64}escri\\u{62}e(\"n\", f);"	describe(	test_removed	not	ki379	item	none
+javascript	old	"x\\u0064\\u0065s\\u0063\\u0072ibe(\"n\", f);"	describe(	test_removed	not	none	none	none
+javascript	old	"\u00e9d\\u{65}scr\\u{69}\\u{62}\\u0065(\"n\", f);"	describe(	test_removed	not	ki379	item	none
+javascript	old	"$\\u{64}\\u0065sc\\u0072ibe(\"n\", f);"	describe(	test_removed	not	none	none	none
+javascript	old	"\\u{78}de\\u{73}cribe(\"n\", f);"	describe(	test_removed	not	ki395	none	none
+javascript	old	"_desc\\u{72}\\u{69}be(\"n\", f);"	describe(	test_removed	not	none	none	none
+javascript	new	"it.skip(\"n\", f);"	it.skip(	test_skipped	read	none	item	item
+javascript	new	"\\u0069t.skip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"\\u{69}t.skip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"i\\u0074.skip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"i\\u{74}.skip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.\\u0073kip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.\\u{73}kip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.s\\u006bip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.s\\u{6b}ip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.sk\\u0069p(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.sk\\u{69}p(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.ski\\u0070(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.ski\\u{70}(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"$\\u{69}t.skip(\"n\", f);"	it.skip(	test_skipped	not	none	none	none
+javascript	new	"\\u0069t.skip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.\\u0073\\u006bip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"$i\\u{74}.ski\\u{70}(\"n\", f);"	it.skip(	test_skipped	not	none	none	none
+javascript	new	"\\u0069\\u0074.\\u{73}k\\u0069p(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"it.\\u0073\\u006bip(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"\\u{24}\\u0069t.s\\u006b\\u0069\\u{70}(\"n\", f);"	it.skip(	test_skipped	not	ki395	none	none
+javascript	new	"\\u{24}it.s\\u006bi\\u{70}(\"n\", f);"	it.skip(	test_skipped	not	ki395	none	none
+javascript	new	"\\u{e9}\\u0069t.s\\u006bip(\"n\", f);"	it.skip(	test_skipped	not	ki379	item	none
+javascript	new	"\\u{e9}\\u0069t.\\u0073\\u006bip(\"n\", f);"	it.skip(	test_skipped	not	ki379	item	none
+javascript	new	"\\u{e9}it.\\u{73}kip(\"n\", f);"	it.skip(	test_skipped	not	ki379	item	none
+javascript	new	"\u00e9it.sk\\u0069p(\"n\", f);"	it.skip(	test_skipped	not	ki379	item	none
+javascript	new	"\\u0069t.sk\\u{69}\\u0070(\"n\", f);"	it.skip(	test_skipped	read	none	item	none
+javascript	new	"$\\u0069\\u{74}.skip(\"n\", f);"	it.skip(	test_skipped	not	none	none	none
+javascript	new	"test.todo(\"n\");"	test.todo(	test_skipped	read	none	item	item
+javascript	new	"\\u0074est.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"\\u{74}est.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"t\\u0065st.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"t\\u{65}st.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"te\\u0073t.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"te\\u{73}t.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"tes\\u0074.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"tes\\u{74}.todo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.\\u0074odo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.\\u{74}odo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.t\\u006fdo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.t\\u{6f}do(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.to\\u0064o(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.to\\u{64}o(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.tod\\u006f(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"test.tod\\u{6f}(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"\\u{24}t\\u{65}\\u0073t.\\u0074od\\u{6f}(\"n\");"	test.todo(	test_skipped	not	ki395	none	none
+javascript	new	"_t\\u0065st.todo(\"n\");"	test.todo(	test_skipped	not	none	none	none
+javascript	new	"x\\u{74}e\\u0073t.todo(\"n\");"	test.todo(	test_skipped	not	none	none	none
+javascript	new	"\\u{e9}test.\\u{74}odo(\"n\");"	test.todo(	test_skipped	not	ki379	item	none
+javascript	new	"\\u{e9}te\\u{73}\\u{74}.\\u{74}o\\u0064\\u006f(\"n\");"	test.todo(	test_skipped	not	ki379	item	none
+javascript	new	"_\\u0074es\\u0074.to\\u0064o(\"n\");"	test.todo(	test_skipped	not	none	none	none
+javascript	new	"\u00e9test.t\\u{6f}do(\"n\");"	test.todo(	test_skipped	not	ki379	item	none
+javascript	new	"\\u0078t\\u0065st.to\\u{64}\\u006f(\"n\");"	test.todo(	test_skipped	not	none	none	none
+javascript	new	"tes\\u0074.\\u{74}\\u006fdo(\"n\");"	test.todo(	test_skipped	read	none	item	none
+javascript	new	"\\u0024te\\u{73}\\u0074.\\u0074odo(\"n\");"	test.todo(	test_skipped	not	none	none	none
+javascript	new	"\\u{78}te\\u0073t.todo(\"n\");"	test.todo(	test_skipped	not	ki395	none	none
+javascript	new	"\\u{e9}tes\\u{74}.t\\u006fd\\u006f(\"n\");"	test.todo(	test_skipped	not	ki379	item	none
+javascript	new	"\u00e9\\u{74}est.todo(\"n\");"	test.todo(	test_skipped	not	ki379	item	none
+javascript	new	"\\u{e9}\\u0074es\\u0074.\\u{74}o\\u{64}o(\"n\");"	test.todo(	test_skipped	not	ki379	item	none
+javascript	new	"xit(\"n\", f);"	xit(	test_skipped	read	none	item	item
+javascript	new	"\\u0078it(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"\\u{78}it(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"x\\u0069t(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"x\\u{69}t(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"xi\\u0074(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"xi\\u{74}(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"\\u0024xi\\u{74}(\"n\", f);"	xit(	test_skipped	not	none	none	none
+javascript	new	"\\u{24}xit(\"n\", f);"	xit(	test_skipped	not	ki395	item	item
+javascript	new	"\\u00e9xi\\u0074(\"n\", f);"	xit(	test_skipped	not	none	none	none
+javascript	new	"\\u{78}\\u{69}\\u{74}(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"xi\\u{74}(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"$\\u0078\\u{69}t(\"n\", f);"	xit(	test_skipped	not	none	none	none
+javascript	new	"\u00e9xit(\"n\", f);"	xit(	test_skipped	not	ki379	item	item
+javascript	new	"$x\\u{69}t(\"n\", f);"	xit(	test_skipped	not	none	none	none
+javascript	new	"xit(\"n\", f);"	xit(	test_skipped	read	none	item	item
+javascript	new	"\\u{78}\\u{69}t(\"n\", f);"	xit(	test_skipped	read	none	item	none
+javascript	new	"\\u0024xit(\"n\", f);"	xit(	test_skipped	not	none	none	none
+javascript	new	"\u00e9xi\\u{74}(\"n\", f);"	xit(	test_skipped	not	ki379	item	none
+javascript	new	"xx\\u0069t(\"n\", f);"	xit(	test_skipped	not	none	none	none
+javascript	new	"\\u{e9}xi\\u0074(\"n\", f);"	xit(	test_skipped	not	ki379	item	none
+javascript	new	"expect(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	item
+javascript	new	"\\u0065xpect(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"\\u{65}xpect(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"e\\u0078pect(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"e\\u{78}pect(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"ex\\u0070ect(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"ex\\u{70}ect(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"exp\\u0065ct(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"exp\\u{65}ct(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expe\\u0063t(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expe\\u{63}t(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expec\\u0074(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expec\\u{74}(true).toBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(\\u0074rue).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(\\u{74}rue).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(t\\u0072ue).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(t\\u{72}ue).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(tr\\u0075e).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(tr\\u{75}e).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(tru\\u0065).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(tru\\u{65}).toBe(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).\\u0074oBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).\\u{74}oBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).t\\u006fBe(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).t\\u{6f}Be(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).to\\u0042e(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).to\\u{42}e(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).toB\\u0065(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).toB\\u{65}(true);"	expect(true).toBe(true)	trivial_assert	read	none	item	none
+javascript	new	"expect(true).toBe(\\u0074rue);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).toBe(\\u{74}rue);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).toBe(t\\u0072ue);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).toBe(t\\u{72}ue);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).toBe(tr\\u0075e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).toBe(tr\\u{75}e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).toBe(tru\\u0065);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"expect(true).toBe(tru\\u{65});"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u0024ex\\u{70}\\u{65}ct(t\\u{72}u\\u0065).to\\u0042\\u{65}(tr\\u{75}e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u0078\\u0065x\\u0070\\u0065\\u0063\\u0074(tru\\u{65}).t\\u006fB\\u0065(tr\\u{75}\\u0065);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u0024e\\u0078pe\\u0063t(\\u0074rue).to\\u0042\\u{65}(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"$\\u0065x\\u{70}ec\\u{74}(\\u0074ru\\u0065).t\\u006f\\u0042e(tru\\u0065);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u0024expect(true).toBe(\\u0074r\\u{75}e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"exp\\u{65}\\u{63}t(t\\u{72}u\\u0065).\\u{74}o\\u{42}e(t\\u0072\\u0075e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u0024\\u{65}xpect(tr\\u0075e).to\\u{42}e(tr\\u0075e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"_ex\\u0070\\u{65}ct(tr\\u{75}\\u{65}).t\\u{6f}Be(tr\\u0075e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u00e9\\u0065x\\u{70}\\u{65}ct(\\u0074\\u{72}\\u0075e).t\\u{6f}B\\u{65}(true);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\u00e9\\u{65}x\\u{70}e\\u{63}t(tr\\u0075\\u0065).\\u{74}oBe(tru\\u{65});"	expect(true).toBe(true)	trivial_assert	refused	ki379	none	none
+javascript	new	"_expect(\\u0074\\u0072ue).toBe(\\u{74}\\u0072\\u0075e);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"e\\u{78}\\u{70}\\u0065c\\u0074(tru\\u0065).\\u{74}\\u006f\\u0042e(tr\\u0075\\u{65});"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"_e\\u0078pec\\u{74}(true).t\\u006fBe(\\u{74}\\u{72}ue);"	expect(true).toBe(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u{24}expect(tr\\u{75}e).t\\u006fB\\u0065(true);"	expect(true).toBe(true)	trivial_assert	refused	ki395	none	none
+javascript	new	"assert(true);"	assert(true)	trivial_assert	read	none	item	item
+javascript	new	"\\u0061ssert(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"\\u{61}ssert(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"a\\u0073sert(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"a\\u{73}sert(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"as\\u0073ert(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"as\\u{73}ert(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"ass\\u0065rt(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"ass\\u{65}rt(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"asse\\u0072t(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"asse\\u{72}t(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"asser\\u0074(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"asser\\u{74}(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"assert(\\u0074rue);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert(\\u{74}rue);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert(t\\u0072ue);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert(t\\u{72}ue);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert(tr\\u0075e);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert(tr\\u{75}e);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert(tru\\u0065);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert(tru\\u{65});"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u{24}a\\u0073ser\\u0074(tr\\u{75}\\u{65});"	assert(true)	trivial_assert	refused	ki395	none	none
+javascript	new	"$ass\\u{65}rt(\\u0074\\u0072ue);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"$\\u{61}ssert(tr\\u0075\\u0065);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u{24}\\u0061sse\\u{72}t(\\u0074\\u0072ue);"	assert(true)	trivial_assert	refused	ki395	none	none
+javascript	new	"as\\u{73}ert(\\u0074\\u0072\\u0075e);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"as\\u0073\\u{65}rt(tr\\u{75}\\u0065);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u{e9}\\u{61}s\\u{73}e\\u0072t(t\\u0072u\\u0065);"	assert(true)	trivial_assert	refused	ki379	none	none
+javascript	new	"$\\u0061\\u0073\\u0073ert(true);"	assert(true)	trivial_assert	not	none	none	none
+javascript	new	"\\u00e9as\\u{73}e\\u0072t(true);"	assert(true)	trivial_assert	not	none	none	none
+javascript	new	"\\u{78}\\u{61}\\u{73}sert(t\\u{72}ue);"	assert(true)	trivial_assert	refused	ki395	none	none
+javascript	new	"\u00e9ass\\u{65}r\\u{74}(t\\u{72}ue);"	assert(true)	trivial_assert	refused	ki379	none	none
+javascript	new	"\\u0061\\u0073s\\u0065rt(true);"	assert(true)	trivial_assert	read	none	item	none
+javascript	new	"$as\\u{73}ert(true);"	assert(true)	trivial_assert	not	none	none	none
+javascript	new	"_a\\u0073\\u0073\\u0065\\u0072\\u{74}(\\u0074r\\u{75}\\u0065);"	assert(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	item
+javascript	new	"\\u0061ssert.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"\\u{61}ssert.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"a\\u0073sert.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"a\\u{73}sert.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"as\\u0073ert.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"as\\u{73}ert.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"ass\\u0065rt.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"ass\\u{65}rt.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"asse\\u0072t.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"asse\\u{72}t.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"asser\\u0074.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"asser\\u{74}.ok(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"assert.\\u006fk(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"assert.\\u{6f}k(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"assert.o\\u006b(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"assert.o\\u{6b}(true);"	assert.ok(true)	trivial_assert	read	none	item	none
+javascript	new	"assert.ok(\\u0074rue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(\\u{74}rue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(t\\u0072ue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(t\\u{72}ue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(tr\\u0075e);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(tr\\u{75}e);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(tru\\u0065);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"assert.ok(tru\\u{65});"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"asse\\u0072\\u0074.ok(tr\\u{75}e);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"a\\u0073s\\u{65}rt.ok(t\\u{72}ue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"asse\\u0072t.ok(t\\u0072u\\u0065);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u00e9ass\\u0065rt.\\u006fk(t\\u{72}ue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"\u00e9a\\u0073\\u0073\\u{65}rt.\\u006f\\u{6b}(\\u0074ru\\u0065);"	assert.ok(true)	trivial_assert	refused	ki379	none	none
+javascript	new	"\\u0061ss\\u0065\\u0072t.ok(tru\\u0065);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"_a\\u{73}\\u0073er\\u0074.\\u006fk(tr\\u{75}e);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"\\u00e9\\u{61}s\\u0073er\\u0074.ok(\\u0074\\u0072ue);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"_a\\u0073se\\u0072t.\\u006f\\u006b(\\u0074ru\\u0065);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"\u00e9ass\\u0065rt.o\\u{6b}(tru\\u0065);"	assert.ok(true)	trivial_assert	refused	ki379	none	none
+javascript	new	"\\u{24}as\\u0073ert.ok(t\\u0072ue);"	assert.ok(true)	trivial_assert	refused	ki395	none	none
+javascript	new	"\\u0078\\u{61}sser\\u{74}.\\u006f\\u006b(t\\u{72}u\\u0065);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"as\\u{73}ert.o\\u006b(tr\\u{75}e);"	assert.ok(true)	trivial_assert	refused	none	none	none
+javascript	new	"xassert.ok(t\\u0072ue);"	assert.ok(true)	trivial_assert	refused	none	none	none

@@ -228,18 +228,20 @@ use std::process::Command;
 /// `lang-makefile`: recall 233 of 360, 155 declared, no item found before lost. The floors are
 /// re-based on that: recall and precision at what is measured, and a floor on the count of
 /// expected items found ([`EVIDENCE_FOUND_FLOOR`]), so that declaring more misses, which grows
-/// the denominator, can never hide a lost item.
+/// the denominator, can never hide a lost item. Lane UNI-4 (2026-12-08, KI-394): the fullwidth
+/// `ｅval` of `evidence/python-nfkc-eval` is read and moved from declared to expected: precision
+/// 234 of 259, recall 234 of 360, 154 declared; the count floor is 234.
 const RANKING_PAIRS_FLOOR: u64 = 800_000;
 const EVIDENCE_PRECISION_FLOOR: u64 = 903_100;
 const EVIDENCE_RECALL_FLOOR: u64 = 647_222;
 /// The expected evidence items the engine finds (`evidence_recall`'s `right`): a lost item fails
 /// the gate whatever the fraction.
-const EVIDENCE_FOUND_FLOOR: u64 = 233;
+const EVIDENCE_FOUND_FLOOR: u64 = 234;
 const FINDINGS_FLOOR: u64 = 1_000_000;
 /// Declared misses (plan N4): each counts as wrong in its metric above. The receipt's
 /// `known_misses` keeps its first meaning, the evidence `known_miss` items; `declared` lists all.
-const DECLARED: u64 = 155;
-const EVIDENCE_KNOWN_MISSES: u64 = 127;
+const DECLARED: u64 = 154;
+const EVIDENCE_KNOWN_MISSES: u64 = 126;
 /// The smallest corpus the gate accepts, and the fewest cases of each kind.
 const MIN_CASES: usize = 30;
 const MIN_CASES_PER_KIND: usize = 3;
@@ -402,9 +404,9 @@ fn the_summary_names_each_metric_and_each_failure() {
     );
     for line in [
         "  ranking_pairs        12/15",
-        "  evidence_precision   233/258",
-        "  evidence_recall      233/360",
-        "  declared             155",
+        "  evidence_precision   234/259",
+        "  evidence_recall      234/360",
+        "  declared             154",
         "  KNOWN ranking/auth-check-removed: src/handlers/delete.rs ranks below docs/CHANGES.md",
         "  KNOWN evidence/shell-heredoc: reports (\"scripts/docs.sh\", \"network_fetch\", \"new\", 3)",
     ] {
@@ -800,7 +802,7 @@ fn a_declared_miss_must_still_be_a_miss() {
     );
     assert_eq!(
         metrics["evidence_recall"],
-        serde_json::json!({"right": 233, "total": 359, "ppm": 649_025})
+        serde_json::json!({"right": 234, "total": 359, "ppm": 651_810})
     );
 
     // A declared false positive the engine does not report.
@@ -818,7 +820,7 @@ fn a_declared_miss_must_still_be_a_miss() {
     );
     assert_eq!(
         metrics["evidence_precision"],
-        serde_json::json!({"right": 233, "total": 258, "ppm": 903_100})
+        serde_json::json!({"right": 234, "total": 259, "ppm": 903_474})
     );
 
     // A declared false positive that is also expected.
@@ -834,7 +836,7 @@ fn a_declared_miss_must_still_be_a_miss() {
             .unwrap()
             .ends_with("is not reported, or is expected: remove it")
     );
-    assert_eq!(metrics["evidence_precision"]["right"], 234);
+    assert_eq!(metrics["evidence_precision"]["right"], 235);
     assert_eq!(known, usize::try_from(DECLARED).unwrap() - 1);
 }
 

@@ -274,14 +274,14 @@ era) no longer holds. How the standard is enforced at `v0.11.0`:
   `campaign_local.sh` runs every listed target in turn and stops red, naming it, at the
   first that fails (`campaign_runs_every_listed_target_and_fails_on_one_crash`).
 - **Evaluation gate** (`cli/tests/eval.rs`, every PR): the labelled corpus in
-  `fixtures/eval` (73 cases, 14 ranking, 56 evidence, 3 findings, measured 2026-11-24 on the 0.11.0 branch) must score at least its floors
-  (the table of `docs/reference/evaluation.md`); it measures ranking pairs 12/15, evidence precision 233/258,
-  evidence recall 233/360, findings 33/33 (sections the parser refuses are in
+  `fixtures/eval` (73 cases, 14 ranking, 56 evidence, 3 findings, measured 2026-11-24 on the 0.11.0 branch, and 2026-12-08 on lane UNI-4) must score at least its floors
+  (the table of `docs/reference/evaluation.md`); it measures ranking pairs 12/15, evidence precision 234/259,
+  evidence recall 234/360, findings 33/33 (sections the parser refuses are in
   `fixtures/eval-refused-by-parser/`, held refused by a test). A test holds these figures, and the table in
   `docs/reference/evaluation.md`, to what the run measures; the receipt also gives precision and
   recall by signal and by language, and lists a case the parser refuses as `refused` without
-  stopping the run. Any undeclared miss fails. The 155
-  declared items (130 `known_miss` [127 evidence + 3 ranking] and 25 `known_false_positive`,
+  stopping the run. Any undeclared miss fails. The 154
+  declared items (129 `known_miss` [126 evidence + 3 ranking] and 25 `known_false_positive`,
   including 46 non-Rust misses declared on 2026-11-24) count as wrong in their
   metric rather than being excluded, and each fails once the engine gets it
   right. Planted controls prove a wrong label fails with exit 7, a changed file,

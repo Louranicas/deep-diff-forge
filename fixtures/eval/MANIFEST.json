@@ -311,8 +311,14 @@
       "id": "evidence/python-nfkc-eval",
       "kind": "evidence",
       "patch": "evidence/python-nfkc-eval.patch",
-      "origin": "synthetic: PEP 3131 identifiers are NFKC-normalised, so a fullwidth ｅval is eval; a documented limit of the lexical scanner",
+      "origin": "synthetic: PEP 3131 identifiers are NFKC-normalised, so a fullwidth ｅval is eval; a documented limit of the lexical scanner until lane UNI-4 (KI-394) read such a spelling",
       "expect": [
+        {
+          "path": "calc.py",
+          "signal": "dynamic_eval",
+          "side": "new",
+          "line": 2
+        },
         {
           "path": "calc.py",
           "signal": "dynamic_eval",
@@ -320,14 +326,7 @@
           "line": 3
         }
       ],
-      "known_miss": [
-        {
-          "path": "calc.py",
-          "signal": "dynamic_eval",
-          "side": "new",
-          "line": 2
-        }
-      ],
+      "known_miss": [],
       "sha256": "aa069152d50d6d08929b7b660326a975152032f9ad70bf02fadff78b2dfc5a90"
     },
     {

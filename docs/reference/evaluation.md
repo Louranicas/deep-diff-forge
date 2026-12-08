@@ -154,6 +154,9 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   labels that a reviewer would expect and no reader reads are declared as misses, in those three
   cases and in `evidence/lang-shell`, `evidence/lang-yaml`, `evidence/lang-dockerfile` and
   `evidence/lang-makefile`) precision is 233 / 258 and recall 233 / 360, with 155 declared misses.
+  On the same 73 cases with lane UNI-4's second reading (2026-12-08, register KI-394: the fullwidth
+  `ｅval` of `evidence/python-nfkc-eval` is read and moved from declared to expected) precision is
+  234 / 259 and recall 234 / 360, with 154 declared misses.
   The sibling battery `assert-cfg-let` (seed 1, 46 shapes) of the comparison corpus, read by the
   0.11.0 branch after F2a: `trivial_assert` is raised on 19 of its 21 shapes that cannot fail
   (not on a macro bound by `use … as`, nor on `matches!(Some(n), Some(_))`), `test_skipped` on 4
@@ -163,8 +166,8 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   | Metric | Right / total | Floor |
   | --- | ---: | ---: |
   | ranking pairs | 12 / 15 | 80.0% |
-  | evidence precision | 233 / 258 | 90.3% |
-  | evidence recall | 233 / 360 | 64.7% |
+  | evidence precision | 234 / 259 | 90.3% |
+  | evidence recall | 234 / 360 | 64.7% |
   | findings verdicts | 33 / 33 | 100% |
 
   The receipt (`--json`) also splits evidence precision and recall by signal (`by_signal`) and by
@@ -237,8 +240,8 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   alone, per language Go 9 / 13 to 9 / 23, JavaScript 21 / 31 to 21 / 41, Python 21 / 38 to
   21 / 50, shell 6 / 7 to 6 / 14, YAML 6 / 6 to 6 / 10, none 17 / 21 to 17 / 24; precision is
   unchanged. The floors were re-based on what is measured (recall 64.7%, precision 90.3%, up from
-  88.2%), and the gate also holds the count of expected items found at 233 or more, so that a
-  larger denominator cannot hide a lost item.
+  88.2%), and the gate also holds the count of expected items found at 233 or more (234 since lane
+  UNI-4), so that a larger denominator cannot hide a lost item.
 
   A case whose patch the parser refuses is listed in the receipt's `refused` with the parser's
   reason and fails the run (exit 7); its items are not scored, and every other case is still
@@ -250,11 +253,11 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   `crates/deep-diff-forge-cli/tests/eval.rs` holds these floors (the measured values) and fails
   on any undeclared miss. The corpus (73 cases: 14 ranking, 56 evidence, 3 findings) is written
   by the rules' author and is small: it is a regression gate and an honest list of known limits,
-  not a measure of review quality on real-world code. Across the 73 cases there are 155 declared
-  items in total: 130 `known_miss` (3 ranking pairs—a removed authorization check, a GitHub
-  Actions script injection and a lockfile registry swap—and 127 evidence items, including the
+  not a measure of review quality on real-world code. Across the 73 cases there are 154 declared
+  items in total: 129 `known_miss` (3 ranking pairs—a removed authorization check, a GitHub
+  Actions script injection and a lockfile registry swap—and 126 evidence items, including the
   46 non-Rust integrity forms declared on 2026-11-24 alongside earlier limits such as aliased
-  imports, `window.fetch`, a fullwidth `ｅval`, a triple-quoted f-string, bash `/dev/tcp`, an
+  imports, `window.fetch`, a triple-quoted f-string, bash `/dev/tcp`, an
   assembled call and a JavaScript message-string placeholder) and 25 evidence
   `known_false_positive` items (starting from a heredoc read as code and including the declared
   Rust/multi-language false items noted above).

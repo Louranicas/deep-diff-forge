@@ -19,6 +19,7 @@ mod risk;
 mod rust_tokens;
 #[cfg(test)]
 mod scan_cost;
+mod spelled;
 #[cfg(test)]
 mod unplaced;
 mod vocabulary;

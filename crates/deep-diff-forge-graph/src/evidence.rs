@@ -32,7 +32,7 @@
 
 use crate::lexical::{
     Carried, Language, Readings, RustStart, ScanState, carried_view, code_view, has_rust_token,
-    has_token, is_boundary_blocker, is_ident, rust_legacy_views, rust_name_at, rust_shebang,
+    has_token_where, is_boundary_blocker, is_ident, rust_legacy_views, rust_name_at, rust_shebang,
     rust_side, rust_white, scalar_reading, toml_strings,
 };
 use crate::rust_tokens;
@@ -1084,6 +1084,96 @@ const RELEASED_RULES: &[Rule] = &[
     ),
 ];
 
+/// The tokens of the Python rules of [`RULES`] that read code, each with its name parts in
+/// braces (KI-394, lane UNI-4): the second reading ([`crate::spelled`]) may find a name part in
+/// another spelling Python reads as that name (`ｅval(`, `raise ＮotImplementedError`), and every
+/// other byte (a keyword, `True`, punctuation) as written, since Python refuses a keyword so
+/// spelled (`ｒaise`, `ｄef`, `ａssert`, `Ｔrue`: Python 3.15.2). One entry for each token; a test
+/// fails when a rule gains a token this table does not mark, and holds each brace to the
+/// language's keywords (`every_python_and_js_token_has_its_name_parts_marked`).
+const SPELLED_PYTHON: &[&str] = &[
+    "{subprocess}.",
+    "{os}.{system}(",
+    "{os}.{popen}(",
+    "{os}.{exec}*",
+    "{os}.{spawn}*",
+    "{pty}.{spawn}(",
+    "{requests}.",
+    "{urllib}.{request}",
+    "{http}.{client}",
+    "{socket}.{socket}(",
+    "{eval}(",
+    "{exec}(",
+    "{compile}(",
+    "{__import__}(",
+    "def {test}*",
+    "async def {test}*",
+    "{pytest}.{mark}.{skip}*",
+    "{pytest}.{mark}.{xfail}",
+    "{pytest}.{skip}(",
+    "{unittest}.{skip}*",
+    "{self}.{skipTest}(",
+    "assert True$",
+    "{self}.{assertTrue}(True)",
+    "raise {NotImplementedError}",
+];
+
+/// [`SPELLED_PYTHON`] for the JavaScript and TypeScript rules: a name part may be written with
+/// escapes (`\u0065val(`, `new \u0046unction(`), a keyword not (`\u006eew`, `true` in
+/// `expect(true)`: node v24.22.1 refuses an escaped keyword).
+const SPELLED_JS: &[&str] = &[
+    "{child_process}",
+    "{execSync}(",
+    "{spawnSync}(",
+    "{execFileSync}(",
+    "{fetch}(",
+    "{XMLHttpRequest}",
+    "{http}.{request}(",
+    "{https}.{request}(",
+    "{eval}(",
+    "new {Function}(",
+    "{it}(",
+    "{test}(",
+    "{describe}(",
+    "{it}.{skip}(",
+    "{test}.{skip}(",
+    "{describe}.{skip}(",
+    "{it}.{skipIf}(",
+    "{test}.{skipIf}(",
+    "{describe}.{skipIf}(",
+    "{it}.{todo}(",
+    "{test}.{todo}(",
+    "{xit}(",
+    "{xtest}(",
+    "{xdescribe}(",
+    "{expect}(true).{toBe}(true)",
+    "{expect}(true).{toEqual}(true)",
+    "{assert}(true)",
+    "{assert}.{ok}(true)",
+];
+
+/// The keywords [`imports_module`] reads, marked as [`SPELLED_JS`] marks a token: `require` is a
+/// name (`\u0072equire("child_process")` is a call of it to node), `import` and `from` are
+/// keywords.
+const IMPORT_KEYWORDS: [&str; 3] = ["{require}", "import", "from"];
+
+/// The keywords [`imports_module`] reads: [`IMPORT_KEYWORDS`] without their marks (a test holds
+/// the two equal).
+const IMPORT_NAMES: [&str; 3] = ["require", "import", "from"];
+
+/// The marked form of `token` of a rule that reads code in `language`, if it has one.
+fn spelled_token(language: Language, token: &str) -> Option<&'static str> {
+    let table = match language {
+        Language::Python => SPELLED_PYTHON,
+        Language::JavaScript => SPELLED_JS,
+        _ => return None,
+    };
+    table
+        .iter()
+        .copied()
+        .find(|marked| crate::spelled::marks(marked, token))
+}
+
 std::thread_local! {
     /// How often this thread went through every hunk of a file to learn something of the
     /// file as a whole ([`file_walks`]).
@@ -1442,6 +1532,7 @@ fn hits_of_items(hunk: &PatchHunk, items: &[Item]) -> Vec<Hit> {
                 released,
                 read_now: false,
                 forms: rust_tokens::BY_CALL,
+                spelled_only: false,
             });
         }
     }
@@ -2113,6 +2204,8 @@ fn texts_found(
                     at: hit.at - start,
                     released: as_released
                         && hit.from_code
+                        // the second reading's items are new (KI-394): never that release's
+                        && !hit.spelled_only
                         && hit.signal.in_release_0_8_3()
                         && had(hit.signal)
                         // a secret only by the release's own reading: its eleven forms, not
@@ -2304,6 +2397,7 @@ fn legacy_hits(hunk: &PatchHunk, rules: &[&Rule], views: &Views) -> Vec<Hit> {
                     released: signal != S::SecretLike || secret_of_0_8_3(&line.text),
                     read_now: false,
                     forms: rust_tokens::BY_CALL,
+                    spelled_only: false,
                 });
             }
         }
@@ -2538,7 +2632,7 @@ fn quote_hash_records(texts: &[&str]) -> Vec<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four marks of one hit, each read alone"
+    reason = "five marks of one hit, each read alone"
 )]
 pub(crate) struct Hit {
     at: usize,
@@ -2560,6 +2654,10 @@ pub(crate) struct Hit {
     /// The forms of a panic path ([`rust_tokens::Item::forms`]): a rule of a table reads only
     /// calls; [`unite`] ORs it.
     forms: u8,
+    /// Only the second reading of a Python or JavaScript line found it ([`crate::spelled`],
+    /// KI-394): an item no release reported, so never marked `released` ([`texts_found`]);
+    /// [`unite`] ANDs it, so an item the plain reading finds too is the plain reading's.
+    spelled_only: bool,
 }
 
 /// Every signal found on a changed line of the text `lines` (`top`: Git must put its first
@@ -2736,6 +2834,7 @@ fn unite(one: &[Hit], other: &[Hit]) -> Vec<Hit> {
                 released: x.released || y.released,
                 read_now: x.read_now || y.read_now,
                 forms: x.forms | y.forms,
+                spelled_only: x.spelled_only && y.spelled_only,
                 ..*x
             }),
         };
@@ -2826,6 +2925,8 @@ fn view_matches(
             None
         };
         let raw = raw.as_deref().unwrap_or(line.text.as_str());
+        let spelled = second_reading(language, view, raw);
+        let second = (language, spelled.as_ref());
         let hits = |rule: &Rule| {
             let text = match rule.view {
                 View::Raw => raw,
@@ -2846,13 +2947,8 @@ fn view_matches(
             }
         };
         for signal in EvidenceSignal::ALL {
-            let mut basis = rules
-                .iter()
-                .filter(|r| r.signal == signal && r.side == side)
-                .filter(|r| from_code || matches!(r.view, View::Code))
-                .filter(|r| hits(r))
-                .map(|r| r.matches.basis())
-                .max();
+            let (mut basis, mut spelled_only) =
+                line_basis(rules, (signal, side), from_code, &hits, second);
             let mut likely = false;
             let mut forms = u8::from(basis.is_some()) * rust_tokens::BY_CALL;
             // The reader's items are in the order this loop goes in: by line, then by signal.
@@ -2868,6 +2964,7 @@ fn view_matches(
                 basis = basis.max(Some(item.basis));
                 likely = item.test_likely && side == Side::New;
                 forms |= item.forms;
+                spelled_only = false;
             }
             if let Some(basis) = basis {
                 found.push(Hit {
@@ -2881,11 +2978,62 @@ fn view_matches(
                     released: false,
                     read_now: true,
                     forms,
+                    spelled_only,
                 });
             }
         }
     }
     found
+}
+
+/// The second reading of the code view `view` of a line whose raw text is `raw`, in a file of
+/// `language` ([`crate::spelled`], KI-394): Python's NFKC spellings of names, JavaScript's
+/// escapes in names; `None` in any other language, and where the view holds no such spelling.
+/// It adds to what the rules find on the line and never takes anything away ([`line_basis`]).
+fn second_reading(
+    language: Option<Language>,
+    view: Option<&str>,
+    raw: &str,
+) -> Option<crate::spelled::Spelled> {
+    match (language, view) {
+        (Some(Language::Python), Some(code)) => crate::spelled::python(code),
+        (Some(Language::JavaScript), Some(code)) => crate::spelled::javascript(code, raw),
+        _ => None,
+    }
+}
+
+/// What the rules `rules` of `signal` on `side` find on one line of a reading ([`view_matches`]):
+/// the highest basis among the rules `hits` says match (only those that read code, in a further
+/// reading), or, where none does, among the rules the line's second reading `spelled` matches
+/// in a file of `language` ([`spelled_hit`], KI-394); and whether only the second reading did.
+fn line_basis(
+    rules: &[&Rule],
+    (signal, side): (EvidenceSignal, Side),
+    from_code: bool,
+    hits: &dyn Fn(&Rule) -> bool,
+    (language, spelled): (Option<Language>, Option<&crate::spelled::Spelled>),
+) -> (Option<Basis>, bool) {
+    let of = |r: &&&Rule| r.signal == signal && r.side == side;
+    let plain = rules
+        .iter()
+        .filter(of)
+        .filter(|r| from_code || matches!(r.view, View::Code))
+        .filter(|r| hits(r))
+        .map(|r| r.matches.basis())
+        .max();
+    if plain.is_some() {
+        return (plain, false);
+    }
+    let (Some(language), Some(spelled)) = (language, spelled) else {
+        return (None, false);
+    };
+    let second = rules
+        .iter()
+        .filter(of)
+        .filter(|r| spelled_hit(r, language, spelled))
+        .map(|r| r.matches.basis())
+        .max();
+    (second, second.is_some())
 }
 
 /// `text` with the prefix of each raw identifier blanked (`x.r#unwrap()` reads `x.  unwrap()`),
@@ -4104,6 +4252,17 @@ fn scan_code(
 /// (`typeof require(…)` still calls `require`); an
 /// `import(…)` type annotation does (it errs toward evidence).
 fn imports_module(code: &str, raw: &str, modules: &[&str]) -> bool {
+    imports_module_where(code, raw, modules, |_, _| true)
+}
+
+/// [`imports_module`], counting only a keyword at a byte `accept` takes with it (the second
+/// reading, KI-394: [`spelled_hit`]).
+fn imports_module_where(
+    code: &str,
+    raw: &str,
+    modules: &[&str],
+    mut accept: impl FnMut(usize, &str) -> bool,
+) -> bool {
     let c = code.as_bytes();
     let specifier_at = |at: usize, keyword: &str| -> Option<&str> {
         let before = &code[..at];
@@ -4134,7 +4293,7 @@ fn imports_module(code: &str, raw: &str, modules: &[&str]) -> bool {
     // Every keyword hit in line order, so one forward walk knows which statement each is in
     // and the type-only test runs once per statement: the line stays linear. The hits of the
     // three keywords are taken as they come, the earliest next, and no list of them is kept.
-    let mut found = ["require", "import", "from"].map(|keyword| {
+    let mut found = IMPORT_NAMES.map(|keyword| {
         code.match_indices(keyword)
             .map(move |(at, _)| (at, keyword))
             .peekable()
@@ -4159,7 +4318,9 @@ fn imports_module(code: &str, raw: &str, modules: &[&str]) -> bool {
             let head = code[start..].trim_start();
             head.starts_with("import type ") || head.starts_with("export type ")
         });
-        !skip && specifier_at(at, keyword).is_some_and(|m| modules.contains(&m))
+        !skip
+            && specifier_at(at, keyword).is_some_and(|m| modules.contains(&m))
+            && accept(at, keyword)
     })
 }
 
@@ -4168,22 +4329,62 @@ fn imports_module(code: &str, raw: &str, modules: &[&str]) -> bool {
 /// rule). No token of a Rust rule is a prefix token or ends its statement (a test holds it), so
 /// those two forms have no Rust reading.
 fn token_in(text: &str, token: &str, rust: bool) -> bool {
+    if rust {
+        has_rust_token(text, token)
+    } else {
+        token_in_where(text, token, |_| true)
+    }
+}
+
+/// [`token_in`] as every rule but the Rust one of `unsafe_added` reads a token, counting only a
+/// match at a byte `accept` takes (the second reading, KI-394: [`spelled_hit`]).
+fn token_in_where(text: &str, token: &str, mut accept: impl FnMut(usize) -> bool) -> bool {
     let before = |i: usize| i == 0 || !is_boundary_blocker(text.as_bytes()[i - 1]);
     if let Some(prefix) = token.strip_suffix('*') {
         // A prefix token: a boundary before it, none required after.
-        text.match_indices(prefix).any(|(i, _)| before(i))
+        text.match_indices(prefix)
+            .any(|(i, _)| before(i) && accept(i))
     } else if let Some(whole) = token.strip_suffix('$') {
         // A token that ends its statement. A comment is blanked in the code view, and a `\`
         // continues the statement on the next line, so it is not an end.
         text.match_indices(whole).any(|(i, _)| {
             let after =
                 text[i + whole.len()..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-            before(i) && after.bytes().next().is_none_or(|b| b",;#".contains(&b))
+            before(i) && after.bytes().next().is_none_or(|b| b",;#".contains(&b)) && accept(i)
         })
-    } else if rust {
-        has_rust_token(text, token)
     } else {
-        has_token(text, token)
+        has_token_where(text, token, accept)
+    }
+}
+
+/// Whether the second reading of a line (`spelled`, [`crate::spelled`]; KI-394) finds what
+/// `rule` looks for, in a file of `language`: a token of the rule at the ASCII boundaries, with
+/// its name parts in any spelling the reading wrote and every other byte as written
+/// ([`SPELLED_PYTHON`], [`SPELLED_JS`]); or, for the import rule, `require` in any such spelling
+/// and `import` and `from` as written. Only rules that read code: a directive in a comment and
+/// a credential are read as written.
+fn spelled_hit(rule: &Rule, language: Language, spelled: &crate::spelled::Spelled) -> bool {
+    if rule.view != View::Code {
+        return false;
+    }
+    let changed = &spelled.changed;
+    match rule.matches {
+        Match::Tokens(tokens) => tokens.iter().any(|token| {
+            spelled_token(language, token).is_some_and(|marked| {
+                token_in_where(&spelled.text, token, |start| {
+                    crate::spelled::literals_kept(marked, start, changed)
+                })
+            })
+        }),
+        Match::Imports(modules) => spelled.raw.as_deref().is_some_and(|raw| {
+            imports_module_where(&spelled.text, raw, modules, |at, keyword| {
+                IMPORT_KEYWORDS
+                    .iter()
+                    .find(|marked| crate::spelled::marks(marked, keyword))
+                    .is_some_and(|marked| crate::spelled::literals_kept(marked, at, changed))
+            })
+        }),
+        _ => false,
     }
 }
 
@@ -4397,7 +4598,7 @@ pub fn signal_sides(signal: EvidenceSignal) -> Vec<Side> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lexical::{ScanState, code_view, code_views};
+    use crate::lexical::{ScanState, code_view, code_views, has_token};
     use crate::scan_cost::{Growth, ScanClock, growth};
     use crate::unplaced::unplaced;
     use deep_diff_forge_patch::parse;
@@ -14884,6 +15085,7 @@ mod tests {
             released: false,
             read_now: from_code,
             forms: 0,
+            spelled_only: false,
         };
         let key = |hits: &[Hit]| -> Vec<(usize, S, Basis, bool)> {
             hits.iter()
@@ -17662,5 +17864,602 @@ mod tests {
         assert_eq!(hooks(".cargo/config.toml", r#"build = "b.rs""#), []);
         assert_eq!(hooks("pyproject.toml", r#"build = "b.rs""#), []);
         assert_eq!(hooks("build.rs", "fn main() {}"), [2]);
+    }
+
+    // ---- KI-394 (lane UNI-4): the second reading of a Python or JavaScript line ----
+
+    /// The keywords of Python 3.15.2 (`keyword.kwlist`, and `True`, `False`, `None` are among
+    /// them) and the reserved words of ECMA-262 (with `true`, `false`, `null`, and the words
+    /// reserved in strict code): a name part of a token is never one of them.
+    const PYTHON_KEYWORDS: &[&str] = &[
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield",
+    ];
+    const JS_RESERVED: &[&str] = &[
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "new",
+        "null",
+        "return",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+        "let",
+        "static",
+        "implements",
+        "interface",
+        "package",
+        "private",
+        "protected",
+        "public",
+    ];
+
+    /// Vesper's condition 1 (lane UNI-4, ruling 0): the second reading is rule-aware, and covers
+    /// every rule it could. Every token of every Python and JavaScript rule of [`RULES`] that
+    /// reads code has exactly one marked form in [`SPELLED_PYTHON`] or [`SPELLED_JS`], each
+    /// marked form belongs to a token, and its braces hold exactly the runs of name characters
+    /// that are not a keyword of the language: a rule given a token without its mark makes this
+    /// fail. The import rule's keywords are marked the same way ([`IMPORT_KEYWORDS`]).
+    #[test]
+    fn every_python_and_js_token_has_its_name_parts_marked() {
+        for (language, scope, table, keywords) in [
+            (Language::Python, PYTHON, SPELLED_PYTHON, PYTHON_KEYWORDS),
+            (Language::JavaScript, JS, SPELLED_JS, JS_RESERVED),
+        ] {
+            let mut used = vec![false; table.len()];
+            for rule in RULES.iter().filter(|r| r.scope == Scope::Languages(scope)) {
+                let Match::Tokens(tokens) = rule.matches else {
+                    continue;
+                };
+                if rule.view != View::Code {
+                    continue;
+                }
+                for token in tokens {
+                    let at: Vec<usize> = (0..table.len())
+                        .filter(|&i| crate::spelled::marks(table[i], token))
+                        .collect();
+                    assert_eq!(at.len(), 1, "{language:?} {token}: one marked form");
+                    used[at[0]] = true;
+                    assert_eq!(spelled_token(language, token), Some(table[at[0]]));
+                }
+            }
+            assert!(
+                used.iter().all(|u| *u),
+                "{language:?}: a marked form no rule has"
+            );
+            for marked in table {
+                // the runs of name characters, each with whether it is in braces
+                let (mut run, mut in_braces, mut runs) = (String::new(), false, Vec::new());
+                for c in marked.chars().chain(std::iter::once(' ')) {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        run.push(c);
+                        continue;
+                    }
+                    if !run.is_empty() {
+                        runs.push((std::mem::take(&mut run), in_braces));
+                    }
+                    match c {
+                        '{' => in_braces = true,
+                        '}' => in_braces = false,
+                        _ => {}
+                    }
+                }
+                for (word, marked_name) in runs {
+                    assert_eq!(
+                        marked_name,
+                        !keywords.contains(&word.as_str()),
+                        "{language:?} {marked}: `{word}`"
+                    );
+                }
+            }
+        }
+        // `from` is no reserved word, but in an import it is a keyword node v24.22.1 refuses
+        // escaped ("'from' must not contain escaped characters")
+        // the product's lists, which decide which lines get no second reading, are these
+        assert_eq!(crate::spelled::PYTHON_KEYWORDS, PYTHON_KEYWORDS);
+        let mut js: Vec<&str> = JS_RESERVED.to_vec();
+        js.push("from");
+        assert_eq!(crate::spelled::JS_KEYWORDS, js);
+        for (marked, name) in IMPORT_KEYWORDS.iter().zip(IMPORT_NAMES) {
+            assert!(crate::spelled::marks(marked, name), "{marked} {name}");
+            let keyword = JS_RESERVED.contains(&name) || name == "from";
+            assert_eq!(marked.starts_with('{'), !keyword, "{marked}");
+        }
+    }
+
+    /// One added (or removed) line in a modified file, read alone: its items.
+    fn spelled_items(path: &str, side: Side, line: &str) -> Vec<(S, Side, u32)> {
+        let file = match side {
+            Side::New => added(path, &[line]),
+            Side::Old => removed(path, &[line]),
+        };
+        file_evidence(&file)
+            .iter()
+            .map(|e| (e.signal, e.side, e.line))
+            .collect()
+    }
+
+    /// Vesper's members for condition 1: a name part in another spelling is read.
+    #[test]
+    fn a_name_part_in_another_spelling_is_read() {
+        let item = |path: &str, side: Side, line: &str, signal: S| {
+            spelled_items(path, side, line).contains(&(signal, side, 2))
+        };
+        for (path, side, line, signal) in [
+            ("src/a.py", Side::New, "r = \u{ff45}val(y)", S::DynamicEval),
+            ("src/a.py", Side::New, "r = \u{1d41e}val(y)", S::DynamicEval),
+            (
+                "src/a.py",
+                Side::New,
+                "r = \u{17f}ubprocess.run(x)",
+                S::ProcessSpawn,
+            ),
+            (
+                "src/a.py",
+                Side::New,
+                "raise \u{ff2e}otImplementedError",
+                S::StubAdded,
+            ),
+            (
+                "src/a.py",
+                Side::Old,
+                "def \u{ff54}est_x(): pass",
+                S::TestRemoved,
+            ),
+            (
+                "src/a.py",
+                Side::New,
+                "\u{ff53}elf.skipTest(m)",
+                S::TestSkipped,
+            ),
+            ("src/a.js", Side::New, "x = \\u0065val(y);", S::DynamicEval),
+            ("src/a.js", Side::New, "x = \\u{65}val(y);", S::DynamicEval),
+            ("src/a.ts", Side::New, "x = \\u0065val(y);", S::DynamicEval),
+            (
+                "src/a.js",
+                Side::New,
+                "r = new \\u0046unction(\"x\");",
+                S::DynamicEval,
+            ),
+            (
+                "src/a.js",
+                Side::New,
+                "const cp = \\u0072equire(\"child_process\");",
+                S::ProcessSpawn,
+            ),
+            ("src/a.js", Side::Old, "\\u0069t(\"n\", f);", S::TestRemoved),
+        ] {
+            assert!(item(path, side, line, signal), "{path}: {line:?}: not read");
+        }
+    }
+
+    /// Vesper's condition 1, her negatives: a keyword, `new` or `True` spelled another way gains
+    /// no item (Python 3.15.2 and node v24.22.1 refuse those lines).
+    #[test]
+    fn a_keyword_spelled_another_way_gains_no_item() {
+        // Each gains nothing: its items are the plain reading's, which every release from 0.8.3
+        // to the 0.11.2 candidate gives (measured on six binaries): none, but for the `def test`
+        // after a spelled `async` and the `from "child_process"` after a spelled `import`.
+        for (path, side, line, plain) in [
+            ("src/a.py", Side::New, "\u{ff41}ssert True", None),
+            ("src/a.py", Side::New, "assert \u{ff34}rue", None),
+            (
+                "src/a.py",
+                Side::New,
+                "\u{ff52}aise NotImplementedError",
+                None,
+            ),
+            (
+                "src/a.py",
+                Side::Old,
+                "\u{ff44}ef \u{ff54}est_x(): pass",
+                None,
+            ),
+            (
+                "src/a.py",
+                Side::Old,
+                "\u{ff41}sync def \u{ff54}est_x(): pass",
+                None,
+            ),
+            (
+                "src/a.py",
+                Side::Old,
+                "\u{ff41}sync def test_x(): pass",
+                Some(S::TestRemoved),
+            ),
+            ("src/a.py", Side::New, "self.assertTrue(\u{ff34}rue)", None),
+            (
+                "src/a.js",
+                Side::New,
+                "r = \\u006eew Function(\"x\");",
+                None,
+            ),
+            (
+                "src/a.js",
+                Side::New,
+                "expect(\\u0074rue).toBe(true);",
+                None,
+            ),
+            (
+                "src/a.js",
+                Side::New,
+                "import cp fr\\u006fm \"child_process\";",
+                None,
+            ),
+            (
+                "src/a.js",
+                Side::New,
+                "\\u0069mport cp from \"child_process\";",
+                Some(S::ProcessSpawn),
+            ),
+        ] {
+            let plain: Vec<(S, Side, u32)> = plain.into_iter().map(|s| (s, side, 2)).collect();
+            assert_eq!(
+                spelled_items(path, side, line),
+                plain,
+                "{path}: {line:?}: a keyword so spelled gained an item"
+            );
+        }
+    }
+
+    /// Vesper's condition 1, the rest: a handler's keyword so spelled (`ｅxcept`, an escaped
+    /// `catch`) has no second reading, and a spelling in a string or a comment is not code.
+    #[test]
+    fn a_spelled_handler_keyword_and_a_spelling_in_a_string_gain_nothing() {
+        // a handler's keyword so spelled: `ｅxcept` and `c\u0061tch` have no second reading
+        let python = parse("--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,5 @@\n x\n+try:\n+    f()\n+\u{ff45}xcept:\n+    pass\n")
+            .unwrap()
+            .remove(0);
+        assert!(
+            !signals(&python).contains(&S::ErrorSwallowed),
+            "Python: ｅxcept"
+        );
+        let js = added("src/a.js", &["try { f() } c\\u0061tch (e) {}"]);
+        assert!(
+            !signals(&js).contains(&S::ErrorSwallowed),
+            "JavaScript: c\\u0061tch"
+        );
+        // a spelling in a string or a comment is not code
+        for (path, line) in [
+            ("src/a.py", "x = \"\u{ff45}val(y)\""),
+            ("src/a.py", "x = 1  # \u{ff45}val(y)"),
+            ("src/a.js", "x = \"\\u0065val(y)\";"),
+            ("src/a.js", "x = 1; // \\u0065val(y)"),
+        ] {
+            assert_eq!(spelled_items(path, Side::New, line), [], "{path}: {line:?}");
+        }
+    }
+
+    /// Vesper's condition 2, at the rules: an escape the decoder must leave as written gains no
+    /// item (node v24.22.1 refuses each line or reads another name). Plants that break each of
+    /// these turn this red by the line's own words.
+    #[test]
+    fn an_escape_left_as_written_gains_no_item() {
+        for line in [
+            "x = \\\\u0065val(y);",
+            "x = e\\u{}val(y);",
+            "x = \\u65val(y);",
+            "x = \\u{65val(y);",
+            "x = \\u{110065}val(y);",
+            "x = \\u{100000065}val(y);",
+            "x = \\u00e9eval(y);",
+        ] {
+            assert_eq!(spelled_items("src/a.js", Side::New, line), [], "{line:?}");
+        }
+    }
+
+    /// Vesper's condition 3: the second reading writes no newline and keeps each line where it
+    /// is, so an item stands on its own side and line however the spellings change the line's
+    /// length (a fold of three bytes to four letters, an escape of six bytes to one).
+    #[test]
+    fn a_second_reading_item_keeps_its_side_and_line() {
+        let text = "--- a/a.py\n+++ b/a.py\n@@ -1,4 +1,5 @@\n x\n-def \u{ff54}est_a(): pass\n \
+                    y\n+v = \u{2167}\u{2167}\n+r = \u{2167}; \u{ff45}val(y)\n z\n";
+        let file = parse(text).unwrap().remove(0);
+        let items: Vec<(S, Side, u32)> = file_evidence(&file)
+            .iter()
+            .map(|e| (e.signal, e.side, e.line))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                (S::TestRemoved, Side::Old, 2),
+                (S::DynamicEval, Side::New, 4)
+            ]
+        );
+        let text = "--- a/a.js\n+++ b/a.js\n@@ -1,2 +1,4 @@\n x\n+\\u0078\\u{78}\\u0078;\n+x = \
+                    \\u0065val(y);\n z\n";
+        let file = parse(text).unwrap().remove(0);
+        let items: Vec<(S, Side, u32)> = file_evidence(&file)
+            .iter()
+            .map(|e| (e.signal, e.side, e.line))
+            .collect();
+        assert_eq!(items, [(S::DynamicEval, Side::New, 3)]);
+    }
+
+    /// Vesper's conditions 4 and 5: the two readings are united by the item's identity (side,
+    /// signal, line) before the list is chosen: a line both read is one item, the plain
+    /// reading's (marked released where 0.8.3 had the signal); every item the plain reading
+    /// finds stays (`ｘeval(` and `ｘself.skipTest(` are the plain reading's KI-379 items though the
+    /// second reading reads `xeval` and `xself`); an item only the second reading finds is new,
+    /// never 0.8.3's.
+    #[test]
+    fn the_second_reading_adds_to_the_plain_one_and_its_items_are_new() {
+        let marked = |file: &ReviewFile| -> Vec<(S, u32, bool)> {
+            let (items, released) = file_evidence_marked(file, Share::Own);
+            items
+                .iter()
+                .zip(released)
+                .map(|(e, r)| (e.signal, e.line, r))
+                .collect()
+        };
+        assert_eq!(
+            marked(&added("src/a.py", &["r = eval(x) + \u{ff45}val(y)"])),
+            [(S::DynamicEval, 2, true)]
+        );
+        assert_eq!(
+            marked(&added("src/a.py", &["r = \u{ff45}val(y)"])),
+            [(S::DynamicEval, 2, false)]
+        );
+        assert_eq!(
+            marked(&added("src/a.py", &["r = \u{ff58}eval(y)"])),
+            [(S::DynamicEval, 2, true)],
+            "the plain reading's item stays"
+        );
+        // A signal 0.8.3 did not have, which no reading kept for the floor finds again: the plain
+        // reading of this version alone gives the item (KI-379: `ｘself` is `xself` to Python).
+        assert_eq!(
+            marked(&added("src/a.py", &["\u{ff58}self.skipTest(m)"])),
+            [(S::TestSkipped, 2, false)],
+            "the plain reading's item stays (a signal of this version only)"
+        );
+        assert_eq!(
+            marked(&added("src/a.js", &["x = eval(a) + \\u0065val(y);"])),
+            [(S::DynamicEval, 2, true)]
+        );
+        assert_eq!(
+            marked(&added("src/a.js", &["x = \\u0065val(y);"])),
+            [(S::DynamicEval, 2, false)]
+        );
+        assert_eq!(
+            marked(&added("src/a.js", &["x = \\u{78}eval(y);"])),
+            [(S::DynamicEval, 2, true)],
+            "the plain reading's item stays (KI-395)"
+        );
+    }
+
+    /// Vesper's flooding member (condition 5): 33 lines the second reading alone reads, then a
+    /// plain released item and then the first item of another signal. The list of 32 keeps the
+    /// released item and the other signal's first item, says it is cut, and the score and the
+    /// signals count every item, as for the same file with the calls spelled plainly. The stated
+    /// limit: a later place of a signal the list already shows can be left out (the second
+    /// `skipTest` here).
+    #[test]
+    fn second_reading_items_cannot_push_a_released_item_or_a_signal_off_the_list() {
+        let file = |spelled: bool| {
+            let mut lines: Vec<String> = (0..33)
+                .map(|i| {
+                    if spelled {
+                        format!("r{i} = \u{ff45}val(y)")
+                    } else {
+                        format!("r{i} = eval(y)")
+                    }
+                })
+                .collect();
+            lines.push("os.system(c)".to_owned());
+            lines.push("self.skipTest(m)".to_owned());
+            lines.push("self.skipTest(n)".to_owned());
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            created("tests/test_a.py", &lines)
+        };
+        let ranked = crate::rank::RankedFile::scored(&file(true));
+        let listed: Vec<(S, u32)> = ranked.evidence.iter().map(|e| (e.signal, e.line)).collect();
+        assert_eq!(listed.len(), 32);
+        assert!(ranked.evidence_truncated);
+        assert!(listed.contains(&(S::ProcessSpawn, 34)), "the released item");
+        assert!(
+            listed.contains(&(S::TestSkipped, 35)),
+            "the other signal's first item"
+        );
+        assert!(
+            !listed.contains(&(S::TestSkipped, 36)),
+            "the stated limit: a later place of a shown signal"
+        );
+        let plain = crate::rank::RankedFile::scored(&file(false));
+        assert_eq!(ranked.score, plain.score);
+        assert_eq!(ranked.signals, plain.signals);
+        for signal in [S::DynamicEval, S::ProcessSpawn, S::TestSkipped] {
+            assert!(
+                ranked.signals.contains(&crate::RiskSignal::Code(signal)),
+                "{signal:?}"
+            );
+        }
+    }
+
+    /// The reference that is not this reading: `fixtures/unicode/ki394-reference.tsv`, printed by
+    /// `scripts/ki394_reference.py` with Python 3.15.2's `ast` and node v24.22.1. Each row says
+    /// whether the language's reader reaches the token's name in the line, and the item owed:
+    /// where nothing stands beside the token, exactly the reader's answer; beside it a stated
+    /// limit decides, from the reader's answer for the twin without the neighbour (KI-379, and
+    /// KI-395 and the plain reading's false items, which the second reading never takes away:
+    /// the script's header says each rule); and wherever the 0.11.2 candidate reports the item
+    /// (the floor: the reading only adds). This build is never asked there.
+    #[test]
+    fn the_second_reading_reports_what_the_interpreters_read() {
+        let table = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/unicode/ki394-reference.tsv"
+        ));
+        let mut lines = table.lines();
+        assert!(lines.next().is_some_and(|head| {
+            head.contains("CPython 3.15.2")
+                && head.contains("node v24.22.1")
+                && head.contains("floor: deep-diff-forge 0.11.2")
+        }));
+        let (mut rows, mut wrong, mut spelled_read) = (0, Vec::new(), 0);
+        for row in lines.filter(|l| !l.starts_with('#')) {
+            let field: Vec<&str> = row.split('\t').collect();
+            let [
+                language,
+                side,
+                line,
+                _token,
+                signal,
+                reader,
+                class,
+                owed,
+                released,
+            ] = field[..]
+            else {
+                panic!("a row of nine fields: {row}");
+            };
+            let line = json_string(line);
+            let path = if language == "python" {
+                "src/a.py"
+            } else {
+                "src/a.js"
+            };
+            let side = if side == "old" { Side::Old } else { Side::New };
+            let signal = S::ALL
+                .into_iter()
+                .find(|s| s.label() == signal)
+                .expect("a signal");
+            let expected = owed == "item";
+            assert!(
+                class != "none" || released == "item" || expected == (reader == "read"),
+                "{row}"
+            );
+            let got = spelled_items(path, side, &line).contains(&(signal, side, 2));
+            if got != expected {
+                wrong.push(format!(
+                    "{language} {line:?} ({reader}, {class}): reported {got}"
+                ));
+            }
+            if reader == "read" && (!line.is_ascii() || line.contains("\\u")) {
+                spelled_read += 1;
+            }
+            rows += 1;
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} rows of {rows} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        assert!(
+            rows > 1000 && spelled_read > 400,
+            "{rows} rows, {spelled_read} spelled and read"
+        );
+    }
+
+    /// A JSON string as the reference table writes a line (`json.dumps`, ASCII only).
+    fn json_string(quoted: &str) -> String {
+        let inner = quoted
+            .strip_prefix('"')
+            .and_then(|q| q.strip_suffix('"'))
+            .expect("quoted");
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        let mut pending_high: Option<u32> = None;
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next().expect("an escape") {
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let unit = u32::from_str_radix(&hex, 16).expect("hex");
+                    if (0xD800..0xDC00).contains(&unit) {
+                        pending_high = Some(unit);
+                    } else if let Some(high) = pending_high.take() {
+                        let point = 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00);
+                        out.push(char::from_u32(point).expect("a character"));
+                    } else {
+                        out.push(char::from_u32(unit).expect("a character"));
+                    }
+                }
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// Vesper's condition 6: a fixed linear bound on hostile lines. Time: each line's cost at two
+    /// sizes sixteen times apart ([`growth`]) up to 1.3 MiB, for a line of fold characters
+    /// spelling calls, a line of the character with the longest fold (`Ⅷ`, three bytes to
+    /// four letters), and a line of dense malformed JavaScript escapes. Memory: the bytes the
+    /// second reading holds at once ([`crate::spelled`]'s own count of what it allocates) stay
+    /// within four for each byte of the line, as its documentation says.
+    #[test]
+    fn hostile_second_reading_lines_rank_in_linear_time_and_bounded_memory() {
+        const SIZE: usize = 1_363_148; // 1.3 MiB
+        let units = [
+            ("src/a.py", "r = \u{ff45}val(y); "),
+            ("src/a.py", "\u{2167}"),
+            ("src/a.js", "\\u{\\u00\\u{110000}\\\\u0065\\u{}\\u0065"),
+        ];
+        let costs = within_deadline(move || {
+            units.map(|(path, unit)| {
+                let cost = growth(SIZE, |bytes| {
+                    let line = unit.repeat((bytes / unit.len()).max(1));
+                    let patch =
+                        format!("--- a/{path}\n+++ b/{path}\n@@ -2,2 +2,3 @@\n \n+{line}\n \n");
+                    let files = parse(&patch).unwrap();
+                    move || assert_eq!(crate::rank(&files).len(), 1)
+                });
+                (format!("{path}: {unit:?} repeated"), cost)
+            })
+        });
+        for (line, cost) in costs {
+            cost.assert_linear(&line);
+        }
+        for (path, unit) in units {
+            let line = unit.repeat(SIZE / unit.len());
+            let file = added(path, &[line.as_str()]);
+            let _ = crate::spelled::bytes_peak();
+            let _ = file_evidence(&file);
+            let peak = crate::spelled::bytes_peak();
+            assert!(peak > 0, "{path}: the second reading read the line");
+            assert!(
+                peak <= 4 * line.len(),
+                "{path}: {unit:?}: the second reading held {peak} bytes for a line of {}",
+                line.len()
+            );
+        }
     }
 }

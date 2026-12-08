@@ -51,8 +51,10 @@
 //!   a quoted word of a `run: |` shell line) starts no comment.
 //! - A construct the scanner does not know (a heredoc) is read as code. A
 //!   triple-quoted f-string's interpolations are blanked with the rest of it, a continuation
-//!   line of a multi-line string is read as code, and non-ASCII spellings of a token
-//!   (Python's NFKC `ｅval`) are not matched.
+//!   line of a multi-line string is read as code, and a token's name spelled another way that
+//!   the language reads as that name (Python's NFKC `ｅval`, JavaScript's escaped `\u0065val`)
+//!   is matched only by a second reading of the line that adds to this one (`evidence`,
+//!   KI-394); a module named in a string with escapes is not.
 //! - JSX text, a regex right after `if (…)`, a `case` inside a shell `$(…)` that a construct
 //!   above it confuses, and message text in a shell `${x:-…}` are read approximately.
 //!
@@ -1088,13 +1090,23 @@ pub const fn is_boundary_blocker(b: u8) -> bool {
 /// the token ends in an identifier byte, no identifier byte after it.
 #[must_use]
 pub fn has_token(text: &str, token: &str) -> bool {
+    has_token_where(text, token, |_| true)
+}
+
+/// [`has_token`], counting only a match at a byte `accept` takes (the second reading of a line,
+/// KI-394, asks that a token's literal parts stand as written there).
+pub(crate) fn has_token_where(
+    text: &str,
+    token: &str,
+    mut accept: impl FnMut(usize) -> bool,
+) -> bool {
     let bytes = text.as_bytes();
     let ends_in_ident = token.as_bytes().last().copied().is_some_and(is_ident);
     text.match_indices(token).any(|(start, _)| {
         let before_ok = start == 0 || !is_boundary_blocker(bytes[start - 1]);
         let after_ok =
             !ends_in_ident || bytes.get(start + token.len()).is_none_or(|b| !is_ident(*b));
-        before_ok && after_ok
+        before_ok && after_ok && accept(start)
     })
 }
 
