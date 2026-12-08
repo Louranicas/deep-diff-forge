@@ -22411,6 +22411,48 @@ fn a_session_tree_the_stop_cannot_look_into_is_said_and_never_silent() {
     }
 }
 
+/// What [`a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named`] does
+/// before its later session begins, for `shape`.
+fn before_the_later_session(root: &Path, shape: &str) {
+    match shape {
+        "history" | "history-moved" => {
+            git(root, &["merge", "--quiet", "--ff-only", "feature"]);
+            git(root, &["branch", "--quiet", "-D", "feature"]);
+        }
+        "remade" => {
+            git(root, &["branch", "--quiet", "-D", "feature"]);
+        }
+        _ => {}
+    }
+}
+
+/// What the later session of
+/// [`a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named`] does, for
+/// `shape`; `work` is the commit with the recorded verdict.
+fn in_the_later_session(root: &Path, shape: &str, work: &str) {
+    match shape {
+        "reset" => {
+            git(root, &["reset", "--quiet", "--hard", work]);
+        }
+        "merged-ff" => {
+            git(root, &["merge", "--quiet", "--ff-only", "feature"]);
+        }
+        "pushed" => {
+            git(root, &["push", "--quiet", "origin", "feature"]);
+        }
+        "remade" => {
+            silence_a_lint(root);
+            assert_eq!(commit_at_a_fixed_date(root, "work"), work, "{shape}");
+        }
+        "history-moved" => {
+            std::fs::write(root.join("c.rs"), "fn c() {}\n").unwrap();
+            git(root, &["add", "c.rs"]);
+            git(root, &["commit", "--quiet", "-m", "more"]);
+        }
+        _ => {}
+    }
+}
+
 /// Lane HOOKS-2, register KI-401: what the stop of a later session says of a commit an earlier
 /// session's stop recorded a verdict for, by what the later session did. Session s1 makes a
 /// commit on a branch `feature` at a fixed date and stops (FAIL, HOLD or PASS by the judge);
@@ -22419,8 +22461,9 @@ fn a_session_tree_the_stop_cannot_look_into_is_said_and_never_silent() {
 ///   (`feature` pushed: a remote-tracking ref made) and "remade" (the branch deleted before s2
 ///   began, the same object made again on `main`): a ref s2 made or moved leads to it now and its
 ///   value at the start did not: the stop names it, its full id and its recorded class only;
-/// - "history" (`main` fast-forwarded to it before s2 began; s2 changes no ref): nothing is said,
-///   by the state-delta boundary (the ref led to it at the start);
+/// - "history" (`main` fast-forwarded to it before s2 began; s2 changes no ref) and
+///   "history-moved" (the same, and s2 moves `main` on with a commit of its own): the commit is
+///   not named, by the state-delta boundary (`main` led to it at the start);
 /// - a PASS is never named.
 ///
 /// In every case the judge is not run again, the ledger keeps the one record s1 wrote, and
@@ -22428,7 +22471,14 @@ fn a_session_tree_the_stop_cannot_look_into_is_said_and_never_silent() {
 #[test]
 fn a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named() {
     for (outcome, code) in [("FAIL", "7"), ("HOLD", "8"), ("PASS", "0")] {
-        for shape in ["reset", "merged-ff", "pushed", "remade", "history"] {
+        for shape in [
+            "reset",
+            "merged-ff",
+            "pushed",
+            "remade",
+            "history",
+            "history-moved",
+        ] {
             let case = format!("{outcome} {shape}");
             let scratch = Scratch::new("hook-standing-verdict");
             let root = repository(&scratch);
@@ -22458,41 +22508,25 @@ fn a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named(
                 &root,
                 &["remote", "add", "origin", origin.to_str().unwrap()],
             );
-            match shape {
-                "history" => {
-                    git(&root, &["merge", "--quiet", "--ff-only", "feature"]);
-                    git(&root, &["branch", "--quiet", "-D", "feature"]);
-                }
-                "remade" => {
-                    git(&root, &["branch", "--quiet", "-D", "feature"]);
-                }
-                _ => {}
-            }
+            before_the_later_session(&root, shape);
             let records = ledger(&root).len();
             start(&root, "s2");
-            match shape {
-                "reset" => {
-                    git(&root, &["reset", "--quiet", "--hard", &work]);
-                }
-                "merged-ff" => {
-                    git(&root, &["merge", "--quiet", "--ff-only", "feature"]);
-                }
-                "pushed" => {
-                    git(&root, &["push", "--quiet", "origin", "feature"]);
-                }
-                "remade" => {
-                    silence_a_lint(&root);
-                    assert_eq!(commit_at_a_fixed_date(&root, "work"), work, "{case}");
-                }
-                _ => {}
-            }
+            in_the_later_session(&root, shape, &work);
             let before = runs(&log);
             let decision = stop_from(&root, "s2", &script);
             let line = format!(
                 "Commit {work} has a recorded {outcome} in this project's ledger, and a ref this session created or moved leads to it now: it is not judged again at a stop, and `agent verify-branch` refuses it until a person clears it."
             );
-            let speaks = outcome != "PASS" && shape != "history";
-            if speaks {
+            let speaks = outcome != "PASS" && !shape.starts_with("history");
+            if shape == "history-moved" {
+                // s2's own commit is judged (the stand-in answers it as it answers every patch);
+                // the commit with the recorded verdict is not named
+                let words = decision["reason"]
+                    .as_str()
+                    .or_else(|| decision["systemMessage"].as_str())
+                    .unwrap_or_default();
+                assert!(!words.contains(&work), "{case}: {words}");
+            } else if speaks {
                 let said = allowed(&decision);
                 assert!(said.contains(&line), "{case}: {said}");
                 // its full id and its class only: no ref's name, no rule, no judge's words
@@ -22505,7 +22539,12 @@ fn a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named(
             } else {
                 assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());
             }
-            assert_eq!(runs(&log), before, "{case}: the judge was run again");
+            let own_runs = usize::from(shape == "history-moved");
+            assert_eq!(
+                runs(&log),
+                before + own_runs,
+                "{case}: the judge was run again"
+            );
             let after = ledger(&root);
             assert!(
                 after[records..]
