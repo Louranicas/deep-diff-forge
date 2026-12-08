@@ -152,17 +152,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   by the Rust rule of `unsafe_added`, in every reading: this version's, and those of releases 0.8.3
   and 0.8.4, as a third listed exception to "nothing is lower than 0.8.3"
   (docs/reference/risk-ranking.md, docs/ALGORITHMS_AND_HEURISTICS.md). As lane UNI first built it,
-  every Rust rule that matches tokens read it; lane UNI-3 below put the other Rust rules back on
-  the ASCII boundary of 0.11.2 (KI-400). Before the token, the name must be one a character able to
+  every Rust rule that matches tokens read it; lane UNI-3 below put the other Rust rules back on the
+  ASCII boundary of 0.11.2 (KI-400). Before the token, the name must be one a character able to
   start a name began: a run of characters that go on a name but cannot start one (combining marks,
   joiners, digits past ASCII, connectors) after a character that is no part of a name, or at the
   start of the line, begins no name, and the token after it stands (`x; \u{301}unsafe { }` is
   reported: the compiler refuses the mark there, and a generator that takes it away leaves real
   unsafe code). A non-ASCII character outside `XID_Continue` remains a boundary for this name check.
-  The existing ASCII boundary rules are unchanged. The other Rust rules, whose tokens are names a
-  program can bind, keep the ASCII boundary (register KI-400: lane UNI-3 below); a token that begins
-  with punctuation (`#[allow(`) keeps the ASCII boundary; Python, JavaScript, TypeScript and Go keep
-  the ASCII boundary (register KI-379, a stated limit: lane UNI-2 below).
+  The existing ASCII boundary rules are unchanged. The other Rust rules, each of whose tokens holds
+  an identifier a program can import under a longer name, keep the ASCII boundary (register KI-400:
+  lane UNI-3 below); a token that begins with punctuation (`#[allow(`) keeps the ASCII boundary;
+  Python, JavaScript, TypeScript and Go keep the ASCII boundary (register KI-379, a stated limit:
+  lane UNI-2 below).
 - **Reports less than 0.11.2.** Where a character of `XID_Continue` past ASCII stands straight before
   `unsafe` (in a name a character able to start one began), or straight after it, that occurrence no
   longer supplies the match; another occurrence on the same line can still supply the item:
@@ -244,16 +245,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ### Changed (lane UNI-3: a Rust call through a name past ASCII is reported again, as 0.11.2 reports it)
 
-- **The Rust rules whose tokens are names a program can bind read them as 0.11.2 did** (register
-  KI-400). Lane UNI (above) joined every Rust token to a character of `XID_Continue` past ASCII
-  beside it. For `Command::new`, `process::Command`, `reqwest::`, `ureq::`, `TcpStream::connect`,
-  `UdpSocket::bind`, `Err(_) => {}` and `Err(_) => ()` that join hid real calls: a type, a module, a
-  crate or a variant can be imported under a longer name (`use std::process::Command as
-  本Command;`), and `本Command::new("sh")` is then the call itself (rustc 1.99.1 compiles each such
-  form: lane UNI-2's measurement). The published 0.11.1 and the 0.11.2 candidate report the call
-  line of each of eight such forms; the branch before this lane reported nothing on the call line of
-  any of them, and for six of the eight nothing in the file even with its `use` line (the other two
-  keep an item on the `use` or `mod` line, whose text holds `process::Command`). The join now applies
+- **The Rust patterns for `process_spawn`, `network_fetch` and `error_swallowed` use the ASCII token
+  boundaries of 0.11.2 again** (register KI-400). Lane UNI (above) joined every Rust token to a
+  character of `XID_Continue` past ASCII beside it. The patterns `Command::new`, `process::Command`,
+  `reqwest::`, `ureq::`, `TcpStream::connect`, `UdpSocket::bind`, `Err(_) => {}` and `Err(_) => ()`
+  each hold an identifier a program can import under a longer name (`use std::process::Command as
+  本Command;`), and the join hid the lines that use such a name. rustc 1.99.1 accepts each of the
+  eight fixtures (lane UNI-2's measurement). The published 0.11.1 and the 0.11.2 candidate reported
+  the line using the longer name in all eight fixtures. The integration base missed that line in all
+  eight. With the declaration included, six files lost the signal entirely. The Command import and
+  re-export still matched on their declaration line. The fixtures include calls, a type annotation
+  and a match arm. The rustc check used local stand-ins for reqwest and ureq. The join now applies
   to the keyword `unsafe` alone, in every reading; every other Rust rule reads with the ASCII
   boundary of 0.11.2, in every reading (this version's, 0.8.3's and 0.8.4's).
 - **Withdrawn from lane UNI's "Reports less than 0.11.2"** (reported again, as by 0.11.2):
@@ -261,24 +263,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `process::Commandé`; `network_fetch` for `éreqwest::`, `éureq::`, `éTcpStream::connect`,
   `éUdpSocket::bind`, `TcpStream::connecté(`, `UdpSocket::bindé(`; `error_swallowed` for
   `éErr(_) => {}`; after `r#unsafe` and such a letter, `r#unsafeéreqwest::get` and
-  `r#unsafeéCommand::new`; and 33 such lines push a later real item off the list of 32 again, as 33
-  plain calls do. **What stays:** the joins of `unsafe` (`éunsafe`, `unsafeé`, a letter and a
-  combining mark, `r#unsafeéunsafe`): KI-368 stays closed for the keyword.
+  `r#unsafeéCommand::new`. In the measured 33-line examples, the restored Command and reqwest
+  matches displace the later unsafe location from the 32-item list. With either tested Err arm, the
+  unsafe location remains listed. Both signals still contribute to the score. **What stays:** the
+  joins of `unsafe` (`éunsafe`, `unsafeé`, a letter and a combining mark, `r#unsafeéunsafe`): KI-368
+  stays closed for the keyword.
 - **Compared with 0.11.2, for `process_spawn`, `network_fetch` and `error_swallowed` in Rust:
   nothing less and nothing more, on what was measured.** On the comparison corpus (7,715 patches) no
   item is lost or gained against the 0.11.2 candidate. On 1,500 generated patches of these tokens
   beside characters past ASCII the 4,694 items of these signals the candidate lists are the ones
   this build lists; the branch before this lane listed 1,546 of them.
-- **Stated, open (KI-400, a stated limit for names).** Rust's rules for names a program can bind
-  (`Command::new`, `process::Command`, `reqwest::`, `ureq::`, `TcpStream::connect`,
-  `UdpSocket::bind`, `Err(_) => {}`, `Err(_) => ()`) retain their ASCII token-boundary checks; only
-  the keyword `unsafe` joins a Rust name past ASCII. A non-ASCII letter beside such a token does not
-  by itself rule out a match. The rest of the pattern must still match. For example, the ranker
-  reports `本Command::new("sh")` after `use std::process::Command as 本Command;`, and reports
-  `éCommand::new(x)` whether `éCommand` is such an alias or an unrelated type; it does not report
-  `本Command::new_unchecked(x)` or `本Err(e) => {}`. The spelling alone cannot tell whether the longer
-  name is an alias of the flagged item. In the measured ASCII twin, the preceding `X` in `XCommand`
-  blocks the `Command::new` match.
+- **Stated, open (KI-400, a stated limit; KI-368 for the keyword).** The Rust patterns for
+  `process_spawn`, `network_fetch` and `error_swallowed` use the ASCII token boundaries used in
+  0.11.2. For these checks, a non-ASCII letter beside a name does not by itself prevent a match. The
+  ranker reports the use of `本Command::new` after importing `Command` as `本Command`. It also reports
+  `éCommand::new(x)` when `éCommand` is an unrelated type. The spelling alone does not establish
+  what the name refers to or whether a call took place. In the tested controls, `XCommand::new(x)`,
+  `本Command::new_unchecked(x)` and `本Err(e) => {}` do not match their respective patterns. The
+  `unsafe_added` keyword check still recognizes when `unsafe` is part of a longer Rust identifier.
 - `tool.scorer_sha256` changes.
 
 ### Fixed

@@ -2177,12 +2177,11 @@ fn floor_view(rule: &Rule) -> View {
 /// reported such a token.
 ///
 /// Every other Rust rule reads its tokens as 0.11.2 did ([`has_token`]'s ASCII boundaries; lane
-/// UNI-3, KI-400). Their tokens are names a program can bind to another name: a type, a module,
-/// a crate or a variant can be imported under a longer one (`use std::process::Command as
-/// 本Command;`), and `本Command::new("sh")` is then the call itself. So a character past ASCII
-/// beside such a token does not by itself rule out a match, and a longer name the line alone
-/// shows may be an alias (a true item) or an unrelated name (a false one). Lane UNI's join
-/// applied to them hid such calls.
+/// UNI-3, KI-400). Each of their tokens holds an identifier a program can import under a longer
+/// name (a type, a module, a crate or a variant: `use std::process::Command as 本Command;`), and
+/// `本Command::new("sh")` then uses it. So a character past ASCII beside such a token does not
+/// by itself rule out a match, and a longer name the line alone shows may be an alias (a true
+/// item) or an unrelated name (a false one). Lane UNI's join applied to them hid such uses.
 fn tokens_hit(rule: &Rule, text: &str, tokens: &[&str]) -> bool {
     let unraw = (rule.signal == S::UnsafeAdded)
         .then(|| without_raw_prefixes(text))
@@ -9691,7 +9690,8 @@ mod tests {
     /// straight before it (`{L}`) or straight after it (`{R}`).
     const KEYWORD_FORMS: [&str; 2] = ["let v = a{L}unsafe;", "let v = unsafe{R}a;"];
 
-    /// The lines of the members of the Rust tokens that are names a program can bind (lane UNI's
+    /// The lines of the members of the Rust tokens that hold an identifier a program can import
+    /// under a longer name (lane UNI's
     /// eleven name forms and `Err(_) => ()`; lane UNI-3, KI-400): a token of a Rust rule with a
     /// character written straight before it (`{L}`, tokens that begin with a name character) or
     /// straight after it (`{R}`, tokens that end with one), the signal of the rule, and whether
@@ -9799,15 +9799,16 @@ mod tests {
         );
     }
 
-    /// KI-400 (lane UNI-3): a token of a Rust rule that is a name a program can bind (a type, a
-    /// module, a crate, a variant: `Command::new`, `process::Command`, `reqwest::`, `ureq::`,
-    /// `TcpStream::connect`, `UdpSocket::bind`, `Err(_) => {}`, `Err(_) => ()`) is read with the
-    /// ASCII boundary of 0.11.2, beside every character past ASCII: a letter, a mark, a joiner, a
-    /// digit, a connector, white space or a symbol. It is found by this version's reading and by
-    /// those of 0.8.3 and 0.8.4 where that release had the rule, as by every release from 0.8.3
-    /// to 0.11.2; lane UNI's join, which the keyword alone keeps, hid each of these lines. Such a
-    /// longer name may be an alias of the flagged item (the member below) or an unrelated name:
-    /// the line alone cannot tell which. In the ASCII twins (`x` or `_` for the character) the
+    /// KI-400 (lane UNI-3): a token of a Rust rule that holds an identifier a program can import
+    /// under a longer name (a type, a module, a crate, a variant: `Command::new`,
+    /// `process::Command`, `reqwest::`, `ureq::`, `TcpStream::connect`, `UdpSocket::bind`,
+    /// `Err(_) => {}`, `Err(_) => ()`) is read with the ASCII boundary of 0.11.2, beside every
+    /// character past ASCII: a letter, a mark, a joiner, a digit, a connector, white space or a
+    /// symbol. It is found by this version's reading and by those of 0.8.3 and 0.8.4 where that
+    /// release had the rule, as by every release from 0.8.3 to 0.11.2. The earlier join hid
+    /// matches where the adjacent character continued the identifier. The whitespace and symbol
+    /// controls were already reported. Such a longer name may be an alias of the flagged item
+    /// (the member below) or an unrelated name: the line alone cannot tell which. In the ASCII twins (`x` or `_` for the character) the
     /// ASCII name byte blocks the match, as in every release.
     #[test]
     fn a_bindable_rust_name_beside_a_character_past_ascii_is_read() {
@@ -9863,7 +9864,8 @@ mod tests {
     }
 
     /// The readers' alias forms of KI-400 (lane UNI-2, row 5): a label, the line that binds the
-    /// longer name, the call through it, the signal, and whether release 0.8.3 had the rule.
+    /// longer name, the line that uses it (calls, a type annotation and a match arm), the signal,
+    /// and whether release 0.8.3 had the rule.
     const ALIAS_FORMS: [(&str, &str, &str, S, bool); 8] = [
         (
             "Command::new, an alias of the type",
@@ -9923,17 +9925,19 @@ mod tests {
         ),
     ];
 
-    /// KI-400, the readers' cases by name (lane UNI-2, row 5): a real Rust call through a name
-    /// that goes on past ASCII, bound by `use … as` or re-exported under a longer name; rustc
-    /// 1.99.1 compiles each (lane UNI-2's measurement, `logs/r5-rustc.log`), and the published
-    /// 0.11.1 and the 0.11.2 candidate report the call line, alone and after its `use` line
-    /// (lane UNI-3's probe `alias-1.txt`); lane UNI's join reported nothing on the call line.
-    /// Each is found on its line by this version's reading and, where 0.8.3 had the rule, by
-    /// those of 0.8.3 and 0.8.4. In the ASCII twin (`X` for `本`) the preceding ASCII `X` blocks
-    /// the match on the call line, as in every release (the ASCII boundary's own gap, KI-399);
-    /// the plain call is read. The keyword is not a name: `本unsafe` raises nothing.
+    /// KI-400, the readers' cases by name (lane UNI-2, row 5): a Rust line that uses a name that
+    /// goes on past ASCII, bound by `use … as` or re-exported under a longer name. The fixtures
+    /// include calls, a type annotation and a match arm. rustc 1.99.1 accepts each file (lane
+    /// UNI-2's measurement, `logs/r5-rustc.log`); the rustc check used local stand-ins for
+    /// reqwest and ureq. The published 0.11.1 and the 0.11.2 candidate report the line using the
+    /// longer name, alone and after its declaration (lane UNI-3's probe `alias-1.txt`); lane
+    /// UNI's join reported nothing on that line. Each is found on its line by this version's
+    /// reading and, where 0.8.3 had the rule, by those of 0.8.3 and 0.8.4. In the ASCII twins, X
+    /// blocks the match at the tested end of the token. (`X` is written for `本`; the ASCII
+    /// boundary's own gap, KI-399.) The plain use is read. The keyword is not a name: `本unsafe`
+    /// raises nothing.
     #[test]
-    fn the_readers_rust_calls_through_aliases_past_ascii_are_reported() {
+    fn the_readers_rust_uses_of_longer_names_past_ascii_are_reported() {
         let on = |found: &[(S, u32)], item: (S, u32)| found.contains(&item);
         for (label, alias, call, signal, of_0_8_3) in ALIAS_FORMS {
             for (lines, at) in [(vec![call], 2), (vec![alias, call], 3)] {
@@ -9941,13 +9945,13 @@ mod tests {
                 let item = (signal, at);
                 assert!(
                     on(&now, item),
-                    "KI-400: {label}: the call on line {at} ({} lines)",
+                    "KI-400: {label}: the use on line {at} ({} lines)",
                     lines.len()
                 );
                 if of_0_8_3 {
                     assert!(
                         on(&by_0_8_3, item) && on(&by_0_8_4, item),
-                        "KI-400: the readings of 0.8.3 and 0.8.4: {label}: the call on line {at}"
+                        "KI-400: the readings of 0.8.3 and 0.8.4: {label}: the use on line {at}"
                     );
                 }
                 let twin: Vec<String> = lines.iter().map(|l| l.replace('本', "X")).collect();
@@ -9955,14 +9959,14 @@ mod tests {
                 let [now, ..] = items_by_readings(&added("src/a.rs", &twin));
                 assert!(
                     !on(&now, item),
-                    "the ASCII twin: {label}: the call on line {at} with an ASCII X"
+                    "the ASCII twin: {label}: the use on line {at} with an ASCII X"
                 );
                 let plain: Vec<String> = lines.iter().map(|l| l.replace('本', "")).collect();
                 let plain: Vec<&str> = plain.iter().map(String::as_str).collect();
                 let [now, ..] = items_by_readings(&added("src/a.rs", &plain));
                 assert!(
                     on(&now, item),
-                    "the plain call: {label}: the call on line {at}"
+                    "the plain use: {label}: the use on line {at}"
                 );
             }
         }
@@ -9979,7 +9983,8 @@ mod tests {
         );
     }
 
-    /// The floor for the Rust rules of names a program can bind (KI-400, lane UNI-3), held
+    /// The floor for the Rust rules whose tokens hold an identifier a program can import under a
+    /// longer name (KI-400, lane UNI-3), held
     /// against generated hunks and a reference of this module's own: each line puts a token of
     /// those rules between neighbours drawn from ASCII bytes and the characters past ASCII of
     /// [`NAME_GOES_ON`], [`BESIDE_A_TOKEN`] and [`NAME_ENDS`] (letters, marks, joiners, digits,
@@ -11092,7 +11097,7 @@ mod tests {
     /// Lane UNI, `goes_on` (ruling 0 row 4): `r#unsafeé` is the name `unsafeé`, whose `r#` alone
     /// is blanked; it raises nothing, nor does `unsafe` after it (KI-368 as registered: before
     /// lane UNI it raised `unsafe_added` on 0.8.3 to 0.11.2), and compared with `unsafeé` it is a
-    /// name compared with itself. A name a program can bind after it (`reqwest::`,
+    /// name compared with itself. A token of the other Rust rules after it (`reqwest::`,
     /// `Command::new`) is read as 0.11.2 read it (lane UNI-3, KI-400): the published 0.11.1 and
     /// the 0.11.2 candidate report both lines (lane UNI-3's probe `alias-1.txt`).
     #[test]
@@ -11168,7 +11173,7 @@ mod tests {
     /// reading of 0.8.3 and in the evidence; where the exception applies, neither finds it. A
     /// reading that widened the exception (any character past ASCII taken for part of a name)
     /// loses items beside U+2003, U+00A0, U+2192 and U+FEFF, which the reference keeps; one that
-    /// joined a name a program can bind (lane UNI's rule) loses the items of those tokens beside
+    /// joined the tokens of the other Rust rules (lane UNI's rule) loses their items beside
     /// a character of `NAME_GOES_ON`, which the reference keeps
     /// ([`the_released_reading_of_rust_names_holds_beside_characters_past_ascii`] holds them with
     /// a reference that shares neither the view nor `has_token`).
