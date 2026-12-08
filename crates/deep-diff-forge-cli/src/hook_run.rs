@@ -7482,10 +7482,11 @@ fn damaged_refs_unit(why: &str) -> TreeJudged {
 /// ([`damaged_refs_unit`]), and nothing is said here. A session whose state is of a schema
 /// before v14 says nothing, as before.
 ///
-/// The cost follows the commits with a verdict and the refs that lead to them, never the
-/// history's length (ruling 1, row 2): for each such commit one listing of the refs that contain
-/// it, and for a ref that existed at the start one test whether its starting value led to the
-/// commit. Whatever keeps the line from being made (no record at the start, a Git that fails,
+/// The calls (ruling 1, row 2): for each such commit one listing of the refs that contain it,
+/// and for a ref that existed at the start one test whether its starting value led to the
+/// commit. Git's cost can depend on the history's shape (without a commit-graph, a test can walk
+/// the whole history); the calls share at most `deadline` (five seconds, before the stop's
+/// reserve), and the ledger's read has no separate time check. Whatever keeps the line from being made (no record at the start, a Git that fails,
 /// the line's own time, `deadline`) is said as "the standing line is not available", and
 /// nothing else of the stop changes.
 fn standing_line(
@@ -7517,10 +7518,10 @@ fn standing_line(
     };
     let top = &place.top;
     let out_of_time = || {
-        unavailable(format!(
-            "the refs could not all be compared with the ones there were when this session began in the {} seconds this stop has for it",
-            STANDING_TIME.as_secs()
-        ))
+        unavailable(
+            "the refs could not all be compared in the time left for this stop's standing line"
+                .to_owned(),
+        )
     };
     let mut named = Vec::new();
     for (id, class) in held.iter().filter(|(id, _)| !asked.contains(*id)) {
@@ -23225,7 +23226,7 @@ mod tests {
         assert_eq!(
             none,
             [
-                "The standing line is not available: the refs could not all be compared with the ones there were when this session began in the 5 seconds this stop has for it."
+                "The standing line is not available: the refs could not all be compared in the time left for this stop's standing line."
             ]
         );
         let failed = texts(standing_line(

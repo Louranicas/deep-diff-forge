@@ -337,8 +337,9 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   verify-branch` refuses it until a person clears it. A ref that was absent or pointed
   elsewhere when this session began now leads to this commit; its starting value did not."
   (FAIL STANDS or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its
-  recorded class are said. Each eligible commit is named in full at most once per session.
-  Those that are still eligible and are not named in full at this stop are counted, including
+  recorded class are said. Each distinct standing notice is shown in full at most once per
+  session. A change in a commit's worst recorded class can produce a new full notice for the
+  same commit. Those that are still eligible and are not named in full at this stop are counted, including
   any that have not yet fit (as every note: at most five in full at one stop, 32 remembered as
   said; "A hook never fails its client, and a failure is never silence", below). It is words beside
   the decision: it never holds a stop, is no unit of the session, writes nothing to the ledger,
@@ -351,7 +352,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   produce one for the same commit. A ref that did not exist at the start is one whose starting value did not lead to the
   commit: a local branch the session creates at an unchanged `main` whose history holds a
   commit with a recorded FAIL names that commit, in full once in the session and then counted
-  (`git branch fix` there: measured by the member
+  while its recorded class stays FAIL (`git branch fix` there: measured by the member
   `a_new_branch_at_a_main_that_holds_a_failed_commit_names_it_once`). The refs are recorded by the session's first hook: each local branch's and
   remote-tracking ref's whole name as a SHA-256
   under its own tag, with the commit it leads to, sorted, each name once, at most 100,000
@@ -365,12 +366,18 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   the line from being made says so and changes nothing else of the start or the stop: more refs
   than a start records, a listing past its budget, past its own 3 seconds (never the start's
   last 3) or a Git that fails at the start is recorded as why, and the session's project, base
-  and tips are recorded as without it; at a stop, the line is made after the decision, in 5
-  seconds of its own (never the stop's reserve), with one `git for-each-ref --contains` per
-  commit with a recorded verdict and one ancestry test per ref that existed at the start, so its
-  cost follows those commits and refs, never the history's length. Each of these is said at
-  every stop as "The standing line is not available: <cause>."; the units, the judge's runs,
-  the ledger's records and the decision are what they are without it. The HMAC
+  and tips are recorded as without it. Each of these is said at every stop as "The standing
+  line is not available: <cause>."; the units, the judge's runs, the ledger's records and the
+  decision are what they are without it. After deciding the stop, the hook compares refs for
+  eligible recorded commits: one containing-ref listing per uncleared held commit and, for a
+  changed ref that existed at the start, one ancestry comparison. Its Git calls share up to five
+  seconds of the time remaining before the stop's four-second reserve. Reading and classifying
+  the ledger has no separate time check. Git answers these from the repository's commit-graph
+  when it has one (Git's automatic maintenance writes one); without one, a test can walk the
+  whole history: on 1,000,000 commits with one committer date and no commit-graph, one commit
+  with a recorded verdict added about 2.7 seconds to every stop. Past its time the stop says
+  so, and the decision stands. A supported registered Stop timeout is at least 50 seconds
+  (setup prints 60). The HMAC
   authenticates the snapshot to a hook that has the expected key; it does not authenticate the
   surrounding plain state or cross a same-UID boundary. In particular, a same-user process that
   can read the key can forge it, and a same-user rewrite/downgrade of the state can suppress the
@@ -1835,7 +1842,9 @@ Stated limits, which the judge on the pull request covers:
     available", and beside it, apart from that cause (which a message can cut), the remedy:
     "This session cannot compare refs with its start. A new session tracks future ref
     changes. To check existing commits, run `agent verify-branch BASE..HEAD` for a range
-    containing them." (said in full at the first such stop, then counted as every note is).
+    containing them." The remedy is a separate note. The stop prints it in full when it fits
+    and the session can remember it. Otherwise it is counted, including on the first damaged
+    stop. Once shown in full, it is counted on later damaged stops.
   - A newer state is never written over. A state of a schema above this build's own (a
     newer build of the hooks wrote it) is refused by its name: "this session's state file
     … is of schema v15, written by a newer deep-diff-forge; this one reads v10 to v14, and
