@@ -1153,8 +1153,10 @@ pub fn rust_name_at(text: &str, at: usize) -> bool {
 }
 
 /// [`has_token`] as the Rust rule of the keyword `unsafe` reads it (KI-368; since lane UNI-3 the
-/// other Rust rules, each of whose tokens holds an identifier a program can import under a longer
-/// name, read [`has_token`], KI-400):
+/// other Rust rules read [`has_token`], KI-400: each token of the Rust `process_spawn`,
+/// `network_fetch` and `error_swallowed` token rules holds an identifier a program can import
+/// under a longer name; the attribute and test token rules, `#[allow(`, `#![allow(`, `#[test]`,
+/// `#[tokio::test]` and `#[rstest]`, hold no such identifier):
 /// a Rust name that goes on past ASCII is one
 /// name, so a token that begins with a name character is none after a character past ASCII
 /// that goes on a name begun by a character that can start one (`éunsafe`, `e\u{301}unsafe`;

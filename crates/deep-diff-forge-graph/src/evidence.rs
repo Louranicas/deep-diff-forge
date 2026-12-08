@@ -2177,11 +2177,14 @@ fn floor_view(rule: &Rule) -> View {
 /// reported such a token.
 ///
 /// Every other Rust rule reads its tokens as 0.11.2 did ([`has_token`]'s ASCII boundaries; lane
-/// UNI-3, KI-400). Each of their tokens holds an identifier a program can import under a longer
-/// name (a type, a module, a crate or a variant: `use std::process::Command as 本Command;`), and
-/// `本Command::new("sh")` then uses it. So a character past ASCII beside such a token does not
-/// by itself rule out a match, and a longer name the line alone shows may be an alias (a true
-/// item) or an unrelated name (a false one). Lane UNI's join applied to them hid such uses.
+/// UNI-3, KI-400). Each token of the Rust `process_spawn`, `network_fetch` and
+/// `error_swallowed` token rules holds an identifier a program can import under a longer name (a
+/// type, a module, a crate or a variant: `use std::process::Command as 本Command;`), and
+/// `本Command::new("sh")` then uses it; the attribute and test token rules (`#[allow(`,
+/// `#![allow(`, `#[test]`, `#[tokio::test]`, `#[rstest]`) hold no such identifier. So a
+/// character past ASCII beside a token of those three rules does not by itself rule out a
+/// match, and a longer name the line alone shows may be an alias (a true item) or an unrelated
+/// name (a false one). Lane UNI's join applied to those three rules hid such uses.
 fn tokens_hit(rule: &Rule, text: &str, tokens: &[&str]) -> bool {
     let unraw = (rule.signal == S::UnsafeAdded)
         .then(|| without_raw_prefixes(text))
