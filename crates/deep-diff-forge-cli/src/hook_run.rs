@@ -2653,9 +2653,16 @@ fn is_ref_line(line: &str) -> bool {
 /// The tag of [`refs_keyed`]: the digest is of nothing else.
 const REFS_KEYED_TAG: &str = "deep-diff-forge.hook-refs-snapshot.v1";
 
+/// The version of a session's record of its refs that [`refs_keyed`] binds: the record's own,
+/// fixed, never the state's schema ([`STATE_SCHEMA`]), so that a later build whose state is of a
+/// newer schema still reads a v14 state's record of the refs (lane HOOKS-2, ruling 1, row 13:
+/// the Claude reviewer's L4).
+const REFS_RECORD_VERSION: &str = "deep-diff-forge.hook-refs-record.v1";
+
 /// The keyed digest that binds the text of a refs file to the session whose state file has the
 /// stem `session` (the digest of the session's id), to the repository of `project` (its
-/// identity and its top), to the schema [`STATE_SCHEMA`] and to the session's start (the digest
+/// identity and its top), to the record's own version [`REFS_RECORD_VERSION`] and to the
+/// session's start (the digest
 /// and count of the commits named then, which no later hook changes): HMAC-SHA-256 with the
 /// hooks' key ([`hook::keyed_hex`]) over each of them written after its length in eight bytes,
 /// big-endian, so that no two different sets of them give the same bytes (Vesper, answer 2 of
@@ -2669,7 +2676,7 @@ fn refs_keyed(text: &str, session: &str, project: &Project) -> String {
         session,
         project.id.as_str(),
         project.top.as_str(),
-        STATE_SCHEMA,
+        REFS_RECORD_VERSION,
         project.tips_sha256.as_str(),
         count.as_str(),
     ];
@@ -23026,6 +23033,34 @@ mod tests {
             refs_keyed("ab", "c", &one),
             "the same parts, the same digest"
         );
+    }
+
+    /// Lane HOOKS-2, ruling 1, row 13 (the Claude reviewer's L4): the keyed digest of a
+    /// session's refs binds the record's own version, a fixed literal written here, not the
+    /// state's schema: a later build of schema v15 computes the same digest of a v14 record.
+    #[test]
+    fn the_refs_digest_binds_the_records_own_version_not_the_schema() {
+        let project = Project {
+            top: "/p".to_owned(),
+            id: "1".to_owned(),
+            base: Base::NoCommit,
+            tips_sha256: "d".repeat(64),
+            tips_count: 3,
+            no_baseline: None,
+            by_start: true,
+            refs: Refs::Before,
+        };
+        let framed = |version: &str| {
+            let mut framed = Vec::new();
+            for part in ["text", "stem", "1", "/p", version, &"d".repeat(64), "3"] {
+                framed.extend_from_slice(&(part.len() as u64).to_be_bytes());
+                framed.extend_from_slice(part.as_bytes());
+            }
+            hook::keyed_hex("deep-diff-forge.hook-refs-snapshot.v1", &framed)
+        };
+        let digest = refs_keyed("text", "stem", &project);
+        assert_eq!(digest, framed("deep-diff-forge.hook-refs-record.v1"));
+        assert_ne!(digest, framed(STATE_SCHEMA), "the state's schema is bound");
     }
 
     /// A repository with one commit, for the members of lane HOOKS-2's ruling 1: its place.

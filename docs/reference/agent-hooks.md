@@ -357,7 +357,8 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   under its own tag, with the commit it leads to, sorted, each name once, at most 100,000
   (counted by Git before anything is read whole), in a file beside the state
   (`session-….refs`) whose SHA-256 and count the state (schema v14) holds, with an HMAC-SHA-256
-  under the hooks' key over the file, the session, the repository, the schema and the start,
+  under the hooks' key over the file, the session, the repository, the record's own version
+  (fixed: a state of a later schema reads the record unchanged) and the start,
   each part length-framed. A v14 state whose record or file is missing, cut, malformed,
   rewritten, another session's or another repository's gives an UNJUDGED unit with the cause,
   never silence; a state of a schema before v14 says nothing, as before. Whatever else keeps
@@ -1838,7 +1839,7 @@ Stated limits, which the judge on the pull request covers:
   - A newer state is never written over. A state of a schema above this build's own (a
     newer build of the hooks wrote it) is refused by its name: "this session's state file
     … is of schema v15, written by a newer deep-diff-forge; this one reads v10 to v14, and
-    nothing was written over it". No hook writes the state, `.tips` or `.judged` then (a
+    nothing was written over it". No hook writes the state, `.tips`, `.judged` or `.refs` then (a
     stop, an advice hook, a session's start; the lock may be taken), and the message names
     no removal: the newer build reads its state again. The stop is the stateless stop, as
     for any state it cannot use: it judges the working tree without the state (and the
