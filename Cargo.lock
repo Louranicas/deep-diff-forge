@@ -328,6 +328,7 @@ dependencies = [
  "deep-diff-forge-syntax",
  "ratatui",
  "signal-hook 0.4.6",
+ "unicode-segmentation",
 ]
 
 [[package]]

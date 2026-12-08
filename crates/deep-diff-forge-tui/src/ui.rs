@@ -17,6 +17,7 @@ use crate::tree::{selected_row, tree_window};
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -416,7 +417,8 @@ fn panel_indent(safe: &str, width: usize) -> usize {
 /// carrying the indent; the rows after the first hang `hang` cells further in (none when the
 /// width leaves no cell for it).
 fn panel_pieces(line: &str, width: usize, hang: usize) -> Vec<String> {
-    use deep_diff_forge_projection::{clip_cells, expand_tabs, wrap_cells};
+    use crate::cells::{drawn_clip as clip_cells, drawn_wrap as wrap_cells};
+    use deep_diff_forge_projection::expand_tabs;
     let safe = deep_diff_forge_core::display_safe(line);
     let indent = panel_indent(&safe, width);
     let pad = " ".repeat(indent);
@@ -496,14 +498,13 @@ pub fn render_to_lines(app: &ReviewApp, width: u16, height: u16) -> Vec<String> 
         let mut line = String::new();
         let mut x = 0;
         while x < width {
-            let symbol = buffer[(x, y)].symbol();
-            line.push_str(symbol);
-            // A wide character fills its cell and resets the next to a space; a terminal shows
-            // the character once, so the covered cell is skipped (bug hunt 2026-10-28, H4-09).
-            let covered = u16::try_from(deep_diff_forge_projection::cell_width(symbol))
-                .unwrap_or(1)
-                .max(1);
-            x = x.saturating_add(covered);
+            let cell = &buffer[(x, y)];
+            line.push_str(cell.symbol());
+            // A wide character fills its cell and the cells it covers; a terminal shows the
+            // character once, so the covered cells are skipped (bug hunt 2026-10-28, H4-09), by
+            // the renderer's own count of them (lane TUI-W, KI-300: the projection's count left
+            // a covered blank in the probe's line after a halfwidth kana with its sound mark).
+            x = x.saturating_add(cell.cell_width().max(1));
         }
         lines.push(line.trim_end().to_string());
     }

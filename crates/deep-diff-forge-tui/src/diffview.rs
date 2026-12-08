@@ -15,6 +15,7 @@
 //! runs to a `··· N unchanged lines ···` marker. Rows are syntax-coloured via
 //! [`crate::paint`] (terminal-safe), tinted by change kind.
 
+use crate::cells::{drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_wrap};
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
 use crate::theme::Palette;
@@ -24,8 +25,8 @@ use deep_diff_forge_core::{
 };
 use deep_diff_forge_graph::change_counts;
 use deep_diff_forge_projection::{
-    LOSSY, NO_NEWLINE, RENDERS_ALIKE, cell_width, clip_cells, expand_tabs, fit_cells, gutter_width,
-    line_notes, renders_alike, wrap_cells,
+    LOSSY, NO_NEWLINE, RENDERS_ALIKE, clip_cells, expand_tabs, gutter_width, line_notes,
+    renders_alike, wrap_cells,
 };
 use deep_diff_forge_syntax::{Language, detect_language};
 use ratatui::style::{Color, Modifier, Style};
@@ -391,7 +392,7 @@ fn judged_limit(painted: usize, wrap_lines: bool) -> Option<usize> {
 /// readable inside the pane, on its own side (lane TUI closing, row 1: at 40 columns a nine-digit
 /// gutter pushed a side-by-side warning past the pane's edge).
 fn note_indent(indent: usize, cells: usize, note: &str) -> usize {
-    let longest = note.split_whitespace().map(cell_width).max().unwrap_or(0);
+    let longest = note.split_whitespace().map(drawn_width).max().unwrap_or(0);
     if cells.saturating_sub(indent) >= longest {
         indent
     } else {
@@ -568,14 +569,14 @@ fn clip_spans(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
     let mut out = Vec::with_capacity(spans.len() + 1);
     let mut used = 0;
     for span in spans {
-        let width = cell_width(&span.content);
+        let width = drawn_width(&span.content);
         if used + width <= cells {
             used += width;
             out.push(span);
             continue;
         }
-        let cut = clip_cells(&span.content, cells - used);
-        used += cell_width(&cut);
+        let cut = drawn_clip(&span.content, cells - used);
+        used += drawn_width(&cut);
         out.push(Span::styled(cut, span.style));
         break;
     }
@@ -629,7 +630,7 @@ fn side_notes(
             let cell = |pieces: &[String]| {
                 let text = pieces.get(k).map_or("", String::as_str);
                 Span::styled(
-                    format!("{}{}", " ".repeat(indent), fit_cells(text, room)),
+                    format!("{}{}", " ".repeat(indent), drawn_fit(text, room)),
                     note_style(palette),
                 )
             };
@@ -747,16 +748,9 @@ fn inline_rows(
     }
 }
 
-/// How many rows [`chunks`] splits already-safe text into. ASCII text is counted without
-/// segmenting it: after `display_safe` every ASCII character but the tab is one cell wide, and
-/// a tab is four.
+/// How many rows [`chunks`] splits already-safe text into ([`drawn_row_count`]).
 fn chunk_count(safe: &str, width: usize) -> usize {
-    if safe.is_ascii() {
-        let tabs = safe.bytes().filter(|&b| b == b'\t').count();
-        let cells = safe.len() + 3 * tabs;
-        return cells.div_ceil(width.max(1)).max(1);
-    }
-    chunks(safe, width).len()
+    drawn_row_count(safe, width)
 }
 
 fn inline_row_chunk(
@@ -794,7 +788,7 @@ fn inline_row_chunk(
     ));
     if bg.is_some() {
         let text_width = inline_text_width(options);
-        let used = cell_width(text);
+        let used = drawn_width(text);
         if used < text_width {
             spans.push(Span::styled(" ".repeat(text_width - used), base));
         }
@@ -818,10 +812,11 @@ fn inline_text_width(options: RowOptions) -> usize {
     inline_text_cells(options).max(1)
 }
 
-/// Hard-split already-safe text into fixed-width character chunks.
+/// Hard-split already-safe text into rows of `width` painted cells ([`drawn_wrap`]: the
+/// renderer's cells, lane TUI-W).
 #[must_use]
 fn chunks(text: &str, width: usize) -> Vec<String> {
-    wrap_cells(text, width)
+    drawn_wrap(text, width)
 }
 
 // ===== side-by-side cell =====
@@ -997,7 +992,7 @@ fn hunk_header(hunk: &PatchHunk, palette: &Palette, width: usize) -> Vec<Line<'s
     let mut header = format!("@@ -{old} +{new} @@");
     let mut below = Vec::new();
     match hunk.git_anchor().map(|a| format!("({a})")) {
-        Some(a) if cell_width(&header) + 1 + cell_width(&a) <= width => {
+        Some(a) if drawn_width(&header) + 1 + drawn_width(&a) <= width => {
             header = format!("{header} {a}");
         }
         Some(a) => below = wrap(&a, width),
@@ -1051,7 +1046,7 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
         w,
     );
     // Fixed cells besides the dashes: the space before them and the closing `╮`.
-    let used = cell_width(&prefix) + cell_width(&label) + cell_width(&suffix) + 2;
+    let used = drawn_width(&prefix) + drawn_width(&label) + drawn_width(&suffix) + 2;
     let dashes = w.saturating_sub(used);
     let mut lines = vec![Line::from(vec![
         Span::styled(prefix, note_style),
@@ -1064,9 +1059,9 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
     // whose text it is (lane TUI closing, row 3: frame-like characters outside U+2500 to U+259F
     // drew a note box inside an agent's note). The engine's own notes have no lead-in.
     let lead_in = (source_of(note) != AnnotationSource::System).then_some(AGENT_LEAD_IN);
-    let text_width = inner.saturating_sub(lead_in.map_or(0, cell_width)).max(1);
+    let text_width = inner.saturating_sub(lead_in.map_or(0, drawn_width)).max(1);
     for body in wrap(&display_safe(&crate::notes::shown_body(note)), text_width) {
-        let pad = text_width.saturating_sub(cell_width(&body));
+        let pad = text_width.saturating_sub(drawn_width(&body));
         let mut row = vec![Span::styled("│ ", note_style)];
         if let Some(lead_in) = lead_in {
             row.push(Span::styled(lead_in, note_style));
@@ -1095,22 +1090,22 @@ const AGENT_LEAD_IN: &str = "agent │ ";
 fn note_title(source: &str, anchor: &str, label: &str, w: usize) -> (String, String, String) {
     let tail = 2;
     let head = format!("╭─ {source} note · ");
-    if cell_width(&head) + cell_width(label) + tail <= w {
+    if drawn_width(&head) + drawn_width(label) + tail <= w {
         // The anchor after the label, whole or clipped with `…`, or left out when not even one
         // of its cells fits.
-        let room = w - cell_width(&head) - cell_width(label) - tail;
+        let room = w - drawn_width(&head) - drawn_width(label) - tail;
         let full = format!(" · {anchor}");
-        let suffix = if cell_width(&full) <= room {
+        let suffix = if drawn_width(&full) <= room {
             full
         } else if room > 4 {
-            format!(" · {}…", clip_cells(anchor, room - 4))
+            format!(" · {}…", drawn_clip(anchor, room - 4))
         } else {
             String::new()
         };
         return (head, label.to_string(), suffix);
     }
     let corner = "╭─ ";
-    let label = clip_cells(label, w.saturating_sub(cell_width(corner) + tail));
+    let label = drawn_clip(label, w.saturating_sub(drawn_width(corner) + tail));
     (corner.to_string(), label, String::new())
 }
 
@@ -1122,10 +1117,11 @@ fn kind_style(kind: PatchLineKind, palette: &Palette) -> (char, Color, Option<Co
     }
 }
 
-/// Truncate `safe` (already terminal-safe) to `width` chars, padding with
-/// spaces so every cell is exactly `width` columns wide.
+/// Cut `safe` (already terminal-safe) to `width` painted cells and pad it to exactly that
+/// ([`drawn_fit`]: the renderer's cells, so a side's column and the divider stand where they are
+/// counted; lane TUI-W, KI-300).
 fn truncate_pad(safe: &str, width: usize) -> String {
-    deep_diff_forge_projection::fit_cells(safe, width)
+    drawn_fit(safe, width)
 }
 
 /// Greedy word-wrap to `width` terminal cells, hard-splitting over-long words. Always
@@ -1135,7 +1131,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace() {
-        if !cur.is_empty() && cell_width(&cur) + 1 + cell_width(word) <= width {
+        if !cur.is_empty() && drawn_width(&cur) + 1 + drawn_width(word) <= width {
             cur.push(' ');
             cur.push_str(word);
             continue;
@@ -1144,7 +1140,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             lines.push(std::mem::take(&mut cur));
         }
         // A word that fits is one piece; a longer one is split at cell boundaries.
-        let mut pieces = wrap_cells(word, width);
+        let mut pieces = drawn_wrap(word, width);
         cur = pieces.pop().unwrap_or_default();
         lines.extend(pieces);
     }
@@ -1163,6 +1159,7 @@ mod tests {
     use crate::state::{AppEvent, ReviewApp};
     use crate::theme::ThemeKind;
     use deep_diff_forge_patch::parse;
+    use deep_diff_forge_projection::{cell_width, fit_cells};
     use std::fmt::Write as _;
 
     const DIFF: &str = "\
