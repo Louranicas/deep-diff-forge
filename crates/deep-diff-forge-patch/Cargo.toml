@@ -20,7 +20,8 @@ json = []
 [dependencies]
 deep-diff-forge-core.workspace = true
 # The effective-credentials search check of an untracked directory the nested look passes
-# (`faccessat2(…, X_OK, AT_EACCESS)`; lane C2.10b, ruling 1): the version and the one feature the
+# (`faccessat2(…, X_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW)` from the parent opened `O_DIRECTORY |
+# O_NOFOLLOW`; lane C2.10b, ruling 1; lane PIDX, row 0): the version and the one feature the
 # daemon and learning crates already build, so no crate or version is added to Cargo.lock.
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
