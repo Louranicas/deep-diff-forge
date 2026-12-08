@@ -18290,7 +18290,8 @@ mod tests {
             [
                 (S::TestRemoved, Side::Old, 2),
                 (S::DynamicEval, Side::New, 4)
-            ]
+            ],
+            "a second-reading item left its side or its line"
         );
         let text = "--- a/a.js\n+++ b/a.js\n@@ -1,2 +1,4 @@\n x\n+\\u0078\\u{78}\\u0078;\n+x = \
                     \\u0065val(y);\n z\n";
@@ -18299,7 +18300,11 @@ mod tests {
             .iter()
             .map(|e| (e.signal, e.side, e.line))
             .collect();
-        assert_eq!(items, [(S::DynamicEval, Side::New, 3)]);
+        assert_eq!(
+            items,
+            [(S::DynamicEval, Side::New, 3)],
+            "a second-reading item left its side or its line"
+        );
     }
 
     /// Vesper's conditions 4 and 5: the two readings are united by the item's identity (side,
@@ -18324,7 +18329,8 @@ mod tests {
         );
         assert_eq!(
             marked(&added("src/a.py", &["r = \u{ff45}val(y)"])),
-            [(S::DynamicEval, 2, false)]
+            [(S::DynamicEval, 2, false)],
+            "an item only the second reading finds was marked as release 0.8.3's"
         );
         assert_eq!(
             marked(&added("src/a.py", &["r = \u{ff58}eval(y)"])),

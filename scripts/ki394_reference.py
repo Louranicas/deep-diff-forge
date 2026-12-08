@@ -17,7 +17,8 @@ the signal, the reader's answer for the line (read, not, refused), the class of 
 wrote beside the token, and the item the ranker owes (item, none). Where nothing stands beside the
 token, or only what the reader and the ranker both read as part of a name or as a boundary
 (class none), the item is owed exactly where the reader reads the token. Beside it, a stated limit
-decides (the reader's answer is still printed, and the test counts these rows apart). ki379: a
+decides (the reader's answer is still printed; the test holds these rows to the owed column like
+the others). ki379: a
 letter past ASCII, written as itself or as a braced escape the second reading leaves as written:
 KI-379 says such a letter beside a token does not by itself rule out a match, so the item is owed
 where the reader reads the twin (the line with that letter taken away). mark: a combining mark
