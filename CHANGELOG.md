@@ -634,6 +634,92 @@ These seven CLI changes preserve their integration base's decisions and exit sta
   without a judge, "the policy file `HEAD` does not have"; it reports the policy at HEAD under
   `policy` whether or not a judge is found.
 
+### Changed (lane CLI-2: six more places that said something untrue or unhelpful)
+
+These are words only: no exit status, decision, ledger record, or accepted or refused input
+changes (register KI-362, its six items of 2026-12-06).
+
+- **Reports differently than 0.11.2: the MCP server's instructions say what `review_change`
+  needs.** They named only the patch tools ("To review cheaply, call review_outline first …"),
+  also where the server was started with `--allow-repo` and `review_change` could read the
+  repository. After their first sentence they now say, started with `--allow-repo`: "For a change
+  in a Git repository at or under a root this server allows (--allow-repo), call review_change
+  first (selection staged, working_tree or range; view outline, then hunks): it reads the change
+  from Git, no patch to paste."; started without: "This server was started without --allow-repo:
+  review_change reads no repository, so review a patch with the tools that follow." The patch
+  tools' sentence begins "To review a patch cheaply", and where it said that the outline and the
+  hunks "both fit max_bytes and page with a cursor" it says "both page with a cursor. If the
+  smallest returnable item exceeds max_bytes, the page can exceed the budget and is marked
+  over_budget." `initialize` and `server/discover` give the same text. 851 bytes before; 1180 with
+  `--allow-repo`, 1077 without.
+- **Reports differently than 0.11.2: a lone unrecognized word naming a directory entry gets the
+  comparison usage.** `deep-diff-forge old.rs`, where `old.rs` exists, said "unknown command:
+  old.rs". Such a word (a file, a directory, a dangling symbolic link) with nothing after it now
+  says "error: a direct comparison needs two paths"; when the next argument begins with a dash
+  (`old.rs --rank new.rs`, `old.rs -second`, `old.rs -- new.rs`) it says "error: put OLD and NEW before the output
+  options. If NEW begins with a dash, use -- OLD NEW."; each is followed by "note: old.rs names an
+  existing path, not a command" and the comparison's usage line. Exit 2, as before; recognized
+  command names still run as commands, and a word that names nothing is still an unknown command.
+- **Reports differently than 0.11.2: `agent doctor --gate`'s `hook_timeout` says a Stop hook was
+  found where one was, and both settings checks say what they looked for.** With the block `agent
+  setup --client claude --hooks` prints registered and no judge found, `hook_timeout` said "not
+  checked: no stop hook is registered" beside `hooks_registered`'s "a Stop hook cannot be checked:
+  no judge was found to check it against"; with a hook that names another judge than the one
+  checked, it said the same beside "a Stop hook does not name, by its own absolute path, the judge
+  checked here (--judge)". In both it now says "not checked: hooks_registered did not take the Stop
+  hook it found as this chain's (its detail says why)"; where the repository could not be read it
+  says "not checked: it needs the repository", as `hooks_registered` does. Where no Stop hook of
+  type `command` is found in the settings the checks can read (none at all, a `prompt`-type hook,
+  a settings file that cannot be parsed), `hooks_registered` says "No command-type Stop hook was
+  found in the readable settings checked for this project" where it said "no Claude Code settings
+  file registers a stop hook", and `hook_timeout` "not checked: no command-type Stop hook was found
+  in the settings this check could read" where it said "not checked: no stop hook is registered".
+  `start_hook_registered` and `advice_hook_registered` likewise say "No command-type SessionStart
+  (PostToolUse) hook of this program was found in the readable settings checked for this project"
+  where they said "no Claude Code settings file registers a … hook of this program" (also for a
+  settings file of mode 000, which they cannot read). The places these details name are now
+  "settings locations checked: the project's .claude/settings.local.json and .claude/settings.json
+  and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and
+  plugin hooks", where they said those files "were read". The links are not ready in each case
+  and the exit status stays 7. A session's start, which cuts each link's detail at 400
+  characters, ends each such link at "found in the readable settings checked for this project"
+  and says once after its list "Settings locations checked: the project's
+  .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json.
+  This check excludes administrator-managed settings and plugin hooks." with the whole command
+  that prints the hook block: with the longer words the cut fell inside that command.
+- **Reports differently than 0.11.2: `agent check --judge X` and `agent setup --hooks --judge X`,
+  where X is not a regular file, say so in the same words.** For a unit that reached judge
+  selection, `agent check` previously said "forge-warden was not found (install it, or name it with
+  --judge PATH)" even when the caller named the path. It now says "--judge X: could not resolve this
+  path to a regular file". `agent setup
+  --hooks` refused the same value with "--judge X: no such file", also where X is a directory or a
+  dangling link; it now refuses it with the same words as the check, exit 2 as before. The check goes on as before. A unit that reaches judge selection is
+  UNJUDGED if the named path cannot be resolved to a regular file. Its reason names that path. A
+  unit refused earlier keeps its own reason. No ledger record is written, and the exit status is 0,
+  and 7 with `--require-pass` (a refusal before the check was considered and not made: it would
+  change an exit status). A word without a `/` is a path from
+  the current directory, as before, and is not looked up on `PATH`. A stop whose hook names a judge
+  that is no file keeps its words.
+- **Reports differently than 0.11.2: a check that stops with no base explains why.** Where `agent
+  check` stops before it judges (no judge configured, a session with no state or no base, a base or
+  a range that is refused), its text form said "base: none (none)", also with `--session` and
+  `--base`; it now says "base: not reported: the check stopped before it judged (the UNJUDGED line
+  above says why)". The `--json` form keeps `base: null`. A judge named with `--judge` that cannot
+  be used is not such a stop: the check can still have a resolved base and unjudged units.
+- **Reports differently than 0.11.2: an eval that cannot read or validate its corpus names the
+  selected path.** Outside a clone it said only "error: eval: MANIFEST.json: No such file or
+  directory (os error 2)". Without `--corpus`, the error is now followed by "note: the default
+  corpus is fixtures/eval under the current directory: run eval from a clone's root or give
+  --corpus DIR" where the manifest could not be read, and by "note: the corpus read is
+  fixtures/eval under the current directory" where the manifest was read (a corpus that is not
+  valid, or a case file missing); with `--corpus`, by "note:
+  corpus path supplied with --corpus: DIR". The error line and the exit status stay; a scored
+  failure (exit 7) prints no note.
+- **Reports differently than 0.11.2: `deploy status` says where its gates run.** It said "(not run
+  by this command; run them with: just ci)" to a user of the binary, who has no justfile; it now
+  says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or
+  just ci)". The `--json` form, which has no such words, is unchanged.
+
 ## [0.11.2] - 2026-12-08
 
 **A security release.** It repairs faults of the published 0.11.1 that let a read of a repository,

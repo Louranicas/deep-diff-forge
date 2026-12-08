@@ -2842,3 +2842,166 @@ fn the_reference_quotes_the_readiness_and_advice_words_the_code_writes() {
         "the advice's range: agent-hooks.md"
     );
 }
+
+/// Lane CLI-2 (register KI-362): the product code of `source`, the part before its
+/// `#[cfg(test)] mod tests`.
+fn product_part(source: &str) -> &str {
+    source
+        .find("#[cfg(test)]\nmod tests")
+        .map_or(source, |at| &source[..at])
+}
+
+/// Lane CLI-2 (register KI-362): the string literal of the constant `name` in the product code of
+/// `source` (the part before its `#[cfg(test)] mod tests`, so that a test's expected string is
+/// never taken for it), without its quotes; a literal continued over lines with `\` is joined
+/// as the compiler joins it.
+fn product_const(source: &str, name: &str) -> String {
+    let product = product_part(source);
+    let start = format!("const {name}: &str =");
+    let at = product
+        .find(&start)
+        .unwrap_or_else(|| panic!("{name}: no such constant in the product code"))
+        + start.len();
+    let rest = product[at..]
+        .trim_start()
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("{name}: not a string literal"));
+    let raw = &rest[..rest
+        .find("\";\n")
+        .unwrap_or_else(|| panic!("{name}: no end"))];
+    let mut joined = String::new();
+    let mut lines = raw.split("\\\n");
+    joined.push_str(lines.next().unwrap_or_default());
+    for line in lines {
+        joined.push_str(line.trim_start());
+    }
+    joined
+}
+
+/// Lane CLI-2 (register KI-362): each reference sentence that quotes one of the lane's product
+/// words is made here from the code's own constant, so a change of the code's words turns this
+/// red until the reference follows.
+#[test]
+fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
+    let flat = |path: &str| {
+        repo_text(path)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mcp = repo_text("crates/deep-diff-forge-cli/src/mcp.rs");
+    let daemon = flat("docs/reference/mcp-sdk-daemon.md");
+    // item 1: the MCP server's instructions, in each configuration
+    for name in ["WITH_REPOS", "WITHOUT_REPOS"] {
+        let words = product_const(&mcp, name);
+        assert!(
+            daemon.contains(&format!("\"{words}\"")),
+            "the instructions' sentence {name}: mcp-sdk-daemon.md"
+        );
+    }
+    let commands = flat("docs/reference/commands.md");
+    // item 2: one word alone that names an existing path
+    let pair = repo_text("crates/deep-diff-forge-cli/src/file_pair.rs");
+    let two = product_const(&pair, "TWO_PATHS");
+    let two = two.strip_prefix("error: ").unwrap_or(&two);
+    assert!(
+        commands.contains(&format!("Fewer than two paths (`{two}`;")),
+        "the one-path refusal: commands.md"
+    );
+    let first = product_const(&pair, "PATHS_FIRST");
+    let first = first.strip_prefix("error: ").unwrap_or(&first);
+    assert!(
+        commands.contains(&format!(
+            "when the next argument begins with a dash `{first}`"
+        )),
+        "the paths-first refusal: commands.md"
+    );
+    // item 3: what hook_timeout says where a Stop hook was found and not taken
+    let hooks = flat("docs/reference/agent-hooks.md");
+    let hook_run = repo_text("crates/deep-diff-forge-cli/src/hook_run.rs");
+    let timeout = product_const(&hook_run, "TIMEOUT_NOT_READ");
+    assert!(
+        hooks.contains(&format!("`hook_timeout` says \"not checked: {timeout}\"")),
+        "hook_timeout's words: agent-hooks.md"
+    );
+    for (name, said) in [
+        ("READ_HERE", "followed by \""),
+        ("NO_COMMAND_STOP_HOOK", "`hooks_registered` says \""),
+        ("TIMEOUT_NONE", "`hook_timeout` says \"not checked: "),
+    ] {
+        let words = product_const(&hook_run, name);
+        assert!(
+            hooks.contains(&format!("{said}{words}\"")),
+            "{name}: agent-hooks.md"
+        );
+    }
+    // item 4: agent check's reason for a judge named that is no file (setup's words), and the
+    // base line of a check that judged nothing
+    let check = repo_text("crates/deep-diff-forge-cli/src/agent_check.rs");
+    let agent = repo_text("crates/deep-diff-forge-cli/src/agent.rs");
+    let unresolved = product_const(&check, "JUDGE_UNRESOLVED");
+    assert!(
+        product_part(&agent).contains("crate::agent_check::JUDGE_UNRESOLVED"),
+        "agent check's words are setup's: agent.rs"
+    );
+    assert!(
+        hooks.contains(&format!(
+            "Its reason names that path: \"--judge X: {unresolved}\""
+        )),
+        "agent check's judge words: agent-hooks.md"
+    );
+    assert!(
+        hooks.contains(&format!("refused with \"--judge X: {unresolved}\"")),
+        "setup's judge words: agent-hooks.md"
+    );
+    let no_base = product_const(&check, "NO_BASE");
+    assert!(
+        hooks.contains(&format!("its text form says \"{no_base}\"")),
+        "agent check's base line: agent-hooks.md"
+    );
+    // item 5: what eval says after its error without --corpus
+    let main = repo_text("crates/deep-diff-forge-cli/src/main.rs");
+    let corpus = product_const(&main, "EVAL_DEFAULT_CORPUS");
+    assert!(
+        commands.contains(&format!("the error is followed by \"{corpus}\"")),
+        "eval's note: commands.md"
+    );
+    let read = product_const(&main, "EVAL_DEFAULT_READ");
+    assert!(
+        commands.contains(&format!("a case file missing), by \"{read}\"")),
+        "eval's note for a corpus read: commands.md"
+    );
+    let given = product_const(&main, "EVAL_GIVEN_CORPUS");
+    assert!(
+        commands.contains(&format!("with --corpus, by \"{given} DIR\"")),
+        "eval's note for --corpus: commands.md"
+    );
+    // item 6: where deploy status says the gates run
+    let gates = product_const(&main, "DEPLOY_GATES_RUN");
+    assert!(
+        commands.contains(&format!("from 0.11.3 it says \"{gates}\"")),
+        "deploy status's gates: commands.md"
+    );
+}
+
+/// Lane CLI-2, ruling 3 (Astra's CLI2-A-R3-M1): the reference quotes where a session's start ends a
+/// missing-registration link and the line it says once after its list, each from the code's own
+/// constant in `hook.rs`.
+#[test]
+fn the_reference_quotes_the_start_s_settings_line_as_the_code_writes_it() {
+    let hooks = repo_text("docs/reference/agent-hooks.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hook_rs = repo_text("crates/deep-diff-forge-cli/src/hook.rs");
+    let checked = product_const(&hook_rs, "SETTINGS_CHECKED");
+    let seen = product_const(&hook_rs, "REGISTRATION_SEEN");
+    assert!(
+        hooks.contains(&format!("ends there at \"{seen}\"")),
+        "REGISTRATION_SEEN: agent-hooks.md"
+    );
+    assert!(
+        hooks.contains(&format!("the start says once after the list \"{checked}\"")),
+        "SETTINGS_CHECKED: agent-hooks.md"
+    );
+}
