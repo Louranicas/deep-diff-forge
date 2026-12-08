@@ -1335,6 +1335,10 @@ fn refuse_foreign_submodules(
         .map_err(|e| acquire_error(e, wording))?
     {
         Ok(()) => Ok(()),
+        Err(deep_diff_forge_patch::Indirection::NameTooLong) => Err(inside_refusal(
+            sent,
+            deep_diff_forge_patch::Indirection::NameTooLong,
+        )),
         Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
     }
 }
@@ -1370,6 +1374,9 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
         Indirection::NestedUnlooked => format!(
             "repo {sent}: the untracked directories Git's listing would look into could not be looked at within this server's bounds (250,000 entered directories, more than 64 MiB for the index's directory names and lookup tables, an index listing this server does not read, the time limit, an entry whose metadata cannot be inspected, or Git's ignore rules could not be asked), so this server refuses the read with untracked files: ignore that directory, restore its search permission, or review without untracked files"
         ),
+        Indirection::NameTooLong => format!(
+            "repo {sent}: A filesystem lookup needed for this review failed because the path or one of its components is too long. A shorter checkout can help when the full path is too long. A staged or range review may succeed if it avoids the failing lookup."
+        ),
         Indirection::UntrackedUnlooked => format!(
             "repo {sent}: an untracked entry or its target could not be inspected (for example, its full path may be too long for this system, or access to its target may be denied), so this server refuses the read with untracked files: ignore the entry, remove it, or review without untracked files; shortening the path helps only when length is the cause"
         ),
@@ -1381,10 +1388,12 @@ fn inside_refusal(sent: &str, why: deep_diff_forge_patch::Indirection) -> RpcErr
 
 /// What `review.change` says of a repository with a submodule whose Git directory it could not
 /// verify (lane C2 of 0.11.2, C2.8; review of part two, ruling 3 row 4): one fixed sentence that
-/// claims only what the look knows, naming only the path as sent.
+/// claims only what the look knows, naming only the path as sent. Since lane C2.10b, Astra's
+/// wording (review of C2.10b, M5): the look refuses for paths Git may treat as repositories, a
+/// tracked file replaced by a directory among them, where no submodule need exist.
 fn submodule_refusal(sent: &str) -> String {
     format!(
-        "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review."
+        "repo {sent}: This server could not establish that the working-tree paths Git may treat as repositories satisfy its allowed-root checks, so it refuses this working-tree review."
     )
 }
 

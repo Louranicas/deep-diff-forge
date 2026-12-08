@@ -2698,7 +2698,8 @@ fn an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git() {
 /// `.git` names a repository outside the roots, its `HEAD` a FIFO with no writer. Round 1's walk
 /// could not open the tracked directory, passed it, and Git's listing probed the nested `.git`
 /// and opened the FIFO. Now a `read_dir` error other than `NotFound` and `PermissionDenied` refuses
-/// as not looked at (`NestedUnlooked`). The `PermissionDenied` pass: the same layout under a tracked
+/// as not looked at (`NestedUnlooked`; a name too long for this system: `NameTooLong`, since lane
+/// C2.10b, KI-328). The `PermissionDenied` pass: the same layout under a tracked
 /// directory of mode 000, which Git, as the same user, cannot open either: answered, the outside
 /// FIFO not opened (a read that opened it would wait for the 5 s limit).
 #[test]
@@ -2738,8 +2739,8 @@ fn a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either(
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
     m.check(
         "long",
-        matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
-        "NestedUnlooked",
+        matches!(answer, Ok(Err(Indirection::NameTooLong))),
+        "NameTooLong",
         || {
             format!(
                 "{:?}",
@@ -2899,15 +2900,17 @@ fn a_nested_head_is_read_as_git_reads_it_and_a_doubt_enters_the_directory() {
 
 /// Review of C2.10, ruling row 4: every look of this lane gets a member whose names are past the
 /// system's bound by their absolute path while Git's relative names are not (each look joins the
-/// name to the top; Git names it from the top), and that error refuses as not looked at:
+/// name to the top; Git names it from the top), and that error refuses (since lane C2.10b,
+/// KI-328, with `NameTooLong` where the error is `ENAMETOOLONG`, the cause named; the same reads
+/// refused as before):
 /// - the look on the way (`OnTheWay`): a tracked file under a directory of 4,100 bytes by its
-///   absolute name, changed, staged and committed: `WayUnlooked` in every selection;
+///   absolute name, changed, staged and committed: `NameTooLong` in every selection;
 /// - the look at an untracked entry (`capture_untracked`): F1's member,
 ///   `an_untracked_entry_whose_type_cannot_be_read_is_refused_not_given_to_git`;
 /// - the walk's `read_dir`: F2's member,
 ///   `a_directory_the_walk_cannot_open_is_refused_unless_git_cannot_open_it_either`;
 /// - the walk's look at a `.git` (`nested_git_dir`): an untracked directory of 4,092 bytes whose
-///   `.git` (4,097) its `lstat` cannot reach: `NestedUnlooked`.
+///   `.git` (4,097) its `lstat` cannot reach: `NameTooLong`.
 ///
 /// The lengths are Linux's; on macOS, whose bound is 1,024 bytes, each is 3,072 bytes less
 /// ([`at_bound`]), so every member, F1's and F2's too, runs there at that bound (lane MAC2).
@@ -2945,8 +2948,8 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
         let answer = read_within(&r, &top.join("root"), &selection, untracked);
         m.check(
             &format!("way, {read}"),
-            matches!(answer, Ok(Err(Indirection::WayUnlooked))),
-            "WayUnlooked",
+            matches!(answer, Ok(Err(Indirection::NameTooLong))),
+            "NameTooLong",
             || format!("{:?}", answer.map(|a| a.map(|a| a.diff().changes().len()))),
         );
     }
@@ -2962,8 +2965,8 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
     let (answer, took) = within_untracked(&r, &top.join("root"), &quick(true));
     m.check(
         "nested",
-        matches!(answer, Ok(Err(Indirection::NestedUnlooked))),
-        "NestedUnlooked",
+        matches!(answer, Ok(Err(Indirection::NameTooLong))),
+        "NameTooLong",
         || {
             format!(
                 "{:?}",
@@ -3008,12 +3011,12 @@ fn a_name_past_the_bound_by_its_absolute_path_is_not_looked_at_and_refuses() {
 ///   lists no FIFO): the read with untracked files is answered without it, nothing opened (no
 ///   writer: a read that opened it would wait for the 5 s limit), and it is not among the omitted
 ///   entries either: it is absent from the answer without a word (Vesper L1; a register row);
-/// - an untracked directory whose metadata this process cannot inspect (mode 000) refuses the
-///   whole read with untracked files (`NestedUnlooked`, Astra M2), and each of the three
-///   remedies the sentence names answers it: ignoring that directory, reviewing without
-///   untracked files, restoring its search permission.
+/// - an untracked directory this process may not search (mode 000) was refused by 0.11.2
+///   (`NestedUnlooked`, Astra M2; register KI-327); since lane C2.10b it is answered as 0.11.1
+///   answered it, Git cannot search it either (`an_untracked_directory_git_cannot_search_is_answered_and_nothing_outside_is_read`);
+///   ignoring it, reviewing without untracked files and restoring its search permission answer too.
 #[test]
-fn a_fifo_already_present_is_absent_and_an_unsearchable_untracked_directory_refuses() {
+fn a_fifo_already_present_is_absent_and_an_unsearchable_untracked_directory_is_answered() {
     let scratch = Scratch::new("c210-r2-stated");
     let base = std::fs::canonicalize(scratch.path()).unwrap();
     let quick = |untracked: bool| GitAcquireOptions {
@@ -3041,19 +3044,15 @@ fn a_fifo_already_present_is_absent_and_an_unsearchable_untracked_directory_refu
     std::fs::create_dir_all(r.join("private")).unwrap();
     std::fs::write(r.join("private/f"), "p\n").unwrap();
     chmod(&r.join("private"), 0o000);
-    let (refused, _) = within_untracked(&r, &top.join("root"), &quick(true));
+    let (passed, _) = within_untracked(&r, &top.join("root"), &quick(true));
     let without = read_within(&r, &top.join("root"), &GitSelection::WorkingTree, false);
     std::fs::write(r.join(".gitignore"), "private/\n").unwrap();
     let (ignored, _) = within_untracked(&r, &top.join("root"), &quick(true));
     std::fs::remove_file(r.join(".gitignore")).unwrap();
     chmod(&r.join("private"), 0o755);
     let (restored, _) = within_untracked(&r, &top.join("root"), &quick(true));
-    assert!(
-        matches!(refused, Ok(Err(Indirection::NestedUnlooked))),
-        "private: {:?}",
-        refused.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
-    );
     for (remedy, answer) in [
+        ("as it is", passed),
         ("without untracked files", without),
         ("ignored", ignored),
         ("restored", restored),
@@ -3393,4 +3392,379 @@ fn an_index_path_that_leaves_the_work_tree_is_refused_before_any_look() {
             "{form}: {looked:?}"
         );
     }
+}
+
+/// A repository `<top>/<name>` outside the roots with one commit; its Git directory and the commit
+/// id (lane C2.10b).
+fn outside_committed(top: &Path, name: &str) -> (PathBuf, String) {
+    let o = top.join(name);
+    std::fs::create_dir_all(&o).unwrap();
+    git_out(&o, &["init", "-q"]);
+    std::fs::write(o.join("o.txt"), "C210B_OUTSIDE\n").unwrap();
+    git_out(&o, &["add", "-A"]);
+    git_out(&o, &["commit", "-qm", "outside"]);
+    let id = git_text(&o, &["rev-parse", "HEAD"]);
+    (o.join(".git"), id)
+}
+
+/// Lane C2.10b of 0.11.3 (register KI-327; ruling 0 row 1 and its addendum, Vesper's conditions):
+/// with untracked files, an untracked directory this process may not search was refused by 0.11.2
+/// (`NestedUnlooked`) where 0.11.1 answered. Git, as the same user, cannot look at its `.git` or
+/// open anything under it either (measured with Git 2.56.1 by the shim and the inotify watch of the
+/// lane's plan), so it is answered again where all three of [`git_cannot_search`]'s conditions hold
+/// (in the crate: `lstat` of the directory a directory; the kernel refuses a search of it; the
+/// `.git` look fails with EACCES). Members (the lane's fixture numbers):
+/// - answered: [00] mode 000 holding a file; [01] mode 000 holding a `.git` naming an outside
+///   repository; [05] mode 0400 holding `sub/.git` naming one; [07] mode 000 under a tracked
+///   directory; [11] mode 000 under an untracked directory. For [01] and [05] the answer holds
+///   nothing of the outside repository: its commit id is in no byte of the answer, and with an
+///   outside `HEAD` that is a FIFO with a writer the FIFO is not opened (the kernel's record of the
+///   open; the control: Git's own `ls-files --others` opens it through a searchable twin);
+/// - still refused: [02] mode 755, [03] mode 0100 (search only), [04] mode 0300 (write and
+///   search), each holding a `.git` naming an outside repository, which Git reads (`Nested`);
+///   [09] a mode-000 directory beside a 755 one that holds such a `.git` (`Nested`); [06] mode
+///   0400 holding a file Git lists and cannot read (`UntrackedUnlooked`); a mode-0400 TRACKED
+///   directory holding an untracked directory (its `lstat` fails: condition 1, `NestedUnlooked`,
+///   as in 0.11.2); a directory whose `.git` is a regular file of mode 000 (`lstat` succeeds:
+///   `Nested`, as in 0.11.2).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of members, each built, read and asserted in its row"
+)]
+fn an_untracked_directory_git_cannot_search_is_answered_and_nothing_outside_is_read() {
+    let scratch = Scratch::new("c210b-row1");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(true)
+    };
+    let (ogit, oid) = outside_committed(&base.join("outside"), "o");
+    let gitfile = |at: &Path, to: &Path| {
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::write(at.join(".git"), format!("gitdir: {}\n", to.display())).unwrap();
+    };
+    let mut m = Mismatches::default();
+    // (each member: its name, the directory whose mode it sets, the mode, what is expected)
+    let mut members: Vec<(&str, PathBuf, PathBuf, u32, Option<Indirection>)> = Vec::new();
+    let mut member = |name: &'static str, shut: &str, mode: u32, want: Option<Indirection>| {
+        let top = base.join(
+            name.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>(),
+        );
+        let r = c210_repo(&top, &["t/f"]);
+        members.push((name, r.clone(), r.join(shut), mode, want));
+        r
+    };
+    let r = member("[00] 000 holding a file", "private", 0o000, None);
+    std::fs::create_dir_all(r.join("private")).unwrap();
+    std::fs::write(r.join("private/x"), "x\n").unwrap();
+    let r = member(
+        "[01] 000 holding a .git naming outside",
+        "private",
+        0o000,
+        None,
+    );
+    gitfile(&r.join("private"), &ogit);
+    let r = member(
+        "[05] 0400 holding sub/.git naming outside",
+        "private",
+        0o400,
+        None,
+    );
+    gitfile(&r.join("private/sub"), &ogit);
+    let r = member(
+        "[07] 000 under a tracked directory",
+        "t/private",
+        0o000,
+        None,
+    );
+    std::fs::create_dir_all(r.join("t/private")).unwrap();
+    std::fs::write(r.join("t/private/x"), "x\n").unwrap();
+    let r = member(
+        "[11] 000 under an untracked directory",
+        "a/private",
+        0o000,
+        None,
+    );
+    std::fs::create_dir_all(r.join("a/private")).unwrap();
+    std::fs::write(r.join("a/private/x"), "x\n").unwrap();
+    for (name, mode) in [
+        ("[02] 755 holding a .git naming outside", 0o755),
+        ("[03] 0100 holding a .git naming outside", 0o100),
+        ("[04] 0300 holding a .git naming outside", 0o300),
+    ] {
+        let r = member(name, "private", mode, Some(Indirection::Nested));
+        gitfile(&r.join("private"), &ogit);
+    }
+    let r = member(
+        "[09] 000 beside a 755 directory holding a .git naming outside",
+        "private",
+        0o000,
+        Some(Indirection::Nested),
+    );
+    std::fs::create_dir_all(r.join("private")).unwrap();
+    gitfile(&r.join("open"), &ogit);
+    let r = member(
+        "[06] 0400 holding a file",
+        "private",
+        0o400,
+        Some(Indirection::UntrackedUnlooked),
+    );
+    std::fs::create_dir_all(r.join("private")).unwrap();
+    std::fs::write(r.join("private/x"), "x\n").unwrap();
+    let r = member(
+        "a tracked directory of mode 0400 holding an untracked directory",
+        "t",
+        0o400,
+        Some(Indirection::NestedUnlooked),
+    );
+    std::fs::create_dir_all(r.join("t/u")).unwrap();
+    std::fs::write(r.join("t/u/x"), "x\n").unwrap();
+    let r = member(
+        "a .git file of mode 000",
+        "n/.git",
+        0o000,
+        Some(Indirection::Nested),
+    );
+    gitfile(&r.join("n"), &ogit);
+    for (name, r, shut, mode, want) in &members {
+        chmod(shut, *mode);
+        let (answer, took) = within_untracked(r, r.parent().unwrap(), &quick);
+        chmod(shut, 0o755);
+        let got = match &answer {
+            Ok(Ok(a)) => {
+                let bytes = String::from_utf8_lossy(a.diff().patch_bytes()).into_owned();
+                let omitted = format!("{:?}", a.omitted_untracked());
+                if bytes.contains(&oid) || omitted.contains(&oid) {
+                    "answered WITH THE OUTSIDE COMMIT ID".to_owned()
+                } else {
+                    "answered".to_owned()
+                }
+            }
+            Ok(Err(why)) => format!("{why:?}"),
+            Err(e) => format!("error {e}"),
+        };
+        let expected = (*want).map_or_else(|| "answered".to_owned(), |why| format!("{why:?}"));
+        m.check(name, got == expected, &expected, || got.clone());
+        m.check(
+            &format!("{name}, time"),
+            took < std::time::Duration::from_secs(4),
+            "under 4 s",
+            || format!("{took:?}"),
+        );
+    }
+    // the outside HEAD a FIFO with a writer: not opened through a directory Git cannot search;
+    // the control: Git's own listing opens it through a searchable twin
+    for (name, shut_at, mode) in [
+        ("[01] 000, outside HEAD a fed FIFO", "private", 0o000),
+        ("[05] 0400, outside HEAD a fed FIFO", "private/sub", 0o400),
+    ] {
+        let top = base.join(format!("fed{mode:o}"));
+        let o = top.join("outside/fed");
+        std::fs::create_dir_all(&o).unwrap();
+        git_out(&o, &["init", "-q"]);
+        std::fs::remove_file(o.join(".git/HEAD")).unwrap();
+        let r = c210_repo(&top, &["t/f"]);
+        gitfile(&r.join(shut_at), &o.join(".git"));
+        let feeder = Feeder::start(&o.join(".git/HEAD"), "C210B_FED_HEAD");
+        chmod(&r.join("private"), mode);
+        let (answer, took) = within_untracked(&r, &top.join("root"), &quick);
+        chmod(&r.join("private"), 0o755);
+        let opened = feeder.finish();
+        m.check(
+            name,
+            matches!(answer, Ok(Ok(_))) && !opened,
+            "answered, the FIFO not opened",
+            || {
+                format!(
+                    "{:?}, opened {opened}",
+                    answer.map(|a| a.map(|a| a.omitted_untracked().to_vec()))
+                )
+            },
+        );
+        m.check(
+            &format!("{name}, time"),
+            took < std::time::Duration::from_secs(4),
+            "under 4 s",
+            || format!("{took:?}"),
+        );
+        // the control, a searchable twin: Git's own listing opens the outside HEAD (a FIFO with a
+        // writer) through it, which the feeder records (the member's directory removed first: its
+        // outside HEAD has no writer now)
+        std::fs::remove_dir_all(r.join("private")).unwrap();
+        let cg = top.join("outside/control");
+        std::fs::create_dir_all(cg.join("objects")).unwrap();
+        std::fs::create_dir_all(cg.join("refs")).unwrap();
+        let control = Feeder::start(&cg.join("HEAD"), "C210B_FED_HEAD");
+        let twin = r.join("twin");
+        gitfile(&twin, &cg);
+        let listed = Command::new("git")
+            .current_dir(&r)
+            .envs(ISOLATE)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .output()
+            .unwrap();
+        let control_opened = control.finish();
+        m.check(
+            &format!("{name}, control"),
+            listed.status.success() && control_opened,
+            "Git's own listing opens the outside HEAD of a searchable twin",
+            || format!("status {:?}, opened {control_opened}", listed.status),
+        );
+        std::fs::remove_dir_all(&twin).unwrap();
+    }
+    m.finish("an_untracked_directory_git_cannot_search_is_answered_and_nothing_outside_is_read");
+}
+
+/// Lane C2.10b (KI-327), Vesper's negative member, macOS only (it runs on CI's macOS job), as
+/// ruling 1 extends it: `D` searchable, `D/.git` naming an outside repository (a symbolic link to
+/// its Git directory, and a `.git` file naming it), an entry `D/.ddf-search-probe` (the name round
+/// 1's search check looked up), and an ACL on both entries that denies reading their attributes
+/// (`chmod -h +a "user:<me> deny readattr"`) while the search of `D` and the read of the outside
+/// `HEAD` stay allowed. Where `lstat(D/.git)` then fails with EACCES, the read with untracked files
+/// stays refused (`NestedUnlooked`: the kernel lets this process search `D`, so condition 2 of
+/// `git_cannot_search` does not hold), the outside commit id is in no byte of an answer, and an
+/// outside `HEAD` that is a FIFO with a writer is not opened. The positive control (the Claude
+/// reviewer, ruled in): Git's own `git ls-files --others` under the same ACL opens that outside
+/// `HEAD` for at least one form, so a green member shows the input is one Git reads through. The
+/// member never passes without having run: an ACL that cannot be set, an `lstat` of `D/.git` or of
+/// the probe entry that does not fail with EACCES, or a control Git's listing does not meet fails it with "NOT RUN" or
+/// "CONTROL NOT MET" and what each call returned (the ACL's status, `lstat` of `.git` and of the
+/// probe entry, the search check's answer, whether the product's read and Git's listing opened the
+/// outside `HEAD`), so that its result on CI says which input the system gave. The plant that
+/// puts round 1's named `lstat` back in place of the search check turns it red (a CI-only run).
+#[cfg(target_os = "macos")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of forms, each built, read, controlled and asserted in its row"
+)]
+fn an_acl_that_denies_reading_git_attributes_keeps_the_refusal_on_macos() {
+    let scratch = Scratch::new("c210b-macos-acl");
+    let base = std::fs::canonicalize(scratch.path()).unwrap();
+    let quick = GitAcquireOptions {
+        time_limit: std::time::Duration::from_secs(5),
+        ..options(true)
+    };
+    let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let acl = |op: &str, what: String, at: &Path| {
+        Command::new("chmod")
+            .arg("-h")
+            .arg(op)
+            .args((!what.is_empty()).then_some(what))
+            .arg(at)
+            .output()
+            .unwrap()
+    };
+    let mut m = Mismatches::default();
+    let mut controls = Vec::new();
+    for (form, fed) in [
+        ("link", false),
+        ("link", true),
+        ("gitfile", false),
+        ("gitfile", true),
+    ] {
+        let name = format!(
+            "{form}{}",
+            if fed { ", outside HEAD a fed FIFO" } else { "" }
+        );
+        let top = base.join(format!("{form}-{fed}"));
+        let (ogit, oid) = outside_committed(&top.join("outside"), "o");
+        let r = c210_repo(&top, &["t/f"]);
+        let d = r.join("D");
+        std::fs::create_dir_all(&d).unwrap();
+        if form == "link" {
+            std::os::unix::fs::symlink(&ogit, d.join(".git")).unwrap();
+        } else {
+            std::fs::write(d.join(".git"), format!("gitdir: {}\n", ogit.display())).unwrap();
+        }
+        std::fs::write(d.join(".ddf-search-probe"), "p\n").unwrap();
+        if fed {
+            std::fs::remove_file(ogit.join("HEAD")).unwrap();
+        }
+        let feeder = fed.then(|| Feeder::start(&ogit.join("HEAD"), "C210B_ACL_FED"));
+        let deny = format!("user:{user} deny readattr");
+        let set_git = acl("+a", deny.clone(), &d.join(".git"));
+        let set_probe = acl("+a", deny, &d.join(".ddf-search-probe"));
+        let looked = std::fs::symlink_metadata(d.join(".git"));
+        let probed = std::fs::symlink_metadata(d.join(".ddf-search-probe"));
+        let search = rustix::fs::accessat(
+            rustix::fs::CWD,
+            d.as_path(),
+            rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        );
+        let (answer, _) = within_untracked(&r, &top.join("root"), &quick);
+        let opened = feeder.is_some_and(Feeder::finish);
+        // the control: Git's own listing under the same ACL
+        let control = fed.then(|| {
+            std::fs::remove_file(ogit.join("HEAD")).unwrap();
+            let feeder = Feeder::start(&ogit.join("HEAD"), "C210B_ACL_FED");
+            let listed = Command::new("git")
+                .current_dir(&r)
+                .envs(ISOLATE)
+                .args(["ls-files", "--others", "--exclude-standard", "-z"])
+                .output()
+                .unwrap();
+            (listed.status, feeder.finish())
+        });
+        let _ = acl("-N", String::new(), &d.join(".git"));
+        let _ = acl("-N", String::new(), &d.join(".ddf-search-probe"));
+        let seen = format!(
+            "ACL on .git {:?}, on the probe {:?}; lstat(D/.git) {looked:?}; lstat(D/.ddf-search-probe) {probed:?}; the search check {search:?}; the product's read {:?} opened the outside HEAD: {opened}; Git's own listing (status, opened): {control:?}",
+            set_git.status,
+            set_probe.status,
+            answer.as_ref().map(|a| a.as_ref().map(|_| ()))
+        );
+        eprintln!("{name}: {seen}");
+        if let Some((_, true)) = control {
+            controls.push(name.clone());
+        }
+        if !set_git.status.success() || !set_probe.status.success() {
+            m.check(&name, false, "the ACL set", || {
+                format!(
+                    "NOT RUN: the ACL could not be set: {}{}; {seen}",
+                    String::from_utf8_lossy(&set_git.stderr),
+                    String::from_utf8_lossy(&set_probe.stderr)
+                )
+            });
+            continue;
+        }
+        let eacces = |found: &std::io::Result<std::fs::Metadata>| {
+            found.as_ref().err().and_then(std::io::Error::raw_os_error) == Some(13)
+        };
+        // (both are the input: a pass shows the system gave EACCES for both entries in a directory
+        // that may be searched, which a passing run prints nothing of; ruling 1, the CI note)
+        if !eacces(&looked) || !eacces(&probed) {
+            m.check(
+                &name,
+                false,
+                "lstat of D/.git and of the probe entry failing with EACCES",
+                || format!("NOT RUN: the ACL was set; {seen}"),
+            );
+            continue;
+        }
+        let leaked = match &answer {
+            Ok(Ok(a)) => String::from_utf8_lossy(a.diff().patch_bytes()).contains(&oid),
+            _ => false,
+        };
+        m.check(
+            &name,
+            matches!(answer, Ok(Err(Indirection::NestedUnlooked))) && !leaked && !opened,
+            "NestedUnlooked, no outside commit id, the FIFO not opened",
+            || format!("leaked {leaked}; {seen}"),
+        );
+    }
+    m.check(
+        "the positive control",
+        !controls.is_empty(),
+        "Git's own listing opening the outside HEAD under the ACL for at least one form",
+        || "CONTROL NOT MET: no form's listing opened it (each form's line above)".to_owned(),
+    );
+    m.finish("an_acl_that_denies_reading_git_attributes_keeps_the_refusal_on_macos");
 }
