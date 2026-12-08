@@ -1135,4 +1135,10 @@ fn an_eval_that_fails_names_its_corpus() {
         "the control: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // (ruling 1 row 8, the Claude reviewer's L6: a run that scored its corpus prints no note)
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("note:"),
+        "the control prints no note: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
