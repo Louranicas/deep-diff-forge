@@ -29,6 +29,10 @@
 // shell, YAML and Rust in turn, made so that four copies fit and the fifth is cut part-way): a
 // budget not charged for any one of Python, JavaScript, Go, shell or YAML fails on them.
 //
+// And in a Python, JavaScript (TypeScript) or Go file, a token of release 0.8.3's rules that its
+// view of a changed line shows is evidence, with no exception: a token beside a character past
+// ASCII is read in these languages (lane UNI-2; KI-379 is a stated limit).
+//
 //
 // And the same lines as hunks of three lines with unseen lines between them (eighth independent
 // review, IR8-M-2: nothing but the views called `hunk_signals_alone`, and no target held what
@@ -253,8 +257,12 @@ fuzz_target!(|data: &[u8]| {
                 signal.label()
             );
         }
-        if Language::of(path, None) == Some(Language::Rust) {
-            released_reading_is_found(file);
+        match Language::of(path, None) {
+            Some(Language::Rust) => released_reading_is_found(file),
+            Some(language @ (Language::Python | Language::JavaScript | Language::Go)) => {
+                released_reading_is_found_in(file, language);
+            }
+            _ => {}
         }
     }
 });
@@ -382,6 +390,75 @@ fn released_reading_is_found(file: &deep_diff_forge_core::ReviewFile) {
                                 && e.line == number
                         }),
                     "0.8.3 reads `{token}` on line {number} ({side:?}) and it is not evidence: {:?}",
+                    line.text
+                );
+            }
+        }
+    }
+}
+
+/// The token rules of release 0.8.3 (its table, which 0.8.4 kept) for Python, JavaScript and Go
+/// files that this target derives again from that release's view alone (lane UNI-2): a token and
+/// its signal, on added lines.
+fn released_tokens(language: Language) -> Rules {
+    match language {
+        Language::Python => &[
+            ("eval(", EvidenceSignal::DynamicEval),
+            ("subprocess.", EvidenceSignal::ProcessSpawn),
+            ("http.client", EvidenceSignal::NetworkFetch),
+        ],
+        Language::JavaScript => &[
+            ("eval(", EvidenceSignal::DynamicEval),
+            ("execSync(", EvidenceSignal::ProcessSpawn),
+            ("XMLHttpRequest", EvidenceSignal::NetworkFetch),
+        ],
+        Language::Go => &[
+            ("exec.Command(", EvidenceSignal::ProcessSpawn),
+            ("http.Get(", EvidenceSignal::NetworkFetch),
+        ],
+        _ => &[],
+    }
+}
+
+/// Whether `token` stands in `view` (release 0.8.3's view of a line of a Python, JavaScript or
+/// Go file) where that release found it: ASCII boundaries, with no exception (lane UNI-2, ruling
+/// 1: a token beside a character past ASCII is read in these languages, KI-379).
+fn of_0_8_3_in(view: &str, token: &str) -> bool {
+    let bytes = view.as_bytes();
+    let name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let ends_in_name = token.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    view.match_indices(token).any(|(at, _)| {
+        let end = at + token.len();
+        (at == 0 || !(name(bytes[at - 1]) || b".$".contains(&bytes[at - 1])))
+            && (!ends_in_name || bytes.get(end).is_none_or(|b| !name(*b)))
+    })
+}
+
+/// What release 0.8.3's token rules for a Python, JavaScript or Go file find in its view of a
+/// changed line ([`released_tokens`], [`of_0_8_3_in`]) is in the file's evidence (lane UNI-2: the
+/// floor, with no exception in these languages).
+fn released_reading_is_found_in(file: &deep_diff_forge_core::ReviewFile, language: Language) {
+    let evidence = file_evidence(file);
+    for hunk in &file.patch_twin.hunks {
+        let mut new = ScanState::default();
+        for line in &hunk.lines {
+            if line.kind == PatchLineKind::Removed {
+                continue;
+            }
+            let view = code_view(language, &line.text, &mut new);
+            let (PatchLineKind::Added, Some(number)) = (line.kind, line.new_line) else {
+                continue;
+            };
+            for (token, signal) in released_tokens(language) {
+                assert!(
+                    !of_0_8_3_in(&view, token)
+                        || evidence.iter().any(|e| {
+                            e.hunk == hunk.id
+                                && e.signal == *signal
+                                && e.side == Side::New
+                                && e.line == number
+                        }),
+                    "0.8.3 reads `{token}` on line {number} of a {language:?} file and it is not evidence: {:?}",
                     line.text
                 );
             }
