@@ -2902,48 +2902,80 @@ fn head_names_a_ref(head: &Path) -> bool {
 /// `EACCES`: 13 on Linux, the BSDs and macOS.
 const EACCES: i32 = 13;
 
-/// The name looked up in a directory to ask the kernel whether this process may search it
-/// ([`searchable`], [`git_cannot_search`]); whether it exists does not matter.
-const SEARCH_PROBE: &str = ".ddf-search-probe";
-
 /// Whether the untracked directory `dir`, whose `.git` this process's `lstat` could not look at
 /// (`dotgit`, that error), is one this process may not search, so that Git, run by this process
 /// as the same user, cannot look at `dir/.git` or open anything under `dir` either (lane C2.10b,
 /// KI-327; measured with Git 2.56.1 by the shim and the inotify watch of the lane's plan (no
 /// `strace` on the measuring machine): for a directory of mode 000 its `git ls-files --others` got
 /// EACCES on `stat dir/.git`, `lstat dir/.git/HEAD` and `opendir dir/`; for mode 0400 `opendir`
-/// succeeded and every name under it gave EACCES; the watch on the outside tree was silent). All
-/// three, each decided on the raw errno
-/// (`EACCES` exactly: never `EPERM`, which Rust's `PermissionDenied` also covers, `ELOOP`,
-/// `ENOTDIR` or any other), as Vesper's answer to the design question sets them:
-/// 1. `lstat(dir)` succeeds and finds a directory (the way to it may be searched);
-/// 2. the kernel refuses this process a search of `dir` itself: an `lstat` of a name in it
-///    ([`SEARCH_PROBE`]) fails with `EACCES` (found or not found means it may be searched). An
-///    ACL that denies reading `.git`'s attributes but allows the search (possible on macOS) does
-///    not meet this, and Git could then still read through `.git`: refused, as before;
-/// 3. `lstat(dir/.git)` failed with `EACCES` (`dotgit`).
+/// succeeded and every name under it gave EACCES; the watch on the outside tree was silent).
+/// [`search_refused`] decides on the three results; this makes the two calls it needs.
 ///
 /// This assumes that the Git this server starts runs with this process's credentials and in its
-/// security context (`SECURITY.md`, the repository-read row); a change of the directory between
-/// this look and Git's listing is the stated limit L3b.
+/// security context (`SECURITY.md`, L2f); a change of the directory between this look and Git's
+/// listing is the stated limit L3b.
 fn git_cannot_search(dir: &Path, dotgit: &std::io::Error) -> bool {
+    let kind = std::fs::symlink_metadata(dir).map(|found| found.file_type().is_dir());
+    search_refused(&kind, &search_of(dir), dotgit)
+}
+
+/// The decision of [`git_cannot_search`] on its three results, each on the raw errno (`EACCES`
+/// exactly: never `EPERM`, which Rust's `PermissionDenied` also covers, `ELOOP`, `ENOTDIR`, an
+/// error with no errno, or any other), as Vesper's answer to the design question and ruling 1
+/// of lane C2.10b set them:
+/// 1. `kind`: `lstat(dir)` succeeded and found a directory (the way to it may be searched);
+/// 2. `search`: the kernel refused this process, by its effective credentials, a search of `dir`
+///    itself ([`search_of`]). An ACL that denies reading `.git`'s attributes but allows the
+///    search (possible on macOS) does not meet this, and Git could then still read through
+///    `.git`: refused, as before. (Round 1 asked it by an `lstat` of a fixed name in `dir`, which
+///    an entry of that name, with the same ACL, answered with EACCES in a directory that may be
+///    searched: the three readers of round 1.)
+/// 3. `dotgit`: `lstat(dir/.git)` failed with `EACCES`.
+fn search_refused(
+    kind: &std::io::Result<bool>,
+    search: &std::io::Result<()>,
+    dotgit: &std::io::Error,
+) -> bool {
     let denied = |error: &std::io::Error| error.raw_os_error() == Some(EACCES);
-    denied(dotgit)
-        && std::fs::symlink_metadata(dir).is_ok_and(|found| found.file_type().is_dir())
-        && std::fs::symlink_metadata(dir.join(SEARCH_PROBE)).is_err_and(|error| denied(&error))
+    matches!(kind, Ok(true)) && search.as_ref().is_err_and(denied) && denied(dotgit)
+}
+
+/// The kernel's answer, by this process's effective credentials, to whether it may search the
+/// directory `dir`: `faccessat(<dir's parent>, <dir's name>, X_OK, AT_EACCESS)` through `rustix`
+/// (by reading `rustix` 1.1.6: on Linux its raw backend makes the `faccessat2` system call, and
+/// only where the kernel lacks it (ENOSYS) and the real and effective ids are equal the
+/// `faccessat` one; otherwise it answers ENOSYS. On macOS it calls the C library's `faccessat`
+/// where it exists, else answers ENOSYS. No path reads mode bits in place of the kernel). A
+/// parent that cannot be opened is an error with no errno: no search refusal is established.
+fn search_of(dir: &Path) -> std::io::Result<()> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(std::io::Error::other("no parent to ask from"));
+    };
+    let parent = std::fs::File::open(parent)
+        .map_err(|_| std::io::Error::other("the parent could not be opened"))?;
+    rustix::fs::accessat(
+        &parent,
+        name,
+        rustix::fs::Access::EXEC_OK,
+        rustix::fs::AtFlags::EACCESS,
+    )
+    .map_err(std::io::Error::from)
 }
 
 /// Whether this process may search the directory `dir`, as Git's `access(dir, X_OK)` asks of the
-/// same user: the kernel is asked by an `lstat` of a name in it, which a missing search
-/// permission refuses (EACCES) whatever grants it (mode bits, an ACL, the owner). Found or not
-/// found: searchable; anything else: not known, so "no", and the walk enters the directory
-/// (review of C2.10, R2 and ruling row 11: round 1 read the mode's `0o111` bits, which an ACL can
-/// contradict).
+/// same user: the kernel is asked (`faccessat(AT_FDCWD, dir, X_OK, 0)`, Git's own call; lane
+/// C2.10b replaced an `lstat` of a fixed name in `dir`, which an entry of that name could answer),
+/// whatever grants the search (mode bits, an ACL, the owner). Granted: searchable; anything else:
+/// not known, so "no", and the walk enters the directory (review of C2.10, R2 and ruling row 11:
+/// round 1 read the mode's `0o111` bits, which an ACL can contradict).
 fn searchable(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir.join(SEARCH_PROBE)) {
-        Ok(_) => true,
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    }
+    rustix::fs::accessat(
+        rustix::fs::CWD,
+        dir,
+        rustix::fs::Access::EXEC_OK,
+        rustix::fs::AtFlags::empty(),
+    )
+    .is_ok()
 }
 
 /// Acquire `selection` from the repository containing `repo`.
@@ -4452,6 +4484,104 @@ mod runner_tests {
     /// that denies reading `.git`'s attributes and allows the search gives on macOS): not passed
     /// (plant: condition 2 removed or replaced by success turns this red); `EACCES` where `dir`
     /// is not there or is a regular file: not passed (plant: condition 1 removed).
+    /// One case of [`the_search_decision_takes_eacces_only_from_each_of_the_three_results`]: its
+    /// name, the three results, whether the directory is passed.
+    type Case = (
+        &'static str,
+        std::io::Result<bool>,
+        std::io::Result<()>,
+        std::io::Error,
+        bool,
+    );
+
+    /// Lane C2.10b, ruling 1 row 3 (the Claude reviewer's finding 2): the decision on the three
+    /// results, each on the raw errno, with every result injected: passed only for a directory,
+    /// a search refused with EACCES and a `.git` look refused with EACCES. The search result
+    /// EPERM, ELOOP, ENOTDIR, ENOSYS, an error with no errno (a `PermissionDenied` made by
+    /// kind), or success: not passed (plant: the search result accepted by its `ErrorKind`).
+    #[test]
+    fn the_search_decision_takes_eacces_only_from_each_of_the_three_results() {
+        let errno = std::io::Error::from_raw_os_error;
+        let (eperm, enotdir, eio) = (1, 20, 5);
+        let (eloop, enosys) = if cfg!(target_os = "linux") {
+            (40, 38)
+        } else {
+            (62, 78)
+        };
+        let dir = || -> std::io::Result<bool> { Ok(true) };
+        let no_errno =
+            || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "made by its kind");
+        let mut got = Vec::new();
+        let cases: Vec<Case> = vec![
+            ("all three", dir(), Err(errno(EACCES)), errno(EACCES), true),
+            ("search granted", dir(), Ok(()), errno(EACCES), false),
+            (
+                "search EPERM",
+                dir(),
+                Err(errno(eperm)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search ELOOP",
+                dir(),
+                Err(errno(eloop)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search ENOTDIR",
+                dir(),
+                Err(errno(enotdir)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search ENOSYS",
+                dir(),
+                Err(errno(enosys)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search, no errno",
+                dir(),
+                Err(no_errno()),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "not a directory",
+                Ok(false),
+                Err(errno(EACCES)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "lstat of dir EACCES",
+                Err(errno(EACCES)),
+                Err(errno(EACCES)),
+                errno(EACCES),
+                false,
+            ),
+            (".git EPERM", dir(), Err(errno(EACCES)), errno(eperm), false),
+            (".git EIO", dir(), Err(errno(EACCES)), errno(eio), false),
+            (
+                ".git, no errno",
+                dir(),
+                Err(errno(EACCES)),
+                no_errno(),
+                false,
+            ),
+        ];
+        for (member, kind, search, dotgit, passed) in cases {
+            if search_refused(&kind, &search, &dotgit) != passed {
+                got.push(format!("{member}: expected passed={passed}"));
+            }
+        }
+        assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
     #[test]
     fn a_directory_is_passed_as_unsearchable_only_on_eacces_and_a_search_the_kernel_refuses() {
         use std::os::unix::fs::PermissionsExt as _;

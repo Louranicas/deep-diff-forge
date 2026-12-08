@@ -3618,19 +3618,29 @@ fn an_untracked_directory_git_cannot_search_is_answered_and_nothing_outside_is_r
     m.finish("an_untracked_directory_git_cannot_search_is_answered_and_nothing_outside_is_read");
 }
 
-/// Lane C2.10b (KI-327), Vesper's negative member, macOS only (it runs on CI's macOS job): `D`
-/// searchable, `D/.git` naming an outside repository (a symbolic link to its Git directory, and a
-/// `.git` file naming it), and an ACL on `D/.git` that denies reading its attributes
+/// Lane C2.10b (KI-327), Vesper's negative member, macOS only (it runs on CI's macOS job), as
+/// ruling 1 extends it: `D` searchable, `D/.git` naming an outside repository (a symbolic link to
+/// its Git directory, and a `.git` file naming it), an entry `D/.ddf-search-probe` (the name round
+/// 1's search check looked up), and an ACL on both entries that denies reading their attributes
 /// (`chmod -h +a "user:<me> deny readattr"`) while the search of `D` and the read of the outside
 /// `HEAD` stay allowed. Where `lstat(D/.git)` then fails with EACCES, the read with untracked files
-/// stays refused (`NestedUnlooked`: the search of `D` is allowed, so condition 2 of
+/// stays refused (`NestedUnlooked`: the kernel lets this process search `D`, so condition 2 of
 /// `git_cannot_search` does not hold), the outside commit id is in no byte of an answer, and an
-/// outside `HEAD` that is a FIFO with a writer is not opened. The member never passes without
-/// having run: an ACL that cannot be set, or an `lstat` that does not fail with EACCES, fails it
-/// with "NOT RUN" and what `lstat(D/.git)` returned, so that its result on CI says which input the
-/// system gave.
+/// outside `HEAD` that is a FIFO with a writer is not opened. The positive control (the Claude
+/// reviewer, ruled in): Git's own `git ls-files --others` under the same ACL opens that outside
+/// `HEAD` for at least one form, so a green member shows the input is one Git reads through. The
+/// member never passes without having run: an ACL that cannot be set, an `lstat` of `D/.git` or of
+/// the probe entry that does not fail with EACCES, or a control Git's listing does not meet fails it with "NOT RUN" or
+/// "CONTROL NOT MET" and what each call returned (the ACL's status, `lstat` of `.git` and of the
+/// probe entry, the search check's answer, whether the product's read and Git's listing opened the
+/// outside `HEAD`), so that its result on CI says which input the system gave. The plant that
+/// puts round 1's named `lstat` back in place of the search check turns it red (a CI-only run).
 #[cfg(target_os = "macos")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of forms, each built, read, controlled and asserted in its row"
+)]
 fn an_acl_that_denies_reading_git_attributes_keeps_the_refusal_on_macos() {
     let scratch = Scratch::new("c210b-macos-acl");
     let base = std::fs::canonicalize(scratch.path()).unwrap();
@@ -3642,7 +3652,17 @@ fn an_acl_that_denies_reading_git_attributes_keeps_the_refusal_on_macos() {
         .unwrap()
         .trim()
         .to_owned();
+    let acl = |op: &str, what: String, at: &Path| {
+        Command::new("chmod")
+            .arg("-h")
+            .arg(op)
+            .args((!what.is_empty()).then_some(what))
+            .arg(at)
+            .output()
+            .unwrap()
+    };
     let mut m = Mismatches::default();
+    let mut controls = Vec::new();
     for (form, fed) in [
         ("link", false),
         ("link", true),
@@ -3663,42 +3683,70 @@ fn an_acl_that_denies_reading_git_attributes_keeps_the_refusal_on_macos() {
         } else {
             std::fs::write(d.join(".git"), format!("gitdir: {}\n", ogit.display())).unwrap();
         }
-        let feeder = fed.then(|| {
+        std::fs::write(d.join(".ddf-search-probe"), "p\n").unwrap();
+        if fed {
             std::fs::remove_file(ogit.join("HEAD")).unwrap();
-            Feeder::start(&ogit.join("HEAD"), "C210B_ACL_FED")
-        });
-        let acl = Command::new("chmod")
-            .arg("-h")
-            .arg("+a")
-            .arg(format!("user:{user} deny readattr"))
-            .arg(d.join(".git"))
-            .output()
-            .unwrap();
+        }
+        let feeder = fed.then(|| Feeder::start(&ogit.join("HEAD"), "C210B_ACL_FED"));
+        let deny = format!("user:{user} deny readattr");
+        let set_git = acl("+a", deny.clone(), &d.join(".git"));
+        let set_probe = acl("+a", deny, &d.join(".ddf-search-probe"));
         let looked = std::fs::symlink_metadata(d.join(".git"));
-        eprintln!(
-            "{name}: chmod +a status {:?}; lstat(D/.git) returned {looked:?}",
-            acl.status
+        let probed = std::fs::symlink_metadata(d.join(".ddf-search-probe"));
+        let search = rustix::fs::accessat(
+            rustix::fs::CWD,
+            d.as_path(),
+            rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
         );
         let (answer, _) = within_untracked(&r, &top.join("root"), &quick);
-        let _ = Command::new("chmod")
-            .args(["-h", "-N"])
-            .arg(d.join(".git"))
-            .status();
         let opened = feeder.is_some_and(Feeder::finish);
-        if !acl.status.success() {
+        // the control: Git's own listing under the same ACL
+        let control = fed.then(|| {
+            std::fs::remove_file(ogit.join("HEAD")).unwrap();
+            let feeder = Feeder::start(&ogit.join("HEAD"), "C210B_ACL_FED");
+            let listed = Command::new("git")
+                .current_dir(&r)
+                .envs(ISOLATE)
+                .args(["ls-files", "--others", "--exclude-standard", "-z"])
+                .output()
+                .unwrap();
+            (listed.status, feeder.finish())
+        });
+        let _ = acl("-N", String::new(), &d.join(".git"));
+        let _ = acl("-N", String::new(), &d.join(".ddf-search-probe"));
+        let seen = format!(
+            "ACL on .git {:?}, on the probe {:?}; lstat(D/.git) {looked:?}; lstat(D/.ddf-search-probe) {probed:?}; the search check {search:?}; the product's read {:?} opened the outside HEAD: {opened}; Git's own listing (status, opened): {control:?}",
+            set_git.status,
+            set_probe.status,
+            answer.as_ref().map(|a| a.as_ref().map(|_| ()))
+        );
+        eprintln!("{name}: {seen}");
+        if let Some((_, true)) = control {
+            controls.push(name.clone());
+        }
+        if !set_git.status.success() || !set_probe.status.success() {
             m.check(&name, false, "the ACL set", || {
                 format!(
-                    "NOT RUN: the ACL could not be set: {}",
-                    String::from_utf8_lossy(&acl.stderr)
+                    "NOT RUN: the ACL could not be set: {}{}; {seen}",
+                    String::from_utf8_lossy(&set_git.stderr),
+                    String::from_utf8_lossy(&set_probe.stderr)
                 )
             });
             continue;
         }
-        let eacces = looked.as_ref().err().and_then(std::io::Error::raw_os_error) == Some(13);
-        if !eacces {
-            m.check(&name, false, "lstat(D/.git) failing with EACCES", || {
-                format!("NOT RUN: the ACL was set and lstat(D/.git) returned {looked:?}")
-            });
+        let eacces = |found: &std::io::Result<std::fs::Metadata>| {
+            found.as_ref().err().and_then(std::io::Error::raw_os_error) == Some(13)
+        };
+        // (both are the input: a pass shows the system gave EACCES for both entries in a directory
+        // that may be searched, which a passing run prints nothing of; ruling 1, the CI note)
+        if !eacces(&looked) || !eacces(&probed) {
+            m.check(
+                &name,
+                false,
+                "lstat of D/.git and of the probe entry failing with EACCES",
+                || format!("NOT RUN: the ACL was set; {seen}"),
+            );
             continue;
         }
         let leaked = match &answer {
@@ -3709,13 +3757,14 @@ fn an_acl_that_denies_reading_git_attributes_keeps_the_refusal_on_macos() {
             &name,
             matches!(answer, Ok(Err(Indirection::NestedUnlooked))) && !leaked && !opened,
             "NestedUnlooked, no outside commit id, the FIFO not opened",
-            || {
-                format!(
-                    "{:?}, leaked {leaked}, opened {opened}",
-                    answer.map(|a| a.map(|_| ()))
-                )
-            },
+            || format!("leaked {leaked}; {seen}"),
         );
     }
+    m.check(
+        "the positive control",
+        !controls.is_empty(),
+        "Git's own listing opening the outside HEAD under the ACL for at least one form",
+        || "CONTROL NOT MET: no form's listing opened it (each form's line above)".to_owned(),
+    );
     m.finish("an_acl_that_denies_reading_git_attributes_keeps_the_refusal_on_macos");
 }
