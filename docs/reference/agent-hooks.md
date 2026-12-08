@@ -336,8 +336,11 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   has a recorded FAIL in this project's ledger: this stop did not judge it again, and `agent
   verify-branch` refuses it until a person clears it. A ref that was absent or pointed
   elsewhere when this session began now leads to this commit; its starting value did not."
-  (FAIL STANDS or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its recorded class are said, in
-  full once in the session and then counted at every stop while it is true. It is words beside
+  (FAIL STANDS or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its
+  recorded class are said. Each eligible commit is named in full at most once per session.
+  Those that are still eligible and are not named in full at this stop are counted, including
+  any that have not yet fit (as every note: at most five in full at one stop, 32 remembered as
+  said; "A hook never fails its client, and a failure is never silence", below). It is words beside
   the decision: it never holds a stop, is no unit of the session, writes nothing to the ledger,
   and names only a commit that `agent verify-branch` refuses today: an uncleared recorded
   FAIL, FAIL STANDS or HOLD, decided by the verifier's own code (a clearance record takes a
