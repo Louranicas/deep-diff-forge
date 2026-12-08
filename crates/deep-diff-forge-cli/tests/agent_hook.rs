@@ -22898,6 +22898,40 @@ fn the_standing_line_names_a_commit_only_while_verify_branch_refuses_it() {
     }
 }
 
+/// Lane HOOKS-2, ruling 1, row 6 (Vesper's and Astra's choice: the literal rule, its consequence
+/// stated): a local branch the later session creates at an unchanged `main` whose history holds
+/// a commit with a recorded FAIL leads to that commit, and its value at the start (absent) did
+/// not: the line names it, in full once, and the next stop counts it; `main`, unchanged, says
+/// nothing by itself (the "history" shape of the member above).
+#[test]
+fn a_new_branch_at_a_main_that_holds_a_failed_commit_names_it_once() {
+    let scratch = Scratch::new("hook-standing-new-branch");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    start(&root, "s1");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let _ = stop_from(&root, "s1", &script);
+    git(&root, &["merge", "--quiet", "--ff-only", "feature"]);
+    git(&root, &["branch", "--quiet", "-D", "feature"]);
+    start(&root, "s2");
+    assert_eq!(
+        stop_from(&root, "s2", &script),
+        Value::Null,
+        "{}",
+        what_the_hooks_did()
+    );
+    git(&root, &["branch", "fix"]);
+    let first = allowed(&stop_from(&root, "s2", &script)).to_owned();
+    assert!(first.contains(&standing_words(&work, "FAIL")), "{first}");
+    let second = allowed(&stop_from(&root, "s2", &script)).to_owned();
+    assert!(!second.contains(&work), "named in full again: {second}");
+    assert!(second.contains("a commit with a recorded verdict"), "not counted: {second}");
+    assert_eq!(runs(&log), 1);
+}
+
 // ---- Lane CLI-2 of 0.11.3 (register KI-362): its members, kept together here ----
 
 /// [`doctor_gate`] with `env` added to its environment.

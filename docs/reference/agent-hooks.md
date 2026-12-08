@@ -342,7 +342,11 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   the worst outcome stands). A ref that already led to the commit when
   the session began says nothing, even when it is deleted and made again or moved on over it
   (the state-delta boundary): a session whose `main` already held a failed commit is not told
-  of it. The refs are recorded by the session's first hook: each local branch's and
+  of it. A ref that did not exist at the start is one whose starting value did not lead to the
+  commit: a local branch the session creates at an unchanged `main` whose history holds a
+  commit with a recorded FAIL names that commit, in full once in the session and then counted
+  (`git branch fix` there: measured by the member
+  `a_new_branch_at_a_main_that_holds_a_failed_commit_names_it_once`). The refs are recorded by the session's first hook: each local branch's and
   remote-tracking ref's whole name as a SHA-256
   under its own tag, with the commit it leads to, sorted, each name once, at most 100,000
   (counted by Git before anything is read whole), in a file beside the state
