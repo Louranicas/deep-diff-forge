@@ -1970,8 +1970,13 @@ fn same_tree(listed: &Path, repo: &Path) -> bool {
         )
 }
 
-/// [`named_commits_seen`], each working tree looked at with `look` ([`looked_at`]).
-fn named_commits_looked(
+/// [`named_commits_seen`], each working tree looked at with `look` ([`looked_at`]): the tests
+/// of this crate and of its callers give a look that fails (lane HOOKS-2, ruling 1, row 7). A
+/// caller's release build gives the system's look; nothing it reads chooses another.
+///
+/// # Errors
+/// As [`named_commits`].
+pub fn named_commits_looked(
     repo: &Path,
     which: Named,
     options: &GitAcquireOptions,
