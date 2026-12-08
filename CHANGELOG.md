@@ -13,11 +13,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   would look into could not be looked at …") where 0.11.1 answered. Git cannot search such a directory
   either: for modes 000 and 0400 and another owner's closed directory, Git 2.56.1's untracked listing
   got EACCES at its `.git` and under it, and nothing outside the roots was opened (measured by the
-  shim and the inotify watch of the lane; there is no `strace` on the measuring machine). The directory is now passed and not entered when the kernel refuses this process, by its effective credentials, a search of it (`faccessat` with `X_OK` and `AT_EACCESS`, through `rustix`) and the look at its `.git` fails with EACCES, each decided on the raw error number. A directory the
+  shim and the inotify watch of the lane; there is no `strace` on the measuring machine). The directory is now passed and not entered when the kernel refuses this process, by its effective credentials, a search of it (its parent opened as a directory without following its final component if that component is a link, `O_DIRECTORY | O_NOFOLLOW` (an earlier component replaced concurrently: L3b), and `faccessat` on the directory itself with `X_OK`, `AT_EACCESS` and `AT_SYMLINK_NOFOLLOW`, through `rustix`) and the look at its `.git` fails with EACCES, each decided on the raw error number, and a subsequent no-follow type
+  check through the same parent descriptor still reports a directory. A directory the
   account may search but whose `.git` it may not look at (an ACL that denies reading `.git`'s
   attributes, possible on macOS), EPERM, or any other error still refuses the read. This relies on
   the Git the server starts running with the server's own credentials and security context
-  (`SECURITY.md`, L2f). A file Git lists in a directory it may read but not search is still
+  (`SECURITY.md`, L2f). By reading the Linux raw backend of rustix 1.1.6; not measured: when the
+  kernel returns ENOSYS for `faccessat2`, this flag combination has no fallback. The review is
+  refused as in 0.11.2. A file Git
+  lists in a directory it may read but not search is still
   refused, as is a `.git` file this account may not read.
 - **Reports differently: a path or a component too long to look at.** Where a filesystem lookup
   a review needs fails because the path is too long for the system (4,096 bytes or more on
