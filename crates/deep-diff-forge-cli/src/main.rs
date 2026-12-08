@@ -184,6 +184,11 @@ fn main() {
             refuse_withdrawn(name);
         }
         Some(_) if file_pair::requested(rest) => file_pair::run(&args),
+        // (one word alone that names an existing path is half of a comparison, not a command:
+        // register KI-362; the exit status is the same)
+        Some(path) if std::fs::symlink_metadata(path).is_ok() => {
+            file_pair::one_path(path, !rest.is_empty());
+        }
         Some(command) => {
             eprintln!("unknown command: {}", display_safe_bounded(command, 200));
             eprintln!("run `deep-diff-forge --help` for supported bootstrap commands");
@@ -1655,6 +1660,18 @@ fn bench_cmd(opts: &[String]) {
 }
 
 const EVAL_USAGE: &str = "deep-diff-forge eval [--corpus DIR] [--json]";
+/// What an `eval` without `--corpus` whose manifest could not be read says after its error:
+/// which corpus it looked for, and how to reach it.
+const EVAL_DEFAULT_CORPUS: &str = "note: the default corpus is fixtures/eval under the current directory: run eval from a clone's root or give --corpus DIR";
+/// What an `eval` without `--corpus` whose manifest was read says after any other error (a
+/// corpus that is not valid, a case file missing: lane CLI-2, ruling 1 row 7 and ruling 2 row 5,
+/// the Claude reviewer's words: the clone's-root advice does not fit a damaged corpus in a
+/// clone).
+const EVAL_DEFAULT_READ: &str =
+    "note: the corpus read is fixtures/eval under the current directory";
+/// What an `eval` with `--corpus` says after its error, before the path it was given (Astra's
+/// words: the path need not be a directory).
+const EVAL_GIVEN_CORPUS: &str = "note: corpus path supplied with --corpus:";
 
 /// `eval`: score the engine against the labelled corpus in DIR (default `fixtures/eval`) and
 /// print `deep-diff-forge.eval.v0` (`--json`) or a summary, which lists each declared miss. Exit 0
@@ -1670,11 +1687,20 @@ fn eval_cmd(opts: &[String]) {
         },
         EVAL_USAGE,
     );
-    let dir = flag_value(opts, "--corpus").unwrap_or_else(|| "fixtures/eval".to_owned());
-    let receipt = match eval::run(std::path::Path::new(&dir)) {
+    let named = flag_value(opts, "--corpus");
+    let dir = named.as_deref().unwrap_or("fixtures/eval");
+    let receipt = match eval::run(std::path::Path::new(dir)) {
         Ok(receipt) => receipt,
         Err(err) => {
             eprintln!("error: eval: {}", display_safe(&err.to_string()));
+            // (which corpus that was: the error names a file of it only; register KI-362)
+            if let Some(dir) = &named {
+                eprintln!("{EVAL_GIVEN_CORPUS} {}", display_safe(dir));
+            } else if err.manifest_unread() {
+                eprintln!("{EVAL_DEFAULT_CORPUS}");
+            } else {
+                eprintln!("{EVAL_DEFAULT_READ}");
+            }
             std::process::exit(match err {
                 eval::EvalError::Read(_) | eval::EvalError::Encoding(_) => exit::IO,
                 eval::EvalError::Corpus(_) => exit::INVALID_INPUT,
@@ -1918,10 +1944,15 @@ fn deploy_release(json: bool) {
     }
 }
 
+/// What `deploy status` says after the gates it names: where they run (register KI-362: it said
+/// "run them with: just ci" to a user of the binary, who has no justfile).
+const DEPLOY_GATES_RUN: &str = "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or just ci)";
+
 /// Emit a machine- or human-readable deployment status snapshot.
 ///
 /// Gates are reported `not-run`: this is a static snapshot, not a gate run, and the JSON says so
-/// with `"gates_run": false` (anchor E-06). Execute the gates with `just ci`.
+/// with `"gates_run": false` (anchor E-06). The gates run from a clone of the repository
+/// (`scripts/ci_local.sh`, or `just ci`), which a user of the binary alone does not have.
 fn deploy_status(json: bool) {
     use deep_diff_forge_core::{DeploymentStatus, GateState};
     const GATES: [&str; 7] = [
@@ -1962,10 +1993,7 @@ fn deploy_status(json: bool) {
             status.maturity.name()
         );
         let names: Vec<&str> = status.gates.iter().map(|g| g.name.as_str()).collect();
-        emitln!(
-            "gates:    {} (not run by this command; run them with: just ci)",
-            names.join(", ")
-        );
+        emitln!("gates:    {} {DEPLOY_GATES_RUN}", names.join(", "));
     }
 }
 
