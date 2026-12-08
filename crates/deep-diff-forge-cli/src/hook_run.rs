@@ -12722,7 +12722,7 @@ fn registered(
     Err(Unregistered {
         why: close.unwrap_or_else(|| {
             format!(
-                "no Claude Code settings file registers a stop hook: {READ_HERE} ({} prints the block)",
+                "{NO_COMMAND_STOP_HOOK}: {READ_HERE} ({} prints the block)",
                 hook::command_named("agent setup --client claude --hooks")
             )
         }),
@@ -12738,6 +12738,17 @@ struct Unregistered {
     why: String,
     found: bool,
 }
+
+/// What `hooks_registered` says, before where it looked, where no Stop hook of type `command` was
+/// found: a hook of another type (`prompt`) or a settings file that cannot be read or parsed is
+/// not seen, so "no stop hook is registered" was more than the check knew (lane CLI-2, ruling 1
+/// row 3, Astra's words).
+const NO_COMMAND_STOP_HOOK: &str =
+    "No command-type Stop hook was found in the readable settings checked for this project";
+
+/// What `hook_timeout` says in the same state ([`NO_COMMAND_STOP_HOOK`]).
+const TIMEOUT_NONE: &str =
+    "no command-type Stop hook was found in the settings this check could read";
 
 /// What `hook_timeout` says where a Stop hook was found that `hooks_registered` did not take as
 /// this chain's: its timeout was not read.
@@ -14340,7 +14351,7 @@ fn settings_checks(
             ),
             Err(Unregistered { found: true, .. }) => not_checked(TIMEOUT_NOT_READ),
             Err(_) if place.is_none() => not_checked("it needs the repository"),
-            Err(_) => not_checked("no stop hook is registered"),
+            Err(_) => not_checked(TIMEOUT_NONE),
         },
     );
     let registered = check(

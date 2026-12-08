@@ -2910,9 +2910,19 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
     let hook_run = repo_text("crates/deep-diff-forge-cli/src/hook_run.rs");
     let timeout = product_const(&hook_run, "TIMEOUT_NOT_READ");
     assert!(
-        hooks.contains(&format!("it says \"not checked: {timeout}\"")),
+        hooks.contains(&format!("`hook_timeout` says \"not checked: {timeout}\"")),
         "hook_timeout's words: agent-hooks.md"
     );
+    for (name, said) in [
+        ("NO_COMMAND_STOP_HOOK", "`hooks_registered` says \""),
+        ("TIMEOUT_NONE", "`hook_timeout` says \"not checked: "),
+    ] {
+        let words = product_const(&hook_run, name);
+        assert!(
+            hooks.contains(&format!("{said}{words}\"")),
+            "{name}: agent-hooks.md"
+        );
+    }
     // item 4: agent check's reason for a judge named that is no file (setup's words), and the
     // base line of a check that judged nothing
     let check = repo_text("crates/deep-diff-forge-cli/src/agent_check.rs");

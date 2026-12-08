@@ -954,7 +954,7 @@ fn session_start_states_the_contract_and_whether_a_stop_can_be_judged() {
     let judge_arg = ["--judge", script.to_str().unwrap()];
     let (_, stdout, _) = hook("session-start", &judge_arg, &event);
     assert!(
-        stdout.contains("- Readiness checks failed: hooks_registered: no Claude Code settings file registers a stop hook"),
+        stdout.contains("- Readiness checks failed: hooks_registered: No command-type Stop hook was found in the readable settings checked for this project: "),
         "{stdout}"
     );
     std::fs::create_dir(home.join(".claude")).unwrap();
@@ -21985,7 +21985,43 @@ fn hook_timeout_says_a_stop_hook_was_found_where_one_was() {
     assert_eq!(code, 7, "{doc:#}");
     assert_eq!(
         detail(&doc, "hook_timeout"),
-        "not checked: no stop hook is registered",
+        "not checked: no command-type Stop hook was found in the settings this check could read",
         "nothing registered"
     );
+}
+
+/// Lane CLI-2, ruling 1 row 3 (Astra's M3): a Stop hook of type `prompt`, or a settings file that
+/// cannot be parsed, is not seen by the check, which reads command hooks from the settings it can
+/// read; both links said that no stop hook is registered. They now say no command-type Stop hook
+/// was found in the settings they could read. Both links stay not ready and the exit status
+/// stays 7, as on the base.
+#[test]
+fn the_settings_checks_say_they_found_no_command_type_stop_hook() {
+    let (_scratch, root, home, script, _log, _exit_file) = gate_fixture("cli2-no-command-hook");
+    std::fs::create_dir(home.join(".claude")).unwrap();
+    let user = home.join(".claude/settings.json");
+    let prompt = json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "check the work"}]}]}});
+    for (case, text) in [
+        ("a prompt-type Stop hook", prompt.to_string()),
+        ("an unparseable settings file", "{\"hooks\": ".to_owned()),
+    ] {
+        std::fs::write(&user, text).unwrap();
+        let (code, doc, _) = doctor_gate(&root, &home, &["--judge", script.to_str().unwrap()]);
+        assert_eq!(code, 7, "{case}: {doc:#}");
+        let checks = gate_checks(&doc);
+        for name in NOT_REGISTERED {
+            assert!(checks.contains(&(name.to_owned(), false)), "{case}: {name}: {doc:#}");
+        }
+        assert!(
+            detail(&doc, "hooks_registered").starts_with(
+                "No command-type Stop hook was found in the readable settings checked for this project: the project's .claude/settings.local.json"
+            ),
+            "{case}: hooks_registered"
+        );
+        assert_eq!(
+            detail(&doc, "hook_timeout"),
+            "not checked: no command-type Stop hook was found in the settings this check could read",
+            "{case}: hook_timeout"
+        );
+    }
 }

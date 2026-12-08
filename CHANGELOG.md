@@ -578,13 +578,20 @@ changes (register KI-362, its six items of 2026-12-06).
   command" and the comparison's usage line. Exit 2, as before; a word that names nothing is still
   an unknown command.
 - **Reports differently than 0.11.2: `agent doctor --gate`'s `hook_timeout` says a Stop hook was
-  found where one was.** With the block `agent setup --client claude --hooks` prints registered
-  and no judge found (or a hook that names another judge than the one checked), it said "not
+  found where one was, and both settings checks say what they looked for.** With the block `agent
+  setup --client claude --hooks` prints registered and no judge found, `hook_timeout` said "not
   checked: no stop hook is registered" beside `hooks_registered`'s "a Stop hook cannot be checked:
-  no judge was found to check it against". It now says "not checked: hooks_registered did not take
-  the Stop hook it found as this chain's (its detail says why)"; where the repository could not be
-  read it says "not checked: it needs the repository", as `hooks_registered` does; with no Stop
-  hook registered its words stay. The link is not ready in each case and the exit status stays 7.
+  no judge was found to check it against"; with a hook that names another judge than the one
+  checked, it said the same beside "a Stop hook does not name, by its own absolute path, the judge
+  checked here (--judge)". In both it now says "not checked: hooks_registered did not take the Stop
+  hook it found as this chain's (its detail says why)"; where the repository could not be read it
+  says "not checked: it needs the repository", as `hooks_registered` does. Where no Stop hook of
+  type `command` is found in the settings the checks can read (none at all, a `prompt`-type hook,
+  a settings file that cannot be parsed), `hooks_registered` says "No command-type Stop hook was
+  found in the readable settings checked for this project" where it said "no Claude Code settings
+  file registers a stop hook", and `hook_timeout` "not checked: no command-type Stop hook was found
+  in the settings this check could read" where it said "not checked: no stop hook is registered".
+  The links are not ready in each case and the exit status stays 7.
 - **Reports differently than 0.11.2: `agent check --judge X` and `agent setup --hooks --judge X`,
   where X is not a regular file, say so in the same words.** Each unit's reason in `agent check`
   said "forge-warden was not found (install it, or name it with --judge PATH)" to someone who had
