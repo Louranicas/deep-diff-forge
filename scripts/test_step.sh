@@ -9,23 +9,24 @@
 #      names (`--exact --skip <name>` for each);
 #   2. those tests alone, one at a time (`--test-threads=1`), in every test target (no doc tests:
 #      the list names test functions).
-# The list is read here and nowhere else: one name a line, `#` starts a comment, blank lines are
-# skipped (as `the_load_sensitive_list_names_tests_that_exist` reads it). Every listed test runs
-# in every gate: the step fails when the list is empty or names a test twice, and when the second
-# pass did not run each listed test exactly once. A line `linux: <name>` lists a test that runs on
-# Linux only (its own `cfg_attr` ignores it elsewhere; rulings 1 and 4 of lane LIST, 0.11.3): an
-# integration test by its name or a unit test by its path (`module::tests::name`). On Linux it is
-# as every other entry; on another system (`uname -s`) it is skipped in the first pass and named
-# in the second, which must run it 0 times. Any other line with a `:` that is not a `::` of a
-# module path, or with a space, fails the step before anything runs.
-# Before either pass, the compiled test targets are asked which tests they hold and which of them
-# they ignore here (`cargo test --tests -- --list --format terse`, then with `--ignored`; lane
-# TESTS-1, KI-396: the source check in agent_hook.rs reads Rust text for the attribute's
-# spelling, which can accept an unmarked test or refuse a correctly marked one; the step does not
-# rely on it, and it is to be removed after lane HOOKS-2). The step fails
-# before either pass when a listed name is no test or more than one of those lists, when a marked
-# test is listed as ignored on Linux, or when on another system it is not listed as ignored (it
-# would run there). Exit status: 0 only when both passes passed.
+# The list: one name a line, `#` starts a comment, blank lines are skipped (as
+# `the_load_sensitive_list_names_tests_that_exist` reads it). Pass one skips all listed names. On
+# a successful gate, pass two runs each unmarked name once. A Linux-only name runs once on Linux
+# and stays ignored elsewhere. The step fails when the list is empty or names a test twice, and
+# when the second pass did not run each listed test as just said. A line `linux: <name>` lists a
+# test that runs on Linux only (its own `cfg_attr` ignores it elsewhere; rulings 1 and 4 of lane
+# LIST, 0.11.3): an integration test by its name or a unit test by its path
+# (`module::tests::name`); on another system (`uname -s`) it is skipped in the first pass and
+# named in the second, which must run it 0 times. Any other line with a `:` that is not a `::` of
+# a module path, or with a space, fails the step before anything runs.
+# The compiled test targets are asked which tests they hold and which of them they ignore here
+# (`cargo test --tests -- --list --format terse`, then with `--ignored`; lane TESTS-1, KI-396); a
+# listing that fails fails the step. Before either execution pass, the script requires each name
+# to occur exactly once in the all-tests listing. A Linux-only name must occur zero times in the
+# ignored listing on Linux and once elsewhere. Preflight accepts unit-test paths. Until the source
+# check in agent_hook.rs is removed, pass one can still fail for a marked unit test or an
+# equivalent attribute spelling that the source check does not recognize.
+# Exit status: 0 only when both passes passed.
 # The generated differential (crates/deep-diff-forge-patch/tests/generated_differential.rs) runs
 # its 8 fixed seeds; with DDF_GATE_FULL=1 (the release, scripts/ci_local.sh) it runs seeds 1 to 64,
 # and a DDF_DIFFERENTIAL_SEEDS the caller set is kept. A set smaller than 64 is said in the step's

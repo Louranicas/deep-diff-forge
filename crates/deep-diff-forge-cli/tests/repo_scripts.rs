@@ -1289,7 +1289,8 @@ fn listed(list: &str) -> Vec<String> {
 /// line of `$TARGETS` (the stand-in targets' tests, concatenated as cargo concatenates its
 /// targets' lists: `name`, or `name ignored` for a test ignored on this system), with `--ignored`
 /// only the ignored ones; when `$TARGETS` has the line `FAIL`, it says a compile error on its
-/// stderr and exits 101 instead. Any other call writes its arguments as a line of `$CALLS`,
+/// stderr and exits 101 instead, and when it has the line `FAIL_IGNORED`, so does a call with
+/// `--ignored` alone. Any other call writes its arguments as a line of `$CALLS`,
 /// answers a call with `--test-threads=1` with a passing line for each name after `--` (all but
 /// `$DROP`), and exits with `$PASS1` on any other call.
 const CARGO: &str = r#"case " $* " in
@@ -1297,7 +1298,9 @@ const CARGO: &str = r#"case " $* " in
   printf '%s\n' "$*" >>"$LISTS"
   if grep -q -x FAIL "$TARGETS"; then echo "error: could not compile the stand-in" >&2; exit 101; fi
   case " $* " in
-  *" --ignored "*) sed -n 's/^\([^ ]*\) ignored$/\1: test/p' "$TARGETS" ;;
+  *" --ignored "*)
+    if grep -q -x FAIL_IGNORED "$TARGETS"; then echo "error: could not compile the stand-in" >&2; exit 101; fi
+    sed -n 's/^\([^ ]*\) ignored$/\1: test/p' "$TARGETS" ;;
   *) sed 's/ ignored$//; s/$/: test/' "$TARGETS" ;;
   esac
   exit 0 ;;
@@ -1817,6 +1820,22 @@ fn a_linux_only_mark_is_checked_by_the_test_targets_own_lists() {
             && words(&out).contains("error: could not compile the stand-in")
             && words(&out).contains("the test targets could not be listed"),
         "a failed listing was not refused: {}",
+        words(&out)
+    );
+    // the second listing (`--ignored`) alone fails: the same (the Claude reviewer's L1 of review 1)
+    let (out, calls) = test_step_with(
+        &s,
+        &checkout,
+        0,
+        "",
+        "Linux",
+        "one_test\nm::tests::three_test\nFAIL_IGNORED\n",
+    );
+    assert!(
+        !out.status.success()
+            && calls.is_empty()
+            && words(&out).contains("the test targets' ignored tests could not be listed"),
+        "a failed listing of the ignored tests was not refused: {}",
         words(&out)
     );
 }
