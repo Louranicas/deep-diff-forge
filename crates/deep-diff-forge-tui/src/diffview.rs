@@ -25,8 +25,8 @@ use deep_diff_forge_core::{
 };
 use deep_diff_forge_graph::change_counts;
 use deep_diff_forge_projection::{
-    LOSSY, NO_NEWLINE, RENDERS_ALIKE, clip_cells, expand_tabs, gutter_width, line_notes,
-    renders_alike, wrap_cells,
+    LOSSY, NO_NEWLINE, RENDERS_ALIKE, cell_width, expand_tabs, gutter_width, line_notes,
+    renders_alike,
 };
 use deep_diff_forge_syntax::{Language, detect_language};
 use ratatui::style::{Color, Modifier, Style};
@@ -336,48 +336,141 @@ fn partners(lines: &[PatchLine]) -> Vec<Option<usize>> {
     paired
 }
 
-/// The payload rows a line paints with `painted` text cells: none when there is no cell; with
-/// wrap on, the rows `wrap_cells` gives at that width (a grapheme wider than it painted as `?`,
-/// tabs as four spaces); else the one row cut at the edge. Trailing rows that paint only blanks
-/// are left out.
-fn painted_rows(text: &str, painted: usize, wrap_lines: bool) -> Vec<String> {
-    if painted == 0 {
-        return Vec::new();
+/// One line's payload rows as the base's look-alike reading counts them, one at a time (lane
+/// TUI-W row 3; Vesper's answer 8): with wrap on, the rows `projection::wrap_cells` gives at
+/// `painted` cells (a grapheme wider than that as `?`); else the one row `projection::clip_cells`
+/// gives. Built on the line's safe text with its tabs expanded, as those functions expand them, and
+/// measured as they measure (`projection::cell_width` of each grapheme): the base's reading is
+/// kept as it was, and only its rows are no longer built all at once (a 31 MiB pair, wrapped side
+/// by side at 40 columns, held 1.25 GB). `painted` is at least one.
+struct BaseRows<'a> {
+    graphemes: unicode_segmentation::Graphemes<'a>,
+    width: usize,
+    wrap: bool,
+    pending: Option<&'a str>,
+    given: usize,
+    done: bool,
+}
+
+impl<'a> BaseRows<'a> {
+    fn new(expanded: &'a str, painted: usize, wrap: bool) -> Self {
+        use unicode_segmentation::UnicodeSegmentation;
+        Self {
+            graphemes: expanded.graphemes(true),
+            width: painted.max(1),
+            wrap,
+            pending: None,
+            given: 0,
+            done: false,
+        }
     }
-    let safe = display_safe(text);
-    let mut rows = if wrap_lines {
-        wrap_cells(&safe, painted)
-    } else {
-        vec![clip_cells(&safe, painted)]
-    };
-    while rows
-        .last()
-        .is_some_and(|row| row.is_empty() || renders_alike(row, "", str::to_owned))
-    {
-        rows.pop();
+}
+
+// The largest row capacity a `BaseRows` gave on this thread (lane TUI-W row 3: the retained
+// state of the streamed reading, measured by its member).
+#[cfg(test)]
+thread_local! {
+    static BASE_ROW_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Iterator for BaseRows<'_> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        let row = self.next_row();
+        #[cfg(test)]
+        if let Some(row) = &row {
+            BASE_ROW_PEAK.with(|peak| peak.set(peak.get().max(row.capacity())));
+        }
+        row
     }
-    rows
+}
+
+impl BaseRows<'_> {
+    fn next_row(&mut self) -> Option<String> {
+        if self.done {
+            return None;
+        }
+        let mut row = String::new();
+        let mut used = 0;
+        if !self.wrap {
+            self.done = true;
+            for grapheme in self.graphemes.by_ref() {
+                let cells = cell_width(grapheme);
+                if used + cells > self.width {
+                    break;
+                }
+                row.push_str(grapheme);
+                used += cells;
+            }
+            return Some(row);
+        }
+        loop {
+            let Some(grapheme) = self.pending.take().or_else(|| self.graphemes.next()) else {
+                self.done = true;
+                return (!row.is_empty() || self.given == 0).then(|| {
+                    self.given += 1;
+                    row
+                });
+            };
+            let cells = cell_width(grapheme);
+            if used + cells > self.width && !row.is_empty() {
+                self.pending = Some(grapheme);
+                self.given += 1;
+                return Some(row);
+            }
+            if cells > self.width {
+                row.push('?');
+                used += 1;
+            } else {
+                row.push_str(grapheme);
+                used += cells;
+            }
+        }
+    }
+}
+
+/// Whether a payload row paints only blanks (nothing, spaces or space separators).
+fn blank_row(row: &str) -> bool {
+    row.is_empty() || renders_alike(row, "", str::to_owned)
 }
 
 /// Whether two different lines paint the same payload rows in this mode: the look-alike
 /// judgement on the rows as they will be painted (after tab expansion, cutting or wrapping, and
 /// the `?` for a grapheme wider than the cells left), old against new, row for row, each row's
-/// trailing blanks and space separators read as blanks (lane TUI, TUI-04c: with wrap on and one
-/// text cell, `界` against `国` painted `?` twice with no note, because the judgement read the
-/// text before wrapping). The quick "no" of [`surely_differs`] holds in every mode: an ASCII
-/// glyph in a painted cell is painted as itself.
+/// trailing blanks and space separators read as blanks, rows that paint only blanks at the end of
+/// either line left out (lane TUI, TUI-04c: with wrap on and one text cell, `界` against `国`
+/// painted `?` twice with no note, because the judgement read the text before wrapping). The quick
+/// "no" of [`surely_differs`] holds in every mode: an ASCII glyph in a painted cell is painted as
+/// itself. The rows are read a pair at a time ([`BaseRows`]): two rows are alike when their seen
+/// cells are the same, and a row with no partner must be blank; the answer is the one the whole
+/// rows gave (`paints_alike_whole`, kept under test as the oracle; lane TUI-W row 3).
 fn paints_alike(old: &str, new: &str, painted: usize, wrap_lines: bool) -> bool {
     if old == new || surely_differs(old, new, judged_limit(painted, wrap_lines)) {
         return false;
     }
-    let (a, b) = (
-        painted_rows(old, painted, wrap_lines),
-        painted_rows(new, painted, wrap_lines),
-    );
-    a.len() == b.len()
-        && a.iter()
-            .zip(&b)
-            .all(|(x, y)| x == y || renders_alike(x, y, str::to_owned))
+    if painted == 0 {
+        return true;
+    }
+    let (old_safe, new_safe) = (display_safe(old), display_safe(new));
+    let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
+    let mut old_rows = BaseRows::new(&old_text, painted, wrap_lines);
+    let mut new_rows = BaseRows::new(&new_text, painted, wrap_lines);
+    loop {
+        match (old_rows.next(), new_rows.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if x != y && !renders_alike(&x, &y, str::to_owned) {
+                    return false;
+                }
+            }
+            (Some(row), None) | (None, Some(row)) => {
+                if !blank_row(&row) {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 /// The limit of the look-alike judgement: the text cells really painted, none included, and no
@@ -1159,7 +1252,220 @@ mod tests {
     use crate::state::{AppEvent, ReviewApp};
     use crate::theme::ThemeKind;
     use deep_diff_forge_patch::parse;
-    use deep_diff_forge_projection::{cell_width, fit_cells};
+    use deep_diff_forge_projection::{clip_cells, fit_cells, wrap_cells};
+
+    /// The oracle of lane TUI-W row 3 (Vesper's answer 8): the base's reading as it was before it
+    /// was streamed, whole rows at once. The payload rows a line paints with `painted` text cells:
+    /// none when there is no cell; with wrap on, the rows `wrap_cells` gives at that width (a
+    /// grapheme wider than it painted as `?`, tabs as four spaces); else the one row cut at the
+    /// edge. Trailing rows that paint only blanks are left out.
+    fn painted_rows(text: &str, painted: usize, wrap_lines: bool) -> Vec<String> {
+        if painted == 0 {
+            return Vec::new();
+        }
+        let safe = display_safe(text);
+        let mut rows = if wrap_lines {
+            wrap_cells(&safe, painted)
+        } else {
+            vec![clip_cells(&safe, painted)]
+        };
+        while rows
+            .last()
+            .is_some_and(|row| row.is_empty() || renders_alike(row, "", str::to_owned))
+        {
+            rows.pop();
+        }
+        rows
+    }
+
+    /// Whether two different lines paint the same payload rows in this mode: the look-alike
+    /// judgement on the rows as they will be painted (after tab expansion, cutting or wrapping, and
+    /// the `?` for a grapheme wider than the cells left), old against new, row for row, each row's
+    /// trailing blanks and space separators read as blanks (lane TUI, TUI-04c: with wrap on and one
+    /// text cell, `界` against `国` painted `?` twice with no note, because the judgement read the
+    /// text before wrapping). The quick "no" of [`surely_differs`] holds in every mode: an ASCII
+    /// glyph in a painted cell is painted as itself.
+    /// (The oracle of row 3, as it was.)
+    fn paints_alike_whole(old: &str, new: &str, painted: usize, wrap_lines: bool) -> bool {
+        if old == new || surely_differs(old, new, judged_limit(painted, wrap_lines)) {
+            return false;
+        }
+        let (a, b) = (
+            painted_rows(old, painted, wrap_lines),
+            painted_rows(new, painted, wrap_lines),
+        );
+        a.len() == b.len()
+            && a.iter()
+                .zip(&b)
+                .all(|(x, y)| x == y || renders_alike(x, y, str::to_owned))
+    }
+
+    /// Lane TUI-W row 3 (Vesper's answer 8): the streamed base reading gives the answer the whole
+    /// rows gave, for `old`/`new` at every painted width of a set and both wrap modes.
+    fn same_answer(old: &str, new: &str, what: &str) {
+        same_answer_at(old, new, what, &[0, 1, 2, 3, 4, 5, 7, 10, 23, 51]);
+    }
+
+    fn same_answer_at(old: &str, new: &str, what: &str, widths: &[usize]) {
+        for &painted in widths {
+            for wrap in [false, true] {
+                assert_eq!(
+                    paints_alike(old, new, painted, wrap),
+                    paints_alike_whole(old, new, painted, wrap),
+                    "the streamed base reading answers as the whole one: {what}: {old:?} / \
+                     {new:?}, {painted} cells, wrap {wrap}"
+                );
+            }
+        }
+    }
+
+    /// The units the equivalence members build lines of: every class the base reading treats
+    /// apart (ASCII, blanks of each kind, a tab, two-cell, combining, a lone mark, the halfwidth
+    /// sound mark, lam with alef, an escape, its literal spelling, a Prepend character).
+    const UNITS: [&str; 22] = [
+        "a",
+        "b",
+        "X",
+        " ",
+        "  ",
+        "\u{a0}",
+        "\u{2003}",
+        "\u{3000}",
+        "\t",
+        "界",
+        "国",
+        "e\u{301}",
+        "o\u{301}",
+        "\u{301}",
+        "\u{300}",
+        "\u{FF76}\u{FF9E}",
+        "\u{644}\u{627}",
+        "\u{1b}",
+        "\\x1b",
+        "\u{600}",
+        "\u{200b}",
+        "?",
+    ];
+
+    /// Every pair of units, alone and inside text, and 20,000 random pairs made by the edits the
+    /// note is about (a separator for spaces, a tab for spaces, trailing blanks, one unit changed).
+    #[test]
+    fn the_streamed_base_reading_answers_as_the_whole_one() {
+        for u in UNITS {
+            for v in UNITS {
+                same_answer(u, v, "unit pair");
+                same_answer(&format!("x{u}y{u}"), &format!("x{v}y{u}"), "inside");
+                same_answer(
+                    &format!("{u}{u}{u}{u}"),
+                    &format!("{u}{u}{u}{v}"),
+                    "at the end",
+                );
+                same_answer(u, &format!("{u}{v}"), "appended");
+            }
+        }
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (n as u64)).unwrap()
+        };
+        for _ in 0..20_000 {
+            let old: Vec<&str> = (0..next(14)).map(|_| UNITS[next(UNITS.len())]).collect();
+            let mut new = old.clone();
+            match next(5) {
+                0 if !new.is_empty() => {
+                    let at = next(new.len());
+                    new[at] = UNITS[next(UNITS.len())];
+                }
+                1 => new.extend([" "; 3].iter().take(1 + next(3))),
+                2 => new
+                    .iter_mut()
+                    .filter(|u| **u == "  ")
+                    .for_each(|u| *u = "\u{3000}"),
+                3 => new
+                    .iter_mut()
+                    .filter(|u| **u == "\t")
+                    .for_each(|u| *u = "    "),
+                _ => new.insert(next(new.len() + 1), UNITS[next(UNITS.len())]),
+            }
+            same_answer(&old.concat(), &new.concat(), "random");
+        }
+    }
+
+    /// Long lines: alike over a long prefix, different only at the end, blanks only at the end,
+    /// and rows of one cell (Vesper's adversarial long lines).
+    #[test]
+    fn the_streamed_base_reading_answers_as_the_whole_one_on_long_lines() {
+        let a = "a".repeat(100_000);
+        let wide = "界".repeat(30_000);
+        for (old, new) in [
+            (format!("{a}X"), format!("{a}Y")),
+            (format!("{a}X"), format!("{a}X   ")),
+            (format!("{a}X"), format!("{a}X\u{3000}")),
+            (format!("{wide}a"), format!("{wide}b")),
+            (format!("{wide}  "), format!("{wide}\u{3000}")),
+            (" ".repeat(50_000), "\u{3000}".repeat(25_000)),
+        ] {
+            same_answer(&old, &new, "long");
+        }
+    }
+
+    /// The sweep pairs of the lane's step 1 (every 211th scalar value here; every value in the
+    /// ignored member below): the scalar against nothing before a letter, against a lone mark,
+    /// after a letter, after a number, with a trailing blank, two letters after it, a separator.
+    fn sweep_pairs(c: char) -> [(String, String); 7] {
+        [
+            ("X".into(), format!("{c}X")),
+            ("\u{301}X".into(), format!("{c}X")),
+            ("aX".into(), format!("a{c}X")),
+            ("1;".into(), format!("1{c};")),
+            (format!("{c}"), format!("{c} ")),
+            (format!("{c}A"), format!("{c}B")),
+            (format!("{c}  "), format!("{c}\u{3000}")),
+        ]
+    }
+
+    #[test]
+    fn the_streamed_base_reading_answers_as_the_whole_one_on_sweep_pairs() {
+        for c in (0u32..=0x0010_FFFF).step_by(211).filter_map(char::from_u32) {
+            for (old, new) in sweep_pairs(c) {
+                same_answer_at(&old, &new, "sweep pair", &[0, 1, 2, 3, 51]);
+            }
+        }
+    }
+
+    /// Every scalar value's sweep pairs (run in release: `cargo test --release -p
+    /// deep-diff-forge-tui -- --ignored streamed`).
+    #[test]
+    #[ignore = "every scalar value: run in release"]
+    fn the_streamed_base_reading_answers_as_the_whole_one_on_every_scalar() {
+        for c in (0u32..=0x0010_FFFF).filter_map(char::from_u32) {
+            for (old, new) in sweep_pairs(c) {
+                same_answer_at(&old, &new, "sweep pair", &[0, 1, 2, 3, 51]);
+            }
+        }
+    }
+
+    /// The streamed reading's retained rows do not grow with the number of rows: a line of four
+    /// million one-cell rows is read with no row larger than a few cells' bytes (before, the
+    /// whole rows of both lines were held at once).
+    #[test]
+    fn the_streamed_base_reading_holds_one_row_a_side() {
+        // (`é` first: the quick "no" answers only after printable ASCII.)
+        let long = format!("é{}", "ab".repeat(2_000_000));
+        for painted in [1, 3, 51] {
+            BASE_ROW_PEAK.with(|peak| peak.set(0));
+            assert!(!paints_alike(
+                &format!("{long}X"),
+                &format!("{long}Y"),
+                painted,
+                true
+            ));
+            let peak = BASE_ROW_PEAK.with(std::cell::Cell::get);
+            assert!(peak > 0 && peak <= 16 + 8 * painted, "{painted}: {peak}");
+        }
+    }
     use std::fmt::Write as _;
 
     const DIFF: &str = "\
