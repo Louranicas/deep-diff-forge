@@ -637,7 +637,12 @@ changes (register KI-362, its six items of 2026-12-06).
   "settings locations checked: the project's .claude/settings.local.json and .claude/settings.json
   and the user's ~/.claude/settings.json. This check excludes administrator-managed settings and
   plugin hooks", where they said those files "were read". The links are not ready in each case
-  and the exit status stays 7.
+  and the exit status stays 7. A session's start, which cuts each link's detail at 400
+  characters, ends each such link at "found in the readable settings checked for this project"
+  and says once after its list "Settings locations checked: the project's
+  .claude/settings.local.json and .claude/settings.json and the user's ~/.claude/settings.json.
+  This check excludes administrator-managed settings and plugin hooks." with the whole command
+  that prints the hook block: with the longer words the cut fell inside that command.
 - **Reports differently than 0.11.2: `agent check --judge X` and `agent setup --hooks --judge X`,
   where X is not a regular file, say so in the same words.** For a unit that reached judge
   selection, `agent check` previously said "forge-warden was not found (install it, or name it with

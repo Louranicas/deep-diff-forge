@@ -2983,3 +2983,25 @@ fn the_reference_quotes_the_words_of_lane_cli2_as_the_code_writes_them() {
         "deploy status's gates: commands.md"
     );
 }
+
+/// Lane CLI-2, ruling 3 (Astra's CLI2-A-R3-M1): the reference quotes where a session's start ends a
+/// missing-registration link and the line it says once after its list, each from the code's own
+/// constant in `hook.rs`.
+#[test]
+fn the_reference_quotes_the_start_s_settings_line_as_the_code_writes_it() {
+    let hooks = repo_text("docs/reference/agent-hooks.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hook_rs = repo_text("crates/deep-diff-forge-cli/src/hook.rs");
+    let checked = product_const(&hook_rs, "SETTINGS_CHECKED");
+    let seen = product_const(&hook_rs, "REGISTRATION_SEEN");
+    assert!(
+        hooks.contains(&format!("ends there at \"{seen}\"")),
+        "REGISTRATION_SEEN: agent-hooks.md"
+    );
+    assert!(
+        hooks.contains(&format!("the start says once after the list \"{checked}\"")),
+        "SETTINGS_CHECKED: agent-hooks.md"
+    );
+}
