@@ -7404,7 +7404,7 @@ fn session_commits(
 }
 
 /// [`named_commits_seen`] of the session's own kinds at a stop ([`session_commits`],
-/// [`with_frontier`]). In this crate's tests only, the look a test sets ([`LOOK`]) is how each
+/// [`with_frontier`]). In this crate's tests only, the look a test sets (`LOOK`) is how each
 /// working tree is looked at: a release binary has no such look, and nothing it reads (no
 /// environment variable, no file) can give one (lane HOOKS-2, ruling 1, row 7).
 fn own_commits_seen(
