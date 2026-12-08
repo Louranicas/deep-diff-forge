@@ -93,10 +93,18 @@ impl<'a> DrawnChunks<'a> {
     }
 }
 
+// The rows `DrawnChunks` made on this thread (lane TUI-W row 4: its member counts them).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHUNKS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Iterator for DrawnChunks<'_> {
     type Item = String;
 
     fn next(&mut self) -> Option<String> {
+        #[cfg(test)]
+        CHUNKS_MADE.with(|made| made.set(made.get() + 1));
         if self.done {
             return None;
         }

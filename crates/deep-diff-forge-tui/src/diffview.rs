@@ -15,7 +15,7 @@
 //! runs to a `··· N unchanged lines ···` marker. Rows are syntax-coloured via
 //! [`crate::paint`] (terminal-safe), tinted by change kind.
 
-use crate::cells::{drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_wrap};
+use crate::cells::{DrawnChunks, drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_wrap};
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
 use crate::theme::Palette;
@@ -776,24 +776,51 @@ fn push_side_row(
         rows.next += count;
         return;
     }
-    let pieces = |cell: Option<&PatchLine>| {
-        cell.map_or_else(Vec::new, |line| chunks(&display_safe(&line.text), width))
-    };
-    let (left, right) = (pieces(pair.0), pieces(pair.1));
+    // Each side's rows one at a time (lane TUI-W row 4): only the rows up to the window's end are
+    // made, and only those inside it are built; the per-line facts once per line.
+    let (left_safe, right_safe) = (
+        pair.0.map(|line| display_safe(&line.text)),
+        pair.1.map(|line| display_safe(&line.text)),
+    );
+    let (left_text, right_text) = (
+        left_safe.as_deref().map(expand_tabs),
+        right_safe.as_deref().map(expand_tabs),
+    );
+    let mut left = left_text
+        .as_deref()
+        .map(|text| DrawnChunks::new(text, width));
+    let mut right = right_text
+        .as_deref()
+        .map(|text| DrawnChunks::new(text, width));
+    let escaped = |cell: Option<&PatchLine>| cell.is_some_and(|line| needs_escaping(&line.text));
+    let (left_escaped, right_escaped) = (escaped(pair.0), escaped(pair.1));
     for k in 0..count {
+        if rows.next >= rows.window.end {
+            rows.next += count - k;
+            return;
+        }
+        let (left_piece, right_piece) = (
+            left.as_mut().and_then(Iterator::next),
+            right.as_mut().and_then(Iterator::next),
+        );
         rows.push(|| {
-            let cell = |line: Option<&PatchLine>, pieces: &[String], right_side: bool| match (
-                line,
-                pieces.get(k),
-            ) {
-                (Some(line), Some(piece)) => {
-                    side_cell_text(line, right_side, lang, palette, col, piece, k > 0)
-                }
+            let cell = |line: Option<&PatchLine>,
+                        piece: Option<&String>,
+                        right_side: bool,
+                        escaped: bool| match (line, piece) {
+                (Some(line), Some(piece)) => side_cell_text(
+                    line,
+                    right_side,
+                    lang,
+                    palette,
+                    col,
+                    (piece, k > 0, escaped),
+                ),
                 _ => vec![Span::raw(" ".repeat(col.cells))],
             };
-            let mut spans = cell(pair.0, &left, false);
+            let mut spans = cell(pair.0, left_piece.as_ref(), false, left_escaped);
             spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
-            spans.extend(cell(pair.1, &right, true));
+            spans.extend(cell(pair.1, right_piece.as_ref(), true, right_escaped));
             Line::from(spans)
         });
     }
@@ -812,7 +839,15 @@ fn inline_row(
     options: RowOptions,
 ) -> Line<'static> {
     let safe = display_safe(&line.text);
-    inline_row_chunk(line, lang, palette, options, &expand_tabs(&safe), false)
+    let escaped = needs_escaping(&line.text);
+    inline_row_chunk(
+        line,
+        lang,
+        palette,
+        options,
+        &expand_tabs(&safe),
+        (false, escaped),
+    )
 }
 
 fn inline_rows(
@@ -836,8 +871,18 @@ fn inline_rows(
         rows.next += count;
         return;
     }
-    for (index, chunk) in chunks(&safe, text_width).into_iter().enumerate() {
-        rows.push(|| inline_row_chunk(line, lang, palette, options, &chunk, index > 0));
+    // The line's rows one at a time (lane TUI-W row 4): made up to the window's end, built only
+    // inside it; before, every row of a line that met the window was made at once.
+    let expanded = expand_tabs(&safe);
+    let escaped = needs_escaping(&line.text);
+    let mut pieces = DrawnChunks::new(&expanded, text_width);
+    for index in 0..count {
+        if rows.next >= rows.window.end {
+            rows.next += count - index;
+            return;
+        }
+        let chunk = pieces.next().unwrap_or_default();
+        rows.push(|| inline_row_chunk(line, lang, palette, options, &chunk, (index > 0, escaped)));
     }
 }
 
@@ -852,7 +897,7 @@ fn inline_row_chunk(
     palette: &Palette,
     options: RowOptions,
     text: &str,
-    continuation: bool,
+    (continuation, escaped): (bool, bool),
 ) -> Line<'static> {
     let num = options.inline_num();
     let (marker, fg, bg) = kind_style(line.kind, palette);
@@ -872,13 +917,7 @@ fn inline_row_chunk(
         Span::styled(format!("{new:>num$} "), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
-    spans.extend(row_spans(
-        lang,
-        text,
-        needs_escaping(&line.text),
-        palette,
-        base,
-    ));
+    spans.extend(row_spans(lang, text, escaped, palette, base));
     if bg.is_some() {
         let text_width = inline_text_width(options);
         let used = drawn_width(text);
@@ -907,6 +946,7 @@ fn inline_text_width(options: RowOptions) -> usize {
 
 /// Hard-split already-safe text into rows of `width` painted cells ([`drawn_wrap`]: the
 /// renderer's cells, lane TUI-W).
+#[cfg(test)]
 #[must_use]
 fn chunks(text: &str, width: usize) -> Vec<String> {
     drawn_wrap(text, width)
@@ -935,8 +975,17 @@ fn side_cell(
     let field = format!("{numstr:>w$} ", w = col.num);
     let text_width = side_text_width(col);
     let shown = truncate_pad(&display_safe(&line.text), text_width);
+    let escaped = needs_escaping(&line.text);
     clip_spans(
-        side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown),
+        side_cell_spans(
+            line,
+            &field,
+            marker,
+            (fg, base, escaped),
+            lang,
+            palette,
+            &shown,
+        ),
         col.cells,
     )
 }
@@ -949,8 +998,7 @@ fn side_cell_text(
     lang: Language,
     palette: &Palette,
     col: Col,
-    piece: &str,
-    continuation: bool,
+    (piece, continuation, escaped): (&str, bool, bool),
 ) -> Vec<Span<'static>> {
     let (marker, fg, bg) = kind_style(line.kind, palette);
     let base = bg.map_or_else(Style::default, |b| Style::default().bg(b));
@@ -967,7 +1015,15 @@ fn side_cell_text(
     let field = format!("{numstr:>w$} ", w = col.num);
     let shown = truncate_pad(piece, side_text_width(col));
     clip_spans(
-        side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown),
+        side_cell_spans(
+            line,
+            &field,
+            marker,
+            (fg, base, escaped),
+            lang,
+            palette,
+            &shown,
+        ),
         col.cells,
     )
 }
@@ -976,7 +1032,7 @@ fn side_cell_spans(
     line: &PatchLine,
     field: &str,
     marker: char,
-    (fg, base): (Color, Style),
+    (fg, base, escaped): (Color, Style, bool),
     lang: Language,
     palette: &Palette,
     shown: &str,
@@ -986,13 +1042,7 @@ fn side_cell_spans(
         Span::styled(field.to_string(), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
-    spans.extend(row_spans(
-        lang,
-        shown,
-        needs_escaping(&line.text),
-        palette,
-        base,
-    ));
+    spans.extend(row_spans(lang, shown, escaped, palette, base));
     spans
 }
 
@@ -1464,6 +1514,40 @@ mod tests {
             ));
             let peak = BASE_ROW_PEAK.with(std::cell::Cell::get);
             assert!(peak > 0 && peak <= 16 + 8 * painted, "{painted}: {peak}");
+        }
+    }
+
+    /// Lane TUI-W row 4: the pane makes a wrapped line's rows one at a time, up to the window's
+    /// end; a line of two million one-cell rows costs a window of ten rows ten rows (plus the
+    /// rows before the window's start), inline and side by side, and the window is the
+    /// document's.
+    #[test]
+    fn the_pane_makes_no_line_s_rows_whole() {
+        let long = "ab".repeat(1_000_000);
+        let patch = format!("--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-{long}X\n+{long}Y\n");
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+        app.handle(AppEvent::ToggleWrap);
+        let palette = ThemeKind::Dark.palette();
+        for side in [false, true] {
+            if (app.layout() == LayoutMode::SideBySide) != side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            // At 30 cells a side or less every row holds very few cells.
+            for (width, delta) in [(30, 0), (30, 25), (44, 7)] {
+                crate::cells::CHUNKS_MADE.with(|made| made.set(0));
+                let window = diff_window(&app, &palette, width, delta, 10);
+                let made = crate::cells::CHUNKS_MADE.with(std::cell::Cell::get);
+                assert_eq!(window.lines.len(), 10, "side {side}, {width}");
+                assert!(
+                    window.total > 100_000,
+                    "side {side}, {width}: {}",
+                    window.total
+                );
+                assert!(
+                    made <= 2 * (delta + 10 + 8),
+                    "side {side}, {width}: {made} rows made"
+                );
+            }
         }
     }
     use std::fmt::Write as _;
