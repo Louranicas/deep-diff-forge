@@ -609,10 +609,12 @@ changes (register KI-362, its six items of 2026-12-06).
   change an exit status). A word without a `/` is a path from
   the current directory, as before, and is not looked up on `PATH`. A stop whose hook names a judge
   that is no file keeps its words.
-- **Reports differently than 0.11.2: a check that judged nothing names no base.** Where `agent
-  check` stops before it judges (no judge, among others), its text form said "base: none (none)",
-  also with `--session` and `--base`; it now says "base: not named: the check judged nothing (the
-  UNJUDGED line above says why)". The `--json` form keeps `base: null`.
+- **Reports differently than 0.11.2: a check that stops with no base explains why.** Where `agent
+  check` stops before it judges (no judge configured, a session with no state or no base, a base or
+  a range that is refused), its text form said "base: none (none)", also with `--session` and
+  `--base`; it now says "base: not reported: the check stopped before it judged (the UNJUDGED line
+  above says why)". The `--json` form keeps `base: null`. A judge named with `--judge` that cannot
+  be used is not such a stop: the check can still have a resolved base and unjudged units.
 - **Reports differently than 0.11.2: an `eval` that fails names its corpus.** Outside a clone it
   said only "error: eval: MANIFEST.json: No such file or directory (os error 2)". The error is now
   followed by "note: the default corpus is fixtures/eval under the current directory: run eval

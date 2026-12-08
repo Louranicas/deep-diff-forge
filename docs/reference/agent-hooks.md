@@ -941,7 +941,7 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   policy is read at the base that session recorded, and its state file, its list of the
   commits there when it began and its list of answered commits are opened for reading only:
   no lock is taken and nothing in the state directory is made or changed. Without a session
-  the policy is read at `--base REV`, else at `HEAD`, and the answer names that base. A check that stops before it judges (no judge, a session with no state or no base, a base or a range that is refused) has `base` null, and its text form says "base: not named: the check judged nothing (the UNJUDGED line above says why)" (from 0.11.3; before, "base: none (none)").
+  the policy is read at `--base REV`, else at `HEAD`, and the answer names that base. A check that stops before it judges (no judge configured: no `--judge` and no registered Stop hook that names one; a session with no state or no base; a base or a range that is refused) has `base` null, and its text form says "base: not reported: the check stopped before it judged (the UNJUDGED line above says why)" (from 0.11.3; before, "base: none (none)"). A judge named with `--judge` that cannot be used is not such a stop: the check can still have a resolved base and unjudged units.
   `--json` prints `deep-diff-forge.agent-check.v0`: `project`, `session` (`state_file`,
   `base_recorded_by`: `session_start` or `first_hook`), `base` (`commit`, `from`: `session`,
   `--base` or `HEAD`), `judge` (`program`, `policy`, `ranker_dir`, `stop_hook`: the settings

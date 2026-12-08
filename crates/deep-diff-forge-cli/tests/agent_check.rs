@@ -2709,8 +2709,9 @@ fn a_stop_whose_hook_names_a_missing_judge_keeps_its_words() {
 
 /// Lane CLI-2, item 4's second half: a check that stops before it judges (no judge: the
 /// registered Stop hook names none) said "base: none (none)" in its text form, also with
-/// `--session` and `--base`, as if no base were there. It now says that it named none, and why
-/// is on its first line; the `--json` form keeps `base: null`, and the exit status stays 0.
+/// `--session` and `--base`, as if no base were there. It now says that it reported none and
+/// that why is on its first line (ruling 1 row 6: "not reported", since a user can have named a
+/// base); the `--json` form keeps `base: null`, and the exit status stays 0.
 #[test]
 fn a_check_that_judges_nothing_says_it_named_no_base() {
     let scratch = Scratch::new("cli2-no-base");
@@ -2742,7 +2743,7 @@ fn a_check_that_judges_nothing_says_it_named_no_base() {
         );
         assert!(
             lines.contains(
-                &"base: not named: the check judged nothing (the UNJUDGED line above says why)"
+                &"base: not reported: the check stopped before it judged (the UNJUDGED line above says why)"
             ),
             "{args:?}: {stdout}"
         );

@@ -14,9 +14,10 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// The text form's base line for a check that stopped before it judged (its `base` is null):
-/// why it stopped is the `UNJUDGED` line, its first.
+/// why it stopped is the `UNJUDGED` line, its first. "not reported", not "not named": the user
+/// may have named a base that names no commit (lane CLI-2, ruling 1 row 6).
 const NO_BASE: &str =
-    "base: not named: the check judged nothing (the UNJUDGED line above says why)";
+    "base: not reported: the check stopped before it judged (the UNJUDGED line above says why)";
 
 /// The words after `--judge X: ` for a judge named that is no regular file, in `agent check`'s
 /// unit reason and in `agent setup`'s refusal (`agent.rs`, `judged_options`): a directory or a
