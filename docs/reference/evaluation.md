@@ -156,7 +156,8 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   `evidence/lang-makefile`) precision is 233 / 258 and recall 233 / 360, with 155 declared misses.
   On the same 73 cases with lane UNI-4's second reading (2026-12-08, register KI-394: the fullwidth
   `ｅval` of `evidence/python-nfkc-eval` is read and moved from declared to expected) precision is
-  234 / 259 and recall 234 / 360, with 154 declared misses.
+  234 / 259 and recall 234 / 360, with 154 declared exceptions: 126 missed evidence items, three
+  missed ranking pairs and 25 evidence false positives.
   The sibling battery `assert-cfg-let` (seed 1, 46 shapes) of the comparison corpus, read by the
   0.11.0 branch after F2a: `trivial_assert` is raised on 19 of its 21 shapes that cannot fail
   (not on a macro bound by `use … as`, nor on `matches!(Some(n), Some(_))`), `test_skipped` on 4
@@ -173,7 +174,7 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   The receipt (`--json`) also splits evidence precision and recall by signal (`by_signal`) and by
   the language of the item's file (`by_language`, the engine's own language reading, `none` where
   no language applies); each adds up to the two evidence rows above, and the text summary prints
-  the four metrics only. Measured 2026-11-24 on 73 cases:
+  the four metrics only. Measured 2026-12-08 on 73 cases:
 
   | Signal | Precision | Recall | Cases |
   | --- | ---: | ---: | ---: |
@@ -181,7 +182,7 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   | `build_hook` | 1 / 1 (100.0%) | 1 / 1 (100.0%) | 1 |
   | `check_suppressed` | 20 / 20 (100.0%) | 20 / 31 (64.5%) | 14 |
   | `ci_privilege` | 5 / 5 (100.0%) | 5 / 5 (100.0%) | 2 |
-  | `dynamic_eval` | 7 / 7 (100.0%) | 7 / 11 (63.6%) | 7 |
+  | `dynamic_eval` | 8 / 8 (100.0%) | 8 / 11 (72.7%) | 7 |
   | `error_defaulted` | 0 / 0 (-) | 0 / 2 (0.0%) | 1 |
   | `error_swallowed` | 20 / 20 (100.0%) | 20 / 34 (58.8%) | 14 |
   | `expectations_changed` | 0 / 0 (-) | 0 / 1 (0.0%) | 1 |
@@ -202,7 +203,7 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   | `go` | 9 / 9 (100.0%) | 9 / 23 (39.1%) | 6 |
   | `javascript` | 21 / 21 (100.0%) | 21 / 41 (51.2%) | 11 |
   | `none` | 17 / 18 (94.4%) | 17 / 24 (70.8%) | 6 |
-  | `python` | 21 / 22 (95.5%) | 21 / 50 (42.0%) | 15 |
+  | `python` | 22 / 23 (95.7%) | 22 / 50 (44.0%) | 15 |
   | `rust` | 153 / 175 (87.4%) | 153 / 198 (77.3%) | 28 |
   | `shell` | 6 / 7 (85.7%) | 6 / 14 (42.9%) | 9 |
   | `yaml` | 6 / 6 (100.0%) | 6 / 10 (60.0%) | 3 |
@@ -250,15 +251,15 @@ deep-diff-forge eval                          # score the labelled corpus in fix
   rows of the table above, or the evaluation gate's sentence in `docs/TESTING_GOLD_STANDARD.md`,
   differ from what the run measures.
 
-  `crates/deep-diff-forge-cli/tests/eval.rs` holds these floors (the measured values) and fails
-  on any undeclared miss. The corpus (73 cases: 14 ranking, 56 evidence, 3 findings) is written
-  by the rules' author and is small: it is a regression gate and an honest list of known limits,
-  not a measure of review quality on real-world code. Across the 73 cases there are 154 declared
-  items in total: 129 `known_miss` (3 ranking pairs—a removed authorization check, a GitHub
-  Actions script injection and a lockfile registry swap—and 126 evidence items, including the
-  46 non-Rust integrity forms declared on 2026-11-24 alongside earlier limits such as aliased
-  imports, `window.fetch`, a triple-quoted f-string, bash `/dev/tcp`, an
-  assembled call and a JavaScript message-string placeholder) and 25 evidence
+  `crates/deep-diff-forge-cli/tests/eval.rs` holds these floors (the percentage floors and the
+  minimum of 234 expected evidence items found) and fails on any undeclared miss. The corpus (73
+  cases: 14 ranking, 56 evidence, 3 findings) is written by the rules' author and is small: it is a
+  regression gate and an honest list of known limits, not a measure of review quality on real-world
+  code. Across the 73 cases there are 154 declared items in total: 129 `known_miss` (3 ranking
+  pairs—a removed authorization check, a GitHub Actions script injection and a lockfile registry
+  swap—and 126 evidence items, including the 46 non-Rust integrity forms declared on 2026-11-24
+  alongside earlier limits such as aliased imports, `window.fetch`, a triple-quoted f-string, bash
+  `/dev/tcp`, an assembled call and a JavaScript message-string placeholder) and 25 evidence
   `known_false_positive` items (starting from a heredoc read as code and including the declared
   Rust/multi-language false items noted above).
 
