@@ -30,6 +30,40 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - **Tests:** a hook member that wants an answer from a stop and gets none now prints what every
   hook of the test did (register KI-398).
 
+### Changed (lane C2.10b: an untracked directory Git cannot search; names too long to look at)
+
+- **Answered again: a read with untracked files beside an untracked directory this account may not
+  search** (register KI-327). 0.11.2 refused the whole read ("the untracked directories Git's listing
+  would look into could not be looked at …") where 0.11.1 answered. Git cannot search such a directory
+  either: for modes 000 and 0400 and another owner's closed directory, Git 2.56.1's untracked listing
+  got EACCES at its `.git` and under it, and nothing outside the roots was opened (measured by the
+  shim and the inotify watch of the lane; there is no `strace` on the measuring machine). The directory is now passed and not entered when the kernel refuses this process, by its effective credentials, a search of it (`faccessat` with `X_OK` and `AT_EACCESS`, through `rustix`) and the look at its `.git` fails with EACCES, each decided on the raw error number. A directory the
+  account may search but whose `.git` it may not look at (an ACL that denies reading `.git`'s
+  attributes, possible on macOS), EPERM, or any other error still refuses the read. This relies on
+  the Git the server starts running with the server's own credentials and security context
+  (`SECURITY.md`, L2f). A file Git lists in a directory it may read but not search is still
+  refused, as is a `.git` file this account may not read.
+- **Reports differently: a path or a component too long to look at.** Where a filesystem lookup
+  a review needs fails because the path is too long for the system (4,096 bytes or more on
+  Linux, 1,024 on macOS) or a component exceeds the filesystem's name limit, the read is refused
+  as before, now with "A filesystem lookup needed for this review failed because the path or one
+  of its components is too long. A shorter checkout can help when the full path is too long. A
+  staged or range review may succeed if it avoids the failing lookup." Before, a working-tree
+  read said a submodule's Git directory could not be verified, and other reads named bounds.
+  Nothing answered or refused changes (register KI-328, a stated limit: `SECURITY.md`, L2g). An
+  untracked entry's own name keeps its sentence, which names that cause.
+- **Stated: a skip-worktree or assume-unchanged entry over an outside repository** (register
+  KI-345). The refusal remains for both flags. In the measured sparse checkout, Git cleared the
+  skip-worktree bit for a present path, and 0.11.1 returned the outside commit ID.
+  (`SECURITY.md`, L2h.)
+- **Reports differently: the working-tree refusal for paths Git may treat as repositories.** The
+  refusal that said "this server could not verify a submodule's Git directory within the allowed
+  roots and its verification rules, so it refuses the working-tree review." now says "This
+  server could not establish that the working-tree paths Git may treat as repositories satisfy
+  its allowed-root checks, so it refuses this working-tree review." (review of C2.10b, Astra M5:
+  a tracked file replaced by a directory gave it with no submodule anywhere). The same reads are
+  refused.
+
 ### Changed (lane LIST: a stop reads Git's index listings as streams)
 
 - **A Git index listing over 64 MiB no longer by itself prevents judging the uncommitted change.**

@@ -170,9 +170,11 @@ fn listing_stopped(
         ListingStop::Spill => refused(format!(
             "what {listing} lists could not be written whole to, or read back from, the hooks' scratch directory"
         )),
-        ListingStop::Form | ListingStop::Mode | ListingStop::Unlooked => refused(format!(
-            "{listing} listed a record that is not in the form Git writes"
-        )),
+        ListingStop::Form | ListingStop::Mode | ListingStop::Unlooked | ListingStop::TooLong => {
+            refused(format!(
+                "{listing} listed a record that is not in the form Git writes"
+            ))
+        }
     }
 }
 

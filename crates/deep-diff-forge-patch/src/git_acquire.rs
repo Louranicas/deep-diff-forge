@@ -964,6 +964,10 @@ pub(crate) enum ListingStop {
     /// A tracked path's working-tree entry could not be looked at by `lstat` for a reason Git,
     /// looking at the same path by its relative name, need not meet.
     Unlooked,
+    /// As [`Self::Unlooked`], the reason being that the entry's absolute name, or a directory's on
+    /// the way to it, is too long for this system (`ENAMETOOLONG`) while Git's name relative to
+    /// the top is not (lane C2.10b, KI-328: the refusal says so).
+    TooLong,
     /// Git finished within the time limit and the look at what it listed did not.
     Unfinished,
 }
@@ -1136,6 +1140,11 @@ fn read_records<R: std::io::Read, K: KeepRaw>(
 /// untracked listing probes).
 const GITLINK_MODE: u32 = 0o160_000;
 
+/// `ENAMETOOLONG`: 36 on Linux, 63 on the BSDs and macOS. A look that meets it on a name refuses
+/// with [`Indirection::NameTooLong`] (lane C2.10b, KI-328), the refusal it gave before under
+/// another name: what is answered and what is refused do not change.
+const NAME_TOO_LONG: i32 = if cfg!(target_os = "linux") { 36 } else { 63 };
+
 /// The type bits of an index mode (`S_IFMT`).
 const TYPE_BITS: u32 = 0o170_000;
 /// The type bits of a regular file, a symbolic link and a gitlink in an index mode: the types Git
@@ -1181,6 +1190,7 @@ fn entry_is_a_directory(top: &Path, path: &[u8]) -> Result<bool, ListingStop> {
         {
             Ok(false)
         }
+        Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => Err(ListingStop::TooLong),
         Err(_) => Err(ListingStop::Unlooked),
     }
 }
@@ -1334,6 +1344,9 @@ impl DirectoryTypes {
                                         .any(|part| part.len() > 255)) =>
                         {
                             true
+                        }
+                        Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                            return Err(ListingStop::TooLong);
                         }
                         Err(_) => return Err(ListingStop::Unlooked),
                     };
@@ -1806,6 +1819,13 @@ pub enum Indirection {
     /// pipe instead of reviewing the link as a link ([`acquire_within`], lane C2.10 of 0.11.2,
     /// KI-308). (A FIFO already present is not listed by Git: absent from the answer, not opened.)
     UntrackedPipe,
+    /// A path in the working tree, or a directory on the way to one, could not be looked at
+    /// because its absolute name is too long for this system (`ENAMETOOLONG`: 4,096 bytes or more
+    /// on Linux, 1,024 on macOS), in the submodule look, the look on the way or the nested look
+    /// (lane C2.10b, KI-328; before, the same refusal as [`Self::Submodule`],
+    /// [`Self::WayUnlooked`] or [`Self::NestedUnlooked`]). An untracked entry's own name keeps
+    /// [`Self::UntrackedUnlooked`], whose words name that cause.
+    NameTooLong,
     /// With untracked files, a listed untracked entry could not be looked at: its `lstat`, or a
     /// link's `stat`, failed otherwise than by finding nothing there (a name of 4,096 bytes or
     /// more by its absolute path among them), so it is not given to Git ([`acquire_within`],
@@ -2010,15 +2030,19 @@ pub fn look_at_submodules(
     ]);
     // (lane STREAM, KI-045: read as a stream, keeping the gitlinks only; the whole listing was
     // read under a 64 MiB budget before, and a larger index was refused)
-    let Ok(gitlinks) = Runner {
+    let gitlinks = match (Runner {
         options: &pinned,
         cwd: dirs.top.clone(),
         deadline,
         config_env: Vec::new(),
-    }
+    })
     .index_listing(Gitlinks::under(INDEX_KEPT_MOST, &dirs.top))?
-    else {
-        return Ok(Err(Indirection::Submodule));
+    {
+        Ok(gitlinks) => gitlinks,
+        // (lane C2.10b, KI-328: a tracked path too long to look at by its absolute name was
+        // refused with the submodule sentence, also where no submodule is there)
+        Err(ListingStop::TooLong) => return Ok(Err(Indirection::NameTooLong)),
+        Err(_) => return Ok(Err(Indirection::Submodule)),
     };
     let mut looked = vec![dirs.git_dir.clone(), dirs.common_dir.clone()];
     let passed = || deadline_after(std::time::Duration::ZERO) >= deadline;
@@ -2053,6 +2077,7 @@ pub fn look_at_submodules(
             // is refused, since Git opens `<component>/.gitattributes` through it, measured)
             Way::Absent | Way::File | Way::Link => continue,
             Way::Refused => return Ok(Err(Indirection::Submodule)),
+            Way::TooLong => return Ok(Err(Indirection::NameTooLong)),
         }
         let at = dirs.top.join(&relative);
         let dotgit = at.join(".git");
@@ -2060,6 +2085,9 @@ pub fn look_at_submodules(
             Ok(found) => found.file_type(),
             // (not checked out: Git reads nothing of it)
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                return Ok(Err(Indirection::NameTooLong));
+            }
             Err(_) => return Ok(Err(Indirection::Submodule)),
         };
         let Some(git_dir) = submodule_git_dir(&at, &dotgit, kind) else {
@@ -2128,6 +2156,9 @@ enum Way {
     /// A component is a symbolic link, is not a directory where one goes on beneath it, or could
     /// not be looked at.
     Refused,
+    /// A component could not be looked at because its absolute name is too long for this system
+    /// (lane C2.10b, KI-328).
+    TooLong,
 }
 
 /// Look at each component from `top` to `top`/`relative` by `lstat`, never following one.
@@ -2141,6 +2172,7 @@ fn no_link_on_the_way(top: &Path, relative: &Path) -> Way {
         at.push(name);
         match std::fs::symlink_metadata(&at) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Way::Absent,
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => return Way::TooLong,
             Err(_) => return Way::Refused,
             Ok(found) if found.file_type().is_symlink() && parts.peek().is_none() => {
                 return Way::Link;
@@ -2466,6 +2498,10 @@ enum Nested {
     /// A Git directory Git reads as one (a valid `HEAD`, `objects` and `refs`): Git lists the
     /// directory as a nested repository and does not descend into it.
     Repository,
+    /// A directory this process may not search ([`git_cannot_search`]): Git, as the same user,
+    /// cannot look at its `.git` or open anything under it either (by the shim and the inotify
+    /// watch of lane C2.10b; KI-327). Not entered.
+    Unsearchable,
 }
 
 /// The look of [`acquire_within`] at the untracked directories Git's untracked listing probes
@@ -2532,6 +2568,9 @@ fn look_at_nested(
             {
                 continue;
             }
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                return Ok(Err(Indirection::NameTooLong));
+            }
             Err(_) => return Ok(Err(Indirection::NestedUnlooked)),
         };
         let mut children = Vec::new();
@@ -2575,7 +2614,7 @@ fn look_at_nested(
             }
             match nested_git_dir(&top.join(path_from_bytes(child.clone())), git_dir, allowed) {
                 Ok(Nested::Plain) => queue.push_back((child, None)),
-                Ok(Nested::Repository) => {}
+                Ok(Nested::Repository | Nested::Unsearchable) => {}
                 Err(why) => return Ok(Err(why)),
             }
         }
@@ -2727,6 +2766,12 @@ fn nested_git_dir(
         {
             return Ok(Nested::Plain);
         }
+        // (lane C2.10b, KI-327: a directory this process may not search, which Git may not search
+        // either; 0.11.1 answered, 0.11.2 refused)
+        Err(error) if git_cannot_search(dir, &error) => return Ok(Nested::Unsearchable),
+        Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+            return Err(Indirection::NameTooLong);
+        }
         Err(_) => return Err(Indirection::NestedUnlooked),
         Ok(_) => {}
     }
@@ -2854,17 +2899,83 @@ fn head_names_a_ref(head: &Path) -> bool {
     bytes.len() >= 40 && bytes[..40].iter().all(u8::is_ascii_hexdigit)
 }
 
+/// `EACCES`: 13 on Linux, the BSDs and macOS.
+const EACCES: i32 = 13;
+
+/// Whether the untracked directory `dir`, whose `.git` this process's `lstat` could not look at
+/// (`dotgit`, that error), is one this process may not search, so that Git, run by this process
+/// as the same user, cannot look at `dir/.git` or open anything under `dir` either (lane C2.10b,
+/// KI-327; measured with Git 2.56.1 by the shim and the inotify watch of the lane's plan (no
+/// `strace` on the measuring machine): for a directory of mode 000 its `git ls-files --others` got
+/// EACCES on `stat dir/.git`, `lstat dir/.git/HEAD` and `opendir dir/`; for mode 0400 `opendir`
+/// succeeded and every name under it gave EACCES; the watch on the outside tree was silent).
+/// [`search_refused`] decides on the three results; this makes the two calls it needs.
+///
+/// This assumes that the Git this server starts runs with this process's credentials and in its
+/// security context (`SECURITY.md`, L2f); a change of the directory between this look and Git's
+/// listing is the stated limit L3b.
+fn git_cannot_search(dir: &Path, dotgit: &std::io::Error) -> bool {
+    let kind = std::fs::symlink_metadata(dir).map(|found| found.file_type().is_dir());
+    search_refused(&kind, &search_of(dir), dotgit)
+}
+
+/// The decision of [`git_cannot_search`] on its three results, each on the raw errno (`EACCES`
+/// exactly: never `EPERM`, which Rust's `PermissionDenied` also covers, `ELOOP`, `ENOTDIR`, an
+/// error with no errno, or any other), as Vesper's answer to the design question and ruling 1
+/// of lane C2.10b set them:
+/// 1. `kind`: `lstat(dir)` succeeded and found a directory (the way to it may be searched);
+/// 2. `search`: the kernel refused this process, by its effective credentials, a search of `dir`
+///    itself ([`search_of`]). An ACL that denies reading `.git`'s attributes but allows the
+///    search (possible on macOS) does not meet this, and Git could then still read through
+///    `.git`: refused, as before. (Round 1 asked it by an `lstat` of a fixed name in `dir`, which
+///    an entry of that name, with the same ACL, answered with EACCES in a directory that may be
+///    searched: the three readers of round 1.)
+/// 3. `dotgit`: `lstat(dir/.git)` failed with `EACCES`.
+fn search_refused(
+    kind: &std::io::Result<bool>,
+    search: &std::io::Result<()>,
+    dotgit: &std::io::Error,
+) -> bool {
+    let denied = |error: &std::io::Error| error.raw_os_error() == Some(EACCES);
+    matches!(kind, Ok(true)) && search.as_ref().is_err_and(denied) && denied(dotgit)
+}
+
+/// The kernel's answer, by this process's effective credentials, to whether it may search the
+/// directory `dir`: `faccessat(<dir's parent>, <dir's name>, X_OK, AT_EACCESS)` through `rustix`
+/// (by reading `rustix` 1.1.6: on Linux its raw backend makes the `faccessat2` system call, and
+/// only where the kernel lacks it (ENOSYS) and the real and effective ids are equal the
+/// `faccessat` one; otherwise it answers ENOSYS. On macOS it calls the C library's `faccessat`
+/// where it exists, else answers ENOSYS. No path reads mode bits in place of the kernel). A
+/// parent that cannot be opened is an error with no errno: no search refusal is established.
+fn search_of(dir: &Path) -> std::io::Result<()> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(std::io::Error::other("no parent to ask from"));
+    };
+    let parent = std::fs::File::open(parent)
+        .map_err(|_| std::io::Error::other("the parent could not be opened"))?;
+    rustix::fs::accessat(
+        &parent,
+        name,
+        rustix::fs::Access::EXEC_OK,
+        rustix::fs::AtFlags::EACCESS,
+    )
+    .map_err(std::io::Error::from)
+}
+
 /// Whether this process may search the directory `dir`, as Git's `access(dir, X_OK)` asks of the
-/// same user: the kernel is asked by an `lstat` of a name in it, which a missing search
-/// permission refuses (EACCES) whatever grants it (mode bits, an ACL, the owner). Found or not
-/// found: searchable; anything else: not known, so "no", and the walk enters the directory
-/// (review of C2.10, R2 and ruling row 11: round 1 read the mode's `0o111` bits, which an ACL can
-/// contradict).
+/// same user: the kernel is asked (`faccessat(AT_FDCWD, dir, X_OK, 0)`, Git's own call; lane
+/// C2.10b replaced an `lstat` of a fixed name in `dir`, which an entry of that name could answer),
+/// whatever grants the search (mode bits, an ACL, the owner). Granted: searchable; anything else:
+/// not known, so "no", and the walk enters the directory (review of C2.10, R2 and ruling row 11:
+/// round 1 read the mode's `0o111` bits, which an ACL can contradict).
 fn searchable(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir.join(".ddf-search-probe")) {
-        Ok(_) => true,
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    }
+    rustix::fs::accessat(
+        rustix::fs::CWD,
+        dir,
+        rustix::fs::Access::EXEC_OK,
+        rustix::fs::AtFlags::empty(),
+    )
+    .is_ok()
 }
 
 /// Acquire `selection` from the repository containing `repo`.
@@ -3207,6 +3318,9 @@ impl<'a> OnTheWay<'a> {
                 ) =>
             {
                 Ok(false)
+            }
+            Err(error) if error.raw_os_error() == Some(NAME_TOO_LONG) => {
+                Err(Indirection::NameTooLong)
             }
             Err(_) => Err(Indirection::WayUnlooked),
             // (lane MAC2, KI-343: only where the system's reading and the walk agree)
@@ -4359,6 +4473,185 @@ mod runner_tests {
 
     fn ample() -> std::time::Instant {
         deadline_after(std::time::Duration::from_secs(60))
+    }
+
+    /// One case of [`the_search_decision_takes_eacces_only_from_each_of_the_three_results`]: its
+    /// name, the three results, whether the directory is passed.
+    type Case = (
+        &'static str,
+        std::io::Result<bool>,
+        std::io::Result<()>,
+        std::io::Error,
+        bool,
+    );
+
+    /// Lane C2.10b, ruling 1 row 3 (the Claude reviewer's finding 2): the decision on the three
+    /// results, each on the raw errno, with every result injected: passed only for a directory,
+    /// a search refused with EACCES and a `.git` look refused with EACCES. The search result
+    /// EPERM, ELOOP, ENOTDIR, ENOSYS, an error with no errno (a `PermissionDenied` made by
+    /// kind), or success: not passed (plant: the search result accepted by its `ErrorKind`).
+    #[test]
+    fn the_search_decision_takes_eacces_only_from_each_of_the_three_results() {
+        let errno = std::io::Error::from_raw_os_error;
+        let (eperm, enotdir, eio) = (1, 20, 5);
+        let (eloop, enosys) = if cfg!(target_os = "linux") {
+            (40, 38)
+        } else {
+            (62, 78)
+        };
+        let dir = || -> std::io::Result<bool> { Ok(true) };
+        let no_errno =
+            || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "made by its kind");
+        let mut got = Vec::new();
+        let cases: Vec<Case> = vec![
+            ("all three", dir(), Err(errno(EACCES)), errno(EACCES), true),
+            ("search granted", dir(), Ok(()), errno(EACCES), false),
+            (
+                "search EPERM",
+                dir(),
+                Err(errno(eperm)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search ELOOP",
+                dir(),
+                Err(errno(eloop)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search ENOTDIR",
+                dir(),
+                Err(errno(enotdir)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search ENOSYS",
+                dir(),
+                Err(errno(enosys)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "search, no errno",
+                dir(),
+                Err(no_errno()),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "not a directory",
+                Ok(false),
+                Err(errno(EACCES)),
+                errno(EACCES),
+                false,
+            ),
+            (
+                "lstat of dir EACCES",
+                Err(errno(EACCES)),
+                Err(errno(EACCES)),
+                errno(EACCES),
+                false,
+            ),
+            (".git EPERM", dir(), Err(errno(EACCES)), errno(eperm), false),
+            (".git EIO", dir(), Err(errno(EACCES)), errno(eio), false),
+            (
+                ".git, no errno",
+                dir(),
+                Err(errno(EACCES)),
+                no_errno(),
+                false,
+            ),
+        ];
+        for (member, kind, search, dotgit, passed) in cases {
+            if search_refused(&kind, &search, &dotgit) != passed {
+                got.push(format!("{member}: expected passed={passed}"));
+            }
+        }
+        assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// Lane C2.10b (KI-327; Vesper's answer to the design question): a directory is passed as one
+    /// Git cannot search only when all three hold, each on the raw errno: `lstat(dir)` a directory;
+    /// the kernel refuses a search of `dir` itself (`faccessat(…, X_OK, AT_EACCESS)` fails with
+    /// EACCES); the `.git` look failed with `EACCES`. Members: mode 000 and 0400 with `EACCES`: passed; `EPERM`, `ELOOP`,
+    /// `ENOTDIR`, `ENAMETOOLONG` and `EIO` at the `.git` look of the same directory: not passed;
+    /// `EACCES` at the `.git` look of a directory the kernel lets this process search (what an ACL
+    /// that denies reading `.git`'s attributes and allows the search gives on macOS): not passed
+    /// (plant: condition 2 removed or replaced by success turns this red); `EACCES` where `dir`
+    /// is not there or is a regular file: not passed (plant: condition 1 removed).
+    #[test]
+    fn a_directory_is_passed_as_unsearchable_only_on_eacces_and_a_search_the_kernel_refuses() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::new("c210b-unsearchable");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let errno = std::io::Error::from_raw_os_error;
+        let shut = top.join("shut");
+        let readonly = top.join("readonly");
+        let open = top.join("open");
+        for d in [&shut, &readonly, &open] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join(".git"), "gitdir: /nonexistent-c210b\n").unwrap();
+        }
+        std::fs::write(top.join("file"), "f\n").unwrap();
+        let mode = |at: &Path, m: u32| {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&shut, 0o000);
+        mode(&readonly, 0o400);
+        let (eperm, eloop, enametoolong) = if cfg!(target_os = "linux") {
+            (1, 40, 36)
+        } else {
+            (1, 62, 63)
+        };
+        let enotdir = 20;
+        let eio = 5;
+        let mut got = Vec::new();
+        // (the kernel's own answer for the `.git` look of each directory, beside the injected ones)
+        let looked = |d: &Path| std::fs::symlink_metadata(d.join(".git")).err();
+        for (member, d, error, passed) in [
+            ("000, the kernel's EACCES", &shut, looked(&shut), true),
+            (
+                "0400, the kernel's EACCES",
+                &readonly,
+                looked(&readonly),
+                true,
+            ),
+            ("000, EACCES", &shut, Some(errno(EACCES)), true),
+            ("000, EPERM", &shut, Some(errno(eperm)), false),
+            ("000, ELOOP", &shut, Some(errno(eloop)), false),
+            ("000, ENOTDIR", &shut, Some(errno(enotdir)), false),
+            ("000, ENAMETOOLONG", &shut, Some(errno(enametoolong)), false),
+            ("000, EIO", &shut, Some(errno(eio)), false),
+            ("searchable, EACCES", &open, Some(errno(EACCES)), false),
+            (
+                "not there, EACCES",
+                &top.join("absent"),
+                Some(errno(EACCES)),
+                false,
+            ),
+            (
+                "a regular file, EACCES",
+                &top.join("file"),
+                Some(errno(EACCES)),
+                false,
+            ),
+        ] {
+            let Some(error) = error else {
+                got.push(format!("{member}: the .git look succeeded (no fixture)"));
+                continue;
+            };
+            if git_cannot_search(d, &error) != passed {
+                got.push(format!(
+                    "{member}: expected passed={passed}, error {error:?}"
+                ));
+            }
+        }
+        mode(&shut, 0o755);
+        mode(&readonly, 0o755);
+        assert!(got.is_empty(), "{}", got.join("\n"));
     }
 
     /// Lane STREAM, row 2 (KI-035, ruling R2-3): the walk's bound is 1,000,000 entries, and the
