@@ -1498,7 +1498,12 @@ Stated limits, which the judge on the pull request covers:
 - A commit that is gone from every ref and from the reflogs (the reflog expired or was
   cleared with `git reflog expire`, a branch that was deleted with its commits never on
   `HEAD`) is not judged. The reflogs read are those of each working tree's `HEAD` and of
-  the stash; a working tree whose directory is gone is not asked.
+  the stash; a working tree whose directory is gone is not asked. The session's own working
+  tree is never taken for gone: when the stop cannot look at its directory or its `.git` (not
+  there for a moment, or refused by the system), that tree's reflog is not read, and the stop
+  says so as UNJUDGED ("not every commit of this session could be found"), with the system's
+  words; the commits found otherwise are judged, and no verdict is recorded for what was not
+  seen (lane HOOKS-2 of 0.11.3; before, that reflog was passed over in silence).
 - Work in a copy of the repository, and anything in a repository that is not the session's
   project: named where the hook sees it, not judged.
 - `git worktree repair` run in a copy of a linked tree before anything blocked in the tree

@@ -22296,3 +22296,93 @@ fn a_commit_made_again_as_the_object_a_stop_failed_is_not_the_later_sessions() {
     assert_eq!(code, 7, "{stderr}");
     assert_eq!(verified(&doc), [("fail".to_owned(), false)], "{doc}");
 }
+
+/// Lane HOOKS-2, place 10, end to end: the real conditions that keep a stop from the session's
+/// own working tree, each with a commit only that tree's `HEAD` reflog names. None of them is a
+/// silent stop: each is said as UNJUDGED (measured the same on the 0.11.2 candidate), no run of
+/// the judge is made, and the ledger has no verdict for the commit. (The look that fails while
+/// Git still works, which no real condition here makes, is held by the patch crate's members
+/// `own_tree_look_tests`.) A linked tree moved by `mv` without `git worktree repair`; a linked
+/// tree whose administrative directory was removed; the main tree's `.git` with mode 000.
+#[test]
+fn a_session_tree_the_stop_cannot_look_into_is_said_and_never_silent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // a commit in `tree` that only its HEAD reflog names
+    let only_in_reflog = |tree: &Path| -> String {
+        silence_a_lint(tree);
+        git(tree, &["commit", "--quiet", "-am", "work"]);
+        let id = git(tree, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(tree, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        id
+    };
+    for case in ["moved", "admin-gone", "mode-000"] {
+        let scratch = Scratch::new(&format!("hook-own-tree-{case}"));
+        let root = repository(&scratch);
+        let (script, log, _) = failing_judge(&scratch);
+        let tree = if case == "mode-000" {
+            root.clone()
+        } else {
+            let wt = scratch.join("wt");
+            git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "-b",
+                    "wtb",
+                    wt.to_str().unwrap(),
+                ],
+            );
+            if case == "moved" {
+                let to = scratch.join("wt-moved");
+                std::fs::rename(&wt, &to).unwrap();
+                to
+            } else {
+                wt
+            }
+        };
+        start(&tree, case);
+        let id = only_in_reflog(&tree);
+        let restore = match case {
+            "admin-gone" => {
+                std::fs::remove_dir_all(root.join(".git/worktrees/wt")).unwrap();
+                None
+            }
+            "mode-000" => {
+                std::fs::set_permissions(root.join(".git"), std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                Some(root.join(".git"))
+            }
+            _ => None,
+        };
+        let (code, stdout, stderr) = hook(
+            "stop",
+            &["--judge", script.to_str().unwrap()],
+            &input("Stop", &tree, case, false),
+        );
+        if let Some(git_dir) = restore {
+            std::fs::set_permissions(git_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!((code, stderr.as_str()), (0, ""), "{case}: {stdout}");
+        assert!(
+            !stdout.is_empty(),
+            "{case}: a silent stop{}",
+            what_the_hooks_did()
+        );
+        let decision: Value = serde_json::from_str(&stdout).unwrap();
+        let said = allowed(&decision);
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED. "),
+            "{case}: {said}"
+        );
+        assert_eq!(runs(&log), 0, "{case}: the judge was run");
+        assert!(
+            ledger(&root)
+                .iter()
+                .all(|record| record["unit"] != format!("commit:{id}")),
+            "{case}: a verdict was written for the commit: {:?}",
+            ledger(&root)
+        );
+    }
+}
