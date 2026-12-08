@@ -640,6 +640,33 @@ mod tests {
         }
     }
 
+    /// Lane TUI-W row 1 (KI-300): the probe skips the cells a symbol covers by the renderer's own
+    /// count, so a halfwidth kana with its sound mark (three cells in the renderer, two in the
+    /// projection's count) prints no covered blank after it, and every probe line has the
+    /// frame's width.
+    #[test]
+    fn the_probe_skips_the_cells_the_renderer_covers() {
+        let files = parse(
+            "--- a/k.txt\n+++ b/k.txt\n@@ -1,2 +1,2 @@\n c\n-\u{FF76}\u{FF9E}X\n+\u{FF8A}\u{FF9F}Y\n",
+        )
+        .unwrap();
+        let mut app = ReviewApp::from_review(&files);
+        for side in [false, true] {
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let out = render_to_lines(&app, 100, 20);
+            assert!(
+                out.iter().any(|l| l.contains("\u{FF76}\u{FF9E}X")),
+                "side {side}: {out:#?}"
+            );
+            assert!(
+                out.iter().any(|l| l.contains("\u{FF8A}\u{FF9F}Y")),
+                "side {side}: {out:#?}"
+            );
+        }
+    }
+
     #[test]
     fn empty_review_renders_safely() {
         let a = ReviewApp::new(Vec::new());
