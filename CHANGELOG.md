@@ -569,8 +569,11 @@ changes (register KI-362, its six items of 2026-12-06).
   first (selection staged, working_tree or range; view outline, then hunks): it reads the change
   from Git, no patch to paste."; started without: "This server was started without --allow-repo:
   review_change reads no repository, so review a patch with the tools that follow." The patch
-  tools' sentence begins "To review a patch cheaply". `initialize` and `server/discover` give the
-  same text. 851 bytes before; 1089 with `--allow-repo`, 986 without.
+  tools' sentence begins "To review a patch cheaply", and where it said that the outline and the
+  hunks "both fit max_bytes and page with a cursor" it says "both page with a cursor. If the
+  smallest returnable item exceeds max_bytes, the page can exceed the budget and is marked
+  over_budget." `initialize` and `server/discover` give the same text. 851 bytes before; 1180 with
+  `--allow-repo`, 1077 without.
 - **Reports differently than 0.11.2: an unrecognized first word that names a directory entry gets
   the comparison's usage.** `deep-diff-forge old.rs`, where `old.rs` exists, said "unknown command:
   old.rs". Such a word (a file, a directory, a dangling symbolic link) with nothing after it now

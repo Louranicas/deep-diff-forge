@@ -41,8 +41,9 @@ const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 /// `review_change` in either configuration (register KI-362).
 const INSTRUCTIONS: &str = "deep-diff-forge reviews unified or Git patches. To review a patch cheaply, \
 call review_outline first (files in review-risk order with their hunks' addresses and headings, \
-no line text), then review_hunks for the hunks that matter; both fit max_bytes and page with a \
-cursor. review_patch returns the whole deep-diff-forge.review.v0 document (files, hunks, lines, \
+no line text), then review_hunks for the hunks that matter; both page with a cursor. If the \
+smallest returnable item exceeds max_bytes, the page can exceed the budget and is marked \
+over_budget. review_patch returns the whole deep-diff-forge.review.v0 document (files, hunks, lines, \
 input seal); rank_patch orders files by review risk (above 256 KiB, the highest-ranked files that \
 fit); diagnose_patch locates every label of that ranking (deep-diff-forge.diagnostics.v0, in pages \
 that fit max_bytes); explain_exit_code and exit_code_registry describe the CLI's exit codes. Every answer about a \
@@ -1805,6 +1806,13 @@ mod tests {
         assert!(
             WITH_REPOS.contains("call review_change first"),
             "with roots"
+        );
+        // (ruling 1 row 5, Astra's M5: a page holds its smallest step even over the budget)
+        assert!(
+            INSTRUCTIONS.contains(
+                "both page with a cursor. If the smallest returnable item exceeds max_bytes, the page can exceed the budget and is marked over_budget."
+            ),
+            "the budget's exception"
         );
         assert!(
             WITHOUT_REPOS.contains("review_change reads no repository"),
