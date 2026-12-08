@@ -2948,18 +2948,9 @@ fn search_refused(
 /// where it exists, else answers ENOSYS. No path reads mode bits in place of the kernel). A
 /// parent that cannot be opened is an error with no errno: no search refusal is established.
 fn search_of(dir: &Path) -> std::io::Result<()> {
-    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-        return Err(std::io::Error::other("no parent to ask from"));
-    };
-    let parent = std::fs::File::open(parent)
-        .map_err(|_| std::io::Error::other("the parent could not be opened"))?;
-    rustix::fs::accessat(
-        &parent,
-        name,
-        rustix::fs::Access::EXEC_OK,
-        rustix::fs::AtFlags::EACCESS,
-    )
-    .map_err(std::io::Error::from)
+    // PLANT (lane C2.10b, ruling 1 row 2; a CI-only macOS run, never to land): round 1's check, an
+    // `lstat` of a fixed name in the directory, back in place of the effective search check
+    std::fs::symlink_metadata(dir.join(".ddf-search-probe")).map(drop)
 }
 
 /// Whether this process may search the directory `dir`, as Git's `access(dir, X_OK)` asks of the
