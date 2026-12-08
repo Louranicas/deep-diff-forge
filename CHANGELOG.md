@@ -180,38 +180,38 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   notes"); its `agent check` is unchanged; its `agent verify-branch` refuses the ledger ("line 3 of
   the ledger … is not a record of this build", UNVERIFIED, exit 7).
 
-### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the line matchers)
+### Changed (lane UNI: a Rust identifier that goes on past ASCII is one name to the matcher of the keyword `unsafe`)
 
-- **A token that a Rust identifier continues past ASCII is part of that identifier** (register
-  KI-368; KI-369). One definition of what goes on a Rust name, `continues_rust_name` (an ASCII
-  letter, digit or `_`, or past ASCII a character of `XID_Continue` by the table the lexer view
-  already reads names with, Unicode 18.0.0; no new dependency), is read by every rule of a Rust file
-  that matches tokens, in every reading: this version's, and those of releases 0.8.3 and 0.8.4,
-  as a third listed exception to "nothing is lower than 0.8.3" (docs/reference/risk-ranking.md,
-  docs/ALGORITHMS_AND_HEURISTICS.md). Before a token, the name must be one a character able to
+- **A Rust identifier that continues the keyword `unsafe` past ASCII is that identifier, not the
+  keyword** (register KI-368; KI-369). One definition of what goes on a Rust name,
+  `continues_rust_name` (an ASCII letter, digit or `_`, or past ASCII a character of `XID_Continue`
+  by the table the lexer view already reads names with, Unicode 18.0.0; no new dependency), is read
+  by the Rust rule of `unsafe_added`, in every reading: this version's, and those of releases 0.8.3
+  and 0.8.4, as a third listed exception to "nothing is lower than 0.8.3"
+  (docs/reference/risk-ranking.md, docs/ALGORITHMS_AND_HEURISTICS.md). As lane UNI first built it,
+  every Rust rule that matches tokens read it; lane UNI-3 below put the other Rust rules back on the
+  ASCII boundary of 0.11.2 (KI-400). Before the token, the name must be one a character able to
   start a name began: a run of characters that go on a name but cannot start one (combining marks,
   joiners, digits past ASCII, connectors) after a character that is no part of a name, or at the
   start of the line, begins no name, and the token after it stands (`x; \u{301}unsafe { }` is
   reported: the compiler refuses the mark there, and a generator that takes it away leaves real
   unsafe code). A non-ASCII character outside `XID_Continue` remains a boundary for this name check.
-  The existing ASCII boundary rules are unchanged. A token that begins with punctuation (`#[allow(`)
-  keeps the ASCII boundary; Python, JavaScript, TypeScript and Go keep the ASCII boundary
-  (register KI-379, a stated limit: lane UNI-2 below).
+  The existing ASCII boundary rules are unchanged. The other Rust rules, each of whose tokens holds
+  an identifier a program can import under a longer name, keep the ASCII boundary (register KI-400:
+  lane UNI-3 below); a token that begins with punctuation (`#[allow(`) keeps the ASCII boundary;
+  Python, JavaScript, TypeScript and Go keep the ASCII boundary (register KI-379, a stated limit:
+  lane UNI-2 below).
 - **Reports less than 0.11.2.** Where a character of `XID_Continue` past ASCII stands straight before
-  a token of a Rust rule that begins with a name character (in a name a character able to start one
-  began), or straight after one that ends with one, that occurrence no longer supplies the match;
-  another occurrence on the same line can still supply the item: `unsafe_added` for `let éunsafe`
-  and `let unsafeé` (also after a Greek, Cyrillic or CJK letter, a letter and a combining mark,
-  U+00B7 or U+200D), `process_spawn` for `éCommand::new(x)`, `éprocess::Command`,
-  `Command::newé(x)`, `process::Commandé`, `network_fetch` for `éreqwest::`, `éureq::`,
-  `éTcpStream::connect`, `éUdpSocket::bind`, `TcpStream::connecté(`, `UdpSocket::bindé(`,
-  `error_swallowed` for `éErr(_) => {}`; and after `r#unsafe` with such a letter, the suffix's
-  signal (`r#unsafeéunsafe`, `r#unsafeéreqwest::get`, `r#unsafeéCommand::new`). On the measured Rust
-  fixtures, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2 candidate report the listed matches. 0.8.3 reports
-  the unsafe, spawn and network matches. Its Rust rules have no swallowed-error match. 33 such lines
-  no longer push a real item off the list of 32. Removing a false location can leave the file score
-  unchanged; if the signal disappears entirely, its contribution drops out at the weight applicable
-  to that path.
+  `unsafe` (in a name a character able to start one began), or straight after it, that occurrence no
+  longer supplies the match; another occurrence on the same line can still supply the item:
+  `unsafe_added` for `let éunsafe` and `let unsafeé` (also after a Greek, Cyrillic or CJK letter, a
+  letter and a combining mark, U+00B7 or U+200D); and after `r#unsafe` with such a letter,
+  `r#unsafeéunsafe`. On the measured Rust fixtures, 0.8.3, 0.10.0, 0.11.0, 0.11.1 and the 0.11.2
+  candidate report the listed matches. 33 such lines no longer push a real item off the list of 32.
+  Removing a false location can leave the file score unchanged; if the signal disappears entirely,
+  its contribution drops out at the weight applicable to that path. (Lane UNI listed here also
+  `process_spawn`, `network_fetch` and `error_swallowed` beside such a character; lane UNI-3 below
+  withdrew them: they are reported as 0.11.2 reports them.)
 - **Reports more than 0.11.2.** A second reading of the reader of tokens sees `r#unsafe` as the name
   `unsafe` (KI-369), as it sees `r#foo` as `foo`, and only adds to the first reading, where the name
   is blank: `#[cfg(r#unsafe)]` over a test module or a test (also inside `all(…)`) emits
@@ -279,6 +279,46 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   patch bytes with both scorers and record both digests. Check `signals`, score and
   `evidence_truncated` alongside the listed locations: a location can enter or leave a full list
   when another item changes.
+
+### Changed (lane UNI-3: a Rust call through a name past ASCII is reported again, as 0.11.2 reports it)
+
+- **The Rust patterns for `process_spawn`, `network_fetch` and `error_swallowed` use the ASCII token
+  boundaries of 0.11.2 again** (register KI-400). Lane UNI (above) joined every Rust token to a
+  character of `XID_Continue` past ASCII beside it. The patterns `Command::new`, `process::Command`,
+  `reqwest::`, `ureq::`, `TcpStream::connect`, `UdpSocket::bind`, `Err(_) => {}` and `Err(_) => ()`
+  each hold an identifier a program can import under a longer name (`use std::process::Command as
+  本Command;`), and the join hid the lines that use such a name. rustc 1.99.1 accepts each of the
+  eight fixtures (lane UNI-2's measurement). The published 0.11.1 and the 0.11.2 candidate reported
+  the line using the longer name in all eight fixtures. The integration base missed that line in all
+  eight. With the declaration included, six files lost the signal entirely. The Command import and
+  re-export still matched on their declaration line. The fixtures include calls, a type annotation
+  and a match arm. The rustc check used local stand-ins for reqwest and ureq. The join now applies
+  to the keyword `unsafe` alone, in every reading; every other Rust rule reads with the ASCII
+  boundary of 0.11.2, in every reading (this version's, 0.8.3's and 0.8.4's).
+- **Withdrawn from lane UNI's "Reports less than 0.11.2"** (reported again, as by 0.11.2):
+  `process_spawn` for `éCommand::new(x)`, `éprocess::Command`, `Command::newé(x)`,
+  `process::Commandé`; `network_fetch` for `éreqwest::`, `éureq::`, `éTcpStream::connect`,
+  `éUdpSocket::bind`, `TcpStream::connecté(`, `UdpSocket::bindé(`; `error_swallowed` for
+  `éErr(_) => {}`; after `r#unsafe` and such a letter, `r#unsafeéreqwest::get` and
+  `r#unsafeéCommand::new`. In the measured 33-line examples, the restored Command and reqwest
+  matches displace the later unsafe location from the 32-item list. With either tested Err arm, the
+  unsafe location remains listed. Both signals still contribute to the score. **What stays:** the
+  joins of `unsafe` (`éunsafe`, `unsafeé`, a letter and a combining mark, `r#unsafeéunsafe`): KI-368
+  stays closed for the keyword.
+- **Compared with 0.11.2, for `process_spawn`, `network_fetch` and `error_swallowed` in Rust:
+  nothing less and nothing more, on what was measured.** On the comparison corpus (7,715 patches) no
+  item is lost or gained against the 0.11.2 candidate. On 1,500 generated patches of these tokens
+  beside characters past ASCII the 4,694 items of these signals the candidate lists are the ones
+  this build lists; the branch before this lane listed 1,546 of them.
+- **Stated, open (KI-400, a stated limit; KI-368 for the keyword).** The Rust patterns for
+  `process_spawn`, `network_fetch` and `error_swallowed` use the ASCII token boundaries used in
+  0.11.2. For these checks, a non-ASCII letter beside a name does not by itself prevent a match. The
+  ranker reports the use of `本Command::new` after importing `Command` as `本Command`. It also reports
+  `éCommand::new(x)` when `éCommand` is an unrelated type. The spelling alone does not establish
+  what the name refers to or whether a call took place. In the tested controls, `XCommand::new(x)`,
+  `本Command::new_unchecked(x)` and `本Err(e) => {}` do not match their respective patterns. The
+  `unsafe_added` keyword check still recognizes when `unsafe` is part of a longer Rust identifier.
+- `tool.scorer_sha256` changes.
 
 ### Fixed
 

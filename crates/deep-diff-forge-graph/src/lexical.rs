@@ -1102,7 +1102,8 @@ pub fn has_token(text: &str, token: &str) -> bool {
 /// of `XID_Continue` by the table the lexer view reads names with (Unicode 18.0.0). The
 /// compiler's white space past ASCII is none, nor is any other character outside that table
 /// (U+00A0, U+2003, U+FEFF): a Rust token ends there. The one definition for the Rust line
-/// matchers ([`has_rust_token`], and what goes on after `r#unsafe` in `evidence`) (KI-368).
+/// matcher of the keyword `unsafe` ([`has_rust_token`], and what goes on after `r#unsafe` in
+/// `evidence`) (KI-368).
 #[must_use]
 pub fn continues_rust_name(c: char) -> bool {
     rust::id_continue(c)
@@ -1151,7 +1152,10 @@ pub fn rust_name_at(text: &str, at: usize) -> bool {
         .is_some_and(continues_rust_name)
 }
 
-/// [`has_token`] as the Rust rules read it (KI-368): a Rust name that goes on past ASCII is one
+/// [`has_token`] as the Rust rule of the keyword `unsafe` reads it (KI-368; since lane UNI-3 the
+/// other Rust rules, each of whose tokens holds an identifier a program can import under a longer
+/// name, read [`has_token`], KI-400):
+/// a Rust name that goes on past ASCII is one
 /// name, so a token that begins with a name character is none after a character past ASCII
 /// that goes on a name begun by a character that can start one (`éunsafe`, `e\u{301}unsafe`;
 /// `rust_name_before`), and one that ends with a name character is none before a character
