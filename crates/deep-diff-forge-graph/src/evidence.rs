@@ -4836,7 +4836,7 @@ mod tests {
 
     /// The forms added after 0.8.3: 0.10.0 (`DDF-2026-007`, GitLab and fine-grained GitHub
     /// tokens) and post-0.11.1 hardening (AWS STS `ASIA`, Google/Gemini `AIza`, Anthropic
-    /// `sk-ant-api03-`, OpenAI `sk-proj-`, PyPI `pypi-AgEI`, and `npm_`).
+    /// `sk-ant-api03-`, `OpenAI` `sk-proj-`, `PyPI` `pypi-AgEI`, and `npm_`).
     const ADDED_SECRETS: [SecretPrefix; 13] = {
         const fn upper_digit(b: u8) -> bool {
             b.is_ascii_uppercase() || b.is_ascii_digit()
