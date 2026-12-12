@@ -19,7 +19,9 @@
 //!
 //! **Its evidence** is read, not counted: nothing here counts allocations (the workspace forbids
 //! unsafe code). The array, string and scratch sizes were read from `serde_json` 1.0.154's value
-//! visitor and slice reader and the node sizes from the standard library's `BTreeMap`.
+//! visitor and slice reader, and read again in 1.0.157 (lane DEPS-3: `src/value/de.rs` is
+//! byte-identical, `src/read.rs` adds only a function behind `raw_value`, and the recursion limit
+//! is 128 in both), and the node sizes from the standard library's `BTreeMap`.
 //! Release-binary RSS was measured on the benchmark fixtures. The structural tests compare value
 //! capacities and the map-node estimate. It assumes
 //! `serde_json` without `preserve_order` (a map would be an `IndexMap`, which this under-counts),
@@ -582,7 +584,7 @@ mod tests {
         );
     }
 
-    /// The bound is read against `serde_json` 1.0.154 built without `preserve_order` (a map is a
+    /// The bound is read against `serde_json` 1.0.157 built without `preserve_order` (a map is a
     /// `BTreeMap`, whose nodes `object_bytes` counts) and without `arbitrary_precision` (a number
     /// holds no heap): a build that switches either on fails here (lane DS, round 2, DS-A3).
     #[test]

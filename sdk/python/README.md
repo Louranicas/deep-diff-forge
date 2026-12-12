@@ -1,7 +1,7 @@
 # deep-diff-forge (Python client)
 
 A zero-dependency, standard-library Python client (Python ≥ 3.9, version
-`0.11.1`) for [Deep-Diff-Forge](https://github.com/Louranicas/deep-diff-forge)'s
+`0.11.2`) for [Deep-Diff-Forge](https://github.com/Louranicas/deep-diff-forge)'s
 daemon protocol (**JSON-RPC 2.0, engine protocol 3**, one message per line). It
 drives the `deep-diff-forge` binary, which it does not ship: install a release
 binary or build it with Cargo first.
@@ -13,7 +13,7 @@ Not on PyPI; install from a local checkout or directly from Git:
 ```bash
 python3 -m pip install ./sdk/python
 # or from Git:
-python3 -m pip install "deep-diff-forge @ git+https://github.com/Louranicas/deep-diff-forge@v0.11.1#subdirectory=sdk/python"
+python3 -m pip install "deep-diff-forge @ git+https://github.com/Louranicas/deep-diff-forge@v0.11.2#subdirectory=sdk/python"
 ```
 
 ## Transports
@@ -112,7 +112,7 @@ from deep_diff_forge import SocketClient
 socket_path = subprocess.check_output(["deep-diff-forge", "daemon", "path"], text=True).strip()
 client = SocketClient(socket_path, timeout=30.0)
 health = client.call("daemon.health")
-print(health["version"], health["protocol"])  # e.g. 0.11.1 3
+print(health["version"], health["protocol"])  # e.g. 0.11.2 3
 ```
 
 ## Protocol 3 Diagnostics & Error Handling

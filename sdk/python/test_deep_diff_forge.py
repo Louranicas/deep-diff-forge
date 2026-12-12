@@ -793,10 +793,12 @@ class BrokenSend(unittest.TestCase):
 
 
 def _reap(client):
-    """Kill a test's child by its pid if it still runs, so no test leaves a process behind."""
+    """Reap even a sleeping test child and close both pipes after successful calls."""
     if client._process.poll() is None:
         os.kill(client._process.pid, 9)
         client._process.wait()
+    for pipe in (client._process.stdin, client._process.stdout):
+        pipe.close()
 
 
 class _lowered_cap:
