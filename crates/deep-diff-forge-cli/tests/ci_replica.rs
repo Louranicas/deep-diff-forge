@@ -5,6 +5,32 @@
 
 use std::collections::BTreeSet;
 
+/// Keep both audits on the reviewed release commit and its matching host tool.
+/// Update the pair together after checking the version bundled by the action.
+#[test]
+fn ci_and_release_use_the_reviewed_cargo_deny_pair() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    for file in ["ci.yml", "release.yml"] {
+        let workflow = std::fs::read_to_string(format!("{root}/.github/workflows/{file}")).unwrap();
+        let pins: Vec<_> = workflow
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("uses: EmbarkStudios/cargo-deny-action@"))
+            .collect();
+        assert_eq!(
+            pins,
+            ["3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1"],
+            "{file}"
+        );
+        let installs: Vec<_> = workflow
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("run: cargo install cargo-deny "))
+            .collect();
+        assert_eq!(installs, ["--version 0.20.2 --locked"], "{file}");
+    }
+}
+
 /// The CI jobs the replica stands in for. The council sandbox and diff-mutation jobs need Podman
 /// or hours of mutation and are run separately (`scripts/diff_mutation.sh`); the macOS job needs a
 /// macOS runner.
