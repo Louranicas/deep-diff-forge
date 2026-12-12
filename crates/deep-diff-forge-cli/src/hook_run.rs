@@ -8197,6 +8197,13 @@ fn look_share(left: Duration, trees: usize) -> Duration {
     (left / 2).max(left / u32::try_from(trees.max(1)).unwrap_or(u32::MAX))
 }
 
+/// A skipped tree still leaves the queue. Its unused time stays with the remaining trees.
+fn next_look(left: Duration, remaining: &mut usize) -> Option<Duration> {
+    let share = look_share(left, *remaining);
+    *remaining = remaining.saturating_sub(1);
+    (share >= LOOK_SHARE).then_some(share)
+}
+
 /// Whether the project has anything a stop only looks at ([`LOOK_TIME`]): a linked working
 /// tree, or submodules: a `.gitmodules`, or else a gitlink in the index (`gitlinks`, asked
 /// last). This only sets aside time and decides whether the submodules are asked at all; which
@@ -8441,12 +8448,10 @@ fn other_trees(
             beyond = (beyond.0 + 1, beyond.1 + usize::from(stands));
             continue;
         }
-        let share = look_share(end.left(), to_look);
-        to_look = to_look.saturating_sub(1);
-        if share < LOOK_SHARE {
+        let Some(share) = next_look(end.left(), &mut to_look) else {
             late = (late.0 + 1, late.1 + usize::from(stands));
             continue;
-        }
+        };
         match other_tree(stopping, (tree, &id), stands, looked_at, end.within(share)) {
             OtherTree::Nothing => {
                 out.clean.push(id);
@@ -17890,6 +17895,26 @@ mod tests {
         assert_eq!(look_share(seconds(6), 1), seconds(6));
         assert_eq!(look_share(seconds(6), 0), seconds(6));
         assert_eq!(look_share(Duration::ZERO, 3), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_skipped_tree_leaves_its_time_for_the_last_tree() {
+        let ms = Duration::from_millis;
+        let mut remaining = 6;
+        let mut left = ms(6000);
+        for expected in [3000, 1500, 750, 375] {
+            assert_eq!(next_look(left, &mut remaining), Some(ms(expected)));
+            left -= ms(expected);
+        }
+        assert_eq!(next_look(left, &mut remaining), None);
+        assert_eq!(remaining, 1);
+        assert_eq!(next_look(left, &mut remaining), Some(ms(375)));
+        assert_eq!(remaining, 0);
+
+        let mut last = 1;
+        assert_eq!(next_look(ms(199), &mut last), None);
+        let mut last = 1;
+        assert_eq!(next_look(ms(200), &mut last), Some(ms(200)));
     }
 
     /// Package P3 of 0.11.1 (rows 5 to 8 of the reading of the macOS CI run of 0.11.0): under
