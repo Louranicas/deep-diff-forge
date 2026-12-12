@@ -14,7 +14,7 @@
 
 use deep_diff_forge_patch::{
     GitAcquireError, GitAcquireOptions, GitAcquisition, GitChange, GitChangeKind, GitChangeOrigin,
-    GitPath, GitSelection, StructuredDiff, acquire_git, diff_files, git_version,
+    GitConfinement, GitPath, GitSelection, StructuredDiff, acquire_git, diff_files, git_version,
 };
 use deep_diff_forge_testkit::Scratch;
 use std::ffi::OsString;
@@ -730,6 +730,91 @@ fn an_untracked_nested_repository_is_named_as_omitted() {
     find(&acq, "nested/u.txt");
 }
 
+/// MCP security assessment of 2026-12-01, F1, a stated limit: why `diff.autoRefreshIndex=false` is
+/// not in `deep_diff_forge_core::git::ARGS`. A working-tree acquisition over a tracked file whose
+/// time changed and whose content did not succeeds and reports only the file that changed. (Git
+/// refreshes the index's timestamp cache for such a file; with that setting it does not, and it
+/// lists the file in `--raw` with no patch block, which the pairing refuses: measured, Git 2.56.1.)
+#[test]
+fn a_tracked_file_touched_and_unchanged_is_no_change() {
+    for include_untracked in [false, true] {
+        let scratch = Scratch::new(&format!("git-acq-touched-{include_untracked}"));
+        let r = scratch.join("repo");
+        std::fs::create_dir_all(&r).unwrap();
+        git_out(&r, &["init", "-q"]);
+        std::fs::write(r.join("t.txt"), b"a\n").unwrap();
+        std::fs::write(r.join("f.txt"), b"b\n").unwrap();
+        git_out(&r, &["add", "-A"]);
+        git_out(&r, &["commit", "-q", "-m", "base"]);
+        std::fs::write(r.join("f.txt"), b"b\nc\n").unwrap();
+        // (a time the index did not record: the file is stat-dirty, its content the same)
+        std::fs::File::options()
+            .write(true)
+            .open(r.join("t.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200))
+            .unwrap();
+        let acq = acquire_git(&r, &GitSelection::WorkingTree, &options(include_untracked))
+            .unwrap_or_else(|e| {
+                panic!("a tracked file touched and unchanged failed the acquisition (untracked {include_untracked}): {e}")
+            });
+        let paths: Vec<&[u8]> = acq
+            .diff()
+            .changes()
+            .iter()
+            .filter_map(|c| c.review_path().map(GitPath::as_bytes))
+            .collect();
+        assert_eq!(
+            paths,
+            [&b"f.txt"[..]],
+            "a tracked file touched and unchanged was reported as a change (untracked {include_untracked})"
+        );
+    }
+}
+
+/// MCP security assessment of 2026-12-01, F4, and review of C1, Claude L3: an untracked symbolic
+/// link to a directory is refused before `git diff --no-index` is run on it, with words that say
+/// what to do (Git's
+/// `--no-index` follows it and compared `/dev/null` with the file `null` in the directory it
+/// points at; the refusal came after Git had read it, as a mismatch). It is not passed as omitted:
+/// `git add -A` would commit it as a link that no review saw. Staged, it is reviewed as a link
+/// (its target's path, mode 120000), as the words say; a link to a file is reviewed as a link
+/// untracked too.
+#[test]
+fn an_untracked_link_to_a_directory_is_refused_with_words() {
+    let fx = fixture("dir-link");
+    let outside = fx.root.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("null"), b"MARKER-NULL\n").unwrap();
+    std::fs::write(outside.join("other.txt"), b"MARKER-OTHER\n").unwrap();
+    std::os::unix::fs::symlink(&outside, fx.root.join("dirlink")).unwrap();
+    std::os::unix::fs::symlink(outside.join("other.txt"), fx.root.join("filelink")).unwrap();
+    let refused = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true));
+    assert_eq!(
+        refused.as_ref().err(),
+        Some(&GitAcquireError::FileRefused {
+            side: "untracked",
+            detail: "`dirlink` is a symbolic link to a directory, which is not reviewed as a link while it is untracked: ignore it, remove it, or stage it (a staged link is reviewed as a link)".to_owned(),
+        }),
+        "an untracked link to a directory was not refused before Git ran, with its words"
+    );
+    git_out(&fx.root, &["add", "dirlink"]);
+    let acq = acquire_git(&fx.root, &GitSelection::WorkingTree, &options(true))
+        .unwrap_or_else(|e| panic!("a staged link to a directory was not reviewed: {e}"));
+    let link = find(&acq, "dirlink");
+    assert_eq!(
+        link.new_mode,
+        Some(0o120_000),
+        "a staged link to a directory was not reviewed as a link"
+    );
+    find(&acq, "filelink");
+    let patch = acq.diff().patch_bytes();
+    assert!(
+        !patch.windows(6).any(|w| w == b"MARKER"),
+        "the patch holds a file of the directory a link points at"
+    );
+}
+
 /// A filter that the repository's own configuration defines never runs: reviewing a repository
 /// someone handed you must not run their code (bug hunt 2026-10-28, H2-01).
 #[test]
@@ -867,7 +952,83 @@ fn a_caller_git_config_env_filter_still_runs() {
     }
 }
 
-/// A caller count Git reads but DDF cannot (`strtoul` takes a leading space) is refused rather
+/// Review of C2 part one, Astra M6 (ruling 1 row 11): a filter the owner's configuration defines
+/// runs, unless the repository's configuration carries any key of the same driver name: then the
+/// driver is switched off whole. Control one: the owner's `filter.user.clean` (command scope)
+/// runs. Control two: the repository's `filter.user.description` alone, which defines no
+/// program, switches it off (so since lane C1; 0.11.1 ran it).
+#[test]
+fn an_owner_filter_runs_unless_the_repository_names_its_driver() {
+    for local_key in [false, true] {
+        let fx = fixture(if local_key {
+            "owner-filter-named"
+        } else {
+            "owner-filter"
+        });
+        let r = &fx.root;
+        std::fs::write(r.join(".gitattributes"), "noeol.txt filter=user\n").unwrap();
+        if local_key {
+            git_out(
+                r,
+                &["config", "filter.user.description", "defines no program"],
+            );
+        }
+        std::fs::write(r.join("noeol.txt"), b"a\nc\nreviewed as cleaned\n").unwrap();
+        let mut opts = options(false);
+        opts.env.extend(
+            [
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "filter.user.clean"),
+                ("GIT_CONFIG_VALUE_0", "tr a-z A-Z"),
+            ]
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        let acq = acquire_git(r, &GitSelection::WorkingTree, &opts).unwrap();
+        let noeol = String::from_utf8_lossy(acq.diff().change_patch(find(&acq, "noeol.txt")));
+        assert_eq!(
+            noeol.contains("+REVIEWED AS CLEANED"),
+            !local_key,
+            "with the repository's filter.user.description: {local_key}: {noeol}"
+        );
+    }
+}
+
+/// Review of part two, C2P2-CL-L2 (ruling 3 row 3): the submodule look keeps its deadline. With an
+/// already expired time limit and one small submodule, it answers nothing: the listing is
+/// stopped by the time limit, or the look refuses; control: with time, the look passes.
+#[test]
+fn the_submodule_look_answers_nothing_past_its_deadline() {
+    use deep_diff_forge_patch::{look_at_submodules, repository_dirs};
+    let fx = fixture("submodule-deadline");
+    let r = &fx.root;
+    let sub = r.join("m");
+    std::fs::create_dir(&sub).unwrap();
+    git_out(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    git_out(&sub, &["add", "f.txt"]);
+    git_out(&sub, &["commit", "-q", "-m", "m"]);
+    git_out(r, &["-c", "advice.addEmbeddedRepo=false", "add", "m"]);
+    git_out(r, &["commit", "-q", "-m", "m"]);
+    let dirs = repository_dirs(r, &options(false)).unwrap();
+    let everywhere = |_: &std::path::Path| true;
+    assert!(
+        matches!(
+            look_at_submodules(&dirs, &options(false), &everywhere),
+            Ok(Ok(()))
+        ),
+        "(control) the look with time did not pass"
+    );
+    let spent = GitAcquireOptions {
+        time_limit: std::time::Duration::ZERO,
+        ..options(false)
+    };
+    assert!(
+        !matches!(look_at_submodules(&dirs, &spent, &everywhere), Ok(Ok(()))),
+        "a submodule look past its deadline passed"
+    );
+}
+
+/// A caller count Git reads but DDF cannot (`strtoul` takes a leading space) is refused rather/// A caller count Git reads but DDF cannot (`strtoul` takes a leading space) is refused rather
 /// than guessed: numbering from 0 would replace the caller's entries.
 #[test]
 fn an_unreadable_caller_git_config_count_is_refused() {
@@ -981,22 +1142,30 @@ fn protected_config_keeps_its_filters_and_runs_nothing_else() {
         .map(|(k, v)| (OsString::from(k), v.to_owned()))
         .collect(),
         include_untracked: true,
+        // This filter-neutralization test proves the user's filter runs by `touch`ing a marker
+        // file inside `.git/ddf-protected`, which kernel bwrap confinement intentionally blocks
+        // with EROFS (tested separately in `git_confinement_and_private_index.rs`).
+        confinement: deep_diff_forge_patch::GitConfinement::Off,
         ..GitAcquireOptions::default()
     };
     let baseline = acquire_git(r, &GitSelection::WorkingTree, &with(&benign, None)).unwrap();
     std::fs::remove_file(ran("filter")).expect("the user's own filter runs");
     let hostile =
         acquire_git(r, &GitSelection::WorkingTree, &with(&global, Some(&system))).unwrap();
-    let mut programs = std::fs::read_dir(&cfg)
+    assert_only_filter_ran(&cfg);
+    assert_eq!(hostile.diff(), baseline.diff());
+    let kept = String::from_utf8_lossy(hostile.diff().change_patch(find(&hostile, "kept.txt")));
+    assert!(kept.contains("-lower\n+LOWER CHANGED\n"), "{kept}");
+}
+
+fn assert_only_filter_ran(cfg: &Path) {
+    let mut programs = std::fs::read_dir(cfg)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with("ran-"))
         .collect::<Vec<_>>();
     programs.sort();
     assert_eq!(programs, ["ran-filter"], "only the user's filter runs");
-    assert_eq!(hostile.diff(), baseline.diff());
-    let kept = String::from_utf8_lossy(hostile.diff().change_patch(find(&hostile, "kept.txt")));
-    assert!(kept.contains("-lower\n+LOWER CHANGED\n"), "{kept}");
 }
 
 /// Negative control: resolving `HEAD` unconditionally would fail on a fresh
@@ -1484,20 +1653,47 @@ fn a_git_helper_that_outlives_git_cannot_stretch_the_acquisition() {
         .status()
         .unwrap();
     assert!(made.success());
-    let opts = GitAcquireOptions {
+    // Part 1: Unconfined path — `sleep 8 &` genuinely outlives the stub and keeps
+    // stdout/stderr open, so `run_git`'s reader-thread join deadline must fire.
+    let unconfined_opts = GitAcquireOptions {
+        git_program: stub.clone().into_os_string(),
+        time_limit: std::time::Duration::from_millis(300),
+        confinement: GitConfinement::Off,
+        ..options(false)
+    };
+    let started = std::time::Instant::now();
+    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &unconfined_opts);
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(4),
+        "a helper that outlived Git stretched the unconfined acquisition to {took:?}: {result:?}"
+    );
+    assert!(
+        matches!(result, Err(GitAcquireError::TimedOut { .. })),
+        "{result:?}"
+    );
+
+    // Part 2: Default (`Auto`) confinement — with Linux `bwrap --unshare-pid`,
+    // PID-1 exit immediately kernel-reaps `sleep 8 &` (producing empty output ->
+    // `InvalidSelection`); on hosts without `bwrap`, the join deadline yields
+    // `TimedOut`. In neither case may the child stretch the acquisition.
+    let auto_opts = GitAcquireOptions {
         git_program: stub.into_os_string(),
         time_limit: std::time::Duration::from_millis(300),
         ..options(false)
     };
     let started = std::time::Instant::now();
-    let result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &opts);
-    let took = started.elapsed();
+    let auto_result = acquire_stub(&fx.root, &GitSelection::WorkingTree, &auto_opts);
+    let auto_took = started.elapsed();
     assert!(
-        took < std::time::Duration::from_secs(4),
-        "a helper that outlived Git stretched the acquisition to {took:?}: {result:?}"
+        auto_took < std::time::Duration::from_secs(4),
+        "a helper that outlived Git stretched the confined acquisition to {auto_took:?}: {auto_result:?}"
     );
     assert!(
-        matches!(result, Err(GitAcquireError::TimedOut { .. })),
-        "{result:?}"
+        matches!(
+            auto_result,
+            Err(GitAcquireError::TimedOut { .. } | GitAcquireError::InvalidSelection { .. })
+        ),
+        "{auto_result:?}"
     );
 }

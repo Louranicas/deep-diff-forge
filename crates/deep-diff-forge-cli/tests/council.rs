@@ -99,6 +99,9 @@ impl Fixture {
             .arg("council")
             .args(args)
             .env("DDF_FAKE_MODE", mode)
+            // Providers get an allow-listed environment only; the fake's mode is named by the
+            // operator's list, as any further variable a provider needs is (KI-022).
+            .env("DDF_COUNCIL_PROVIDER_ENV", "DDF_FAKE_MODE")
             .env("CARGO_TARGET_DIR", self.root.join("normal-target"))
             .env("DDF_COUNCIL_PODMAN", self.bin.join("podman"))
             .env("DDF_COUNCIL_GATE_IMAGE", "fake-gate")
@@ -243,6 +246,9 @@ impl Fixture {
 }
 const FAKE: &str = r"#!/usr/bin/python3
 import sys,json,os,time
+here=os.path.dirname(os.path.abspath(sys.argv[0]))
+if sys.argv[1:]==['--version']:print('fake-provider 9.9.9');sys.exit(0)
+with open(os.path.join(here,'env-'+os.path.basename(sys.argv[0])+'.json'),'w') as seen:json.dump(dict(os.environ),seen)
 prompt=sys.stdin.read()
 parts=prompt.splitlines()[0].split()
 reviewer=parts[3];run=parts[6].rstrip('.');phase=parts[8].rstrip('.')
@@ -472,7 +478,9 @@ fn oversized_transcripts_fail_with_explicit_incomplete_diagnostics() {
 /// `orphan_inspect` (answers, then leaves a descendant holding the output pipe), `linger`
 /// (the container never goes away) and `hang_exists`; `mode:job` limits a removal fault to containers
 /// whose name contains `job`. A name listed in `fake-bin/occupied-names` is
-/// refused as in use, like a container another invocation still holds.
+/// refused as in use, like a container another invocation still holds. `info` answers rootless
+/// (`rootful`: not), the rootless probe container reports the caller's uid (`root_probe`: 0), and
+/// `other_image` resolves the tag to another image ID.
 const FAKE_RUNTIME: &str = r"#!/usr/bin/python3
 import json,os,re,shutil,subprocess,sys,time
 args=sys.argv[1:]
@@ -493,7 +501,10 @@ if args[:2]==['image','inspect']:
             time.sleep(120);os._exit(0)
         # Exit only once the descendant is recorded, so the controller cannot kill it first.
         while not os.path.exists(pidfile):time.sleep(0.01)
-    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+image_id);sys.exit(0)
+    shown='fedcba9876543210'*4 if mode=='other_image' else image_id
+    print('not-an-image-id' if mode=='bad_id' else 'sha256:'+shown+' '+json.dumps(['PATH=/usr/bin:/bin','LANG=C.UTF-8']));sys.exit(0)
+if args[:1]==['info']:
+    print('false null' if mode=='rootful' else 'true '+json.dumps({'uidmap':[{'container_id':0,'host_id':os.geteuid(),'size':1}]}));sys.exit(0)
 if args[:1]==['rm']:control();sys.exit(0)
 if args[:2]==['container','exists']:
     control()
@@ -501,6 +512,9 @@ if args[:2]==['container','exists']:
     if mode=='hang_exists':time.sleep(120)
     sys.exit(0 if mode=='linger' else 1)
 assert args[0]=='run',args
+if any(a.startswith('--name=') and '-rootless-probe-' in a for a in args):
+    uid=0 if mode=='root_probe' else os.geteuid()
+    print('Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\n         0          1       %d'%(uid,uid,uid,uid,os.getegid(),os.getegid(),os.getegid(),os.getegid(),os.geteuid()));sys.exit(0)
 mounts={};env={};workdir=None;name=None;i=1
 while args[i].startswith('--'):
     flag,_,value=args[i].partition('=')
@@ -2646,4 +2660,648 @@ fn council_errors_are_terminal_safe_and_bounded() {
     assert!(!output.stderr.contains(&0x1b));
     assert!(output.stderr.len() < 400, "{}", output.stderr.len());
     assert!(String::from_utf8_lossy(&output.stderr).contains("bytes omitted"));
+}
+
+/// KI-020: the fake runtime is handed the whole container environment as `--env` values (and the
+/// flags that switch off every source Podman adds), and those values are exactly the job record's
+/// `environment`. The real container's own environment is compared in `council_sandbox.rs`.
+#[test]
+fn the_gate_container_environment_is_the_recorded_list() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    let result = f.gate("tests");
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for job in ["sandbox-vendor", "gate-tests"] {
+        let argv = f.runtime_argv(job).concat();
+        for flag in ["--http-proxy=false", "--env-host=false", "--unsetenv-all"] {
+            assert!(argv.iter().any(|a| a == flag), "{job}: {flag}: {argv:?}");
+        }
+        let passed = argv
+            .iter()
+            .filter_map(|a| a.strip_prefix("--env="))
+            .map(serde_json::Value::from)
+            .collect::<Vec<_>>();
+        let environment: serde_json::Value = serde_json::from_slice(
+            &fs::read(f.run.join("jobs").join(job).join("environment.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::from(passed),
+            environment["environment"],
+            "{job}"
+        );
+        // The image's own variables are passed and recorded too.
+        assert_eq!(
+            environment["image_environment"],
+            serde_json::json!(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
+        );
+        assert_eq!(environment["inherited_environment"], "none");
+        assert_eq!(
+            environment["rootless"]["podman_rootless"], true,
+            "{environment}"
+        );
+    }
+}
+
+/// KI-021: rootless is measured before any job slot; a rootful Podman or a probe container that
+/// runs as root refuses with words and makes no job directory. The measurement is recorded.
+#[test]
+fn a_gate_runs_only_under_measured_rootless_podman() {
+    for (mode, words) in [
+        ("rootful", "Podman reports rootless=false"),
+        ("root_probe", "the probe container ran as 0:"),
+    ] {
+        let f = Fixture::new();
+        f.prepare();
+        f.install_gate("valid");
+        let result = f.gate_with("tests", mode);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{mode}: {stderr}");
+        assert!(stderr.contains(words), "{mode}: {stderr}");
+        assert_eq!(
+            fs::read_dir(f.run.join("jobs")).unwrap().count(),
+            0,
+            "{mode}"
+        );
+    }
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    assert_eq!(f.gate("tests").status.code(), Some(0));
+    let environment: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.run.join("jobs/gate-tests/environment.json")).unwrap())
+            .unwrap();
+    let rootless = &environment["rootless"];
+    assert_eq!(rootless["podman_rootless"], true);
+    assert_eq!(rootless["container_uid"], rootless["controller_uid"]);
+    assert_ne!(rootless["container_uid"], 0);
+    // The probe container was proved gone like every gate container.
+    assert!(
+        f.control_log()
+            .iter()
+            .any(|c| c[..2] == ["container", "exists"] && c[2].contains("-rootless-probe-"))
+    );
+}
+
+/// KI-023: with a relative entry first on `PATH`, a planted `podman` or `codex` in the working
+/// directory is never run; the council finds programs in absolute entries only.
+#[test]
+fn a_relative_path_entry_is_never_searched() {
+    let f = Fixture::new();
+    f.prepare();
+    let planted = f.root.join("cwd");
+    fs::create_dir(&planted).unwrap();
+    let marker = f.root.join("planted-ran");
+    for name in ["podman", "codex"] {
+        let p = planted.join(name);
+        fs::write(
+            &p,
+            format!("#!/bin/sh\necho {name} >> '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = ".:/usr/bin:/bin";
+    let gate = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env_remove("DDF_COUNCIL_PODMAN")
+        .env("PATH", path)
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert_eq!(
+        gate.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+    let review = f
+        .command(
+            &[
+                "review",
+                f.run.to_str().unwrap(),
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            "normal",
+        )
+        .env("PATH", path)
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "a planted program ran: {}",
+        fs::read_to_string(&marker).unwrap()
+    );
+    let log = fs::read_to_string(
+        f.run
+            .join("jobs/review-correctness-codex-independent/stderr.log"),
+    )
+    .unwrap();
+    assert!(log.contains("codex is neither an absolute path"), "{log}");
+    // A relative runtime named by the operator is refused the same way.
+    let relative = f
+        .command(
+            &["gate", f.run.to_str().unwrap(), "format", "--execute"],
+            "normal",
+        )
+        .env("DDF_COUNCIL_PODMAN", "./podman")
+        .current_dir(&planted)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&relative.stderr)
+            .contains("runtime ./podman is neither an absolute path"),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    assert!(!marker.exists());
+}
+
+/// The names of a hand-over the macOS wrapper of `a_provider_gets_only_the_allow_listed_environment`
+/// recorded (lane MAC2, ruling 2 row 3): per start of the provider, a line `argc N LAST` (the
+/// wrapper's argument count and its last argument), then the wrapper's own `ps -E -ww -o command=`
+/// line: the command (`/bin/sh`, the wrapper's path, its N arguments: one token each, none holds a
+/// space), then the environment the product started it with, each `NAME=value`, separated by
+/// spaces. Per start: the sorted names of every token after the command (each must hold `=`; no
+/// identifier filter), and whether the test's own control token `DDF_CN_OPERATOR_NAME=operator-control`
+/// is among them. The framing is checked: the token before the environment is the last argument,
+/// and the first token of the environment holds `=`. A token after the command with no `=` (a value
+/// holding a space) is an error, so it fails loudly rather than passing. An error names the
+/// record's index, positions and counts; nothing read from the record is printed. (A value holding a
+/// space and an `=`, `A=one label=two`, gives a "name" `label`: such a record does not equal the
+/// declared names, and [`hand_over_verdict`] says so by counts alone.)
+fn hand_over_names(record: &str) -> Result<Vec<(Vec<String>, bool)>, String> {
+    let mut starts = Vec::new();
+    let mut lines = record.lines();
+    while let Some(head) = lines.next() {
+        let rest = head
+            .strip_prefix("argc ")
+            .ok_or_else(|| format!("record {}: no `argc` line", starts.len()))?;
+        let (argc, last) = rest.split_once(' ').unwrap_or((rest, ""));
+        let argc = argc
+            .parse::<usize>()
+            .map_err(|_| format!("record {}: the argument count does not parse", starts.len()))?;
+        let line = lines
+            .next()
+            .ok_or_else(|| format!("record {}: no `ps -E` line", starts.len()))?;
+        let tokens = line.split(' ').collect::<Vec<_>>();
+        let command = argc + 2;
+        if tokens.len() <= command {
+            return Err(format!(
+                "record {}: {} tokens, none after a command of {command}",
+                starts.len(),
+                tokens.len()
+            ));
+        }
+        if argc > 0 && tokens[command - 1] != last {
+            return Err(format!(
+                "record {}: the token before the environment (at {}) is not the last argument",
+                starts.len(),
+                command - 1
+            ));
+        }
+        let mut names = Vec::new();
+        let mut control = false;
+        for (at, token) in tokens.iter().enumerate().skip(command) {
+            let Some((name, _)) = token.split_once('=') else {
+                return Err(format!(
+                    "record {}: the token at {at} holds no `=` (a value holding a space?)",
+                    starts.len()
+                ));
+            };
+            control |= *token == "DDF_CN_OPERATOR_NAME=operator-control";
+            names.push(name.to_owned());
+        }
+        names.sort();
+        starts.push((names, control));
+    }
+    Ok(starts)
+}
+
+/// One start of a hand-over ([`hand_over_names`]) against the declared names (lane MAC2, ruling 3):
+/// the control token is required and the names must equal `declared`. A failure names the start and
+/// a fixed reason, with counts; nothing read from the record is printed (CI's logs are public).
+fn hand_over_verdict(
+    at: usize,
+    start: &(Vec<String>, bool),
+    declared: &[String],
+) -> Result<(), String> {
+    let (names, control) = start;
+    if !control {
+        return Err(format!(
+            "start {at}: the control token is missing from the kernel's record ({} names)",
+            names.len()
+        ));
+    }
+    if names.as_slice() != declared {
+        return Err(format!(
+            "start {at}: the kernel's record holds {} names, {} declared, and they differ",
+            names.len(),
+            declared.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Lane MAC2 (ruling 2, row 3): how `hand_over_names` reads a record, on every system (the macOS
+/// branch that uses it runs on macOS only). Records written here, with values that stand for no
+/// real environment: an argument holding `=` stays in the command; every name after it is taken,
+/// a name that is no identifier too; the control is per record; a cut framing, a missing line or
+/// a token without `=` is an error that names no value. Ruling 3: a value holding a space and an
+/// `=` (Astra's case, `A=one label=two`) makes the record differ from the declared names, and the
+/// rendered failure holds nothing of the value; a missing control and a matching record likewise.
+#[test]
+fn the_hand_over_record_is_read_by_names_and_its_framing_is_checked() {
+    let good = "argc 2 -\n/bin/sh /f/codex -c=x - ZED=1 A.B=2 DDF_CN_OPERATOR_NAME=operator-control\nargc 1 --version\n/bin/sh /f/codex --version ZED=1\n";
+    assert_eq!(
+        hand_over_names(good),
+        Ok(vec![
+            (
+                vec![
+                    "A.B".to_owned(),
+                    "DDF_CN_OPERATOR_NAME".to_owned(),
+                    "ZED".to_owned()
+                ],
+                true
+            ),
+            (vec!["ZED".to_owned()], false),
+        ])
+    );
+    assert_eq!(hand_over_names(""), Ok(Vec::new()));
+    let declared = ["A".to_owned(), "DDF_CN_OPERATOR_NAME".to_owned()];
+    let fragment = hand_over_names(
+        "argc 0 \n/bin/sh /f/codex A=one label=two DDF_CN_OPERATOR_NAME=operator-control\n",
+    )
+    .unwrap();
+    let why = hand_over_verdict(0, &fragment[0], &declared).unwrap_err();
+    assert!(
+        why.contains("they differ"),
+        "the value's fragment was taken as declared"
+    );
+    for part in ["label", "one", "two"] {
+        assert!(!why.contains(part), "a part of the value was shown: {part}");
+    }
+    let without = hand_over_names("argc 0 \n/bin/sh /f/codex A=one label=two\n").unwrap();
+    let why = hand_over_verdict(1, &without[0], &declared).unwrap_err();
+    assert!(why.contains("control token is missing"));
+    for part in ["label", "one", "two"] {
+        assert!(!why.contains(part), "a part of the value was shown: {part}");
+    }
+    let matching =
+        hand_over_names("argc 0 \n/bin/sh /f/codex A=one DDF_CN_OPERATOR_NAME=operator-control\n")
+            .unwrap();
+    assert_eq!(
+        hand_over_verdict(2, &matching[0], &declared),
+        Ok(()),
+        "(control)"
+    );
+    for (case, record, words) in [
+        (
+            "a value holding a space",
+            "argc 0 \n/bin/sh /f/codex A=SECRET-VALUE more\n",
+            "holds no `=`",
+        ),
+        (
+            "the command longer than counted",
+            "argc 1 -\n/bin/sh /f/codex extra - A=SECRET-VALUE\n",
+            "not the last argument",
+        ),
+        ("no ps line", "argc 1 -\n", "no `ps -E` line"),
+        (
+            "no argc line",
+            "/bin/sh /f/codex A=SECRET-VALUE\n",
+            "no `argc` line",
+        ),
+        (
+            "nothing after the command",
+            "argc 1 -\n/bin/sh /f/codex -\n",
+            "none after a command",
+        ),
+    ] {
+        let why = hand_over_names(record).unwrap_err();
+        assert!(why.contains(words), "{case}: {why}");
+        assert!(!why.contains("SECRET-VALUE"), "{case}: a value was shown");
+    }
+}
+
+fn check_provider_names(
+    f: &Fixture,
+    seen: &serde_json::Map<String, serde_json::Value>,
+    record: &serde_json::Value,
+) {
+    // Lane MAC2 (KI-342): on macOS the stand-in's own interpreter adds names inside its process
+    // (seen on CI's macos-26 runner: these five; `/usr/bin/python3` there is the command-line
+    // tools' launcher).
+    const INTERPRETER_ADDS: [&str; 5] = [
+        "CPATH",
+        "LIBRARY_PATH",
+        "MANPATH",
+        "SDKROOT",
+        "__CF_USER_TEXT_ENCODING",
+    ];
+    // Python may coerce a C locale by setting LC_CTYPE itself (PEP 538): not a passed name.
+    let recorded = record["environment_names"].as_array().unwrap();
+    let mut names = seen
+        .keys()
+        .filter(|k| *k != "LC_CTYPE" || recorded.iter().any(|r| r == "LC_CTYPE"))
+        .cloned()
+        .collect::<Vec<_>>();
+    names.sort();
+    if !cfg!(target_os = "linux") {
+        // The kernel's copy of what the product started the wrapper with, one record per start
+        // of the provider (the review and `--version`), parsed by `hand_over_names` and judged
+        // by `hand_over_verdict`: a failure names the start and a fixed reason; nothing read
+        // from the record is printed (CI's logs are public: a value the product passed by
+        // mistake must not be shown by the test). The control, on the test's own value, is
+        // required in each record, so an empty or cut record cannot pass.
+        let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
+        let starts = hand_over_names(&start)
+            .unwrap_or_else(|why| panic!("the kernel's record of the hand-over: {why}"));
+        assert!(
+            starts.len() == 2,
+            "{} records, expected one per start of the provider (2)",
+            starts.len()
+        );
+        let declared = recorded
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        for (at, start) in starts.iter().enumerate() {
+            if let Err(why) = hand_over_verdict(at, start, &declared) {
+                panic!("{why}");
+            }
+        }
+        // What the shell hands on to its children: beyond the record, the shell's own (the
+        // kernel's records equal the record).
+        let mut handed = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect::<Vec<_>>();
+        handed.sort();
+        handed.dedup();
+        // Each name the stand-in saw beyond the record was added after the hand-over: by the
+        // shell (it hands the name on), or by the interpreter (one of the five, which the shell
+        // does not hand on). Exactly those are left out of the comparison below.
+        let extra = names
+            .iter()
+            .filter(|name| !recorded.iter().any(|r| r == *name))
+            .filter(|name| !handed.contains(name) && !INTERPRETER_ADDS.contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        assert!(
+            extra.is_empty(),
+            "{} names neither the shell nor the interpreter was shown to add",
+            extra.len()
+        );
+        names.retain(|name| recorded.iter().any(|r| r == name));
+    }
+    assert_eq!(record["environment_names"], serde_json::json!(names));
+}
+
+/// KI-022: a provider starts with the allow-listed environment only: the built-in names and
+/// prefixes, the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
+/// secret-shaped variable of the controller. The job records the names (no value) and the CLI's
+/// version; a provider that fails is told which names it had and how to add one.
+#[test]
+fn a_provider_gets_only_the_allow_listed_environment() {
+    let f = Fixture::new();
+    f.prepare();
+    let canaries = [
+        ("UNRELATED_HOST_VAR", "cn022-unrelated-canary"),
+        ("GITHUB_TOKEN", "ghp_cn022canaryNOTASECRET0000000000000"),
+        ("AWS_SECRET_ACCESS_KEY", "cn022-aws-canary-not-a-secret"),
+    ];
+    // So off Linux a `/bin/sh` wrapper stands in front of the stand-in (which runs from
+    // `fake-bin/py`) and records two things before any interpreter runs: the kernel's copy of
+    // the environment the product started it with (`ps -E` of the wrapper's own process, which
+    // the shell's start-up does not change), and what the shell hands on to its children
+    // (`/usr/bin/env`), for both of the provider's runs (the review and `--version`, started with
+    // the same environment), appended. Run 47033031363 showed the shell adds `PWD` and `SHLVL`.
+    let records = if cfg!(target_os = "linux") {
+        f.bin.clone()
+    } else {
+        let py = f.bin.join("py");
+        fs::create_dir(&py).unwrap();
+        fs::rename(f.bin.join("codex"), py.join("codex")).unwrap();
+        fs::write(
+            f.bin.join("codex"),
+            "#!/bin/sh\nlast=\nfor last; do :; done\nprintf 'argc %s %s\\n' \"$#\" \"$last\" >> \"${0%/*}/env-start-codex.txt\"\n/bin/ps -E -ww -o command= -p $$ >> \"${0%/*}/env-start-codex.txt\"\n/usr/bin/env >> \"${0%/*}/env-sh-codex.txt\"\nexec /usr/bin/python3 \"${0%/*}/py/codex\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(f.bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
+        py
+    };
+    let review = f
+        .command(
+            &[
+                "review",
+                f.run.to_str().unwrap(),
+                "correctness-codex",
+                "independent",
+                "--execute",
+            ],
+            "normal",
+        )
+        .envs(canaries)
+        .env(
+            "DDF_COUNCIL_PROVIDER_ENV",
+            "DDF_FAKE_MODE, DDF_CN_OPERATOR_NAME",
+        )
+        .env("DDF_CN_OPERATOR_NAME", "operator-control")
+        .env("HTTPS_PROXY", "http://proxy.invalid:1")
+        .env("OPENAI_API_KEY", "cn022-provider-prefix-control")
+        .env(
+            "PATH",
+            format!(
+                "relative-dir:{}:{}",
+                f.bin.display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        review.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    let seen: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read(records.join("env-codex.json")).unwrap()).unwrap();
+    for (name, _) in canaries {
+        assert!(
+            !seen.contains_key(name),
+            "{name} reached the provider; it had: {:?}",
+            seen.keys().collect::<Vec<_>>()
+        );
+    }
+    for name in [
+        "DDF_COUNCIL_GATE_IMAGE",
+        "DDF_COUNCIL_PROVIDER_ENV",
+        "CARGO_TARGET_DIR",
+    ] {
+        assert!(!seen.contains_key(name), "{name} reached the provider");
+    }
+    assert_eq!(seen["DDF_CN_OPERATOR_NAME"], "operator-control");
+    assert_eq!(seen["OPENAI_API_KEY"], "cn022-provider-prefix-control");
+    assert_eq!(seen["HTTPS_PROXY"], "http://proxy.invalid:1");
+    assert!(seen.contains_key("HOME"));
+    let path = seen["PATH"].as_str().unwrap();
+    assert!(path.split(':').all(|d| d.starts_with('/')), "{path}");
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            f.run
+                .join("jobs/review-correctness-codex-independent/provider-environment.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    check_provider_names(&f, &seen, &record);
+    assert!(
+        !record.to_string().contains("operator-control"),
+        "a value was recorded"
+    );
+    assert_eq!(record["cli_version"], "fake-provider 9.9.9");
+    assert_eq!(record["cli_version_status"], "exit 0");
+    // A failing provider is told the names it had and the way to add one.
+    let failed = f.review("security-claude", "independent", "malformed");
+    assert_eq!(failed.status.code(), Some(7));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("the provider ran with only these environment variables:")
+            && stderr.contains("HOME")
+            && stderr.contains("DDF_COUNCIL_PROVIDER_ENV"),
+        "{stderr}"
+    );
+}
+
+/// KI-022: the operator's list holds exact variable names only; a pattern or another word is
+/// refused at `prepare` with words, before any run exists.
+#[test]
+fn a_provider_environment_name_that_is_not_a_variable_name_is_refused_at_prepare() {
+    for bad in ["AWS_*", "GOOGLE_APPLICATION-CREDENTIALS", "1X"] {
+        let f = Fixture::new();
+        let result = f
+            .command(
+                &[
+                    "prepare",
+                    f.request.to_str().unwrap(),
+                    f.run.to_str().unwrap(),
+                ],
+                "normal",
+            )
+            .env("DDF_COUNCIL_PROVIDER_ENV", format!("DDF_FAKE_MODE {bad}"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{bad}: {stderr}");
+        assert!(
+            stderr.contains("DDF_COUNCIL_PROVIDER_ENV holds")
+                && stderr.contains("not a variable name"),
+            "{stderr}"
+        );
+        assert!(!f.run.exists(), "{bad}");
+    }
+}
+
+/// KI-087: a run directory whose path holds `:` or `,` is refused at `prepare`, before anything
+/// exists, instead of passing every review round and having each gate refused later.
+#[test]
+fn a_run_path_with_a_colon_or_comma_is_refused_at_prepare() {
+    for name in ["run:x", "run,x"] {
+        let f = Fixture::new();
+        let run = f.root.join(name);
+        let result = f.call(
+            &[
+                "prepare",
+                f.request.to_str().unwrap(),
+                run.to_str().unwrap(),
+            ],
+            "normal",
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{name}: {stderr}");
+        assert!(
+            stderr.contains("run directory path is not UTF-8 or holds ':' or ','"),
+            "{stderr}"
+        );
+        assert!(!run.exists(), "{name}");
+    }
+}
+
+/// KI-088: every gate of one run uses one image. A gate command whose tag now resolves to another
+/// image is refused under the lock, before its slot; a run whose receipts name two images (as an
+/// earlier controller could write) is held by `status`.
+#[test]
+fn every_gate_of_one_run_uses_one_image() {
+    let f = Fixture::new();
+    f.prepare();
+    f.install_gate("valid");
+    assert_eq!(f.gate("format").status.code(), Some(0));
+    let result = f.gate_with("check", "other_image");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("gate image changed within this run"),
+        "{stderr}"
+    );
+    assert!(!f.run.join("jobs/gate-check").exists());
+    // The control: the same image passes.
+    assert_eq!(f.gate("check").status.code(), Some(0));
+    let receipt = f.run.join("jobs/gate-check/execution.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    value["image_id"] = "f".repeat(64).into();
+    fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+    let status = String::from_utf8_lossy(&f.status().stdout).into_owned();
+    assert!(
+        status.contains("gate receipts name more than one image ID"),
+        "{status}"
+    );
+}
+
+/// KI-086: when the exemption oracle's container is not proved gone, its witness is never read,
+/// and the refusal says so (before, a second write of the refusal marker failed with "File exists"
+/// and left the slot without a qualification).
+#[test]
+fn an_oracle_container_that_is_not_proved_gone_is_not_read() {
+    let f = oracle_fixture("hidden_test");
+    for attempt in 0..2 {
+        let result = f.gate_with("mutation", "linger:sandbox-exemption-oracle");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{attempt}: {stderr}");
+        assert!(
+            stderr.contains("the exemption oracle's container was not provably removed, so its witness was not read"),
+            "{attempt}: {stderr}"
+        );
+        assert!(!stderr.contains("already exists"), "{attempt}: {stderr}");
+    }
+    let qualification: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            f.run
+                .join("jobs/sandbox-exemption-oracle/qualification.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(qualification["outcome"], "failed");
+    assert!(!f.run.join("jobs/gate-mutation").exists());
 }

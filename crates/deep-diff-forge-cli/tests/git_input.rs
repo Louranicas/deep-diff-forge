@@ -240,6 +240,9 @@ fn an_inherited_git_config_env_filter_runs_and_the_repository_filter_does_not() 
     );
     let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .envs(ISOLATE)
+        // This filter-inheritance test proves the caller's filter runs by `touch`ing `.git/ran-caller`,
+        // which bwrap confinement intentionally blocks with EROFS.
+        .env("DDF_CONFINED_GIT", "0")
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "filter.user.clean")
         .env("GIT_CONFIG_VALUE_0", marker("caller"))

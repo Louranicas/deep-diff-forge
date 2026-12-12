@@ -13,6 +13,7 @@ input contract (``require_files``, ``require_hunks``), -32601 for an unknown met
 ``diagnostics_patch`` fetches the ``deep-diff-forge.diagnostics.v0`` document page by page from a
 daemon of engine protocol 3; an older daemon raises ``ProtocolTooOld``.
 """
+import errno
 import hashlib
 import itertools
 import json
@@ -27,7 +28,7 @@ __all__ = ["RpcError", "TransportError", "ProtocolTooOld", "PagingError", "Unkno
            "StdioClient", "SocketClient"]
 
 # The workspace version this client was released with (cli/tests/python_sdk.rs keeps it equal).
-__version__ = "0.11.1"
+__version__ = "0.11.2"
 
 # The daemon refuses a request line longer than this (deep_diff_forge_daemon::MAX_REQUEST_BYTES).
 MAX_REQUEST_BYTES = 80 * 1024 * 1024
@@ -492,6 +493,13 @@ class StdioClient(_Client):
         self.close()
 
 
+def _closed_by_daemon(error):
+    """Whether a failed send means the daemon closed its end: a broken pipe, a reset (Linux, when
+    it closed with bytes unread) or "not connected" (macOS, which Python raises as a plain
+    ``OSError`` with ``errno.ENOTCONN``)."""
+    return isinstance(error, (BrokenPipeError, ConnectionResetError)) or error.errno == errno.ENOTCONN
+
+
 def _peer_uid(connection):
     """The effective user ID of the daemon at the other end, or None where Python cannot read it.
 
@@ -551,13 +559,16 @@ class SocketClient(_Client):
             raise TransportError(f"the daemon at {self._path} runs as uid {uid}, not uid {os.geteuid()}")
         # A daemon that refuses a request early (its read budget is full) answers and closes before
         # the rest arrives, so the send breaks with the answer already waiting: read it, and report
-        # the broken send only when there is none (as the Rust client does).
+        # the broken send only when there is none (as the Rust client does). It breaks as a broken
+        # pipe, a reset or "not connected" (macOS); before, "not connected" lost the answer.
         unsent, broken = memoryview(request), None
         while unsent:
             arm()
             try:
                 unsent = unsent[connection.send(unsent):]
-            except (BrokenPipeError, ConnectionResetError) as error:
+            except OSError as error:
+                if not _closed_by_daemon(error):
+                    raise
                 broken = error
                 break
         # Bytes, not text: the caller decodes under its TransportError mapping.
@@ -566,7 +577,15 @@ class SocketClient(_Client):
             if len(answer) >= MAX_REQUEST_BYTES:
                 raise TransportError("the answer exceeds the daemon's maximum size")
             arm()
-            chunk = connection.recv(1 << 16)
+            try:
+                chunk = connection.recv(1 << 16)
+            except OSError as error:
+                # After a broken send, a receive that fails as "not connected" with nothing read is
+                # the same close seen again (macOS): the send's error, the first cause, is raised.
+                # A reset is raised as itself, as in 0.11.1.
+                if broken is not None and not answer and error.errno == errno.ENOTCONN:
+                    raise broken
+                raise
             if not chunk:
                 if broken is not None:
                     raise broken

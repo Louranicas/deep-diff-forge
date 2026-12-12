@@ -2233,7 +2233,7 @@ fn allowed(decision: &Value) -> &str {
 /// another repository, a directory outside any, or one that was gone, the project's change
 /// was not judged and the stop passed with no output. The project is fixed by the session's
 /// first hook now (or named by the client), and is judged wherever the session has gone.
-/// (From inside the Git directory, which Git cannot place: `gits_words_are_never_cut_away`.)
+/// (From inside the Git directory, which Git cannot place: `the_failing_git_command_is_never_cut_away`.)
 #[test]
 fn the_project_is_judged_wherever_the_session_has_gone() {
     let scratch = Scratch::new("hook-project");
@@ -2887,7 +2887,8 @@ fn only_gits_own_words_for_no_repository_with_no_project_known_make_a_silent_sto
     // Git as it is everywhere but in `outside`, where it answers `words` (`@C@` for the
     // English answer under `LC_ALL=C` and a translated one otherwise)
     let stand_in = |name: &str, words: &str| -> String {
-        let dir = scratch.join(name);
+        // Confined discovery sees only the starting directory outside a repository.
+        let dir = outside.join(name);
         std::fs::create_dir(&dir).unwrap();
         let answer = if words == "@C@" {
             "if [ \"$LC_ALL\" = C ]; then echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; else echo 'fatal: kein Git-Repository (oder irgendeines der Elternverzeichnisse): .git' >&2; fi".to_owned()
@@ -3104,6 +3105,148 @@ fn a_patch_that_cannot_be_made_is_unjudged_at_a_stop_and_told_once_as_advice() {
     assert!(!log.exists(), "the judge was run without a patch");
 }
 
+/// Lane C2 of 0.11.2 (`SECURITY.md`'s threat table, row 6): a hook message names a failing Git
+/// command with its exit status and a fixed sentence, and repeats none of Git's words. With the
+/// repository's configuration including a file outside the working tree whose value Git refuses
+/// (Vesper's M3 input), the start and the stop repeated Git's `fatal:` line, which quotes that
+/// value (0.11.1 and the base of this lane, measured); a plain `git diff` still shows it (the
+/// control that Git read the value).
+#[test]
+fn a_hook_repeats_none_of_gits_words() {
+    let scratch = Scratch::new("hook-git-words");
+    let root = repository(&scratch);
+    let (script, _, _) = failing_judge(&scratch);
+    let marker = "SECRET_OUTSIDE_WORDS_4471";
+    let leak = scratch.join("leak.cfg");
+    std::fs::write(&leak, format!("[diff]\n\trenameLimit = {marker}\n")).unwrap();
+    git(&root, &["config", "include.path", leak.to_str().unwrap()]);
+    silence_a_lint(&root);
+    let (code, started, _) = hook(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "words", false),
+    );
+    assert_eq!(code, 0);
+    let stopped = stop_from(&root, "words", &script).to_string();
+    for (what, said) in [("start", &started), ("stop", &stopped)] {
+        assert!(
+            !said.contains(marker),
+            "a hook's {what} repeated Git's words: {said}"
+        );
+        assert!(
+            said.contains(
+                "`git diff` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them)"
+            ),
+            "the {what} did not name the failing command with its status: {said}"
+        );
+    }
+    let control = Command::new("git")
+        .current_dir(&root)
+        .args(["diff"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", home())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&control.stderr).contains(marker),
+        "(control) Git did not read the included value"
+    );
+}
+
+/// Review of C2 part one, C2-CL-H1 (high), ruling 1 row 1, at the hooks: a repository added to
+/// the project with `git add` (a gitlink, no `.gitmodules`) whose own configuration defines a
+/// clean filter. The start and the stop run no filter it defines (0.11.1 ran it at both), and a
+/// change not committed in it is named at the stop as a submodule's, as for a declared one
+/// (before, with no `.gitmodules` nothing was asked).
+#[test]
+fn a_gitlink_without_gitmodules_runs_no_filter_and_its_changes_are_named() {
+    let scratch = Scratch::new("hook-embedded-gitlink");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let inner = root.join("e");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("t.txt"), "t\n").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "*.txt filter=embedevil\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "e"]);
+    let ran = scratch.join("ran-embedded");
+    git(
+        &inner,
+        &[
+            "config",
+            "filter.embedevil.clean",
+            &format!("sh -c 'touch {}; cat'", ran.display()),
+        ],
+    );
+    git(&root, &["add", "e"]);
+    git(&root, &["commit", "--quiet", "-m", "embedded"]);
+    assert!(!root.join(".gitmodules").exists());
+    std::fs::File::options()
+        .write(true)
+        .open(inner.join("t.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    start(&root, "s");
+    std::fs::write(
+        inner.join("new.txt"),
+        "untracked in the embedded repository\n",
+    )
+    .unwrap();
+    // (a stop that says nothing is a failure of this test by name, not of the helper)
+    let decision = stop_from(&root, "s", &script);
+    let said = if decision.is_null() {
+        String::new()
+    } else {
+        stop_words(&decision).to_owned()
+    };
+    assert!(
+        !ran.exists(),
+        "a hook ran a filter the configuration of a gitlink's repository defines"
+    );
+    assert!(
+        said.contains("The submodule \"e\" of ")
+            && said.contains("has changes that are not committed in it"),
+        "a gitlink without .gitmodules with changes in it was not named: {said}"
+    );
+}
+
+/// Stated limit L6a (review of C2 part one, Vesper M2 and C2-CL-M2; ruling 1 row 4), held as a
+/// limit test: an `index` that is a link to a file outside the workspace is followed by the
+/// hooks' Git, and the index's refresh at a stop rewrites the file it points at (measured on
+/// 0.11.1 and this build, at a stop and at `agent check`). This test fails when the limit stops
+/// holding: then the threat table's row 6 "May write" and L6a are to be cut.
+#[test]
+fn an_index_link_outside_the_workspace_is_rewritten_by_a_stop_as_stated() {
+    let scratch = Scratch::new("hook-index-link");
+    let root = repository(&scratch);
+    let (script, _) = reading_judge(&scratch);
+    let outside = scratch.join("outside-index");
+    std::fs::copy(root.join(".git/index"), &outside).unwrap();
+    std::fs::remove_file(root.join(".git/index")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".git/index")).unwrap();
+    start(&root, "s");
+    let before = std::fs::read(&outside).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("warden.toml"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+    let _ = stop_from(&root, "s", &script);
+    assert!(
+        root.join(".git/index").is_symlink(),
+        "the link at index was replaced"
+    );
+    assert_ne!(
+        std::fs::read(&outside).unwrap(),
+        before,
+        "the limit no longer holds: a stop did not rewrite the file an index link points at"
+    );
+}
+
 /// Independent review of the hooks, HR-M-2, at the hook. A file under an ignore rule that was
 /// added to the index with `git add -f` is in the next commit; the patch left it out, so a
 /// stop passed in silence. Both of the reviewer's cases: a rule in `.gitignore`, and one
@@ -3254,7 +3397,8 @@ fn a_new_item_blocks_again_and_a_state_that_cannot_be_kept_is_said() {
             let decision = stop(false);
             let reason = blocked(&decision);
             assert!(
-                reason.contains(not_kept) && reason.contains("the same failure can block again"),
+                reason.contains(not_kept)
+                    && reason.contains("what blocked or held can block again"),
                 "{reason}"
             );
         }
@@ -3264,7 +3408,7 @@ fn a_new_item_blocks_again_and_a_state_that_cannot_be_kept_is_said() {
         let said = allowed(&decision);
         assert!(
             said.starts_with(
-                "deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says"
+                "deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked, because the client says"
             ) && said.contains(not_kept)
                 && said.contains("check_suppressed in \"a.rs\""),
             "{said}"
@@ -4665,12 +4809,19 @@ fn a_state_that_cannot_be_kept_is_said_once_by_advice_and_always_by_a_stop() {
         let none = |_: &mut Command| {};
         let said = system_message(&run("post-tool", "PostToolUse", "6c", &none));
         assert!(
-            said.contains("the hook did not run: its state could not be saved"),
+            said.contains(
+                "deep-diff-forge: no advice was given because this hook could not record its session state: its state could not be saved"
+            ),
             "{said}"
         );
         for _ in 0..2 {
             assert_eq!(run("post-tool", "PostToolUse", "6c", &none), "");
         }
+    } else {
+        // (review of P5e, E4: a row that file modes decide is named when it cannot run)
+        eprintln!(
+            "row 6c skipped: a state directory of mode 0500 can be written here (as root), so the advice hook's save does not fail"
+        );
     }
     std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -6161,7 +6312,7 @@ fn a_failing_commit_does_not_block_for_ever_when_the_state_cannot_be_kept() {
             let decision = stop_active(&root, "s", &script, true);
             let said = allowed(&decision);
             assert!(
-                said.starts_with("deep-diff-forge: FAIL STANDS. This failure is not blocked because the client says this stop already follows a block and the hook cannot keep its own record")
+                said.starts_with("deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked, for the cause this message gives")
                     && !said.contains("when it blocked")
                     && said.contains(&format!("Commit {key}: FAIL\n"))
                     && said.contains("The hook could not keep its state ("),
@@ -8679,9 +8830,10 @@ fn a_tree_git_cannot_place_is_unjudged_and_never_taken_for_gits_own_files() {
     }
 
     // Git fails for `other` at one stop (from its top, and from a directory inside it)
+    // Put the stand-in inside the common directory visible to the linked tree.
     let failing = git_with(
         &scratch,
-        "failing-git",
+        "repo.git/failing-git",
         "case \" $* \" in *\" rev-parse \"*) case \"$(pwd) $*\" in */repo.git/other*) echo 'fatal: made to fail by the test' >&2; exit 128;; esac;; esac",
     );
     std::fs::create_dir(other.join("deep")).unwrap();
@@ -8726,16 +8878,17 @@ fn a_tree_git_cannot_place_is_unjudged_and_never_taken_for_gits_own_files() {
     // a directory inside the Git directory is no more Git's own than any other that Git
     // cannot place: UNJUDGED with Git's words, said to be inside the Git directory, and the
     // failure that stands in `other` is named
-    let failing = git_with(
-        &scratch,
-        "failing-git-2",
-        "case \" $* \" in *\" rev-parse \"*) case \"$(pwd) $*\" in */repo.git/objects*|*/repo.git/worktrees/*) echo 'fatal: made to fail by the test' >&2; exit 128;; esac;; esac",
-    );
-    for inside in [bare.join("objects"), bare.join("worktrees/other")] {
+    for name in ["objects", "worktrees/other"] {
+        let inside = bare.join(name);
+        let failing = git_with(
+            &scratch,
+            &format!("repo.git/{name}/failing-git-2"),
+            "case \" $* \" in *\" rev-parse \"*) case \"$(pwd) $*\" in */repo.git/objects*|*/repo.git/worktrees/*) echo 'fatal: made to fail by the test' >&2; exit 128;; esac;; esac",
+        );
         let said = allowed(&stop_with_path(&failing, &inside, "s", &script)).to_owned();
         assert!(
             said.starts_with("deep-diff-forge: UNJUDGED. ")
-                && said.contains("fatal: made to fail by the test. Whether the session's directory is another working tree could not be found out: it is inside the Git directory")
+                && said.contains("`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them). Whether the session's directory is another working tree could not be found out: it is inside the Git directory")
                 && said.contains("(a failure stands there)"),
             "{}: {said}",
             inside.display()
@@ -8772,14 +8925,15 @@ fn remove_both_records(tree: &Path) {
 }
 
 /// A stop from `cwd`, a directory Git cannot place as a working tree ("must be run in a work
-/// tree"): UNJUDGED, Git's words first, never "Git's own", and nothing remembered forgotten.
+/// tree"): UNJUDGED, the failing Git command first (named by its status since lane C2 of
+/// 0.11.2; before, by Git's `fatal:` line), never "Git's own", and nothing remembered forgotten.
 fn unplaced_stop(cwd: &Path, session: &str, script: &Path, inside_git_dir: bool) -> String {
     let before = remembered_lines();
     let said = allowed(&stop_from(cwd, session, script)).to_owned();
     assert!(
         said.starts_with("deep-diff-forge: UNJUDGED. ")
             && said.contains(
-                "`git rev-parse` failed: fatal: this operation must be run in a work tree. "
+                "`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them). "
             )
             && said.contains("could not be found out")
             && !said.contains("Git's own"),
@@ -8886,9 +9040,11 @@ fn a_tree_under_a_name_git_uses_whose_records_were_removed_is_unjudged() {
 /// directory inside the Git directory (`.git/NOTES_MERGE_WORKTREE`, where `git notes merge`
 /// has a person resolve a conflict) with a long path. Its reason gave the path first and
 /// Git's words after it, and a message shows a reason up to 300 characters: "…: fatal: this
-/// operation must b…" was all that could be read. Git's words come first.
+/// operation must b…" was all that could be read. The failure comes first. Old outcome (0.11.1):
+/// Git's `fatal:` line first; new (lane C2 of 0.11.2, threat table row 6): the failing command
+/// with its exit status and a fixed sentence first, none of Git's words.
 #[test]
-fn gits_words_are_never_cut_away() {
+fn the_failing_git_command_is_never_cut_away() {
     let scratch = Scratch::new("hook-git-words-first");
     let root = repository(&scratch);
     let (script, _) = reading_judge(&scratch);
@@ -8904,7 +9060,7 @@ fn gits_words_are_never_cut_away() {
         .find(|line| line.trim_start().starts_with("not judged: "))
         .unwrap_or_else(|| panic!("{said}"));
     assert!(
-        line.contains("fatal: this operation must be run in a work tree."),
+        line.contains("`git rev-parse` exited with status 128 (Git's words are not repeated here: run the command in the repository to see them).") && !line.contains("fatal:"),
         "{line}"
     );
     // the project is judged wherever the session is, also from the Git directory itself
@@ -11043,7 +11199,12 @@ fn a_directory_that_is_gone_is_in_the_tree_it_was_in() {
 /// | --- | --- | --- |
 /// | a key in a file marked assume-unchanged | named, "a failure stands there" | stands |
 /// | that file as it was committed | nothing said: read, and forgotten | — |
-/// | a key that a clean filter takes out | named, "a failure stands there" | stands |
+/// | a key that a clean filter takes out | named as a tree with changes, the failure standing | stands |
+///
+/// The clean filter's row changed in lane C2 of 0.11.2 (C2.3a): the stop's `git status` runs
+/// none of the repository's filters now, so it shows the change the filter took out, and the
+/// tree is named as one with changes (old outcome: `git status` showed nothing, and the tree
+/// was named by the judge's own reading, "`git status` there shows none of them").
 /// | that file marked skip-worktree as well | "could not be looked at", stands | stands |
 #[test]
 fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() {
@@ -11117,7 +11278,19 @@ fn a_look_at_another_tree_forgets_only_what_the_judges_own_reading_finds_gone() 
     assert_eq!(status(), "", "git status shows the change");
     // (it was forgotten above, and is back: it blocks)
     blocked(&stop_from(&linked, "s", &script));
-    named_and_stands("a clean filter", false);
+    let outside = allowed(&stop_from(&root, "s", &script)).to_owned();
+    assert!(
+        outside.contains(&format!(
+            "{}\" of this project has changes that are not committed",
+            std::fs::canonicalize(&linked).unwrap().display()
+        )) && outside.contains("A failure there has blocked a stop of this session and stands"),
+        "a clean filter: the tree whose change the repository's filter hides from plain `git status` was not named with its failure: {outside}"
+    );
+    let inside = allowed(&stop_from(&linked, "s", &script)).to_owned();
+    assert!(
+        inside.starts_with("deep-diff-forge: FAIL STANDS. "),
+        "a clean filter: {inside}"
+    );
 
     // the path marked skip-worktree as well: the judge's reading refuses such a tree, so
     // nothing is known of it from outside, and nothing is forgotten
@@ -11459,14 +11632,10 @@ fn trees_where_a_failure_stands(
         .collect()
 }
 
-/// Mutation run on `07df120`, `other_trees`: the trees a stop had no time to look at are
-/// counted, with the failures that stand in them, both where `git status` did not end in
-/// a tree's share of the time and where a tree's share was under the least a look is given
-/// (200 ms). Six trees where a failure stands; `git status` hangs in the first four looked at
-/// (each is stopped at the end of its share, half of what is left: 3, 1.5, 0.75, 0.375
-/// seconds), so the fifth has under 0.2 and is not looked at; the sixth has what is left,
-/// and is looked at. The counts were caught by no test (`*` or `-` for `+` there), nor was
-/// `==` for `<`, which looked at the fifth with what little was left.
+/// Four slow status calls consume most of the six seconds. The fifth tree's share is too
+/// short. Whether the sixth can even start depends on process startup and scheduling time.
+/// The unit test `a_skipped_tree_leaves_its_time_for_the_last_tree` checks the exact cutoff.
+/// Here every tree with a standing failure must be either named or counted as not reached.
 #[test]
 fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     let scratch = Scratch::new("hook-late-trees");
@@ -11475,50 +11644,87 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     start(&root, "s");
     let trees = trees_where_a_failure_stands(&scratch, &root, &script, 6);
     let calls = scratch.join("status-calls");
+    let asked = scratch.join("asked");
     let slow = git_with(
         &scratch,
         "slow-status",
         &format!(
-            "case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            "case \"$(pwd)\" in */t[0-9]*) case \" $* \" in *\" status \"*) pwd >> '{asked}';; *) if [ -f '{calls}' ]; then pwd >> '{asked}'; fi;; esac;; esac; case \" $* \" in *\" status \"*) case \"$(pwd)\" in */t[0-9]*) echo >> '{calls}'; if [ \"$(wc -l < '{calls}')\" -le 4 ]; then sleep 30; fi;; esac;; esac",
+            asked = asked.display(),
             calls = calls.display()
         ),
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
-    assert!(
-        said.contains("5 working trees of this project were not reached in that time")
-            && said
-                .contains("Failures that have blocked a stop of this session stand in 5 of them"),
-        "{said}"
-    );
-    // the sixth was looked at, and is named for what it has
-    let named = trees
-        .iter()
-        .filter(|tree| {
-            said.contains(&format!(
-                "{}\" of this project has changes that are not committed",
-                std::fs::canonicalize(tree).unwrap().display()
-            ))
+    // The first four hang. Only the last can still be asked about after them.
+    let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+    let asked: std::collections::BTreeSet<&str> = asked
+        .lines()
+        .filter_map(|line| {
+            line.rsplit('/')
+                .find(|part| part.len() == 2 && part.starts_with('t'))
         })
-        .count();
-    assert_eq!(named, 1, "{said}");
+        .collect();
+    let mut expected = std::collections::BTreeSet::from(["t0", "t1", "t2", "t3"]);
+    if asked.contains("t5") {
+        expected.insert("t5");
+    }
     assert_eq!(
-        std::fs::read_to_string(&calls).unwrap().lines().count(),
-        5,
-        "a tree whose share was under 0.2 seconds was looked at"
+        asked, expected,
+        "unexpected trees reached: {asked:?} {said}"
+    );
+    let mut named = 0;
+    for tree in &trees {
+        if said.contains(&format!(
+            "{}\" of this project has changes that are not committed",
+            std::fs::canonicalize(tree).unwrap().display()
+        )) {
+            assert!(tree.ends_with("t5") && asked.contains("t5"), "{said}");
+            named += 1;
+        }
+    }
+    let not_reached = 6 - named;
+    assert!(
+        said.contains(&format!(
+            "{not_reached} working trees of this project were not reached in that time"
+        )) && said.contains(&format!(
+            "Failures that have blocked a stop of this session stand in {not_reached} of them"
+        )),
+        "{said}"
     );
 }
 
 /// Mutation run on `07df120`, `judge_units`: the submodules are looked at in half of the
 /// six seconds of looking, so that a `git status` that hangs there leaves the other working
 /// trees the other half (`* 2` for `/ 2` gave it all of it, and a linked tree with a change
-/// was "not looked at for lack of time").
+/// was "not looked at for lack of time"). Since lane C2 of 0.11.2 (C2.3b) the look asks each
+/// submodule by itself (`git status --porcelain=v2 --ignore-submodules=dirty` inside it), so the
+/// project has a submodule and that is the call that hangs (before: an empty `.gitmodules`, and
+/// the project's `git status --ignore-submodules=none` hung). (The look at another tree passes
+/// `--ignore-submodules=dirty` too since C2.3c, with `--porcelain=v1`: it must not hang here.)
 #[test]
 fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let scratch = Scratch::new("hook-slow-submodules");
     let root = repository(&scratch);
     let (script, _) = reading_judge(&scratch);
-    std::fs::write(root.join(".gitmodules"), "").unwrap();
-    commit_all(&root, "submodules: none yet");
+    let inner = scratch.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "--quiet"]);
+    std::fs::write(inner.join("i.rs"), "fn i() {}\n").unwrap();
+    git(&inner, &["add", "--all"]);
+    git(&inner, &["commit", "--quiet", "-m", "inner"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            inner.to_str().unwrap(),
+            "vendor/inner",
+        ],
+    );
+    commit_all(&root, "a submodule");
     let linked = scratch.join("linked");
     git(
         &root,
@@ -11536,7 +11742,7 @@ fn a_submodule_look_that_hangs_leaves_the_other_trees_their_half() {
     let slow = git_with(
         &scratch,
         "slow-submodules",
-        "case \" $* \" in *\" --ignore-submodules=none \"*) sleep 30;; esac",
+        "case \" $* \" in *\" status --porcelain=v2 \"*\" --ignore-submodules=dirty \"*) sleep 30;; esac",
     );
     let said = allowed(&stop_with_path(&slow, &root, "s", &script)).to_owned();
     assert!(
@@ -11698,14 +11904,16 @@ fn a_stop_that_could_not_read_the_tree_forgets_nothing_of_it() {
     git(&root, &["update-index", "--no-skip-worktree", "a.rs"]);
     stands("the mark is taken away; the index is as it was");
 
-    // a Git that fails at one stop, where the tree's files are listed
+    // a Git that fails at one stop, where the tree's files are listed (rule 4, lane C2 round 2:
+    // old, the first `ls-files` of the stop; new, the first that is not `ls-files --stage`, the
+    // listing of the index's gitlinks a stop now asks first, whose failure only sets time aside)
     let flag = scratch.join("git.fail");
     std::fs::write(&flag, "").unwrap();
     let failing = git_with(
         &scratch,
         "failing-git",
         &format!(
-            "case \" $* \" in *\" ls-files \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then echo 'fatal: made to fail by the test' >&2; exit 128; fi;; esac",
+            "case \" $* \" in *\" --stage \"*) ;; *\" ls-files \"*) if mv '{flag}' '{flag}.used' 2>/dev/null; then echo 'fatal: made to fail by the test' >&2; exit 128; fi;; esac",
             flag = flag.display()
         ),
     );
@@ -12672,6 +12880,393 @@ fn a_stop_that_is_killed_holds_no_lock_and_loses_no_turn() {
         reason.contains(&format!("Commit {key}: FAIL\n")),
         "{reason}"
     );
+}
+
+/// P5e, V2 (Vesper's probe of P5c, a held lock file unlinked; the criterion of the design's
+/// section 3.2). A stop holds the session's lock in its judge; the lock file is removed (a
+/// cleanup, another process of the user) and a second stop runs to its end: it takes a lock on
+/// a new file at that name, judges and keeps the session's state (no lock that lives in a name
+/// can keep it out). The first then writes nothing and says why; both block the credential;
+/// the state at its name is the second's, file and bytes: at most one of the two wrote after
+/// the removal. Go-files only: the judge's first call waits until the test takes `judge.held`
+/// away; the bound on reaching it is a guard against a hang, not a margin.
+#[test]
+fn a_stop_whose_lock_file_was_removed_writes_nothing_over_another_stop() {
+    use std::os::unix::fs::MetadataExt as _;
+    let scratch = Scratch::new("hook-lock-removed");
+    let root = repository(&scratch);
+    let (script, _log) = reading_judge(&scratch);
+    start(&root, "s");
+    secret(&root, "k.rs");
+    commit_all(&root, "a key");
+    let state = states_in(&sessions()).remove(0);
+    let lock = state.with_extension("lock");
+    let held = scratch.join("judge.held");
+    std::fs::write(scratch.join("judge.hold"), "").unwrap();
+    let file_of = |path: &Path| {
+        let found = std::fs::symlink_metadata(path).unwrap();
+        (found.ino(), std::fs::read(path).unwrap())
+    };
+    let (first, second, before, after_second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            home_in(&scratch);
+            stop_from(&root, "s", &script)
+        });
+        let asked = std::time::Instant::now();
+        while !held.exists() {
+            assert!(
+                !first.is_finished(),
+                "the first stop ended before its judge waited"
+            );
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(60),
+                "the first stop did not reach its judge in sixty seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let before = file_of(&state);
+        std::fs::remove_file(&lock).unwrap();
+        let second = stop_from(&root, "s", &script);
+        let after_second = file_of(&state);
+        std::fs::remove_file(&held).unwrap();
+        (first.join().unwrap(), second, before, after_second)
+    });
+    let (first, second) = (blocked(&first), blocked(&second));
+    assert!(
+        !second.contains("state.lock_busy"),
+        "(control) the second stop did not take the session's state: {second}"
+    );
+    assert_ne!(
+        before, after_second,
+        "(control) the second stop wrote nothing"
+    );
+    assert!(
+        first.contains("its state could not be saved: the session's lock file in ")
+            && first.contains(
+                " was removed or replaced while this hook held it (a cleanup or another process), and another hook may have kept the session's state since; nothing was written"
+            ),
+        "the first stop did not say why it wrote nothing: {first}"
+    );
+    assert_eq!(
+        file_of(&state),
+        after_second,
+        "the first stop wrote over the second stop's state"
+    );
+}
+
+/// Review of P5e, E1: what a stop says and decides about saving follows its last keep. The
+/// session's first hook is a stop (so its first keep has the project to record) while another
+/// process holds the state directory's write turn: the first keep finds the turn not free. The
+/// holder lets go while the stop judges (go-files: the judge's first call waits for the test),
+/// and the second keep writes the whole state. The stop then blocks the credential, a stop that
+/// follows a block too, says nothing of a state it could not keep, and the state holds the
+/// block. (Before: "The hook could not keep its state", and FAIL STANDS on a continuing stop.)
+#[test]
+fn a_stop_whose_last_keep_saved_says_nothing_of_an_earlier_keep_that_could_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("hook-transient-turn");
+    let root = repository(&scratch);
+    let (script, _log) = reading_judge(&scratch);
+    secret(&root, "k.rs");
+    let dir = sessions();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let held = scratch.join("judge.held");
+    for (session, active) in [("transient", false), ("transient-active", true)] {
+        let turn = nix::fcntl::Flock::lock(
+            std::fs::File::open(&dir).unwrap(),
+            nix::fcntl::FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap_or_else(|(_, errno)| panic!("(control) the write turn was not had: {errno}"));
+        std::fs::write(scratch.join("judge.hold"), "").unwrap();
+        let said = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                home_in(&scratch);
+                stop_as(&root, session, &script, active)
+            });
+            // (a guard against a hang, not a margin)
+            let asked = std::time::Instant::now();
+            while !held.exists() {
+                assert!(
+                    !stop.is_finished(),
+                    "{session}: the stop ended before its judge waited"
+                );
+                assert!(
+                    asked.elapsed() < std::time::Duration::from_secs(60),
+                    "{session}: the stop did not reach its judge in sixty seconds"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            drop(turn);
+            std::fs::remove_file(&held).unwrap();
+            stop.join().unwrap()
+        });
+        assert_eq!(
+            said["decision"], "block",
+            "{session}: a stop whose last keep saved its state did not block: {said}"
+        );
+        let words = said["reason"].as_str().unwrap();
+        assert!(
+            !words.contains("could not keep its state") && !words.contains("FAIL STANDS"),
+            "{session}: a stop whose last keep saved its state said it could not: {words}"
+        );
+        let state = dir.join(format!(
+            "session-{}.json",
+            &deep_diff_forge_core::sha256_hex(session.as_bytes())[..32]
+        ));
+        let kept: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        assert!(
+            kept["blocked"]
+                .as_array()
+                .is_some_and(|blocked| !blocked.is_empty()),
+            "{session}: the state does not hold the block: {kept}"
+        );
+    }
+}
+
+/// A stop that is its session's first hook, whose first keep is refused at putting the new key
+/// in place (review of P5e, R3-M1), uncommitted credential in `k.rs`: `then` runs while the
+/// stop judges, between its first keep and its last, and the stop's answer is returned with
+/// its scratch directory, the repository, the judge and the hooks' state directory.
+///
+/// How the first keep meets the refusal: the test holds the state directory's write turn while
+/// the stop starts; once the stop has written its start into the project's ledger (after it
+/// looked for a key and found none), a directory is put at the key's name and the turn let go.
+/// The first keep then makes the directory's `.gitignore`, finds no key it can read at the
+/// name, and writes no state; the judge's first call waits for the test (go-files). Where the
+/// stop's wait for the turn ran out before the test let it go (a host far too slow for the
+/// second the stop waits), the first keep failed at the turn instead: no `.gitignore` is there
+/// then, and it is tried again in a new directory, at most five times. So the tests that use it
+/// check that the intended write turn was reached; they can fail (never pass) on a host
+/// persistently delayed past the stop's one-second wait (review of C1, Astra L4).
+fn stop_whose_first_key_is_refused(
+    label: &str,
+    active: bool,
+    then: impl Fn(&Path),
+) -> (Value, Scratch, PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for attempt in 1..=5 {
+        let scratch = Scratch::new(&format!("{label}-{attempt}"));
+        let root = repository(&scratch);
+        let (script, _log) = reading_judge(&scratch);
+        secret(&root, "k.rs");
+        let dir = sessions();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (key, held) = (dir.join("key"), scratch.join("judge.held"));
+        let started = root.join(".git/deep-diff-forge/ledger.jsonl");
+        let turn = nix::fcntl::Flock::lock(
+            std::fs::File::open(&dir).unwrap(),
+            nix::fcntl::FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap_or_else(|(_, errno)| panic!("(control) the write turn was not had: {errno}"));
+        std::fs::write(scratch.join("judge.hold"), "").unwrap();
+        let (said, reached) = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                home_in(&scratch);
+                stop_as(&root, "key-refused", &script, active)
+            });
+            // (each bound is a guard against a hang, not a margin)
+            let asked = std::time::Instant::now();
+            while !std::fs::read_to_string(&started).is_ok_and(|text| text.contains("\"start\"")) {
+                assert!(
+                    !stop.is_finished() && asked.elapsed() < std::time::Duration::from_secs(60),
+                    "{label}: the stop wrote no start into the ledger"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::fs::create_dir(&key).unwrap();
+            drop(turn);
+            while !held.exists() {
+                assert!(
+                    !stop.is_finished() && asked.elapsed() < std::time::Duration::from_secs(60),
+                    "{label}: the stop did not reach its judge"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let reached = dir.join(".gitignore").exists();
+            if reached {
+                assert!(
+                    key.is_dir() && states_in(&dir).is_empty(),
+                    "{label}: (control) the first keep wrote what it should not"
+                );
+                then(&dir);
+            }
+            std::fs::remove_file(&held).unwrap();
+            (stop.join().unwrap(), reached)
+        });
+        if reached {
+            return (said, scratch, root, script, dir);
+        }
+        eprintln!("{label}: attempt {attempt}: the stop's first keep did not reach the key");
+    }
+    panic!("{label}: (control) the first keep did not reach the key in five attempts");
+}
+
+/// Review of P5e, R3-M1: a stop's first keep, refused at putting the session's new key in place,
+/// leaves the key pending. Where the refusal is gone at the last keep, that keep puts the key in
+/// place and then the state: the stop blocks the credential and says nothing of a state it could
+/// not keep, and the next stop (one that follows the block) reads that the failure has blocked
+/// and lets the session stop. (Before: the last keep wrote the state with no key; the next stop
+/// found none, drew another and forgot the block, and blocked again.)
+#[test]
+fn a_key_refused_at_the_first_keep_is_kept_by_the_last() {
+    let (said, _scratch, root, script, dir) =
+        stop_whose_first_key_is_refused("hook-key-refused-once", false, |dir| {
+            std::fs::remove_dir(dir.join("key")).unwrap();
+        });
+    let words = blocked(&said);
+    assert!(
+        !words.contains("could not keep its state"),
+        "a stop whose last keep saved its state said it could not: {words}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("key")).map(|key| key.len()).ok(),
+        Some(32),
+        "the last keep did not put the pending key in place"
+    );
+    let next = stop_as(&root, "key-refused", &script, true);
+    assert!(
+        next["decision"] != "block"
+            && stop_words(&next)
+                .contains("This failure has already blocked a stop of this session"),
+        "the next stop did not read the block of the session: {next}"
+    );
+}
+
+/// Review of P5e, R3-M1: a key that cannot be put in place at either keep is the last keep's
+/// error. The stop says its state could not be kept, with the key's cause; one that follows a
+/// block lets the agent stop under FAIL STANDS. (Before: the last keep wrote the state with no
+/// key and said nothing.)
+#[test]
+fn a_key_refused_at_both_keeps_is_said() {
+    for active in [false, true] {
+        let label = format!("hook-key-refused-twice-{active}");
+        let (said, ..) = stop_whose_first_key_is_refused(&label, active, |_| {});
+        let words = stop_words(&said);
+        assert!(
+            words.contains(
+                "The hook could not keep its state (its state could not be saved: the hooks' key file "
+            ) && words.contains(" is not a regular file): what blocked or held can block again, "),
+            "{label}: a stop whose last keep could not put the key in place did not say so: {said}"
+        );
+        if active {
+            assert!(
+                said["decision"] != "block"
+                    && words.starts_with("deep-diff-forge: FAIL STANDS. What this stop would have blocked is not blocked"),
+                "{label}: a continuing stop whose state could not be saved did not let the failure stand: {said}"
+            );
+        } else {
+            assert_eq!(said["decision"], "block", "{label}: {said}");
+        }
+    }
+}
+
+/// P5e (the project lock): the doctor's link `policy_accepted` looks at the project lock
+/// (`deep-diff-forge/project.lock`), which a stop takes before it records a pass. Made a
+/// directory, a FIFO, a link or a link to nothing, no stop can take it, and every stop that the
+/// policy would pass says UNJUDGED; the link said "ready" (measured on 0.11.1). It says not
+/// ready now, with what stands there and that a person removes it. Nothing there, a regular
+/// file, and a regular file another process holds are ready.
+#[test]
+fn doctor_gate_says_a_project_lock_no_stop_can_take_is_not_ready() {
+    use std::os::unix::fs::PermissionsExt as _;
+    type Make<'a> = Box<dyn Fn(&Path) + 'a>;
+    let scratch = Scratch::new("hook-doctor-project-lock");
+    let root = repository(&scratch);
+    let own = root.join(".git/deep-diff-forge");
+    std::fs::create_dir_all(&own).unwrap();
+    let lock = own.join("project.lock");
+    let link = |what: &str| {
+        let (_, doc, _) = doctor_gate(&root, &home(), &[]);
+        let found = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "policy_accepted")
+            .cloned()
+            .unwrap_or_else(|| panic!("{what}: no link policy_accepted: {doc}"));
+        (
+            found["ok"].as_bool().unwrap(),
+            found["detail"].as_str().unwrap().to_owned(),
+        )
+    };
+    let ready = |what: &str| {
+        let (ok, said) = link(what);
+        assert!(ok && !said.contains("UNJUDGED"), "(control) {what}: {said}");
+    };
+    ready("nothing at the project lock");
+    let target = scratch.join("a-file");
+    std::fs::write(&target, "").unwrap();
+    let shapes: Vec<(&str, &str, Make)> = vec![
+        (
+            "a directory",
+            "is a directory; a person removes it",
+            Box::new(|lock: &Path| std::fs::create_dir(lock).unwrap()),
+        ),
+        (
+            "a FIFO",
+            "is a FIFO; a person removes it",
+            Box::new(|lock: &Path| {
+                nix::unistd::mkfifo(lock, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            }),
+        ),
+        (
+            "a link to a file",
+            "is a symbolic link; a person removes it",
+            Box::new(|lock: &Path| std::os::unix::fs::symlink(&target, lock).unwrap()),
+        ),
+        (
+            "a link to nothing",
+            "is a symbolic link; a person removes it",
+            Box::new(|lock: &Path| {
+                std::os::unix::fs::symlink(scratch.join("nothing"), lock).unwrap();
+            }),
+        ),
+    ];
+    for (what, words, make) in shapes {
+        make(&lock);
+        let (ok, said) = link(what);
+        // (the path is said quoted, its middle cut when it is long)
+        assert!(
+            !ok && said.contains(
+                "every stop here that the policy would pass is UNJUDGED: the project lock \""
+            ) && said.contains(&format!("project.lock\" {words}")),
+            "{what}: the doctor did not say that no stop can take the project lock: {said}"
+        );
+        if what == "a directory" {
+            std::fs::remove_dir(&lock).unwrap();
+        } else {
+            std::fs::remove_file(&lock).unwrap();
+        }
+    }
+    std::fs::write(&lock, "").unwrap();
+    ready("a regular file");
+    // (review of P5e, D2) a regular file a stop cannot open as it opens it, read and write:
+    // write-only, mode 0200 (where the user is held to modes, as root is not)
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::File::open(&lock).is_err() {
+        let (ok, said) = link("a write-only file");
+        assert!(
+            !ok && said.contains(
+                "every stop here that the policy would pass is UNJUDGED: the project lock \""
+            ) && said.contains("project.lock\" cannot be opened (EACCES"),
+            "a write-only project lock, which no stop can open, was ready: {said}"
+        );
+    } else {
+        // (review of P5e, E4: a row that file modes decide is named when it cannot run)
+        eprintln!(
+            "row \"a write-only file\" skipped: a project lock of mode 0200 can be read here (as root)"
+        );
+    }
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let go = scratch.join("project-lock.go");
+    let mut holder = hold_lock(&lock, &go);
+    ready("a regular file another process holds");
+    std::fs::remove_file(&go).unwrap();
+    assert!(holder.wait().unwrap().success());
 }
 
 /// Seventh independent review of the hooks, HR7-L-4. An advice hook read the session's
@@ -15283,7 +15878,7 @@ fn fail_unsaved_continuing_is_recorded_and_once_is_per_turn_without_a_state() {
     let said = allowed(&stop_as(&root, "s", &script, true)).to_owned();
     assert!(
         said.starts_with("deep-diff-forge: FAIL STANDS. ")
-            && said.contains("cannot keep its own record"),
+            && said.contains("could not save the session's record of what has blocked"),
         "{said}"
     );
     assert_eq!(
@@ -15429,6 +16024,90 @@ fn an_unknown_label_hold_on_a_commit_holds_once() {
     }
     assert_eq!(runs(&log), 1, "the commit was judged again");
     assert_eq!(turns_of(&root, "s", "hold.version_gap", "hold")[0], 1);
+}
+
+/// Review of P5e, R3-L1: a stop that follows a block, whose state cannot be saved, and whose
+/// only block would be a commit's hold for a label the judge does not know, lets the agent stop
+/// and says it as a hold, not as a failure that stands; the ledger records the hold with no
+/// blocked turn, as the stop blocked nothing. (Before: "FAIL STANDS.", and a blocked turn.)
+#[test]
+fn a_hold_let_through_at_a_continuing_stop_that_cannot_save_is_said_as_a_hold() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("hook-gap-unsaved");
+    let root = repository(&scratch);
+    let (script, log, exit_file) = judge(&scratch, &unknown_label_hold("diff_suppressed"));
+    std::fs::write(&exit_file, "8").unwrap();
+    start(&root, "s");
+    silence_a_lint(&root);
+    git(&root, &["commit", "--quiet", "-am", "held for a label"]);
+    let sessions = sessions();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(sessions.join("probe"), "x").is_ok() {
+        eprintln!("skipped: a state directory of mode 0500 can be written here (as root)");
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let said = stop_as(&root, "s", &script, true);
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        runs(&log),
+        1,
+        "(control) the commit was not judged at this stop"
+    );
+    let said = allowed(&said);
+    assert!(
+        said.starts_with("deep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and this stop could not save the session's record of what has blocked")
+            && said.contains("the judge does not know the label diff_suppressed"),
+        "a hold let through at a continuing stop was not said as a hold: {said}"
+    );
+    // (review of C1, Claude L2: the note under a HOLD is true of a hold too)
+    assert!(
+        said.contains("The hook could not keep its state (")
+            && said.contains("): what blocked or held can block again, ")
+            && !said.contains("the same failure can block again"),
+        "the note under a HOLD speaks of a failure: {said}"
+    );
+    assert_eq!(
+        turns_of(&root, "s", "hold.version_gap", "hold"),
+        [0],
+        "a stop that blocked nothing recorded a blocked turn"
+    );
+}
+
+/// Review of C1, Astra M2 and Claude L1: a stop that works without the session's state (here a
+/// state file that is not a state) follows a block, and its only block would be a commit's hold
+/// for a label the judge does not know: it lets the agent stop and says it as a hold under its
+/// own reason for working without the state, and the ledger records no blocked turn. (Before:
+/// FAIL STANDS, and a blocked turn.) The same stop not continuing still blocks (the control).
+#[test]
+fn a_hold_let_through_by_a_stop_without_its_state_is_said_as_a_hold() {
+    let scratch = Scratch::new("hook-gap-stateless");
+    let root = repository(&scratch);
+    let (script, log, exit_file) = judge(&scratch, &unknown_label_hold("diff_suppressed"));
+    std::fs::write(&exit_file, "8").unwrap();
+    start(&root, "s");
+    silence_a_lint(&root);
+    git(&root, &["commit", "--quiet", "-am", "held for a label"]);
+    let state = states_in(&sessions()).remove(0);
+    std::fs::write(&state, "not a state").unwrap();
+    let said = stop_as(&root, "s", &script, true);
+    assert_eq!(
+        runs(&log),
+        1,
+        "(control) the commit was not judged at this stop"
+    );
+    let said = allowed(&said);
+    assert!(
+        said.starts_with("deep-diff-forge: this session's state could not be used (state.damaged)")
+            && said.contains("\ndeep-diff-forge: HOLD. What this stop would have held is not held, because the client says this stop already follows a block and the hook has no state to remember what has blocked")
+            && !said.contains("FAIL STANDS"),
+        "a hold let through by a stop without its state was not said as a hold: {said}"
+    );
+    assert_eq!(
+        turns_of(&root, "s", "hold.version_gap", "hold"),
+        [0],
+        "a stop without its state that blocked nothing recorded a blocked turn"
+    );
 }
 
 /// F12.c: a second stop on an unchanged failing unit is allowed and recorded as FAIL STANDS,
@@ -16402,9 +17081,11 @@ fn a_state_directory_inside_the_project_is_refused_and_leaves_no_file_there() {
 
 /// The session-start hook takes the session's lock for its reading and writing (SECURITY.md;
 /// release 0.11.1, an audit found no test of it: every test contended stops or advice hooks).
-/// Another process holds the lock of a session while its start runs: the start writes nothing
-/// into the state directory, says that it recorded nothing and why, and a start after the lock
-/// is let go records the session as usual.
+/// Another process holds the lock of a session while its start runs: a first start writes
+/// nothing into the state directory, says that it recorded nothing and why, and a start after
+/// the lock is let go records the session as usual. A first session start under a held lock
+/// records nothing and says so; a repeated start of a session that has a baseline keeps it and
+/// reports it (review of C2 part one, Astra L1).
 #[test]
 fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     let scratch = Scratch::new("hook-start-lock-held");
@@ -16434,8 +17115,10 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     assert!(holder.wait().unwrap().success());
     assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
     assert!(
-        said.contains("- The start of this session could not be recorded (another hook of this session was running, so this start recorded nothing): a later hook takes the commit HEAD names then, so commits made before it are not judged."),
-        "{said}"
+        // (old words, to 0.11.1: "a later hook takes the commit HEAD names then, so commits made
+        // before it are not judged"; new since lane C2 of 0.11.2: what holds, the ledger's rule)
+        said.contains("- The start of this session could not be recorded (another hook of this session was running, so this start recorded nothing): this session's own baseline was not saved, so a later hook takes the commit HEAD names then as its base; a commit made before that is still judged at a stop where the project's ledger shows it was made after the project was first recorded and it has no stop's verdict there."),
+        "a lost start did not say what holds: {said}"
     );
     assert_eq!(
         after, before,
@@ -16444,6 +17127,30 @@ fn a_session_start_under_a_held_lock_records_nothing_and_says_so() {
     // the lock let go, a start records the session
     start(&root, "s");
     assert!(sessions().join(format!("{}.json", stem("s"))).is_file());
+    // Review of C2 part one, Astra L1 (ruling 1 row 12), the resumed-start control: a repeated
+    // start of a session that has a baseline, under a held lock, keeps the baseline and reports
+    // it, with no word of a start that could not be recorded.
+    let kept = listing();
+    let go = scratch.join("go-again");
+    let mut holder = hold_lock(&lock, &go);
+    let (code, said, stderr) = hook(
+        "session-start",
+        &[],
+        &input("SessionStart", &root, "s", false),
+    );
+    std::fs::remove_file(&go).unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert_eq!((code, stderr.as_str()), (0, ""), "{said}");
+    assert!(
+        said.starts_with("deep-diff-forge is watching the changes")
+            && !said.contains("could not be recorded"),
+        "a repeated start under a held lock: {said}"
+    );
+    assert_eq!(
+        listing(),
+        kept,
+        "a repeated start under a held lock changed the state"
+    );
 }
 
 /// Review of P5c, V1: while a stop holds the session's lock and its judge runs, another process
@@ -16987,4 +17694,136 @@ fn another_sessions_files_in_the_tree_are_not_judged_after_a_kept_state() {
         "a judged patch named the hooks' files, another session's included: {:?}",
         shown(&log)
     );
+}
+
+/// Vesper audit L-01: bounded lifetime retention of ended session state files.
+///
+/// Below `MAX_RETAINED_SESSIONS` (256), no session state files are pruned so existing session-file
+/// counts remain unchanged. Once ended inactive sessions exceed the cap, a real `session-start`
+/// save prunes the oldest unlocked inactive sessions while preserving the current session,
+/// actively `flock`-locked sessions (even when oldest), and non-state entries (key, `.gitignore`,
+/// `README*`, subdirectories, and symlinks).
+#[test]
+fn bounded_lifetime_retention_prunes_oldest_inactive_sessions() {
+    let scratch = Scratch::new("hook-l01-retention");
+    let root = repository(&scratch);
+
+    // Below-cap control: normal session saves retain every session state file.
+    for id in ["l01-keep-a", "l01-keep-b", "l01-keep-c"] {
+        start(&root, id);
+    }
+    let dir = sessions();
+    for id in ["l01-keep-a", "l01-keep-b", "l01-keep-c"] {
+        assert!(
+            dir.join(format!("{}.json", stem(id))).is_file(),
+            "below-cap session {id} should be retained"
+        );
+    }
+
+    // Seed 260 older inactive sessions (year-2001 mtimes so the 3 real sessions above are newer).
+    // Combined with the 3 real sessions above, 263 inactive sessions exceed the 256 cap by 7.
+    let synthetic_stems: Vec<String> = (0_u32..260).map(|i| format!("session-{i:032x}")).collect();
+    for (idx, syn_stem) in synthetic_stems.iter().enumerate() {
+        let path = dir.join(format!("{syn_stem}.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{}").unwrap();
+        let offset = u64::try_from(idx).unwrap() * 2;
+        file.set_modified(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000 + offset),
+        )
+        .unwrap();
+    }
+
+    // Hold an exclusive flock on the oldest synthetic session (`synthetic_stems[0]`) to simulate
+    // an active concurrent hook.
+    let locked_lock_path = dir.join(format!("{}.lock", synthetic_stems[0]));
+    let locked_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&locked_lock_path)
+        .unwrap();
+    let active_guard =
+        nix::fcntl::Flock::lock(locked_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .unwrap_or_else(|(_, errno)| panic!("could not acquire test session lock: {errno}"));
+
+    // Place non-state entries and a masquerading symlink in the state directory.
+    let readme = dir.join("README.md");
+    std::fs::write(&readme, "hook retention test\n").unwrap();
+    let subdir = dir.join("keep-dir");
+    std::fs::create_dir(&subdir).unwrap();
+    let outside = scratch.join("outside-target.json");
+    std::fs::write(&outside, "external-content").unwrap();
+    let masquerade_link = dir.join("session-ffffffffffffffffffffffffffffffff.json");
+    std::os::unix::fs::symlink(&outside, &masquerade_link).unwrap();
+
+    // Trigger a real hook save, which runs bounded retention inside `At::write_turn`.
+    start(&root, "l01-current");
+
+    // Current session and all 3 recent real sessions remain intact.
+    for id in ["l01-current", "l01-keep-a", "l01-keep-b", "l01-keep-c"] {
+        assert!(
+            dir.join(format!("{}.json", stem(id))).is_file(),
+            "session {id} must be retained"
+        );
+    }
+
+    // Oldest locked session MUST survive; the 7 oldest unlocked sessions (1..=7) MUST be pruned.
+    assert!(
+        dir.join(format!("{}.json", synthetic_stems[0])).is_file(),
+        "actively locked oldest session must never be pruned"
+    );
+    assert!(locked_lock_path.is_file());
+    for pruned in &synthetic_stems[1..=7] {
+        assert!(
+            !dir.join(format!("{pruned}.json")).exists(),
+            "oldest unlocked inactive session {pruned} should have been pruned"
+        );
+    }
+    for retained in &synthetic_stems[8..] {
+        assert!(
+            dir.join(format!("{retained}.json")).is_file(),
+            "newer inactive session {retained} should be retained"
+        );
+    }
+
+    // Count regular `session-*.json` files: 256 retained inactive + 1 current = 257.
+    let regular_session_jsons = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let is_session_json = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".json"))
+                .is_some_and(|stem| stem.starts_with("session-"));
+            let is_regular = std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|meta| meta.file_type().is_file());
+            is_session_json && is_regular
+        })
+        .count();
+    assert_eq!(regular_session_jsons, 257);
+
+    // Non-state entries and symlink target remain completely untouched.
+    assert!(dir.join("key").is_file());
+    assert!(dir.join(".gitignore").is_file());
+    assert!(readme.is_file());
+    assert!(subdir.is_dir());
+    assert!(
+        std::fs::symlink_metadata(&masquerade_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "external-content"
+    );
+
+    drop(active_guard);
 }

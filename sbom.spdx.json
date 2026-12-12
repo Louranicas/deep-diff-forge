@@ -1,13 +1,13 @@
 {
   "SPDXID": "SPDXRef-DOCUMENT",
   "creationInfo": {
-    "created": "2026-11-27T17:28:06Z",
+    "created": "2026-12-12T00:00:00Z",
     "creators": [
       "Tool: deep-diff-forge scripts/security/generate_spdx_sbom.py"
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/0c2d73f433608e1a337ff8d31de83a55",
+  "documentNamespace": "https://github.com/Louranicas/deep-diff-forge/sbom/d468f1eb1998b1b14cd74f9556aa7c1d",
   "name": "deep-diff-forge-cargo-lock-sbom",
   "packages": [
     {
@@ -443,7 +443,7 @@
       "versionInfo": "0.23.0"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -453,10 +453,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-agent",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -466,10 +466,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-cli",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-cluster-c7c45ba1264949b4",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -479,10 +479,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-cluster",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -492,10 +492,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-core",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -505,10 +505,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-daemon",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -518,10 +518,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-graph",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -531,10 +531,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-learning",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -544,10 +544,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-patch",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -557,10 +557,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-pipeline",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -570,10 +570,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-projection",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -583,10 +583,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-review",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -596,10 +596,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-sdk",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -609,10 +609,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-syntax",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -622,10 +622,10 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-testkit",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
-      "SPDXID": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7",
+      "SPDXID": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559",
       "checksums": [],
       "copyrightText": "NOASSERTION",
       "downloadLocation": "NOASSERTION",
@@ -635,7 +635,7 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "deep-diff-forge-tui",
       "primaryPackagePurpose": "APPLICATION",
-      "versionInfo": "0.11.1"
+      "versionInfo": "0.11.2"
     },
     {
       "SPDXID": "SPDXRef-Package-deranged-73df6ff589006077",
@@ -2030,11 +2030,11 @@
       "versionInfo": "1.0.28"
     },
     {
-      "SPDXID": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "SPDXID": "SPDXRef-Package-serde-900381e0d03bc958",
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+          "checksumValue": "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
         }
       ],
       "copyrightText": "NOASSERTION",
@@ -2042,7 +2042,7 @@
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
-          "referenceLocator": "pkg:cargo/serde@1.0.229",
+          "referenceLocator": "pkg:cargo/serde@1.0.230",
           "referenceType": "purl"
         }
       ],
@@ -2051,14 +2051,14 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "serde",
       "primaryPackagePurpose": "LIBRARY",
-      "versionInfo": "1.0.229"
+      "versionInfo": "1.0.230"
     },
     {
-      "SPDXID": "SPDXRef-Package-serde-core-0f54d2cfbc66115f",
+      "SPDXID": "SPDXRef-Package-serde-core-5907f2acb98de957",
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+          "checksumValue": "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
         }
       ],
       "copyrightText": "NOASSERTION",
@@ -2066,7 +2066,7 @@
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
-          "referenceLocator": "pkg:cargo/serde_core@1.0.229",
+          "referenceLocator": "pkg:cargo/serde_core@1.0.230",
           "referenceType": "purl"
         }
       ],
@@ -2075,14 +2075,14 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "serde_core",
       "primaryPackagePurpose": "LIBRARY",
-      "versionInfo": "1.0.229"
+      "versionInfo": "1.0.230"
     },
     {
-      "SPDXID": "SPDXRef-Package-serde-derive-54b46a19636b261a",
+      "SPDXID": "SPDXRef-Package-serde-derive-65a401b6f47b8e44",
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+          "checksumValue": "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
         }
       ],
       "copyrightText": "NOASSERTION",
@@ -2090,7 +2090,7 @@
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
-          "referenceLocator": "pkg:cargo/serde_derive@1.0.229",
+          "referenceLocator": "pkg:cargo/serde_derive@1.0.230",
           "referenceType": "purl"
         }
       ],
@@ -2099,14 +2099,14 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "serde_derive",
       "primaryPackagePurpose": "LIBRARY",
-      "versionInfo": "1.0.229"
+      "versionInfo": "1.0.230"
     },
     {
-      "SPDXID": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
+      "SPDXID": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+          "checksumValue": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
         }
       ],
       "copyrightText": "NOASSERTION",
@@ -2114,7 +2114,7 @@
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
-          "referenceLocator": "pkg:cargo/serde_json@1.0.154",
+          "referenceLocator": "pkg:cargo/serde_json@1.0.157",
           "referenceType": "purl"
         }
       ],
@@ -2123,7 +2123,7 @@
       "licenseDeclared": "MIT OR Apache-2.0",
       "name": "serde_json",
       "primaryPackagePurpose": "LIBRARY",
-      "versionInfo": "1.0.154"
+      "versionInfo": "1.0.157"
     },
     {
       "SPDXID": "SPDXRef-Package-shlex-5dc06fcc96d56a61",
@@ -2920,77 +2920,77 @@
   ],
   "relationships": [
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cluster-c7c45ba1264949b4",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559",
       "relationshipType": "DESCRIBES",
       "spdxElementId": "SPDXRef-DOCUMENT"
     },
@@ -3165,374 +3165,374 @@
       "spdxElementId": "SPDXRef-Package-darling-macro-b70079d39253c9e7"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
+      "relatedSpdxElement": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cluster-c7c45ba1264949b4",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
-    },
-    {
-      "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
-      "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
-    },
-    {
-      "relatedSpdxElement": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
-      "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-9faff9baf70d5774"
-    },
-    {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
-      "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4"
-    },
-    {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
-      "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4"
-    },
-    {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
-      "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee",
+      "relatedSpdxElement": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cli-95efcac5b67df3bc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cluster-c7c45ba1264949b4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cluster-c7c45ba1264949b4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
-    },
-    {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
-      "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-cluster-c7c45ba1264949b4"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
+    },
+    {
+      "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
+      "relationshipType": "DEPENDS_ON",
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-rustix-14a74502c8eb0211",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "relatedSpdxElement": "SPDXRef-Package-serde-900381e0d03bc958",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
+      "relatedSpdxElement": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-signal-hook-90e1840f419317b3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-rustix-14a74502c8eb0211",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "relatedSpdxElement": "SPDXRef-Package-serde-900381e0d03bc958",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
+      "relatedSpdxElement": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-59cb10517a7b49eb"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-pipeline-aeefc20e687a98e1"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-unicode-segmentation-50bc3c61e7242234",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-unicode-width-418fa349874c0d3b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-nix-0b222db49a8b7665",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "relatedSpdxElement": "SPDXRef-Package-serde-900381e0d03bc958",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
+      "relatedSpdxElement": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-6f86a1789027f816"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-review-02b2854757b4ebd4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-1e60c3bad1f0afbd",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-testkit-f6baa5f2a5d40f72",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
+      "relatedSpdxElement": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-985b35b3195d1cc4"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-sdk-5f0d66b2f62169f4"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-tree-sitter-rust-6a42dc667c15beba",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-tree-sitter-23c293f9d545b1fe",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-b85fc67fa6d425ee",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-agent-e08d59839c9e2c30",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cluster-31ad531f351a54e4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-cluster-c7c45ba1264949b4",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-e675504ccbfe178c",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-core-0d3a8402a11a37d3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-469bf71f465415b0",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-daemon-f3c9ebbeacb61247",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-32e7e7499659faa4",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-graph-f731bf195b32482b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-learning-217a454766cd0ba9",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-learning-14d1d0476a4c21c3",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-118d85db54e4cb48",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-patch-fb800638c5f4ad2e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-edb427fe6497b64d",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-projection-3aa08f35b807c736",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-7479ad0c6f5f14d1",
+      "relatedSpdxElement": "SPDXRef-Package-deep-diff-forge-syntax-07352b391f2896fc",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-crossterm-f09249501ce7359b",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-ratatui-0d30b3939eabce4e",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-d8ad759e864ef5e7"
+      "spdxElementId": "SPDXRef-Package-deep-diff-forge-tui-07b0f2e86975a559"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-derive-more-impl-c490e15c2cf970f6",
@@ -3870,7 +3870,7 @@
       "spdxElementId": "SPDXRef-Package-ratatui-0d30b3939eabce4e"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "relatedSpdxElement": "SPDXRef-Package-serde-900381e0d03bc958",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-ratatui-0d30b3939eabce4e"
     },
@@ -3915,7 +3915,7 @@
       "spdxElementId": "SPDXRef-Package-ratatui-core-8490c9bbe9afffbc"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "relatedSpdxElement": "SPDXRef-Package-serde-900381e0d03bc958",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-ratatui-core-8490c9bbe9afffbc"
     },
@@ -4000,7 +4000,7 @@
       "spdxElementId": "SPDXRef-Package-ratatui-widgets-64690d873d8b0928"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "relatedSpdxElement": "SPDXRef-Package-serde-900381e0d03bc958",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-ratatui-widgets-64690d873d8b0928"
     },
@@ -4095,69 +4095,69 @@
       "spdxElementId": "SPDXRef-Package-rustix-14a74502c8eb0211"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-core-0f54d2cfbc66115f",
+      "relatedSpdxElement": "SPDXRef-Package-serde-core-5907f2acb98de957",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-d11d11b1d493a45c"
+      "spdxElementId": "SPDXRef-Package-serde-900381e0d03bc958"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-derive-54b46a19636b261a",
+      "relatedSpdxElement": "SPDXRef-Package-serde-derive-65a401b6f47b8e44",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-d11d11b1d493a45c"
+      "spdxElementId": "SPDXRef-Package-serde-900381e0d03bc958"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-derive-54b46a19636b261a",
+      "relatedSpdxElement": "SPDXRef-Package-serde-derive-65a401b6f47b8e44",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-core-0f54d2cfbc66115f"
+      "spdxElementId": "SPDXRef-Package-serde-core-5907f2acb98de957"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-proc-macro2-27236d1fa8764158",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-derive-54b46a19636b261a"
+      "spdxElementId": "SPDXRef-Package-serde-derive-65a401b6f47b8e44"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-quote-ec8476dd5d618d0f",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-derive-54b46a19636b261a"
+      "spdxElementId": "SPDXRef-Package-serde-derive-65a401b6f47b8e44"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-syn-1de06c37ccbe7f5d",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-derive-54b46a19636b261a"
+      "spdxElementId": "SPDXRef-Package-serde-derive-65a401b6f47b8e44"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-foldhash-d4b752001105c45a",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-json-0a8bc9687473eff2"
+      "spdxElementId": "SPDXRef-Package-serde-json-d4692722f28a1151"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-indexmap-b1e820d719405417",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-json-0a8bc9687473eff2"
+      "spdxElementId": "SPDXRef-Package-serde-json-d4692722f28a1151"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-itoa-b2d1e708d90af9dd",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-json-0a8bc9687473eff2"
+      "spdxElementId": "SPDXRef-Package-serde-json-d4692722f28a1151"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-memchr-e8288522b86be649",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-json-0a8bc9687473eff2"
+      "spdxElementId": "SPDXRef-Package-serde-json-d4692722f28a1151"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-d11d11b1d493a45c",
+      "relatedSpdxElement": "SPDXRef-Package-serde-900381e0d03bc958",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-json-0a8bc9687473eff2"
+      "spdxElementId": "SPDXRef-Package-serde-json-d4692722f28a1151"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-core-0f54d2cfbc66115f",
+      "relatedSpdxElement": "SPDXRef-Package-serde-core-5907f2acb98de957",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-json-0a8bc9687473eff2"
+      "spdxElementId": "SPDXRef-Package-serde-json-d4692722f28a1151"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-zmij-4361f82a8e093f44",
       "relationshipType": "DEPENDS_ON",
-      "spdxElementId": "SPDXRef-Package-serde-json-0a8bc9687473eff2"
+      "spdxElementId": "SPDXRef-Package-serde-json-d4692722f28a1151"
     },
     {
       "relatedSpdxElement": "SPDXRef-Package-libc-06536456656c676c",
@@ -4325,7 +4325,7 @@
       "spdxElementId": "SPDXRef-Package-time-aaffd2605beb7392"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-core-0f54d2cfbc66115f",
+      "relatedSpdxElement": "SPDXRef-Package-serde-core-5907f2acb98de957",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-time-aaffd2605beb7392"
     },
@@ -4350,7 +4350,7 @@
       "spdxElementId": "SPDXRef-Package-tree-sitter-23c293f9d545b1fe"
     },
     {
-      "relatedSpdxElement": "SPDXRef-Package-serde-json-0a8bc9687473eff2",
+      "relatedSpdxElement": "SPDXRef-Package-serde-json-d4692722f28a1151",
       "relationshipType": "DEPENDS_ON",
       "spdxElementId": "SPDXRef-Package-tree-sitter-23c293f9d545b1fe"
     },

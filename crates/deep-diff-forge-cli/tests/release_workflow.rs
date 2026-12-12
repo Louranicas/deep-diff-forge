@@ -723,3 +723,76 @@ fn the_step_readers_read_names_values_and_conditions() {
     assert_eq!(values(&two, "with"), Vec::<String>::new());
     assert_eq!(steps(&jobs[0]).len(), 2);
 }
+
+/// Vesper L-02: release binaries must not leak builder-specific paths (`HOME`, `CARGO_HOME`,
+/// `RUSTUP_HOME`, workspace/export root). Both `release.yml`'s `build` job and
+/// `scripts/release_local.sh` set deterministic `--remap-path-prefix` flags in `RUSTFLAGS`
+/// (with the broader `$HOME` prefix before narrower prefixes so rustc's last-match-wins rule
+/// preserves `/cargo`, `/rustup`, and `/ddf-src`) and verify zero leaked builder paths in the
+/// built binary.
+#[test]
+fn release_builds_remap_and_verify_zero_builder_path_leaks() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let jobs = release_jobs();
+    let build = job(&jobs, "build");
+
+    let build_step = step(build, "build release binary");
+    let build_run = values(&build_step, "run").join("\n");
+    assert!(
+        build_run.contains("CARGO_ENCODED_RUSTFLAGS=")
+            && build_run.contains("--remap-path-prefix=")
+            && build_run.contains("CFLAGS=")
+            && build_run.contains("CXXFLAGS=")
+            && build_run.contains("-ffile-prefix-map=")
+            && build_run.contains("os.path.realpath")
+            && build_run.contains("sorted("),
+        "release.yml's `build release binary` step must pass sorted `--remap-path-prefix=` via CARGO_ENCODED_RUSTFLAGS and `-ffile-prefix-map=` via CFLAGS/CXXFLAGS:\n{build_run}"
+    );
+    for target_prefix in ["/home", "/rustup", "/cargo", "/ddf-src"] {
+        assert!(
+            build_run.contains(target_prefix),
+            "release.yml's `build release binary` step does not remap to `{target_prefix}`:\n{build_run}"
+        );
+    }
+
+    let smoke_step = step(build, "smoke the release binary");
+    let smoke_run = values(&smoke_step, "run").join("\n");
+    assert!(
+        smoke_run.contains("grep -aFq")
+            && smoke_run.contains("HOME")
+            && smoke_run.contains("CARGO_HOME")
+            && smoke_run.contains("os.path.realpath")
+            && smoke_run.contains("builder path leaked into release binary"),
+        "release.yml's `smoke the release binary` step must reject leaked builder paths:\n{smoke_run}"
+    );
+
+    let script = std::fs::read_to_string(format!("{root}/scripts/release_local.sh")).unwrap();
+    let code: String = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        code.contains("CARGO_ENCODED_RUSTFLAGS=")
+            && code.contains("--remap-path-prefix=")
+            && code.contains("CFLAGS=")
+            && code.contains("CXXFLAGS=")
+            && code.contains("-ffile-prefix-map=")
+            && code.contains("os.path.realpath")
+            && code.contains("sorted("),
+        "scripts/release_local.sh must pass sorted `--remap-path-prefix=` via CARGO_ENCODED_RUSTFLAGS and `-ffile-prefix-map=` via CFLAGS/CXXFLAGS"
+    );
+    for target_prefix in ["/home", "/rustup", "/cargo", "/ddf-src"] {
+        assert!(
+            code.contains(target_prefix),
+            "scripts/release_local.sh does not remap to `{target_prefix}`"
+        );
+    }
+    assert!(
+        code.contains("grep -aFq")
+            && code.contains("HOME")
+            && code.contains("CARGO_HOME")
+            && code.contains("builder path leaked into release binary"),
+        "scripts/release_local.sh must verify zero leaked HOME/CARGO_HOME paths in the binary"
+    );
+}

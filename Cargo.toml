@@ -19,15 +19,15 @@ members = [
   "crates/deep-diff-forge-sdk",
   "crates/deep-diff-forge-testkit",
 ]
-resolver = "2"
+resolver = "3"
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.11.1"
+version = "0.11.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Louranicas/deep-diff-forge"
-homepage = "https://github.com/Louranicas/deep-diff-forge"
+repository = "https://gitlab.com/lukeomahoney/deep-diff-forge"
+homepage = "https://gitlab.com/lukeomahoney/deep-diff-forge"
 rust-version = "1.88"
 keywords = ["diff", "code-review", "patch", "git", "tui"]
 categories = ["development-tools", "command-line-utilities"]
@@ -38,6 +38,8 @@ categories = ["development-tools", "command-line-utilities"]
 # block fails the build.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+non_ascii_idents = "forbid"
+text_direction_codepoint_in_literal = "forbid"
 
 # Clippy restriction lints that enforce panic-discipline in production code.
 # `unwrap_in_result` fires only when `.unwrap()`/`.expect()` appears in a function
@@ -51,6 +53,10 @@ panic_in_result_fn = "deny"
 # reviewed, and an expectation that stops firing fails the build, so it cannot go stale.
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+assertions_on_constants = "deny"
 
 # Internal crates are declared once here with paired path + version — the
 # publishable-workspace pattern (cargo-deny `wildcards = "deny"` requires a
@@ -59,20 +65,20 @@ allow_attributes_without_reason = "deny"
 # version bump is a single edit to `[workspace.package].version` + the lines
 # below.
 [workspace.dependencies]
-deep-diff-forge-core = { path = "crates/deep-diff-forge-core", version = "0.11.1" }
-deep-diff-forge-patch = { path = "crates/deep-diff-forge-patch", version = "0.11.1" }
-deep-diff-forge-projection = { path = "crates/deep-diff-forge-projection", version = "0.11.1" }
-deep-diff-forge-pipeline = { path = "crates/deep-diff-forge-pipeline", version = "0.11.1" }
-deep-diff-forge-syntax = { path = "crates/deep-diff-forge-syntax", version = "0.11.1" }
-deep-diff-forge-graph = { path = "crates/deep-diff-forge-graph", version = "0.11.1" }
-deep-diff-forge-agent = { path = "crates/deep-diff-forge-agent", version = "0.11.1" }
-deep-diff-forge-tui = { path = "crates/deep-diff-forge-tui", version = "0.11.1" }
-deep-diff-forge-cluster = { path = "crates/deep-diff-forge-cluster", version = "0.11.1" }
-deep-diff-forge-learning = { path = "crates/deep-diff-forge-learning", version = "0.11.1" }
-deep-diff-forge-daemon = { path = "crates/deep-diff-forge-daemon", version = "0.11.1" }
-deep-diff-forge-sdk = { path = "crates/deep-diff-forge-sdk", version = "0.11.1" }
+deep-diff-forge-core = { path = "crates/deep-diff-forge-core", version = "0.11.2" }
+deep-diff-forge-patch = { path = "crates/deep-diff-forge-patch", version = "0.11.2" }
+deep-diff-forge-projection = { path = "crates/deep-diff-forge-projection", version = "0.11.2" }
+deep-diff-forge-pipeline = { path = "crates/deep-diff-forge-pipeline", version = "0.11.2" }
+deep-diff-forge-syntax = { path = "crates/deep-diff-forge-syntax", version = "0.11.2" }
+deep-diff-forge-graph = { path = "crates/deep-diff-forge-graph", version = "0.11.2" }
+deep-diff-forge-agent = { path = "crates/deep-diff-forge-agent", version = "0.11.2" }
+deep-diff-forge-tui = { path = "crates/deep-diff-forge-tui", version = "0.11.2" }
+deep-diff-forge-cluster = { path = "crates/deep-diff-forge-cluster", version = "0.11.2" }
+deep-diff-forge-learning = { path = "crates/deep-diff-forge-learning", version = "0.11.2" }
+deep-diff-forge-daemon = { path = "crates/deep-diff-forge-daemon", version = "0.11.2" }
+deep-diff-forge-sdk = { path = "crates/deep-diff-forge-sdk", version = "0.11.2" }
 
-deep-diff-forge-review = { path = "crates/deep-diff-forge-review", version = "0.11.1" }
+deep-diff-forge-review = { path = "crates/deep-diff-forge-review", version = "0.11.2" }
 # Test-only and never published: path only, so `cargo publish` strips it from dev-dependencies
 # (deny.toml `allow-wildcard-paths` admits exactly this). Never a normal dependency (B-05 table).
 deep-diff-forge-testkit = { path = "crates/deep-diff-forge-testkit" }
@@ -87,6 +93,15 @@ deep-diff-forge-testkit = { path = "crates/deep-diff-forge-testkit" }
 # for every stop, and the hook tests two minutes instead of one second.
 [profile.dev.package.deep-diff-forge-core]
 opt-level = 3
+
+# The graph crate is optimized in debug builds too (lane QA2a of 0.11.2): its tests are CPU-bound
+# scans, 221 s of every gate unoptimized and 29 s at opt-level 2 (graph tests as the gate runs
+# them, 608f15b0). Debug assertions and overflow checks stay on (an overflow in the crate still
+# panics). The scan-cost tests judge the optimized scan, as the release binary runs it: lane Q3's
+# plants P1 to P3 still fail, and so does P4' (the walk from the line start with each byte used
+# through black_box); P4 as first written passes, as LLVM folds its unused walk to one read.
+[profile.dev.package.deep-diff-forge-graph]
+opt-level = 2
 
 [profile.release]
 codegen-units = 1

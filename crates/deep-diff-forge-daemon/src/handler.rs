@@ -7,7 +7,8 @@ use crate::protocol::{
     INPUT_CONTRACT_REFUSED, PATCH_PARSE_FAILED, PROTOCOL_UNSUPPORTED, PROTOCOL_VERSION,
     RESOURCE_EXHAUSTED, Request, RpcError, SESSION_NOT_FOUND,
 };
-use deep_diff_forge_core::{PatchHunk, PatchLine, ReviewFile, SemanticSpan};
+use crate::retained::estimated_session_bytes;
+use deep_diff_forge_core::ReviewFile;
 use deep_diff_forge_graph::{RankedFile, rank};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ const MAX_RETAINED_SESSION_BYTES: usize = 128 * 1024 * 1024;
 struct SessionEntry {
     /// Shared, so a snapshot ranks it after the session lock is released.
     files: Arc<Vec<ReviewFile>>,
-    /// Estimated heap allocation held by `files` and its nested collections.
+    /// The heap bytes `files` holds, every field counted ([`estimated_session_bytes`]).
     retained_bytes: usize,
     /// Monotonically increasing access tick; updated on open and on snapshot.
     /// The session with the smallest tick is the least-recently-used candidate
@@ -380,6 +381,14 @@ impl Engine {
         self
     }
 
+    /// The engine with an in-flight budget of `budget` bytes, for tests that fill it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_admission_budget(mut self, budget: usize) -> Self {
+        self.admission = Admission::new(budget);
+        self
+    }
+
     /// How long a client has to read one whole response before its connection is closed.
     #[must_use]
     pub fn write_limit(&self) -> std::time::Duration {
@@ -425,62 +434,6 @@ impl Engine {
         let _table = self.sessions();
         panic!("test-only panic while holding the session table");
     }
-}
-
-/// Estimate nested heap allocations retained by a parsed review model. Vector
-/// element storage is counted by capacity; owned string buffers are added
-/// separately. Saturating arithmetic fails closed at the retention gate.
-fn estimated_session_bytes(files: &Vec<ReviewFile>) -> usize {
-    let mut total = files
-        .capacity()
-        .saturating_mul(std::mem::size_of::<ReviewFile>());
-    for file in files {
-        total = total.saturating_add(file.path.capacity());
-        total = total.saturating_add(
-            file.patch_twin
-                .hunks
-                .capacity()
-                .saturating_mul(std::mem::size_of::<PatchHunk>()),
-        );
-        for hunk in &file.patch_twin.hunks {
-            total = total.saturating_add(
-                hunk.lines
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PatchLine>()),
-            );
-            for line in &hunk.lines {
-                total = total.saturating_add(line.text.capacity());
-            }
-        }
-        total = total.saturating_add(
-            file.patch_twin
-                .metadata
-                .capacity()
-                .saturating_mul(std::mem::size_of::<String>()),
-        );
-        for metadata in &file.patch_twin.metadata {
-            total = total.saturating_add(metadata.capacity());
-        }
-        if let Some(semantic) = &file.semantic_twin {
-            total = total.saturating_add(semantic.language.capacity());
-            total = total.saturating_add(
-                semantic
-                    .spans
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<SemanticSpan>()),
-            );
-        }
-        total = total.saturating_add(
-            file.planner
-                .notes
-                .capacity()
-                .saturating_mul(std::mem::size_of::<String>()),
-        );
-        for note in &file.planner.notes {
-            total = total.saturating_add(note.capacity());
-        }
-    }
-    total
 }
 
 /// One method the daemon implements, as `engine.methods` reports it.
@@ -821,6 +774,13 @@ fn health(engine: &Engine, version: &str) -> Value {
     })
 }
 
+fn input_guards(params: &Value) -> Result<deep_diff_forge_patch::InputGuards, RpcError> {
+    Ok(deep_diff_forge_patch::InputGuards {
+        files: bool_param(params, "require_files")?,
+        hunks: bool_param(params, "require_hunks")?,
+    })
+}
+
 /// The patch param sealed under the request's input contracts (`InputGuards`): the one parse →
 /// guard → seal path (anchor C-05) the CLI's `--stdin-patch` uses, so `diff.compute` and
 /// `diff.rank` answer for exactly the bytes they were sent.
@@ -829,10 +789,7 @@ fn sealed(
     wording: Wording,
 ) -> Result<deep_diff_forge_patch::SealedReview, RpcError> {
     let patch = str_param(&request.params, "patch")?;
-    let guards = deep_diff_forge_patch::InputGuards {
-        files: bool_param(&request.params, "require_files")?,
-        hunks: bool_param(&request.params, "require_hunks")?,
-    };
+    let guards = input_guards(&request.params)?;
     let review = deep_diff_forge_patch::SealedReview::new(
         patch.as_bytes(),
         guards,
@@ -960,13 +917,48 @@ fn acquire_error(e: deep_diff_forge_patch::GitAcquireError, wording: Wording) ->
             };
             RpcError::new(i64::from(parse.exit_code()), message)
         }
+        // Git's own words are not repeated to a client: they quoted what Git read, a value of a
+        // file the repository's configuration includes from outside the roots among it (review
+        // of C1, Vesper M3). The command line's Git inputs print them to the user's terminal.
+        deep_diff_forge_patch::GitAcquireError::CommandFailed { command, code, .. } => {
+            let ended = code.map_or_else(
+                || "was stopped by a signal".to_owned(),
+                |code| format!("exited with status {code}"),
+            );
+            RpcError::new(
+                crate::protocol::GIT_FAILED,
+                format!("`{command}` {ended}; {NOT_REPEATED}"),
+            )
+        }
+        deep_diff_forge_patch::GitAcquireError::Spawn { command, .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("could not run `{command}` (the system's words are not repeated to a client)"),
+        ),
+        deep_diff_forge_patch::GitAcquireError::ConfinementUnavailable { .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            "Git confinement is unavailable (the system's words are not repeated to a client)",
+        ),
+        deep_diff_forge_patch::GitAcquireError::FileUnreadable { side, .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("could not read {side} file (the system's words are not repeated to a client)"),
+        ),
+        deep_diff_forge_patch::GitAcquireError::FileRefused { side, .. } => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("refused {side} file (the system's words are not repeated to a client)"),
+        ),
         other => RpcError::new(crate::protocol::GIT_FAILED, other.to_string()),
     }
 }
 
+/// What a `review.change` answer says in place of Git's own words (review of C1, Vesper M3).
+const NOT_REPEATED: &str =
+    "Git's own words are not repeated to a client: run the command in the repository to see them";
+
 /// `review.change`: acquire a change from Git in an allowed repository, seal it, and answer with
 /// the chosen view. Git runs with the acquisition crate's fixed argv and a 30 s limit; nothing
-/// is written. A repository outside every allowed root is refused before Git runs.
+/// is written by DDF (Git, for a working-tree selection, can refresh the timestamp cache of the
+/// repository's index, as a plain `git diff` does). A repository outside every allowed root is
+/// refused before Git reads content; Git finds it once, no higher than its root.
 fn review_change(
     params: &Value,
     allowed: &[std::path::PathBuf],
@@ -1018,56 +1010,97 @@ fn acquire_change(
     allowed: &[std::path::PathBuf],
     wording: Wording,
 ) -> Result<(deep_diff_forge_patch::SealedReview, Value), RpcError> {
-    use deep_diff_forge_patch::{GitSelection, acquire_git};
+    use deep_diff_forge_patch::GitSelection;
     let repo = std::path::PathBuf::from(str_param(params, "repo")?);
     if allowed.is_empty() {
         return Err(RpcError::invalid_params(
             "this server reads no repositories; start it with --allow-repo <path>",
         ));
     }
-    let canonical = std::fs::canonicalize(&repo).map_err(|e| {
+    // A repo that does not resolve to a path under a root gets one answer whatever the cause, and
+    // it names only the path as the client sent it: the errno and the resolved path told a client
+    // of an allowed root whether any path exists, whether it may be read and where a link points
+    // (MCP security assessment of 2026-12-01, F2).
+    let sent = deep_diff_forge_core::display_safe_bounded(&repo.to_string_lossy(), ECHO_BYTES);
+    let refused = |what: &str| {
         RpcError::invalid_params(format!(
-            "cannot resolve repo {}: {e}",
-            deep_diff_forge_core::display_safe_bounded(&repo.to_string_lossy(), ECHO_BYTES)
+            "repo {sent}{what} the roots this server may read (--allow-repo)"
         ))
+    };
+    // (a `..` is refused before anything is resolved: `R/../../etc/ssh/../../R` was answered
+    // when the directory between exists, and refused when it does not; review of C1, Claude M1)
+    let detour = repo
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    let canonical = (!detour)
+        .then(|| std::fs::canonicalize(&repo).ok())
+        .flatten()
+        .filter(|canonical| allowed.iter().any(|root| canonical.starts_with(root)))
+        .ok_or_else(|| refused(" does not resolve to a path under"))?;
+    let mut options = change_options(bool_param(params, "include_untracked")?, wording)?;
+    // Git looks for the repository no higher than the widest root that holds the path (lane C2
+    // of 0.11.2, C2.2): a repository above the roots was found, and refused with words that told
+    // a client a directory above the root is one.
+    options.env.extend(ceiling(&canonical, allowed).ok_or_else(|| {
+        RpcError::invalid_params(format!(
+            "repo {sent}: the directory above this server's root holds a `:`, which Git's ceiling list (GIT_CEILING_DIRECTORIES) cannot name, so Git's search for the repository cannot be stopped at the root; name a root whose parent directory has no `:`"
+        ))
+    })?);
+    let dirs = refuse_foreign_git_dirs(&canonical, allowed, &options).map_err(|why| match why {
+        Foreign::Outside(what) => refused(&format!(": the repository's {what} is outside")),
+        Foreign::Borrows => RpcError::invalid_params(
+            "the repository borrows objects from another (objects/info/alternates), which this server does not read",
+        ),
+        // (one fixed sentence each, naming no path but the one sent: lane C2 of 0.11.2, C2.1)
+        Foreign::Inside(deep_diff_forge_patch::Indirection::Link) => RpcError::invalid_params(format!(
+            "repo {sent}: the repository's Git directory holds a symbolic link (as `git-new-workdir` makes), a FIFO or a device, which this server does not read through"
+        )),
+        Foreign::Inside(deep_diff_forge_patch::Indirection::RefStorage) => {
+            RpcError::invalid_params(format!(
+                "repo {sent}: the repository's Git directory contains a reftable/tables.list entry, which this server does not inspect"
+            ))
+        }
+        Foreign::Inside(deep_diff_forge_patch::Indirection::Submodule) => {
+            RpcError::invalid_params(submodule_refusal(&sent))
+        }
+        Foreign::Inside(deep_diff_forge_patch::Indirection::Unlooked) => {
+            RpcError::invalid_params(format!(
+                "repo {sent}: the repository's Git directory could not be looked through within this server's bounds (its entries, their depth, the time limit, or an entry that cannot be read)"
+            ))
+        }
+        Foreign::ConfinementUnavailable => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            "Git confinement is unavailable (the system's words are not repeated to a client)",
+        ),
+        // (Git's words, and a path Git named with the system's error, are not repeated)
+        Foreign::Undiscovered => RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!(
+                "repo {sent}: Git could not name the repository's directories (not a Git repository, or Git refused or failed); {NOT_REPEATED} (`git rev-parse --show-toplevel`)"
+            ),
+        ),
     })?;
-    if !allowed.iter().any(|root| canonical.starts_with(root)) {
-        return Err(RpcError::invalid_params(format!(
-            "repo {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&canonical.to_string_lossy(), ECHO_BYTES)
-        )));
-    }
-    let options = change_options(bool_param(params, "include_untracked")?);
-    refuse_foreign_git_dirs(&canonical, allowed, &options)?;
     // That was a Git stage of its own, under its own limit: past the client's deadline, the
     // acquisition is not started, so one request overruns its deadline by one stage at most
     // (C9), not two (production readiness 2026-11-04).
     crate::deadline::check()?;
-    let selection = match str_param(params, "selection")?.as_str() {
-        "staged" => GitSelection::Staged,
-        "working_tree" => GitSelection::WorkingTree,
-        "range" => GitSelection::parse_range(&str_param(params, "range")?)
-            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "selection must be staged, working_tree or range, not {}",
-                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
-            )));
-        }
-    };
-    let acquisition =
-        acquire_git(&canonical, &selection, &options).map_err(|e| acquire_error(e, wording))?;
-    crate::deadline::check()?;
-    // The repository is Git's top level, which can lie above the path asked for: a subdirectory
-    // of a larger repository would otherwise expose the whole outer repository's change.
-    let top =
-        std::fs::canonicalize(acquisition.root()).unwrap_or_else(|_| acquisition.root().into());
-    if !allowed.iter().any(|root| top.starts_with(root)) {
-        return Err(RpcError::invalid_params(format!(
-            "the repository's top level {} is outside the roots this server may read (--allow-repo)",
-            deep_diff_forge_core::display_safe_bounded(&top.to_string_lossy(), ECHO_BYTES)
-        )));
+    let selection = git_selection_param(params)?;
+    // A working-tree read reads each checked-out submodule's HEAD through that submodule's own
+    // Git directory: it is looked at as the repository's own was (lane C2 of 0.11.2, C2.8), and
+    // verified submodule Git directories are mounted read-only inside `bwrap` (B2).
+    if selection == GitSelection::WorkingTree {
+        let submodule_binds =
+            refuse_foreign_submodules(&dirs, allowed, &options, (&sent, wording))?;
+        options.extra_ro_binds.extend(submodule_binds);
+        crate::deadline::check()?;
     }
+    // Every Git command of the acquisition runs with the Git directory and the top level the
+    // check approved, and finds nothing again from the path asked for (lane C2 of 0.11.2, C2.2):
+    // the top level is the checked one, under a root.
+    let acquisition = deep_diff_forge_patch::acquire_checked(&dirs, &selection, &options)
+        .map_err(|e| acquire_error(e, wording))?;
+    crate::deadline::check()?;
+    let top = dirs.top;
     let captured = acquisition
         .diff()
         .capture()
@@ -1077,10 +1110,7 @@ fn acquire_change(
         .sealed_review(&captured, env!("CARGO_PKG_VERSION"))
         .map_err(|e| acquire_error(e, wording))?;
     crate::deadline::check()?;
-    let guards = deep_diff_forge_patch::InputGuards {
-        files: bool_param(params, "require_files")?,
-        hunks: bool_param(params, "require_hunks")?,
-    };
+    let guards = input_guards(params)?;
     if let Some(refusal) = guards.refusal(review.files()) {
         let refused = deep_diff_forge_patch::ReviewError::Refused(refusal);
         return Err(RpcError::new(INPUT_CONTRACT_REFUSED, refused.to_string()));
@@ -1121,44 +1151,216 @@ fn refuse_unknown_params(spec: &MethodSpec, params: &Value) -> Result<(), RpcErr
     Ok(())
 }
 
-/// Every directory Git will read must be inside an allowed root, and the object store must not
-/// borrow another's: a `.git` file can point a worktree inside the root at a repository outside
-/// it (bug hunt 2026-10-28, H2-02).
+/// Why [`refuse_foreign_git_dirs`] refuses a repository.
+enum Foreign {
+    /// This directory of the repository (its top level, Git directory or common Git directory)
+    /// is outside the roots.
+    Outside(&'static str),
+    /// Its object store borrows another's (`objects/info/alternates`).
+    Borrows,
+    /// Git could not name its directories (Git's words are not repeated: review of C1).
+    Undiscovered,
+    /// Required bubblewrap confinement is unavailable (H-04, B3).
+    ConfinementUnavailable,
+    /// The look inside its Git directories refused it ([`deep_diff_forge_patch::look_inside`]).
+    Inside(deep_diff_forge_patch::Indirection),
+}
+
+/// The top level, the Git directory and the common directory must be inside an allowed root, and
+/// the object store must not borrow another's: a `.git` file can point a worktree inside the
+/// root at a repository outside it (bug hunt 2026-10-28, H2-02). [`Foreign::Outside`] names which
+/// of them is outside, and not the path Git resolved: that told a client where a repository's
+/// `.git` file or a link in it points outside the roots (MCP security assessment of 2026-12-01,
+/// F2). Then, before the first Git command that reads content, the enumerated static layouts in
+/// which a path of the repository sends Git out of those directories are refused
+/// ([`deep_diff_forge_patch::look_inside`]: links, FIFOs and devices under them, a `.git` that is
+/// a link, an unknown ref storage; lane C2 of 0.11.2, C2.1: `objects` and `refs` linked to a
+/// repository outside the roots put its history in the answer). A look followed by a use: what
+/// a writer under the root changes after it is read (`SECURITY.md`'s threat table, L3b).
+///
+/// The first Git process, `repository_dirs`'s `git rev-parse`, runs before the look, from the
+/// path asked for: it reads, in each directory it walks up through, the `.git` it finds (a
+/// directory, or a file that names one), and of the Git directory it settles on `HEAD`,
+/// `commondir`, `config` with what it includes, and `config.worktree` where the repository turns
+/// it on; it checks that `objects` and `refs` exist. Its answer is the three directories, each
+/// checked here, and none of its words reach a client: a link among those files can steer only
+/// those three paths before the look refuses it. A FIFO in place of `config` holds that process
+/// until its time limit (30 s for `review.change`), and the answer is the one sentence of
+/// [`Foreign::Undiscovered`] (measured with Git 2.56.1).
 fn refuse_foreign_git_dirs(
     repo: &std::path::Path,
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
-) -> Result<(), RpcError> {
-    let dirs = deep_diff_forge_patch::repository_dirs(repo, options)
-        .map_err(|e| RpcError::new(crate::protocol::GIT_FAILED, e.to_string()))?;
+) -> Result<deep_diff_forge_patch::RepositoryDirs, Foreign> {
+    let dirs = deep_diff_forge_patch::repository_dirs(repo, options).map_err(|err| {
+        if let deep_diff_forge_patch::GitAcquireError::ConfinementUnavailable { .. } = err {
+            return Foreign::ConfinementUnavailable;
+        }
+        // Under Linux `bwrap` confinement, `git rev-parse` refuses to follow symlinks pointing
+        // outside `repo` (exiting 128). Preserve the exact `Indirection::Link` refusal when
+        // `repo/.git` is itself a symlink or holds a symlink/FIFO/device (without touching
+        // outside targets).
+        let dotgit = repo.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dotgit) {
+            if meta.file_type().is_symlink() {
+                return Foreign::Inside(deep_diff_forge_patch::Indirection::Link);
+            }
+            if meta.file_type().is_dir()
+                && !std::fs::symlink_metadata(dotgit.join("HEAD"))
+                    .is_ok_and(|head| head.file_type().is_symlink())
+            {
+                let probe = deep_diff_forge_patch::RepositoryDirs {
+                    top: repo.to_path_buf(),
+                    git_dir: dotgit.clone(),
+                    common_dir: dotgit,
+                    has_alternates: false,
+                };
+                if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
+                    return Foreign::Inside(ind);
+                }
+            } else if meta.file_type().is_file()
+                && let Some(raw) = deep_diff_forge_patch::read_gitdir_pointer(&dotgit)
+                && let Ok(git_dir) = std::fs::canonicalize(repo.join(raw))
+                && allowed.iter().any(|root| git_dir.starts_with(root))
+                && !std::fs::symlink_metadata(git_dir.join("HEAD"))
+                    .is_ok_and(|head| head.file_type().is_symlink())
+            {
+                let probe = deep_diff_forge_patch::RepositoryDirs {
+                    top: repo.to_path_buf(),
+                    git_dir: git_dir.clone(),
+                    common_dir: git_dir,
+                    has_alternates: false,
+                };
+                if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
+                    return Foreign::Inside(ind);
+                }
+            }
+        }
+        Foreign::Undiscovered
+    })?;
     for (what, dir) in [
         ("top level", &dirs.top),
         ("Git directory", &dirs.git_dir),
         ("common Git directory", &dirs.common_dir),
     ] {
         if !allowed.iter().any(|root| dir.starts_with(root)) {
-            return Err(RpcError::invalid_params(format!(
-                "the repository's {what} {} is outside the roots this server may read (--allow-repo)",
-                deep_diff_forge_core::display_safe_bounded(&dir.to_string_lossy(), ECHO_BYTES)
-            )));
+            return Err(Foreign::Outside(what));
         }
     }
+    // The look comes first: an `objects` that is a link would have the alternates' answer
+    // depend on a file outside the roots (review of C2 part one, C2-CL-L1). (`has_alternates`
+    // was taken by `repository_dirs` with one `stat` through such a link; no answer uses it
+    // before the look.)
+    deep_diff_forge_patch::look_inside(&dirs, options).map_err(Foreign::Inside)?;
     if dirs.has_alternates {
-        return Err(RpcError::invalid_params(
-            "the repository borrows objects from another (objects/info/alternates), which this server does not read",
-        ));
+        return Err(Foreign::Borrows);
     }
-    Ok(())
+    Ok(dirs)
 }
 
-/// The acquisition options of `review.change`: the shorter Git time limit, and untracked files
-/// only when asked for.
-fn change_options(include_untracked: bool) -> deep_diff_forge_patch::GitAcquireOptions {
-    deep_diff_forge_patch::GitAcquireOptions {
+/// The `selection` of a `review.change` request (and its `range`).
+fn git_selection_param(params: &Value) -> Result<deep_diff_forge_patch::GitSelection, RpcError> {
+    use deep_diff_forge_patch::GitSelection;
+    Ok(match str_param(params, "selection")?.as_str() {
+        "staged" => GitSelection::Staged,
+        "working_tree" => GitSelection::WorkingTree,
+        "range" => GitSelection::parse_range(&str_param(params, "range")?)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "selection must be staged, working_tree or range, not {}",
+                deep_diff_forge_core::display_safe_bounded(other, ECHO_BYTES)
+            )));
+        }
+    })
+}
+
+/// Before a working-tree read: refused where a checked-out submodule's Git directory lies outside
+/// the roots, or the look at it does not pass ([`deep_diff_forge_patch::look_at_submodules`],
+/// lane C2 of 0.11.2, C2.8). `said`: the path as sent, and how Git's failures are worded.
+fn refuse_foreign_submodules(
+    dirs: &deep_diff_forge_patch::RepositoryDirs,
+    allowed: &[std::path::PathBuf],
+    options: &deep_diff_forge_patch::GitAcquireOptions,
+    (sent, wording): (&str, Wording),
+) -> Result<Vec<std::path::PathBuf>, RpcError> {
+    let within = |dir: &std::path::Path| allowed.iter().any(|root| dir.starts_with(root));
+    match deep_diff_forge_patch::look_at_submodules_collecting(dirs, options, &within)
+        .map_err(|e| acquire_error(e, wording))?
+    {
+        Ok(binds) => Ok(binds),
+        Err(_) => Err(RpcError::invalid_params(submodule_refusal(sent))),
+    }
+}
+
+/// What `review.change` says of a repository with a submodule whose Git directory it could not
+/// verify (lane C2 of 0.11.2, C2.8; review of part two, ruling 3 row 4): one fixed sentence that
+/// claims only what the look knows, naming only the path as sent.
+fn submodule_refusal(sent: &str) -> String {
+    format!(
+        "repo {sent}: this server could not verify a submodule's Git directory within the allowed roots and its verification rules, so it refuses the working-tree review."
+    )
+}
+
+/// `GIT_CEILING_DIRECTORIES` for a request whose path `repo` lies under `allowed`: the directory
+/// above the widest root that holds it (Git looks in that root, not above it), then the ceiling
+/// the server was started with. `None` where that directory's path holds a `:`, which Git reads
+/// as a separator of the list (measured with Git 2.56.1: such an entry stops nothing); a root of
+/// `/` has nothing above it.
+fn ceiling(
+    repo: &std::path::Path,
+    allowed: &[std::path::PathBuf],
+) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let widest = allowed
+        .iter()
+        .filter(|root| repo.starts_with(root))
+        .min_by_key(|root| root.components().count())?;
+    let mut list = std::ffi::OsString::new();
+    if let Some(above) = widest.parent() {
+        if above.as_os_str().as_bytes().contains(&b':') {
+            return None;
+        }
+        list.push(above.as_os_str());
+    }
+    if let Some(inherited) = callers_ceiling().filter(|inherited| !inherited.is_empty()) {
+        if !list.is_empty() {
+            list.push(":");
+        }
+        list.push(inherited);
+    }
+    Some(if list.is_empty() {
+        Vec::new()
+    } else {
+        vec![(std::ffi::OsString::from("GIT_CEILING_DIRECTORIES"), list)]
+    })
+}
+
+/// The `GIT_CEILING_DIRECTORIES` the server was started with: a user's ceiling stays one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Git-ceiling door: the server's own ceiling is kept after the root's"
+)]
+fn callers_ceiling() -> Option<std::ffi::OsString> {
+    std::env::var_os("GIT_CEILING_DIRECTORIES")
+}
+
+/// The acquisition options of `review.change`: the shorter Git time limit, untracked files
+/// only when asked for, and fail-closed `DDF_CONFINED_GIT` confinement (`BestEffort` when unset,
+/// `Required` under `DDF_CONFINED_GIT=1|required|true`, `Off` under `0|off|false`, error on any
+/// invalid value).
+fn change_options(
+    include_untracked: bool,
+    wording: Wording,
+) -> Result<deep_diff_forge_patch::GitAcquireOptions, RpcError> {
+    let confinement =
+        deep_diff_forge_patch::GitConfinement::from_env().map_err(|e| acquire_error(e, wording))?;
+    Ok(deep_diff_forge_patch::GitAcquireOptions {
         include_untracked,
         time_limit: REVIEW_CHANGE_GIT_LIMIT,
+        confinement,
         ..deep_diff_forge_patch::GitAcquireOptions::default()
-    }
+    })
 }
 
 /// A refused view is a mistake in the request (budget, cursor, address or path).
@@ -1460,16 +1662,222 @@ mod tests {
         refused(&root, &params);
     }
 
+    /// A repository with one staged change in a self-removing scratch directory: the scratch
+    /// (kept alive by the caller) and its canonical root.
+    #[expect(clippy::disallowed_methods, reason = "test: makes a Git repository")]
+    fn change_repo(name: &str) -> (deep_diff_forge_testkit::Scratch, std::path::PathBuf) {
+        let scratch = deep_diff_forge_testkit::Scratch::new(name);
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        git(&["add", "a.rs"]);
+        (scratch, root)
+    }
+
+    fn change_params(root: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({"repo": root.to_str().unwrap(), "selection": "staged"})
+    }
+
+    /// A clean repository inside the allowed root is still read.
+    #[test]
+    fn a_clean_repository_inside_the_root_is_read() {
+        let (_scratch, root) = change_repo("change-clean");
+        let allowed = [root.clone()];
+        let answer = review_change(&change_params(&root), &allowed, Wording::Released).unwrap();
+        assert_eq!(answer["files"][0]["path"], "a.rs");
+    }
+
+    /// P0-1: `.git/objects`, `.git/refs` or `.git/HEAD` replaced by a symlink to a place outside
+    /// the allowed root is refused before Git reads through it, and the refusal does not name
+    /// the foreign target (P2-3).
+    #[test]
+    fn a_git_entry_linked_outside_the_root_is_refused_without_its_target() {
+        for entry in [
+            "objects",
+            "objects/pack",
+            "objects/info",
+            "refs",
+            "index",
+            "HEAD",
+        ] {
+            let (_scratch, root) = change_repo(&format!("change-link-{}", entry.replace('/', "-")));
+            let foreign = deep_diff_forge_testkit::Scratch::new("change-link-foreign");
+            let foreign_root = std::fs::canonicalize(foreign.path()).unwrap();
+            let target = foreign_root.join("foreign-target-marker");
+            let real = root.join(".git").join(entry);
+            std::fs::rename(&real, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &real).unwrap();
+            let allowed = [root.clone()];
+            let error =
+                review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+            // C2 refuses every symbolic link under `.git` with `INVALID_PARAMS` (and Git itself
+            // refuses a linked `HEAD`).
+            let expected: &[i64] = if entry == "HEAD" {
+                &[crate::protocol::INVALID_PARAMS, crate::protocol::GIT_FAILED]
+            } else {
+                &[crate::protocol::INVALID_PARAMS]
+            };
+            assert!(
+                expected.contains(&error.code),
+                "{entry}: {} {}",
+                error.code,
+                error.message
+            );
+            for leaked in [
+                foreign_root.to_string_lossy().as_ref(),
+                "foreign-target-marker",
+            ] {
+                assert!(
+                    !error.message.contains(leaked),
+                    "{entry} leaks {leaked}: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    /// Deeper symlinks inside `.git` (`packed-refs`, `objects/pack/*`, loose `objects/XX`) that
+    /// point outside `--allow-repo` are also caught by the bounded walk without leaking targets.
+    #[test]
+    fn nested_packed_refs_pack_files_and_loose_objects_linked_outside_are_refused() {
+        let foreign = deep_diff_forge_testkit::Scratch::new("change-nested-foreign");
+        let foreign_root = std::fs::canonicalize(foreign.path()).unwrap();
+        let foreign_pack = foreign_root.join("secret-foreign.pack");
+        let foreign_refs = foreign_root.join("secret-packed-refs");
+        let foreign_loose_dir = foreign_root.join("secret-loose-ab");
+        std::fs::write(&foreign_pack, b"PACK").unwrap();
+        std::fs::write(
+            &foreign_refs,
+            b"0000000000000000000000000000000000000000 refs/heads/p\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&foreign_loose_dir).unwrap();
+
+        for (label, rel, target) in [
+            ("packed-refs", "packed-refs", &foreign_refs),
+            ("pack-file", "objects/pack/pack-0000.pack", &foreign_pack),
+            ("loose-dir", "objects", &foreign_loose_dir),
+        ] {
+            let (_scratch, root) = change_repo(&format!("change-nested-{label}"));
+            let mut link = root.join(".git").join(rel);
+            if label == "loose-dir" {
+                // A commit can hash into any fan-out directory, including ab.
+                link = (0..=255)
+                    .map(|byte| link.join(format!("{byte:02x}")))
+                    .find(|path| !path.try_exists().unwrap())
+                    .expect("the small fixture has an unused fan-out directory");
+            }
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let allowed = [root.clone()];
+            let error =
+                review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+            assert_eq!(
+                error.code,
+                crate::protocol::INVALID_PARAMS,
+                "{label}: {}",
+                error.message
+            );
+            assert!(
+                !error
+                    .message
+                    .contains(foreign_root.to_string_lossy().as_ref()),
+                "{label} leaked foreign root: {}",
+                error.message
+            );
+        }
+    }
+
+    /// A dangling symlink at `.git/objects/pack` cannot be shown to stay inside the root: refused.
+    #[test]
+    fn a_dangling_git_entry_is_refused() {
+        let (_scratch, root) = change_repo("change-dangling");
+        let pack = root.join(".git/objects/pack");
+        std::fs::remove_dir_all(&pack).unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), &pack).unwrap();
+        let allowed = [root.clone()];
+        let error = review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::protocol::INVALID_PARAMS,
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("symbolic link"), "{}", error.message);
+    }
+
+    /// Under C2 (`look_inside`), even a symlink under `.git` whose target stays inside the
+    /// allowed root is refused fail-closed (no symbolic links anywhere in `.git`).
+    #[test]
+    fn a_git_entry_linked_inside_the_root_is_read() {
+        let (_scratch, root) = change_repo("change-link-inside");
+        let moved = root.join("moved-refs");
+        std::fs::rename(root.join(".git/refs"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, root.join(".git/refs")).unwrap();
+        let allowed = [root.clone()];
+        let error = review_change(&change_params(&root), &allowed, Wording::Released).unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::protocol::INVALID_PARAMS,
+            "{}",
+            error.message
+        );
+    }
+
+    /// A repository path that resolves outside the roots is refused, naming the path the caller
+    /// gave and not the one it resolved to.
+    #[test]
+    fn a_foreign_repo_target_is_not_echoed() {
+        let (_scratch, outside) = change_repo("change-foreign-repo");
+        let (_inside_scratch, inside) = change_repo("change-foreign-home");
+        let link = inside.join("escape-link-name");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let allowed = [inside.clone()];
+        let error = review_change(&change_params(&link), &allowed, Wording::Released).unwrap_err();
+        assert!(
+            error.message.contains("under the roots"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("escape-link-name"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains(outside.to_string_lossy().as_ref()),
+            "{}",
+            error.message
+        );
+    }
+
     /// `review.change` stops Git after 30 s and reads untracked files only when asked.
     #[test]
     fn review_change_options_bound_git() {
         assert_eq!(REVIEW_CHANGE_GIT_LIMIT, std::time::Duration::from_secs(30));
-        let on = change_options(true);
+        let on = change_options(true, Wording::Released).unwrap();
         assert_eq!(
             (on.include_untracked, on.time_limit),
             (true, REVIEW_CHANGE_GIT_LIMIT)
         );
-        assert!(!change_options(false).include_untracked);
+        assert!(
+            !change_options(false, Wording::Released)
+                .unwrap()
+                .include_untracked
+        );
     }
 
     /// A request holds its line's bytes of the in-flight budget; a Git acquisition holds at least

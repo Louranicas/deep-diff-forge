@@ -12,11 +12,17 @@
 # `skipped: <why>` of its output, which its PASS line carries. check_glibc_floor.sh is not a step
 # of its own: the test step runs it on the test binary (crate_edges.rs), the release-script
 # self-test on the release binary.
+# Two modes. Per commit (the default) the test step runs the generated differential's 8 fixed
+# seeds (scripts/test_step.sh), and the release-script self-test runs only when a file it
+# exercises differs from the last release tag (release_self_test_why, below); a step not run is a
+# line `SKIP <name>`, recorded as SKIP in the receipt and counted apart from PASS and FAIL in the
+# line `steps passed: …`. DDF_GATE_FULL=1, which the owner's release tool sets, runs every step
+# in full (the differential's seeds 1 to 64). The gate's second line says which mode ran.
 # The test step runs under a temp directory as long and as indirect as macOS's (P3 of 0.11.1), made
 # by scripts/long_tmpdir.sh in the gate's scratch directory: under /tmp the product's bounds met no
 # long path, and tests that fail on macOS passed here. The other steps keep the gate's TMPDIR.
-# Exit status: 0 only if every step passed, 1 if any failed, 2 if the toolchain is missing or the
-# long temp directory cannot be made.
+# Exit status: 0 only if no step failed (every step passed or was skipped as above), 1 if any
+# failed, 2 if the toolchain is missing or the long temp directory cannot be made.
 # Usage: scripts/ci_local.sh [--sbom-gate] [<checkout>]   (default: the current directory;
 #   --sbom-gate runs the SBOM step alone, for test_release_local.sh)
 sbom_only=
@@ -63,7 +69,188 @@ sys.exit(0 if s(gen.OUTPUT.read_text()) == s(committed) else 1)
 PY
 }
 if [ -n "$sbom_only" ]; then sbom_gate && echo "the SBOM matches HEAD's"; exit; fi
+# The council's planted-breach suite against the real gate sandbox (KI-157). It needs Podman and the
+# gate image built from review-policy/sandbox/Containerfile (the tag its build line names, or
+# DDF_COUNCIL_GATE_IMAGE), and the two credential files whose refused reads it measures; where one
+# is missing, council_sandbox_ready sets cs_skip and the step is a SKIP line saying why: the gate then
+# proves nothing about the real sandbox. Inside a toolbox Podman is the host's, reached through
+# flatpak-spawn, which passes no environment of its own accord: the wrapper forwards the proxy
+# variables and CONTAINERS_CONF_OVERRIDE, so the suite's caller environment reaches Podman as a host
+# caller's would (its environment probes have positive controls).
+council_sandbox_ready() {
+  cs_skip= cs_rt= cs_img=${DDF_COUNCIL_GATE_IMAGE:-$(sed -n 's/.* -t \(localhost\/ddf-council-gate:[^ ]*\) .*/\1/p' review-policy/sandbox/Containerfile)}
+  if [ -n "${DDF_COUNCIL_PODMAN:-}" ]; then cs_rt=$DDF_COUNCIL_PODMAN
+  elif command -v podman >/dev/null; then cs_rt=podman
+  elif command -v flatpak-spawn >/dev/null && flatpak-spawn --host podman --version >/dev/null 2>&1 </dev/null; then
+    cs_rt="$scratch/podman-host"
+    cat >"$cs_rt" <<'SH'
+#!/bin/sh
+set -- podman "$@"
+for v in HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY FTP_PROXY http_proxy https_proxy no_proxy all_proxy ftp_proxy CONTAINERS_CONF_OVERRIDE; do
+  if printenv "$v" >/dev/null; then set -- "--env=$v=$(printenv "$v")" "$@"; fi
+done
+exec flatpak-spawn --host "$@"
+SH
+    chmod 700 "$cs_rt"
+  else
+    cs_skip="no podman here; the council's real-sandbox suite did not run"; return
+  fi
+  $cs_rt image exists "$cs_img" </dev/null || { cs_skip="gate image $cs_img is not present (podman build, review-policy/sandbox/Containerfile); the council's real-sandbox suite did not run"; return; }
+  for f in "$HOME/.codex/auth.json" "$HOME/.claude/.credentials.json"; do
+    [ -r "$f" ] || { cs_skip="$f is not readable, so the credential probes would be vacuous; the council's real-sandbox suite did not run"; return; }
+  done
+}
+council_sandbox() {
+  local out rc
+  out=$(DDF_COUNCIL_SANDBOX_IT=1 DDF_COUNCIL_PODMAN="$cs_rt" DDF_COUNCIL_GATE_IMAGE="$cs_img" cargo test --locked \
+    -p deep-diff-forge-cli --test council_sandbox -- --ignored --exact real_sandbox_refuses_planted_breaches 2>&1)
+  rc=$?
+  printf '%s\n' "$out" | grep -E '^(test |test result)'
+  [ $rc -eq 0 ] && printf '%s\n' "$out" | grep -q '^test result: ok. 1 passed; 0 failed' || { printf '%s\n' "$out" | tail -40; return 1; }
+  echo "council sandbox on $($cs_rt --version </dev/null), image $($cs_rt image inspect --format '{{.Id}}' "$cs_img" </dev/null | cut -c1-12)"
+}
+# Whether the release-script self-test (scripts/test_release_local.sh: two release builds and
+# their checks, about 170 s) runs in a gate per commit: it prints why, and exits 3 to skip it, 0
+# (or anything else) to run it. It runs when a file the self-test exercises differs from the last
+# release tag that `git describe` finds: the release tool and what it runs (release_local.sh,
+# package_release.py, check_glibc_floor.sh, verify_release_tag.sh, the SBOM generator), the
+# self-test, the part of this script that --sbom-gate runs (to its exit, less whole-line
+# comments) and gate_steps.sh, which that part sources, the smoke's input
+# fixtures/patch/basic.patch, the build's configuration (Cargo.toml, Cargo.lock and a crate's
+# Cargo.toml beyond the workspace's version and the dev and test profiles; a crate's build.rs;
+# .cargo/; rust-toolchain) and a crate's source given a line with env!. Other changes to the
+# product's source are found at the release, where the release tool runs this gate with
+# DDF_GATE_FULL=1 and itself refuses an unreproducible build or a manifest member with no value.
+# No reachable tag (a clone without tags) or any failure to compare runs it. With an argument,
+# the commit is compared instead of the working tree.
+release_self_test_why() {
+  python3 -P -E - "$@" <<'PY'
+import os, re, subprocess, sys
+
+SCRIPTS = {
+    "scripts/test_release_local.sh", "scripts/release_local.sh", "scripts/package_release.py",
+    "scripts/check_glibc_floor.sh", "scripts/verify_release_tag.sh",
+    "scripts/security/generate_spdx_sbom.py", "scripts/gate_steps.sh", "fixtures/patch/basic.patch",
+}
+BUILD = re.compile(r"crates/[^/]+/build\.rs|\.cargo/.*|rust-toolchain(\.toml)?")
+MANIFESTS = re.compile(r"Cargo\.toml|Cargo\.lock|crates/[^/]+/Cargo\.toml")
+SOURCE = re.compile(r"crates/[^/]+/src/.*\.rs")
+
+
+def run(why):
+    print(why)
+    sys.exit(0)
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
+
+
+def main():
+    commit = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+    try:
+        tag = git("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", commit or "HEAD").decode().strip()
+    except (OSError, subprocess.CalledProcessError):
+        run("no release tag is reachable from HEAD (git describe failed)")
+    if not tag:
+        run("no release tag is reachable from HEAD")
+    against = [commit] if commit else []
+    names = [n for n in git("diff", "--name-only", "-z", "--no-renames", tag, *against, "--").decode().split("\0") if n]
+    untracked = set()
+    if not commit:
+        untracked = {n for n in git("ls-files", "-z", "--others", "--exclude-standard").decode().split("\0") if n}
+
+    def old(path):
+        try:
+            return git("show", f"{tag}:{path}").decode()
+        except subprocess.CalledProcessError:
+            return None
+
+    def new(path):
+        if commit:
+            try:
+                return git("show", f"{commit}:{path}").decode()
+            except subprocess.CalledProcessError:
+                return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def version(text):
+        m = re.search(r'^\[workspace\.package\]\n(?:[^\[\n].*\n|\n)*?version = "([^"]+)"', text or "", re.M)
+        return m.group(1) if m else None
+
+    versions = (version(old("Cargo.toml")), version(new("Cargo.toml")))
+
+    def manifest(text, v):
+        # A manifest less its dev and test profiles, with the workspace's version as a placeholder:
+        # neither changes the release binary or the release tool.
+        if text is None or v is None:
+            return None
+        kept, drop = [], False
+        for line in text.split("\n"):
+            if line.startswith("["):
+                drop = re.match(r"\[profile\.(dev|test)[.\]]", line) is not None
+            if not drop:
+                kept.append(line)
+        return "\n".join(kept).replace(f'"{v}"', '"@V@"')
+
+    def gate_part(text):
+        # What `ci_local.sh --sbom-gate` runs (case 8): the lines up to its exit, less whole-line comments.
+        if text is None:
+            return None
+        lines = text.split("\n")
+        end = next((i for i, l in enumerate(lines) if l.startswith('if [ -n "$sbom_only" ]')), None)
+        return None if end is None else [l for l in lines[: end + 1] if not l.lstrip().startswith("#")]
+
+    hits = []
+    for path in names + sorted(untracked):
+        if path in SCRIPTS or BUILD.fullmatch(path):
+            hits.append(path)
+        elif path == "scripts/ci_local.sh":
+            a, b = gate_part(old(path)), gate_part(new(path))
+            if a is None or a != b:
+                hits.append(path + " (the part --sbom-gate runs)")
+        elif MANIFESTS.fullmatch(path):
+            a, b = manifest(old(path), versions[0]), manifest(new(path), versions[1])
+            if a is None or a != b:
+                hits.append(path + " (beyond the version and the dev and test profiles)")
+        elif SOURCE.fullmatch(path):
+            if path in untracked:
+                added = new(path) or ""
+            else:
+                added = "\n".join(l for l in git("diff", tag, *against, "--", path).decode().split("\n")
+                                  if l.startswith("+") and not l.startswith("+++"))
+            if "env!(" in added:
+                hits.append(path + " (an added line with env!)")
+    if hits:
+        run(f"{', '.join(hits)} changed since {tag}")
+    print(f"no file it exercises changed since {tag}; DDF_GATE_FULL=1 runs it")
+    sys.exit(3)
+
+
+try:
+    main()
+except SystemExit:
+    raise
+except BaseException as error:  # any other failure runs the self-test
+    run(f"its inputs could not be compared ({type(error).__name__}: {error})")
+PY
+}
+# A step not run: `SKIP <name> (0.0 s; skipped: <why>)`, and SKIP in the receipt. It is neither
+# passed nor failed.
+skip_step() {
+  echo "SKIP $1 (0.0 s; skipped: $2)"
+  printf '%s\t%s\t%s\t%s\n' "$1" SKIP 0.0 "$2" >>"$gate_steps"
+}
 echo "gate on $(git rev-parse HEAD 2>/dev/null || echo unknown)$(git status --porcelain 2>/dev/null | grep -q . && echo ' (uncommitted changes)')"
+if [ "${DDF_GATE_FULL:-}" = 1 ]; then
+  echo "gate mode: full (DDF_GATE_FULL=1): the generated differential's seeds 1 to 64 and the release-script self-test run"
+else
+  echo "gate mode: per commit (DDF_GATE_FULL=1 runs the release set): the generated differential's 8 fixed seeds; the release-script self-test only when a file it exercises changed since the last release tag"
+fi
 step "gitleaks (pinned release, checksum-verified)" "$gitleaks" git --no-banner --redact --exit-code 1 .
 step "check on Rust 1.88" cargo +1.88.0 check --workspace --all-targets --locked
 step "parsed antipattern policy and planted refusal controls :: selftest" python3 scripts/security/review_policy_check.py --selftest
@@ -89,6 +276,12 @@ if [ "${TMPDIR+set}" = set ]; then gate_tmpdir=$TMPDIR; else gate_tmpdir=; fi
 export TMPDIR="$long_tmp"
 step "test" scripts/test_step.sh
 if [ -n "$gate_tmpdir" ]; then export TMPDIR="$gate_tmpdir"; else unset TMPDIR; fi
+council_sandbox_ready
+if [ -n "$cs_skip" ]; then
+  skip_step "council sandbox planted breaches (real Podman)" "$cs_skip"
+else
+  step "council sandbox planted breaches (real Podman)" council_sandbox
+fi
 step "docs" env RUSTDOCFLAGS="-D warnings -D rustdoc::broken_intra_doc_links" cargo doc --workspace --no-deps --locked
 for c in --self-test doctor claude-code-contract chain-contract cluster-contract loom-contract; do
   step "contracts :: $c" cargo run -q --locked -p deep-diff-forge-cli -- "$c"
@@ -106,7 +299,15 @@ step "cargo-deny fuzz harness" cargo deny --manifest-path fuzz/Cargo.toml --lock
 step "cargo audit (strict advisory gate)" cargo audit --deny warnings
 step "cargo audit fuzz lockfile" cargo audit --deny warnings --file fuzz/Cargo.lock
 step "SPDX SBOM gate (regenerate + verify against committed baseline)" sbom_gate
-step "release-script self-test" scripts/test_release_local.sh
+why="DDF_GATE_FULL=1" status=0
+[ "${DDF_GATE_FULL:-}" = 1 ] || { why=$(release_self_test_why); status=$?; }
+why=${why//[$'\t\n']/ }
+if [ "$status" -eq 3 ]; then
+  skip_step "release-script self-test" "$why"
+else
+  echo "the release-script self-test runs: $why"
+  step "release-script self-test" scripts/test_release_local.sh
+fi
 # The comparison corpus lives outside the repository; where it is absent the step says so.
 step "comparison corpus manifest" bash -c 'c=${DDF_COMPARE_CORPUS:-$HOME/.local/state/habitat-claude/ddf-corpus/compare-v1}
 [ -d "$c" ] || { echo "skipped: no corpus here ($c)"; exit 0; }
@@ -140,5 +341,7 @@ if gate_receipt "$receipt" "$(git rev-parse HEAD 2>/dev/null || echo unknown)"; 
 else
   echo "receipt: not written ($receipt)"
 fi
+awk -F'\t' '{ n[$2]++; if ($2 == "SKIP") s = s (s == "" ? "" : ", ") $1 }
+  END { printf "steps passed: %d, skipped: %d%s, failed: %d\n", n["PASS"], n["SKIP"], s == "" ? "" : " (" s ")", n["FAIL"] }' "$gate_steps"
 echo "steps failed: $failed"
 [ "$failed" -eq 0 ]

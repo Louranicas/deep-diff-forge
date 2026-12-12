@@ -10,6 +10,13 @@ use libfuzzer_sys::fuzz_target;
 )]
 #[path = "../../crates/deep-diff-forge-cli/src/mcp.rs"]
 mod mcp;
+#[cfg(unix)]
+#[expect(
+    dead_code,
+    reason = "the stdio loop shares the real permit types but never starts a socket listener"
+)]
+#[path = "../../crates/deep-diff-forge-cli/src/mcp_budget.rs"]
+mod mcp_uds;
 #[path = "stdio_invariants.rs"]
 mod stdio_invariants;
 

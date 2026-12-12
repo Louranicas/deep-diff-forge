@@ -6,7 +6,8 @@
 //! Unlike `git diff | deep-diff-forge --stdin-patch`, these selections run Git
 //! themselves (fixed argv, no shell), take every path from Git's NUL-delimited
 //! raw records instead of display headers, and can include untracked files
-//! (`--include-untracked`, working tree only) without touching the index.
+//! (`--include-untracked`, working tree only) without staging anything (Git can refresh cached
+//! stat data in the index for a working-tree read).
 //!
 //! Exit codes: 2 = usage error or invalid selection, 3 = Git could not be run
 //! or failed, 4 = structured output was malformed, mismatched, over budget or
@@ -17,8 +18,8 @@ use crate::{InputGuards, emit, emit_review, flag_value, seal_of, validate_review
 use deep_diff_forge_core::exit;
 use deep_diff_forge_core::{display_safe, json_escape};
 use deep_diff_forge_patch::{
-    GitAcquireError, GitAcquireOptions, GitAcquisition, GitPath, GitSelection, PatchParseError,
-    acquire_git,
+    GitAcquireError, GitAcquireOptions, GitAcquisition, GitConfinement, GitPath, GitSelection,
+    PatchParseError, acquire_git,
 };
 
 /// Flags that choose a structured Git selection.
@@ -48,7 +49,8 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         | GitAcquireError::CommandFailed { .. }
         | GitAcquireError::TimedOut { .. }
         | GitAcquireError::NonUtf8Path { .. }
-        | GitAcquireError::FileUnreadable { .. } => exit::IO,
+        | GitAcquireError::FileUnreadable { .. }
+        | GitAcquireError::ConfinementUnavailable { .. } => exit::IO,
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: retrying
         // never helps, so it is not `io` (S3.27.f).
         GitAcquireError::Parse(PatchParseError::LossyHeader { .. }) => exit::INVALID_INPUT,
@@ -137,8 +139,10 @@ pub(crate) fn run(selector: &str, opts: &[String]) {
     } else {
         ".".to_owned()
     };
+    let confinement = GitConfinement::from_env().unwrap_or_else(|e| fail(&e));
     let options = GitAcquireOptions {
         include_untracked,
+        confinement,
         ..GitAcquireOptions::default()
     };
     let acquisition =

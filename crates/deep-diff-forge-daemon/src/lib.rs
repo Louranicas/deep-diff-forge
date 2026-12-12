@@ -33,12 +33,16 @@ mod deadline;
 pub mod exposition;
 mod handler;
 mod inspect;
+pub mod json_bound;
 pub mod log;
 pub mod metrics;
 pub mod pages;
 mod protocol;
+mod retained;
 mod security;
 mod serve;
+#[cfg(test)]
+mod test_wait;
 pub mod views;
 
 pub use admission::{
@@ -55,13 +59,13 @@ pub use protocol::{
     error_response, parse_request, success_response,
 };
 pub use security::{
-    SECURE_DIR_MODE, SECURE_SOCKET_MODE, SocketError, default_socket_path, ensure_runtime_dir,
-    peer_euid, require_peer_user, runtime_base, runtime_base_from, runtime_dir,
-    validate_private_dir,
+    SECURE_DIR_MODE, SECURE_SOCKET_MODE, SocketError, current_euid, default_mcp_socket_path,
+    default_socket_path, ensure_runtime_dir, peer_euid, require_peer_user, runtime_base,
+    runtime_base_from, runtime_dir, validate_private_dir,
 };
 pub use serve::{
-    BoundListener, MAX_REQUEST_BYTES, STOP_WAIT, SocketLocation, StopWaiter, bind_secure,
-    handle_connection, process_line, read_capped_line, refusal, request, run_server,
+    BoundListener, MAX_REQUEST_BYTES, STOP_WAIT, SocketLocation, StopWaiter, bind_explicit,
+    bind_secure, handle_connection, process_line, read_capped_line, refusal, request, run_server,
     run_server_with,
 };
 

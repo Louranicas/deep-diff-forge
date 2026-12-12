@@ -128,15 +128,80 @@ jobs:
           toolchain: 1.99.1
           targets: ${{ matrix.target }}
       - name: build release binary
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked -p deep-diff-forge-cli --target "${TARGET}"
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
+            RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+            CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS \
+            CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS \
+            CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER \
+            TARGET_CFLAGS HOST_CFLAGS TARGET_CXXFLAGS HOST_CXXFLAGS \
+            CFLAGS_x86_64_unknown_linux_gnu CFLAGS_aarch64_unknown_linux_gnu \
+            CXXFLAGS_x86_64_unknown_linux_gnu CXXFLAGS_aarch64_unknown_linux_gnu \
+            CC_x86_64_unknown_linux_gnu CC_aarch64_unknown_linux_gnu \
+            CC_SHELL_ESCAPED_FLAGS
+          home_dir="${HOME:-}"
+          cargo_home="${CARGO_HOME:-${home_dir:+${home_dir}/.cargo}}"
+          rustup_home="${RUSTUP_HOME:-${home_dir:+${home_dir}/.rustup}}"
+          workspace_dir="${WORKSPACE}"
+          # Build \x1f-delimited CARGO_ENCODED_RUSTFLAGS + CFLAGS/CXXFLAGS sorted shortest-to-longest
+          # by UTF-8 byte length so narrower prefixes ALWAYS win under last-match-wins rules, while
+          # rejecting '=', control chars, and all Unicode whitespace (defeating flag injection).
+          build_flags() {
+            python3 -I - "$1" "${home_dir}" "${rustup_home}" "${cargo_home}" "${workspace_dir}" <<'EOF'
+          import os, sys
+          mode, home_dir, rustup_home, cargo_home, workspace_dir = sys.argv[1:6]
+          raw_pairs = [
+              (home_dir, "/home"),
+              (rustup_home, "/rustup"),
+              (cargo_home, "/cargo"),
+              (workspace_dir, "/ddf-src"),
+          ]
+          seen = {}
+          for raw_from, to in raw_pairs:
+              if not raw_from:
+                  continue
+              candidates = [raw_from.rstrip("/") or "/"]
+              phys = (os.path.realpath(raw_from) or "").rstrip("/") or "/"
+              if phys != candidates[0]:
+                  candidates.append(phys)
+              for src in candidates:
+                  if not src or src == "/":
+                      continue
+                  if any(ch == "=" or ord(ch) < 0x20 or ch == "\x7f" or ch.isspace() for ch in src):
+                      sys.stderr.write(f"::error::remap path contains forbidden character: {src!r}\n")
+                      sys.exit(1)
+                  seen[src] = to
+          ordered = sorted(seen.items(), key=lambda kv: (len(kv[0].encode("utf-8")), kv[0], kv[1]))
+          if mode == "rust":
+              sys.stdout.write("\x1f".join(f"--remap-path-prefix={src}={to}" for src, to in ordered))
+          elif mode == "c":
+              sys.stdout.write(" ".join(f"-ffile-prefix-map={src}={to}" for src, to in ordered))
+          else:
+              sys.exit(1)
+          EOF
+          }
+          encoded_rustflags="$(build_flags rust)"
+          cflags="$(build_flags c)"
+          env -u CFLAGS_x86_64-unknown-linux-gnu -u CFLAGS_aarch64-unknown-linux-gnu \
+            -u CXXFLAGS_x86_64-unknown-linux-gnu -u CXXFLAGS_aarch64-unknown-linux-gnu \
+            CARGO_ENCODED_RUSTFLAGS="${encoded_rustflags}" CFLAGS="${cflags}" CXXFLAGS="${cflags}" \
+            cargo build --release --locked -p deep-diff-forge-cli --target "${TARGET}"
       # The shipped binary must run and review a patch before anything is published from it.
       - name: smoke the release binary
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           RUN_UNDER: ${{ matrix.run_under }}
+          WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
           bin="target/${TARGET}/release/deep-diff-forge"
@@ -161,6 +226,35 @@ jobs:
           case "${TARGET}" in
             *-linux-gnu) scripts/check_glibc_floor.sh "${bin}" ;;
           esac
+          # Verify no builder-specific paths leaked into the release binary.
+          strip_slash() {
+            local p="$1"
+            while [ "${p}" != "/" ] && [ "${p%/}" != "${p}" ]; do p="${p%/}"; done
+            printf '%s\n' "${p}"
+          }
+          home_dir="$(strip_slash "${HOME:-}")"
+          cargo_home="$(strip_slash "${CARGO_HOME:-${home_dir:+${home_dir}/.cargo}}")"
+          rustup_home="$(strip_slash "${RUSTUP_HOME:-${home_dir:+${home_dir}/.rustup}}")"
+          workspace_dir="$(strip_slash "${WORKSPACE}")"
+          for leak_path in "${home_dir}" "${cargo_home}" "${rustup_home}" "${workspace_dir}"; do
+            case "${leak_path}" in
+              "" | "/" | "/home" | "/cargo" | "/rustup" | "/ddf-src") continue ;;
+            esac
+            if LC_ALL=C grep -aFq -- "${leak_path}" "${bin}"; then
+              echo "::error::builder path leaked into release binary: ${leak_path}"
+              exit 1
+            fi
+            leak_phys="$(strip_slash "$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${leak_path}")")"
+            case "${leak_phys}" in
+              "" | "/" | "/home" | "/cargo" | "/rustup" | "/ddf-src" | "${leak_path}") ;;
+              *)
+                if LC_ALL=C grep -aFq -- "${leak_phys}" "${bin}"; then
+                  echo "::error::builder path leaked into release binary: ${leak_phys}"
+                  exit 1
+                fi
+                ;;
+            esac
+          done
       - name: generate SPDX SBOM (single canonical release artifact)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: python3 scripts/security/generate_spdx_sbom.py

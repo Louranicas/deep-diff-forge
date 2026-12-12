@@ -258,11 +258,18 @@ pub enum GitAcquireError {
         detail: String,
     },
     /// A side of a direct file comparison is not something DDF compares: a symbolic link, a
-    /// directory, a special file, or more bytes than the budget.
+    /// directory, a special file, or more bytes than the budget; or an untracked entry of a
+    /// working-tree acquisition that DDF does not review as it stands (a symbolic link to a
+    /// directory).
     FileRefused {
-        /// `old`, `new`, or `old and new` for the shared byte budget.
+        /// `old`, `new`, or `old and new` for the shared byte budget; `untracked` for an entry.
         side: &'static str,
         /// What was refused and why.
+        detail: String,
+    },
+    /// Required kernel confinement (`bwrap`) is missing, invalid, or unavailable on this host.
+    ConfinementUnavailable {
+        /// Human-readable reason.
         detail: String,
     },
 }
@@ -320,6 +327,9 @@ impl std::fmt::Display for GitAcquireError {
                 write!(f, "cannot read the {side} file: {detail}")
             }
             Self::FileRefused { side, detail } => write!(f, "{side} file refused: {detail}"),
+            Self::ConfinementUnavailable { detail } => {
+                write!(f, "Git confinement is unavailable: {detail}")
+            }
         }
     }
 }
@@ -973,6 +983,12 @@ mod tests {
                     files: 2,
                 },
                 "Git emitted 3 patch block(s) but the parser produced 2 file(s)",
+            ),
+            (
+                GitAcquireError::ConfinementUnavailable {
+                    detail: "bwrap missing".into(),
+                },
+                "Git confinement is unavailable: bwrap missing",
             ),
         ];
         for (error, message) in cases {
