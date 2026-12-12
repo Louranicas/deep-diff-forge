@@ -594,10 +594,13 @@ fn find_for_project(dir: &Path, deadline: Deadline, common: Option<&Path>) -> Fo
     options
         .env
         .push((OsString::from("LC_ALL"), OsString::from("C")));
+    // The parent outside a read-only bind can also appear as a filesystem boundary.
+    // Neither form of "no repository" can rule out the already known Git directory.
+    let inside_common = common.is_some_and(|root| dir.starts_with(root));
     match repository_dirs(dir, &options) {
         Ok(dirs) => placed(dir, dirs),
         Err(ref error @ GitAcquireError::CommandFailed { ref stderr, .. })
-            if stderr.contains(NO_REPOSITORY) && stderr.contains(BOUNDARY) =>
+            if !inside_common && stderr.contains(NO_REPOSITORY) && stderr.contains(BOUNDARY) =>
         {
             Found::AtBoundary {
                 mount: mount_point(stderr),
@@ -608,8 +611,7 @@ fn find_for_project(dir: &Path, deadline: Deadline, common: Option<&Path>) -> Fo
             }
         }
         Err(GitAcquireError::CommandFailed { stderr, .. })
-            if stderr.contains(NO_REPOSITORY)
-                && !common.is_some_and(|root| dir.starts_with(root)) =>
+            if !inside_common && stderr.contains(NO_REPOSITORY) =>
         {
             Found::NotARepository
         }
