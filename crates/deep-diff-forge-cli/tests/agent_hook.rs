@@ -11668,7 +11668,10 @@ fn trees_not_looked_at_for_lack_of_time_are_counted_with_what_stands_in_them() {
     if asked.contains("t5") {
         expected.insert("t5");
     }
-    assert_eq!(asked, expected, "unexpected trees reached: {asked:?} {said}");
+    assert_eq!(
+        asked, expected,
+        "unexpected trees reached: {asked:?} {said}"
+    );
     let mut named = 0;
     for tree in &trees {
         if said.contains(&format!(
