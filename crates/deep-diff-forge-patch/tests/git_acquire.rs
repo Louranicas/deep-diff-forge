@@ -1152,16 +1152,20 @@ fn protected_config_keeps_its_filters_and_runs_nothing_else() {
     std::fs::remove_file(ran("filter")).expect("the user's own filter runs");
     let hostile =
         acquire_git(r, &GitSelection::WorkingTree, &with(&global, Some(&system))).unwrap();
-    let mut programs = std::fs::read_dir(&cfg)
+    assert_only_filter_ran(&cfg);
+    assert_eq!(hostile.diff(), baseline.diff());
+    let kept = String::from_utf8_lossy(hostile.diff().change_patch(find(&hostile, "kept.txt")));
+    assert!(kept.contains("-lower\n+LOWER CHANGED\n"), "{kept}");
+}
+
+fn assert_only_filter_ran(cfg: &Path) {
+    let mut programs = std::fs::read_dir(cfg)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with("ran-"))
         .collect::<Vec<_>>();
     programs.sort();
     assert_eq!(programs, ["ran-filter"], "only the user's filter runs");
-    assert_eq!(hostile.diff(), baseline.diff());
-    let kept = String::from_utf8_lossy(hostile.diff().change_patch(find(&hostile, "kept.txt")));
-    assert!(kept.contains("-lower\n+LOWER CHANGED\n"), "{kept}");
 }
 
 /// Negative control: resolving `HEAD` unconditionally would fail on a fresh
