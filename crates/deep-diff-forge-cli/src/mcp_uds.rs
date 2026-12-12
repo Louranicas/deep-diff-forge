@@ -482,8 +482,29 @@ pub(crate) fn serve_bound_listener<F>(
 where
     F: Fn(UnixStream, u32) + Send + Sync + 'static,
 {
-    let expected_uid = current_euid();
     let active = Arc::new(AtomicUsize::new(0));
+    serve_counted(
+        bound,
+        max_active_peers,
+        stop,
+        max_connections,
+        on_peer,
+        &active,
+    )
+}
+
+fn serve_counted<F>(
+    bound: &BoundListener,
+    max_active_peers: usize,
+    stop: &AtomicBool,
+    max_connections: Option<usize>,
+    on_peer: Arc<F>,
+    active: &Arc<AtomicUsize>,
+) -> std::io::Result<()>
+where
+    F: Fn(UnixStream, u32) + Send + Sync + 'static,
+{
+    let expected_uid = current_euid();
     let mut accepted = 0usize;
     let mut handles = Vec::new();
     for incoming in bound.listener().incoming() {
@@ -513,7 +534,7 @@ where
             continue;
         }
         accepted += 1;
-        if let Some(slot) = try_acquire_peer_slot(&active, max_active_peers) {
+        if let Some(slot) = try_acquire_peer_slot(active, max_active_peers) {
             let callback = Arc::clone(&on_peer);
             let handle = std::thread::spawn(move || {
                 let _guard = slot;
@@ -807,8 +828,10 @@ mod tests {
         let release_rx = std::sync::Mutex::new(release_rx);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
+        let active = Arc::new(AtomicUsize::new(0));
+        let server_active = Arc::clone(&active);
         let _server = std::thread::spawn(move || {
-            let res = serve_bound_listener(
+            let res = serve_counted(
                 &bound,
                 1,
                 &stop_bg,
@@ -818,12 +841,13 @@ mod tests {
                     release_rx
                         .lock()
                         .expect("lock rx")
-                        .recv_timeout(Duration::from_millis(500))
-                        .ok();
+                        .recv_timeout(Duration::from_secs(15))
+                        .expect("peer release");
                     if writeln!(stream, "{{\"admitted\":{peer_uid}}}").is_ok() {
                         drop(stream.flush());
                     }
                 }),
+                &server_active,
             );
             drop(done_tx.send(res));
         });
@@ -831,11 +855,11 @@ mod tests {
         // Peer 1 connects and holds the single active slot (max_active_peers = 1).
         let client1 = UnixStream::connect(&sock_path).expect("connect client 1");
         client1
-            .set_read_timeout(Some(Duration::from_millis(500)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("client1 read timeout");
         assert_eq!(
             entered_rx
-                .recv_timeout(Duration::from_millis(500))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("client 1 admitted"),
             current_euid()
         );
@@ -843,7 +867,7 @@ mod tests {
         // Peer 2 connects while Peer 1 still holds the slot -> must receive JSON-RPC error code 8.
         let client2 = UnixStream::connect(&sock_path).expect("connect saturated client 2");
         client2
-            .set_read_timeout(Some(Duration::from_millis(500)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("client2 read timeout");
         let mut reader2 = BufReader::new(client2);
         let mut sat_line = String::new();
@@ -853,21 +877,25 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&sat_line).expect("parse saturation json");
         assert_eq!(v["error"]["code"].as_i64(), Some(PEER_SATURATED_CODE));
 
-        // Release Peer 1 and read its response so its PeerSlotGuard drops.
+        // The reply is written before the callback returns and releases the slot.
         release_tx.send(()).expect("release client 1");
         let mut reader1 = BufReader::new(client1);
         let mut line1 = String::new();
         reader1.read_line(&mut line1).expect("read client 1 reply");
         assert!(line1.contains("\"admitted\""));
 
+        assert!(wait_until(Duration::from_secs(5), || {
+            active.load(Ordering::Acquire) == 0
+        }));
+
         // Peer 3 connects after Peer 1 finished -> must be admitted into the freed slot.
         let client3 = UnixStream::connect(&sock_path).expect("connect client 3");
         client3
-            .set_read_timeout(Some(Duration::from_millis(500)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("client3 read timeout");
         assert_eq!(
             entered_rx
-                .recv_timeout(Duration::from_millis(500))
+                .recv_timeout(Duration::from_secs(5))
                 .expect("client 3 admitted"),
             current_euid()
         );

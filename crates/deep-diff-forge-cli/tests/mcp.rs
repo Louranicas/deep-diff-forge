@@ -532,18 +532,69 @@ fn mcp_vault_and_unix_socket_cli_guards_fail_closed() {
 #[cfg(unix)]
 #[test]
 fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
-    use deep_diff_forge_core::mcp_security::{
-        MCP_CAPABILITY_LOCKED, MCP_VAULT_CEILING, OPAQUE_MCP_REFUSAL_MSG, VaultCapabilityToken,
-        gyroid_gate_policy_digest,
-    };
-    use deep_diff_forge_core::sha256;
+    use deep_diff_forge_core::mcp_security::MCP_CAPABILITY_LOCKED;
     use std::io::{BufRead as _, BufReader};
-    use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixStream;
 
     let scratch = deep_diff_forge_testkit::Scratch::new("u-live");
     let sock = scratch.join("m.sock");
     let key = [0x5a_u8; 32];
+    let (mut child, stream) = start_live_server(&scratch, &sock, &key);
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let euid = deep_diff_forge_daemon::current_euid();
+
+    let mut send_crlf = |req: &Value| -> Value {
+        let frame = format!("{req}\r\n");
+        writer.write_all(frame.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+
+    check_live_tools(&mut send_crlf, &key, euid);
+    drop(reader);
+    drop(writer);
+
+    // M-01: A fresh reconnect on a second UnixStream MUST remain locked (-32043) and reject
+    // replayed tokens because replay/breaker state is listener-scoped per peer UID.
+    let reconn = UnixStream::connect(&sock).unwrap();
+    reconn
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut reconn_w = reconn.try_clone().unwrap();
+    let mut reconn_r = BufReader::new(reconn);
+    let reconn_req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "ping",
+        "params": {"_meta": meta()}
+    });
+    reconn_w
+        .write_all(format!("{reconn_req}\r\n").as_bytes())
+        .unwrap();
+    reconn_w.flush().unwrap();
+    let mut reconn_line = String::new();
+    reconn_r.read_line(&mut reconn_line).unwrap();
+    let reconn_resp: Value = serde_json::from_str(&reconn_line).unwrap();
+    assert_eq!(reconn_resp["error"]["code"], MCP_CAPABILITY_LOCKED);
+    drop(reconn_r);
+    drop(reconn_w);
+
+    drop(child.kill());
+    child.wait().unwrap();
+}
+
+#[cfg(unix)]
+fn start_live_server(
+    scratch: &deep_diff_forge_testkit::Scratch,
+    sock: &std::path::Path,
+    key: &[u8; 32],
+) -> (std::process::Child, std::os::unix::net::UnixStream) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+
     let key_file = scratch.write("vault.key", key);
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -561,7 +612,7 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
         .arg("mcp")
         .arg("--unix-socket")
-        .arg(&sock)
+        .arg(sock)
         .arg("--vault-key-file")
         .arg(&key_file)
         .arg("--allow-repo")
@@ -575,7 +626,7 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
     // Wait up to 5s for the 0600 Unix socket to appear and accept a connection.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let stream = loop {
-        if let Ok(s) = UnixStream::connect(&sock) {
+        if let Ok(s) = UnixStream::connect(sock) {
             break s;
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -596,7 +647,7 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
         std::thread::sleep(std::time::Duration::from_millis(15));
     };
 
-    let sock_mode = std::fs::symlink_metadata(&sock)
+    let sock_mode = std::fs::symlink_metadata(sock)
         .unwrap()
         .permissions()
         .mode()
@@ -606,21 +657,18 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
-    let mut writer = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
-    let euid = deep_diff_forge_daemon::current_euid();
+    (child, stream)
+}
 
-    let mut send_crlf = |req: &Value| -> Value {
-        let frame = format!("{req}\r\n");
-        writer.write_all(frame.as_bytes()).unwrap();
-        writer.flush().unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+#[cfg(unix)]
+fn check_live_tools(send_crlf: &mut impl FnMut(&Value) -> Value, key: &[u8; 32], euid: u32) {
+    use deep_diff_forge_core::mcp_security::{
+        MCP_VAULT_CEILING, VaultCapabilityToken, gyroid_gate_policy_digest,
     };
+    use deep_diff_forge_core::sha256;
 
     let mint_meta_digest = |uid: u32, nonce: u64, scope: &str, digest: &[u8; 32]| -> Value {
-        let tok = VaultCapabilityToken::mint(&key, uid, nonce, scope, digest).unwrap();
+        let tok = VaultCapabilityToken::mint(key, uid, nonce, scope, digest).unwrap();
         let mut m = meta();
         m["io.deep-diff-forge/vaultAttestation"] = json!({"nonce": nonce, "mac": tok.mac_hex()});
         m
@@ -704,6 +752,17 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
     assert_eq!(p["allowed_repo_count"], 1);
     assert_eq!(p["nogood_cache"]["entries"], 1);
 
+    check_locked_session(send_crlf, mint_meta, euid);
+}
+
+#[cfg(unix)]
+fn check_locked_session(
+    send_crlf: &mut impl FnMut(&Value) -> Value,
+    mint_meta: impl Fn(u32, u64, &str, &[u8]) -> Value,
+    euid: u32,
+) {
+    use deep_diff_forge_core::mcp_security::{MCP_CAPABILITY_LOCKED, OPAQUE_MCP_REFUSAL_MSG};
+
     // 5. Three invalid probes (replay nonce 4, wrong SO_PEERCRED UID, unattested vault tool) lock session (-32043).
     let strike1 = send_crlf(&json!({
         "jsonrpc": "2.0",
@@ -746,36 +805,4 @@ fn live_af_unix_five_shield_vault_gyroid_nogood_and_lockout_roundtrip() {
         "params": {"_meta": meta()}
     }));
     assert_eq!(locked_ping["error"]["code"], MCP_CAPABILITY_LOCKED);
-
-    drop(reader);
-    drop(writer);
-
-    // M-01: A fresh reconnect on a second UnixStream MUST remain locked (-32043) and reject
-    // replayed tokens because replay/breaker state is listener-scoped per peer UID.
-    let reconn = UnixStream::connect(&sock).unwrap();
-    reconn
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    let mut reconn_w = reconn.try_clone().unwrap();
-    let mut reconn_r = BufReader::new(reconn);
-    let reconn_req = json!({
-        "jsonrpc": "2.0",
-        "id": 10,
-        "method": "ping",
-        "params": {"_meta": meta()}
-    });
-    reconn_w
-        .write_all(format!("{reconn_req}\r\n").as_bytes())
-        .unwrap();
-    reconn_w.flush().unwrap();
-    let mut reconn_line = String::new();
-    reconn_r.read_line(&mut reconn_line).unwrap();
-    let reconn_resp: Value = serde_json::from_str(&reconn_line).unwrap();
-    assert_eq!(reconn_resp["error"]["code"], MCP_CAPABILITY_LOCKED);
-    drop(reconn_r);
-    drop(reconn_w);
-
-    if child.kill().is_ok() {
-        drop(child.wait());
-    }
 }

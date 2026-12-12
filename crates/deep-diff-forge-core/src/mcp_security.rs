@@ -859,7 +859,10 @@ mod tests {
                 digest_mismatch: true,
             }
         );
+    }
 
+    #[test]
+    fn digest_binding_rejects_mismatched_and_zero_digests() {
         // Mismatched expected digest at mint (even a single-bit flip) is denied.
         let subject_digest = sha256(b"gyroid-work-a");
         let mut flipped = subject_digest;

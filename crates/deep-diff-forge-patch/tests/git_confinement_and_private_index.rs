@@ -696,18 +696,7 @@ mod live_bwrap_tests {
         }
     }
 
-    /// Blinded audit B2 + B3 regression (live bwrap): `look_at_submodules_collecting` runs on a
-    /// private index without mutating `<git_dir>/sharedindex.*`, and passing its verified
-    /// external submodule Git directories into `extra_ro_binds` captures submodule commit changes
-    /// cleanly inside `bwrap` (never silently emitting an empty diff).
-    #[test]
-    fn h04_live_bwrap_submodule_outside_top_captured_and_sharedindex_untouched() {
-        if !live_bwrap_available() {
-            eprintln!("skipped: live /usr/bin/bwrap namespace unavailable in this environment");
-            return;
-        }
-        let scratch = Scratch::new("h04-submod-bwrap");
-        let root = std::fs::canonicalize(scratch.path()).unwrap();
+    fn external_submodule(root: &Path) -> (PathBuf, PathBuf) {
         let sub_origin = root.join("sub-origin");
         let sub_ext_git = root.join("sub-ext-git");
         let super_repo = root.join("super");
@@ -743,7 +732,7 @@ mod live_bwrap_tests {
         )
         .unwrap();
         git_out(
-            &root,
+            root,
             &[
                 "config",
                 "--file",
@@ -756,6 +745,22 @@ mod live_bwrap_tests {
         std::fs::write(super_repo.join("sub/s.txt"), b"v2\n").unwrap();
         git_out(&super_repo.join("sub"), &["add", "-A"]);
         git_out(&super_repo.join("sub"), &["commit", "-q", "-m", "sub2"]);
+        (super_repo, sub_ext_git)
+    }
+
+    /// Blinded audit B2 + B3 regression (live bwrap): `look_at_submodules_collecting` runs on a
+    /// private index without mutating `<git_dir>/sharedindex.*`, and passing its verified
+    /// external submodule Git directories into `extra_ro_binds` captures submodule commit changes
+    /// cleanly inside `bwrap` (never silently emitting an empty diff).
+    #[test]
+    fn h04_live_bwrap_submodule_outside_top_captured_and_sharedindex_untouched() {
+        if !live_bwrap_available() {
+            eprintln!("skipped: live /usr/bin/bwrap namespace unavailable in this environment");
+            return;
+        }
+        let scratch = Scratch::new("h04-submod-bwrap");
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let (super_repo, sub_ext_git) = external_submodule(&root);
 
         // Enable split-index on `super_repo` and backdate `sharedindex.*` mtime to epoch 978307200.
         git_out(&super_repo, &["config", "core.splitIndex", "true"]);

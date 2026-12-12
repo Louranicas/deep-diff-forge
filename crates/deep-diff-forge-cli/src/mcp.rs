@@ -1223,9 +1223,18 @@ impl Server {
                 )));
             }
         }
+        Ok(self.dispatch_tool(&name, arguments, vault_key.as_deref()))
+    }
+
+    fn dispatch_tool(
+        &mut self,
+        name: &str,
+        arguments: Map<String, Value>,
+        vault_key: Option<&VaultKey>,
+    ) -> Value {
         let cap_ceiling = session_capability_ceiling(&self.allowed_repos, vault_key.is_some());
         let effect_ceiling = session_effect_ceiling(&self.allowed_repos);
-        let (required_caps, required_rung) = tool_requirements(&name);
+        let (required_caps, required_rung) = tool_requirements(name);
         let tool_digest = sha256(name.as_bytes());
         let witness = match GyroidToolWitness::mint(
             VerifiedEvidence::seal(required_caps, name.as_bytes(), true),
@@ -1239,17 +1248,17 @@ impl Server {
             Err(GyroidDenial::CapabilityDenied { excess_caps, .. })
                 if excess_caps & CAP_GIT_READ != 0 =>
             {
-                return Ok(tool_error(
+                return tool_error(
                     "this server reads no repositories; start it with --allow-repo <path>",
-                ));
+                );
             }
-            Err(_) => return Ok(tool_error(OPAQUE_MCP_REFUSAL_MSG)),
+            Err(_) => return tool_error(OPAQUE_MCP_REFUSAL_MSG),
         };
         let Ok(effective_ceiling) = witness.consume_for(&tool_digest) else {
-            return Ok(tool_error(OPAQUE_MCP_REFUSAL_MSG));
+            return tool_error(OPAQUE_MCP_REFUSAL_MSG);
         };
         EffectEvidence::with_ceiling(effect_ceiling)
-            .discharge(required_rung, || match name.as_str() {
+            .discharge(required_rung, || match name {
                 "review_patch" => review_tool(arguments),
                 "rank_patch" => rank_tool_with(arguments, REVIEW_FULL_CAP),
                 "review_outline" => contained(|| outline_tool(&arguments)),
@@ -1263,7 +1272,7 @@ impl Server {
                     .map_or_else(|error| error, structured),
                 "explain_exit_code" => explain(&arguments),
                 "gyroid_gate_patch" => {
-                    let Some(key) = vault_key.as_deref() else {
+                    let Some(key) = vault_key else {
                         return tool_error(OPAQUE_MCP_REFUSAL_MSG);
                     };
                     contained(|| {
@@ -1271,7 +1280,7 @@ impl Server {
                     })
                 }
                 "security_posture_report" => {
-                    let Some(key) = vault_key.as_deref() else {
+                    let Some(key) = vault_key else {
                         return tool_error(OPAQUE_MCP_REFUSAL_MSG);
                     };
                     self.security_posture_tool(key, effective_ceiling, effect_ceiling)
@@ -1281,7 +1290,7 @@ impl Server {
                     "refusals": refusals_json(),
                 })),
             })
-            .map_or_else(|_| Ok(tool_error(OPAQUE_MCP_REFUSAL_MSG)), Ok)
+            .unwrap_or_else(|_| tool_error(OPAQUE_MCP_REFUSAL_MSG))
     }
 
     fn gyroid_gate_tool(
@@ -1328,38 +1337,7 @@ impl Server {
             Err(()) => return Err(tool_error(OPAQUE_MCP_REFUSAL_MSG)),
         }
 
-        let review = deep_diff_forge_patch::SealedReview::new(
-            patch.as_bytes(),
-            guards,
-            env!("CARGO_PKG_VERSION"),
-        )
-        .map_err(|error| match error {
-            deep_diff_forge_patch::ReviewError::Parse(e) => {
-                tool_error(&e.without_input().to_string())
-            }
-            refused @ deep_diff_forge_patch::ReviewError::Refused(_) => {
-                tool_error(&refused.to_string())
-            }
-        })?;
-
-        let (files_checked, blocking_files, risk_band) =
-            EffectEvidence::with_ceiling(effect_ceiling)
-                .discharge(EffectRung::Alloc, || {
-                    let ranked = deep_diff_forge_graph::rank(review.files());
-                    let blocking = ranked
-                        .iter()
-                        .filter(|rf| file_matches_class_mask(rf, class_mask))
-                        .count();
-                    let max_score = ranked.iter().map(|rf| rf.score).max().unwrap_or(0);
-                    (ranked.len(), blocking, quantize_risk_band(max_score))
-                })
-                .map_err(|_| tool_error(OPAQUE_MCP_REFUSAL_MSG))?;
-
-        let meta = NogoodGateMeta {
-            files_checked,
-            blocking_files,
-            risk_band,
-        };
+        let (review, meta) = Self::rank_gate_patch(patch, guards, class_mask, effect_ceiling)?;
         let policy_digest =
             gyroid_gate_policy_digest(&patch_digest, guards.files, guards.hunks, class_mask)
                 .ok_or_else(|| tool_error(OPAQUE_MCP_REFUSAL_MSG))?;
@@ -1367,7 +1345,7 @@ impl Server {
             VerifiedEvidence::from_digest(
                 CAP_PURE_READ | CAP_PATCH_ANALYZE | CAP_VAULT_ATTESTED,
                 policy_digest,
-                blocking_files == 0,
+                meta.blocking_files == 0,
             ),
             policy_digest,
             cap_ceiling | TOP_GATE_SELF,
@@ -1411,6 +1389,47 @@ impl Server {
             meta,
             class_mask,
         ))
+    }
+
+    fn rank_gate_patch(
+        patch: &str,
+        guards: deep_diff_forge_patch::InputGuards,
+        class_mask: u8,
+        effect_ceiling: EffectRung,
+    ) -> Result<(deep_diff_forge_patch::SealedReview, NogoodGateMeta), Value> {
+        let review = deep_diff_forge_patch::SealedReview::new(
+            patch.as_bytes(),
+            guards,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|error| match error {
+            deep_diff_forge_patch::ReviewError::Parse(e) => {
+                tool_error(&e.without_input().to_string())
+            }
+            refused @ deep_diff_forge_patch::ReviewError::Refused(_) => {
+                tool_error(&refused.to_string())
+            }
+        })?;
+
+        let (files_checked, blocking_files, risk_band) =
+            EffectEvidence::with_ceiling(effect_ceiling)
+                .discharge(EffectRung::Alloc, || {
+                    let ranked = deep_diff_forge_graph::rank(review.files());
+                    let blocking = ranked
+                        .iter()
+                        .filter(|rf| file_matches_class_mask(rf, class_mask))
+                        .count();
+                    let max_score = ranked.iter().map(|rf| rf.score).max().unwrap_or(0);
+                    (ranked.len(), blocking, quantize_risk_band(max_score))
+                })
+                .map_err(|_| tool_error(OPAQUE_MCP_REFUSAL_MSG))?;
+
+        let meta = NogoodGateMeta {
+            files_checked,
+            blocking_files,
+            risk_band,
+        };
+        Ok((review, meta))
     }
 
     fn security_posture_tool(
@@ -4429,46 +4448,46 @@ mod tests {
         json!({"nonce": nonce, "mac": tok.mac_hex()})
     }
 
-    #[test]
-    fn vault_tools_conform_to_output_schema_and_progressive_cloaking() {
-        fn conforms(value: &Value, schema: &Value, at: &str) {
-            if schema["type"] == "object" {
-                assert!(value.is_object(), "{at}: {value}");
-            }
-            for key in schema["required"].as_array().into_iter().flatten() {
-                let key = key.as_str().unwrap();
-                assert!(value.get(key).is_some(), "{at}: missing {key} in {value}");
-            }
-            if let Some(allowed) = schema["enum"].as_array() {
-                assert!(allowed.contains(value), "{at}: {value} not in {allowed:?}");
-            }
-            if !schema["const"].is_null() {
-                assert_eq!(value, &schema["const"], "{at}");
-            }
-            if let Some(pattern) = schema["pattern"].as_str() {
-                assert_eq!(pattern, "^[0-9a-f]{64}$");
-                let hex = value.as_str().unwrap();
-                assert!(
-                    hex.len() == 64
-                        && hex
-                            .bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                );
-            }
-            if let Some(properties) = schema["properties"].as_object() {
-                for (key, sub) in properties {
-                    if let Some(member) = value.get(key) {
-                        conforms(member, sub, &format!("{at}.{key}"));
-                    }
-                }
-            }
-            if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
-                for item in values {
-                    conforms(item, items, &format!("{at}[]"));
+    fn conforms(value: &Value, schema: &Value, at: &str) {
+        if schema["type"] == "object" {
+            assert!(value.is_object(), "{at}: {value}");
+        }
+        for key in schema["required"].as_array().into_iter().flatten() {
+            let key = key.as_str().unwrap();
+            assert!(value.get(key).is_some(), "{at}: missing {key} in {value}");
+        }
+        if let Some(allowed) = schema["enum"].as_array() {
+            assert!(allowed.contains(value), "{at}: {value} not in {allowed:?}");
+        }
+        if !schema["const"].is_null() {
+            assert_eq!(value, &schema["const"], "{at}");
+        }
+        if let Some(pattern) = schema["pattern"].as_str() {
+            assert_eq!(pattern, "^[0-9a-f]{64}$");
+            let hex = value.as_str().unwrap();
+            assert!(
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+        }
+        if let Some(properties) = schema["properties"].as_object() {
+            for (key, sub) in properties {
+                if let Some(member) = value.get(key) {
+                    conforms(member, sub, &format!("{at}.{key}"));
                 }
             }
         }
+        if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
+            for item in values {
+                conforms(item, items, &format!("{at}[]"));
+            }
+        }
+    }
 
+    #[test]
+    fn vault_tools_conform_to_output_schema_and_progressive_cloaking() {
         assert!(VaultKey::from_slice(&[0_u8; 32]).is_none());
         let key = test_vault_key_bytes();
         let uid = 1000_u32;
@@ -4627,6 +4646,13 @@ mod tests {
             "allow"
         );
 
+        check_gate_posture(&mut server, &allowed_root);
+    }
+
+    fn check_gate_posture(server: &mut Server, allowed_root: &std::path::Path) {
+        let key = test_vault_key_bytes();
+        let uid = 4242_u32;
+        let default_mask = CLASS_SECURITY | CLASS_INTEGRITY;
         // Broken patch returns parse error deterministically without polluting nogoods.
         let broken = "--- a/x.rs\n+++ b/x.rs\n+unheaded\n";
         let att4 = mint_gate_att(&key, uid, 13, broken, false, false, default_mask);
@@ -4840,6 +4866,13 @@ mod tests {
         assert_eq!(empty_call["error"]["code"], MCP_CAPABILITY_LOCKED);
         assert_eq!(server2.breaker_strikes(), 1);
 
+        check_guard_cache_keys(&mut server2);
+    }
+
+    fn check_guard_cache_keys(server2: &mut Server) {
+        let key = test_vault_key_bytes();
+        let uid = 2000_u32;
+        let default_mask = CLASS_SECURITY | CLASS_INTEGRITY;
         // 3. Nogood cache key binds require_files and require_hunks (v2 preimage).
         let risky = "diff --git a/src/u.rs b/src/u.rs\n--- a/src/u.rs\n+++ b/src/u.rs\n@@ -1 +1 @@\n-fn f() {}\n+fn f() { unsafe { core::ptr::null::<u8>().read() }; }\n";
         let tok_a = mint_gate_att(&key, uid, 2, risky, false, false, default_mask);
@@ -5009,7 +5042,7 @@ mod tests {
 
         // 3. serve_server_budgeted emits JSON-RPC code 8 when in-flight work permits are saturated.
         let work_budget = crate::mcp_uds::ListenerByteBudget::new(4096, 1);
-        let _held_work = work_budget.try_acquire_work().unwrap();
+        let held_work = work_budget.try_acquire_work().unwrap();
         let ping_input = format!("{}\n", modern("ping", &json!({})));
         let mut work_out = Vec::new();
         serve_server_budgeted(
@@ -5035,6 +5068,27 @@ mod tests {
         assert_eq!(work_budget.rejected_work_count(), 1);
         assert_eq!(work_budget.in_flight_bytes(), 0);
 
+        // 5. serve_server_budgeted skips blank/whitespace-only lines without emitting errors.
+        drop(held_work);
+        let blank_then_ping = format!("\n   \n{}\n", modern("ping", &json!({})));
+        let mut blank_out = Vec::new();
+        serve_server_budgeted(
+            &mut blank_then_ping.as_bytes(),
+            &mut blank_out,
+            LINE_CAP,
+            &mut server,
+            Some(&work_budget),
+        )
+        .unwrap();
+        let blank_lines: Vec<&str> = std::str::from_utf8(&blank_out).unwrap().lines().collect();
+        assert_eq!(blank_lines.len(), 1, "blank lines must produce no replies");
+        let ping_ok: Value = serde_json::from_str(blank_lines[0]).unwrap();
+        assert!(ping_ok.get("error").is_none(), "{ping_ok}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn budgeted_lines_handle_split_crlf_and_embedded_cr() {
         // 4. Split CRLF at exact cap & exact budget (B1 regression), 1-byte chunks, embedded CR,
         // double CR, bare trailing CR at EOF, empty line, and over-cap boundaries.
         let exact_budget = crate::mcp_uds::ListenerByteBudget::new(3, 1);
@@ -5087,7 +5141,11 @@ mod tests {
             read_line_budgeted(&mut embedded_cr_reader, 5, None).unwrap(),
             Some(Ok(b"abc\rd".to_vec()))
         );
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn budgeted_lines_count_bare_cr_at_eof() {
         // Bare trailing CR at EOF: over-cap, budget-exhausted, exact-ok, and lone "\r".
         let eof_over_budget = crate::mcp_uds::ListenerByteBudget::new(4, 1);
         let mut eof_over_permit = eof_over_budget.new_permit();
@@ -5138,23 +5196,6 @@ mod tests {
             read_line_budgeted(&mut cap_reader, 4, None).unwrap(),
             Some(Err(LineReadError::OverLineCap))
         );
-
-        // 5. serve_server_budgeted skips blank/whitespace-only lines without emitting errors.
-        drop(_held_work);
-        let blank_then_ping = format!("\n   \n{}\n", modern("ping", &json!({})));
-        let mut blank_out = Vec::new();
-        serve_server_budgeted(
-            &mut blank_then_ping.as_bytes(),
-            &mut blank_out,
-            LINE_CAP,
-            &mut server,
-            Some(&work_budget),
-        )
-        .unwrap();
-        let blank_lines: Vec<&str> = std::str::from_utf8(&blank_out).unwrap().lines().collect();
-        assert_eq!(blank_lines.len(), 1, "blank lines must produce no replies");
-        let ping_ok: Value = serde_json::from_str(blank_lines[0]).unwrap();
-        assert!(ping_ok.get("error").is_none(), "{ping_ok}");
     }
 
     #[test]
@@ -5311,6 +5352,10 @@ mod tests {
         assert_eq!(replaced["error"]["code"], RESOURCE_EXHAUSTED);
         assert_eq!(replaced["error"]["message"], "response exceeds line cap");
 
+        check_selection_limits();
+    }
+
+    fn check_selection_limits() {
         // P1-1: MAX_SELECTION_ITEMS = 8192 & fast BTreeSet path
         let too_many: Vec<Value> = (0..=MAX_SELECTION_ITEMS)
             .map(|i| json!(format!("f{i}.rs")))
@@ -5373,7 +5418,11 @@ mod tests {
                 "{tool}: {res}"
             );
         }
+    }
 
+    #[test]
+    fn framing_and_envelope_checks() {
+        let mut server = Server::default();
         // P2-1: CRLF stripping only on \n-terminated lines, never splitting on bare \r
         let mut crlf = std::io::BufReader::with_capacity(2, &b"abcd\r\nef\rgh\nij\r"[..]);
         assert_eq!(read_line(&mut crlf, 4).unwrap(), Some(Ok(b"abcd".to_vec())));

@@ -774,6 +774,13 @@ fn health(engine: &Engine, version: &str) -> Value {
     })
 }
 
+fn input_guards(params: &Value) -> Result<deep_diff_forge_patch::InputGuards, RpcError> {
+    Ok(deep_diff_forge_patch::InputGuards {
+        files: bool_param(params, "require_files")?,
+        hunks: bool_param(params, "require_hunks")?,
+    })
+}
+
 /// The patch param sealed under the request's input contracts (`InputGuards`): the one parse →
 /// guard → seal path (anchor C-05) the CLI's `--stdin-patch` uses, so `diff.compute` and
 /// `diff.rank` answer for exactly the bytes they were sent.
@@ -782,10 +789,7 @@ fn sealed(
     wording: Wording,
 ) -> Result<deep_diff_forge_patch::SealedReview, RpcError> {
     let patch = str_param(&request.params, "patch")?;
-    let guards = deep_diff_forge_patch::InputGuards {
-        files: bool_param(&request.params, "require_files")?,
-        hunks: bool_param(&request.params, "require_hunks")?,
-    };
+    let guards = input_guards(&request.params)?;
     let review = deep_diff_forge_patch::SealedReview::new(
         patch.as_bytes(),
         guards,
@@ -1106,10 +1110,7 @@ fn acquire_change(
         .sealed_review(&captured, env!("CARGO_PKG_VERSION"))
         .map_err(|e| acquire_error(e, wording))?;
     crate::deadline::check()?;
-    let guards = deep_diff_forge_patch::InputGuards {
-        files: bool_param(params, "require_files")?,
-        hunks: bool_param(params, "require_hunks")?,
-    };
+    let guards = input_guards(params)?;
     if let Some(refusal) = guards.refusal(review.files()) {
         let refused = deep_diff_forge_patch::ReviewError::Refused(refusal);
         return Err(RpcError::new(INPUT_CONTRACT_REFUSED, refused.to_string()));
@@ -1191,53 +1192,51 @@ fn refuse_foreign_git_dirs(
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
 ) -> Result<deep_diff_forge_patch::RepositoryDirs, Foreign> {
-    let dirs = deep_diff_forge_patch::repository_dirs(repo, options).map_err(|err| match err {
-        deep_diff_forge_patch::GitAcquireError::ConfinementUnavailable { .. } => {
-            Foreign::ConfinementUnavailable
+    let dirs = deep_diff_forge_patch::repository_dirs(repo, options).map_err(|err| {
+        if let deep_diff_forge_patch::GitAcquireError::ConfinementUnavailable { .. } = err {
+            return Foreign::ConfinementUnavailable;
         }
-        _ => {
-            // Under Linux `bwrap` confinement, `git rev-parse` refuses to follow symlinks pointing
-            // outside `repo` (exiting 128). Preserve the exact `Indirection::Link` refusal when
-            // `repo/.git` is itself a symlink or holds a symlink/FIFO/device (without touching
-            // outside targets).
-            let dotgit = repo.join(".git");
-            if let Ok(meta) = std::fs::symlink_metadata(&dotgit) {
-                if meta.file_type().is_symlink() {
-                    return Foreign::Inside(deep_diff_forge_patch::Indirection::Link);
+        // Under Linux `bwrap` confinement, `git rev-parse` refuses to follow symlinks pointing
+        // outside `repo` (exiting 128). Preserve the exact `Indirection::Link` refusal when
+        // `repo/.git` is itself a symlink or holds a symlink/FIFO/device (without touching
+        // outside targets).
+        let dotgit = repo.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dotgit) {
+            if meta.file_type().is_symlink() {
+                return Foreign::Inside(deep_diff_forge_patch::Indirection::Link);
+            }
+            if meta.file_type().is_dir()
+                && !std::fs::symlink_metadata(dotgit.join("HEAD"))
+                    .is_ok_and(|head| head.file_type().is_symlink())
+            {
+                let probe = deep_diff_forge_patch::RepositoryDirs {
+                    top: repo.to_path_buf(),
+                    git_dir: dotgit.clone(),
+                    common_dir: dotgit,
+                    has_alternates: false,
+                };
+                if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
+                    return Foreign::Inside(ind);
                 }
-                if meta.file_type().is_dir()
-                    && !std::fs::symlink_metadata(dotgit.join("HEAD"))
-                        .is_ok_and(|head| head.file_type().is_symlink())
-                {
-                    let probe = deep_diff_forge_patch::RepositoryDirs {
-                        top: repo.to_path_buf(),
-                        git_dir: dotgit.clone(),
-                        common_dir: dotgit,
-                        has_alternates: false,
-                    };
-                    if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
-                        return Foreign::Inside(ind);
-                    }
-                } else if meta.file_type().is_file()
-                    && let Some(raw) = deep_diff_forge_patch::read_gitdir_pointer(&dotgit)
-                    && let Ok(git_dir) = std::fs::canonicalize(repo.join(raw))
-                    && allowed.iter().any(|root| git_dir.starts_with(root))
-                    && !std::fs::symlink_metadata(git_dir.join("HEAD"))
-                        .is_ok_and(|head| head.file_type().is_symlink())
-                {
-                    let probe = deep_diff_forge_patch::RepositoryDirs {
-                        top: repo.to_path_buf(),
-                        git_dir: git_dir.clone(),
-                        common_dir: git_dir,
-                        has_alternates: false,
-                    };
-                    if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
-                        return Foreign::Inside(ind);
-                    }
+            } else if meta.file_type().is_file()
+                && let Some(raw) = deep_diff_forge_patch::read_gitdir_pointer(&dotgit)
+                && let Ok(git_dir) = std::fs::canonicalize(repo.join(raw))
+                && allowed.iter().any(|root| git_dir.starts_with(root))
+                && !std::fs::symlink_metadata(git_dir.join("HEAD"))
+                    .is_ok_and(|head| head.file_type().is_symlink())
+            {
+                let probe = deep_diff_forge_patch::RepositoryDirs {
+                    top: repo.to_path_buf(),
+                    git_dir: git_dir.clone(),
+                    common_dir: git_dir,
+                    has_alternates: false,
+                };
+                if let Err(ind) = deep_diff_forge_patch::look_inside(&probe, options) {
+                    return Foreign::Inside(ind);
                 }
             }
-            Foreign::Undiscovered
         }
+        Foreign::Undiscovered
     })?;
     for (what, dir) in [
         ("top level", &dirs.top),
