@@ -3002,12 +3002,11 @@ fn the_hand_over_record_is_read_by_names_and_its_framing_is_checked() {
     }
 }
 
-/// KI-022: a provider starts with the allow-listed environment only: the built-in names and
-/// prefixes, the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
-/// secret-shaped variable of the controller. The job records the names (no value) and the CLI's
-/// version; a provider that fails is told which names it had and how to add one.
-#[test]
-fn a_provider_gets_only_the_allow_listed_environment() {
+fn check_provider_names(
+    f: &Fixture,
+    seen: &serde_json::Map<String, serde_json::Value>,
+    record: &serde_json::Value,
+) {
     // Lane MAC2 (KI-342): on macOS the stand-in's own interpreter adds names inside its process
     // (seen on CI's macos-26 runner: these five; `/usr/bin/python3` there is the command-line
     // tools' launcher).
@@ -3018,6 +3017,71 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         "SDKROOT",
         "__CF_USER_TEXT_ENCODING",
     ];
+    // Python may coerce a C locale by setting LC_CTYPE itself (PEP 538): not a passed name.
+    let recorded = record["environment_names"].as_array().unwrap();
+    let mut names = seen
+        .keys()
+        .filter(|k| *k != "LC_CTYPE" || recorded.iter().any(|r| r == "LC_CTYPE"))
+        .cloned()
+        .collect::<Vec<_>>();
+    names.sort();
+    if !cfg!(target_os = "linux") {
+        // The kernel's copy of what the product started the wrapper with, one record per start
+        // of the provider (the review and `--version`), parsed by `hand_over_names` and judged
+        // by `hand_over_verdict`: a failure names the start and a fixed reason; nothing read
+        // from the record is printed (CI's logs are public: a value the product passed by
+        // mistake must not be shown by the test). The control, on the test's own value, is
+        // required in each record, so an empty or cut record cannot pass.
+        let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
+        let starts = hand_over_names(&start)
+            .unwrap_or_else(|why| panic!("the kernel's record of the hand-over: {why}"));
+        assert!(
+            starts.len() == 2,
+            "{} records, expected one per start of the provider (2)",
+            starts.len()
+        );
+        let declared = recorded
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        for (at, start) in starts.iter().enumerate() {
+            if let Err(why) = hand_over_verdict(at, start, &declared) {
+                panic!("{why}");
+            }
+        }
+        // What the shell hands on to its children: beyond the record, the shell's own (the
+        // kernel's records equal the record).
+        let mut handed = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect::<Vec<_>>();
+        handed.sort();
+        handed.dedup();
+        // Each name the stand-in saw beyond the record was added after the hand-over: by the
+        // shell (it hands the name on), or by the interpreter (one of the five, which the shell
+        // does not hand on). Exactly those are left out of the comparison below.
+        let extra = names
+            .iter()
+            .filter(|name| !recorded.iter().any(|r| r == *name))
+            .filter(|name| !handed.contains(name) && !INTERPRETER_ADDS.contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        assert!(
+            extra.is_empty(),
+            "{} names neither the shell nor the interpreter was shown to add",
+            extra.len()
+        );
+        names.retain(|name| recorded.iter().any(|r| r == name));
+    }
+    assert_eq!(record["environment_names"], serde_json::json!(names));
+}
+
+/// KI-022: a provider starts with the allow-listed environment only: the built-in names and
+/// prefixes, the operator's exact names, `PATH` cut to absolute entries; never an unrelated or a
+/// secret-shaped variable of the controller. The job records the names (no value) and the CLI's
+/// version; a provider that fails is told which names it had and how to add one.
+#[test]
+fn a_provider_gets_only_the_allow_listed_environment() {
     let f = Fixture::new();
     f.prepare();
     let canaries = [
@@ -3110,63 +3174,7 @@ fn a_provider_gets_only_the_allow_listed_environment() {
         .unwrap(),
     )
     .unwrap();
-    // Python may coerce a C locale by setting LC_CTYPE itself (PEP 538): not a passed name.
-    let recorded = record["environment_names"].as_array().unwrap();
-    let mut names = seen
-        .keys()
-        .filter(|k| *k != "LC_CTYPE" || recorded.iter().any(|r| r == "LC_CTYPE"))
-        .cloned()
-        .collect::<Vec<_>>();
-    names.sort();
-    if !cfg!(target_os = "linux") {
-        // The kernel's copy of what the product started the wrapper with, one record per start
-        // of the provider (the review and `--version`), parsed by `hand_over_names` and judged
-        // by `hand_over_verdict`: a failure names the start and a fixed reason; nothing read
-        // from the record is printed (CI's logs are public: a value the product passed by
-        // mistake must not be shown by the test). The control, on the test's own value, is
-        // required in each record, so an empty or cut record cannot pass.
-        let start = fs::read_to_string(f.bin.join("env-start-codex.txt")).unwrap();
-        let starts = hand_over_names(&start)
-            .unwrap_or_else(|why| panic!("the kernel's record of the hand-over: {why}"));
-        assert!(
-            starts.len() == 2,
-            "{} records, expected one per start of the provider (2)",
-            starts.len()
-        );
-        let declared = recorded
-            .iter()
-            .map(|name| name.as_str().unwrap().to_owned())
-            .collect::<Vec<_>>();
-        for (at, start) in starts.iter().enumerate() {
-            if let Err(why) = hand_over_verdict(at, start, &declared) {
-                panic!("{why}");
-            }
-        }
-        // What the shell hands on to its children: beyond the record, the shell's own (the
-        // kernel's records equal the record).
-        let mut handed = fs::read_to_string(f.bin.join("env-sh-codex.txt"))
-            .unwrap()
-            .lines()
-            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
-            .collect::<Vec<_>>();
-        handed.sort();
-        handed.dedup();
-        // Each name the stand-in saw beyond the record was added after the hand-over: by the
-        // shell (it hands the name on), or by the interpreter (one of the five, which the shell
-        // does not hand on). Exactly those are left out of the comparison below.
-        let extra = names
-            .iter()
-            .filter(|name| !recorded.iter().any(|r| r == *name))
-            .filter(|name| !handed.contains(name) && !INTERPRETER_ADDS.contains(&name.as_str()))
-            .collect::<Vec<_>>();
-        assert!(
-            extra.is_empty(),
-            "{} names neither the shell nor the interpreter was shown to add",
-            extra.len()
-        );
-        names.retain(|name| recorded.iter().any(|r| r == name));
-    }
-    assert_eq!(record["environment_names"], serde_json::json!(names));
+    check_provider_names(&f, &seen, &record);
     assert!(
         !record.to_string().contains("operator-control"),
         "a value was recorded"

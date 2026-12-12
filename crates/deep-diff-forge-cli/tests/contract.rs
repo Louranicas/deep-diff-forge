@@ -771,6 +771,36 @@ fn patch_option_rows<'a>(
 
 /// One admitted invocation for each option of the other commands.
 fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static str, Vec<&'a str>)> {
+    let mut rows: Vec<(&'static str, Vec<&'a str>)> = git_option_rows();
+    rows.extend(socket_option_rows(socket));
+    rows.extend([
+        ("--stdin", vec!["learn", "record", "--stdin"]),
+        (
+            "--quick",
+            vec!["bench", "--quick", "--workload", "structural_rust"],
+        ),
+        (
+            "--workload",
+            vec!["bench", "--quick", "--workload", "findings_verify"],
+        ),
+        ("--corpus", vec!["eval", "--corpus", "/nonexistent"]),
+        ("--family", vec!["explain", "7", "--family", "engine"]),
+        ("--color", vec!["highlight", source, "--color"]),
+        ("--no-color", vec!["highlight", source, "--no-color"]),
+        ("--probe", vec!["review", "--probe"]),
+        ("--side", vec!["review", "--probe", "--side"]),
+        ("--palette", vec!["review", "--probe", "--palette"]),
+        ("--cmd", vec!["review", "--probe", "--cmd", "rank"]),
+        ("--cols", vec!["review", "--probe", "--cols", "80"]),
+        ("--rows", vec!["review", "--probe", "--rows", "20"]),
+        ("--help", vec!["--help"]),
+        ("--version", vec!["--version"]),
+        ("--self-test", vec!["--self-test"]),
+    ]);
+    rows
+}
+
+fn git_option_rows() -> Vec<(&'static str, Vec<&'static str>)> {
     let repo = env!("CARGO_MANIFEST_DIR");
     vec![
         (
@@ -800,6 +830,11 @@ fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static st
             "--acquisition-json",
             vec!["--git-staged", "--repo", repo, "--acquisition-json"],
         ),
+    ]
+}
+
+fn socket_option_rows(socket: &str) -> Vec<(&'static str, Vec<&str>)> {
+    vec![
         ("--socket", vec!["daemon", "path", "--socket", socket]),
         (
             "--unix-socket",
@@ -862,28 +897,6 @@ fn command_option_rows<'a>(source: &'a str, socket: &'a str) -> Vec<(&'static st
                 socket,
             ],
         ),
-        ("--stdin", vec!["learn", "record", "--stdin"]),
-        (
-            "--quick",
-            vec!["bench", "--quick", "--workload", "structural_rust"],
-        ),
-        (
-            "--workload",
-            vec!["bench", "--quick", "--workload", "findings_verify"],
-        ),
-        ("--corpus", vec!["eval", "--corpus", "/nonexistent"]),
-        ("--family", vec!["explain", "7", "--family", "engine"]),
-        ("--color", vec!["highlight", source, "--color"]),
-        ("--no-color", vec!["highlight", source, "--no-color"]),
-        ("--probe", vec!["review", "--probe"]),
-        ("--side", vec!["review", "--probe", "--side"]),
-        ("--palette", vec!["review", "--probe", "--palette"]),
-        ("--cmd", vec!["review", "--probe", "--cmd", "rank"]),
-        ("--cols", vec!["review", "--probe", "--cols", "80"]),
-        ("--rows", vec!["review", "--probe", "--rows", "20"]),
-        ("--help", vec!["--help"]),
-        ("--version", vec!["--version"]),
-        ("--self-test", vec!["--self-test"]),
     ]
 }
 

@@ -1770,10 +1770,17 @@ mod tests {
         for (label, rel, target) in [
             ("packed-refs", "packed-refs", &foreign_refs),
             ("pack-file", "objects/pack/pack-0000.pack", &foreign_pack),
-            ("loose-dir", "objects/ab", &foreign_loose_dir),
+            ("loose-dir", "objects", &foreign_loose_dir),
         ] {
             let (_scratch, root) = change_repo(&format!("change-nested-{label}"));
-            let link = root.join(".git").join(rel);
+            let mut link = root.join(".git").join(rel);
+            if label == "loose-dir" {
+                // A commit can hash into any fan-out directory, including ab.
+                link = (0..=255)
+                    .map(|byte| link.join(format!("{byte:02x}")))
+                    .find(|path| !path.try_exists().unwrap())
+                    .expect("the small fixture has an unused fan-out directory");
+            }
             std::os::unix::fs::symlink(target, &link).unwrap();
             let allowed = [root.clone()];
             let error =
