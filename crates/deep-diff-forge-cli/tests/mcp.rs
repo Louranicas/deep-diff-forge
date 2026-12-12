@@ -493,7 +493,7 @@ fn mcp_vault_and_unix_socket_cli_guards_fail_closed() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
 
     // Overlong --unix-socket (> sun_path) -> exit 2 (USAGE)
     let overlong = format!("/{}", "s".repeat(140));
@@ -502,7 +502,7 @@ fn mcp_vault_and_unix_socket_cli_guards_fail_closed() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, Vec::<u8>::new());
 
     // All-zero key file -> exit 4 (INVALID_INPUT)
     let zero_key = scratch.write("zero.key", [0_u8; 32]);

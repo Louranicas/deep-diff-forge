@@ -456,13 +456,13 @@ pub(crate) fn serve_unix_socket(
         MAX_MCP_UDS_PEERS,
         &stop,
         None,
-        Arc::new(move |stream: UnixStream, peer_uid: u32| {
+        &Arc::new(move |stream: UnixStream, peer_uid: u32| {
             let _ = crate::mcp::serve_unix_stream(
                 &stream,
                 peer_uid,
                 allowed_repos.clone(),
                 vault_ledger.clone(),
-                Some(Arc::clone(&budget)),
+                Some(&budget),
             );
         }),
     )
@@ -477,7 +477,7 @@ pub(crate) fn serve_bound_listener<F>(
     max_active_peers: usize,
     stop: &Arc<AtomicBool>,
     max_connections: Option<usize>,
-    on_peer: Arc<F>,
+    on_peer: &Arc<F>,
 ) -> std::io::Result<()>
 where
     F: Fn(UnixStream, u32) + Send + Sync + 'static,
@@ -498,7 +498,7 @@ fn serve_counted<F>(
     max_active_peers: usize,
     stop: &AtomicBool,
     max_connections: Option<usize>,
-    on_peer: Arc<F>,
+    on_peer: &Arc<F>,
     active: &Arc<AtomicUsize>,
 ) -> std::io::Result<()>
 where
@@ -535,7 +535,7 @@ where
         }
         accepted += 1;
         if let Some(slot) = try_acquire_peer_slot(active, max_active_peers) {
-            let callback = Arc::clone(&on_peer);
+            let callback = Arc::clone(on_peer);
             let handle = std::thread::spawn(move || {
                 let _guard = slot;
                 callback(stream, peer_uid);
@@ -771,7 +771,7 @@ mod tests {
                 MAX_MCP_UDS_PEERS,
                 &stop_bg,
                 Some(1),
-                Arc::new(|mut stream: UnixStream, peer_uid: u32| {
+                &Arc::new(|mut stream: UnixStream, peer_uid: u32| {
                     assert_eq!(
                         stream.read_timeout().expect("get read timeout"),
                         Some(PEER_IO_TIMEOUT)
@@ -836,7 +836,7 @@ mod tests {
                 1,
                 &stop_bg,
                 Some(3),
-                Arc::new(move |mut stream: UnixStream, peer_uid: u32| {
+                &Arc::new(move |mut stream: UnixStream, peer_uid: u32| {
                     entered_tx.send(peer_uid).ok();
                     release_rx
                         .lock()
@@ -1154,13 +1154,13 @@ mod tests {
                 MAX_MCP_UDS_PEERS,
                 &stop_bg,
                 Some(2),
-                Arc::new(move |stream: UnixStream, peer_uid: u32| {
+                &Arc::new(move |stream: UnixStream, peer_uid: u32| {
                     let _ = crate::mcp::serve_unix_stream(
                         &stream,
                         peer_uid,
                         Vec::new(),
                         None,
-                        Some(Arc::clone(&budget_bg)),
+                        Some(&budget_bg),
                     );
                 }),
             );
@@ -1246,13 +1246,13 @@ mod tests {
                 MAX_MCP_UDS_PEERS,
                 &stop_bg,
                 Some(2),
-                Arc::new(move |stream: UnixStream, peer_uid: u32| {
+                &Arc::new(move |stream: UnixStream, peer_uid: u32| {
                     let _ = crate::mcp::serve_unix_stream(
                         &stream,
                         peer_uid,
                         Vec::new(),
                         Some(Arc::clone(&ledger_bg)),
-                        Some(Arc::clone(&budget_bg)),
+                        Some(&budget_bg),
                     );
                 }),
             );

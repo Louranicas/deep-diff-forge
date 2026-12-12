@@ -2513,9 +2513,20 @@ impl Session {
         // Best-effort bounded lifetime retention of stale inactive session state files (L-01),
         // run ONLY while the state-directory write-turn flock is held, reusing `at` directly and
         // anchoring the 24-hour grace floor to the saved state file's own filesystem mtime.
-        if turn.is_some()
-            && let Some(keep_stem) = state.file_stem().and_then(OsStr::to_str)
-            && let Some((_, saved_mtime)) = at.regular_file_stat(&state)
+        if turn.is_some() {
+            Self::prune_after_save(at, &state);
+        }
+        drop(turn);
+        self.kept = Some(self.state.clone());
+        self.upgrade = false;
+        self.tips = None;
+        self.judged = None;
+        Ok(())
+    }
+
+    fn prune_after_save(at: &At, state: &Path) {
+        if let Some(keep_stem) = state.file_stem().and_then(OsStr::to_str)
+            && let Some((_, saved_mtime)) = at.regular_file_stat(state)
         {
             let _ = prune_inactive_sessions_at(
                 at,
@@ -2526,12 +2537,6 @@ impl Session {
                 saved_mtime,
             );
         }
-        drop(turn);
-        self.kept = Some(self.state.clone());
-        self.upgrade = false;
-        self.tips = None;
-        self.judged = None;
-        Ok(())
     }
 
     /// Whether [`Session::keep`] has nothing to write.

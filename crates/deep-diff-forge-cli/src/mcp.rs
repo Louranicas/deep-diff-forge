@@ -2558,7 +2558,7 @@ pub(crate) fn serve_unix_stream(
     peer_uid: u32,
     allowed_repos: Vec<std::path::PathBuf>,
     vault_ledger: Option<Arc<SharedVaultLedger>>,
-    budget: Option<Arc<crate::mcp_uds::ListenerByteBudget>>,
+    budget: Option<&Arc<crate::mcp_uds::ListenerByteBudget>>,
 ) -> std::io::Result<()> {
     let mut server = match vault_ledger {
         Some(ledger) => {
@@ -2568,13 +2568,7 @@ pub(crate) fn serve_unix_stream(
     };
     let mut reader = std::io::BufReader::new(stream.try_clone()?);
     let mut writer = stream.try_clone()?;
-    serve_server_budgeted(
-        &mut reader,
-        &mut writer,
-        LINE_CAP,
-        &mut server,
-        budget.as_ref(),
-    )
+    serve_server_budgeted(&mut reader, &mut writer, LINE_CAP, &mut server, budget)
 }
 
 #[cfg(unix)]
