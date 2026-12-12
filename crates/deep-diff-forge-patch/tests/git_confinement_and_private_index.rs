@@ -334,10 +334,10 @@ fn m04_unborn_empty_repo_without_index_succeeds_cleanly() {
 
     let opts_tracked = isolated_options(false, GitConfinement::BestEffort);
     let wt_empty = acquire_git(&repo, &GitSelection::WorkingTree, &opts_tracked).unwrap();
-    assert!(wt_empty.diff().changes().is_empty());
+    assert_eq!(wt_empty.diff().changes(), []);
 
     let staged_empty = acquire_git(&repo, &GitSelection::Staged, &opts_tracked).unwrap();
-    assert!(staged_empty.diff().changes().is_empty());
+    assert_eq!(staged_empty.diff().changes(), []);
 
     let opts_untracked = isolated_options(true, GitConfinement::BestEffort);
     let wt_untracked = acquire_git(&repo, &GitSelection::WorkingTree, &opts_untracked).unwrap();

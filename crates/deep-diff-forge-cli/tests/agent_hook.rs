@@ -2887,7 +2887,8 @@ fn only_gits_own_words_for_no_repository_with_no_project_known_make_a_silent_sto
     // Git as it is everywhere but in `outside`, where it answers `words` (`@C@` for the
     // English answer under `LC_ALL=C` and a translated one otherwise)
     let stand_in = |name: &str, words: &str| -> String {
-        let dir = scratch.join(name);
+        // Confined discovery sees only the starting directory outside a repository.
+        let dir = outside.join(name);
         std::fs::create_dir(&dir).unwrap();
         let answer = if words == "@C@" {
             "if [ \"$LC_ALL\" = C ]; then echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; else echo 'fatal: kein Git-Repository (oder irgendeines der Elternverzeichnisse): .git' >&2; fi".to_owned()
@@ -8829,9 +8830,10 @@ fn a_tree_git_cannot_place_is_unjudged_and_never_taken_for_gits_own_files() {
     }
 
     // Git fails for `other` at one stop (from its top, and from a directory inside it)
+    // Put the stand-in inside the common directory visible to the linked tree.
     let failing = git_with(
         &scratch,
-        "failing-git",
+        "repo.git/failing-git",
         "case \" $* \" in *\" rev-parse \"*) case \"$(pwd) $*\" in */repo.git/other*) echo 'fatal: made to fail by the test' >&2; exit 128;; esac;; esac",
     );
     std::fs::create_dir(other.join("deep")).unwrap();
@@ -8876,12 +8878,13 @@ fn a_tree_git_cannot_place_is_unjudged_and_never_taken_for_gits_own_files() {
     // a directory inside the Git directory is no more Git's own than any other that Git
     // cannot place: UNJUDGED with Git's words, said to be inside the Git directory, and the
     // failure that stands in `other` is named
-    let failing = git_with(
-        &scratch,
-        "failing-git-2",
-        "case \" $* \" in *\" rev-parse \"*) case \"$(pwd) $*\" in */repo.git/objects*|*/repo.git/worktrees/*) echo 'fatal: made to fail by the test' >&2; exit 128;; esac;; esac",
-    );
-    for inside in [bare.join("objects"), bare.join("worktrees/other")] {
+    for name in ["objects", "worktrees/other"] {
+        let inside = bare.join(name);
+        let failing = git_with(
+            &scratch,
+            &format!("repo.git/{name}/failing-git-2"),
+            "case \" $* \" in *\" rev-parse \"*) case \"$(pwd) $*\" in */repo.git/objects*|*/repo.git/worktrees/*) echo 'fatal: made to fail by the test' >&2; exit 128;; esac;; esac",
+        );
         let said = allowed(&stop_with_path(&failing, &inside, "s", &script)).to_owned();
         assert!(
             said.starts_with("deep-diff-forge: UNJUDGED. ")

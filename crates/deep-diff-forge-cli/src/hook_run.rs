@@ -579,6 +579,13 @@ fn mount_point(stderr: &str) -> Option<PathBuf> {
 /// every other failure used to be read as that, and a stop passed in silence when Git was not
 /// on `PATH` or refused the repository for its owner (independent review of the hooks, HR-M-1).
 fn find(dir: &Path, deadline: Deadline) -> Found {
+    find_for_project(dir, deadline, None)
+}
+
+/// Once the project is known, a directory inside its Git directory cannot be dismissed as
+/// unrelated. Confined discovery may see only the directory itself, without its bare ancestor.
+/// Keep the actual command failure in that case, without mounting the ancestor or its siblings.
+fn find_for_project(dir: &Path, deadline: Deadline, common: Option<&Path>) -> Found {
     if !dir.is_dir() {
         return Found::Gone;
     }
@@ -600,7 +607,10 @@ fn find(dir: &Path, deadline: Deadline) -> Found {
                 ),
             }
         }
-        Err(GitAcquireError::CommandFailed { stderr, .. }) if stderr.contains(NO_REPOSITORY) => {
+        Err(GitAcquireError::CommandFailed { stderr, .. })
+            if stderr.contains(NO_REPOSITORY)
+                && !common.is_some_and(|root| dir.starts_with(root)) =>
+        {
             Found::NotARepository
         }
         Err(error) => {
@@ -4774,7 +4784,7 @@ fn elsewhere(cwd: &str, place: &Place, around: &Around<'_>, deadline: Deadline) 
     let placed = if cwd == place.top {
         Elsewhere::Nothing
     } else {
-        match find(&cwd, deadline) {
+        match find_for_project(&cwd, deadline, Some(&place.common)) {
             Found::Unpaired(unpaired) => return unpaired_here(&cwd, &unpaired),
             Found::Tree(found)
                 if found.id == place.id
