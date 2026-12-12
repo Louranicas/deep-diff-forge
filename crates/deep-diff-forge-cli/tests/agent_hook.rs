@@ -17809,7 +17809,8 @@ fn bounded_lifetime_retention_prunes_oldest_inactive_sessions() {
             let name = entry.file_name();
             let is_session_json = name
                 .to_str()
-                .is_some_and(|s| s.starts_with("session-") && s.ends_with(".json"));
+                .and_then(|s| s.strip_suffix(".json"))
+                .is_some_and(|stem| stem.starts_with("session-"));
             let is_regular = std::fs::symlink_metadata(entry.path())
                 .is_ok_and(|meta| meta.file_type().is_file());
             is_session_json && is_regular

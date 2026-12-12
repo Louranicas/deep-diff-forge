@@ -724,8 +724,8 @@ fn the_step_readers_read_names_values_and_conditions() {
     assert_eq!(steps(&jobs[0]).len(), 2);
 }
 
-/// Vesper L-02: release binaries must not leak builder-specific paths (HOME, CARGO_HOME,
-/// RUSTUP_HOME, workspace/export root). Both `release.yml`'s `build` job and
+/// Vesper L-02: release binaries must not leak builder-specific paths (`HOME`, `CARGO_HOME`,
+/// `RUSTUP_HOME`, workspace/export root). Both `release.yml`'s `build` job and
 /// `scripts/release_local.sh` set deterministic `--remap-path-prefix` flags in `RUSTFLAGS`
 /// (with the broader `$HOME` prefix before narrower prefixes so rustc's last-match-wins rule
 /// preserves `/cargo`, `/rustup`, and `/ddf-src`) and verify zero leaked builder paths in the

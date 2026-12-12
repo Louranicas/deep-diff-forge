@@ -4405,9 +4405,9 @@ mod tests {
             "_meta": {
                 PROTOCOL_VERSION_KEY: MODERN,
                 CLIENT_CAPABILITIES_KEY: {},
-                VAULT_ATTESTATION_KEY: att,
             }
         });
+        params["_meta"][VAULT_ATTESTATION_KEY] = att;
         if let Some(extra) = extra.as_object() {
             for (k, v) in extra {
                 params[k] = v.clone();
