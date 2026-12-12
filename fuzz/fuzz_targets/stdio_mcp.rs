@@ -15,7 +15,7 @@ mod mcp;
     dead_code,
     reason = "the stdio loop shares the real permit types but never starts a socket listener"
 )]
-#[path = "../../crates/deep-diff-forge-cli/src/mcp_uds.rs"]
+#[path = "../../crates/deep-diff-forge-cli/src/mcp_budget.rs"]
 mod mcp_uds;
 #[path = "stdio_invariants.rs"]
 mod stdio_invariants;
