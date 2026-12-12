@@ -4,39 +4,19 @@
 // Design/status: docs/ROADMAP.md#status-2026-10-26 and docs/API_AND_IPC.md.
 use libfuzzer_sys::fuzz_target;
 
-#[cfg(unix)]
-#[expect(
-    dead_code,
-    reason = "stdio_mcp fuzzes the stdio loop only; stub UDS budget types referenced by mcp.rs"
-)]
-mod mcp_uds {
-    use std::sync::Arc;
-    pub(crate) const PEER_SATURATED_CODE: i64 = 8;
-    pub(crate) struct ListenerByteBudget;
-    pub(crate) struct BytePermit;
-    pub(crate) struct WorkPermit;
-    impl ListenerByteBudget {
-        pub(crate) fn new_permit(self: &Arc<Self>) -> BytePermit {
-            BytePermit
-        }
-        pub(crate) fn try_acquire_work(self: &Arc<Self>) -> Option<WorkPermit> {
-            Some(WorkPermit)
-        }
-    }
-    impl BytePermit {
-        pub(crate) fn try_grow(&mut self, _delta: usize) -> Result<(), ()> {
-            Ok(())
-        }
-        pub(crate) fn release_all(&mut self) {}
-    }
-}
-
 #[expect(
     dead_code,
     reason = "the fuzz target drives only the stdio loop of the CLI module"
 )]
 #[path = "../../crates/deep-diff-forge-cli/src/mcp.rs"]
 mod mcp;
+#[cfg(unix)]
+#[expect(
+    dead_code,
+    reason = "the stdio loop shares the real permit types but never starts a socket listener"
+)]
+#[path = "../../crates/deep-diff-forge-cli/src/mcp_uds.rs"]
+mod mcp_uds;
 #[path = "stdio_invariants.rs"]
 mod stdio_invariants;
 
