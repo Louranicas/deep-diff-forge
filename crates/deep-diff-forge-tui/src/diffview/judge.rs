@@ -536,6 +536,10 @@ thread_local! {
     pub(super) static ADDED_RAN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The cells the renderer's reading drew on this thread.
     pub(super) static DRAWN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Set by a test: the paths lane TUI-W3 changed run as they were at commit `079836dd`, so
+    /// the frames it draws can be compared with that commit's.
+    pub(crate) static PATHS_OF_079836DD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 // ===== the renderer's reading =====
@@ -1080,6 +1084,13 @@ impl Kept {
     fn len() -> usize {
         KEPT.with_borrow(|kept| kept.verdicts.len())
     }
+}
+
+/// Empties this thread's memo and kept answers (tests of other modules).
+#[cfg(test)]
+pub(super) fn clear_stores() {
+    Memo::clear();
+    KEPT.with_borrow_mut(|kept| *kept = Kept::default());
 }
 
 #[cfg(test)]
