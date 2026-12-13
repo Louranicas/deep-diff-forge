@@ -67,6 +67,12 @@ pub(crate) fn diff_window(
     height: usize,
 ) -> DocumentWindow {
     let mut count = Rows::new(0..0, false);
+    count.judge = FrameJudge::of(judge::Document {
+        id: app.document_id(),
+        width,
+        side: app.layout() == LayoutMode::SideBySide,
+        wrap: app.wrap_lines(),
+    });
     let sections = document(&mut count, app, palette, width, None);
     let total = count.next;
     let base = sections

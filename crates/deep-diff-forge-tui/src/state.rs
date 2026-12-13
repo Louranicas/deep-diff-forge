@@ -162,6 +162,28 @@ pub struct ReviewApp {
     panel_marks: Vec<Option<deep_diff_forge_agent::GroundingLevel>>,
     panel_scroll: usize,
     running: bool,
+    /// This review's identity, new for every app and every clone (lane TUI-W fix round, row 3):
+    /// the look-alike judgements are kept per document, by the places of its lines, which no other
+    /// app's lines share while this one lives.
+    document: DocumentId,
+}
+
+/// An identity for one app's review content: drawn from a counter when the app is made, and
+/// drawn again for a clone (a clone's lines are other lines, at other places).
+#[derive(Debug)]
+pub(crate) struct DocumentId(u64);
+
+impl DocumentId {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for DocumentId {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 impl ReviewApp {
@@ -265,6 +287,7 @@ impl ReviewApp {
             panel_marks: Vec::new(),
             panel_scroll: 0,
             running: true,
+            document: DocumentId::new(),
         }
     }
 
@@ -461,6 +484,11 @@ impl ReviewApp {
     #[must_use]
     pub fn files(&self) -> &[RankedFile] {
         &self.ranked
+    }
+
+    /// This review's identity ([`DocumentId`]).
+    pub(crate) fn document_id(&self) -> u64 {
+        self.document.0
     }
 
     /// All review content, aligned to [`ReviewApp::files`].

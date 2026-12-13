@@ -167,9 +167,31 @@ pub(crate) struct FrameJudge {
     exhausted: bool,
     skipped: usize,
     decided: HashMap<(usize, usize), Verdict>,
+    /// The document and frame geometry this frame belongs to, when its complete answers are kept
+    /// for the next frame of the same ([`Kept`]).
+    document: Option<Document>,
+}
+
+/// A frame's document: its review's identity and the frame geometry every pair's mode is made
+/// from (the pane's width, the layout, wrap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Document {
+    pub(crate) id: u64,
+    pub(crate) width: usize,
+    pub(crate) side: bool,
+    pub(crate) wrap: bool,
 }
 
 impl FrameJudge {
+    /// A frame of `document`: complete answers of earlier frames of the same document, geometry
+    /// and palette are read again, and this frame's are kept.
+    pub(crate) fn of(document: Document) -> Self {
+        Self {
+            document: Some(document),
+            ..Self::default()
+        }
+    }
+
     /// The judgement of `old` against its pair `new`.
     pub(crate) fn judge(
         &mut self,
@@ -186,6 +208,10 @@ impl FrameJudge {
         if let Some(verdict) = self.decided.get(&key) {
             return *verdict;
         }
+        if let Some(verdict) = self.document.and_then(|doc| Kept::get(doc, palette, key)) {
+            self.decided.insert(key, verdict);
+            return verdict;
+        }
         let verdict = self.judge_with(
             (old, new),
             lang,
@@ -197,6 +223,9 @@ impl FrameJudge {
             },
         );
         self.decided.insert(key, verdict);
+        if let (Some(doc), Verdict::Alike | Verdict::Differ) = (self.document, verdict) {
+            Kept::keep(doc, palette, key, verdict);
+        }
         verdict
     }
 
@@ -226,20 +255,27 @@ impl FrameJudge {
             return Verdict::Differ;
         }
         let (painted, wrap) = mode.painted();
-        let identity = Identity::of(&old.text, &new.text, lang, mode);
-        if let Some(kept) = Memo::get(palette, &identity) {
+        // The memo is read with the texts borrowed; they are copied only into a kept answer.
+        let probe = Probe {
+            old: &old.text,
+            new: &new.text,
+            lang: std::mem::discriminant(&lang),
+            mode: mode.key(),
+        };
+        if let Some(kept) = Memo::get(palette, &probe) {
             return kept;
         }
+        let identity = || Identity::of(&old.text, &new.text, lang, mode);
         // 1. The base's reading, to its end: the floor.
         let base = (readings.base)(&old.text, &new.text, painted, wrap);
         self.spent = self.spent.saturating_add(old.text.len() + new.text.len());
         if base.alike {
-            Memo::keep(palette, identity, Verdict::Alike);
+            Memo::keep(palette, identity(), Verdict::Alike);
             return Verdict::Alike;
         }
         // 2. The quick proof, on the base's witness.
         if (readings.quick)(&old.text, &new.text, base, painted, wrap) {
-            Memo::keep(palette, identity, Verdict::Differ);
+            Memo::keep(palette, identity(), Verdict::Differ);
             return Verdict::Differ;
         }
         // 3. The added budget, admitted by a counter that stops once a limit is passed.
@@ -264,13 +300,13 @@ impl FrameJudge {
         ADDED_RAN.with(|ran| ran.set(ran.get() + 1));
         // 4. unicode-width's CJK reading.
         if painted > 0 && reads_alike(&old.text, &new.text, painted, wrap, cjk_width) {
-            Memo::keep(palette, identity, Verdict::Alike);
+            Memo::keep(palette, identity(), Verdict::Alike);
             return Verdict::Alike;
         }
         // 5. The renderer's model, from its own buffer.
         match drawn_reading((old, new), lang, palette, mode) {
             Drawn::Alike => {
-                Memo::keep(palette, identity, Verdict::Alike);
+                Memo::keep(palette, identity(), Verdict::Alike);
                 return Verdict::Alike;
             }
             Drawn::Broken => return Verdict::Undecided(Why::Geometry),
@@ -280,7 +316,7 @@ impl FrameJudge {
         if uncovered(&old.text) || uncovered(&new.text) {
             return Verdict::Undecided(Why::Width);
         }
-        Memo::keep(palette, identity, Verdict::Differ);
+        Memo::keep(palette, identity(), Verdict::Differ);
         Verdict::Differ
     }
 }
@@ -695,14 +731,17 @@ fn compare_side<'t>(
 // ===== the memo =====
 
 /// What a kept answer depends on.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 struct Identity {
     old: Box<str>,
     new: Box<str>,
     lang: std::mem::Discriminant<Language>,
-    mode: (bool, usize, usize, usize, bool),
+    mode: ModeKey,
     models: &'static str,
 }
+
+/// A pair's geometry as [`Mode::key`] gives it.
+type ModeKey = (bool, usize, usize, usize, bool);
 
 impl Identity {
     fn of(old: &str, new: &str, lang: Language, mode: Mode) -> Self {
@@ -718,6 +757,90 @@ impl Identity {
     /// What keeping it costs: both texts and a fixed allowance for the key, hash and entry.
     fn cost(&self) -> usize {
         self.old.len() + self.new.len() + 128
+    }
+}
+
+/// An identity with its texts borrowed, to look a kept answer up without copying them (lane
+/// TUI-W fix round, row 3; the Claude reviewer's M2: every lookup copied both texts).
+struct Probe<'t> {
+    old: &'t str,
+    new: &'t str,
+    lang: std::mem::Discriminant<Language>,
+    mode: ModeKey,
+}
+
+/// The parts an identity is hashed and compared by, owned or borrowed alike.
+trait Key {
+    fn parts(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        std::mem::Discriminant<Language>,
+        ModeKey,
+        &'static str,
+    );
+}
+
+impl Key for Identity {
+    fn parts(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        std::mem::Discriminant<Language>,
+        ModeKey,
+        &'static str,
+    ) {
+        (&self.old, &self.new, self.lang, self.mode, self.models)
+    }
+}
+
+impl Key for Probe<'_> {
+    fn parts(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        std::mem::Discriminant<Language>,
+        ModeKey,
+        &'static str,
+    ) {
+        (self.old, self.new, self.lang, self.mode, MODEL_SET)
+    }
+}
+
+impl std::hash::Hash for dyn Key + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn Key + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn Key + '_ {}
+
+impl std::hash::Hash for Identity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn Key).hash(state);
+    }
+}
+
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for Identity {}
+
+impl<'t> std::borrow::Borrow<dyn Key + 't> for Identity {
+    fn borrow(&self) -> &(dyn Key + 't) {
+        self
     }
 }
 
@@ -738,10 +861,10 @@ thread_local! {
 }
 
 impl Memo {
-    fn get(palette: &Palette, identity: &Identity) -> Option<Verdict> {
+    fn get(palette: &Palette, probe: &Probe<'_>) -> Option<Verdict> {
         MEMO.with_borrow(|memo| {
             (memo.palette == Some(*palette))
-                .then(|| memo.kept.get(identity).copied())
+                .then(|| memo.kept.get(probe as &dyn Key).copied())
                 .flatten()
         })
     }
@@ -778,6 +901,61 @@ impl Memo {
     #[cfg(test)]
     fn len() -> usize {
         MEMO.with_borrow(|memo| memo.kept.len())
+    }
+}
+
+// ===== the document's kept answers =====
+
+/// The complete answers of one document's frames, by the places of each pair's two lines (lane
+/// TUI-W fix round, row 3; the Claude reviewer's M2, his first repair): a frame walks the whole
+/// document, so on a document with more pairs than the memo holds every frame emptied it and redid
+/// every reading (300,001 pairs: 223 CPU ticks a key press against the base's 30). Kept for one
+/// document, frame geometry and palette at a time (a frame of another empties it), only complete
+/// answers (alike, differ: never a budget's, a skipped pair's, a geometry's or a width's), at most
+/// [`KEPT_PAIRS`] of them (a pair past that is not kept). The lines' places identify the pairs
+/// because the app's content is never changed while it lives and a clone is another document
+/// ([`crate::state::DocumentId`]).
+#[derive(Default)]
+struct Kept {
+    of: Option<(Document, Palette)>,
+    verdicts: HashMap<(usize, usize), Verdict>,
+}
+
+/// The most pairs a document keeps: 524,288 (two bytes of answer and sixteen of key each).
+const KEPT_PAIRS: usize = 1 << 19;
+
+thread_local! {
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+impl Kept {
+    fn get(document: Document, palette: &Palette, pair: (usize, usize)) -> Option<Verdict> {
+        KEPT.with_borrow(|kept| {
+            (kept.of == Some((document, *palette)))
+                .then(|| kept.verdicts.get(&pair).copied())
+                .flatten()
+        })
+    }
+
+    fn keep(document: Document, palette: &Palette, pair: (usize, usize), verdict: Verdict) {
+        debug_assert!(matches!(verdict, Verdict::Alike | Verdict::Differ));
+        KEPT.with_borrow_mut(|kept| {
+            if kept.of != Some((document, *palette)) {
+                *kept = Kept {
+                    of: Some((document, *palette)),
+                    verdicts: HashMap::new(),
+                };
+            }
+            if kept.verdicts.len() < KEPT_PAIRS {
+                kept.verdicts.insert(pair, verdict);
+            }
+        });
+    }
+
+    /// The answers kept for the document (tests).
+    #[cfg(test)]
+    fn len() -> usize {
+        KEPT.with_borrow(|kept| kept.verdicts.len())
     }
 }
 
@@ -1285,6 +1463,88 @@ mod tests {
         assert_eq!(judge(5, &mut frame), Verdict::Alike);
         assert_eq!(frame.skipped, 3);
         TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// A patch of `n` pairs `\u{e9}line K old` / `\u{e9}line K new` (the Claude reviewer's
+    /// `many300k` shape: every pair runs the added readings).
+    fn many_pairs(n: usize) -> String {
+        let mut patch = format!("--- a/x.txt\n+++ b/x.txt\n@@ -1,{n} +1,{n} @@\n");
+        for i in 0..n {
+            let _ = writeln!(patch, "-\u{e9}line {i} old");
+        }
+        for i in 0..n {
+            let _ = writeln!(patch, "+\u{e9}line {i} new");
+        }
+        patch
+    }
+
+    /// Lane TUI-W fix round, row 3 (the Claude reviewer's M2): a document's complete answers are
+    /// kept for its next frame, so a scrolled frame runs no added reading again, even with the memo
+    /// emptied between the frames; a clone of the app is another document, and another width
+    /// another geometry: both read again. A pair the frame budget skipped is not kept, so a later
+    /// frame reads it, and once every pair is answered the frame summary is gone.
+    #[test]
+    fn a_document_keeps_its_complete_answers_for_its_next_frame() {
+        let review = parse(&many_pairs(300)).unwrap();
+        let mut app = ReviewApp::from_review(&review);
+        app.handle(AppEvent::ToggleFold);
+        let pal = palette();
+        let frame = |app: &ReviewApp, width: usize| {
+            Memo::clear();
+            reset_counters();
+            let window = super::super::diff_window(app, &pal, width, 0, 40);
+            (
+                ADDED_RAN.with(std::cell::Cell::get),
+                window.summary.is_some(),
+            )
+        };
+        let (ran, _) = frame(&app, 100);
+        assert_eq!(ran, 300, "the first frame");
+        assert_eq!(Kept::len(), 300);
+        assert_eq!(frame(&app, 100), (0, false), "the next frame read again");
+        let other = app.clone();
+        assert_eq!(frame(&other, 100).0, 300, "a clone is another document");
+        assert_eq!(frame(&app, 101).0, 300, "another width is another geometry");
+        // A frame budget of about 100 pairs: the skipped pairs are not kept, and are read by later
+        // frames until every pair is answered.
+        let one = 2 * "\u{e9}line 100 old".len() + 2 * 102;
+        TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, 100 * (one + 40)))));
+        let fresh = app.clone();
+        let mut summaries = Vec::new();
+        for _ in 0..6 {
+            let (_, summary) = frame(&fresh, 102);
+            summaries.push(summary);
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+        assert!(summaries[0], "the first frame skipped no pair");
+        assert_eq!(summaries.last(), Some(&false), "{summaries:?}");
+        assert_eq!(Kept::len(), 300);
+    }
+
+    /// Lane TUI-W fix round, row 3: the document's kept answers are bounded: past [`KEPT_PAIRS`]
+    /// a pair is not kept; another document empties them.
+    #[test]
+    fn the_kept_answers_are_bounded() {
+        let doc = Document {
+            id: u64::MAX,
+            width: 80,
+            side: false,
+            wrap: false,
+        };
+        let pal = palette();
+        for k in 0..KEPT_PAIRS + 10 {
+            Kept::keep(doc, &pal, (k, k), Verdict::Differ);
+        }
+        assert_eq!(Kept::len(), KEPT_PAIRS);
+        assert_eq!(Kept::get(doc, &pal, (KEPT_PAIRS + 5, KEPT_PAIRS + 5)), None);
+        assert_eq!(Kept::get(doc, &pal, (7, 7)), Some(Verdict::Differ));
+        let other = Document {
+            id: u64::MAX - 1,
+            ..doc
+        };
+        Kept::keep(other, &pal, (1, 1), Verdict::Alike);
+        assert_eq!(Kept::len(), 1);
+        assert_eq!(Kept::get(doc, &pal, (7, 7)), None);
     }
 
     /// Vesper, answer 3: many pairs and a frame budget that runs out: ONE summary in the pane's
