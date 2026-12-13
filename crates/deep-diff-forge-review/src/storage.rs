@@ -285,6 +285,13 @@ fn git_command(repository: &Path) -> Command {
     }
     command
 }
+/// Why council storage starts no Git from this process's environment: its `GIT_CONFIG_COUNT` set
+/// is not well formed (`deep_diff_forge_core::git::inherited_config_refusal`); `None` where it is
+/// well formed or absent (lane C2.9 of 0.11.3).
+fn inherited_config_refusal() -> Option<String> {
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    deep_diff_forge_core::git::inherited_config_refusal(&vars)
+}
 /// How long one council Git command may run: Git acquisition's limit
 /// (`deep_diff_forge_patch::GitAcquireOptions`). Before, `council status`, `prepare` and `import`
 /// waited without one (production readiness 2026-11-04).
@@ -298,6 +305,11 @@ pub(crate) fn git_input(
     cap: u64,
 ) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
+    // (lane C2.9 of 0.11.3, Vesper's answer 1, item 1: a malformed inherited `GIT_CONFIG_COUNT`
+    // set starts no Git, as in the hooks; `GIT_CONFIG_PARAMETERS` is among `ENV_REMOVED`)
+    if let Some(words) = inherited_config_refusal() {
+        return Err(ReviewFailure(words));
+    }
     let limits = Limits {
         time: GIT_TIME_LIMIT,
         stdout_bytes: cap,

@@ -40,7 +40,7 @@ pub use git_acquire::{
     GitAcquireOptions, GitAcquisition, GitEnvironment, GitSelection, INDEX_KEPT_MOST,
     INDEX_RECORD_MOST, Indirection, LOOK_DEPTH, LOOK_ENTRIES, NESTED_DIRS, RepositoryDirs,
     acquire as acquire_git, acquire_checked, acquire_within, diff_files, git_version,
-    look_at_submodules, look_inside, repository_dirs,
+    inherited_config_refusal, look_at_submodules, look_inside, repository_dirs,
 };
 pub use git_raw::{
     GitAcquireError, GitChange, GitChangeKind, GitChangeOrigin, GitPath, StructuredDiff,

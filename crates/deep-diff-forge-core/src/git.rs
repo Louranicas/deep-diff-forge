@@ -67,7 +67,14 @@ pub const ARGS: &[&str] = &[
 /// scratch initialization failed on the measured stop and `agent check`, so neither reached its
 /// judge, while the session-start probe still reached its judge (measured on the base and on
 /// 0.11.1). A repository that uses reftable names its format in its own configuration
-/// (`extensions.refStorage`), which Git reads without the variable.
+/// (`extensions.refStorage`), which Git reads without the variable. And `GIT_CONFIG_PARAMETERS`
+/// (lane C2.9 of 0.11.3, Vesper's answer 1, item 1): Git's own hand-over format for `git -c`, which
+/// every Git call of `review_change`, the command line's Git input, `doctor` and the council storage
+/// inherited (measured on `d8acb3f7` with a recording `git`; the hooks' Git already started without
+/// it). The product's `-c core.hooksPath=/dev/null` and its other fixed controls came after it and
+/// won (measured: the canary `post-index-change` ran zero times), so it is removed to keep those
+/// controls the one command-line source besides the caller's well-formed `GIT_CONFIG_COUNT` set
+/// ([`config_count_set`]), which is kept.
 pub const ENV_REMOVED: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -88,6 +95,7 @@ pub const ENV_REMOVED: &[&str] = &[
     "GIT_CONFIG",
     "GIT_REFERENCE_BACKEND",
     "GIT_QUARANTINE_PATH",
+    "GIT_CONFIG_PARAMETERS",
 ];
 
 /// Variables set in the child: replacement objects, grafts and lazy fetches stay off even where
@@ -144,24 +152,15 @@ pub const HOOKS_KEPT_PREFIXES: &[&str] = &["LD_", "DYLD_"];
 /// The environment the hooks give their own Git (lane HOOKS-ENV, register KI-365), from the hook's
 /// inherited environment `vars`: the names of [`HOOKS_KEPT`] and every name beginning with one of
 /// [`HOOKS_KEPT_PREFIXES`], as inherited, and the caller's `GIT_CONFIG_COUNT` with its
-/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` when the set is well formed (ruling 1 of lane
-/// HOOKS-ENV, Astra's words): an absent or empty count means zero pairs. Otherwise use unsigned
-/// ASCII decimal digits that fit the platform count, with no sign or whitespace. Leading zeroes in
-/// the count are accepted. Use canonical indices in the variable names, starting at 0, and set
-/// exactly one key and value at every index below the count. A caller using `+1` on 0.11.2 must
-/// write `1`.
+/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` when the set is well formed ([`config_count_set`],
+/// with the words "the hooks start").
 ///
 /// # Errors
-/// A set that is not well formed, with words that name the variable and what is wrong. A refusal
-/// may report the numeric count and environment variable names. It does not echo the contents of
-/// a configuration key or its value (a value can hold a credential). No Git is to be started with
-/// it.
+/// A set that is not well formed: [`config_count_set`]'s words. No Git is to be started with it.
 pub fn hooks_environment(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Result<Vec<(OsString, OsString)>, String> {
     use std::os::unix::ffi::OsStrExt as _;
-    const KEY: &[u8] = b"GIT_CONFIG_KEY_";
-    const VALUE: &[u8] = b"GIT_CONFIG_VALUE_";
     let vars: Vec<(OsString, OsString)> = vars.into_iter().collect();
     let mut kept: Vec<(OsString, OsString)> = vars
         .iter()
@@ -174,6 +173,41 @@ pub fn hooks_environment(
         })
         .cloned()
         .collect();
+    kept.extend(config_count_set(&vars, HOOKS_START)?);
+    Ok(kept)
+}
+
+/// Who starts no Git on a malformed set, in the hooks' words ([`hooks_environment`]).
+pub const HOOKS_START: &str = "the hooks start";
+
+/// Who starts no Git on a malformed set, in the words of every other launcher: `review_change`,
+/// the command line's Git input, `doctor` and the council storage ([`inherited_config_refusal`]).
+pub const PRODUCT_START: &str = "deep-diff-forge starts";
+
+/// The caller's `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, from
+/// `vars`, when the set is well formed (ruling 1 of lane HOOKS-ENV, Astra's words): an absent or
+/// empty count means zero pairs. Otherwise use unsigned ASCII decimal digits that fit the platform
+/// count, with no sign or whitespace. Leading zeroes in the count are accepted. Use canonical
+/// indices in the variable names, starting at 0, and set exactly one key and value at every index
+/// below the count. A caller using `+1` on 0.11.2 must write `1`. Returned: the pairs below the
+/// count in order, then the count; nothing for an absent or empty count. Since lane C2.9 of 0.11.3
+/// (Vesper's answer 1, item 1) every Git launcher of the product holds this one rule, not only the
+/// hooks: a well-formed set is kept, a malformed one is refused (`starts` names who starts no Git:
+/// [`HOOKS_START`] or [`PRODUCT_START`]).
+///
+/// # Errors
+/// A set that is not well formed, with words that name the variable and what is wrong. A refusal
+/// may report the numeric count and environment variable names. It does not echo the contents of
+/// a configuration key or its value (a value can hold a credential). No Git is to be started with
+/// it.
+pub fn config_count_set(
+    vars: &[(OsString, OsString)],
+    starts: &str,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    const KEY: &[u8] = b"GIT_CONFIG_KEY_";
+    const VALUE: &[u8] = b"GIT_CONFIG_VALUE_";
+    let mut kept = Vec::new();
     let count = match vars
         .iter()
         .find(|(name, _)| name.as_bytes() == b"GIT_CONFIG_COUNT")
@@ -188,18 +222,19 @@ pub fn hooks_environment(
                 .then(|| std::str::from_utf8(digits).ok()?.parse::<usize>().ok())
                 .flatten()
                 .ok_or_else(|| {
-                    "GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the platform \
-                     count, so the hooks start no Git with \
-                     it: unset GIT_CONFIG_COUNT with its GIT_CONFIG_KEY_<n> and \
-                     GIT_CONFIG_VALUE_<n>, or set them whole"
-                        .to_owned()
+                    format!(
+                        "GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the platform \
+                         count, so {starts} no Git with \
+                         it: unset GIT_CONFIG_COUNT with its GIT_CONFIG_KEY_<n> and \
+                         GIT_CONFIG_VALUE_<n>, or set them whole"
+                    )
                 })?;
             Some((count, value.clone()))
         }
     };
     let below = count.as_ref().map_or(0, |(count, _)| *count);
     // every pair name that is set must be one Git reads: a canonical number below the count
-    for (name, _) in &vars {
+    for (name, _) in vars {
         let bytes = name.as_bytes();
         let Some(number) = bytes
             .strip_prefix(KEY)
@@ -218,13 +253,13 @@ pub fn hooks_environment(
             let shown = crate::display_safe(&lossy);
             return Err(match &count {
                 None => format!(
-                    "{shown} is set and GIT_CONFIG_COUNT is absent or empty, so the hooks start no \
+                    "{shown} is set and GIT_CONFIG_COUNT is absent or empty, so {starts} no \
                      Git with \
                      it: unset {shown}, or set GIT_CONFIG_COUNT with every pair below it"
                 ),
                 Some((count, _)) => format!(
                     "{shown} is set beside GIT_CONFIG_COUNT={count}, which Git does not read it \
-                     under, so the hooks start no Git with it: set GIT_CONFIG_COUNT with exactly \
+                     under, so {starts} no Git with it: set GIT_CONFIG_COUNT with exactly \
                      the pairs below it"
                 ),
             });
@@ -239,7 +274,7 @@ pub fn hooks_environment(
                     .find(|(set, _)| set.as_bytes() == name.as_bytes());
                 let Some(pair) = pair else {
                     return Err(format!(
-                        "GIT_CONFIG_COUNT={count} and {name} is not set, so the hooks start no \
+                        "GIT_CONFIG_COUNT={count} and {name} is not set, so {starts} no \
                          Git with it: set every GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> \
                          below the count, or unset them all"
                     ));
@@ -250,6 +285,16 @@ pub fn hooks_environment(
         kept.push((OsString::from("GIT_CONFIG_COUNT"), value));
     }
     Ok(kept)
+}
+
+/// Why a Git launcher that starts its Git from the caller's environment (less [`ENV_REMOVED`])
+/// starts none: the caller's `GIT_CONFIG_COUNT` set in `vars` is not well formed
+/// ([`config_count_set`], with [`PRODUCT_START`]); `None` where it is well formed or absent, and
+/// Git is then given it as inherited (lane C2.9 of 0.11.3, Vesper's answer 1, item 1: before, a
+/// malformed set reached Git, which refused some forms itself and read others its own way).
+#[must_use]
+pub fn inherited_config_refusal(vars: &[(OsString, OsString)]) -> Option<String> {
+    config_count_set(vars, PRODUCT_START).err()
 }
 
 #[cfg(test)]
@@ -367,6 +412,64 @@ mod tests {
             names(&hooks_environment(env(&[("GIT_CONFIG_COUNT", "0")])).unwrap())
                 .contains(&"GIT_CONFIG_COUNT".to_owned())
         );
+    }
+
+    /// Lane C2.9 of 0.11.3 (Vesper's answer 1, item 1): every launcher holds the hooks' one rule
+    /// for the caller's `GIT_CONFIG_COUNT` set: the hooks' words are word for word those of lane
+    /// HOOKS-ENV, and every other launcher's differ from them only in who starts no Git; a
+    /// well-formed set is kept whole by both, an absent one gives nothing; `GIT_CONFIG_PARAMETERS`
+    /// is among the removed variables.
+    #[test]
+    fn every_launcher_holds_the_hooks_rule_for_a_config_count_set() {
+        let malformed: [(Vec<(&str, &str)>, &str); 4] = [
+            (
+                vec![("GIT_CONFIG_COUNT", "x")],
+                "GIT_CONFIG_COUNT must contain unsigned decimal digits and fit the platform count, so the hooks start no Git with it: unset GIT_CONFIG_COUNT with its GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>, or set them whole",
+            ),
+            (
+                vec![("GIT_CONFIG_KEY_0", "a.b"), ("GIT_CONFIG_VALUE_0", "v")],
+                "GIT_CONFIG_KEY_0 is set and GIT_CONFIG_COUNT is absent or empty, so the hooks start no Git with it: unset GIT_CONFIG_KEY_0, or set GIT_CONFIG_COUNT with every pair below it",
+            ),
+            (
+                vec![
+                    ("GIT_CONFIG_COUNT", "1"),
+                    ("GIT_CONFIG_KEY_0", "a.b"),
+                    ("GIT_CONFIG_VALUE_0", "v"),
+                    ("GIT_CONFIG_KEY_1", "c.d"),
+                ],
+                "GIT_CONFIG_KEY_1 is set beside GIT_CONFIG_COUNT=1, which Git does not read it under, so the hooks start no Git with it: set GIT_CONFIG_COUNT with exactly the pairs below it",
+            ),
+            (
+                vec![("GIT_CONFIG_COUNT", "1")],
+                "GIT_CONFIG_COUNT=1 and GIT_CONFIG_KEY_0 is not set, so the hooks start no Git with it: set every GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> below the count, or unset them all",
+            ),
+        ];
+        for (set, words) in malformed {
+            assert_eq!(hooks_environment(env(&set)).unwrap_err(), words);
+            assert_eq!(
+                inherited_config_refusal(&env(&set)).as_deref(),
+                Some(
+                    words
+                        .replace("the hooks start", "deep-diff-forge starts")
+                        .as_str()
+                ),
+                "{set:?}"
+            );
+        }
+        let well = env(&[
+            ("PATH", "/usr/bin"),
+            ("GIT_CONFIG_COUNT", "01"),
+            ("GIT_CONFIG_KEY_0", "safe.directory"),
+            ("GIT_CONFIG_VALUE_0", "*"),
+        ]);
+        assert_eq!(inherited_config_refusal(&well), None);
+        assert_eq!(
+            names(&config_count_set(&well, PRODUCT_START).unwrap()),
+            ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"]
+        );
+        assert_eq!(inherited_config_refusal(&env(&[("PATH", "/x")])), None);
+        assert!(ENV_REMOVED.contains(&"GIT_CONFIG_PARAMETERS"));
+        assert!(!ENV_REMOVED.contains(&"GIT_CONFIG_COUNT"));
     }
 
     #[test]

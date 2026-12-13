@@ -1146,6 +1146,15 @@ fn acquire_change(
             "repo {sent}: {ROOT_REPLACED}"
         )));
     }
+    // A malformed `GIT_CONFIG_COUNT` set in this server's environment starts no Git (lane C2.9 of
+    // 0.11.3, Vesper's answer 1, item 1: the hooks' rule at every launcher); said here, before the
+    // first Git call, whose failure would be told without words. The words name variables only.
+    if let Some(words) = deep_diff_forge_patch::inherited_config_refusal() {
+        return Err(RpcError::new(
+            crate::protocol::GIT_FAILED,
+            format!("repo {sent}: {words}"),
+        ));
+    }
     let mut options = change_options(bool_param(params, "include_untracked")?);
     // Git looks for the repository no higher than the widest root that holds the path (lane C2
     // of 0.11.2, C2.2): a repository above the roots was found, and refused with words that told

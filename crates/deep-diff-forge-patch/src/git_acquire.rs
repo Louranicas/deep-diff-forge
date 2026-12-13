@@ -401,6 +401,18 @@ fn caller_config_count(options: &GitAcquireOptions) -> Result<usize, GitAcquireE
     }
 }
 
+/// Why no Git is started from this process's environment: its `GIT_CONFIG_COUNT` set is not well
+/// formed (`deep_diff_forge_core::git::inherited_config_refusal`, the hooks' rule, with words that
+/// name the variable and never a configuration key or value); `None` where the set is well formed
+/// or absent (lane C2.9 of 0.11.3, Vesper's answer 1, item 1). Every Git call started from the
+/// inherited environment ([`GitEnvironment::Inherited`]) asks it; `review_change` asks it before
+/// its first Git call, so that its words reach the client.
+#[must_use]
+pub fn inherited_config_refusal() -> Option<String> {
+    let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    deep_diff_forge_core::git::inherited_config_refusal(&vars)
+}
+
 /// The scopes Git calls protected (git-config(1), "Protected configuration"): the user's global
 /// file, the system file, and the command line or `GIT_CONFIG_*` environment (kept: see
 /// [`caller_config_count`]). Whoever can write them can already run code as the user without
@@ -594,6 +606,11 @@ impl Runner<'_> {
             .args(args);
         match &self.options.environment {
             GitEnvironment::Inherited => {
+                // (lane C2.9 of 0.11.3: a malformed inherited `GIT_CONFIG_COUNT` set starts no
+                // Git, as in the hooks; `GIT_CONFIG_PARAMETERS` is among `ENV_REMOVED`)
+                if let Some(words) = inherited_config_refusal() {
+                    return Err(GitAcquireError::InvalidSelection { detail: words });
+                }
                 for name in deep_diff_forge_core::git::ENV_REMOVED {
                     cmd.env_remove(name);
                 }
