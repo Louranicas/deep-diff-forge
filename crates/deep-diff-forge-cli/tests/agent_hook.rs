@@ -10139,6 +10139,25 @@ fn a_repository_the_user_hides_with_a_ceiling_stays_hidden() {
     assert_eq!(shown(&log), Vec::<String>::new());
 }
 
+/// A stop that let the agent stop and named the one thing not judged: the directory `pruned`,
+/// no longer a working tree, where a failure stands. Panics with what the stop said otherwise
+/// (a stop that ran out of time says so, and is not this).
+fn pruned_stands(decision: &Value) {
+    let said = allowed(decision);
+    assert!(
+        said.starts_with(
+            "deep-diff-forge: 1 thing in this project is not judged: the directory \""
+        ) && said.ends_with("/pruned\" (no longer a working tree; a failure stands there)."),
+        "{said}{}",
+        what_the_hooks_did()
+    );
+}
+
+/// A stop that let the agent stop and said nothing: everything it was given was judged clean.
+fn said_nothing(decision: &Value) {
+    assert_eq!(decision, &Value::Null, "{decision}{}", what_the_hooks_did());
+}
+
 /// Fourteenth independent review of the hooks, HR14-L-2, as reproduced: a linked tree beside
 /// the project whose `.git` file and administrative directory were removed (or its `.git`
 /// file, and then `git worktree prune`, which a stop advises). Git places its directory in no
@@ -10189,9 +10208,12 @@ fn a_tree_no_longer_listed_stands_while_its_directory_does() {
         shown(&log)
     );
 
-    // `both` is gone: what blocked there is forgotten
+    // `both` is gone: what blocked there is forgotten. Each stop below is asserted to have
+    // judged what it was given and to say what it said on a quiet machine (lane TESTS-2 of
+    // 0.11.3: a stop that ran out of time was dropped here, and a later assertion went red
+    // without its words), so a red here names the stop's own words.
     std::fs::remove_dir_all(&both).unwrap();
-    let _ = stop_from(&root, "s", &script);
+    pruned_stands(&stop_from(&root, "s", &script));
     let left = remembered_lines();
     assert!(left.len() < before.len() && !left.is_empty(), "{left:?}");
     // `pruned` is a tree again, made in its emptied directory: forgotten when the judge's
@@ -10199,10 +10221,10 @@ fn a_tree_no_longer_listed_stands_while_its_directory_does() {
     for entry in std::fs::read_dir(&pruned).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
-    let _ = stop_from(&root, "s", &script);
+    pruned_stands(&stop_from(&root, "s", &script));
     assert_eq!(remembered_lines(), left, "an emptied directory stands");
     linked_tree(&root, &pruned, "again");
-    let _ = stop_from(&root, "s", &script);
+    said_nothing(&stop_from(&root, "s", &script));
     assert_eq!(remembered_lines(), Vec::<String>::new());
     assert_eq!(the_state()["trees"], json!({}));
 
@@ -10221,7 +10243,7 @@ fn a_tree_no_longer_listed_stands_while_its_directory_does() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
     linked_tree(&root, &pruned, "once-more");
-    let _ = stop_from(&pruned, "s", &script);
+    said_nothing(&stop_from(&pruned, "s", &script));
     assert_eq!(
         remembered_lines(),
         Vec::<String>::new(),
