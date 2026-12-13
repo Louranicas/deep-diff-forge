@@ -185,8 +185,9 @@ fn an_escaped_pipe_holder_cannot_outlive_the_post_exit_grace() {
     let cont = dir.0.join("cont");
     let holder = mark(42, 0);
     let script = format!(
-        "{}setsid sh -c 'exec sleep {holder}' 2>/dev/null & printf 'partial'; exit 3",
-        stop_the_caller(&cont)
+        "{}setsid sh -c 'exec sleep {holder}' 2>/dev/null & {}printf 'partial'; exit 3",
+        stop_the_caller(&cont),
+        own_session("$!")
     );
     let got = run_bounded(&mut sh(&script), &[], limits(1 << 20));
     let returned = uptime();
@@ -241,7 +242,10 @@ fn an_output_over_the_cap_is_refused_even_when_the_leader_exited() {
     assert_eq!(kept.stdout, b"12345");
     // over the cap, with standard error held past the bound by a process out of the group
     let holder = mark(43, 0);
-    let script = format!("setsid sh -c 'exec sleep {holder}' >/dev/null & printf 123456; exit 0");
+    let script = format!(
+        "setsid sh -c 'exec sleep {holder}' >/dev/null & {}printf 123456; exit 0",
+        own_session("$!")
+    );
     let held = run_bounded(&mut sh(&script), &[], limits(5));
     end(&holder);
     assert!(

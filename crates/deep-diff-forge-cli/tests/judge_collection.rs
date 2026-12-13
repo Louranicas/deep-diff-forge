@@ -44,9 +44,9 @@ const REAP_STALL: &str = "2";
 ///   seconds, waits until the hook is stopped, leaves a `sleep` of its own group holding its
 ///   output, and prints it: all while the hook cannot run;
 /// - `reapstall`: leaves a process outside its group (`setsid`) holding its output for 0.15 s,
-///   and a helper outside its group that waits, busy, until the judge's `/proc` entry is gone
-///   (the hook has reaped it) and then stops the hook for [`REAP_STALL`] seconds (once a case);
-///   then prints it.
+///   and a helper outside its group (waited for until its session is its own) that waits, busy,
+///   until the judge's `/proc` entry is gone (the hook has reaped it) and then stops the hook for
+///   [`REAP_STALL`] seconds (once a case); then prints it.
 ///
 /// A patch that is not a stop's change (the probe a session's start asks about) is passed whole.
 /// It logs `ASKED` (with its parent's name, the patch's digest, files and arguments), `STOPPED`
@@ -95,7 +95,9 @@ reapstall)
   i=0
   until [ "$(cut -d' ' -f6 "/proc/$h/stat" 2>/dev/null)" = "$h" ]; do i=$((i + 1)); [ "$i" -gt 500 ] && break; sleep 0.01; done
   hook=$PPID; me=$$
-  setsid sh -c "while [ -e /proc/$me ]; do :; done; kill -STOP $hook; echo \"STOPPED-AFTER-REAP \$(cut -d' ' -f1 /proc/uptime)\" >> '$here/judge.log'; sleep @REAP_STALL@; echo \"CONTINUED \$(cut -d' ' -f1 /proc/uptime)\" >> '$here/judge.log'; kill -CONT $hook" </dev/null >/dev/null 2>&1 & ;;
+  setsid sh -c "while [ -e /proc/$me ]; do :; done; kill -STOP $hook; echo \"STOPPED-AFTER-REAP \$(cut -d' ' -f1 /proc/uptime)\" >> '$here/judge.log'; sleep @REAP_STALL@; echo \"CONTINUED \$(cut -d' ' -f1 /proc/uptime)\" >> '$here/judge.log'; kill -CONT $hook" </dev/null >/dev/null 2>&1 & s=$!
+  i=0
+  until [ "$(cut -d' ' -f6 "/proc/$s/stat" 2>/dev/null)" = "$s" ]; do i=$((i + 1)); [ "$i" -gt 500 ] && break; sleep 0.01; done ;;
 esac
 cat "$here/doc"
 echo "ANSWERED $(now) exit $code" >> "$here/judge.log"

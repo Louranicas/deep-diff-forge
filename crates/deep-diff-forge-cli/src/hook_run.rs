@@ -15720,8 +15720,11 @@ mod tests {
                 class: ReasonClass::TimeJudgeStopped,
             }
         );
-        // exited 0 while a process outside its group holds its standard output
-        let held = "#!/bin/sh\nsetsid sleep 3 2>/dev/null &\nprintf '{'\nexit ";
+        // exited 0 while a process outside its group holds its standard output (it is out of the
+        // group only once its setsid has run: until then the group's kill at the judge's exit
+        // ends it, the pipe closes and the output is collected, so the judge waits until the
+        // holder's session is its own, as the stand-ins of `tests/judge_collection.rs` do)
+        let held = "#!/bin/sh\nsetsid sleep 3 2>/dev/null & h=$!\ni=0\nuntil [ \"$(cut -d' ' -f6 /proc/$h/stat)\" = \"$h\" ]; do i=$((i + 1)); [ $i -gt 500 ] && break; sleep 0.01; done\nprintf '{'\nexit ";
         let opening = "the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed";
         let (uncollected, halt) = answer(&program("exits-0", &format!("{held}0\n")));
         assert_eq!(
