@@ -13,11 +13,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   would look into could not be looked at …") where 0.11.1 answered. Git cannot search such a directory
   either: for modes 000 and 0400 and another owner's closed directory, Git 2.56.1's untracked listing
   got EACCES at its `.git` and under it, and nothing outside the roots was opened (measured by the
-  shim and the inotify watch of the lane; there is no `strace` on the measuring machine). The directory is now passed and not entered when the kernel refuses this process, by its effective credentials, a search of it (`faccessat` with `X_OK` and `AT_EACCESS`, through `rustix`) and the look at its `.git` fails with EACCES, each decided on the raw error number. A directory the
+  shim and the inotify watch of the lane; there is no `strace` on the measuring machine). The directory is now passed and not entered when the kernel refuses this process, by its effective credentials, a search of it (its parent opened as a directory without following its final component if that component is a link, `O_DIRECTORY | O_NOFOLLOW` (an earlier component replaced concurrently: L3b), and `faccessat` on the directory itself with `X_OK`, `AT_EACCESS` and `AT_SYMLINK_NOFOLLOW`, through `rustix`) and the look at its `.git` fails with EACCES, each decided on the raw error number, and a subsequent no-follow type
+  check through the same parent descriptor still reports a directory. A directory the
   account may search but whose `.git` it may not look at (an ACL that denies reading `.git`'s
   attributes, possible on macOS), EPERM, or any other error still refuses the read. This relies on
   the Git the server starts running with the server's own credentials and security context
-  (`SECURITY.md`, L2f). A file Git lists in a directory it may read but not search is still
+  (`SECURITY.md`, L2f). By reading the Linux raw backend of rustix 1.1.6; not measured: when the
+  kernel returns ENOSYS for `faccessat2`, this flag combination has no fallback. The review is
+  refused as in 0.11.2. A file Git
+  lists in a directory it may read but not search is still
   refused, as is a `.git` file this account may not read.
 - **Reports differently: a path or a component too long to look at.** Where a filesystem lookup
   a review needs fails because the path is too long for the system (4,096 bytes or more on
@@ -316,6 +320,91 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   `本Command::new_unchecked(x)` and `本Err(e) => {}` do not match their respective patterns. The
   `unsafe_added` keyword check still recognizes when `unsafe` is part of a longer Rust identifier.
 - `tool.scorer_sha256` changes.
+
+### Changed (lane UNI-4: a Python or JavaScript call whose name is spelled another way is read; four limits stated)
+
+- **A Python or JavaScript call whose name is spelled another way is reported** (register KI-394).
+  Python reads an identifier by its NFKC form, so `ｅval(y)`, `𝐞val(y)` and `ſubprocess.run(x)` call
+  `eval` and use `subprocess` (Python 3.15.2's `ast` reads those names); JavaScript reads an escape
+  in a name as its letter, so `\u0065val(y)` and `\u{65}val(y)` call `eval` (node v24.22.1 reaches
+  it). No release from 0.8.3 to the 0.11.2 candidate reported these (measured on six binaries). A
+  second reading of each Python line that holds a character past ASCII, and of each JavaScript or
+  TypeScript line that holds `\u`, now reads the tokens of the rules that read code with their name
+  parts in such a spelling: a Python character whose NFKC form is ASCII name text (a table of 944
+  characters printed and checked by `scripts/nfkc_ascii_table.py` from the pinned Unicode 18.0.0
+  files), a JavaScript escape (`\uXXXX` or `\u{…}`) that spells an ASCII letter, digit, `_` or `$`.
+  Every other byte of a token (a keyword, `True`, `new`, `true`, punctuation) is read only as
+  written: Python 3.15.2 refuses `ｒaise NotImplementedError` and `ｄef test_x`, node v24.22.1 refuses
+  `\u006eew Function` and `c\u0061tch`, and none of these is reported. The plain reading is kept: an
+  item either reading finds is one item, and an item only the second reading finds is new, never one
+  release 0.8.3 listed, so it never takes the place of one of those in the list of 32.
+- **Reports more than 0.11.2.** The second reading can add lexical evidence for differently spelled
+  identifiers in Python, JavaScript and TypeScript. A match identifies a source location. A
+  declaration or TypeScript method signature can also match, and a called name can refer to a local
+  binding. The seven signal families include test and stub patterns as well as call patterns
+  (`dynamic_eval`, `process_spawn`, `network_fetch`, `test_removed`, `test_skipped`,
+  `trivial_assert`, `stub_added`). On the comparison corpus (7,715 patches) one item more and none
+  less against the 0.11.2 candidate, the integration base and the published 0.11.1, plain and with
+  every listed item compared: line 2 of the evaluation corpus's own `evidence/python-nfkc-eval`
+  (`result = ｅval(expr)`), a true item, which the evaluation corpus now expects (154 declared
+  exceptions: 126 missed evidence items, three missed ranking pairs and 25 evidence false
+  positives). On 2,400 generated lines, 823 of them with a keyword spelled another way as a name in
+  a statement before the call (and 154 with a longer name that holds one, `ｃlass_ = 1`), each beside
+  what Python 3.15.2 and node v24.22.1 read, no call either reaches was missed. Other measured false
+  matches include: a letter past ASCII, or an escape of one, beside a spelled token (`éｅval(y)`,
+  `\u{e9}\u0065val(y)`), a `$` after a spelled `XMLHttpRequest` or `child_process` (`new
+  \u0058MLHttpRequest$()`), a combining mark before a spelled token, and a fold to `_` at the start
+  of a name (`＿_import__(`), which Python refuses there. Two measured Python inputs illustrate these
+  limits. In the first, insert one U+0301 COMBINING ACUTE ACCENT immediately before the identifier
+  in `r = subproceｓｓ.run(x)`; the ranker reports `process_spawn`. In the second, `m = ＿_import__(n)`
+  begins the identifier with U+FF3F FULLWIDTH LOW LINE; the ranker reports `dynamic_eval`. CPython
+  3.15.2 rejects both inputs at that character. With the whole-line keyword rule removed, the second
+  reading can match source text that the interpreter rejects. The following fixtures contain a
+  differently spelled keyword outside the matched token. The removed Python definition produces
+  `test_removed`; the added expressions produce `dynamic_eval`. Measured on this lane's build,
+  CPython 3.15.2 (`compile`) or node v24.22.1 (`vm.Script`) rejects each, and no release reports
+  any: `ａsync def ｔest_x(): pass` (removed), `ｎot ｅval(y)`, `r = ｅval(y) ｉf c ｅlse d`, `ｒeturn
+  ｅval(y)`, `ａwait ｅval(y)`, `ｒaise ｅval(y)`, `r = \u0065val(y) \u0069f c;` and `\u0072eturn
+  \u0065val(y);`. (KI-394, stated: a false item on text that is not a program.)
+- **Reports less than 0.11.2:** nothing (the corpus figures above). A new item can still change
+  which later items of a full list of 32 are shown, as any new item can. The file's signals and
+  score use the full evidence before truncation. Each distinct evidence signal contributes its
+  weight once per file.
+- **Stated: the table's Unicode version.** The table is Unicode 18.0.0's. Python 3.15.2 has Unicode
+  17.0.0 and refuses a name holding U+209D, U+209E or U+209F (subscript w, y, z), which this reading
+  reads as `w`, `y`, `z`: a false item at most. The table is not described as Python's own: a test
+  holds it equal to Python 3.15.2's answer for every other character.
+- **Stated, not built: a module named in a string with escapes.** `require("child\u005fprocess")`
+  and `require("\x63hild_process")` are reported by no release; node requires `child_process` in
+  each. A string is data, and a name assembled or escaped inside one is the documented limit of a
+  call assembled at run time from strings.
+- **Stated, open (KI-393), for the readers.** In the tested shell command and YAML mapping, the
+  ranker treats the invisible character before the hash as part of the word. Bash 5.3.15 reads the
+  command name through the hash. PyYAML 6.0.3 retains the hash in the tested plain mapping key. With
+  U+FEFF at file start PyYAML treats the fixture line as a comment, while the ranker still matches
+  it. GitHub's workflow parser was not measured. (KI-393)
+- **Stated, open (KI-405), for the readers; by make's manual; make was not run.** A `Makefile` is
+  read with the shell's comment rule, so `FOO = a# curl http://x/y` raises `network_fetch` on every
+  release measured (0.8.3 to the 0.11.2 candidate), where make, by its manual, reads `#` and what
+  follows as a comment outside a recipe.
+- **Stated, open (KI-395), for the readers.** In JavaScript and TypeScript, `$` after
+  `XMLHttpRequest` or `child_process`, and an identifier escape that spells a name character next to
+  a token (`\u{61}eval(`, `XMLHttpRequest\u0041`), do not stop a match, though node reads one longer
+  name; `\u{e9}eval(` is KI-379's case spelled with an escape (KI-395). Measured on the build of
+  this lane, the second reading adds to this family where the token itself is spelled with an
+  escape: `new \u0058MLHttpRequest$()`, `new \u0058MLHttpRequest\u{24}()`, `new
+  \u0058MLHttpRequest\u0024()`, `\u0063hild_process$.exec(c)` and `x = \u{e9}\u0065val(y)` are
+  reported by it and by no release; `new \u0058MLHttpRequest\u0041()` is not (the escape is read as
+  `A`).
+- **Stated, a design limit (KI-399), for Luke.** A flagged module, callable or receiver bound to
+  another name is reported where a line holds the flagged token and nowhere else: measured on every
+  release from 0.8.3 to the 0.11.2 candidate, each line added alone, `import subprocess as sp` and
+  `sp.run(x)`, `xself.skipTest("fixture")`, `const e = eval; e(y);`, `window.fetch(u)`, `import
+  osexec "os/exec"` and `osexec.Command(y)`, `use std::process::{Command as XCommand};` and
+  `XCommand::new("sh")` raise nothing, while a JavaScript `require("child_process")` and a Rust `use
+  std::process::Command as XCommand;` raise `process_spawn` on their own line. There is no parser in
+  the evidence path; reading bindings would need one for each language, and the file around the
+  hunk.
 
 ### Fixed
 
@@ -715,6 +804,21 @@ changes (register KI-362, its six items of 2026-12-06).
   by this command; run them with: just ci)" to a user of the binary, who has no justfile; it now
   says "(not run by this command; they run from a clone of the repository: scripts/ci_local.sh, or
   just ci)". The `--json` form, which has no such words, is unchanged.
+
+### Dependencies (lane DEPS-4: serde 1.0.229 was yanked)
+
+- **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230**: the three 1.0.229 releases
+  were yanked on crates.io on 2026-12-08 at 22:55 UTC (the registry's record of each version), and
+  `cargo audit --deny warnings` and `cargo deny --locked check` refuse a yanked crate. On
+  `9dc1d28f`, both cargo-audit checks and both cargo-deny checks failed when run separately. The
+  review crate's exact pin moves to `=1.0.230`; both lock files move by the three crates' version
+  and checksum lines only. The regenerated SBOM updates the three package entries, the
+  relationship references to their SPDX IDs, the creation timestamp and the document namespace.
+  After it, both audits and both cargo-deny runs pass, and `cargo +1.88.0 check --workspace
+  --all-targets --locked` passes. Compared with the build of `9dc1d28f`, this build produced
+  identical standard output, standard error and exit status for all 7,715 corpus patches supplied
+  via `--stdin-patch` in each of four forms (`--json`, `--rank --json`, `--diagnostics --json`,
+  `--diagnostics`), giving 0 differences in 30,860 paired comparisons (lane DEPS-4)
 
 ## [0.11.2] - 2026-12-08
 

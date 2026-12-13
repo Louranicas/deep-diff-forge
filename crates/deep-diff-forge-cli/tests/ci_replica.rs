@@ -352,12 +352,23 @@ fn the_test_step_is_one_script_and_never_stops_at_the_first_failing_binary() {
         stops.is_empty(),
         "these runs of the workspace's tests stop at the first failing test binary: {stops:?}"
     );
+    // (and, before them, asks the test targets for their lists: two calls with `--list`, which
+    // run no test; lane TESTS-1, KI-396)
     assert_eq!(
         step.lines()
             .filter(|line| line.contains("cargo test --workspace"))
+            .filter(|line| !line.contains(" -- --list "))
             .count(),
         2,
         "scripts/test_step.sh runs the workspace's tests in two passes"
+    );
+    assert_eq!(
+        step.lines()
+            .filter(|line| line.contains("cargo test --workspace"))
+            .filter(|line| line.contains(" -- --list "))
+            .count(),
+        2,
+        "scripts/test_step.sh lists the test targets' tests, and those ignored, before its passes"
     );
 }
 
