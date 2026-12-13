@@ -208,6 +208,7 @@ fn hook_in_owned(
         let above = git_above(&dir);
         (dir, above)
     });
+    let ran = Ran::begin(event, extra, input);
     let mut child = command.spawn().unwrap();
     let out = if let Some(owner) = owner {
         owned_output(owner, child, input.to_string().as_bytes())
@@ -220,6 +221,7 @@ fn hook_in_owned(
             .unwrap();
         child.wait_with_output().unwrap()
     };
+    ran.end(&out);
     if let Some((dir, above)) = made {
         let above = above.or_else(|| git_above(&dir));
         note_what_a_hook_met(event, input, &dir, above);
@@ -2527,17 +2529,29 @@ fn stop_from_owned(cwd: &Path, session: &str, judge: &Path, owner: Option<&Stops
         |_| {},
         owner,
     );
-    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    assert_eq!(
+        (code, stderr.as_str()),
+        (0, ""),
+        "{stdout}{}",
+        what_the_hooks_did()
+    );
     if stdout.is_empty() {
         Value::Null
     } else {
-        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"))
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{e}: {stdout:?}{}", what_the_hooks_did()))
     }
 }
 
-/// The reason a stop was blocked with; panics when it was not blocked.
+/// The reason a stop was blocked with; panics when it was not blocked, with what the hooks of
+/// the test did ([`what_the_hooks_did`]).
 fn blocked(decision: &Value) -> &str {
-    assert_eq!(decision["decision"], "block", "{decision}");
+    assert_eq!(
+        decision["decision"],
+        "block",
+        "{decision}{}",
+        what_the_hooks_did()
+    );
     decision["reason"].as_str().unwrap()
 }
 
@@ -2546,15 +2560,19 @@ fn stop_words(decision: &Value) -> &str {
     decision["reason"]
         .as_str()
         .or_else(|| decision["systemMessage"].as_str())
-        .unwrap_or_else(|| panic!("the stop said nothing: {decision}"))
+        .unwrap_or_else(|| panic!("the stop said nothing: {decision}{}", what_the_hooks_did()))
 }
 
 /// The message of a stop that was allowed with something said; panics on a block or silence.
 fn allowed(decision: &Value) -> &str {
-    assert!(decision.get("decision").is_none(), "{decision}");
+    assert!(
+        decision.get("decision").is_none(),
+        "{decision}{}",
+        what_the_hooks_did()
+    );
     decision["systemMessage"]
         .as_str()
-        .unwrap_or_else(|| panic!("the stop said nothing: {decision}"))
+        .unwrap_or_else(|| panic!("the stop said nothing: {decision}{}", what_the_hooks_did()))
 }
 
 /// Independent review of the hooks, HR-H-1. The repository that was judged was the one the
@@ -4051,10 +4069,11 @@ fn the_state_of_a_session_is_in_the_users_state_directory_or_the_hook_says_it_ha
         command.env("XDG_STATE_HOME", &xdg);
     });
     assert!(stdout.contains("check_suppressed"), "{stdout}");
-    // four files: the state, the list of commits that were there when the session began,
-    // the session's lock, which a hook holds while it writes, and (since hook state v12) the
-    // user's key its digests are made with
-    assert_eq!(files(&xdg.join("deep-diff-forge/hooks")), 4);
+    // five files: the state, the list of commits that were there when the session began,
+    // the list of the refs there were then (since hook state v14), the session's lock, which a
+    // hook holds while it writes, and (since hook state v12) the user's key its digests are
+    // made with
+    assert_eq!(files(&xdg.join("deep-diff-forge/hooks")), 5);
     assert_eq!(files(&sessions()), 0);
     let (_, stdout, _) = hook_in("post-tool", &[], &event, |command| {
         command
@@ -4062,7 +4081,7 @@ fn the_state_of_a_session_is_in_the_users_state_directory_or_the_hook_says_it_ha
             .current_dir(&root);
     });
     assert!(stdout.contains("check_suppressed"), "{stdout}");
-    assert_eq!(files(&sessions()), 4);
+    assert_eq!(files(&sessions()), 5);
     assert!(!root.join("relative").exists());
     // nothing of a session's state is kept in the repository: only the project's ledger
     // (F13.b: its baseline and the start of each session), and the policy record with the
@@ -4302,7 +4321,14 @@ fn commits_the_session_made_are_judged_wherever_a_ref_names_them() {
     git(&root, &["push", "--quiet", "origin", "main"]);
     start(&root, "11b");
     silence_a_lint(&root);
-    git(&root, &["commit", "--quiet", "-am", "work"]);
+    // (a message of its own, register KI-398: with 2b's message, parent, tree and identity, a
+    // commit made in the same second as 2b's is 2b's very commit, which `HEAD`'s reflog named
+    // when session 11b began and whose FAIL the ledger holds, and the stop then says nothing by
+    // the stated rule: `a_commit_made_again_as_the_object_a_stop_failed_is_not_the_later_sessions`)
+    git(
+        &root,
+        &["commit", "--quiet", "-am", "work, pushed and put back"],
+    );
     let work = short(&root, "HEAD");
     git(&root, &["push", "--quiet", "origin", "main"]);
     git(&root, &["reset", "--quiet", "--hard", base]);
@@ -5892,12 +5918,25 @@ fn a_commit_is_judged_by_its_own_change_on_an_older_branch_after_a_pull_and_a_re
     commit_all(&root, "main moves on");
     git(&root, &["rebase", "--quiet", "main", "topic"]);
     let before = runs(&log);
-    assert_eq!(stop_from(&root, "rebase", &script), Value::Null);
+    // (lane HOOKS-2, register KI-401: `topic`, a ref this session made, leads to the pulled
+    // commit, whose FAIL the ledger holds: that is named, and nothing else is said)
+    let standing = format!(
+        "deep-diff-forge: Commit {pulled_id} has a recorded FAIL in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not.",
+        pulled_id = git(&root, &["rev-parse", &pulled]).trim()
+    );
+    assert_eq!(
+        stop_from(&root, "rebase", &script),
+        json!({"systemMessage": standing})
+    );
     let mut seen = shown(&log)[before..].to_vec();
     seen.sort();
     assert_eq!(seen, ["m.rs", "t.rs"]);
-    // all three are remembered: the next stop asks the judge nothing
-    assert_eq!(stop_from(&root, "rebase", &script), Value::Null);
+    // all three are remembered: the next stop asks the judge nothing (and counts the line)
+    let again = allowed(&stop_from(&root, "rebase", &script)).to_owned();
+    assert!(
+        again.contains("a commit with a recorded verdict"),
+        "{again}"
+    );
     assert_eq!(runs(&log), before + 2);
 }
 
@@ -10453,12 +10492,14 @@ fn three_files(state: &Path) -> [Vec<u8>; 3] {
 /// in the middle of a session (v10: a failure that blocked, a commit judged FAIL), one a build
 /// of this tree wrote in v11, and one each in v12 and v13 with the key its digests were made
 /// with (`tests/fixtures/hook-state/`, each directory's `ORIGIN` says which binary, by its
-/// SHA-256). Each is written as v13 at the first stop with its base, its list of commits and
+/// SHA-256). Each is written as v14 at the first stop with its base, its list of commits and
 /// its judged commits kept: the commit is not judged again (one run of the judge at each
 /// stop, for the working tree). A state before v12 kept unkeyed digests, which v12 empties
 /// (lane H3): the failure that blocked under it blocks once more, and then stands; a v12 or
 /// v13 state, read under its own key, says FAIL STANDS at once. v13 adds the set of guard
-/// changes, empty from an older schema (F6.b).
+/// changes, empty from an older schema (F6.b). v14 adds the record of the refs there were when
+/// the session began, `"before"` from an older schema: such a session's stops name no commit
+/// with a recorded verdict, as before (lane HOOKS-2, register KI-401).
 #[test]
 fn every_schema_since_the_last_release_is_read() {
     for (name, files) in fixtures() {
@@ -10495,7 +10536,8 @@ fn every_schema_since_the_last_release_is_read() {
             "{name}: the commit judged before was asked again"
         );
         let now: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
-        assert_eq!(now["schema"], "deep-diff-forge.hook-state.v13", "{name}");
+        assert_eq!(now["schema"], "deep-diff-forge.hook-state.v14", "{name}");
+        assert_eq!(now["project"]["refs"], "before", "{name}");
         // the set of guard changes: the fixture's, or empty from a schema before v13 (F6.b)
         let guards = captured.get("guards").cloned().unwrap_or_else(|| json!([]));
         assert_eq!(now["guards"], guards, "{name}");
@@ -10555,7 +10597,7 @@ fn a_state_older_than_the_last_release_is_refused_with_its_name() {
     assert!(
         said.starts_with(&stateless("state.older")) && said.contains(
 
-            "is of schema v9, written by a deep-diff-forge older than the last release; this one reads v10 to v13, and nothing is recorded over it ("
+            "is of schema v9, written by a deep-diff-forge older than the last release; this one reads v10 to v14, and nothing is recorded over it ("
         ) && said.contains(REMOVING_COSTS),
         "{said}"
     );
@@ -10575,7 +10617,7 @@ fn a_state_older_than_the_last_release_is_refused_with_its_name() {
     assert!(runs(&log) >= 1, "the tree was not judged");
 }
 
-/// Rules V5 and V1: a state of a newer schema (here v14 with a member this build does not
+/// Rules V5 and V1: a state of a newer schema (here v15 with a member this build does not
 /// know, and v999999) is refused by its name with the range this build reads; no hook writes
 /// the state, its list of commits or its list of judged commits (a stop, a continuing stop, an
 /// advice hook, a session's start), none leaves a partial file, and none advises removing
@@ -10588,7 +10630,7 @@ fn a_newer_state_is_refused_and_kept_byte_for_byte() {
     let root = captured_repository(&scratch);
     let state = place_fixture(&files, &root);
     let (script, log, _) = failing_judge(&scratch);
-    for number in [14_u32, 999_999] {
+    for number in [15_u32, 999_999] {
         let mut newer: Value =
             serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
         newer["schema"] = json!(format!("deep-diff-forge.hook-state.v{number}"));
@@ -10596,7 +10638,7 @@ fn a_newer_state_is_refused_and_kept_byte_for_byte() {
         std::fs::write(&state, newer.to_string()).unwrap();
         let before = three_files(&state);
         let refused = format!(
-            "is of schema v{number}, written by a newer deep-diff-forge; this one reads v10 to v13, and nothing was written over it"
+            "is of schema v{number}, written by a newer deep-diff-forge; this one reads v10 to v14, and nothing was written over it"
         );
         for active in [false, true] {
             let (code, stdout, _) = hook(
@@ -10671,7 +10713,7 @@ fn a_hook_never_writes_over_a_newer_state_placed_while_it_runs() {
     let root = captured_repository(&scratch);
     let state = place_fixture(&files, &root);
     let mut newer: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
-    newer["schema"] = json!("deep-diff-forge.hook-state.v14");
+    newer["schema"] = json!("deep-diff-forge.hook-state.v15");
     let newer_file = scratch.join("newer.json");
     std::fs::write(&newer_file, newer.to_string()).unwrap();
     let (script, log, exit_file) = (
@@ -10710,7 +10752,7 @@ fn a_hook_never_writes_over_a_newer_state_placed_while_it_runs() {
         + decision["reason"].as_str().unwrap_or_default();
     assert!(
         said.contains("The hook could not keep its state (its state could not be saved: this session's state file ")
-            && said.contains("is now of schema v14, written by a newer deep-diff-forge"),
+            && said.contains("is now of schema v15, written by a newer deep-diff-forge"),
         "{decision}"
     );
     assert_eq!(runs(&log), 2);
@@ -10782,7 +10824,8 @@ fn a_damaged_state_says_what_removing_it_costs() {
 
 /// Rule V10: the names of a session's files and its lock are the documented ones, and do not
 /// change from one schema to the next: `session-<the first 32 hex digits of the SHA-256 of the
-/// session's id>` with `.json` (the state), `.tips`, `.judged` and `.lock` (`flock`).
+/// session's id>` with `.json` (the state), `.tips`, `.refs` (since v14), `.judged` and `.lock`
+/// (`flock`).
 #[test]
 fn state_and_lock_names_are_the_documented_ones() {
     let scratch = Scratch::new("hook-state-names");
@@ -10801,7 +10844,7 @@ fn state_and_lock_names_are_the_documented_ones() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    let mut documented: Vec<String> = ["json", "judged", "lock", "tips"]
+    let mut documented: Vec<String> = ["json", "judged", "lock", "refs", "tips"]
         .map(|kind| format!("{stem}.{kind}"))
         .into();
     documented.insert(0, "key".to_owned());
@@ -18635,7 +18678,7 @@ fn no_state_file_confirms_a_line_of_the_patch() {
             assert!(!text.contains(&key_hex), "{} holds the key", path.display());
         }
     }
-    assert_eq!(the_state()["schema"], "deep-diff-forge.hook-state.v13");
+    assert_eq!(the_state()["schema"], "deep-diff-forge.hook-state.v14");
 }
 
 /// Lane H3, ruling 1: what emptying the keyed members costs (a migration, or a key that was
@@ -18668,10 +18711,16 @@ fn a_new_key_says_and_blocks_again_and_never_less() {
         "a new key forgot nothing: the advice was {said:?}"
     );
     assert_eq!(advice(), "");
-    // the failure blocks once more, and then stands
+    // the failure blocks once more, and then stands; the record of the refs at the start was
+    // bound under the old key and is UNJUDGED now, with the failure standing beside it (lane
+    // HOOKS-2, register KI-401: a binding that cannot be checked is said, never silent)
     blocked(&stop_as(&root, "s", &script, false));
+    let said = allowed(&stop_as(&root, "s", &script, false)).to_owned();
     assert!(
-        allowed(&stop_as(&root, "s", &script, false)).starts_with("deep-diff-forge: FAIL STANDS. ")
+        said.starts_with("deep-diff-forge: UNJUDGED. ")
+            && said.contains("this session's list of the refs there were when it began")
+            && said.contains("which stands"),
+        "{said}"
     );
     // a cause that holds once: held, then not; a new key: held again
     git(&root, &["checkout", "--quiet", "--", "a.rs"]);
@@ -21889,6 +21938,1073 @@ fn more_unread_files_than_are_named_are_counted_whole() {
         lines.len() == 33 && lines[32] == "and 2 more files",
         "agent check: {doc:#}"
     );
+}
+
+// ---- Lane HOOKS-2 of 0.11.3 (register KI-398, KI-401): what the hooks of a test did, said when
+// a member that wants an answer from a stop gets none; and two sessions' commits that are one
+// commit object ----
+
+/// The most hooks of one test thread [`RAN`] keeps, the latest.
+const RAN_KEPT: usize = 24;
+
+/// The most characters [`what_the_hooks_did`] shows of one output or file: its end.
+const SHOWN_CHARS: usize = 6_000;
+
+thread_local! {
+    /// The hooks this test's thread ran ([`hook_in_owned`]), the latest [`RAN_KEPT`].
+    static RAN: std::cell::RefCell<std::collections::VecDeque<Kept>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// One hook a test ran, as [`what_the_hooks_did`] says it: the event, the session (a member's
+/// case is its session), the directory, the arguments, when it began by the wall clock, how long
+/// it took by the monotonic clock and by the wall clock (two that differ much say the wall clock
+/// was stepped), its exit and its whole output.
+struct Ran {
+    event: String,
+    session: String,
+    cwd: String,
+    extra: Vec<String>,
+    wall: std::time::SystemTime,
+    began: std::time::Instant,
+}
+
+impl Ran {
+    fn begin(event: &str, extra: &[&str], input: &Value) -> Self {
+        Self {
+            event: event.to_owned(),
+            session: input["session_id"].as_str().unwrap_or_default().to_owned(),
+            cwd: input["cwd"].as_str().unwrap_or_default().to_owned(),
+            extra: extra.iter().map(|word| (*word).to_owned()).collect(),
+            wall: std::time::SystemTime::now(),
+            began: std::time::Instant::now(),
+        }
+    }
+
+    /// Kept, with what the hook's process gave: only its words, nothing read or run.
+    fn end(self, out: &std::process::Output) {
+        let took = self.began.elapsed();
+        let by_wall = std::time::SystemTime::now()
+            .duration_since(self.wall)
+            .map_or_else(
+                |e| format!("-{:.3}", e.duration().as_secs_f64()),
+                |d| format!("{:.3}", d.as_secs_f64()),
+            );
+        let at = self
+            .wall
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let line = format!(
+            "{} of session {:?} in {}, arguments {:?}: began at {at:.3} (wall clock, seconds since 1970), took {:.3} s (monotonic) and {by_wall} s (wall clock); exit {:?}\n  stdout ({} bytes): {:?}\n  stderr ({} bytes): {:?}",
+            self.event,
+            self.session,
+            self.cwd,
+            self.extra,
+            took.as_secs_f64(),
+            out.status.code(),
+            out.stdout.len(),
+            end_of(&String::from_utf8_lossy(&out.stdout)),
+            out.stderr.len(),
+            end_of(&String::from_utf8_lossy(&out.stderr)),
+        );
+        RAN.with(|ran| {
+            let mut ran = ran.borrow_mut();
+            if ran.len() == RAN_KEPT {
+                ran.pop_front();
+            }
+            ran.push_back(Kept {
+                line,
+                event: self.event,
+                session: self.session,
+                cwd: self.cwd,
+                extra: self.extra,
+            });
+        });
+    }
+}
+
+/// What [`RAN`] keeps of a hook.
+struct Kept {
+    line: String,
+    event: String,
+    session: String,
+    cwd: String,
+    extra: Vec<String>,
+}
+
+/// The last [`SHOWN_CHARS`] characters of `text`, said to be cut where they are.
+fn end_of(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= SHOWN_CHARS {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().skip(count - SHOWN_CHARS).collect();
+    format!(
+        "(the first {} characters are left out) {kept}",
+        count - SHOWN_CHARS
+    )
+}
+
+/// What the hooks of this test's thread did, for the words of a member that wanted an answer
+/// from a stop and did not get it ([`blocked`], [`stop_words`], [`allowed`], [`stop_from`]).
+/// Register KI-398: once, on CI, a stop printed nothing where a block was owed, and the failure
+/// named neither the case nor anything the stop did. Made only when such a member fails: the
+/// hooks the thread ran (their cases, times, exits and whole outputs), and for the last stop
+/// the judge's log beside its program, the session states, the files of the project's own
+/// directory (its ledger) and Git's refs, reflogs and commits with their times. What it shows
+/// is the hooks' own words, the judge stand-in's log, file names, ids and times: no file of a
+/// working tree is read.
+fn what_the_hooks_did() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("\n---- what the hooks of this test did (register KI-398) ----\n");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let _ = writeln!(out, "said at {now:.3} (wall clock)");
+    let last_stop = RAN.with(|ran| {
+        let ran = ran.borrow();
+        if ran.is_empty() {
+            out.push_str("(no hook was run on this thread)\n");
+        }
+        for kept in ran.iter() {
+            let _ = writeln!(out, "- {}", kept.line);
+        }
+        ran.iter()
+            .rev()
+            .find(|kept| kept.event == "stop")
+            .map(|kept| (kept.session.clone(), kept.cwd.clone(), kept.extra.clone()))
+    });
+    let Some((session, cwd, extra)) = last_stop else {
+        return out;
+    };
+    let _ = writeln!(out, "the last stop: session (case) {session:?}");
+    if let Some(judge) = extra
+        .iter()
+        .position(|word| word == "--judge")
+        .and_then(|at| extra.get(at + 1))
+    {
+        out.push_str("the judge's log:\n");
+        shown_file(&mut out, &Path::new(judge).with_file_name("judge.log"));
+    }
+    if let Some(home) = HOME.with(|slot| slot.borrow().clone()) {
+        out.push_str("the session states:\n");
+        shown_dir(&mut out, &home.join(".local/state/deep-diff-forge/hooks"));
+    }
+    let cwd = Path::new(&cwd);
+    let common = git_says(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let common = Path::new(common.trim());
+    if common.is_absolute() && common.is_dir() {
+        out.push_str("the project's own directory:\n");
+        shown_dir(&mut out, &common.join("deep-diff-forge"));
+    } else {
+        let _ = writeln!(
+            out,
+            "no Git directory found from {}: {}",
+            cwd.display(),
+            common.display()
+        );
+    }
+    for args in [
+        &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+        &[
+            "reflog",
+            "show",
+            "--all",
+            "--date=raw",
+            "--format=%gd %H %gs",
+        ][..],
+        &[
+            "log",
+            "--all",
+            "--reflog",
+            "--format=%H %P committed %ct authored %at %s",
+        ][..],
+    ] {
+        let _ = write!(out, "git {}:\n{}", args.join(" "), git_says(cwd, args));
+    }
+    out
+}
+
+/// The kinds of file whose words [`shown_file`] shows: the hooks' state and lists, the ledger and
+/// the policy record, the judge stand-in's log. Any other file (the hooks' `key` among them) is
+/// shown by its name and length only.
+const SHOWN_KINDS: [&str; 6] = ["json", "jsonl", "tips", "judged", "lists", "log"];
+
+/// `path` for [`what_the_hooks_did`]: its name, its length and, for a file of the kinds in
+/// [`SHOWN_KINDS`], its end ([`end_of`]).
+fn shown_file(out: &mut String, path: &Path) {
+    use std::fmt::Write as _;
+    let words = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|kind| SHOWN_KINDS.contains(&kind));
+    match std::fs::read(path) {
+        Ok(bytes) if !words => {
+            let _ = writeln!(out, "{} ({} bytes; not shown)", path.display(), bytes.len());
+        }
+        Ok(bytes) => {
+            let _ = writeln!(
+                out,
+                "{} ({} bytes):\n{}",
+                path.display(),
+                bytes.len(),
+                end_of(&String::from_utf8_lossy(&bytes))
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(out, "{}: {e}", path.display());
+        }
+    }
+}
+
+/// Every file in `dir` for [`what_the_hooks_did`] ([`shown_file`]), by name; a directory is named.
+fn shown_dir(out: &mut String, dir: &Path) {
+    use std::fmt::Write as _;
+    let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+        Err(e) => {
+            let _ = writeln!(out, "{}: {e}", dir.display());
+            return;
+        }
+    };
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            let _ = writeln!(out, "{} (a directory)", path.display());
+        } else {
+            shown_file(out, &path);
+        }
+    }
+}
+
+/// What `git ARGS` prints in `cwd` (with [`ISOLATE`]), its standard output then its errors, each
+/// cut to its end ([`end_of`]).
+fn git_says(cwd: &Path, args: &[&str]) -> String {
+    match Command::new("git")
+        .current_dir(cwd)
+        .envs(ISOLATE)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(said) => format!(
+            "{}{}",
+            end_of(&String::from_utf8_lossy(&said.stdout)),
+            end_of(&String::from_utf8_lossy(&said.stderr))
+        ),
+        Err(e) => format!("(git could not be run: {e})\n"),
+    }
+}
+
+/// One moment for every commit [`commit_at_a_fixed_date`] makes.
+const ONE_MOMENT: &str = "2026-11-20T00:00:00+0000";
+
+/// `git commit --quiet -am message` in `root` with the author and committer dates fixed at
+/// [`ONE_MOMENT`] (otherwise as [`git`] commits); the commit's id.
+fn commit_at_a_fixed_date(root: &Path, message: &str) -> String {
+    let out = Command::new("git")
+        .current_dir(root)
+        .envs(ISOLATE)
+        .env("GIT_AUTHOR_DATE", ONE_MOMENT)
+        .env("GIT_COMMITTER_DATE", ONE_MOMENT)
+        .args([
+            "-c",
+            "user.name=ddf",
+            "-c",
+            "user.email=ddf@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--quiet",
+            "-am",
+            message,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git commit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(root, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+/// Registers KI-398 and KI-401 (lane HOOKS-2 of 0.11.3). Two commits of two sessions with the
+/// same parent, tree, message, identity and dates are one commit object. Case 11b of
+/// [`commits_the_session_made_are_judged_wherever_a_ref_names_them`] made one after case 2b's
+/// when the two fell in one second (it has a message of its own now). Here the dates are fixed,
+/// so the later session makes the earlier one's commit every time: `HEAD`'s reflog named it when
+/// the later session began, so it is not that session's, and the ledger holds the earlier
+/// stop's FAIL for it, so it is not judged again (`docs/reference/agent-hooks.md`, "Which
+/// commits of others are judged"). Since lane HOOKS-2 (register KI-401) the later stop is not
+/// silent: committed and pushed and the branch put back (case 11b's shape: `origin/main`, which
+/// this session moved, leads to it), it names the commit by its full id with its recorded FAIL;
+/// with its branch reset to the commit, the next stop counts it among what it said before.
+/// What stands: the judge is not run again, the ledger keeps the FAIL and records nothing else
+/// for the commit, and `agent verify-branch` refuses it.
+#[test]
+fn a_commit_made_again_as_the_object_a_stop_failed_is_not_the_later_sessions() {
+    let scratch = Scratch::new("hook-one-object");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let records_of = |id: &str| -> Vec<String> {
+        ledger(&root)
+            .into_iter()
+            .filter(|record| record["unit"] == format!("commit:{id}"))
+            .map(|record| record["outcome"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    // the first session: branch, commit, switch back; its stop fails the commit
+    start(&root, "first");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let decision = stop_from(&root, "first", &script);
+    assert!(
+        blocked(&decision).contains(&format!("Commit {}: FAIL\n", &work[..12])),
+        "{decision}"
+    );
+    assert_eq!(runs(&log), 1);
+    assert_eq!(records_of(&work), ["fail"], "{:?}", ledger(&root));
+
+    // the later session: on `main` again from the base, pushed, the branch gone
+    git(&root, &["reset", "--quiet", "--hard", &base]);
+    git(&root, &["branch", "--quiet", "-D", "feature"]);
+    let origin = scratch.join("origin.git");
+    git(
+        scratch.path(),
+        &["init", "--quiet", "--bare", origin.to_str().unwrap()],
+    );
+    git(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&root, &["push", "--quiet", "origin", "main"]);
+    start(&root, "later");
+    silence_a_lint(&root);
+    let again = commit_at_a_fixed_date(&root, "work");
+    assert_eq!(
+        again, work,
+        "the same parent, tree, message, identity and dates"
+    );
+    git(&root, &["push", "--quiet", "origin", "main"]);
+    git(&root, &["reset", "--quiet", "--hard", &base]);
+    let said = allowed(&stop_from(&root, "later", &script)).to_owned();
+    assert!(
+        said.contains(&format!(
+            "Commit {work} has a recorded FAIL in this project's ledger:"
+        )),
+        "committed, pushed, the branch put back: {said}"
+    );
+    // and with its branch reset to the commit, so that `HEAD` leads to it: said again, counted
+    git(&root, &["reset", "--quiet", "--hard", &work]);
+    let again = allowed(&stop_from(&root, "later", &script)).to_owned();
+    assert!(
+        again.contains("a commit with a recorded verdict"),
+        "the branch reset to the commit: {again}"
+    );
+    assert_eq!(runs(&log), 1, "the commit is not judged again");
+    assert_eq!(
+        records_of(&work),
+        ["fail"],
+        "the ledger keeps the FAIL and records nothing else for the commit: {:?}",
+        ledger(&root)
+    );
+    let (code, doc, stderr) = verify_branch(&root, &format!("{base}..{work}"));
+    assert_eq!(code, 7, "{stderr}");
+    assert_eq!(verified(&doc), [("fail".to_owned(), false)], "{doc}");
+}
+
+/// Lane HOOKS-2, place 10, end to end: the real conditions that keep a stop from the session's
+/// own working tree, each with a commit only that tree's `HEAD` reflog names. None of them is a
+/// silent stop: each is said as UNJUDGED (measured the same on the 0.11.2 candidate), no run of
+/// the judge is made, and the ledger has no verdict for the commit. (The look that fails while
+/// Git still works, which no real condition here makes, is held by the patch crate's members
+/// `own_tree_look_tests`.) A linked tree moved by `mv` without `git worktree repair`; a linked
+/// tree whose administrative directory was removed; the main tree's `.git` with mode 000.
+#[test]
+fn a_session_tree_the_stop_cannot_look_into_is_said_and_never_silent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // a commit in `tree` that only its HEAD reflog names
+    let only_in_reflog = |tree: &Path| -> String {
+        silence_a_lint(tree);
+        git(tree, &["commit", "--quiet", "-am", "work"]);
+        let id = git(tree, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(tree, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        id
+    };
+    for case in ["moved", "admin-gone", "mode-000"] {
+        let scratch = Scratch::new(&format!("hook-own-tree-{case}"));
+        let root = repository(&scratch);
+        let (script, log, _) = failing_judge(&scratch);
+        let tree = if case == "mode-000" {
+            root.clone()
+        } else {
+            let wt = scratch.join("wt");
+            git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "-b",
+                    "wtb",
+                    wt.to_str().unwrap(),
+                ],
+            );
+            if case == "moved" {
+                let to = scratch.join("wt-moved");
+                std::fs::rename(&wt, &to).unwrap();
+                to
+            } else {
+                wt
+            }
+        };
+        start(&tree, case);
+        let id = only_in_reflog(&tree);
+        let restore = match case {
+            "admin-gone" => {
+                std::fs::remove_dir_all(root.join(".git/worktrees/wt")).unwrap();
+                None
+            }
+            "mode-000" => {
+                std::fs::set_permissions(root.join(".git"), std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                Some(root.join(".git"))
+            }
+            _ => None,
+        };
+        let (code, stdout, stderr) = hook(
+            "stop",
+            &["--judge", script.to_str().unwrap()],
+            &input("Stop", &tree, case, false),
+        );
+        if let Some(git_dir) = restore {
+            std::fs::set_permissions(git_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!((code, stderr.as_str()), (0, ""), "{case}: {stdout}");
+        assert!(
+            !stdout.is_empty(),
+            "{case}: a silent stop{}",
+            what_the_hooks_did()
+        );
+        let decision: Value = serde_json::from_str(&stdout).unwrap();
+        let said = allowed(&decision);
+        assert!(
+            said.starts_with("deep-diff-forge: UNJUDGED. "),
+            "{case}: {said}"
+        );
+        assert_eq!(runs(&log), 0, "{case}: the judge was run");
+        assert!(
+            ledger(&root)
+                .iter()
+                .all(|record| record["unit"] != format!("commit:{id}")),
+            "{case}: a verdict was written for the commit: {:?}",
+            ledger(&root)
+        );
+    }
+}
+
+/// What [`a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named`] does
+/// before its later session begins, for `shape`.
+fn before_the_later_session(root: &Path, shape: &str) {
+    match shape {
+        "history" | "history-moved" => {
+            git(root, &["merge", "--quiet", "--ff-only", "feature"]);
+            git(root, &["branch", "--quiet", "-D", "feature"]);
+        }
+        "remade" => {
+            git(root, &["branch", "--quiet", "-D", "feature"]);
+        }
+        _ => {}
+    }
+}
+
+/// What the later session of
+/// [`a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named`] does, for
+/// `shape`; `work` is the commit with the recorded verdict.
+fn in_the_later_session(root: &Path, shape: &str, work: &str) {
+    match shape {
+        "reset" => {
+            git(root, &["reset", "--quiet", "--hard", work]);
+        }
+        "merged-ff" => {
+            git(root, &["merge", "--quiet", "--ff-only", "feature"]);
+        }
+        "pushed" => {
+            git(root, &["push", "--quiet", "origin", "feature"]);
+        }
+        "remade" => {
+            silence_a_lint(root);
+            assert_eq!(commit_at_a_fixed_date(root, "work"), work, "{shape}");
+        }
+        "history-moved" => {
+            std::fs::write(root.join("c.rs"), "fn c() {}\n").unwrap();
+            git(root, &["add", "c.rs"]);
+            git(root, &["commit", "--quiet", "-m", "more"]);
+        }
+        _ => {}
+    }
+}
+
+/// Lane HOOKS-2, register KI-401: what the stop of a later session says of a commit an earlier
+/// session's stop recorded a verdict for, by what the later session did. Session s1 makes a
+/// commit on a branch `feature` at a fixed date and stops (FAIL, HOLD or PASS by the judge);
+/// session s2 then begins, and:
+/// - "reset" (`main` reset to the commit), "merged-ff" (`main` fast-forwarded to it), "pushed"
+///   (`feature` pushed: a remote-tracking ref made) and "remade" (the branch deleted before s2
+///   began, the same object made again on `main`): a ref s2 made or moved leads to it now and its
+///   value at the start did not: the stop names it, its full id and its recorded class only;
+/// - "history" (`main` fast-forwarded to it before s2 began; s2 changes no ref) and
+///   "history-moved" (the same, and s2 moves `main` on with a commit of its own): the commit is
+///   not named, by the state-delta boundary (`main` led to it at the start);
+/// - a PASS is never named.
+///
+/// In every case the judge is not run again, the ledger keeps the one record s1 wrote, and
+/// `agent verify-branch` refuses a FAIL or a HOLD (exit 7).
+#[test]
+fn a_commit_with_a_recorded_verdict_that_a_ref_of_the_session_moved_to_is_named() {
+    for (outcome, code) in [("FAIL", "7"), ("HOLD", "8"), ("PASS", "0")] {
+        for shape in [
+            "reset",
+            "merged-ff",
+            "pushed",
+            "remade",
+            "history",
+            "history-moved",
+        ] {
+            let case = format!("{outcome} {shape}");
+            let scratch = Scratch::new("hook-standing-verdict");
+            let root = repository(&scratch);
+            let (script, log, exit_file) = judge(
+                &scratch,
+                &verdict(
+                    if outcome == "HOLD" { "hold" } else { "fail" },
+                    "no-silent-suppression",
+                    "check_suppressed",
+                    "a.rs",
+                ),
+            );
+            std::fs::write(&exit_file, code).unwrap();
+            let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+            start(&root, "s1");
+            git(&root, &["checkout", "--quiet", "-b", "feature"]);
+            silence_a_lint(&root);
+            let work = commit_at_a_fixed_date(&root, "work");
+            git(&root, &["checkout", "--quiet", "main"]);
+            let _ = stop_from(&root, "s1", &script);
+            let origin = scratch.join("origin.git");
+            git(
+                scratch.path(),
+                &["init", "--quiet", "--bare", origin.to_str().unwrap()],
+            );
+            git(
+                &root,
+                &["remote", "add", "origin", origin.to_str().unwrap()],
+            );
+            before_the_later_session(&root, shape);
+            let records = ledger(&root).len();
+            start(&root, "s2");
+            in_the_later_session(&root, shape, &work);
+            let before = runs(&log);
+            let decision = stop_from(&root, "s2", &script);
+            let line = format!(
+                "Commit {work} has a recorded {outcome} in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
+            );
+            let speaks = outcome != "PASS" && !shape.starts_with("history");
+            if shape == "history-moved" {
+                // s2's own commit is judged (the stand-in answers it as it answers every patch);
+                // the commit with the recorded verdict is not named
+                let words = decision["reason"]
+                    .as_str()
+                    .or_else(|| decision["systemMessage"].as_str())
+                    .unwrap_or_default();
+                assert!(!words.contains(&work), "{case}: {words}");
+            } else if speaks {
+                let said = allowed(&decision);
+                assert!(said.contains(&line), "{case}: {said}");
+                // its full id and its class only: no ref's name, no rule, no judge's words
+                assert!(
+                    !said.contains("feature")
+                        && !said.contains("no-silent-suppression")
+                        && !said.contains("origin"),
+                    "{case}: {said}"
+                );
+            } else {
+                assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());
+            }
+            let own_runs = usize::from(shape == "history-moved");
+            assert_eq!(
+                runs(&log),
+                before + own_runs,
+                "{case}: the judge was run again"
+            );
+            let after = ledger(&root);
+            assert!(
+                after[records..]
+                    .iter()
+                    .all(|record| record["unit"] != format!("commit:{work}")),
+                "{case}: a record was written for the commit: {after:?}"
+            );
+            let (code, _, stderr) = verify_branch(&root, &format!("{base}..{work}"));
+            assert_eq!(
+                code,
+                if outcome == "PASS" { 0 } else { 7 },
+                "{case}: {stderr}"
+            );
+        }
+    }
+}
+
+/// A FAIL recorded by session s1 for a commit `work` on `feature`, and session s2 begun after
+/// it with `main` then reset to `work`: the repository, the judge and the commit.
+fn standing_scene(name: &str) -> (Scratch, PathBuf, PathBuf, String) {
+    let scratch = Scratch::new(&format!("hook-refs-{name}"));
+    let root = repository(&scratch);
+    let (script, _, _) = failing_judge(&scratch);
+    start(&root, "s1");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let _ = stop_from(&root, "s1", &script);
+    start(&root, "s2");
+    git(&root, &["reset", "--quiet", "--hard", &work]);
+    (scratch, root, script, work)
+}
+
+/// The state's record of the refs at the start, and its file, damaged or replaced (lane HOOKS-2,
+/// register KI-401; Vesper's conditions): a state of v14 whose snapshot is missing, cut,
+/// rewritten with a correct plain SHA-256 and count but without the hooks' key, copied with its
+/// record from another session of the same repository or from a session of another repository,
+/// or holding a name twice gives the visible UNJUDGED unit with the cause, never the silence of
+/// a session that had no record; the commit is not named from such a record. A state of a
+/// schema before v14 (`"before"`) says nothing, as before. The control, in the same run: the
+/// record as the start left it names the commit.
+#[test]
+fn a_record_of_the_refs_that_cannot_be_used_is_said_and_never_silent() {
+    let scene = standing_scene;
+    let state_of = |session: &str| sessions().join(format!("{}.json", stem(session)));
+    let refs_of = |session: &str| sessions().join(format!("{}.refs", stem(session)));
+    let read = |path: &Path| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let digest = |text: &str| deep_diff_forge_core::sha256_hex(text.as_bytes());
+    let damaged = "this session's list of the refs there were when it began";
+    // another repository's session, for "another repository"
+    let (other_refs, other_record) = {
+        let (_scratch, _, _, _) = scene("other-repository");
+        (
+            std::fs::read_to_string(refs_of("s2")).unwrap(),
+            read(&state_of("s2"))["project"]["refs"].clone(),
+        )
+    };
+    for case in [
+        "control",
+        "deleted",
+        "cut",
+        "rewritten without the key",
+        "another session",
+        "another repository",
+        "a name twice",
+        "before v14",
+    ] {
+        let (_scratch, root, script, work) = scene(&case.replace(' ', "-"));
+        let (state, refs) = (state_of("s2"), refs_of("s2"));
+        let mut value = read(&state);
+        let text = std::fs::read_to_string(&refs).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines.is_empty(), "{case}: no ref was recorded");
+        match case {
+            "deleted" => std::fs::remove_file(&refs).unwrap(),
+            "cut" => std::fs::write(&refs, &text[..text.len() - 10]).unwrap(),
+            "rewritten without the key" | "a name twice" => {
+                let mut changed: Vec<String> = lines.iter().map(|&l| l.to_owned()).collect();
+                if case == "a name twice" {
+                    changed.push(changed[0].clone());
+                } else {
+                    // the first ref said to have led to another commit
+                    let (name, _) = changed[0].split_once(' ').unwrap();
+                    changed[0] = format!("{name} {}", "0".repeat(40));
+                }
+                let new: String = changed.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
+                std::fs::write(&refs, &new).unwrap();
+                value["project"]["refs"]["sha256"] = json!(digest(&new));
+                value["project"]["refs"]["count"] = json!(changed.len());
+                std::fs::write(&state, value.to_string()).unwrap();
+            }
+            "another session" => {
+                // s1's record and file, in s2's place (the same repository)
+                std::fs::copy(refs_of("s1"), &refs).unwrap();
+                value["project"]["refs"] = read(&state_of("s1"))["project"]["refs"].clone();
+                std::fs::write(&state, value.to_string()).unwrap();
+            }
+            "another repository" => {
+                std::fs::write(&refs, &other_refs).unwrap();
+                value["project"]["refs"] = other_record.clone();
+                std::fs::write(&state, value.to_string()).unwrap();
+            }
+            "before v14" => {
+                value["schema"] = json!("deep-diff-forge.hook-state.v13");
+                value["project"].as_object_mut().unwrap().remove("refs");
+                std::fs::write(&state, value.to_string()).unwrap();
+                std::fs::remove_file(&refs).unwrap();
+            }
+            _ => {}
+        }
+        let decision = stop_from(&root, "s2", &script);
+        match case {
+            "control" => {
+                let said = allowed(&decision);
+                assert!(
+                    said.contains(&format!("Commit {work} has a recorded FAIL")),
+                    "{case}: {said}"
+                );
+            }
+            "before v14" => assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did()),
+            _ => {
+                let said = allowed(&decision);
+                assert!(
+                    said.starts_with("deep-diff-forge: UNJUDGED. ") && said.contains(damaged),
+                    "{case}: {said}"
+                );
+                assert!(
+                    !said.contains(&work),
+                    "{case}: named from a record it cannot use: {said}"
+                );
+                // the remedy whole, apart from the cause a message can cut (ruling 1, row 10)
+                assert!(
+                    said.lines().any(|line| line == "This session cannot compare refs with its start. A new session tracks future ref changes. To check existing commits, run `agent verify-branch BASE..HEAD` for a range containing them."),
+                    "{case}: the remedy is not said whole on a line of its own: {said}"
+                );
+                assert!(
+                    said.contains("so the standing line is not available"),
+                    "{case}: {said}"
+                );
+            }
+        }
+    }
+}
+
+/// The record of the refs when it cannot be made at the start (lane HOOKS-2, register KI-401;
+/// ruling 1, row 1, the Claude reviewer's H1): the start records the session all the same, its
+/// stops judge as the base does (a failing commit blocks, then stands; the judge runs once), and
+/// every stop says "the standing line is not available" and why. Two repositories, the refs
+/// written into `packed-refs` directly at the base commit: 100,001 short names (more refs than a
+/// start records), and the reviewer's shape, 130,000 names of 1,529 bytes, whose named listing
+/// passed 192 MiB and failed the whole start before (base: BLOCK, then FAIL STANDS, the judge
+/// run once; the build before this row: every stop UNJUDGED, the judge never run). Both are
+/// counted now (`--count`), so both are more refs than a start records, unless the listing runs
+/// past its own time first (a loaded machine) or no time is left for it at all (a slow one),
+/// which is said as its cause instead.
+#[test]
+fn a_record_of_the_refs_that_cannot_be_made_costs_the_session_nothing_else() {
+    for (refs, name_bytes) in [(100_001_usize, 0_usize), (130_000, 1_529)] {
+        let case = format!("{refs} refs of {name_bytes} bytes");
+        let scratch = Scratch::new("hook-refs-past-the-bound");
+        let root = repository(&scratch);
+        let (script, log, _) = failing_judge(&scratch);
+        let head = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for n in 0..refs {
+            use std::fmt::Write as _;
+            let name = format!("refs/heads/b{n:06}");
+            let padding = "x".repeat(name_bytes.saturating_sub(name.len()));
+            let _ = writeln!(packed, "{head} {name}{padding}");
+        }
+        std::fs::write(root.join(".git/packed-refs"), packed).unwrap();
+        start(&root, "s");
+        silence_a_lint(&root);
+        git(&root, &["commit", "--quiet", "-am", "work"]);
+        let work = short(&root, "HEAD");
+        let first = stop_from(&root, "s", &script);
+        let reason = blocked(&first);
+        assert!(
+            reason.contains(&format!("Commit {work}: FAIL\n")),
+            "{case}: {reason}"
+        );
+        // Every cause a session's start can truly give for a snapshot it could not make: more
+        // refs than a start records; on a loaded machine, the listing past its own 3 seconds,
+        // which stops before it has counted them (gate gate-r1-1 of the lane, on the 100,001
+        // short names in a debug build); on a slow one, no time left for the listing at all
+        // (CI run 48017112056, macOS, the 130,000 long names). Any one of the three, and
+        // nothing else of the stop. (`--count` is held by the patch crate's unit member
+        // `the_ref_listing_is_counted_by_git_before_it_is_read`.)
+        let causes = [
+            "the repository has more refs than a session's start records (100000 at most)",
+            "the refs there were when this session began could not be listed: `git for-each-ref` did not finish in the time a hook has and was stopped",
+            "no time was left for it at the session's start",
+        ];
+        assert!(
+            causes
+                .iter()
+                .any(|cause| reason
+                    .contains(&format!("The standing line is not available: {cause}."))),
+            "{case}: {reason}"
+        );
+        let second = allowed(&stop_from(&root, "s", &script)).to_owned();
+        assert!(
+            second.starts_with("deep-diff-forge: FAIL STANDS. "),
+            "{case}: {second}"
+        );
+        assert!(
+            second.contains("what this session's start recorded of its refs"),
+            "{case}: the second stop does not count it: {second}"
+        );
+        assert_eq!(runs(&log), 1, "{case}");
+    }
+}
+
+/// The standing line's words for `work` with its `class`, as a stop says it (`standing_line` in
+/// `hook_run.rs`).
+fn standing_words(work: &str, class: &str) -> String {
+    format!(
+        "Commit {work} has a recorded {class} in this project's ledger: this stop did not judge it again, and `agent verify-branch` refuses it until a person clears it. A ref that was absent or pointed elsewhere when this session began now leads to this commit; its starting value did not."
+    )
+}
+
+/// A FAIL recorded by session s1 for `work` on `feature`, `feature` then deleted, and session s2
+/// begun on `main` at the base: nothing of s2 leads to `work` yet.
+fn standing_scene_clean(name: &str) -> (Scratch, PathBuf, PathBuf, String) {
+    let scratch = Scratch::new(&format!("hook-refs-{name}"));
+    let root = repository(&scratch);
+    let (script, _, _) = failing_judge(&scratch);
+    start(&root, "s1");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let _ = stop_from(&root, "s1", &script);
+    git(&root, &["branch", "--quiet", "-D", "feature"]);
+    start(&root, "s2");
+    (scratch, root, script, work)
+}
+
+/// Lane HOOKS-2, ruling 1, row 4 (Vesper's M1): the refs the standing line reads are the local
+/// branches and the remote-tracking refs, and nothing else, at the start and at a stop alike. A
+/// ref made in the later session that leads to the commit with the recorded FAIL: a local branch
+/// and a remote-tracking ref are named; a lightweight tag, an annotated tag, `refs/stash`, a note
+/// ref, a `replace` ref and a ref of a tool's own are not (each said nothing before this lane;
+/// each spoke on the lane's first build).
+#[test]
+fn the_standing_line_reads_local_branches_and_remote_tracking_refs_only() {
+    let cases: [(&str, &[&str], bool); 8] = [
+        ("a local branch", &["branch", "made"], true),
+        (
+            "a remote-tracking ref",
+            &["update-ref", "refs/remotes/origin/made"],
+            true,
+        ),
+        ("a tag", &["tag", "made"], false),
+        (
+            "an annotated tag",
+            &["tag", "-a", "-m", "made", "made"],
+            false,
+        ),
+        ("the stash", &["update-ref", "refs/stash"], false),
+        ("a note ref", &["update-ref", "refs/notes/made"], false),
+        ("a replace ref", &["update-ref", "refs/replace/made"], false),
+        ("a tool's own ref", &["update-ref", "refs/tool/made"], false),
+    ];
+    for (case, args, speaks) in cases {
+        let label: String = case
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let (_scratch, root, script, work) = standing_scene_clean(&label);
+        let mut made: Vec<&str> = args.to_vec();
+        made.push(&work);
+        git(&root, &made);
+        let decision = stop_from(&root, "s2", &script);
+        if speaks {
+            let said = allowed(&decision);
+            assert!(
+                said.contains(&standing_words(&work, "FAIL")),
+                "{case}: {said}"
+            );
+        } else {
+            assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());
+        }
+    }
+}
+
+/// Lane HOOKS-2, ruling 1, row 5 (Astra's M1, the Claude reviewer's L1): the standing line names
+/// a commit only while `agent verify-branch` refuses it, as the verifier's own code decides.
+/// Each case pins the later session's stop and the verifier together, on the commit `work`
+/// whose ledger records come in this order:
+/// - a FAIL alone: named; `verify-branch` exits 7;
+/// - a FAIL, then a clearance record: not named; exits 0 (named before this row, while the
+///   verifier exited 0);
+/// - a clearance record, then a FAIL: not named; exits 0;
+/// - a HOLD, then a clearance record: not named; exits 0;
+/// - a FAIL, then a PASS of the same commit (a later session's own work): named as FAIL; exits 7
+///   (the worst outcome stands).
+///
+/// The second stop of the same session is asserted too (ruling 2, row 6): the two refused cases
+/// are counted, the three cleared ones stay silent.
+#[test]
+fn the_standing_line_names_a_commit_only_while_verify_branch_refuses_it() {
+    let clearance = |root: &Path, work: &str| {
+        use std::io::Write as _;
+        let mut ledger = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/deep-diff-forge/ledger.jsonl"))
+            .unwrap();
+        writeln!(
+            ledger,
+            "{{\"v\":1,\"kind\":\"clearance\",\"unit\":\"commit:{work}\"}}"
+        )
+        .unwrap();
+    };
+    for case in [
+        "a FAIL alone",
+        "a FAIL then a clearance",
+        "a clearance then a FAIL",
+        "a HOLD then a clearance",
+        "a FAIL then a PASS",
+    ] {
+        let scratch = Scratch::new("hook-standing-verifier");
+        let root = repository(&scratch);
+        let hold = case.starts_with("a HOLD");
+        let (script, _, exit_file) = judge(
+            &scratch,
+            &verdict(
+                if hold { "hold" } else { "fail" },
+                "no-silent-suppression",
+                "check_suppressed",
+                "a.rs",
+            ),
+        );
+        std::fs::write(&exit_file, if hold { "8" } else { "7" }).unwrap();
+        let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        start(&root, "s1");
+        // (a session begun before the commit: the commit is its own work)
+        start(&root, "own");
+        git(&root, &["checkout", "--quiet", "-b", "feature"]);
+        silence_a_lint(&root);
+        let work = commit_at_a_fixed_date(&root, "work");
+        git(&root, &["checkout", "--quiet", "main"]);
+        if case == "a clearance then a FAIL" {
+            clearance(&root, &work);
+        }
+        let _ = stop_from(&root, "s1", &script);
+        match case {
+            "a FAIL then a clearance" | "a HOLD then a clearance" => clearance(&root, &work),
+            "a FAIL then a PASS" => {
+                std::fs::write(&exit_file, "0").unwrap();
+                git(&root, &["reset", "--quiet", "--hard", &work]);
+                assert_eq!(
+                    stop_from(&root, "own", &script),
+                    Value::Null,
+                    "{case}: the PASS"
+                );
+                git(&root, &["reset", "--quiet", "--hard", &base]);
+                std::fs::write(&exit_file, "7").unwrap();
+            }
+            _ => {}
+        }
+        git(&root, &["branch", "--quiet", "-D", "feature"]);
+        start(&root, "s2");
+        git(&root, &["branch", "made", &work]);
+        let decision = stop_from(&root, "s2", &script);
+        let (code, doc, _) = verify_branch(&root, &format!("{base}..{work}"));
+        let refused = case == "a FAIL alone" || case == "a FAIL then a PASS";
+        assert_eq!(code, if refused { 7 } else { 0 }, "{case}: {doc}");
+        // the second stop of the same session (ruling 2, row 6: Astra): the refused commit is
+        // counted, not named again; a cleared one stays unsaid
+        let second = stop_from(&root, "s2", &script);
+        if refused {
+            assert!(
+                allowed(&decision).contains(&standing_words(&work, "FAIL")),
+                "{case}: {decision}"
+            );
+            assert_eq!(
+                allowed(&second),
+                "deep-diff-forge: 1 thing in this project is not judged: a commit with a recorded verdict.",
+                "{case}"
+            );
+        } else {
+            assert_eq!(decision, Value::Null, "{case}{}", what_the_hooks_did());
+            assert_eq!(
+                second,
+                Value::Null,
+                "{case}: the second stop{}",
+                what_the_hooks_did()
+            );
+        }
+    }
+}
+
+/// Lane HOOKS-2, ruling 1, row 6 (Vesper's and Astra's choice: the literal rule, its consequence
+/// stated): a local branch the later session creates at an unchanged `main` whose history holds
+/// a commit with a recorded FAIL leads to that commit, and its value at the start (absent) did
+/// not: the line names it, in full once, and the next stop counts it; `main`, unchanged, says
+/// nothing by itself (the "history" shape of the member above).
+#[test]
+fn a_new_branch_at_a_main_that_holds_a_failed_commit_names_it_once() {
+    let scratch = Scratch::new("hook-standing-new-branch");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    start(&root, "s1");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let _ = stop_from(&root, "s1", &script);
+    git(&root, &["merge", "--quiet", "--ff-only", "feature"]);
+    git(&root, &["branch", "--quiet", "-D", "feature"]);
+    start(&root, "s2");
+    assert_eq!(
+        stop_from(&root, "s2", &script),
+        Value::Null,
+        "{}",
+        what_the_hooks_did()
+    );
+    git(&root, &["branch", "fix"]);
+    let first = allowed(&stop_from(&root, "s2", &script)).to_owned();
+    assert!(first.contains(&standing_words(&work, "FAIL")), "{first}");
+    let second = allowed(&stop_from(&root, "s2", &script)).to_owned();
+    assert!(!second.contains(&work), "named in full again: {second}");
+    assert!(
+        second.contains("a commit with a recorded verdict"),
+        "not counted: {second}"
+    );
+    assert_eq!(runs(&log), 1);
+}
+
+/// Lane HOOKS-2, ruling 1, row 13 (the Claude reviewer's note) and row 11 (Astra's M4): a commit
+/// another session failed that this session judges itself (made after this session began, so
+/// its own work) blocks again as the base blocks it, and the standing line does not name it
+/// beside that block: its own unit says it.
+#[test]
+fn the_standing_line_never_names_a_commit_the_stop_judges() {
+    let scratch = Scratch::new("hook-standing-asked");
+    let root = repository(&scratch);
+    let (script, log, _) = failing_judge(&scratch);
+    start(&root, "s1");
+    start(&root, "s2");
+    git(&root, &["checkout", "--quiet", "-b", "feature"]);
+    silence_a_lint(&root);
+    let work = commit_at_a_fixed_date(&root, "work");
+    git(&root, &["checkout", "--quiet", "main"]);
+    let _ = stop_from(&root, "s1", &script);
+    git(&root, &["reset", "--quiet", "--hard", &work]);
+    let reason = blocked(&stop_from(&root, "s2", &script)).to_owned();
+    assert!(
+        reason.contains(&format!("Commit {}: FAIL\n", &work[..12])),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("has a recorded FAIL in this project's ledger"),
+        "{reason}"
+    );
+    assert_eq!(runs(&log), 2);
 }
 
 // ---- Lane CLI-2 of 0.11.3 (register KI-362): its members, kept together here ----

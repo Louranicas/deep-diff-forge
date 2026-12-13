@@ -119,7 +119,7 @@ for way in damaged older newer lists_damaged lock_busy no_directory; do
   case "$way" in
     damaged) printf 'not a state\n' >"$state" ;;
     older | newer)
-      [ "$way" = older ] && n=9 || n=14
+      [ "$way" = older ] && n=9 || n=15
       "$py" -P -E -c 'import json, sys
 p, n = sys.argv[1], sys.argv[2]
 d = json.load(open(p)); d["schema"] = "deep-diff-forge.hook-state.v" + n

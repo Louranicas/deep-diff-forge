@@ -325,6 +325,67 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   same patch is judged once in a stop. Each commit that has its answer is kept with it in a
   file beside the state, which has no bound a session reaches, so a commit is asked about
   once in a session.
+- **A commit with a recorded verdict that this session's refs lead to** (from 0.11.3,
+  register KI-401). This advisory concerns a previously judged commit that the current session
+  does not itself judge. A commit in the current session's own work can still be judged and
+  block, even if another session already recorded a verdict for it. A stop names it when a ref
+  (a local branch, `refs/heads/*`, or a remote-tracking ref, `refs/remotes/*`; no tag, stash,
+  note or other ref, at the start and at a stop alike) qualifies. A ref that was absent or
+  pointed elsewhere when this session began now leads to this commit; its starting value did
+  not. Whichever session or working tree moved it, the line says the same: "Commit <full id>
+  has a recorded FAIL in this project's ledger: this stop did not judge it again, and `agent
+  verify-branch` refuses it until a person clears it. A ref that was absent or pointed
+  elsewhere when this session began now leads to this commit; its starting value did not."
+  (FAIL STANDS or HOLD in place of FAIL: the worst outcome recorded). Only its full id and its
+  recorded class are said. Each distinct standing notice is shown in full at most once per
+  session. A change in a commit's worst recorded class can produce a new full notice for the
+  same commit. Those that are still eligible and are not named in full at this stop are counted, including
+  any that have not yet fit (as every note: at most five in full at one stop, 32 remembered as
+  said; "A hook never fails its client, and a failure is never silence", below). It is words beside
+  the decision: it never holds a stop, is no unit of the session, writes nothing to the ledger,
+  and names only a commit that `agent verify-branch` refuses today: an uncleared recorded
+  FAIL, FAIL STANDS or HOLD, decided by the verifier's own code (a clearance record takes a
+  commit out whatever the order of its records; a later PASS of the same commit does not, as
+  the worst outcome stands). A ref that already led to the commit when
+  the session began says nothing, even when it is deleted and made again or moved on over it
+  (the state-delta boundary). An unchanged ref produces no advisory. A different ref can still
+  produce one for the same commit. A ref that did not exist at the start is one whose starting value did not lead to the
+  commit: a local branch the session creates at an unchanged `main` whose history holds a
+  commit with a recorded FAIL names that commit, in full once in the session and then counted
+  while its recorded class stays FAIL (`git branch fix` there: measured by the member
+  `a_new_branch_at_a_main_that_holds_a_failed_commit_names_it_once`). The refs are recorded by the session's first hook: each local branch's and
+  remote-tracking ref's whole name as a SHA-256
+  under its own tag, with the commit it leads to, sorted, each name once, at most 100,000
+  (counted by Git before anything is read whole), in a file beside the state
+  (`session-….refs`) whose SHA-256 and count the state (schema v14) holds, with an HMAC-SHA-256
+  under the hooks' key over the file, the session, the repository, the record's own version
+  (fixed: a state of a later schema reads the record unchanged) and the start,
+  each part length-framed. A v14 state whose record or file is missing, cut, malformed,
+  rewritten, another session's or another repository's gives an UNJUDGED unit with the cause,
+  never silence; a state of a schema before v14 says nothing, as before. Whatever else keeps
+  the line from being made says so and changes nothing else of the start or the stop: more refs
+  than a start records, a listing past its budget, past its own 3 seconds (never the start's
+  last 3) or a Git that fails at the start is recorded as why, and the session's project, base
+  and tips are recorded as without it. Each of these is said at every stop as "The standing
+  line is not available: <cause>."; the units, the judge's runs, the ledger's records and the
+  decision are what they are without it. After deciding the stop, the hook compares refs for
+  eligible recorded commits: one containing-ref listing per uncleared held commit and, for a
+  changed ref that existed at the start, one ancestry comparison. Its Git calls share up to five
+  seconds of the time remaining before the stop's four-second reserve. Reading and classifying
+  the ledger has no separate time check. A usable commit-graph can speed up these
+  queries. On the measured million-commit fixture with one committer date and 20 branches at the
+  commits just before one with a recorded verdict, the containing-ref listing took 2.67–2.77
+  seconds without a commit-graph and 0.00 seconds at the timer's precision after one was
+  written; with none or one such branch, nothing measurable. If the comparison times out, the
+  hook adds an advisory note under the usual display limits and keeps the decision already
+  taken. A supported registered Stop timeout is at least 50 seconds
+  (setup prints 60). The HMAC
+  authenticates the snapshot to a hook that has the expected key; it does not authenticate the
+  surrounding plain state or cross a same-UID boundary. In particular, a same-user process that
+  can read the key can forge it, and a same-user rewrite/downgrade of the state can suppress the
+  advisory line. The line is advice, not authoritative, not tamper-proof and not a branch gate:
+  `agent verify-branch` and the independent judge on the pull request remain the enforcement
+  path.
 - **How much one stop judges, and a commit that gets no verdict.** The uncommitted and
   staged changes first; then two commits whose turn it is (below); then the commits never
   asked about, the oldest first; then the other commits that had no verdict before, the
@@ -986,7 +1047,9 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   is not a pass (a hold, a fail or a final UNJUDGED, reported as it was, or no verdict yet,
   asked about again only in its turn); no commit judged here is at the edge of a shallow clone
   (a stop gives it no verdict; a true root commit is no such commit); and the project has no
-  linked working tree (a stop from inside one also judges that tree). Then the answer ends with
+  linked working tree (a stop from inside one also judges that tree); and, from 0.11.3, the `HEAD`
+  reflog of the working tree could be read when the session's commits and the frontier's were
+  listed (a stop says it as an UNJUDGED unit of its own). Then the answer ends with
   "The check found no tracked difference between its units and inputs and those of a stop of
   this session. The next stop can still decide differently." Otherwise it ends with "The check
   could not establish that its units and inputs match a stop of this session. See the listed
@@ -1384,7 +1447,7 @@ project and not judged at every stop while it is true, as stated above):
   until the directory is gone or it is a tree again"), and a stop made from inside it is
   UNJUDGED. It is forgotten when its directory is gone (the ordinary
   `git worktree remove`), or when it is a tree again and the judge's own reading finds
-  that tree clean. For this the session's state (schema `deep-diff-forge.hook-state.v13`)
+  that tree clean. For this the session's state (schema `deep-diff-forge.hook-state.v14`)
   records the top level of each linked tree it remembers a failure of (a state of the
   schema before, `v9`, which no release wrote, was read with no tree recorded until
   0.10.0; since 0.11.0 it is refused as older than the last release: "The state's schema",
@@ -1498,7 +1561,22 @@ Stated limits, which the judge on the pull request covers:
 - A commit that is gone from every ref and from the reflogs (the reflog expired or was
   cleared with `git reflog expire`, a branch that was deleted with its commits never on
   `HEAD`) is not judged. The reflogs read are those of each working tree's `HEAD` and of
-  the stash; a working tree whose directory is gone is not asked.
+  the stash; a working tree whose directory is gone is not asked. The session's own working
+  tree is never taken for gone: when the stop cannot look at its directory or its `.git` (not
+  there for a moment, or refused by the system), that tree's reflog is not read, and the stop
+  says so as UNJUDGED ("not every commit of this session could be found"), with the system's
+  words; the commits found otherwise are judged, and no verdict is recorded for what was not
+  seen (lane HOOKS-2 of 0.11.3; before, that reflog was passed over in silence). `agent check
+  --session` lists the session's commits and the frontier's as a stop does and says the same
+  cause among the ways a stop can differ ("the HEAD reflog of this working tree was not read
+  (…): a commit only that reflog names is judged by neither this check nor a stop, and a stop
+  says so as an UNJUDGED unit of its own, which this check does not"), so `--require-pass`
+  does not exit 0 with it: a check has no unit of that kind, and a difference is what it says of
+  a unit a stop has and it does not.
+- A ref or a tag that leads to no commit (a tag of a tree or of a blob) and a reflog whose
+  name leads to no commit now name nothing a stop judges, and nothing is said of them. A
+  commit the session's start recorded that the repository no longer has is passed over when
+  the session's commits are listed: what it led to then counts as the session's and is judged.
 - Work in a copy of the repository, and anything in a repository that is not the session's
   project: named where the hook sees it, not judged.
 - `git worktree repair` run in a copy of a linked tree before anything blocked in the tree
@@ -1718,7 +1796,8 @@ Stated limits, which the judge on the pull request covers:
 - **The state's schema** (from 0.11.0; the hook-state version policy):
   - Names. The files are `session-<the first 32 hex digits of the SHA-256 of the session's
     id>` with `.json` (the state), `.tips` (the commits there when the session began, one id
-    a line), `.judged` (the commits that have their answer) and `.lock` (an exclusive
+    a line), `.refs` (since v14: the refs there were then, `<SHA-256 of the ref's name>
+    <commit>` a line), `.judged` (the commits that have their answer) and `.lock` (an exclusive
     `flock`), and one file `key` for all of the user's sessions (since v12), and the directory's
     `.gitignore` (since 0.11.1: `*`, made whole by any hook that keeps a state there while
     none is there, never written over; none where the directory is itself the top of a working
@@ -1727,7 +1806,8 @@ Stated limits, which the judge on the pull request covers:
   - The schema. The state's member `schema` is exactly `deep-diff-forge.hook-state.v<N>`,
     `N` in one to six decimal digits with no leading zero, read byte by byte; any other
     text is a damaged state. Any change to the state's members, to a member's type, grammar
-    or meaning, or to the lines of `.tips` or `.judged` is a new `N`, between releases too.
+    or meaning, or to the lines of `.tips`, `.refs` or `.judged` is a new `N`, between releases
+    too.
     The lines of `.judged` are `ID:p`, `ID:h:<rules>|<class>`, `ID:f:<rules>`,
     `ID:n<attempts>@<stop>:<class>` and `ID:x:<class>`, where `<rules>` are the rule ids
     the judge names (those that fail, then after a `;` those it holds for; at most eight of
@@ -1737,14 +1817,14 @@ Stated limits, which the judge on the pull request covers:
     verdict kept the judge's or Git's words: such a line is read for the class its words say
     and written again in v12's form.
   - What is read. A build reads every schema from the one the last release wrote (v10,
-    written by 0.9.0 and 0.10.0) to its own (v13 since 0.11.0), and writes its own; one of a
+    written by 0.9.0 and 0.10.0) to its own (v14 since 0.11.3), and writes its own; one of a
     schema in that range below its own is written in its own by the first hook that keeps
     state. A v10 or v11 state keeps its base, its list of commits and its judged commits (a
     judged commit is not judged again); what it kept as plain digests is emptied (below,
     "Keyed history"), so a failure that blocked blocks once more. A state
     of an older schema is refused by its name: "this session's state file … is of schema
     v9, written by a deep-diff-forge older than the last release; this one reads v10 to
-    v13, and nothing is recorded over it (removing it makes the next hook take the commit
+    v14, and nothing is recorded over it (removing it makes the next hook take the commit
     HEAD names as this session's base: what this session committed before is judged only
     where the project's ledger finds it (made after the project was first recorded, with no
     stop's verdict), and not otherwise; left as it is, the working tree is judged at every
@@ -1757,11 +1837,20 @@ Stated limits, which the judge on the pull request covers:
     A list beside the state that is not what the state names (`.tips` or `.judged` missing,
     cut, changed, or with a line that is not one) is refused with the same cost in its own
     words: "start a new session to have its work judged (a new session begins at the commit
-    HEAD names then: what this session committed before is not judged)".
+    HEAD names then: what this session committed before is not judged)". A `.refs` that is not
+    what a v14 state names (missing, cut, changed, a name twice, not bound to this session,
+    repository and start under the hooks' key) is an UNJUDGED unit at every stop: "this
+    session's list of the refs there were when it began, …, …, so the standing line is not
+    available", and beside it, apart from that cause (which a message can cut), the remedy:
+    "This session cannot compare refs with its start. A new session tracks future ref
+    changes. To check existing commits, run `agent verify-branch BASE..HEAD` for a range
+    containing them." The remedy is a separate note. The stop prints it in full when it fits
+    and the session can remember it. Otherwise it is counted, including on the first damaged
+    stop. Once shown in full, it is counted on later damaged stops.
   - A newer state is never written over. A state of a schema above this build's own (a
     newer build of the hooks wrote it) is refused by its name: "this session's state file
-    … is of schema v14, written by a newer deep-diff-forge; this one reads v10 to v13, and
-    nothing was written over it". No hook writes the state, `.tips` or `.judged` then (a
+    … is of schema v15, written by a newer deep-diff-forge; this one reads v10 to v14, and
+    nothing was written over it". No hook writes the state, `.tips`, `.judged` or `.refs` then (a
     stop, an advice hook, a session's start; the lock may be taken), and the message names
     no removal: the newer build reads its state again. The stop is the stateless stop, as
     for any state it cannot use: it judges the working tree without the state (and the
@@ -1800,6 +1889,11 @@ Stated limits, which the judge on the pull request covers:
     not know keeps that answer: it is not held once after the upgrade (its line in `.judged`
     is a hold like any other). v13 adds `guards`, the guard-file changes the advice has
     named: a build that writes v12 refuses a v13 state as newer, at every hook, and keeps it.
+    v14 adds the project's `refs` (the record of the refs there were when the session began:
+    `"before"` for a state read from v13 or older, whose stops name no commit with a recorded
+    verdict, as before; `{"sha256", "count", "keyed"}` for a `.refs` beside it; or
+    `{"unrecorded": reason}`): a build that writes v13 refuses a v14 state as newer, and keeps
+    it.
   - Keyed history (v12, rule V8). No file of the state directory holds text from the patch,
     the judge or Git: every digest the hooks keep (what was said as a finding, what was said
     once, every line of `blocked`: a rule, a rule with its signal and path, what the judge
@@ -1863,6 +1957,14 @@ spelling. Where the ledger wrote `"class": null` before (an unjudged unit, a hol
 a stop that judged nothing), it writes the code now. The commits a stop says "from before" are
 recorded with the class their kept words say; a reason kept with no words this build wrote is
 `chain.judge_exit`.
+
+`time.judge_stopped` is the code of every run of the judge that gave no exit code. The ledger
+does not preserve which no-exit-code cause occurred: timeout, output limit, spawn/I/O failure
+and signal share `time.judge_stopped`; only the contemporaneous stop message distinguishes them
+(since 0.11.3), and consumers must not infer a cause from the ledger. Each such commit is
+UNJUDGED, and `agent verify-branch` refuses it (exit 7). The ledger is same-user-writable
+evidence, not an authenticated authority: its records carry no binding of their own (the
+project's frontier, above; register KI-397, a stated limit).
 
 | Code | The stop prints | Holds a stop |
 |---|---|---|
