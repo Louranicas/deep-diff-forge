@@ -6,6 +6,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane TUI-W4: kept answers for revisited views, KI-422)
+
+- The cockpit retains stable completed look-alike decisions for a bounded number of views of the
+  current immutable review. Returning to an exact width, layout, wrap and palette can therefore
+  reuse prior decisions. Cache hits consume no frame comparison budget, so the current frame's
+  “pairs given only the released reading” warning can be smaller or absent. A first visit, an
+  evicted view, or a different review is judged cold.
+
 ### Changed (cockpit redraws on large patches)
 
 - **Note rows and context pairs** (KI-428, KI-427). Within a frame the cockpit reuses wrapping

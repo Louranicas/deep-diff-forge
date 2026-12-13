@@ -241,6 +241,12 @@ On a large patch, the comparison-budget warning can disappear when you scroll. T
 stable results from the previous frame, leaving more of the new frame's budget for comparisons it
 previously skipped. The warning describes the current frame only.
 
+The cockpit retains stable completed look-alike decisions for a bounded number of views of the
+current immutable review. Returning to an exact width, layout, wrap and palette can therefore reuse
+prior decisions. Cache hits consume no frame comparison budget, so the current frame's “pairs given
+only the released reading” warning can be smaller or absent. A first visit, an evicted view, or a
+different review is judged cold.
+
 ## Source files
 
 ```bash
