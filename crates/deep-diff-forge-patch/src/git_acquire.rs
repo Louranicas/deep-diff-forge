@@ -6207,8 +6207,9 @@ mod runner_tests {
     /// tolerated link. An inotify watch on each target (a directory with a file in it, at
     /// `hooks`; a file, directly inside a real `hooks`) sees no event while the look runs; the
     /// control, in the same run: opening each target through its link is seen. (inotify sees
-    /// opens, reads and changes, not a `stat`: the lane's trace probe, `probes/c29_trace.py`,
-    /// shows every call naming a target, by `strace`. Linux only: inotify is Linux's.)
+    /// opens, reads and changes, not a `stat`: lane C2.9's trace probe `probes/c29_trace.py`, a
+    /// ptrace tracer of the whole process tree of `deep-diff-forge rpc`, Git included, tells a
+    /// call on the link itself from one through it. Linux only: inotify is Linux's.)
     #[cfg(target_os = "linux")]
     #[test]
     fn a_tolerated_links_target_is_not_opened() {

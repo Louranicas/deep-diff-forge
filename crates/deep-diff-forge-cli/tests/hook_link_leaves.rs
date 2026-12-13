@@ -903,3 +903,34 @@ fn a_file_the_configuration_names_through_a_tolerated_link_is_read_by_git_as_l2a
         error.message
     );
 }
+
+/// Vesper's answer 0, item 3 (the canonical equality guard: "`<D>/hooks` may not itself be any Git
+/// or common directory used by the read"): a Git directory whose `commondir` names its own `hooks`
+/// gets no exception there. The common directory's `objects` moved outside the roots and named by
+/// a link directly inside that `hooks` refuses with the link sentence in all three selections (Git
+/// would read the objects through it); the control, the same layout with a real `objects`, is
+/// answered.
+#[test]
+fn a_hooks_entry_that_is_the_common_directory_has_no_exception() {
+    let r = two_commits("w-common-hooks");
+    let git_dir = r.0.join(".git");
+    let common = git_dir.join("hooks");
+    std::fs::create_dir_all(&common).unwrap();
+    for entry in std::fs::read_dir(&git_dir).unwrap().filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !["HEAD", "index", "hooks"].contains(&name.to_str().unwrap()) {
+            std::fs::rename(entry.path(), common.join(&name)).unwrap();
+        }
+    }
+    std::fs::write(git_dir.join("commondir"), "hooks\n").unwrap();
+    answers(&r.0, &r.0, "(control) commondir hooks");
+    let away = outside("w-common-hooks");
+    std::fs::rename(common.join("objects"), away.0.join("objects")).unwrap();
+    std::os::unix::fs::symlink(away.0.join("objects"), common.join("objects")).unwrap();
+    refused_with(
+        &r.0,
+        &r.0,
+        "commondir hooks, its objects a link directly inside that hooks",
+        &link_refusal(&r.0),
+    );
+}
