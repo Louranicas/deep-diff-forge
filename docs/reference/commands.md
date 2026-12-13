@@ -163,10 +163,38 @@ SIGTERM, SIGHUP and SIGINT give the terminal back as `q` does and exit with 128 
 number. The cockpit shows the `\ No newline at end of file` and `\ non-UTF-8 line, shown lossily`
 notes wherever the layouts print them (a context line that carries one is never folded); the
 look-alike note (`\ differs from its pair only in bytes shown alike`) is judged by the cells each
-surface shows, so `--layout` and the cockpit can differ on it in either direction. The judgement
-compares each line's text as the cockpit lays it out; a character the terminal library paints in
-no cell (a combining mark with no base before it) is not seen by it, so two lines that differ only
-in such characters carry no note, as in 0.11.1. A note's title
+surface shows, so `--layout` and the cockpit can differ on it in either direction. The cockpit
+warns when two changed rows paint alike under any of three pinned width readings: unicode-width
+0.2.3, its CJK reading, or the renderer's CellWidth. It says the rows differ only when all three
+complete and differ; an incomplete comparison is reported as undecided. These models cover common
+terminal-width conventions, not every terminal and font. A terminal whose width table or glyph
+rendering matches none of them can still make rows look alike without this warning, so absence of
+the note is not proof that every terminal will distinguish the source. TUI-W budgets the CJK and
+renderer-model comparisons it adds. The released streamed unicode-width comparison still reads
+every accepted pair so that an existing look-alike warning is never lost. When added work exceeds a
+pair budget, that pair is reported as undecided; when the frame's added-work budget is exhausted,
+one trusted frame warning says that later pairs received only the released comparison. An
+undecided pair carries one of three notes: `\ cockpit did not compare this pair: drawn-cell
+geometry was inconsistent; no look-alike judgement was made`, `\ cockpit did not compare this
+pair: terminal cell width may differ from the renderer's model` (a keycap, an emoji modifier or a
+regional indicator that no reading found alike), or `\ cockpit did not compare this pair under
+every declared width model: comparison budget exceeded`; the frame's warning, `\ cockpit did not
+run every added width-model comparison in this frame: comparison budget exceeded; the released
+unicode-width reading still ran`, stands in reversed rows at the foot of the diff pane, below the
+document, in both layouts. The pane measures every row in the renderer's own cells, so a halfwidth
+kana with its sound mark or an Arabic lam with alef no longer moves the side-by-side divider or
+hides a row's last cell. A character the terminal library would paint in no cell (a combining mark
+with no base before it, a Hangul vowel or final with no initial) or would join to the next
+character's cell (a `Prepend` code point) is shown as its code point, such as `\u{0301}`, in the
+cockpit's reversed style, which source text does not take. The cockpit does not normalize source
+spellings and does not compare font glyphs. Byte-different source that is NFC-equivalent can
+therefore render alike without a canonical-equivalence warning. A font can also draw a one-cell
+character such as U+2800 BRAILLE PATTERN BLANK like whitespace without a warning; DDF still treats
+that character as source, not as a space. Which other characters look blank or alike depends on
+the terminal and font and has not been measured here. The readings are pinned to unicode-width
+0.2.3, unicode-segmentation 1.13.3, ratatui-core 0.1.2 and ratatui-widgets 0.3.2: a change of any
+of them fails a test until the sweep of every scalar value is run again. Not run: a real terminal
+emulator (the cockpit's frames and `review --probe` only). A note's title
 reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 ## Source files

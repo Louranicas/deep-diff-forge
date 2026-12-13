@@ -6,6 +6,43 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
+
+- **One width: the renderer's** (register KI-300). The cockpit measured its rows with
+  unicode-width, whole strings at a time, and ratatui painted them grapheme by grapheme with one
+  more cell for each U+FF9E or U+FF9F: side by side, a halfwidth kana with its sound mark (and an
+  Arabic lam with alef, a Lisu tone pair, a Tifinagh joiner) moved the divider and the right side
+  one or two columns right, and a row's last cell, or a wrapped row's, was cut where the cockpit
+  counted it as shown. Every width the cockpit computes is now the renderer's (tested against
+  every scalar value, alone and after a letter); `review --probe` no longer prints a covered blank
+  after such a character. A syntax-coloured span holds whole graphemes, so a mark after a token is
+  drawn with it. Wrapped rows are made one at a time: a pair of 31 MiB lines wrapped side by side
+  at 40 columns took 1.25 GB and 10.3 s a frame, now 131 MB and 1.5 s.
+- **The look-alike note has three results and three declared readings** (registers KI-299,
+  KI-300). The cockpit warns when two changed rows paint alike under any of three pinned width
+  readings: unicode-width 0.2.3, its CJK reading, or the renderer's CellWidth. It says the rows
+  differ only when all three complete and differ; an incomplete comparison is reported as
+  undecided. These models cover common terminal-width conventions, not every terminal and font. A
+  terminal whose width table or glyph rendering matches none of them can still make rows look
+  alike without this warning, so absence of the note is not proof that every terminal will
+  distinguish the source. The released reading runs first and its note is never lost. Three
+  undecided notes and one frame warning are new: see `docs/reference/commands.md`.
+- **A character painted in no cell is shown as its code point** (register KI-299). A combining
+  mark with no base before it, a Hangul vowel or final with no initial, and a `Prepend` code point
+  joined to the next character's cell are shown as `\u{0301}` and the like, in the cockpit's
+  reversed style; 0.11.1 and 0.11.2 showed `U+0301 X` and `U+0300 X` both as `X`, with no note.
+- **The learning panel's advice** (register KI-332). A store over its record or size budget, or
+  holding a line over the per-record budget, is named with what its user can do (the words `learn
+  status` prints); the panel no longer advises `learn record`, which such a store refuses.
+- **Stated:** The cockpit does not normalize source spellings and does not compare font glyphs.
+  Byte-different source that is NFC-equivalent can therefore render alike without a
+  canonical-equivalence warning. A font can also draw a one-cell character such as U+2800 BRAILLE
+  PATTERN BLANK like whitespace without a warning; DDF still treats that character as source, not
+  as a space. Which other characters look blank or alike depends on the terminal and font and has
+  not been measured here. (Register KI-414.)
+- Unchanged: every output but the cockpit's (`--layout inline`, `--layout side-by-side`, the JSON
+  documents, `learn status`'s sentences).
+
 ### Changed (lane C2.10b: an untracked directory Git cannot search; names too long to look at)
 
 - **Answered again: a read with untracked files beside an untracked directory this account may not
