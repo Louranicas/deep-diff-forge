@@ -553,6 +553,16 @@ fn inline_line_rows<'t>(
     )
 }
 
+/// A line's row text where the rows wrap; none where they do not (an unwrapped row reads only the
+/// start it shows).
+fn wrapped_text(line: &PatchLine, wraps: bool) -> std::borrow::Cow<'_, str> {
+    if wraps {
+        row_text(&line.text)
+    } else {
+        std::borrow::Cow::Borrowed("")
+    }
+}
+
 fn drawn_inline(
     (old, new): (&PatchLine, &PatchLine),
     lang: Language,
@@ -562,7 +572,9 @@ fn drawn_inline(
     let width = options.width;
     let marker = 1 + 2 * (options.inline_num() + 1);
     let text = (marker + 2).min(width)..width;
-    let (old_safe, new_safe) = (row_text(&old.text), row_text(&new.text));
+    // The whole row texts only where the rows wrap; an unwrapped row reads the start it shows.
+    let wraps = options.wrap_lines && inline_text_cells(options) > 0;
+    let (old_safe, new_safe) = (wrapped_text(old, wraps), wrapped_text(new, wraps));
     let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
     let mut old_rows = inline_line_rows(old, &old_text, lang, palette, options);
     let mut new_rows = inline_line_rows(new, &new_text, lang, palette, options);

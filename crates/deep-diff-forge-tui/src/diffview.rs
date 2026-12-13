@@ -17,7 +17,7 @@
 
 use crate::cells::{
     DrawnChunks, drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_width_past, drawn_wrap,
-    row_text,
+    row_text, row_text_head,
 };
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
@@ -941,7 +941,8 @@ fn inline_row(
     palette: &Palette,
     options: RowOptions,
 ) -> Line<'static> {
-    let safe = row_text(&line.text);
+    let width = inline_text_width(options);
+    let safe = row_text_head(&line.text, width);
     let escaped = needs_escaping(&line.text);
     // The row is cut to the cells it paints before its spans are made (lane TUI-W fix round,
     // row 2; the Claude reviewer's M1): the whole line's spans, one per code-point token, took
@@ -949,7 +950,6 @@ fn inline_row(
     // whose text fills its cells or runs past them gets no pad, as before the cut: a wide
     // character the last cell cannot hold leaves that cell as the renderer leaves it.
     let expanded = expand_tabs(&safe);
-    let width = inline_text_width(options);
     let fills = drawn_width_past(&expanded, width) >= width;
     let shown = drawn_clip(&expanded, inline_text_cells(options));
     #[cfg(test)]
@@ -1104,7 +1104,7 @@ fn side_cell(
     let numstr = number.map(|n| n.to_string()).unwrap_or_default();
     let field = format!("{numstr:>w$} ", w = col.num);
     let text_width = side_text_width(col);
-    let shown = drawn_clip(&row_text(&line.text), text_width);
+    let shown = drawn_clip(&row_text_head(&line.text, text_width), text_width);
     let escaped = needs_escaping(&line.text);
     clip_spans(
         side_cell_spans(

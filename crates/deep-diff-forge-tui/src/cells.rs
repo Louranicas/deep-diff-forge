@@ -246,7 +246,42 @@ pub(crate) fn row_text(raw: &str) -> std::borrow::Cow<'_, str> {
     }
     let mut out = String::with_capacity(safe.len() + 16);
     for grapheme in safe.graphemes(true) {
-        row_pieces(grapheme, |piece| out.push_str(piece));
+        row_pieces(grapheme, |piece| {
+            out.push_str(piece);
+            true
+        });
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The start of [`row_text`]`(raw)` that a row cut to `cells` reads (lane TUI-W fix round, row 2):
+/// its pieces until their cells pass `cells` by more than two, and one piece more (a piece is a
+/// whole grapheme or one token, and a token begins with a control mark, so no later piece joins
+/// the last one given); the whole row text when it is
+/// shorter. `drawn_clip` to `cells` and `drawn_width_past` past `cells` read the same in it as in
+/// the whole row text (held by its member), and one line of 15 million lone marks no longer
+/// builds 150 MB of tokens for the few dozen cells a row shows.
+pub(crate) fn row_text_head(raw: &str, cells: usize) -> std::borrow::Cow<'_, str> {
+    let safe = deep_diff_forge_core::display_safe(raw);
+    if !needs_tokens(&safe) {
+        return safe;
+    }
+    let mut out = String::new();
+    let mut used = 0_usize;
+    let mut past = false;
+    for grapheme in safe.graphemes(true) {
+        let whole = row_pieces(grapheme, |piece| {
+            out.push_str(piece);
+            if past {
+                return false;
+            }
+            used += drawn_width(&expand_tabs(piece));
+            past = used > cells.saturating_add(2);
+            true
+        });
+        if !whole {
+            break;
+        }
     }
     std::borrow::Cow::Owned(out)
 }
@@ -259,31 +294,32 @@ thread_local! {
 }
 
 /// The pieces [`row_text`] writes for one grapheme of display-safe text, in order: the grapheme,
-/// or its characters as tokens, or its leading `Prepend` characters as tokens and the rest.
-fn row_pieces(grapheme: &str, mut push: impl FnMut(&str)) {
+/// or its characters as tokens, or its leading `Prepend` characters as tokens and the rest. `push`
+/// says whether to go on; it returns whether every piece was given.
+fn row_pieces(grapheme: &str, mut push: impl FnMut(&str) -> bool) -> bool {
     let mut token = String::new();
-    let mut push_one = |c: char, push: &mut dyn FnMut(&str)| {
+    let mut push_one = |c: char, push: &mut dyn FnMut(&str) -> bool| {
         token.clear();
         push_token(&mut token, c);
-        push(&token);
+        push(&token)
     };
     if grapheme.contains(char::is_control) {
-        push(grapheme);
-        return;
+        return push(grapheme);
     }
     if grapheme_cells(grapheme) == 0 {
-        grapheme.chars().for_each(|c| push_one(c, &mut push));
-        return;
+        return grapheme.chars().all(|c| push_one(c, &mut push));
     }
     let mut rest = grapheme;
     while let Some(c) = rest.chars().next().filter(|&c| is_prepend(c)) {
         if rest.len() == c.len_utf8() {
             break;
         }
-        push_one(c, &mut push);
+        if !push_one(c, &mut push) {
+            return false;
+        }
         rest = &rest[c.len_utf8()..];
     }
-    push(rest);
+    push(rest)
 }
 
 /// The bytes one source character becomes after `display_safe` and tab expansion, the text the
@@ -330,7 +366,10 @@ pub(crate) fn drawn_rows_at_most(safe: &str, width: usize, most: usize) -> usize
     };
     let mut window = String::new();
     for grapheme in safe.graphemes(true) {
-        row_pieces(grapheme, |piece| window.push_str(&expand_tabs(piece)));
+        row_pieces(grapheme, |piece| {
+            window.push_str(&expand_tabs(piece));
+            true
+        });
         let mut graphemes = window.grapheme_indices(true).peekable();
         let mut keep = 0;
         while let Some((at, g)) = graphemes.next() {
@@ -698,6 +737,64 @@ mod tests {
 
     /// The `Prepend` list is the library's: a scalar before `X` makes one grapheme with it
     /// exactly when it is in the list (every scalar value; a version move fails here).
+    /// Lane TUI-W fix round, row 2: a row cut to its cells reads the same in the start of the row
+    /// text as in the whole of it (the cut, and whether the text fills the cells), on every text
+    /// of up to three units over the row-count member's alphabet and a few long ones, at 0 to 12
+    /// cells; and the start is short: 80 cells of a million lone marks take under a kilobyte.
+    #[test]
+    fn the_start_of_the_row_text_cuts_as_the_whole_does() {
+        let units = [
+            "a",
+            "\t",
+            "\u{903}",
+            "\u{600}",
+            "\u{301}",
+            "界",
+            "\u{FF9E}",
+            "\u{1F1E6}",
+            "\u{1F3FB}",
+            "\u{200d}",
+            "\u{1100}",
+            "\u{1161}",
+            "e\u{301}",
+            "\u{7}",
+            "\u{202e}",
+            "\u{AC00}",
+        ];
+        let mut texts = vec![String::new()];
+        for a in units {
+            for b in units {
+                for c in units {
+                    texts.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        for unit in units {
+            texts.push(unit.repeat(20));
+            texts.push(format!("{}{unit}", "\u{301}".repeat(9)));
+        }
+        for raw in &texts {
+            let whole = expand_tabs(&row_text(raw)).into_owned();
+            for cells in 0..=12 {
+                let head = expand_tabs(&row_text_head(raw, cells)).into_owned();
+                assert!(whole.starts_with(&head), "{raw:?}");
+                assert_eq!(
+                    drawn_clip(&head, cells),
+                    drawn_clip(&whole, cells),
+                    "{raw:?} {cells}"
+                );
+                let w = cells.max(1);
+                assert_eq!(
+                    drawn_width_past(&head, w) >= w,
+                    drawn_width_past(&whole, w) >= w,
+                    "{raw:?} {cells}"
+                );
+            }
+        }
+        let marks = "\u{301}".repeat(1_000_000);
+        assert!(row_text_head(&marks, 80).len() < 1024);
+    }
+
     /// Lane TUI-W fix round, row 1: the bytes the admission charges for a character are the bytes
     /// `display_safe` and `expand_tabs` make of it, on every scalar value.
     #[test]
