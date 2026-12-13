@@ -192,6 +192,14 @@ release page on GitHub, and publish the crates from the tagged commit on crates.
   serde_json's `raw_value` feature, which 0.11.1 and 0.11.2 do not build; the advisory's payload was
   answered or refused (sent alone to the MCP server, which answers no message without an id, it got
   no answer), never a crash, by the published 0.11.1 at every door run (lane DEPS-3)
+- **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230 (1.0.229 yanked)**: crates.io
+  yanked the three 1.0.229 releases on 2026-12-08 at 22:55 UTC (the registry's record of each
+  version), after this release's tree was prepared; `cargo audit --deny warnings` and `cargo deny
+  --locked check` refuse a yanked crate, so the release gate's four supply-chain steps were red
+  again. The review crate's exact pin moves to `=1.0.230`; both lock files move by the three
+  crates' version and checksum lines only. The product's output is unchanged: the comparison
+  corpus's 7,715 patches in four forms gave the same standard output, standard error and exit
+  status in all 30,860 runs of this build and of the build before it (lane DEPS-4)
 
 Full notes: [docs/release-notes/0.11.2.md](docs/release-notes/0.11.2.md)
 
