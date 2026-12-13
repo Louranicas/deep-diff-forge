@@ -724,14 +724,16 @@ changes (register KI-362, its six items of 2026-12-06).
 
 - **`serde`, `serde_core` and `serde_derive` 1.0.229 to 1.0.230**: crates.io yanked the three
   1.0.229 releases on 2026-12-08 at 22:55 UTC (the registry's record of each version), and
-  `cargo audit --deny warnings` and `cargo deny --locked check` refuse a yanked crate, so those
-  steps were red over both lock files. The review crate's exact pin moves to `=1.0.230`; both lock
-  files move by the three crates' version and checksum lines only, and the SBOM by their entries.
+  `cargo audit --deny warnings` and `cargo deny --locked check` refuse a yanked crate. On
+  `9dc1d28f`, both cargo-audit checks and both cargo-deny checks failed when run separately. The
+  review crate's exact pin moves to `=1.0.230`; both lock files move by the three crates' version
+  and checksum lines only. The regenerated SBOM updates the three package entries, the
+  relationship references to their SPDX IDs, the creation timestamp and the document namespace.
   After it, both audits and both cargo-deny runs pass, and `cargo +1.88.0 check --workspace
-  --all-targets --locked` passes. The product's output is unchanged: a build of this change against
-  a build of the commit before it, on the comparison corpus's 7,715 patches in four forms
-  (`--json`, `--rank --json`, `--diagnostics --json`, `--diagnostics`), gave the same standard
-  output, standard error and exit status in all 30,860 runs (lane DEPS-4)
+  --all-targets --locked` passes. Compared with the build of `9dc1d28f`, this build produced
+  identical standard output, standard error and exit status for all 7,715 corpus patches supplied
+  via `--stdin-patch` in each of four forms (`--json`, `--rank --json`, `--diagnostics --json`,
+  `--diagnostics`), giving 0 differences in 30,860 paired comparisons (lane DEPS-4)
 
 ## [0.11.2] - 2026-12-08
 
