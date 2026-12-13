@@ -33,7 +33,8 @@ const STALL: &str = "31";
 /// - `whole`: prints it;
 /// - `partial`: prints its first 200 bytes (no document);
 /// - `dupe`: prints it with its `verdict` key given twice;
-/// - `escape`: prints it while a process outside its group (`setsid`) holds its output;
+/// - `escape`: prints it while a process outside its group (`setsid`, waited for until its
+///   session is its own) holds its output;
 /// - `stall`: has its parent, the hook, stopped by a helper outside its group for [`STALL`]
 ///   seconds, waits until the hook is stopped, leaves a `sleep` of its own group holding its
 ///   output, and prints it: all while the hook cannot run.
@@ -65,7 +66,12 @@ VERDICT
 case "$mode" in
 partial) head -c 200 "$here/doc" > "$here/doc.cut" && mv "$here/doc.cut" "$here/doc" ;;
 dupe) sed "s/^{/{\"verdict\":\"$said\",/" "$here/doc" > "$here/doc.dupe" && mv "$here/doc.dupe" "$here/doc" ;;
-escape) setsid sleep 96 & echo "$!" >> "$here/holders" ;;
+escape)
+  # (it is out of the group only once its setsid has run: until then the group's kill at the
+  # judge's exit ends it, so the judge waits until its session is its own)
+  setsid sleep 96 & h=$!; echo "$h" >> "$here/holders"
+  i=0
+  until [ "$(cut -d' ' -f6 "/proc/$h/stat")" = "$h" ]; do i=$((i + 1)); [ "$i" -gt 500 ] && break; sleep 0.01; done ;;
 stall)
   [ -e "$here/stalled" ] && { cat "$here/doc"; exit "$code"; }
   : > "$here/stalled"; hook=$PPID
