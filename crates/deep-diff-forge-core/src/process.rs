@@ -89,13 +89,20 @@ impl Limits {
     }
 }
 
-/// A child that exited within its [`Limits`].
+/// A child that exited within its [`Limits`]: the process and its bounded output completed.
+/// Whether the input given to it reached its pipe whole is [`Finished::input_written`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     /// The first [`Limits::stderr_bytes`] of standard error.
     pub stderr: Vec<u8>,
+    /// Whether the complete input supplied reached the child's input pipe: `true` when the input
+    /// was empty or was written whole, `false` only when the child closed its input before all of
+    /// it was written (a broken pipe: the child chose not to read it, which is not a failure of
+    /// the run). A caller whose contract needs the child to have read the whole input decides in
+    /// its own context (Vesper, answer 5).
+    pub input_written: bool,
 }
 
 /// Why a child produced no [`Finished`].
@@ -112,8 +119,9 @@ pub enum Stopped {
     PostExitDrainTimedOut { grace: Duration, status: ExitStatus },
     /// It wrote more than [`Limits::stdout_bytes`]; it was killed and reaped.
     OutputLimit { limit_bytes: u64 },
-    /// Waiting for it, or reading its output or its error stream, failed (a reader that panicked
-    /// is one).
+    /// Waiting for it, reading its output or its error stream, or writing its input failed (other
+    /// than the child closing its input: [`Finished::input_written`]); a reader or the writer that
+    /// panicked is one.
     Io(std::io::Error),
 }
 
@@ -210,12 +218,10 @@ fn run_bounded_by(
         .map_err(Stopped::Spawn)?;
     // Each pipe on its own thread, so a large input, output and error stream cannot block each
     // other. Dropping the writer's handle closes the child's input.
-    let writer = child.stdin.take().map(|mut stdin| {
-        let input = input.to_vec();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        })
-    });
+    let writer = child
+        .stdin
+        .take()
+        .map(|stdin| input_writer(stdin, input.to_vec()));
     let over = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&over);
     let stdout = child.stdout.take();
@@ -292,9 +298,7 @@ fn run_bounded_by(
         .join()
         .map_err(|_| Stopped::Io(std::io::Error::other("the output reader panicked")))?;
     let stderr = stderr_reader.join();
-    if let Some(writer) = writer {
-        let _ = writer.join();
-    }
+    let written = writer.map(JoinHandle::join);
     // The child can exit before the reader sees the byte over the cap.
     if stdout.len() as u64 > limits.stdout_bytes {
         return Err(Stopped::OutputLimit {
@@ -305,11 +309,41 @@ fn run_bounded_by(
         return Err(Stopped::Io(e));
     }
     let stderr = error_kept(stderr)?;
+    let input_written = input_delivered(written)?;
     Ok(Finished {
         status,
         stdout,
         stderr,
+        input_written,
     })
+}
+
+/// The thread that writes `input` to a child's input pipe and closes it: `Ok(true)` when all of it
+/// was written, `Ok(false)` when the child closed its input first (a broken pipe), and any other
+/// write error as it is (Vesper, answer 5).
+fn input_writer<W: Write + Send + 'static>(
+    mut pipe: W,
+    input: Vec<u8>,
+) -> JoinHandle<std::io::Result<bool>> {
+    std::thread::spawn(move || match pipe.write_all(&input) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    })
+}
+
+/// Whether the input reached the child whole, as the joined [`input_writer`] gave it (no writer:
+/// the input was empty), or [`Stopped::Io`] for a write error other than a broken pipe and for
+/// the writer's panic (Vesper, answer 5).
+fn input_delivered(
+    joined: Option<std::thread::Result<std::io::Result<bool>>>,
+) -> Result<bool, Stopped> {
+    let Some(joined) = joined else {
+        return Ok(true);
+    };
+    joined
+        .map_err(|_| Stopped::Io(std::io::Error::other("the input's writer panicked")))?
+        .map_err(Stopped::Io)
 }
 
 /// What the thread that reads a child's error stream gives: the bytes it kept, and the first
@@ -860,6 +894,83 @@ mod tests {
             matches!(&got, Err(Stopped::Io(e)) if e.to_string() == "the error stream's reader panicked"),
             "a panicked reader of the error stream was not an I/O failure: {got:?}"
         );
+    }
+
+    /// Vesper's members (answer 5): a child that exits at once without reading 1 MiB of input
+    /// (more than a pipe holds) keeps its exact status and output, and says its input was not
+    /// written whole; input it reads, empty input and 100 bytes it reads were written whole.
+    #[test]
+    fn a_child_that_does_not_read_its_input_keeps_its_status_and_output() {
+        let mib = vec![b'x'; 1 << 20];
+        for (script, code, out) in [("exit 0", 0, ""), ("printf out; exit 1", 1, "out")] {
+            let done = run_bounded(&mut sh(script), &mib, ROOMY).unwrap_or_else(|e| {
+                panic!("{script}: a child that did not read its input lost its status: {e:?}")
+            });
+            assert_eq!(done.status.code(), Some(code), "{script}");
+            assert_eq!(done.stdout, out.as_bytes(), "{script}");
+            assert!(
+                !done.input_written,
+                "{script}: input the child never read was said to be written whole"
+            );
+        }
+        let read = run_bounded(&mut sh("cat >/dev/null"), &mib, ROOMY).unwrap();
+        assert!(
+            read.input_written,
+            "input read by `cat` was not written whole"
+        );
+        let empty = run_bounded(&mut sh("exit 0"), &[], ROOMY).unwrap();
+        assert!(empty.input_written, "empty input was not written whole");
+        let small = run_bounded(&mut sh("head -c 100 >/dev/null"), &[b'y'; 100], ROOMY).unwrap();
+        assert!(small.input_written, "100 bytes read were not written whole");
+    }
+
+    /// An input pipe whose write fails with an error other than a broken pipe.
+    struct FailingWrite;
+
+    impl Write for FailingWrite {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the input's planted failure"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An input pipe whose write panics.
+    struct PanickingWrite;
+
+    impl Write for PanickingWrite {
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "test: the planted panic of a writer"
+        )]
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("the input's planted panic")
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Vesper's members (answer 5): a write of the input that fails other than by a broken pipe,
+    /// and a writer that panicked, are I/O failures; a broken pipe is not, and no writer at all
+    /// (empty input) is input written whole.
+    #[test]
+    fn a_failed_or_panicked_write_of_the_input_is_an_io_failure() {
+        let failed = input_delivered(Some(input_writer(FailingWrite, b"in".to_vec()).join()));
+        assert!(
+            matches!(&failed, Err(Stopped::Io(e)) if e.to_string() == "the input's planted failure"),
+            "a failed write of the input was not an I/O failure: {failed:?}"
+        );
+        let panicked = input_delivered(Some(input_writer(PanickingWrite, b"in".to_vec()).join()));
+        assert!(
+            matches!(&panicked, Err(Stopped::Io(e)) if e.to_string() == "the input's writer panicked"),
+            "a panicked writer of the input was not an I/O failure: {panicked:?}"
+        );
+        assert!(matches!(input_delivered(Some(Ok(Ok(false)))), Ok(false)));
+        assert!(matches!(input_delivered(None), Ok(true)));
     }
 
     #[test]
