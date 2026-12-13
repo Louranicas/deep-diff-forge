@@ -28,16 +28,17 @@ use std::{
 pub const SESSION_VERSION: &str = "1.3";
 pub(crate) const SESSION_CAP: u64 = 32 * 1024 * 1024;
 const LOG_CAP: u64 = 16 * 1024 * 1024;
-/// How long one `tuicr` subcommand may run, and how much it may write. Before, a hung or very
+/// How long one `tuicr` subcommand may take in all (its output's collection after its exit
+/// included: register KI-424, Vesper's M1), and how much it may write. Before, a hung or very
 /// chatty `tuicr review list` stalled or bloated `council export-tuicr`/`import-tuicr`
 /// (production readiness 2026-11-04).
-const TUICR_LIMITS: deep_diff_forge_core::process::Limits = deep_diff_forge_core::process::Limits {
-    time: std::time::Duration::from_secs(120),
-    post_exit_drain: deep_diff_forge_core::process::POST_EXIT_DRAIN,
-    stdout_bytes: SESSION_CAP,
-    // 64 KiB, as a shift: a zero cap would drop the stderr a failed tuicr is reported with.
-    stderr_bytes: 1 << 16,
-};
+pub(crate) const TUICR_LIMITS: deep_diff_forge_core::process::Limits =
+    deep_diff_forge_core::process::Limits::within(
+        std::time::Duration::from_secs(120),
+        SESSION_CAP,
+        // 64 KiB, as a shift: a zero cap would drop the stderr a failed tuicr is reported with.
+        1 << 16,
+    );
 pub(crate) const SOURCE_CAP: u64 = 64 * 1024 * 1024;
 pub(crate) const LEDGER_DIR: &str = "exports";
 const NOT_AUTHORITY: &str = "Model claim, not verified fact. Local draft note only: not an approval, forge post, review mark or disposition.";

@@ -15,12 +15,14 @@
 //! that process runs on.
 //!
 //! A call has two bounds, both in [`Limits`]: [`Limits::time`], how long the child may run, and
-//! [`Limits::post_exit_drain`], how long its output may take to be collected once the caller has
-//! observed that it exited. The second starts afresh at that observation, so a caller that could
-//! not run past the child's deadline (stopped by a signal, or not scheduled) still collects the
-//! complete output of a child that exited (register KI-424: a judge's FAIL, written and exited
-//! while the stop hook was stopped, was reported as a judge stopped by time). No bound holds
-//! across time in which the caller itself cannot run. Under Claude Code 2.1.330 the client ends a timed-out hook's descendants,
+//! [`Limits::post_exit_drain`], how much of the caller's own progress its output may take to be
+//! collected once the caller has observed that it exited. The second starts at that observation
+//! and is charged only by time the caller is seen running (at most [`CHARGE_CAP`] for one poll),
+//! so a caller that could not run, before the exit or after it (stopped by a signal, or not
+//! scheduled), still collects the complete output of a child that exited (register KI-424: a
+//! judge's FAIL, written and exited while the stop hook was stopped, was reported as a judge
+//! stopped by time; Vesper's answer 4: a stop just after the reap lost it all the same). No bound
+//! holds across time in which the caller itself cannot run. Under Claude Code 2.1.330 the client ends a timed-out hook's descendants,
 //! including those in their own group or session (measured 2026-11-22); a process that detaches
 //! from them is ended by no one. Since the child is not in the caller's group, a signal from the
 //! terminal (Ctrl-C) reaches the caller and not the child; a caller killed by it leaves the child
@@ -30,14 +32,19 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long between checks on a running child.
+/// How long between checks on a running child, and on the collection of an exited one.
 const POLL: Duration = Duration::from_millis(5);
+
+/// The most one poll of a collection charges to [`Limits::post_exit_drain`]: a longer gap since
+/// the poll before is time the caller could not run (stopped, or not scheduled), and is not the
+/// collection's (Vesper, answer 4, item 1: `2 * POLL`).
+const CHARGE_CAP: Duration = Duration::from_millis(10);
 
 /// The product's [`Limits::post_exit_drain`]: how long a child's output may take to be collected
 /// after the caller has observed that it exited (register KI-424; Vesper's design, condition 2:
@@ -49,9 +56,12 @@ pub const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
 pub struct Limits {
     /// Wall-clock time from spawn until the child must have exited.
     pub time: Duration,
-    /// Wall-clock time, from when the caller observes that the child exited, for its output to be
-    /// read to the end and its input written ([`POST_EXIT_DRAIN`] in the product). It is not taken
-    /// out of [`Limits::time`]: a caller with one allowance for both uses [`Limits::within`].
+    /// The caller's progress, from when it observes that the child exited, in which the child's
+    /// output must be read to the end and its input written ([`POST_EXIT_DRAIN`] in the product):
+    /// each poll charges the time since the poll before, at most [`CHARGE_CAP`], so time in which
+    /// the caller could not run does not use it up, and nothing gives back what was charged. It is
+    /// not taken out of [`Limits::time`]: a caller with one allowance for both uses
+    /// [`Limits::within`].
     pub post_exit_drain: Duration,
     /// Largest standard output accepted; one byte more stops the child.
     pub stdout_bytes: u64,
@@ -63,8 +73,13 @@ impl Limits {
     /// Bounds that together fit in `outer`: [`POST_EXIT_DRAIN`] (or all of `outer`, when it is
     /// shorter) to collect the output after the exit, and the rest of `outer` for the child to run.
     #[must_use]
-    pub fn within(outer: Duration, stdout_bytes: u64, stderr_bytes: u64) -> Self {
-        let post_exit_drain = POST_EXIT_DRAIN.min(outer);
+    pub const fn within(outer: Duration, stdout_bytes: u64, stderr_bytes: u64) -> Self {
+        // (`min` is not `const`)
+        let post_exit_drain = if outer.as_nanos() < POST_EXIT_DRAIN.as_nanos() {
+            outer
+        } else {
+            POST_EXIT_DRAIN
+        };
         Self {
             time: outer.saturating_sub(post_exit_drain),
             post_exit_drain,
@@ -91,13 +106,14 @@ pub enum Stopped {
     /// It was still running at the end of [`Limits::time`]; it was killed and reaped.
     TimedOut { limit: Duration },
     /// It exited (with `status`), but its output was not read to the end, or its input not
-    /// written, within `grace` ([`Limits::post_exit_drain`]) of the caller observing the exit: a
-    /// process outside its group holds a pipe, or a reader did not finish. What was read is not
-    /// returned.
+    /// written, within `grace` ([`Limits::post_exit_drain`]) of the caller's progress after it
+    /// observed the exit: a process outside its group holds a pipe, or a reader or the writer did
+    /// not finish. What was read is not returned.
     PostExitDrainTimedOut { grace: Duration, status: ExitStatus },
     /// It wrote more than [`Limits::stdout_bytes`]; it was killed and reaped.
     OutputLimit { limit_bytes: u64 },
-    /// Waiting for it or reading its output failed.
+    /// Waiting for it, or reading its output or its error stream, failed (a reader that panicked
+    /// is one).
     Io(std::io::Error),
 }
 
@@ -105,11 +121,20 @@ impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spawn(e) => write!(f, "could not start the command: {e}"),
-            Self::TimedOut { limit } => {
+            // (whole seconds when the limit is whole, else milliseconds: a helper's 7.75 s was
+            // said as 7 s; Astra, A-L1)
+            Self::TimedOut { limit } if limit.subsec_nanos() == 0 => {
                 write!(
                     f,
                     "the command ran past its {} s time limit",
                     limit.as_secs()
+                )
+            }
+            Self::TimedOut { limit } => {
+                write!(
+                    f,
+                    "the command ran past its {} ms time limit",
+                    limit.as_millis()
                 )
             }
             Self::PostExitDrainTimedOut { grace, .. } => write!(
@@ -133,28 +158,43 @@ impl std::error::Error for Stopped {}
 ///
 /// The child is made the leader of a new process group (the caller's own setting of a group is
 /// replaced), and the group is killed when the call ends, however it ends. A child still running
-/// at the end of [`Limits::time`] is killed and reaped: [`Stopped::TimedOut`]. Once the caller
-/// observes that the child exited, its group is killed and the readers and the writer have
-/// [`Limits::post_exit_drain`] from that observation to finish; they are joined only then, and
-/// detached when it passes: a process that left the group can hold the pipes open, and joining
-/// would wait for it (bug hunt 2026-10-28, H1-03, and S3.17a). A child whose output was not read
-/// to the end in that time is [`Stopped::PostExitDrainTimedOut`]; one byte over
-/// [`Limits::stdout_bytes`] is [`Stopped::OutputLimit`] whenever the child exited. While the
-/// caller runs, the call returns by [`Limits::time`] or by the observation of the exit plus
-/// [`Limits::post_exit_drain`], each plus about one poll and the time to kill and reap; time in
-/// which the caller itself cannot run (stopped by a signal, not scheduled) is outside any bound.
+/// at the end of [`Limits::time`] is killed and reaped: [`Stopped::TimedOut`], unless the reap
+/// gives an exit code (the child exited by itself between the last look and the kill: it is then
+/// collected as below). Once the caller observes that the child exited, its group is killed and
+/// the readers and the writer have [`Limits::post_exit_drain`] of the caller's progress to finish
+/// (each poll charges at most [`CHARGE_CAP`]); they are joined only then, and detached when it is
+/// used up: a process that left the group can hold the pipes open, and joining would wait for it
+/// (bug hunt 2026-10-28, H1-03, and S3.17a). A child whose output was not read to the end in it is
+/// [`Stopped::PostExitDrainTimedOut`]; one byte over [`Limits::stdout_bytes`] is
+/// [`Stopped::OutputLimit`] whenever the child exited; a read of either stream that failed, or a
+/// reader that panicked, is [`Stopped::Io`]. While the caller runs, the call returns by
+/// [`Limits::time`] or by the observation of the exit plus [`Limits::post_exit_drain`], each plus
+/// about one poll and the time to kill and reap; time in which the caller itself cannot run
+/// (stopped by a signal, not scheduled) is outside any bound.
 ///
 /// # Errors
 ///
 /// [`Stopped`], saying which bound was crossed or what failed.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the bounded-process door: reads the clock, sleeps between polls and reaps a stopped child"
-)]
 pub fn run_bounded(
     command: &mut Command,
     input: &[u8],
     limits: Limits,
+) -> Result<Finished, Stopped> {
+    run_bounded_by(command, input, limits, |_| {})
+}
+
+/// [`run_bounded`], with `before_kill` called with the child when the last look after its
+/// deadline found it running, just before it is killed: the seam where a member makes the child
+/// exit by itself in that moment (Vesper, answer 4, item 2).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the bounded-process door: reads the clock, sleeps between polls and reaps a stopped child"
+)]
+fn run_bounded_by(
+    command: &mut Command,
+    input: &[u8],
+    limits: Limits,
+    before_kill: impl Fn(&Child),
 ) -> Result<Finished, Stopped> {
     let deadline = Instant::now() + limits.time;
     let mut child = command
@@ -198,34 +238,43 @@ pub fn run_bounded(
         if let Some(status) = child.try_wait().map_err(Stopped::Io)? {
             break status;
         }
-        let stop = if over.load(Ordering::SeqCst) {
-            Some(Stopped::OutputLimit {
-                limit_bytes: limits.stdout_bytes,
-            })
-        } else if deadline.checked_duration_since(Instant::now()).is_some() {
-            // Time left (no comparison operator, so a mutated bound cannot hide here).
-            None
-        } else if let Some(status) = child.try_wait().map_err(Stopped::Io)? {
-            // One last look after the deadline and before the kill (Vesper, Q3): a child that
-            // exited while the caller could not run (between the look above and the clock) is
-            // collected, not called still running.
-            break status;
-        } else {
-            Some(Stopped::TimedOut { limit: limits.time })
-        };
-        if let Some(stop) = stop {
+        if over.load(Ordering::SeqCst) {
             // Before the reap, while the group's id is still the child's own.
             kill_group(&child);
             let _ = child.kill();
             let _ = child.wait();
             drop((writer, stdout_reader, stderr_reader));
-            return Err(stop);
+            return Err(Stopped::OutputLimit {
+                limit_bytes: limits.stdout_bytes,
+            });
         }
-        std::thread::sleep(POLL);
+        if deadline.checked_duration_since(Instant::now()).is_some() {
+            // Time left (no comparison operator, so a mutated bound cannot hide here).
+            std::thread::sleep(POLL);
+            continue;
+        }
+        // One last look after the deadline and before the kill (Vesper, Q3): a child that
+        // exited while the caller could not run (between the look above and the clock) is
+        // collected, not called still running.
+        if let Some(status) = child.try_wait().map_err(Stopped::Io)? {
+            break status;
+        }
+        before_kill(&child);
+        kill_group(&child);
+        let _ = child.kill();
+        let status = child.wait().map_err(Stopped::Io)?;
+        // An exit code is the child's own exit, which won the race with the kill (no SIGKILL
+        // gives one): it is collected as any exit is (Vesper, answer 4, item 2). No exit code: the
+        // kill ended it, and nothing it wrote is a result.
+        if status.code().is_some() {
+            break status;
+        }
+        drop((writer, stdout_reader, stderr_reader));
+        return Err(Stopped::TimedOut { limit: limits.time });
     };
-    // The leader is reaped. Its output gets a fresh bound from now, when its exit is observed,
-    // not the child's deadline, which may have passed while the caller could not run (KI-424).
-    let drained_by = Instant::now() + limits.post_exit_drain;
+    // The leader is reaped. Its output's allowance starts now, when its exit is observed, and is
+    // charged only by the caller's own progress (register KI-424; Vesper, answer 4, item 1).
+    let allowance = Allowance::new(limits.post_exit_drain, Instant::now());
     // What it left in its group goes now, so its pipes close.
     kill_group(&child);
     collected_by(
@@ -234,7 +283,7 @@ pub fn run_bounded(
                 && stderr_reader.is_finished()
                 && writer.as_ref().is_none_or(JoinHandle::is_finished)
         },
-        drained_by,
+        allowance,
         &over,
         limits,
         status,
@@ -242,7 +291,7 @@ pub fn run_bounded(
     let (stdout, read) = stdout_reader
         .join()
         .map_err(|_| Stopped::Io(std::io::Error::other("the output reader panicked")))?;
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join();
     if let Some(writer) = writer {
         let _ = writer.join();
     }
@@ -255,6 +304,7 @@ pub fn run_bounded(
     if let Some(Err(e)) = read {
         return Err(Stopped::Io(e));
     }
+    let stderr = error_kept(stderr)?;
     Ok(Finished {
         status,
         stdout,
@@ -262,37 +312,87 @@ pub fn run_bounded(
     })
 }
 
+/// What the thread that reads a child's error stream gives: the bytes it kept, and the first
+/// error of its reads.
+type ErrorRead = (Vec<u8>, std::io::Result<()>);
+
 /// The thread that reads a child's error stream: its first `limit` bytes are kept, the rest is
-/// read and dropped, so the child never blocks on a full pipe.
-fn error_reader(stderr: Option<ChildStderr>, limit: u64) -> JoinHandle<Vec<u8>> {
+/// read and dropped, so the child never blocks on a full pipe; the first read that fails ends it
+/// with that error (Vesper, L1).
+fn error_reader<R: Read + Send + 'static>(stderr: Option<R>, limit: u64) -> JoinHandle<ErrorRead> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut read = Ok(());
         if let Some(mut pipe) = stderr {
-            let _ = pipe.by_ref().take(limit).read_to_end(&mut kept);
-            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            read = pipe.by_ref().take(limit).read_to_end(&mut kept).map(drop);
+            if read.is_ok() {
+                read = std::io::copy(&mut pipe, &mut std::io::sink()).map(drop);
+            }
         }
-        kept
+        (kept, read)
     })
 }
 
+/// The error stream as the joined [`error_reader`] gave it: its kept bytes, or [`Stopped::Io`]
+/// for its first failed read or for its panic (Vesper, L1: a reader's error is known before the
+/// child is [`Finished`]).
+fn error_kept(joined: std::thread::Result<ErrorRead>) -> Result<Vec<u8>, Stopped> {
+    let (kept, read) = joined
+        .map_err(|_| Stopped::Io(std::io::Error::other("the error stream's reader panicked")))?;
+    read.map_err(Stopped::Io)?;
+    Ok(kept)
+}
+
+/// The allowance of the caller's progress in which an exited child's output is collected
+/// (Vesper, answer 4, item 1): each poll charges the time since the poll before, at most
+/// [`CHARGE_CAP`], so a gap in which the caller could not run costs no more than an ordinary
+/// poll; what was charged is never given back, so stopping the caller again and again does not
+/// lengthen it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Allowance {
+    /// What is left of [`Limits::post_exit_drain`].
+    left: Duration,
+    /// When the poll before was made (at first, the observation of the exit).
+    last: Instant,
+}
+
+impl Allowance {
+    const fn new(grace: Duration, at: Instant) -> Self {
+        Self {
+            left: grace,
+            last: at,
+        }
+    }
+
+    /// Charge the time from the poll before to `now`, at most [`CHARGE_CAP`]; whether any of the
+    /// allowance is left.
+    fn charge(&mut self, now: Instant) -> bool {
+        let gap = now.saturating_duration_since(self.last).min(CHARGE_CAP);
+        self.last = now;
+        self.left = self.left.saturating_sub(gap);
+        !self.left.is_zero()
+    }
+}
+
 /// Wait, polling every [`POLL`], until `finished` (the readers and the writer of an exited
-/// child have all finished) or `drained_by` has passed. Past it the readers are left detached:
-/// a process outside the group still holds a pipe, or a reader did not finish; a byte over the
-/// cap that was seen keeps its own answer (Vesper, Q7), else the exited child's `status` is
-/// returned with the grace it had (register KI-424).
+/// child have all finished) or `allowance` is used up; each poll looks at `finished` first, then
+/// reads the clock once and charges it. Then the readers are left detached: a process outside
+/// the group still holds a pipe, or a reader or the writer did not finish; a byte over the cap
+/// that was seen keeps its own answer (Vesper, Q7), else the exited child's `status` is returned
+/// with the allowance it had (register KI-424).
 #[expect(
     clippy::disallowed_methods,
     reason = "the bounded-process door: reads the clock and sleeps between polls"
 )]
 fn collected_by(
     finished: impl Fn() -> bool,
-    drained_by: Instant,
+    mut allowance: Allowance,
     over: &AtomicBool,
     limits: Limits,
     status: ExitStatus,
 ) -> Result<(), Stopped> {
     while !finished() {
-        if drained_by.checked_duration_since(Instant::now()).is_none() {
+        if !allowance.charge(Instant::now()) {
             if over.load(Ordering::SeqCst) {
                 return Err(Stopped::OutputLimit {
                     limit_bytes: limits.stdout_bytes,
@@ -589,6 +689,179 @@ mod tests {
         }
     }
 
+    /// The collection's poll and the most one poll charges are explicit (Vesper, answer 4, item
+    /// 1: `2 * POLL`).
+    #[test]
+    fn the_collection_poll_and_its_charge_cap_are_explicit() {
+        assert_eq!(POLL, Duration::from_millis(5));
+        assert_eq!(CHARGE_CAP, POLL * 2);
+    }
+
+    /// Vesper's member (answer 4, item 1): the allowance is charged by ordinary polls exactly, a
+    /// gap in which the caller could not run costs one charge at most however long it was, and
+    /// repeated stops neither give back nor lengthen what is left.
+    #[test]
+    fn stopping_the_caller_again_and_again_neither_resets_nor_lengthens_the_allowance() {
+        let t0 = Instant::now();
+        let mut allowance = Allowance::new(POST_EXIT_DRAIN, t0);
+        let mut now = t0;
+        for _ in 0..40 {
+            now += POLL;
+            assert!(allowance.charge(now));
+        }
+        assert_eq!(
+            allowance.left,
+            Duration::from_millis(50),
+            "ordinary polls were not charged as they passed"
+        );
+        for _ in 0..3 {
+            now += Duration::from_secs(10);
+            assert!(allowance.charge(now));
+        }
+        assert_eq!(
+            allowance.left,
+            Duration::from_millis(20),
+            "a stop of the caller gave back or took other than one charge"
+        );
+        let mut polls = 0;
+        loop {
+            now += POLL;
+            polls += 1;
+            if !allowance.charge(now) {
+                break;
+            }
+        }
+        assert_eq!(
+            polls, 4,
+            "what was left after the stops did not end in its own ordinary polls"
+        );
+        // (no allowance at all: the first poll uses it up)
+        assert!(!Allowance::new(Duration::ZERO, t0).charge(t0));
+    }
+
+    /// The child the members below make: it waits, and on SIGUSR1 writes `out` and exits with
+    /// `code` by itself.
+    #[cfg(target_os = "linux")]
+    fn exits_on_usr1(out: &str, code: u8) -> Command {
+        sh(&format!(
+            "trap 'printf %s \"{out}\"; exit {code}' USR1; while :; do sleep 0.01; done"
+        ))
+    }
+
+    /// The seam of the members below: the child is sent SIGUSR1 and its exit is waited for (it
+    /// is a zombie), all between the last look after its deadline and the kill.
+    #[cfg(target_os = "linux")]
+    fn exit_now(child: &Child) {
+        let pid = i32::try_from(child.id()).unwrap();
+        nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGUSR1).unwrap();
+        let started = Instant::now();
+        while started.elapsed() < MARGIN * 2 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat
+                .rsplit(')')
+                .next()
+                .unwrap_or_default()
+                .trim_start()
+                .starts_with('Z')
+            {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        panic!("the seam's child did not exit on SIGUSR1");
+    }
+
+    /// Vesper's members (answer 4, item 2): a child that exits by itself between the last look
+    /// after its deadline and the kill keeps its exit and its whole output (exit 7, and exit 0 as
+    /// the control); a child the kill ends is a time-out, its output not a result.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_that_exits_between_the_last_look_and_the_kill_keeps_its_exit_and_output() {
+        let limits = Limits {
+            time: Duration::from_millis(300),
+            post_exit_drain: MARGIN,
+            ..ROOMY
+        };
+        let fail = "{verdict:fail}";
+        let done = run_bounded_by(&mut exits_on_usr1(fail, 7), &[], limits, exit_now);
+        match done {
+            Ok(done) => {
+                assert_eq!(done.status.code(), Some(7));
+                assert_eq!(done.stdout, fail.as_bytes());
+            }
+            Err(e) => panic!("the exit 7 of a child that exited before the kill was lost: {e:?}"),
+        }
+        let pass = "{verdict:pass}";
+        let done = run_bounded_by(&mut exits_on_usr1(pass, 0), &[], limits, exit_now)
+            .expect("the exit 0 of a child that exited before the kill");
+        assert_eq!(done.status.code(), Some(0));
+        assert_eq!(done.stdout, pass.as_bytes());
+        // the control: no exit of its own; the kill ends it
+        let late = run_bounded_by(&mut exits_on_usr1(fail, 7), &[], limits, |_| {});
+        assert!(
+            matches!(late, Err(Stopped::TimedOut { limit }) if limit == limits.time),
+            "a child the kill ended was not a time-out: {late:?}"
+        );
+    }
+
+    /// An error stream that gives `given` and then fails.
+    struct FailingRead(&'static [u8]);
+
+    impl Read for FailingRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(std::io::Error::other("the error stream's planted failure"));
+            }
+            let n = self.0.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    /// An error stream whose read panics.
+    struct PanickingRead;
+
+    impl Read for PanickingRead {
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "test: the planted panic of a reader"
+        )]
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the error stream's planted panic")
+        }
+    }
+
+    /// Vesper's member (L1): a read of the error stream that fails, within the part that is kept
+    /// or after it, is an I/O failure, not an empty or cut error stream; one that ends is kept.
+    #[test]
+    fn a_failed_read_of_the_error_stream_is_an_io_failure() {
+        for limit in [64, 2] {
+            let got = error_kept(error_reader(Some(FailingRead(b"abc")), limit).join());
+            match got {
+                Err(Stopped::Io(e)) => {
+                    assert_eq!(e.to_string(), "the error stream's planted failure");
+                }
+                other => {
+                    panic!("a failed read of the error stream was not an I/O failure: {other:?}")
+                }
+            }
+        }
+        // the control: an error stream that ends is kept up to its cap
+        let kept = error_kept(error_reader(Some(&b"abc"[..]), 2).join()).unwrap();
+        assert_eq!(kept, b"ab");
+    }
+
+    /// Vesper's member (L1): a reader of the error stream that panicked is an I/O failure.
+    #[test]
+    fn a_panicked_reader_of_the_error_stream_is_an_io_failure() {
+        let got = error_kept(error_reader(Some(PanickingRead), 64).join());
+        assert!(
+            matches!(&got, Err(Stopped::Io(e)) if e.to_string() == "the error stream's reader panicked"),
+            "a panicked reader of the error stream was not an I/O failure: {got:?}"
+        );
+    }
+
     #[test]
     fn a_program_that_cannot_start_is_a_spawn_failure() {
         let missing = run_bounded(
@@ -609,6 +882,14 @@ mod tests {
             }
             .to_string(),
             "the command ran past its 120 s time limit"
+        );
+        // (a fractional limit in milliseconds: Astra, A-L1)
+        assert_eq!(
+            Stopped::TimedOut {
+                limit: Duration::from_millis(7750)
+            }
+            .to_string(),
+            "the command ran past its 7750 ms time limit"
         );
         assert_eq!(
             Stopped::OutputLimit { limit_bytes: 9 }.to_string(),
