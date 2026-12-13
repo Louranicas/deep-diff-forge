@@ -300,9 +300,10 @@ fn a_fail_written_before_the_hook_resumes_blocks_at_that_stop() {
         "the FAIL written before the hook resumed did not block that stop: {decision}\n{log}"
     );
     let reason = words(&decision);
+    // (exit 7 alone would hold the stop with no rule: the FAIL's document must be read)
     assert!(
         reason.contains(&format!("Commit {}: FAIL", &id[..12])) && reason.contains("no-secrets"),
-        "{reason}"
+        "the FAIL written before the hook resumed was not read, its rule is not named: {reason}"
     );
     // the ledger keeps the digest of the very document the judge wrote
     let doc = std::fs::read(case.dir.join("doc")).unwrap();
