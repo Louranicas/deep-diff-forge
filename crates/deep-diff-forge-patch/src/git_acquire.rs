@@ -6128,7 +6128,8 @@ mod runner_tests {
     /// UTF-8), and a hard link to the hook link elsewhere in `D` (which shares its identity).
     /// `Hooks`: where the file system resolves `D/hooks` to it (case-insensitive, macOS's
     /// default), it is the hook entry and is accepted; where it does not, it refuses (the macOS
-    /// half runs in CI only).
+    /// half runs in CI only). On macOS the member requires the first branch, so its `ok` there
+    /// shows that branch ran (a case-sensitive volume fails it, by name).
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -6199,7 +6200,13 @@ mod runner_tests {
         }
         let (_d, dirs) = fresh("case");
         link("/", &dirs.git_dir.join("Hooks"));
-        if std::fs::symlink_metadata(dirs.git_dir.join("hooks")).is_ok() {
+        let resolves = std::fs::symlink_metadata(dirs.git_dir.join("hooks")).is_ok();
+        assert!(
+            resolves || !cfg!(target_os = "macos"),
+            "macOS: the file system did not resolve hooks for Hooks (a case-sensitive volume), so \
+             the case-insensitive branch did not run"
+        );
+        if resolves {
             answered(&dirs, "Hooks, which the file system resolves for hooks");
         } else {
             refused(
