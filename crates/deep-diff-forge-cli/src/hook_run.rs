@@ -11820,6 +11820,8 @@ mod lock {
 }
 use lock::{Turn, Writable, session_lock};
 
+/// How long [`Session::keep`] waits at most for the state directory's write turn
+/// ([`At::write_turn`]): another hook holds it for the milliseconds of its write.
 const WRITE_TURN_WAIT: Duration = Duration::from_secs(1);
 
 /// How long a hook with `deadline` waits for the write turn: [`WRITE_TURN_WAIT`], or what is

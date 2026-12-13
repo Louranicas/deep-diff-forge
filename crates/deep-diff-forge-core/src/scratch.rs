@@ -13,12 +13,15 @@
 //! surface require the workspace's security/contract review even though it is hidden from
 //! ordinary generated documentation.
 //!
-//! It is compiled only with the feature `workspace-internal`, which no default build enables; the
-//! command-line, patch and daemon crates of the workspace enable it by name. Every operation on a
-//! name in a held directory takes exactly one name: an absolute path, an empty name, `.`, `..`,
-//! a name with a `/` and a name with a NUL byte are refused before any system call (an absolute
-//! path would otherwise reach outside the held directory, since an `*at` call does not use the
-//! directory's descriptor for one).
+//! It is compiled only with the feature `workspace-internal`. It is not in the core crate's
+//! default feature set. The command-line, patch and daemon crates enable it explicitly; Cargo
+//! feature unification can therefore compile and expose it to a downstream that also depends
+//! directly on core. It remains unsupported workspace plumbing. Only the CLI uses the module in
+//! this change. Before a filesystem operation relative to a held directory, each caller-supplied
+//! child name must be one component. An empty name, a single or double dot, a slash or a NUL byte
+//! prevents the operation. Rename and link check both names. (An absolute path has a slash: it
+//! would otherwise reach outside the held directory, since an `*at` call does not use the
+//! directory's descriptor for one.)
 
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag};
@@ -368,7 +371,8 @@ impl HeldDir {
         )?)
     }
 
-    /// For the directory's own lock ([`SelfLock`]): a second open of the directory, held by the
+    /// For the directory's own lock ([`SelfLock`]): a duplicate of the held descriptor (the same
+    /// open file description, so it shares one lock with this [`HeldDir`]), held by the
     /// [`SelfLock`] and never handed out.
     ///
     /// # Errors
@@ -452,8 +456,8 @@ fn names_read(entries: impl Iterator<Item = Result<Vec<u8>, Errno>>, most: usize
     names
 }
 
-/// The directory's own lock: an exclusive `flock` on a second open of the directory, tried
-/// without waiting ([`SelfLock::try_lock_self_nonblocking`]).
+/// The directory's own lock: an exclusive `flock` on a duplicate of the held descriptor (the same
+/// open file description), tried without waiting ([`SelfLock::try_lock_self_nonblocking`]).
 pub struct SelfLock(File);
 
 impl SelfLock {
@@ -778,6 +782,9 @@ impl MadeDir {
     /// processes cleared ([`clear_stale_at`]) and the new directory made (mode 0700, a name taken
     /// never used again, a link there never followed), locked and checked, all through `parent`.
     ///
+    /// `parent` must be a directory of the product's own: stale entries of the two scratch forms
+    /// in it are removed.
+    ///
     /// # Errors
     /// What making or locking it answered, or [`MadeDirError::EveryNameTaken`].
     pub fn make_in(parent: HeldDir) -> Result<Self, MadeDirError> {
@@ -829,8 +836,9 @@ impl MadeDir {
     }
 
     /// `path_for_exec` returns the name an external program can be given; it does not prove that
-    /// the name still denotes this held directory. PIDX server reads pair it with `still_named`
-    /// immediately before each spawn. Existing hook callers do not yet make that check and remain
+    /// the name still denotes this held directory. The server integration is planned for C3. It
+    /// must check still_named immediately before each spawn that uses path_for_exec. C2's hooks
+    /// continue to pass paths to Git and the judge without that pre-spawn check. Existing hook callers do not yet make that check and remain
     /// subject to the documented same-account pathname-replacement limit.
     #[must_use]
     pub fn path_for_exec(&self) -> &Path {
