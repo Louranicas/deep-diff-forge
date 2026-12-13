@@ -26,6 +26,9 @@
 # ignored listing on Linux and once elsewhere. Preflight accepts unit-test paths. These listings
 # are the only check of a marked name's attribute: the source check that agent_hook.rs ran
 # beside them is removed (lane TESTS-2, KI-396's last part).
+# The attribute itself is seen only off Linux (the macOS job): on Linux the listing shows only
+# that the test is not ignored, so a mark on a test with no `cfg_attr` passes a Linux gate and is
+# refused by the macOS job before anything runs.
 # Exit status: 0 only when both passes passed.
 # The generated differential (crates/deep-diff-forge-patch/tests/generated_differential.rs) runs
 # its 8 fixed seeds; with DDF_GATE_FULL=1 (the release, scripts/ci_local.sh) it runs seeds 1 to 64,
