@@ -1185,25 +1185,34 @@ mod corpus {
             .unwrap()
             .to_path_buf();
         let palette = crate::theme::ThemeKind::Dark.palette();
-        let opts = |width: usize, side: bool, wrap: bool| RowOptions {
+        let opts = |width: usize, side: bool, wrap: bool, gutter: usize| RowOptions {
             fold: true,
             side,
             width,
             wrap_lines: wrap,
-            gutter: 4,
+            gutter,
         };
-        let modes = [
-            ("inline 51 cells", Mode::Inline(opts(66, false, false))),
-            ("inline 51 cells wrap", Mode::Inline(opts(66, false, true))),
-            (
-                "side 23 cells",
-                Mode::Side(opts(65, true, false).col(), false),
-            ),
-            (
-                "side 23 cells wrap",
-                Mode::Side(opts(65, true, true).col(), true),
-            ),
-        ];
+        // Each file's own number width, as the pane takes it.
+        let modes = |gutter: usize| {
+            [
+                (
+                    "inline 66 columns",
+                    Mode::Inline(opts(66, false, false, gutter)),
+                ),
+                (
+                    "inline 66 columns wrap",
+                    Mode::Inline(opts(66, false, true, gutter)),
+                ),
+                (
+                    "side 65 columns",
+                    Mode::Side(opts(65, true, false, gutter).col(), false),
+                ),
+                (
+                    "side 65 columns wrap",
+                    Mode::Side(opts(65, true, true, gutter).col(), true),
+                ),
+            ]
+        };
         let (mut pairs, mut lost, mut added) =
             (0_usize, 0_usize, std::collections::BTreeMap::new());
         let mut named: Vec<String> = Vec::new();
@@ -1220,6 +1229,7 @@ mod corpus {
             };
             for file in &files {
                 let lang = deep_diff_forge_syntax::detect_language(&file.path);
+                let modes = modes(deep_diff_forge_projection::gutter_width(file));
                 for hunk in &file.patch_twin.hunks {
                     let partner = super::super::partners(&hunk.lines);
                     for (new, old) in hunk.lines.iter().zip(partner) {
