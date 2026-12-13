@@ -449,12 +449,15 @@ fn post_tool_says_a_new_finding_once_and_changes_nothing_in_the_work_tree() {
     )
     .unwrap();
     assert_eq!(hook("post-tool", &[], &event).1, "");
-    // another session has not been told yet
+    // another session has not been told yet (what it was told is printed when it is not
+    // this, with what the hooks did: lane TESTS-2 of 0.11.3; a red on lane TUI-W's gate
+    // said only the assertion)
     let other = input("PostToolUse", &root, "s2", false);
+    let (code, said, stderr) = hook("post-tool", &[], &other);
     assert!(
-        hook("post-tool", &[], &other)
-            .1
-            .contains("check_suppressed")
+        said.contains("check_suppressed"),
+        "session s2 was not told of the finding (exit {code}, stderr {stderr:?}): {said}{}",
+        what_the_hooks_did()
     );
     // a second finding in the first session is said, and only that one
     std::fs::write(
@@ -465,11 +468,17 @@ fn post_tool_says_a_new_finding_once_and_changes_nothing_in_the_work_tree() {
     let (_, stdout, _) = hook("post-tool", &[], &event);
     assert!(
         stdout.contains("unsafe_added") && !stdout.contains("check_suppressed"),
-        "{stdout}"
+        "{stdout}{}",
+        what_the_hooks_did()
     );
     // a new file that is not tracked yet is part of the change
     std::fs::write(root.join("new.rs"), "#[allow(unused)]\nfn n() {}\n").unwrap();
-    assert!(hook("post-tool", &[], &event).1.contains("\\\"new.rs\\\""));
+    let (code, said, stderr) = hook("post-tool", &[], &event);
+    assert!(
+        said.contains("\\\"new.rs\\\""),
+        "the new file was not named (exit {code}, stderr {stderr:?}): {said}{}",
+        what_the_hooks_did()
+    );
 }
 
 #[test]
