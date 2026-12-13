@@ -14007,11 +14007,9 @@ struct RaceTimes {
 }
 
 impl RaceTimes {
-    /// Whether the two stops were both running before the first stop's judge run began: only
-    /// then were they "two first stops at once". Decided from these times alone, before an
-    /// answer is read (register KI-386: in the one red run on macOS the second stop came to the
-    /// session's lock only after the first stop's 30 s of judging; whether its process had even
-    /// started by then was not recorded).
+    /// Require two process registrations. If a first judge run was observed, both registrations
+    /// must precede that observation. These times do not establish when either stop reached the
+    /// lock.
     fn at_once(&self) -> bool {
         match (self.registered.as_slice(), self.first_run) {
             ([_, _], None) => true,
@@ -14019,27 +14017,7 @@ impl RaceTimes {
             _ => false,
         }
     }
-
-    /// Whether the first answer came only when the held run of the judge was cut by its own
-    /// cap, the 30 s one run of the judge has: [`HELD_TO_ITS_CAP`] or more after that run was
-    /// first seen. Then no stop found the lock held while the other's judge ran, whatever the
-    /// processes' start times said: a stop that waits for the lock answers within its 3 s wait,
-    /// and the test lets the held run go at the first answer. Decided from these times alone
-    /// (lane TESTS-2 of 0.11.3, register KI-386: the one red run on macOS was such a pair: the
-    /// first stop's judge cut at 30 s, then the second stop judged; a second stop that never
-    /// answered within its wait, every time, is red after [`RACE_ATTEMPTS`]).
-    fn held_to_its_cap(&self) -> bool {
-        match (self.first_run, self.answered.first()) {
-            (Some(run), Some(first)) => first.saturating_sub(run) >= HELD_TO_ITS_CAP,
-            _ => false,
-        }
-    }
 }
-
-/// How long after the held run of the judge was first seen a first answer shows that run was
-/// cut by its 30 s cap ([`RaceTimes::held_to_its_cap`]): well past the other stop's 3 s wait
-/// for the lock and the test's 10 ms looks, short of the 30 s.
-const HELD_TO_ITS_CAP: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// [`two_first_stops`] with what the test saw of it ([`RaceTimes`]).
 fn two_first_stops_timed(
@@ -19128,13 +19106,11 @@ fn a_git_directory_above_the_state_directory_changes_nothing_of_the_lock() {
 /// stop); the client's continuing stop is then let through; and the state names the hooks' key
 /// (test T1, [`a_git_directory_above_the_state_directory_changes_nothing_of_the_lock`]).
 ///
-/// The pair is "at once" only when the test saw both stops' processes started before the first
-/// run of the judge began ([`RaceTimes::at_once`], decided before an answer is read), and the
-/// first answer did not wait for the held run's 30 s cap ([`RaceTimes::held_to_its_cap`], lane
-/// TESTS-2 of 0.11.3). An attempt that was not is inconclusive: it is printed with its times and made again in a fresh home, at
-/// most [`RACE_ATTEMPTS`] in all; that many inconclusive attempts fail the test with their times,
-/// they never pass it. The assertion of a conclusive attempt is the one it was (lane HOOKS of
-/// 0.11.3, register KI-386: red once on macOS, CI run 47759649087, not reproduced in 90 tries
+/// Decide eligibility from registration and judge-log observations before inspecting the
+/// returned decisions. Retry an ineligible pair in a fresh home, up to [`RACE_ATTEMPTS`] in all.
+/// Every eligible pair must give two blocks and exactly one lock-busy reason.
+///
+/// The assertion of a conclusive attempt is the one it was (lane HOOKS of 0.11.3, register KI-386: red once on macOS, CI run 47759649087, not reproduced in 90 tries
 /// here; the times are what that run's failure did not say).
 fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, above: Above) {
     let mut inconclusive = Vec::new();
@@ -19147,17 +19123,17 @@ fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, abo
         let race_home = home();
         let (both, times) =
             two_first_stops_timed(scratch, root, script, "first", || home_is(&race_home));
-        if times.at_once() && !times.held_to_its_cap() {
+        if times.at_once() {
             break (both, times);
         }
         eprintln!(
-            "{above:?}: attempt {} of two first stops is inconclusive, the second stop was not started before the first run of the judge began, or the first answer came only when the held run was cut at its cap: {times:?}",
+            "{above:?}: attempt {} did not meet the registration condition for two first stops: {times:?}",
             inconclusive.len() + 1
         );
         inconclusive.push(times);
         assert!(
             inconclusive.len() < RACE_ATTEMPTS,
-            "{above:?}: {RACE_ATTEMPTS} attempts of two first stops, none with both stops started before the first run of the judge began and a first answer before the held run's cap (no conclusive attempt is no pass): {inconclusive:?}"
+            "{above:?}: no eligible pair in {RACE_ATTEMPTS} attempts: {inconclusive:?}"
         );
     };
     let blocks = both
@@ -19175,7 +19151,7 @@ fn two_first_stops_take_turns(scratch: &Scratch, root: &Path, script: &Path, abo
     assert_eq!(
         (blocks, waited),
         (2, 1),
-        "{above:?}: two first stops of a session ran at once: {both:?}; what the test saw (after {} inconclusive attempts): {times:?}",
+        "{above:?}: expected two blocks and one lock-busy reason from two first stops, got {both:?} after {} inconclusive attempts: {times:?}",
         inconclusive.len()
     );
     let (code, stdout, stderr) = hook(
