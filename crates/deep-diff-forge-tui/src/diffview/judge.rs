@@ -1910,8 +1910,8 @@ mod tests {
         ADDED_RAN.with(std::cell::Cell::get)
     }
 
-    /// A keycap pair and a regional-indicator pair: all three readings complete and differ, and
-    /// the answer is undecided for width (the Claude reviewer's N1 inputs, one pair each).
+    /// A keycap pair and a regional-indicator pair modeled on N1. In this view all three readings
+    /// distinguish each pair and the width check remains undecided.
     const WIDTH_PAIRS: [(&str, &str); 2] = [
         ("k = 1\u{FE0F}\u{20E3}", "k = 2\u{FE0F}\u{20E3}"),
         ("\u{1F1E6}\u{1F1FA} flag", "\u{1F1E6}\u{1F1F9} flag"),
@@ -1982,11 +1982,10 @@ mod tests {
         }
     }
 
-    /// Lane TUI-W2, row 1 (Vesper's answer 5, her second member): every input a width answer's
-    /// readings depend on is in the memo's key and the document store's key: changing one at a
-    /// time misses and reads again. The memo: text, language, layout, width, gutter, wrap,
-    /// palette. The document's kept answers: another document (the existing condition), width,
-    /// layout, wrap, palette. Control: the unchanged key answers with no added reading.
+    /// Lane TUI-W2, row 1 (Vesper's answer 5, her second member). Vary the memo's text, language,
+    /// layout, width, gutter, wrap and palette. With the memo cleared, vary the document identity,
+    /// width, layout, wrap and palette used for document lookup. Each change requires a new
+    /// reading. An unchanged key reuses the answer.
     #[test]
     fn width_cache_key_covers_every_reading_input() {
         the_memo_s_key_covers_every_reading_input();
@@ -2142,10 +2141,10 @@ mod tests {
     }
 
     /// Lane TUI-W2, row 1 (Vesper's answer 5, her third member; the geometry half of lane TUI-W's
-    /// `geometry_and_width_answers_are_never_kept`): a pair whose real answer is width-undecided,
-    /// stopped by a broken renderer geometry, by its own budget and by the frame's, leaves both
-    /// stores empty each time; in a permitting context it is read again, never returned as kept.
-    /// A complete answer is kept in both.
+    /// `geometry_and_width_answers_are_never_kept`). A broken geometry, pair-budget refusal or
+    /// frame skip leaves no cached answer for this pair. The memo stays empty and the document
+    /// table has one entry. With normal readings and budgets the pair is read again. A completed
+    /// `Differ` result can enter both stores.
     #[test]
     fn contextual_undecided_results_are_never_kept() {
         fn broken(_: (&PatchLine, &PatchLine), _: Language, _: &Palette, _: Mode) -> Drawn {
@@ -2204,12 +2203,12 @@ mod tests {
             assert_eq!(
                 Memo::len(),
                 0,
-                "{name}: an undecided or skipped answer was kept in the memo"
+                "{name}: expected an empty memo after the contextual result"
             );
             assert_eq!(
                 Kept::len(),
                 1,
-                "{name}: an undecided or skipped answer was kept for the document"
+                "{name}: expected one document entry after the contextual result"
             );
             reset_counters();
             let verdict =
