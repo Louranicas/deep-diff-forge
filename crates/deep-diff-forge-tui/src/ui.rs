@@ -205,6 +205,32 @@ fn render_diff(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rect
     let window = diff_window(app, palette, inner_width, app.scroll(), inner_height);
     let total = window.total;
     frame.render_widget(Paragraph::new(window.lines).block(block), area);
+    // The frame's budget summary (lane TUI-W row 5; Vesper's answer 3, step 4): in rows of its
+    // own at the foot of the pane, below the document, in the cockpit's reversed style that no
+    // source row carries; the document scrolls above it and cannot reach it.
+    if let Some(summary) = window.summary {
+        let rows = u16::try_from(summary.len())
+            .unwrap_or(u16::MAX)
+            .min(area.height.saturating_sub(2));
+        let foot = Rect {
+            x: area.x + 1,
+            y: area.y + area.height.saturating_sub(1 + rows),
+            width: area.width.saturating_sub(2),
+            height: rows,
+        };
+        let style = Style::default()
+            .fg(palette.accent)
+            .add_modifier(ratatui::style::Modifier::REVERSED);
+        let lines: Vec<Line<'static>> = summary
+            .into_iter()
+            .map(|piece| {
+                let pad = usize::from(foot.width).saturating_sub(crate::cells::drawn_width(&piece));
+                Line::from(Span::styled(format!("{piece}{}", " ".repeat(pad)), style))
+            })
+            .collect();
+        frame.render_widget(Clear, foot);
+        frame.render_widget(Paragraph::new(lines), foot);
+    }
     // A scrollbar on the right border when the document overflows the viewport.
     if total > inner_height {
         let track = Rect {
