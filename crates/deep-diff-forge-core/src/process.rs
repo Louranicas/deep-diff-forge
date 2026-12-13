@@ -750,7 +750,10 @@ mod tests {
         );
         for _ in 0..3 {
             now += Duration::from_secs(10);
-            assert!(allowance.charge(now));
+            assert!(
+                allowance.charge(now),
+                "a stop of the caller used up the allowance"
+            );
         }
         assert_eq!(
             allowance.left,
