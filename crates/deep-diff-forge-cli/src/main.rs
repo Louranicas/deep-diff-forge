@@ -22,6 +22,7 @@ mod eval;
 mod fail_on;
 mod file_pair;
 mod git_input;
+mod highlight_text;
 mod limiter;
 mod mcp;
 mod refusal;
@@ -1470,7 +1471,8 @@ fn print_structural_json(diff: &deep_diff_forge_syntax::StructuralDiff) {
 /// Colour is on when stdout is a terminal (or `--color` is forced) and off when
 /// piped (or `--no-color`). Either way the output is terminal-safe: the source is
 /// routed through the same control-char sanitiser, so a hostile file cannot
-/// inject escapes — only fixed SGR colour codes are emitted.
+/// inject escapes — only fixed SGR colour codes are emitted. With colour on, a parse cut by its
+/// time budget prints the plain text, and stderr gets one note ([`highlight_text`]).
 fn highlight_cmd(opts: &[String]) {
     use std::io::IsTerminal as _;
     let positionals = args::admit_or_exit(
@@ -1488,24 +1490,18 @@ fn highlight_cmd(opts: &[String]) {
     };
     let source = read_source_file_or_exit(path);
     let language = deep_diff_forge_syntax::detect_language(path);
-
-    let color = if opts.iter().any(|a| a == "--no-color") {
-        false
-    } else if opts.iter().any(|a| a == "--color") {
-        true
-    } else {
-        std::io::stdout().is_terminal()
-    };
-
-    if color {
-        emit(&deep_diff_forge_syntax::highlight_to_ansi(
-            language, &source,
-        ));
-    } else {
-        // No colour requested/available: still sanitise so a hostile file is safe.
-        // Line feeds stay line breaks without colour too (bug hunt 2026-10-28, H4-01: the first
-        // fix covered only the coloured path, so piped output was still one line).
-        emit(&deep_diff_forge_syntax::display_safe_lines(&source));
+    let color = highlight_text::color_selected(opts, std::io::stdout().is_terminal());
+    // With colour on, a parse cut by its time budget prints the plain text and one note on
+    // stderr (KI-425); without colour nothing is parsed and nothing is noted.
+    let (text, note) = highlight_text::render(
+        language,
+        &source,
+        color,
+        deep_diff_forge_syntax::highlight_checked,
+    );
+    emit(&text);
+    if let Some(note) = note {
+        eprintln!("{note}");
     }
 }
 

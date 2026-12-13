@@ -81,6 +81,78 @@ fn highlight_neutralizes_escape_in_source_even_with_color() {
     );
 }
 
+/// `highlight` with `args`: exit code, stdout, stderr.
+fn run_all(args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_deep-diff-forge"))
+        .args(args)
+        .output()
+        .expect("run binary");
+    (out.status.code().unwrap_or(-1), out.stdout, out.stderr)
+}
+
+/// KI-425: unstalled forced colour is coloured and stderr is empty (the note is only for a
+/// parse cut by its time budget; the cut itself is held in-process, `highlight_text`).
+#[test]
+fn unstalled_forced_colour_is_coloured_and_stderr_is_empty() {
+    let scratch = Scratch::new("hl-note");
+    let path = write_temp(&scratch, "hl.rs", b"fn main() { let x = 1; }\n");
+    let (code, out, err) = run_all(&["highlight", path.to_str().unwrap(), "--color"]);
+    assert_eq!(code, 0);
+    assert!(out.contains(&ESC), "forced --color should emit SGR escapes");
+    assert_eq!(
+        String::from_utf8_lossy(&err),
+        "",
+        "unstalled forced colour: no note"
+    );
+}
+
+/// KI-425: `--no-color` prints the safe plain text and nothing on stderr.
+#[test]
+fn no_color_is_the_safe_plain_text_and_stderr_is_empty() {
+    let scratch = Scratch::new("hl-note");
+    let path = write_temp(&scratch, "plain.rs", b"fn a() {}\n// \x1b[2J\nfn b() {}\n");
+    let (code, out, err) = run_all(&["highlight", path.to_str().unwrap(), "--no-color"]);
+    assert_eq!(code, 0);
+    assert_eq!(String::from_utf8_lossy(&err), "", "--no-color: no note");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "fn a() {}\n// \\x1b[2J\nfn b() {}\n"
+    );
+}
+
+/// KI-425: every other cause the checked outcome names prints with `--color` what it printed
+/// before the note existed: the same bytes as `--no-color`, exit 0, nothing on stderr
+/// (unsupported language, the byte, node and depth bounds, an empty and a blank file). An
+/// unavailable query cannot be made from outside the process (the query is compiled in); it is
+/// held in-process, `highlight_text`.
+#[test]
+fn every_other_cause_prints_the_plain_text_with_colour_and_says_nothing() {
+    let scratch = Scratch::new("hl-causes");
+    let nest = |n: usize| format!("fn f(){{{}{}}}\n", "{".repeat(n), "}".repeat(n));
+    for (name, source) in [
+        ("unsupported.txt", "fn main() {}\n// \u{1b}[2J\n".to_owned()),
+        ("bytes.rs", format!("//{}\n", "a".repeat(2 * 1024 * 1024))),
+        ("nodes.rs", format!("fn f(){{{}}}\n", "{}".repeat(60_000))),
+        ("depth.rs", nest(4096)),
+        ("empty.rs", String::new()),
+        ("blank.rs", "\n\n".to_owned()),
+    ] {
+        let path = write_temp(&scratch, name, source.as_bytes());
+        let path = path.to_str().unwrap();
+        let (code, coloured, err) = run_all(&["highlight", path, "--color"]);
+        let (plain_code, plain, plain_err) = run_all(&["highlight", path, "--no-color"]);
+        assert_eq!((code, plain_code), (0, 0), "{name}");
+        assert_eq!(String::from_utf8_lossy(&err), "", "{name}");
+        assert_eq!(String::from_utf8_lossy(&plain_err), "", "{name}");
+        assert!(coloured == plain, "{name}: --color differs from --no-color");
+        assert_eq!(
+            String::from_utf8(coloured).unwrap(),
+            deep_diff_forge_syntax::display_safe_lines(&source),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn structural_reports_reformat_only() {
     let scratch = Scratch::new("synh");
