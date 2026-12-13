@@ -43,7 +43,12 @@ compares. A shorter checkout can help when the full path is too long; the refusa
 assume-unchanged has become a directory whose Git metadata leads outside the allowed roots. Even if
 the tracked comparison skips that path, Git’s untracked listing can inspect it. (L2h.) The directory
 check can skip a directory the server cannot search. If Git lists a child whose metadata the server
-cannot inspect, a working-tree review that includes untracked files still refuses. (L2f.) Every tool
+cannot inspect, a working-tree review that includes untracked files still refuses. (L2f.) A
+symbolic link at a Git or common directory's `hooks`, or directly inside a real `hooks` there, is
+accepted and not followed (0.11.1 answered it, 0.11.2 refused it); a Git or common directory the
+repository names through such a link is refused, and every other link, FIFO or device under the
+Git directory still refuses (`SECURITY.md`, L2b). A malformed inherited `GIT_CONFIG_COUNT` set is
+refused before any Git starts, and `GIT_CONFIG_PARAMETERS` does not reach Git. Every tool
 declares an
 `outputSchema`. The patch tools' results always carry `schema`, `input_sha256` and `tool`, so an
 agent can check which bytes an answer is about. A full result arrives twice, as

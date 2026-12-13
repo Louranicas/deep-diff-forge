@@ -867,3 +867,39 @@ fn a_nested_spelling_through_a_tolerated_hook_link_is_refused() {
         true,
     );
 }
+
+/// Vesper's answer 0, item 6 (L2a restated): a repository's configuration can name a file through
+/// a tolerated hook link (`core.attributesFile` at `.git/hooks/x`, `x` a link to a FIFO outside
+/// the roots with no writer); Git follows it, and the read is held until the Git time limit and
+/// ends in its fixed words. The tolerance is not an attestation of the target: the target is read
+/// by Git as L2a states.
+#[test]
+fn a_file_the_configuration_names_through_a_tolerated_link_is_read_by_git_as_l2a_states() {
+    let r = two_commits("l2a-fifo");
+    let away = outside("l2a-fifo");
+    mkfifo(&away.0.join("fifo"));
+    let link = Position::InHooks.link(&r.0.join(".git"), &away.0.join("fifo"));
+    git(
+        &r.0,
+        &["config", "core.attributesFile", link.to_str().unwrap()],
+    );
+    let repo = r.0.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(call(
+            &allowing(&[&repo]),
+            &json!({"repo": repo, "selection": "staged"}),
+        ));
+    });
+    let answer = receive
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("no answer within 120 s");
+    let error = answer.expect_err("a read through a FIFO the configuration names was answered");
+    assert!(
+        error
+            .message
+            .contains("did not finish within the 30000 ms Git time limit"),
+        "{}",
+        error.message
+    );
+}
