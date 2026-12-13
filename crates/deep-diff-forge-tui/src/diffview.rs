@@ -38,6 +38,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 mod judge;
+mod kept;
 
 use judge::{FrameJudge, Mode};
 
@@ -4011,6 +4012,8 @@ mod tests {
     /// comparison-budget warning can clear sooner on a redraw").
     #[test]
     fn every_frame_is_the_frame_of_079836dd() {
+        // One kept view, as the store of commit `c9feefa1` (Vesper's answer 1, section 3).
+        let _one_view = judge::KeptLimitsFor::one_view();
         let app = every_note_review();
         let frames = assert_frames_of_079836dd(
             "every note",
@@ -4077,6 +4080,8 @@ mod tests {
     #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
     #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
     fn every_frame_is_the_frame_of_079836dd_on_a_corpus() {
+        // One kept view, as the store of commit `c9feefa1` (Vesper's answer 1, section 3).
+        let _one_view = judge::KeptLimitsFor::one_view();
         let Ok(corpus_list) = std::env::var("DDF_TUIW_CORPUS") else {
             return;
         };

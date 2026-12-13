@@ -29,6 +29,7 @@
 //! The thread memo and the document cache can retain `Alike`, `Differ` and width uncertainty across
 //! frames. Geometry uncertainty, budget refusals and skipped comparisons stay in the current frame.
 
+use super::kept::{Limits, Tables};
 use super::{
     Col, RowOptions, base_reading, chunk_count, inline_row, inline_row_chunk, inline_text_cells,
     inline_text_width, needs_escaping, reads_alike, side_row, side_text_cells, side_text_width,
@@ -1046,67 +1047,95 @@ impl Memo {
 
 // ===== the document's kept answers =====
 
-/// Keep at most `KEPT_PAIRS` stable results by line-address pair for one document, geometry and
-/// palette per thread. A lookup for a different combination misses. The first stable insertion or
-/// equal-text claim for a different combination replaces the previous table. The lines' places
-/// identify the pairs because the app's content is never changed while it lives and a clone is
-/// another document ([`crate::state::DocumentId`]).
-#[derive(Default)]
-struct Kept {
-    of: Option<(Document, Palette)>,
-    verdicts: HashMap<(usize, usize), StableVerdict>,
-}
-
-/// Keep up to 524,288 stable results for pairs with different text. Each needs two patch
-/// lines, so a patch within the parser's 1,000,000-line limit cannot fill the table.
-/// A library caller can supply a larger review directly. On the measured 64-bit build
-/// an entry occupies 24 bytes. With one control byte per bucket and 1,048,576 buckets
-/// at the limit, the table occupies about 25 MiB. Further pairs can still hit the thread memo.
-const KEPT_PAIRS: usize = 1 << 19;
+/// The cockpit's kept answers ([`Tables`]): a view is the whole frame `Document` and the whole
+/// `Palette`, compared exactly. Whatever else can change a pair's answer is fixed while a
+/// review lives (its lines, paths and languages; the readings, escaping and tab policy of this
+/// binary). A later change that can alter a reading's input (`Mode::key`, language detection,
+/// displayed text, syntax style, palette reading, width models, row builders, pair identity)
+/// either enters this key or begins a new review, which drops every view (Vesper's answer 0).
+type KeptView = (Document, Palette);
 
 thread_local! {
-    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+    static KEPT: RefCell<Tables<KeptView, StableVerdict>> = RefCell::new(Tables::default());
 }
+
+/// The bounds in force (a test may lower them).
+fn kept_limits() -> Limits {
+    #[cfg(test)]
+    if let Some(limits) = TEST_KEPT_LIMITS.with(std::cell::Cell::get) {
+        return limits;
+    }
+    Limits::RELEASED
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bounds a test sets for this thread ([`KeptLimitsFor`]).
+    static TEST_KEPT_LIMITS: std::cell::Cell<Option<Limits>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// This thread's kept-answer bounds set for a scope: the earlier ones come back when it ends,
+/// a panic included (tests).
+#[cfg(test)]
+pub(crate) struct KeptLimitsFor(Option<Limits>);
+
+#[cfg(test)]
+impl KeptLimitsFor {
+    /// Sets `limits` until the value is dropped.
+    pub(crate) fn set(limits: Limits) -> Self {
+        Self(TEST_KEPT_LIMITS.with(|set| set.replace(Some(limits))))
+    }
+
+    /// One view, as the store of commit `c9feefa1` kept (the landed floor members).
+    pub(crate) fn one_view() -> Self {
+        Self::set(Limits {
+            views: 1,
+            ..Limits::RELEASED
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for KeptLimitsFor {
+    fn drop(&mut self) {
+        TEST_KEPT_LIMITS.with(|set| set.set(self.0));
+    }
+}
+
+/// This thread's kept answers, by view.
+struct Kept;
 
 impl Kept {
     fn get(document: Document, palette: &Palette, pair: (usize, usize)) -> Option<Verdict> {
-        KEPT.with_borrow(|kept| {
-            (kept.of == Some((document, *palette)))
-                .then(|| kept.verdicts.get(&pair).copied())
-                .flatten()
-                .map(StableVerdict::verdict)
-        })
+        KEPT.with_borrow_mut(|kept| kept.get(document.id, &(document, *palette), pair))
+            .map(StableVerdict::verdict)
     }
 
     fn keep(document: Document, palette: &Palette, pair: (usize, usize), verdict: StableVerdict) {
         KEPT.with_borrow_mut(|kept| {
-            kept.take_for(document, palette);
-            if kept.verdicts.len() < KEPT_PAIRS {
-                kept.verdicts.insert(pair, verdict);
-            }
+            kept.keep(
+                document.id,
+                &(document, *palette),
+                pair,
+                verdict,
+                kept_limits(),
+            );
         });
     }
 
-    /// Makes the kept answers `document`'s with `palette`, as a keep does, keeping none (lane
-    /// TUI-W3 row 2: a pair of equal texts).
+    /// Makes `document`'s view with `palette` the one used last, keeping no pair (lane TUI-W3
+    /// row 2: a pair of equal texts).
     fn claim(document: Document, palette: &Palette) {
-        KEPT.with_borrow_mut(|kept| kept.take_for(document, palette));
+        KEPT.with_borrow_mut(|kept| {
+            kept.claim(document.id, &(document, *palette), kept_limits());
+        });
     }
 
-    /// Replaces the kept answers when they are another document's or palette's.
-    fn take_for(&mut self, document: Document, palette: &Palette) {
-        if self.of != Some((document, *palette)) {
-            *self = Kept {
-                of: Some((document, *palette)),
-                verdicts: HashMap::new(),
-            };
-        }
-    }
-
-    /// The answers kept for the document (tests).
+    /// The answers kept for every view (tests).
     #[cfg(test)]
     fn len() -> usize {
-        KEPT.with_borrow(|kept| kept.verdicts.len())
+        KEPT.with_borrow(Tables::entries)
     }
 }
 
@@ -1114,13 +1143,14 @@ impl Kept {
 #[cfg(test)]
 pub(super) fn clear_stores() {
     Memo::clear();
-    KEPT.with_borrow_mut(|kept| *kept = Kept::default());
+    KEPT.with_borrow_mut(|kept| *kept = Tables::default());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cells::grapheme_cells;
+    use crate::diffview::kept::{KEPT_PAIRS, KEPT_TABLE_BYTES};
     use crate::state::{AppEvent, LayoutMode, ReviewApp};
     use crate::theme::ThemeKind;
     use deep_diff_forge_core::PatchLineKind;
@@ -1793,6 +1823,19 @@ mod tests {
         assert!(summaries[0], "the first frame skipped no pair");
         assert_eq!(summaries.last(), Some(&false), "{summaries:?}");
         assert_eq!(Kept::len(), 300);
+    }
+
+    /// Vesper's answer 1: the objects of the kept answers with four views (their `Document`
+    /// and `Palette` keys and maps, the list, the counters) take under 1 MiB beside the arrays'
+    /// 63 MiB, so the whole store stays under 64 MiB.
+    #[test]
+    fn the_kept_objects_are_under_one_mib() {
+        let objects = Tables::<KeptView, StableVerdict>::object_bytes();
+        println!("the kept answers' objects: {objects} bytes");
+        assert!(
+            objects < 1 << 20 && KEPT_TABLE_BYTES + (1 << 20) <= 64 << 20,
+            "the kept answers' objects take {objects} bytes"
+        );
     }
 
     /// Lane TUI-W fix round, row 3: the document's kept answers are bounded: past [`KEPT_PAIRS`]
