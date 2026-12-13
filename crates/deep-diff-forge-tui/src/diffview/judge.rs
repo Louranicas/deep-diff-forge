@@ -56,12 +56,16 @@ use unicode_width::UnicodeWidthStr;
 /// rows are shown alike.
 pub(crate) const COCKPIT_ALIKE: &str =
     "\\ different bytes look alike under at least one width model for this view";
-/// Undecided: the drawn cells were not where the cockpit's builders put them (Vesper, answer 1,
-/// row 2, verbatim).
-pub(super) const UNDECIDED_GEOMETRY: &str = "\\ cockpit did not compare this pair: drawn-cell geometry was inconsistent; no look-alike judgement was made";
-/// Undecided: a sequence no declared model gives a reliable width (Vesper, answer 1, row 3,
-/// verbatim).
-pub(super) const UNDECIDED_WIDTH: &str = "\\ cockpit did not compare this pair: terminal cell width may differ from the renderer's model";
+/// Undecided: the drawn cells were not where the cockpit's builders put them (lane TUI-W fix round,
+/// row 6; Astra's report, A-M1, verbatim; Vesper's answer 4: as written). The string readings
+/// ran before the renderer's reading failed, so the note says the judgement is undecided, not
+/// that no comparison was made.
+pub(super) const UNDECIDED_GEOMETRY: &str =
+    "\\ look-alike judgement undecided because drawn-cell geometry was inconsistent";
+/// Undecided: a sequence no declared model gives a reliable width, after the three readings
+/// differed (lane TUI-W fix round, row 6; Astra's report, A-M1, verbatim; Vesper's answer 4: as
+/// written).
+pub(super) const UNDECIDED_WIDTH: &str = "\\ look-alike judgement undecided because terminal cell width may differ from the renderer's model";
 /// Undecided: the pair's added readings would pass its budget (Vesper, answer 3, verbatim).
 pub(super) const UNDECIDED_BUDGET: &str = "\\ cockpit did not compare this pair under every declared width model: comparison budget exceeded";
 /// The frame's one summary once its added budget is spent (Vesper, answer 3, verbatim).
@@ -236,16 +240,16 @@ impl FrameJudge {
         verdict
     }
 
-    /// The frame's summary text, when its added budget was spent.
+    /// The pairs this frame gave only the released reading, saturated at
+    /// [`SKIPPED_SHOWN_AT_MOST`], when its added budget was spent.
+    pub(crate) fn skipped_when_spent(&self) -> Option<usize> {
+        self.exhausted.then_some(self.skipped)
+    }
+
+    /// The frame's long summary text, when its added budget was spent.
+    #[cfg(test)]
     pub(crate) fn summary(&self) -> Option<String> {
-        self.exhausted.then(|| {
-            let count = if self.skipped >= SKIPPED_SHOWN_AT_MOST {
-                format!("{SKIPPED_SHOWN_AT_MOST} or more")
-            } else {
-                self.skipped.to_string()
-            };
-            format!("{FRAME_SUMMARY} (pairs given only the released reading: {count})")
-        })
+        self.skipped_when_spent().map(long_summary)
     }
 
     /// [`Self::judge`] with its two first readings given (the base's and the quick proof), so a
@@ -326,6 +330,40 @@ impl FrameJudge {
         Memo::keep(palette, identity(), Verdict::Differ);
         Verdict::Differ
     }
+}
+
+/// The long frame warning (Vesper's answer 3, step 4) with its count: exact below
+/// [`SKIPPED_SHOWN_AT_MOST`], "9999 or more" from it on.
+pub(crate) fn long_summary(skipped: usize) -> String {
+    let count = if skipped >= SKIPPED_SHOWN_AT_MOST {
+        format!("{SKIPPED_SHOWN_AT_MOST} or more")
+    } else {
+        skipped.to_string()
+    };
+    format!("{FRAME_SUMMARY} (pairs given only the released reading: {count})")
+}
+
+/// The compact footer's first row (Vesper's answer 4, §3, verbatim).
+pub(crate) const COMPACT_HEAD: &str = "Width budget reached";
+/// The compact footer's second row, before its count (Vesper's answer 4, §3, verbatim).
+pub(crate) const COMPACT_COUNT: &str = "Base-only pairs: ";
+/// The resize state where at least 18 columns are left (Vesper's answer 4, §3, verbatim).
+pub(crate) const RESIZE_LONG: &str = "Resize pane (22x3)";
+/// The resize state in fewer columns (Vesper's answer 4, §3, verbatim).
+pub(crate) const RESIZE_SHORT: &str = "RESIZE";
+/// The smallest inner pane, in columns and rows, that shows a document row and the compact
+/// footer (Vesper's answer 4, §3).
+pub(crate) const FOOTER_MIN: (usize, usize) = (22, 3);
+
+/// The compact footer's two rows: the count exact from 1 to 9998, `9999+` (9999 or more) from
+/// [`SKIPPED_SHOWN_AT_MOST`] on.
+pub(crate) fn compact_summary(skipped: usize) -> Vec<String> {
+    let count = if skipped >= SKIPPED_SHOWN_AT_MOST {
+        format!("{SKIPPED_SHOWN_AT_MOST}+")
+    } else {
+        skipped.to_string()
+    };
+    vec![COMPACT_HEAD.to_string(), format!("{COMPACT_COUNT}{count}")]
 }
 
 /// The two first readings of [`FrameJudge::judge_with`].
@@ -1248,6 +1286,45 @@ mod tests {
         }
     }
 
+    /// Lane TUI-W fix round, row 6 (Astra's report, A-M1): the two undecided notes say the
+    /// judgement is undecided, not that no comparison ran: a keycap pair (1, U+FE0F, U+20E3 against
+    /// 2 with the same marks) shows the width note in both layouts; the geometry and budget notes
+    /// are the texts as ruled.
+    #[test]
+    fn the_undecided_notes_say_the_judgement_is_undecided() {
+        assert_eq!(
+            Verdict::Undecided(Why::Width).note(),
+            Some(
+                "\\ look-alike judgement undecided because terminal cell width may differ from the renderer's model"
+            )
+        );
+        assert_eq!(
+            Verdict::Undecided(Why::Geometry).note(),
+            Some("\\ look-alike judgement undecided because drawn-cell geometry was inconsistent")
+        );
+        assert_eq!(
+            Verdict::Undecided(Why::Budget).note(),
+            Some(
+                "\\ cockpit did not compare this pair under every declared width model: comparison budget exceeded"
+            )
+        );
+        let patch =
+            "--- a/k.txt\n+++ b/k.txt\n@@ -1 +1 @@\n-1\u{fe0f}\u{20e3}\n+2\u{fe0f}\u{20e3}\n";
+        let mut app = ReviewApp::from_review(&parse(patch).unwrap());
+        for side in [false, true] {
+            if (app.layout() == LayoutMode::SideBySide) != side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let frame = crate::ui::render_to_lines(&app, 260, 30).join(" ");
+            let frame = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                frame.contains("look-alike judgement undecided because terminal cell width"),
+                "side {side}: {frame}"
+            );
+            assert!(!frame.contains("did not compare this pair"), "side {side}");
+        }
+    }
+
     /// Vesper, answer 2: `display_safe` comes before every reading: a joiner, a selector and a
     /// bidi control reach no reading raw (the drawn rows hold their escapes) and every reading
     /// reads the raw character and its spelled escape alike.
@@ -1564,7 +1641,7 @@ mod tests {
             let window = super::super::diff_window(app, &pal, width, 0, 40);
             (
                 ADDED_RAN.with(std::cell::Cell::get),
-                window.summary.is_some(),
+                window.footer.is_some(),
             )
         };
         let (ran, _) = frame(&app, 100);

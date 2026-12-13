@@ -50,10 +50,50 @@ pub(crate) struct DocumentWindow {
     pub(crate) total: usize,
     /// The document row shown first (`lines[0]`).
     pub(crate) offset: usize,
-    /// The frame's one budget summary (lane TUI-W row 5; Vesper's answer 3, step 4), shown by the
-    /// pane in rows of its own below the document, when this frame's added width-model work was
-    /// cut short; `lines` then holds that many rows fewer than the height asked for.
-    pub(crate) summary: Option<Vec<String>>,
+    /// The frame's footer, when its added width-model work was cut short (lane TUI-W row 5 and fix
+    /// round row 5; Vesper's answers 3 and 4).
+    pub(crate) footer: Option<Footer>,
+}
+
+/// Sets this thread's look-alike budgets (tests of other modules).
+#[cfg(test)]
+pub(crate) fn set_test_budgets(budgets: Option<(usize, usize)>) {
+    judge::TEST_BUDGETS.with(|b| b.set(budgets));
+}
+
+/// The frame's budget footer (Vesper's answer 4, §3): the long warning whenever its whole wrapped
+/// text and at least one document row fit; else the compact two rows; below 22 by 3 inner cells,
+/// a resize state and no document. Never a prefix of either form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Footer {
+    /// Rows of their own at the pane's foot, whole; `lines` holds that many rows fewer than the
+    /// height asked for, at least one.
+    Rows(Vec<String>),
+    /// The pane is too small for a document row and the compact footer: the resize text, where it
+    /// fits whole (`RESIZE` from 6 columns, `Resize pane (22x3)` from 18), and no document row.
+    Resize(Option<&'static str>),
+}
+
+/// The footer for `skipped` base-only pairs in an inner pane of `width` by `height` cells.
+fn footer_for(skipped: usize, width: usize, height: usize) -> Footer {
+    let (min_width, min_height) = judge::FOOTER_MIN;
+    if width < min_width || height < min_height {
+        return Footer::Resize(if height == 0 {
+            None
+        } else if width >= judge::RESIZE_LONG.len() {
+            Some(judge::RESIZE_LONG)
+        } else if width >= judge::RESIZE_SHORT.len() {
+            Some(judge::RESIZE_SHORT)
+        } else {
+            None
+        });
+    }
+    let long = wrap(&judge::long_summary(skipped), width);
+    if long.len() < height {
+        Footer::Rows(long)
+    } else {
+        Footer::Rows(judge::compact_summary(skipped))
+    }
 }
 
 /// The document rows from the selected file's section start plus `delta`, at most `height`
@@ -81,8 +121,15 @@ pub(crate) fn diff_window(
     let offset = base.saturating_add(delta).min(total.saturating_sub(1));
     // The frame's judgements are made once, by the count walk, in document order; the window walk
     // reads them (its walk skips the sections before the window).
-    let summary = count.judge.summary().map(|text| wrap(&text, width));
-    let height = height.saturating_sub(summary.as_ref().map_or(0, Vec::len));
+    let footer = count
+        .judge
+        .skipped_when_spent()
+        .map(|skipped| footer_for(skipped, width, height));
+    let height = match &footer {
+        Some(Footer::Rows(rows)) => height - rows.len(),
+        Some(Footer::Resize(_)) => 0,
+        None => height,
+    };
     let mut rows = Rows::new(offset..offset.saturating_add(height), true);
     rows.judge = std::mem::take(&mut count.judge);
     document(&mut rows, app, palette, width, Some(&sections));
@@ -90,7 +137,7 @@ pub(crate) fn diff_window(
         lines: rows.lines,
         total,
         offset,
-        summary,
+        footer,
     }
 }
 
@@ -2765,6 +2812,118 @@ mod tests {
             }
             assert!(!pane.join(" ").contains("differs from its pair"), "{what}");
         }
+    }
+
+    /// Lane TUI-W fix round, row 5 (Vesper's answer 4, §3): the footer's form by the inner pane's
+    /// size: the long warning where its whole wrapped text and one document row fit, else the
+    /// compact two rows (exactly 22 by 3 included), and below 22 columns or 3 rows the resize state
+    /// (`Resize pane (22x3)` from 18 columns, `RESIZE` from 6, nothing below); one column and one
+    /// row below each boundary.
+    #[test]
+    fn the_footer_s_form_follows_the_pane_s_size() {
+        use judge::{COMPACT_HEAD, RESIZE_LONG, RESIZE_SHORT, compact_summary, long_summary};
+        for width in [22_usize, 30, 40, 100] {
+            let long = wrap(&long_summary(5), width);
+            let rows = long.len();
+            assert_eq!(
+                footer_for(5, width, rows + 1),
+                Footer::Rows(long.clone()),
+                "{width}"
+            );
+            assert_eq!(
+                footer_for(5, width, rows + 7),
+                Footer::Rows(long),
+                "{width}"
+            );
+            if rows >= 3 {
+                assert_eq!(
+                    footer_for(5, width, rows),
+                    Footer::Rows(compact_summary(5)),
+                    "{width}"
+                );
+            }
+            assert_eq!(
+                footer_for(5, width, 2),
+                Footer::Resize(Some(RESIZE_LONG)),
+                "{width}"
+            );
+        }
+        assert_eq!(footer_for(5, 22, 3), Footer::Rows(compact_summary(5)));
+        assert_eq!(footer_for(5, 21, 3), Footer::Resize(Some(RESIZE_LONG)));
+        assert_eq!(footer_for(5, 21, 50), Footer::Resize(Some(RESIZE_LONG)));
+        assert_eq!(footer_for(5, 18, 1), Footer::Resize(Some(RESIZE_LONG)));
+        assert_eq!(footer_for(5, 17, 3), Footer::Resize(Some(RESIZE_SHORT)));
+        assert_eq!(footer_for(5, 6, 1), Footer::Resize(Some(RESIZE_SHORT)));
+        assert_eq!(footer_for(5, 5, 3), Footer::Resize(None));
+        assert_eq!(footer_for(5, 6, 0), Footer::Resize(None));
+        assert_eq!(compact_summary(1), [COMPACT_HEAD, "Base-only pairs: 1"]);
+        assert_eq!(
+            compact_summary(9998),
+            [COMPACT_HEAD, "Base-only pairs: 9998"]
+        );
+        assert_eq!(
+            compact_summary(9999),
+            [COMPACT_HEAD, "Base-only pairs: 9999+"]
+        );
+        assert!(long_summary(9998).ends_with("released reading: 9998)"));
+        assert!(long_summary(9999).ends_with("released reading: 9999 or more)"));
+        // Every footer row fits the narrowest pane whole.
+        for row in compact_summary(9999)
+            .iter()
+            .chain([&RESIZE_LONG.to_string()])
+        {
+            assert!(row.len() <= 22, "{row}");
+        }
+    }
+
+    /// Lane TUI-W fix round, row 5: 9998, 9999 and 10000 pairs given only the released reading,
+    /// counted by real frames (a frame budget of nothing), inline and side by side: the long form's
+    /// count and the compact form's (`9999+` from 9999 on); the document keeps its rows above.
+    #[test]
+    fn the_footer_counts_9998_9999_and_10000_base_only_pairs() {
+        let palette = ThemeKind::Dark.palette();
+        set_test_budgets(Some((usize::MAX, 0)));
+        for (pairs, long, compact) in [
+            (9998, "9998)", "Base-only pairs: 9998"),
+            (9999, "9999 or more)", "Base-only pairs: 9999+"),
+            (10000, "9999 or more)", "Base-only pairs: 9999+"),
+        ] {
+            let mut patch = format!("--- a/x.txt\n+++ b/x.txt\n@@ -1,{pairs} +1,{pairs} @@\n");
+            for i in 0..pairs {
+                let _ = writeln!(patch, "-\u{e9}{i}");
+            }
+            for i in 0..pairs {
+                let _ = writeln!(patch, "+\u{e8}{i}");
+            }
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            for side in [false, true] {
+                if (app.layout() == LayoutMode::SideBySide) != side {
+                    app.handle(AppEvent::ToggleLayout);
+                }
+                let roomy = diff_window(&app, &palette, 120, 0, 40);
+                match roomy.footer {
+                    Some(Footer::Rows(rows)) => {
+                        assert!(
+                            rows.join(" ").ends_with(long),
+                            "{pairs}, side {side}: {rows:?}"
+                        );
+                    }
+                    other => panic!("{pairs}, side {side}: {other:?}"),
+                }
+                assert_eq!(roomy.lines.len(), 40 - 2, "{pairs}, side {side}");
+                let small = diff_window(&app, &palette, 24, 0, 4);
+                assert_eq!(
+                    small.footer,
+                    Some(Footer::Rows(vec![
+                        "Width budget reached".into(),
+                        compact.into()
+                    ])),
+                    "{pairs}, side {side}"
+                );
+                assert_eq!(small.lines.len(), 2, "{pairs}, side {side}");
+            }
+        }
+        set_test_budgets(None);
     }
 
     /// Lane TUI closing, row 1 (A-H2, TUI-CL-M2): at the narrowest panes, with line numbers so

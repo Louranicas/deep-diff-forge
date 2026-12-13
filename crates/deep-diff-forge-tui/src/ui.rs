@@ -9,7 +9,7 @@
 
 use crate::chrome::{help_lines, menu_bar, status_bar};
 use crate::command::Command;
-use crate::diffview::diff_window;
+use crate::diffview::{Footer, diff_window};
 use crate::paint::safe_span;
 use crate::state::{Focus, Overlay, ReviewApp};
 use crate::theme::Palette;
@@ -205,32 +205,50 @@ fn render_diff(frame: &mut Frame, app: &ReviewApp, palette: &Palette, area: Rect
     let window = diff_window(app, palette, inner_width, app.scroll(), inner_height);
     let total = window.total;
     frame.render_widget(Paragraph::new(window.lines).block(block), area);
-    // The frame's budget summary (lane TUI-W row 5; Vesper's answer 3, step 4): in rows of its
-    // own at the foot of the pane, below the document, in the cockpit's reversed accent style,
-    // which source text never takes (row 6's code-point tokens take it too, inside a source
-    // row); the document scrolls above it and cannot reach it.
-    if let Some(summary) = window.summary {
-        let rows = u16::try_from(summary.len())
-            .unwrap_or(u16::MAX)
-            .min(area.height.saturating_sub(2));
-        let foot = Rect {
-            x: area.x + 1,
-            y: area.y + area.height.saturating_sub(1 + rows),
-            width: area.width.saturating_sub(2),
-            height: rows,
-        };
-        let style = Style::default()
-            .fg(palette.accent)
-            .add_modifier(ratatui::style::Modifier::REVERSED);
-        let lines: Vec<Line<'static>> = summary
-            .into_iter()
+    // The frame's budget footer (lane TUI-W row 5 and fix round row 5; Vesper's answers 3 and 4):
+    // in rows of its own at the foot of the pane, below the document, whole, in the cockpit's
+    // reversed accent style, which source text never takes (row 6's code-point tokens take it
+    // too, inside a source row); the document scrolls above it and cannot reach it. Below 22 by 3
+    // inner cells the pane shows the resize state alone, in its first row.
+    let style = Style::default()
+        .fg(palette.accent)
+        .add_modifier(ratatui::style::Modifier::REVERSED);
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let painted = |rows: Vec<String>| -> Vec<Line<'static>> {
+        rows.into_iter()
             .map(|piece| {
-                let pad = usize::from(foot.width).saturating_sub(crate::cells::drawn_width(&piece));
+                let pad =
+                    usize::from(inner.width).saturating_sub(crate::cells::drawn_width(&piece));
                 Line::from(Span::styled(format!("{piece}{}", " ".repeat(pad)), style))
             })
-            .collect();
-        frame.render_widget(Clear, foot);
-        frame.render_widget(Paragraph::new(lines), foot);
+            .collect()
+    };
+    match window.footer {
+        Some(Footer::Rows(rows)) => {
+            let count = u16::try_from(rows.len())
+                .unwrap_or(u16::MAX)
+                .min(inner.height);
+            let foot = Rect {
+                y: inner.y + inner.height - count,
+                height: count,
+                ..inner
+            };
+            frame.render_widget(Clear, foot);
+            frame.render_widget(Paragraph::new(painted(rows)), foot);
+        }
+        Some(Footer::Resize(text)) => {
+            frame.render_widget(Clear, inner);
+            if let Some(text) = text.filter(|_| inner.height > 0) {
+                let first = Rect { height: 1, ..inner };
+                frame.render_widget(Paragraph::new(painted(vec![text.to_string()])), first);
+            }
+        }
+        None => {}
     }
     // A scrollbar on the right border when the document overflows the viewport.
     if total > inner_height {
@@ -558,6 +576,132 @@ mod tests {
 -a
 +b
 ";
+
+    /// The diff pane alone, drawn into a `cols` by `rows` area (inner: two fewer each way):
+    /// each row's text and whether every cell of it is in the reversed accent style.
+    fn diff_pane(app: &ReviewApp, cols: u16, rows: u16) -> Vec<(String, bool)> {
+        let palette = app.theme().palette();
+        let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+        terminal
+            .draw(|frame| render_diff(frame, app, &palette, Rect::new(0, 0, cols, rows)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (1..rows.saturating_sub(1))
+            .map(|y| {
+                let cells: Vec<&ratatui::buffer::Cell> =
+                    (1..cols.saturating_sub(1)).map(|x| &buf[(x, y)]).collect();
+                let text: String = cells.iter().map(|c| c.symbol()).collect();
+                let reversed = !cells.is_empty()
+                    && cells.iter().all(|c| {
+                        c.modifier.contains(ratatui::style::Modifier::REVERSED)
+                            && c.fg == palette.accent
+                    });
+                (text.trim_end().to_string(), reversed)
+            })
+            .collect()
+    }
+
+    /// Lane TUI-W fix round, row 5 (Vesper's answer 4, §3), painted: at exactly 22 by 3 inner cells
+    /// one document row and the compact footer's two rows, whole and reversed, inline and side by
+    /// side, the same at every scroll position; one column or one row less shows the resize state
+    /// alone (the shorter `RESIZE` is held by the footer's form member: below 18 columns no pair
+    /// of this document has a text cell, so none needs an added reading); a roomy pane shows the
+    /// long warning below document rows. Source text that spells
+    /// every footer string is drawn as source: not reversed, never in the footer's rows, and with
+    /// no budget spent no footer at all.
+    #[test]
+    fn the_footer_is_whole_reversed_and_below_the_document() {
+        let spelled = [
+            "Width budget reached",
+            "Base-only pairs: 9999+",
+            "Resize pane (22x3)",
+            "RESIZE",
+            "\\ cockpit did not run every added width-model comparison in this frame",
+        ];
+        let mut patch = String::from("--- a/x.txt\n+++ b/x.txt\n@@ -1,40 +1,40 @@\n");
+        for i in 0..35 {
+            let _ = writeln!(patch, "-\u{e9}{i}");
+        }
+        for s in spelled {
+            let _ = writeln!(patch, "-{s}");
+        }
+        for i in 0..35 {
+            let _ = writeln!(patch, "+\u{e8}{i}");
+        }
+        for s in spelled {
+            let _ = writeln!(patch, "+{s}");
+        }
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+        app.handle(AppEvent::ToggleFold);
+        crate::diffview::set_test_budgets(Some((usize::MAX, 0)));
+        for side in [false, true] {
+            if (app.layout() == crate::state::LayoutMode::SideBySide) != side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let mut first = None;
+            for _ in 0..6 {
+                let pane = diff_pane(&app, 24, 5);
+                assert_eq!(pane.len(), 3);
+                assert!(
+                    !pane[0].1,
+                    "side {side}: the document row is reversed: {pane:?}"
+                );
+                assert_eq!(
+                    pane[1],
+                    ("Width budget reached".to_string(), true),
+                    "side {side}"
+                );
+                assert!(
+                    pane[2].0.starts_with("Base-only pairs: "),
+                    "side {side}: {pane:?}"
+                );
+                assert!(pane[2].1, "side {side}");
+                let foot = (pane[1].clone(), pane[2].clone());
+                assert_eq!(
+                    *first.get_or_insert(foot.clone()),
+                    foot,
+                    "side {side}: scrolled"
+                );
+                app.handle(AppEvent::ScrollDown);
+            }
+            for (cols, rows) in [(23, 5), (24, 4)] {
+                let pane = diff_pane(&app, cols, rows);
+                assert_eq!(
+                    pane[0],
+                    ("Resize pane (22x3)".to_string(), true),
+                    "{cols}x{rows}"
+                );
+                assert!(
+                    pane[1..].iter().all(|(t, _)| t.is_empty()),
+                    "{cols}x{rows}: {pane:?}"
+                );
+            }
+            let roomy = diff_pane(&app, 120, 60);
+            let reversed: Vec<&(String, bool)> = roomy.iter().filter(|r| r.1).collect();
+            assert!(!reversed.is_empty(), "side {side}");
+            let first_reversed = roomy.iter().position(|r| r.1).unwrap();
+            assert!(
+                roomy[first_reversed..].iter().all(|r| r.1),
+                "side {side}: {roomy:?}"
+            );
+            assert!(
+                roomy[..first_reversed]
+                    .iter()
+                    .any(|r| r.0.contains("Width budget reached"))
+            );
+            for s in spelled {
+                assert!(
+                    roomy[..first_reversed]
+                        .iter()
+                        .any(|r| r.0.contains(&s[..s.len().min(40)])),
+                    "side {side}: {s} is not drawn as source"
+                );
+            }
+        }
+        crate::diffview::set_test_budgets(None);
+        let pane = diff_pane(&app, 120, 60);
+        assert!(pane.iter().all(|r| !r.1), "no budget spent: {pane:?}");
+    }
 
     fn app() -> ReviewApp {
         let files = parse(MULTI).unwrap();
