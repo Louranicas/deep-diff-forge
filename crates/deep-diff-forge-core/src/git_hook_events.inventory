@@ -1,0 +1,43 @@
+# The configuration-hook events of the Git versions this release admits (lane CFGHOOK of 0.11.2,
+# register KI-429). Read from Git's own source, not from this crate: Git builds `hook-list.h` from
+# Documentation/githooks.adoc with tools/generate-hooklist.sh (v2.56.1; generate-hooklist.sh and
+# Documentation/githooks.txt in the older tags). The same sed over each tag gave these 28 names,
+# the same set (sha256 of the sorted list begins cdd05d0b454f) in every tag from v2.40.0 to v2.56.1.
+#
+# Admitted minors and their source, as read (git rev-parse TAG^{commit}, TAG:FILE):
+#   v2.55.0  commit e9019fcafe00  Documentation/githooks.adoc ed045940d18b  hook.c d10eef4763c6
+#   v2.55.1  commit c060ae533689  Documentation/githooks.adoc ed045940d18b  hook.c d10eef4763c6
+#   v2.56.0  commit a018953688f1  Documentation/githooks.adoc ed045940d18b  hook.c d10eef4763c6
+#   v2.56.1  commit 03b41523c576  Documentation/githooks.adoc ed045940d18b  hook.c d10eef4763c6
+# The event-wide switch `hook.<event>.enabled=false`: v2.56.1 hook.c lines 373 to 385, 489, 563,
+# 587 (absent from every tag up to v2.54.1). Configuration hooks: first in v2.54.0 (v2.54.0 hook.c
+# lines 143, 152, 186, 191; no `parse_config_key(..., "hook", ...)` in any tag up to v2.53.1).
+# A new minor is admitted only after this list is read again from its tag.
+applypatch-msg
+commit-msg
+fsmonitor-watchman
+p4-changelist
+p4-post-changelist
+p4-pre-submit
+p4-prepare-changelist
+post-applypatch
+post-checkout
+post-commit
+post-index-change
+post-merge
+post-receive
+post-rewrite
+post-update
+pre-applypatch
+pre-auto-gc
+pre-commit
+pre-merge-commit
+pre-push
+pre-rebase
+pre-receive
+prepare-commit-msg
+proc-receive
+push-to-checkout
+reference-transaction
+sendemail-validate
+update

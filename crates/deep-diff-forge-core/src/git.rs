@@ -9,31 +9,98 @@
 //! council storage honoured an inherited `GIT_DIR`, so `rev-parse HEAD` named another repository
 //! while `--show-toplevel` still passed the top-level check. Both launchers now apply this set.
 
-/// Global options: no optional locks, no replacement refs, no fsmonitor or hooks (which run
-/// code), no transports at all (so no lazy fetch from a promisor remote), no external diff.
-///
-/// Not in the set, on purpose: `-c diff.autoRefreshIndex=false`. A `git diff` that compares the
-/// working tree refreshes the timestamp cache of the repository's index when a tracked file's
-/// time changed and its content did not, and writes the index for it (taking `index.lock` for
-/// that moment); `--no-optional-locks` does not stop that (measured with Git 2.56.1, MCP security
-/// assessment of 2026-12-01, F1). The setting stops the write, and it also turns off Git's own
-/// skipping of such a file: `--raw` then lists it as modified with no patch block, the pairing
-/// refuses the acquisition (raw records that require more patch blocks than Git emitted), and
-/// every working-tree read of a repository with one touched file would fail. The refresh is a
-/// stated limit instead (SECURITY.md, "Repository reads are opt-in"); the test
-/// `a_tracked_file_touched_and_unchanged_is_no_change` of the patch crate holds the reason.
-pub const ARGS: &[&str] = &[
-    "--no-optional-locks",
-    "--no-replace-objects",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "protocol.allow=never",
-    "-c",
-    "diff.external=",
-];
+/// The fixed options [`ARGS`] holds, written once: the hardening of [`ARGS`] below, then for each
+/// event of [`HOOK_EVENTS`] both `-c hook.<event>.enabled=false` and `-c hook.<event>.parallel=false`
+/// (lane CFGHOOK of 0.11.2, register KI-429), so the one list of events is the one source of both.
+macro_rules! shared_git_args {
+    ($($event:literal),+ $(,)?) => {
+        /// The configuration-hook events of every Git version this release admits (lane CFGHOOK of
+        /// 0.11.2, register KI-429): Git 2.55 and 2.56, whose `hook.c` is one file
+        /// (`git diff --stat v2.55.0 v2.56.1 -- hook.c hook.h builtin/hook.c` is empty). Git builds
+        /// its event list from `Documentation/githooks.adoc` (`tools/generate-hooklist.sh`); the
+        /// same 28 names stand in every tag from 2.40.0 to 2.56.1. Held against the checked-in
+        /// inventory `git_hook_events.inventory`, which cites the tags it was read from, by the
+        /// member `the_event_switches_match_the_cited_inventory_once_each`.
+        pub const HOOK_EVENTS: &[&str] = &[$($event),+];
+
+        /// Global options: no optional locks, no replacement refs, no fsmonitor or hooks (which run
+        /// code), no transports at all (so no lazy fetch from a promisor remote), no external diff.
+        ///
+        /// Not in the set, on purpose: `-c diff.autoRefreshIndex=false`. A `git diff` that compares
+        /// the working tree refreshes the timestamp cache of the repository's index when a tracked
+        /// file's time changed and its content did not, and writes the index for it (taking
+        /// `index.lock` for that moment); `--no-optional-locks` does not stop that (measured with Git
+        /// 2.56.1, MCP security assessment of 2026-12-01, F1). The setting stops the write, and it
+        /// also turns off Git's own skipping of such a file: `--raw` then lists it as modified with
+        /// no patch block, the pairing refuses the acquisition (raw records that require more patch
+        /// blocks than Git emitted), and every working-tree read of a repository with one touched
+        /// file would fail. The refresh is a stated limit instead (SECURITY.md, "Repository reads
+        /// are opt-in"); the test `a_tracked_file_touched_and_unchanged_is_no_change` of the patch
+        /// crate holds the reason.
+        ///
+        /// The event switches (lane CFGHOOK of 0.11.2, register KI-429): since Git 2.54 a hook can
+        /// be defined in configuration (`hook.<name>.command` with `hook.<name>.event`), which
+        /// `core.hooksPath=/dev/null` does not reach: a repository's own `.git/config` made the
+        /// working-tree read's `git diff` run its `post-index-change` command (measured on the
+        /// published 0.11.1 with Git 2.56.1). Git 2.55 added `hook.<event>.enabled=false`, which
+        /// turns an event off for every hook (Git v2.56.1 `hook.c` lines 373 to 385), but only for a
+        /// name that is not also a hook's own name: a configuration that gives a hook the event's
+        /// name with `.command` or `.parallel=true` makes the switch name that hook alone (lines
+        /// 322 to 336), and its command ran (measured with Git 2.56.1). `parallel=false` closes the
+        /// `.parallel` way; no command-line value removes a `.command` (stated in `SECURITY.md`).
+        /// These values come after the caller's `GIT_CONFIG_COUNT` set, which Git reads first (Git
+        /// v2.56.1 `config.c` lines 744 to 793), so the caller cannot turn an event back on.
+        pub const ARGS: &[&str] = &[
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "diff.external=",
+            $(
+                "-c",
+                concat!("hook.", $event, ".enabled=false"),
+                "-c",
+                concat!("hook.", $event, ".parallel=false"),
+            )+
+        ];
+    };
+}
+
+shared_git_args!(
+    "applypatch-msg",
+    "commit-msg",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "p4-prepare-changelist",
+    "post-applypatch",
+    "post-checkout",
+    "post-commit",
+    "post-index-change",
+    "post-merge",
+    "post-receive",
+    "post-rewrite",
+    "post-update",
+    "pre-applypatch",
+    "pre-auto-gc",
+    "pre-commit",
+    "pre-merge-commit",
+    "pre-push",
+    "pre-rebase",
+    "pre-receive",
+    "prepare-commit-msg",
+    "proc-receive",
+    "push-to-checkout",
+    "reference-transaction",
+    "sendemail-validate",
+    "update",
+);
 
 /// Variables that would point Git at another repository, index or object store, or change how it
 /// diffs; they are removed from the child's environment. Since lane C2.4 of 0.11.2 (register
@@ -140,5 +207,55 @@ mod tests {
             ENV_SET.contains(&("GIT_ATTR_NOSYSTEM", "1")),
             "the system's attributes file is read by DDF's Git calls"
         );
+    }
+
+    /// Lane CFGHOOK of 0.11.2 (register KI-429; Vesper's answer 0, member 5, with her answer 2,
+    /// item 1): every event of the admitted Git versions is switched off at command scope, both
+    /// `enabled=false` and `parallel=false`, exactly once each, after `core.hooksPath=/dev/null`;
+    /// and the list is the checked-in inventory read from Git's own source at the cited tags, not
+    /// the list compared with itself.
+    #[test]
+    fn the_event_switches_match_the_cited_inventory_once_each() {
+        let inventory: Vec<&str> = include_str!("git_hook_events.inventory")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        assert_eq!(inventory.len(), 28, "the inventory names 28 events");
+        let mut sorted = inventory.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted, inventory,
+            "the inventory is sorted and has no duplicate"
+        );
+        assert_eq!(HOOK_EVENTS, inventory.as_slice());
+        let values: Vec<&str> = ARGS
+            .windows(2)
+            .filter(|pair| pair[0] == "-c")
+            .map(|pair| pair[1])
+            .collect();
+        let hooks_path = values
+            .iter()
+            .position(|value| *value == "core.hooksPath=/dev/null")
+            .expect("core.hooksPath=/dev/null stays");
+        for event in &inventory {
+            for key in ["enabled", "parallel"] {
+                let wanted = format!("hook.{event}.{key}=false");
+                let at: Vec<usize> = values
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| **value == wanted)
+                    .map(|(at, _)| at)
+                    .collect();
+                assert_eq!(at.len(), 1, "{wanted} once");
+                assert!(at[0] > hooks_path, "{wanted} after core.hooksPath");
+            }
+        }
+        let hook_values = values
+            .iter()
+            .filter(|value| value.starts_with("hook."))
+            .count();
+        assert_eq!(hook_values, 2 * inventory.len(), "no other hook value");
     }
 }
