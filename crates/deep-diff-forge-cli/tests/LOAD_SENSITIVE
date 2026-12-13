@@ -11,9 +11,12 @@
 # No other prefix is read. Before either pass the step asks the compiled test targets which tests
 # they hold and which they ignore here (lane TESTS-1 of 0.11.3, KI-396): each name must occur
 # exactly once in the all-tests listing, and a Linux-only name zero times in the ignored listing
-# on Linux and once elsewhere, or the step fails before anything runs. (The test named below
-# still reads a marked name's attribute in Rust source, and refuses a marked unit test, until that
-# reading is removed from agent_hook.rs: KI-396's last part, after lane HOOKS-2.)
+# on Linux and once elsewhere, or the step fails before anything runs. That check is the only one
+# of a marked name's attribute: nothing reads it in Rust source since lane TESTS-2 of 0.11.3 (the
+# last part of KI-396), so a marked unit test is taken as a marked integration test is.
+# Neither job reads the attribute itself. For a test listed once and marked Linux-only,
+# preflight checks that it is not ignored on Linux and is ignored on macOS. A test that
+# runs on both systems passes this check on Linux and fails it on macOS before either pass.
 #
 # Who reads it: the gate's test step, scripts/test_step.sh (the step `test` of ci.yml's job `gate`
 # and of scripts/ci_local.sh, and the step `test on macOS` of the job `macos`). It runs the
