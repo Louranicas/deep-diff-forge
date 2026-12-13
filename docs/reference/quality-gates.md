@@ -2,18 +2,23 @@
 
 Deep-Diff-Forge reviews untrusted code, so it is built to make bad code hard to write. Up to
 0.8.3, `main` changed only through a pull request, on a branch that is up to date, after
-**thirteen required checks** that nobody could bypass. From 0.8.4 nothing runs at GitHub: `main`
-moves on GitLab, and the release commit passes the local gate (`scripts/ci_local.sh`, the steps of
+**thirteen required checks** that nobody could bypass. From 0.8.4 `main` moves on GitLab, the
+place of release, and the release commit passes the local gate (`scripts/ci_local.sh`, the steps of
 the `secrets`, `msrv`, `gate` and `supply-chain` jobs), run by the owner's release script in a
 fresh clone of that commit before the tag; `just release-tag` itself runs only `gate-release`,
-a subset of it (the procedure is in [Tag And Push](../RELEASE_AND_PUBLICATION.md#tag-and-push)); the macOS, diff-mutation, bench and
-CodeQL checks below do not run for it.
+a subset of it (the procedure is in [Tag And Push](../RELEASE_AND_PUBLICATION.md#tag-and-push)). The local gate does not run the
+macOS, diff-mutation, bench and CodeQL checks below. GitHub is a mirror that takes pushes and pull
+requests again since 2026-11-22; a pull request to it or a push to its `main` starts its `ci` and
+`codeql` workflows (their triggers, besides a weekly run and a manual one), so those checks run on
+pull requests to the mirror and not as a step of the release (0.11.1's macOS runs were on the
+draft pull request #131). Which of them ran for a release, and on which commit, is in that
+release's section of [EVIDENCE.md](../../EVIDENCE.md).
 
 | Required check | What it proves |
 | --- | --- |
 | `deploy gate-feature` | fmt, check, clippy `-D warnings`, pedantic, all tests, docs, contract probes, fuzz-harness compile, hostile-daemon soak, learning-privacy probes, Python SDK against the built binary |
 | `diff mutation` × 4 shards | `cargo-mutants` on the lines the PR changes; one surviving mutant fails it |
-| `review controller mutation and fuzz evidence` | scoped mutation of the council's admission and receipt-qualification code, judged by the review crate's own tests; a fuzz smoke for every target; 12 planted-breach probes against the rootless Podman sandbox |
+| `review controller mutation and fuzz evidence` | scoped mutation of the council's admission and receipt-qualification code, judged by the review crate's own tests; a fuzz smoke for every target; 12 planted-breach probes against the Podman gate sandbox |
 | `supply chain audit` | `cargo-deny` (bans, licences, sources, advisories), strict `cargo-audit`, and the committed SPDX SBOM regenerated and compared |
 | `declared Rust 1.88 compatibility` | the MSRV still builds |
 | `macOS tests` | the whole suite on macOS |
@@ -45,10 +50,20 @@ Across the tree:
   Non-provider patterns and validity checks are not available for this user-owned repository, so
   gitleaks (the `secret scan` check and the versioned pre-push hook) is the compensating control
   ([SECURITY.md](../../SECURITY.md#supply-chain-and-releases)).
-- **Local replica.** `scripts/ci_local.sh` (`just ci`) runs the CI gate jobs locally: 36 steps
-  from 0.11.0 (35 in 0.10.0, 32 before). It prints the commit it gates and writes nothing into the checkout: the
+- **Local replica.** `scripts/ci_local.sh` (`just ci`) runs the CI gate jobs locally: 37 steps
+  from 0.11.2 (36 in 0.11.0 and 0.11.1, 35 in 0.10.0, 32 before). It prints the commit it gates and writes nothing into the checkout: the
   SBOM step generates into the gate's own scratch directory and compares, so `sbom.spdx.json` is
-  never rewritten, also when the step is stopped. Four steps run only there; they are listed as
+  never rewritten, also when the step is stopped. From 0.11.2 the release-script self-test runs
+  per commit only when a file it exercises differs from the last release tag (the list is
+  `release_self_test_why` in the script; no reachable tag, as in a clone without tags, runs it),
+  and in every gate with `DDF_GATE_FULL=1`, which the owner's release tool sets; the gate's second
+  line names the mode. A step not run is a line `SKIP <name>` with its reason, counted apart from
+  passed and failed steps in the line before `steps failed:` (for example
+  `steps passed: 36, skipped: 1 (release-script self-test), failed: 0`). The council's real-Podman
+  step is a `SKIP` too where it cannot run (no Podman, no gate image, or a credential file its probes
+  read is not readable), and in full mode it is then a failure with that reason. Per commit the test step
+  runs the generated differential's 8 fixed seeds instead of seeds 1 to 64 (`DDF_GATE_FULL=1`
+  runs all 64) and names the 56 it left out in its `skipped:`. Five steps run only there; they are listed as
   `LOCAL_ONLY` in `crates/deep-diff-forge-cli/tests/ci_replica.rs`, since GitHub's workflow is a
   mirror and is not changed for them (every step is a `ci.yml` step or a member of the list, and
   every member is a step): the **release-script self-test** (`scripts/test_release_local.sh`: a
@@ -60,7 +75,9 @@ Across the tree:
   built binary must list `diagnostics_parity` and find it true, and two tests run by their exact
   names, each required to be the one test that ran: the test in which every doctor check fails
   its condition, and the canary that puts a marker in every patch-derived place of a patch and
-  finds it only in the escaped path of `diff.diagnostics`) and the **contract matrix**. `scripts/release_local.sh` writes the
+  finds it only in the escaped path of `diff.diagnostics`), the **contract matrix** and the
+  **council sandbox planted breaches (real Podman)** (the council's planted-breach suite against the
+  real gate sandbox, KI-157; the review council's section below). `scripts/release_local.sh` writes the
   checks run on the artefact and the gate's result (from the log `DDF_GATE_LOG` names) into the
   release receipt, and beside it `RELEASE-MANIFEST.json` (what the binary reads and writes, read
   from the binary itself; [the release document](../RELEASE_AND_PUBLICATION.md)), which the
@@ -107,7 +124,7 @@ Across the tree:
   | `fw-empty-patch-this-ranker`, `-ranker-0.9.0`, `-ranker-0.10.0` | each forge-warden, the published binaries | an empty patch: `005a1959` passes `--allow-empty` to its ranker and holds (`empty_ranking`) with this build and 0.10.0, and gets "the ranker exited 2" from 0.9.0; `db4c580e` and `0.2.1-build` get "the ranker exited 4" from this build and 0.10.0, and hold with 0.9.0 |
   | `fw-an-older-ranker-is-admitted-0.9.0`, `-0.10.0` | each forge-warden, the published binaries | a policy that admits only a published ranker: the stop finds it in `--ranker-dir`, gives it to the judge as `--ranker`, and the commit passes |
   | `fw-the-frontier-judges-a-commit-left-behind` | each forge-warden | a commit left by a session that never stopped blocks the next session's stop with the real judge's FAIL, marked as not this session's |
-  | `fw-agent-check-equals-the-stop` | each forge-warden | `agent check --session` after a stop says it equals the stop in its units and inputs, and each unit has the stop's outcome |
+  | `fw-agent-check-equals-the-stop` | each forge-warden | `agent check --session` after a stop begins its statement with the sentence of no tracked difference, has `whole_answer` true and two units, and has a unit HOLD exactly when the stop's text says HOLD (not a per-unit match of outcomes) |
   | `fw-given[<name>]` | `--require-real` | every forge-warden `binaries.tsv` records was given |
 
   Rows that would only repeat a test of `tests/agent_hook.rs` on its stand-in are left to the
@@ -155,14 +172,37 @@ per-round history. This section is a map, not a copy.
   to real bytes in the snapshot. Missing evidence is `HOLD` with exit 7, never an empty pass
   (and an I/O failure after a decision is journaled by `import-tuicr --execute` exits 3,
   `recorded_incomplete`). Nothing is approved automatically.
-- **Eight evidence gates** run only inside a [rootless Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox):
+- **Eight evidence gates** run only inside a [rootless Podman sandbox](../REVIEW_COUNCIL.md#gate-sandbox),
+  on Linux only (KI-342: off Linux every gate is refused before a container starts):
   format, check, clippy, pedantic, tests, antipatterns, fuzz and mutation. The sandbox:
   - uses the operator-admitted image, by ID;
   - runs with `--network=none` (only dependency vendoring is networked);
   - mounts the root and the source read-only;
   - drops all capabilities and sets `no-new-privileges` and `--userns=keep-id`;
-  - runs as `--user=<uid>:<gid>` from the operator's effective IDs (`geteuid`/`getegid`), so a
-    gate never runs as root.
+  - passes with `--env` every variable of the container, the image's declared ones included,
+    and records them in `environment.json`; `--http-proxy=false --env-host=false --unsetenv-all`
+    keep Podman from adding any of the host's (measured on Podman 6.2.1: by default it passes the
+    host's proxy variables);
+  - runs as `--user=<uid>:<gid>` from the operator's effective IDs (`geteuid`/`getegid`), and only
+    when judged rootless before any job slot: a controller running as root, a Podman reporting
+    `rootless=false`, Podman id mappings that are missing, unparseable or do not put container id 0
+    on the controller's ids, or a probe container whose own maps do not lead its ids through
+    Podman's to the controller's is refused, and the record's `rootless` object holds the judged
+    values;
+  - judges each container's own mount table before anything of its image runs (lane GATE-MOUNTS):
+    every container is created and initialised, and the controller reads its mount table, cgroup
+    and network namespace (through `podman unshare`) and its OCI configuration, the probe's before
+    any job slot and each gate container's before its command starts; Podman's own files are
+    accepted only as that container's own under Podman's graph or run root, the controller's
+    volumes only at their own device and source root, and a container in the controller's network
+    namespace, with a cgroup that does not name it, or with a declared OCI hook, is refused;
+    `--no-hosts`, an empty default-mounts file and, for the vendoring job, `--network=private`
+    keep an operator's `base_hosts_file`, `mounts.conf` and `netns = "host"` out (measured on
+    Podman 6.2.1). The judged container is started by its id. When the job's sandbox judge rejects its
+    container: "The probe passed. This job's container failed its own sandbox check before its
+    command started. Its slot is spent. Inspect the reason in jobs/<job>/sandbox-refusal.txt,
+    correct the setup and prepare a new run." The two-line diagnostic prefixes rejection by the
+    job's sandbox judge. The record's `container` object holds the judged state.
 
   Twelve planted-breach probes run in CI.
 - **Diff-scoped mutation.** cargo-mutants runs `--in-diff` against a scope built from the

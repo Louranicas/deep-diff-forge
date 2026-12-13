@@ -1,10 +1,11 @@
-//! `agent check` (F3): the judgement a stop gives, on demand, unit by unit: the uncommitted
-//! change, the staged change when it is another, and each commit by its own patch (a session's
-//! commits, or those of `--range`). With `--session ID` it reads that session's state, read
-//! only, for the base the session recorded and the commits that are the session's; the judge,
-//! the policy and the ranker directory come from the registered `Stop` hook, never from `PATH`.
-//! It says it equals the stop in its units and inputs only when it judged every unit the stop
-//! answers for with the stop's inputs, and it lists what the stop can still decide otherwise.
+//! `agent check` (F3): on demand, a judgement of the working-tree, staged and selected commit
+//! units the check reconstructs: the uncommitted change, the staged change when it is another,
+//! and each commit by its own patch (a session's commits, or those of `--range`). With
+//! `--session ID` it reads that session's state, read only, for the base the session recorded
+//! and the commits that are the session's; the judge, the policy and the ranker directory come
+//! from the registered `Stop` hook, never from `PATH`. It says it found no tracked difference
+//! from a stop of the session only when it found none of those it tracks, lists each one it
+//! found, and lists where the next stop can still decide differently.
 
 use crate::emit;
 use crate::hook::{self, Judged};
@@ -12,26 +13,43 @@ use deep_diff_forge_core::{display_safe, exit};
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// The text form's base line for a check that stopped before it judged (its `base` is null):
+/// why it stopped is the `UNJUDGED` line, its first. "not reported", not "not named": the user
+/// may have named a base that names no commit (lane CLI-2, ruling 1 row 6).
+const NO_BASE: &str =
+    "base: not reported: the check stopped before it judged (the UNJUDGED line above says why)";
+
+/// The words after `--judge X: ` for a judge named that is no regular file, in `agent check`'s
+/// unit reason and in `agent setup`'s refusal (`agent.rs`, `judged_options`): a directory or a
+/// dangling link is not "no such file" (lane CLI-2, ruling 1 row 1, Astra's words).
+pub(crate) const JUDGE_UNRESOLVED: &str = "could not resolve this path to a regular file";
+
 pub(crate) const CHECK_USAGE: &str = "deep-diff-forge agent check [--session ID | --base REV] [--range A..B] [--judge PATH] [--policy NAME] [--ranker-dir DIR] [--require-pass] [--json]";
 
-/// Said when not every unit a stop answers for was judged with the stop's inputs.
-const NOT_WHOLE: &str = "This is not the stop's whole answer: not every unit a stop of this session answers for was judged here with the stop's inputs (the lines \"Not as the stop\" say what differs).";
-/// Said only when every unit a stop of the session answers for was judged with its inputs.
-const EQUAL: &str = "Equal to the stop in its units and inputs: every unit a stop of this session answers for (the uncommitted change, the staged change where it is another, and each commit of the session by its own patch, in bound mode where a stop's is) was judged here with the stop's patch, the policy at the base the session recorded, and the judge and rankers of the registered Stop hook. What the stop then decides can still differ: the lines \"The stop may differ\" say where.";
+/// Said when the check found a difference it tracks (each one in `stop.differences`).
+const NOT_WHOLE: &str = "The check could not establish that its units and inputs match a stop of this session. See the listed differences.";
+/// Said only when the check found none of the differences it tracks.
+const EQUAL: &str = "The check found no tracked difference between its units and inputs and those of a stop of this session. The next stop can still decide differently.";
 
 /// What a stop of the session judges by the project's frontier (F13.b) that this check, which
-/// judges the session's own commits, does not. `args` name the policy as the stop is given it.
+/// judges the session's own commits, does not; with why the `HEAD` reflog of the working tree
+/// was not read when the frontier was listed, when it was not (lane HOOKS-2, ruling 1, row 8).
+/// `args` name the policy as the stop is given it.
 fn frontier_said(
     top: &std::path::Path,
     mine: Option<&[String]>,
     args: &[String],
-) -> Option<String> {
-    let left = crate::hook_run::frontier_left(top, mine?, args);
-    (left > 0).then(|| {
+) -> (Option<String>, Option<String>) {
+    let Some(mine) = mine else {
+        return (None, None);
+    };
+    let (left, unseen) = crate::hook_run::frontier_left(top, mine, args);
+    let said = (left > 0).then(|| {
         format!(
             "a stop of this session also judges {left} commits the project's ledger has no verdict for, made after it first recorded the project (a session that ended before its stop left them); this check does not"
         )
-    })
+    });
+    (said, unseen)
 }
 
 pub(crate) fn run(args: &[String]) {
@@ -59,19 +77,31 @@ pub(crate) fn run(args: &[String]) {
         refuse("--session and --base exclude each other: a session names its own base");
     }
     let document = check(session.as_deref(), base.as_deref(), args);
-    // --require-pass: decided before the document is written, so a closed or full stdout keeps it
+    // --require-pass: decided before the document is written, so a closed or full stdout keeps it.
+    // Exit 0 needs a unit, every unit a pass, and none of the differences the check tracks between
+    // itself and a stop of the session (each a line of `stop.differences`). It is no promise of
+    // what the next stop decides: what the check does not track stays (agent-hooks.md).
     if args.iter().any(|a| a == "--require-pass") {
         let units = document["units"].as_array().map_or(&[][..], Vec::as_slice);
         let failed = units
             .iter()
             .filter(|unit| unit["outcome"] != "pass")
             .count();
+        let class = exit::refusal("require_pass_not_pass");
         if units.is_empty() {
             let class = exit::refusal("require_pass_no_unit");
             crate::refusal::pending(&[(class, "there is no unit to judge".to_owned())]);
         } else if failed > 0 {
-            let class = exit::refusal("require_pass_not_pass");
             let text = format!("{failed} of {} units did not pass", units.len());
+            crate::refusal::pending(&[(class, text)]);
+        } else if document["stop"]["whole_answer"] != true {
+            let differs = document["stop"]["differences"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let text = format!(
+                "{0} of {0} units passed here, but the check could not establish that a stop of this session judges the same, for {differs} reason(s), listed in stop.differences",
+                units.len()
+            );
             crate::refusal::pending(&[(class, text)]);
         }
     }
@@ -87,6 +117,16 @@ fn refuse(why: &str) -> ! {
     eprintln!("error: {why}");
     eprintln!("usage: {CHECK_USAGE}");
     std::process::exit(exit::USAGE);
+}
+
+/// The hooks' scratch directory cannot be had (it lies inside the project, or cannot be made):
+/// the check refuses before it writes anything, with the reason on stderr and exit 3 (check the
+/// environment), with `--require-pass` and `--session` too. It is never a check that judged
+/// nothing (lane C2.4 of 0.11.2, answer (a) of C2.4-Q1: 0.11.1 made the scratch repository in the
+/// project's Git common directory and judged there).
+fn scratch_refused(why: &str) -> ! {
+    eprintln!("error: the check judged nothing: {why}");
+    std::process::exit(exit::IO);
 }
 
 /// The document `deep-diff-forge.agent-check.v0`: what was judged, with what, and what that
@@ -130,10 +170,17 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
     };
     doc["project"] = json!(top.to_string_lossy());
     let (bench, no_judge) = installed(&top, args, &mut differs, &mut doc);
+    // (lane CLI-2, the ruling on its QUESTION 4: a judge named with --judge that is no regular
+    // file leaves every unit UNJUDGED, as before, and its reason says so in setup's words, not
+    // "forge-warden was not found (install it, or name it with --judge PATH)"; the stop's words
+    // stay)
+    let named_no_file = crate::flag_value(args, "--judge")
+        .filter(|named| !Path::new(named).is_file())
+        .map(|named| format!("--judge {}: {JUDGE_UNRESOLVED}", display_safe(&named)));
     let same_inputs = differs.is_empty();
     let tips = lists
         .as_ref()
-        .and_then(|(tips, _)| tips.as_ref().ok())
+        .and_then(|seen: &Lists| seen.tips.as_ref().ok())
         .map(Vec::as_slice);
     let range = crate::flag_value(args, "--range");
     let checked = match crate::hook_run::check_units(
@@ -145,7 +192,8 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         (tips, session),
     ) {
         Ok(checked) => checked,
-        Err(why) => return unjudged(doc, &differs, &why),
+        Err(crate::hook_run::CheckFailed::Unjudged(why)) => return unjudged(doc, &differs, &why),
+        Err(crate::hook_run::CheckFailed::Scratch(why)) => scratch_refused(&why),
     };
     doc["base"] = json!({"commit": checked.base, "from": from});
     doc["ledger"] = match &checked.recorded {
@@ -157,13 +205,34 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         .units
         .iter()
         .map(|(kind, id, judged, other)| {
-            unit_with_advice(kind, id.as_deref(), judged, other.as_ref())
+            let mut unit = unit_with_advice(kind, id.as_deref(), judged, other.as_ref());
+            if let (
+                Some(words),
+                Judged::Unjudged {
+                    class: hook::reason::ReasonClass::ChainJudgeMissing,
+                    ..
+                },
+            ) = (&named_no_file, judged)
+            {
+                unit["reason"] = json!(words);
+            }
+            unit
         })
         .collect();
     // The units a stop of the session answers for that were not judged here.
-    if let Some((Err(why), _)) = &lists {
+    if let Some(Lists { tips: Err(why), .. }) = &lists {
         differs.push(format!(
             "a stop of this session tells none of its commits from the others, so it judges none ({})",
+            display_safe(why)
+        ));
+    }
+    if let Some(Lists {
+        unusable: Some(why),
+        ..
+    }) = &lists
+    {
+        differs.push(format!(
+            "a stop of this session cannot use its state ({}): it judges as a stateless stop does (the working tree, and the commits the project's ledger has no verdict for), which this check does not",
             display_safe(why)
         ));
     }
@@ -183,23 +252,45 @@ fn check(session: Option<&str>, base: Option<&str>, args: &[String]) -> Value {
         }
     }
     if session.is_some() {
-        differs.extend(frontier_said(
-            &top,
-            checked.session_commits.as_deref(),
-            &bench,
-        ));
-        // (release 0.11.1: a stop also judges under the project's accepted policy)
+        let (frontier, unseen) = frontier_said(&top, checked.session_commits.as_deref(), &bench);
+        differs.extend(frontier);
+        // (one line for the working tree's HEAD reflog, whichever listing could not read it)
+        if let Some(cause) = checked.unseen.as_ref().or(unseen.as_ref()) {
+            differs.push(crate::hook_run::unseen_difference(cause));
+        }
+        // (release 0.11.1: a stop also judges under the project's accepted policy; and what a stop
+        // reads of the project first: the project lock, the edge of a shallow clone)
+        let commits: Vec<String> = checked
+            .units
+            .iter()
+            .filter_map(|(_, id, _, _)| id.clone())
+            .collect();
         differs.extend(crate::hook_run::accepted_differs(
             &top,
             &checked.base,
             &bench,
+            &commits,
         ));
+    }
+    // (an earlier stop's answer that is not a pass, for a unit passed here: a final one is reported
+    // as it was; a no-verdict is asked about again only in its turn)
+    if let Some(seen) = &lists {
+        let stands = checked
+            .units
+            .iter()
+            .filter(|(_, id, judged, _)| {
+                *judged == Judged::Pass && id.as_ref().is_some_and(|id| seen.not_pass.contains(id))
+            })
+            .count();
+        if stands > 0 {
+            differs.push(format!("{stands} of the commits that pass here have an answer an earlier stop of this session recorded that is not a pass (a hold, a fail, a final UNJUDGED, or no verdict yet): a stop reports a final answer without asking the judge again, and asks about a commit with no verdict again only in its turn, so it can be UNJUDGED at the next stop"));
+        }
     }
     if checked.linked {
         differs.push("the project has linked working trees: a stop from inside one also judges that tree's changes, which this check does not".to_owned());
     }
     let whole = same_inputs && differs.is_empty() && session.is_some();
-    let answered = lists.as_ref().map(|(_, answered)| answered.as_slice());
+    let answered = lists.as_ref().map(|seen| seen.answered.as_slice());
     doc["stop"]["same_inputs"] = json!(same_inputs);
     doc["stop"]["whole_answer"] = json!(whole);
     doc["stop"]["said"] = json!(if whole { EQUAL } else { NOT_WHOLE });
@@ -221,6 +312,19 @@ fn may_differ(checked: &crate::hook_run::Checked, answered: Option<&[String]>) -
     {
         said.push("a failure blocks a stop once: what has blocked before stands at the stop and does not block again (the session's memory of it is not read here)".to_owned());
     }
+    // (F12: what a stop holds once for, said here as UNJUDGED or HOLD: a cause of the working tree
+    // is remembered by its state; a commit held for a label is held by the stop that judges it)
+    let refused = |commit: bool| {
+        checked.units.iter().any(|(_, id, judged, _)| {
+            matches!(judged, Judged::Refused { .. }) && id.is_some() == commit
+        })
+    };
+    if refused(false) {
+        said.push("a working-tree cause that cannot pass as it is (paths marked skip-worktree, a file a stop cannot read, a hold whose only cause is a label the judge does not know) can block the first stop of a turn that encounters it. If it first appears on a stop already following a block, it waits for a fresh turn. A later turn's first stop blocks again only when the cause's state has changed, at most three stops of the session; otherwise it is UNJUDGED, or HOLD for the label (the session's memory of it is not read here)".to_owned());
+    }
+    if refused(true) {
+        said.push("a commit held only for a label the judge does not know blocks the stop that first judges it, and each further such commit can block a later stop".to_owned());
+    }
     let recorded = |id: &String| answered.is_some_and(|list| list.contains(id));
     let known = checked
         .units
@@ -228,29 +332,27 @@ fn may_differ(checked: &crate::hook_run::Checked, answered: Option<&[String]>) -
         .filter(|(_, id, _, _)| id.as_ref().is_some_and(recorded))
         .count();
     if known > 0 {
-        said.push(format!("{known} of these commits have an answer an earlier stop recorded: the stop reports that answer and does not ask the judge again"));
+        said.push(format!("{known} of these commits have an answer an earlier stop recorded: a final answer is reported as it was, without asking the judge again; a commit with no verdict yet is asked about again in its turn and can be UNJUDGED at this stop"));
     }
     said.push("a stop has 45 seconds for all it does and 30 for one run of the judge, keeps time back for what it asks after, and judges in its own order: what it does not reach is UNJUDGED at that stop".to_owned());
     said
 }
 
+/// What the check reads of a session's state besides its project and base.
+struct Lists {
+    /// The commits that were there when the session began, or why they cannot be read.
+    tips: Result<Vec<String>, String>,
+    /// The session's commits that have an answer an earlier stop recorded.
+    answered: Vec<String>,
+    /// Those of them whose answer is not a pass.
+    not_pass: Vec<String>,
+    /// Why a stop cannot use the session's state, if it cannot.
+    unusable: Option<String>,
+}
+
 /// The session's project, the base it recorded and where that base is from, read from the
 /// session's state without writing it ([`crate::hook_run::session_seen`]).
-#[expect(
-    clippy::type_complexity,
-    reason = "the project, the base, and the session's two lists"
-)]
-fn from_session(
-    id: &str,
-    doc: &mut Value,
-) -> Result<
-    (
-        std::path::PathBuf,
-        String,
-        (Result<Vec<String>, String>, Vec<String>),
-    ),
-    String,
-> {
+fn from_session(id: &str, doc: &mut Value) -> Result<(std::path::PathBuf, String, Lists), String> {
     let seen = crate::hook_run::session_seen(id)
         .map_err(|why| format!("the session {}: {why}", display_safe(id)))?;
     // (a base its first hook recorded is the stop's base all the same)
@@ -269,7 +371,13 @@ fn from_session(
             hook::shown_path(&seen.top.to_string_lossy())
         ));
     }
-    Ok((top, base, (seen.tips, seen.answered)))
+    let lists = Lists {
+        tips: seen.tips,
+        answered: seen.answered,
+        not_pass: seen.answered_not_pass,
+        unusable: seen.unusable,
+    };
+    Ok((top, base, lists))
 }
 
 fn unjudged(mut doc: Value, differs: &[String], why: &str) -> Value {
@@ -296,8 +404,16 @@ fn installed(
     if found.is_none() {
         differs.push("no settings file Claude Code reads for this project registers a Stop hook of deep-diff-forge".to_owned());
     } else {
+        // (an absolute program is resolved, so the same binary through a link or another spelling
+        // is the stop's; any other word is compared as text, never resolved against the directory
+        // the check runs in: a shell looks a bare word up on PATH)
         let this = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-        if this.as_deref().and_then(Path::to_str) != Some(stop.program.as_str()) {
+        let same = if Path::new(&stop.program).is_absolute() {
+            this.is_some() && this == std::fs::canonicalize(&stop.program).ok()
+        } else {
+            this.as_deref().and_then(Path::to_str) == Some(stop.program.as_str())
+        };
+        if !same {
             differs.push(format!("the registered Stop hook runs {}, not this binary: a stop offers that binary as its first ranker and reads the verdict by its rules", hook::shown_path(&stop.program)));
         }
     }
@@ -359,8 +475,8 @@ fn unit(kind: &str, commit: Option<&str>, judged: &Judged) -> Value {
     };
     let (outcome, rules, said, reason) = match judged {
         Judged::Pass => ("pass", json!([]), &[][..], None),
-        Judged::Hold { rules: r, said } => ("hold", rules(r), &said[..], None),
-        Judged::Fail { rules: r, said } => ("fail", rules(r), &said[..], None),
+        Judged::Hold { rules: r, said, .. } => ("hold", rules(r), &said[..], None),
+        Judged::Fail { rules: r, said, .. } => ("fail", rules(r), &said[..], None),
         Judged::Unjudged { reason, .. } => ("unjudged", json!([]), &[][..], Some(reason.as_str())),
         // (what a stop holds once for, F12: the stop's own sentence, no words of Git or the judge)
         Judged::Refused {
@@ -368,8 +484,37 @@ fn unit(kind: &str, commit: Option<&str>, judged: &Judged) -> Value {
         } if class.is_work() => ("unjudged", json!([]), &[][..], Some(sentence.as_str())),
         Judged::Refused { sentence, .. } => ("hold", json!([]), &[][..], Some(sentence.as_str())),
     };
-    json!({"unit": kind, "commit": commit, "ranker": null, "advice_only": null, "advice_unread": null, "outcome": outcome, "rules": rules, "judge_notes": said.len(),
-           "judge_note_codes": said.iter().map(|words| note_code(words)).collect::<Vec<_>>(), "reason": reason})
+    let mut doc = json!({"unit": kind, "commit": commit, "ranker": null, "advice_only": null, "advice_unread": null, "outcome": outcome, "rules": rules, "judge_notes": said.len(),
+           "judge_note_codes": said.iter().map(|words| note_code(words)).collect::<Vec<_>>(), "reason": reason,
+           "unread_files": unread_files(judged), "unread_hold_alone": unread_hold_alone(judged)});
+    // (which files were not read is not known: the patch could not be read again; never a file)
+    if let Judged::Hold { unread, .. } | Judged::Fail { unread, .. } = judged
+        && let Some(why) = &unread.unknown
+    {
+        doc["unread_unknown"] = json!(why);
+    }
+    doc
+}
+
+/// Whether the unit's HOLD is deep-diff-forge's alone: the judge passed it, and the hook held it
+/// for a person to check file coverage ([`hook::NotRead::judge_passed`]; ruling 2 row 5 of lane
+/// HOOKS: a reader of `agent check` tells whose hold it is, as a reader of the ledger does).
+fn unread_hold_alone(judged: &Judged) -> bool {
+    matches!(judged, Judged::Hold { unread, .. } if unread.judge_passed)
+}
+
+/// The hook's own lines of the files of a unit whose content was not read (register KI-353):
+/// a line a file (its path as a message shows it, and its kind), without the closing line of
+/// what makes the product read them; none when every file was read.
+fn unread_files(judged: &Judged) -> Vec<String> {
+    match judged {
+        Judged::Hold { unread, .. } | Judged::Fail { unread, .. } => unread
+            .lines
+            .split_last()
+            .map(|(_, files)| files.to_vec())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// [`unit()`], with the ranker the policy admits when it is not this binary, and what it leaves
@@ -433,11 +578,17 @@ fn text(doc: &Value) -> String {
         unit_text(unit, &mut out);
     }
     out.push(format!("project: {}", path(&doc["project"])));
-    out.push(format!(
-        "base: {} ({})",
-        word(&doc["base"]["commit"]),
-        word(&doc["base"]["from"])
-    ));
+    // (a check that stopped before it judged names no base: lane CLI-2, register KI-362; it said
+    // "base: none (none)")
+    if doc["base"].is_null() {
+        out.push(NO_BASE.to_owned());
+    } else {
+        out.push(format!(
+            "base: {} ({})",
+            word(&doc["base"]["commit"]),
+            word(&doc["base"]["from"])
+        ));
+    }
     out.push(format!(
         "judge: {}; policy: {}; ranker directory: {}; Stop hook: {}",
         path(&doc["judge"]["program"]),
@@ -475,10 +626,9 @@ fn unit_text(unit: &Value, out: &mut Vec<String>) {
     };
     let name = match (unit["unit"].as_str(), unit["commit"].as_str()) {
         (Some("staged"), _) => "The staged change".to_owned(),
-        (Some("commit"), Some(id)) => format!(
-            "Commit {}",
-            display_safe(&id.chars().take(12).collect::<String>())
-        ),
+        (Some("commit"), Some(id)) => {
+            format!("Commit {}", display_safe(&crate::hook::short_id(id, 12)))
+        }
         _ => "The uncommitted change".to_owned(),
     };
     {
@@ -517,8 +667,18 @@ fn unit_text(unit: &Value, out: &mut Vec<String>) {
                 ));
         } else if matches!(unit["outcome"].as_str(), Some("hold" | "fail"))
             && unit["rules"].as_array().is_none_or(Vec::is_empty)
+            && unit["unread_hold_alone"] != true
         {
             out.push("  the judge named no rule and nothing beside its rules".to_owned());
+        }
+        let unread = unit["unread_files"].as_array().map_or(0, Vec::len);
+        if unread > 0 {
+            out.push(format!(
+                "  deep-diff-forge itself, not the judge, names {unread} line(s) of files whose content was not read: a person reads them (unread_files in the --json form)"
+            ));
+        }
+        if !unit["unread_unknown"].is_null() {
+            out.push("  deep-diff-forge itself, not the judge, could not read the change again to find which files were not read: a person reads it (unread_unknown in the --json form)".to_owned());
         }
         if let Some(ranker) = unit["ranker"].as_str() {
             out.push(format!(
@@ -555,7 +715,7 @@ mod tests {
             "expired waiver 0 for rule r: owner o, expired 2026-01-01".to_owned(),
             "note Bad Code: words".to_owned(),
         ];
-        let mut doc = json!({"units": [unit("uncommitted", None, &Judged::Hold { rules: vec![], said })],
+        let mut doc = json!({"units": [unit("uncommitted", None, &Judged::Hold { rules: vec![], said, unread: hook::NotRead::default() })],
                              "unjudged": null, "stop": {"differences": []}});
         let said = text(&doc);
         assert!(
@@ -568,7 +728,8 @@ mod tests {
             None,
             &Judged::Fail {
                 rules: vec![],
-                said: vec![]
+                said: vec![],
+                unread: hook::NotRead::default(),
             }
         )]);
         assert!(

@@ -1,0 +1,2202 @@
+//! The look-alike judgement on a removed line and its added pair (lane TUI-W row 5; Vesper's
+//! answers 1 to 3, binding).
+//!
+//! Three results: the pair paints alike (the existing look-alike note), it differs (no note), or
+//! it is undecided (a note of the cockpit's own saying why). In this order:
+//!
+//! 1. **The base's reading first** ([`super::base_reading`]: the released streamed reading, the
+//!    floor, and the first declared model, unicode-width 0.2.3's normal width). Its "alike" gives
+//!    the note at once; it is never cut by the budget below.
+//! 2. **The quick proof**: only after the base said "differ", and only on the base's own witness
+//!    (display-safe printable ASCII through the byte after the first difference, inside the
+//!    compared cells): one cell in every declared model, a glyph against another cell, so every
+//!    model differs; a completed decision.
+//! 3. **The added budget**: a counter admits the added readings' work before either runs (the
+//!    bytes the CJK reading reads after `display_safe` and tab expansion, the cells the renderer's
+//!    reading draws) and stops once it passes what the pair or the frame has left. A pair whose
+//!    added readings would pass [`PAIR_ADDED_BUDGET`] is undecided; once the frame's
+//!    [`FRAME_ADDED_BUDGET`] (the base's source bytes counted) would be passed, that pair and every
+//!    later one get only the base's reading and the frame shows one summary.
+//! 4. **The second model**: unicode-width's CJK reading ([`cjk_width`]), a string reading as the
+//!    base's. Alike: the note.
+//! 5. **The third model, the renderer's own**: the pair's rows built by the pane's own builders and
+//!    drawn by the renderer into a scratch buffer a batch at a time, every column of each side's
+//!    text cells compared ([`Unit`]). Alike: the note; cells not where the builder put them:
+//!    undecided.
+//! 6. A keycap, an emoji modifier or a regional indicator that no model found alike: undecided
+//!    (no declared model gives such a sequence a reliable width).
+//!
+//! Complete answers are kept per thread ([`Memo`]); a budget's or a geometry's undecided result
+//! never is.
+
+use super::{
+    Col, RowOptions, base_reading, chunk_count, inline_row, inline_row_chunk, inline_text_cells,
+    inline_text_width, needs_escaping, reads_alike, side_row, side_text_cells, side_text_width,
+    side_wrapped_row,
+};
+use crate::cells::{DrawnChunks, displayed_len, drawn_rows_at_most, row_text};
+use crate::theme::Palette;
+use deep_diff_forge_core::{PatchLine, display_safe};
+use deep_diff_forge_projection::expand_tabs;
+use deep_diff_forge_syntax::Language;
+use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Paragraph, Widget};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use unicode_width::UnicodeWidthStr;
+
+/// The cockpit's look-alike note, for every alike answer, the base reading's too (lane TUI-W fix
+/// round, row 4; Astra's report, A-H1, verbatim; Vesper: as written). The layout printers keep
+/// their own (`projection::RENDERS_ALIKE`): the CJK reading can find two rows alike that the
+/// renderer shows different, so the cockpit's note says what each reading found, not that the
+/// rows are shown alike.
+pub(crate) const COCKPIT_ALIKE: &str =
+    "\\ different bytes look alike under at least one width model for this view";
+/// Undecided: the drawn cells were not where the cockpit's builders put them (lane TUI-W fix round,
+/// row 6; Astra's report, A-M1, verbatim; Vesper's answer 4: as written). The string readings
+/// ran before the renderer's reading failed, so the note says the judgement is undecided, not
+/// that no comparison was made.
+pub(super) const UNDECIDED_GEOMETRY: &str =
+    "\\ look-alike judgement undecided because drawn-cell geometry was inconsistent";
+/// Undecided: a sequence no declared model gives a reliable width, after the three readings
+/// differed (lane TUI-W fix round, row 6; Astra's report, A-M1, verbatim; Vesper's answer 4: as
+/// written).
+pub(super) const UNDECIDED_WIDTH: &str = "\\ look-alike judgement undecided because terminal cell width may differ from the renderer's model";
+/// Undecided: the pair's added readings would pass its budget (Vesper, answer 3, verbatim).
+pub(super) const UNDECIDED_BUDGET: &str = "\\ cockpit did not compare this pair under every declared width model: comparison budget exceeded";
+/// The frame's one summary once its added budget is spent (Vesper, answer 3, verbatim).
+pub(super) const FRAME_SUMMARY: &str = "\\ cockpit did not run every added width-model comparison in this frame: comparison budget exceeded; the released unicode-width reading still ran";
+
+/// The declared models, in order, with the library versions and functions that define them: part
+/// of every kept answer's identity.
+pub(super) const MODEL_SET: &str = "unicode-width 0.2.3 UnicodeWidthStr::width (projection::cell_width); unicode-width 0.2.3 UnicodeWidthStr::width_cjk; ratatui-core 0.1.2 CellWidth (cells::grapheme_cells)";
+
+/// The most added work one pair may take, in units: a byte the CJK reading reads, a cell the
+/// renderer's reading draws. Four mebiunits: the largest pair of the lane's 7,715-patch corpus
+/// takes 76,633 bytes, about 230,000 units at 100 columns.
+pub(super) const PAIR_ADDED_BUDGET: usize = 4 << 20;
+
+/// The most work one frame's judgements may take before the added readings stop, in the same
+/// units, the base's bytes counted. 32 mebiunits: the corpus's largest frame (2,476 pairs,
+/// 304,571 bytes) takes about 1.1 mebiunits.
+pub(super) const FRAME_ADDED_BUDGET: usize = 32 << 20;
+
+/// The skipped-pair count the frame summary shows is saturated here.
+pub(super) const SKIPPED_SHOWN_AT_MOST: usize = 9999;
+
+/// The judgement of one pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The pair paints alike under a declared model: the look-alike note.
+    Alike,
+    /// Every declared model completed and differs: no note.
+    Differ,
+    /// No model said alike and one could not complete: the cockpit's note why.
+    Undecided(Why),
+    /// The frame's added budget was spent: the base said "differ", the added readings did not run;
+    /// no row of its own, the frame's summary instead.
+    Skipped,
+}
+
+/// Why a pair is undecided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    Geometry,
+    Width,
+    Budget,
+}
+
+impl Verdict {
+    /// The note row a verdict gives, if any.
+    pub(crate) fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Alike => Some(COCKPIT_ALIKE),
+            Self::Undecided(Why::Geometry) => Some(UNDECIDED_GEOMETRY),
+            Self::Undecided(Why::Width) => Some(UNDECIDED_WIDTH),
+            Self::Undecided(Why::Budget) => Some(UNDECIDED_BUDGET),
+            Self::Differ | Self::Skipped => None,
+        }
+    }
+}
+
+/// The geometry a pair is judged in.
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+    Inline(RowOptions),
+    Side(Col, bool),
+}
+
+impl Mode {
+    /// The text cells a row paints and whether rows wrap.
+    fn painted(self) -> (usize, bool) {
+        match self {
+            Self::Inline(options) => (inline_text_cells(options), options.wrap_lines),
+            Self::Side(col, wrap) => (side_text_cells(col), wrap),
+        }
+    }
+
+    /// Everything of the geometry a drawn cell depends on, for the memo's identity.
+    fn key(self) -> (bool, usize, usize, usize, bool) {
+        match self {
+            Self::Inline(o) => (
+                false,
+                o.width,
+                o.inline_num(),
+                inline_text_cells(o),
+                o.wrap_lines,
+            ),
+            Self::Side(col, wrap) => (true, col.cells, col.num, side_text_cells(col), wrap),
+        }
+    }
+}
+
+/// The budgets in force (a test may lower them).
+fn budgets() -> (usize, usize) {
+    #[cfg(test)]
+    if let Some(budgets) = TEST_BUDGETS.with(std::cell::Cell::get) {
+        return budgets;
+    }
+    (PAIR_ADDED_BUDGET, FRAME_ADDED_BUDGET)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Budgets a test sets for this thread.
+    pub(super) static TEST_BUDGETS: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// One frame's judgements: made once, by the frame's count walk, in document order; read again by
+/// its window walk. It carries the frame's added-work account.
+#[derive(Default)]
+pub(crate) struct FrameJudge {
+    spent: usize,
+    exhausted: bool,
+    skipped: usize,
+    decided: HashMap<(usize, usize), Verdict>,
+    /// The document and frame geometry this frame belongs to, when its complete answers are kept
+    /// for the next frame of the same ([`Kept`]).
+    document: Option<Document>,
+}
+
+/// A frame's document: its review's identity and the frame geometry every pair's mode is made
+/// from (the pane's width, the layout, wrap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Document {
+    pub(crate) id: u64,
+    pub(crate) width: usize,
+    pub(crate) side: bool,
+    pub(crate) wrap: bool,
+}
+
+impl FrameJudge {
+    /// A frame of `document`: complete answers of earlier frames of the same document, geometry
+    /// and palette are read again, and this frame's are kept.
+    pub(crate) fn of(document: Document) -> Self {
+        Self {
+            document: Some(document),
+            ..Self::default()
+        }
+    }
+
+    /// The judgement of `old` against its pair `new`.
+    pub(crate) fn judge(
+        &mut self,
+        old: &PatchLine,
+        new: &PatchLine,
+        lang: Language,
+        palette: &Palette,
+        mode: Mode,
+    ) -> Verdict {
+        self.judge_using((old, new), lang, palette, mode, Readings::RELEASED)
+    }
+
+    /// [`Self::judge`] with the readings given, so a test can give others; the product passes the
+    /// real ones ([`Readings::RELEASED`]).
+    fn judge_using(
+        &mut self,
+        (old, new): (&PatchLine, &PatchLine),
+        lang: Language,
+        palette: &Palette,
+        mode: Mode,
+        readings: Readings,
+    ) -> Verdict {
+        let key = (
+            std::ptr::from_ref(old) as usize,
+            std::ptr::from_ref(new) as usize,
+        );
+        if let Some(verdict) = self.decided.get(&key) {
+            return *verdict;
+        }
+        if let Some(verdict) = self.document.and_then(|doc| Kept::get(doc, palette, key)) {
+            self.decided.insert(key, verdict);
+            return verdict;
+        }
+        let verdict = self.judge_with((old, new), lang, palette, mode, readings);
+        self.decided.insert(key, verdict);
+        if let (Some(doc), Verdict::Alike | Verdict::Differ) = (self.document, verdict) {
+            Kept::keep(doc, palette, key, verdict);
+        }
+        verdict
+    }
+
+    /// The pairs this frame gave only the released reading, saturated at
+    /// [`SKIPPED_SHOWN_AT_MOST`], when its added budget was spent.
+    pub(crate) fn skipped_when_spent(&self) -> Option<usize> {
+        self.exhausted.then_some(self.skipped)
+    }
+
+    /// The frame's long summary text, when its added budget was spent.
+    #[cfg(test)]
+    pub(crate) fn summary(&self) -> Option<String> {
+        self.skipped_when_spent().map(long_summary)
+    }
+
+    /// The judgement itself, with its readings given (the base's, the quick proof, the renderer's).
+    fn judge_with(
+        &mut self,
+        (old, new): (&PatchLine, &PatchLine),
+        lang: Language,
+        palette: &Palette,
+        mode: Mode,
+        readings: Readings,
+    ) -> Verdict {
+        if old.text == new.text {
+            return Verdict::Differ;
+        }
+        let (painted, wrap) = mode.painted();
+        // The memo is read with the texts borrowed; they are copied only into a kept answer.
+        let probe = Probe {
+            old: &old.text,
+            new: &new.text,
+            lang: std::mem::discriminant(&lang),
+            mode: mode.key(),
+        };
+        if let Some(kept) = Memo::get(palette, &probe) {
+            return kept;
+        }
+        let identity = || Identity::of(&old.text, &new.text, lang, mode);
+        // 1. The base's reading, to its end: the floor.
+        let base = (readings.base)(&old.text, &new.text, painted, wrap);
+        self.spent = self.spent.saturating_add(old.text.len() + new.text.len());
+        if base.alike {
+            Memo::keep(palette, identity(), Verdict::Alike);
+            return Verdict::Alike;
+        }
+        // 2. The quick proof, on the base's witness.
+        if (readings.quick)(&old.text, &new.text, base, painted, wrap) {
+            Memo::keep(palette, identity(), Verdict::Differ);
+            return Verdict::Differ;
+        }
+        // 3. The added budget, admitted by a counter that stops once a limit is passed.
+        if self.exhausted {
+            self.skipped = (self.skipped + 1).min(SKIPPED_SHOWN_AT_MOST);
+            return Verdict::Skipped;
+        }
+        let (pair_budget, frame_budget) = budgets();
+        let frame_left = frame_budget.saturating_sub(self.spent);
+        let most = pair_budget.min(frame_left);
+        let cost = admitted_cost((old, new), mode, most);
+        if cost > most {
+            if cost > pair_budget {
+                return Verdict::Undecided(Why::Budget);
+            }
+            self.exhausted = true;
+            self.skipped = (self.skipped + 1).min(SKIPPED_SHOWN_AT_MOST);
+            return Verdict::Skipped;
+        }
+        self.spent += cost;
+        #[cfg(test)]
+        ADDED_RAN.with(|ran| ran.set(ran.get() + 1));
+        // 4. unicode-width's CJK reading.
+        if painted > 0 && reads_alike(&old.text, &new.text, painted, wrap, cjk_width) {
+            Memo::keep(palette, identity(), Verdict::Alike);
+            return Verdict::Alike;
+        }
+        // 5. The renderer's model, from its own buffer.
+        match (readings.drawn)((old, new), lang, palette, mode) {
+            Drawn::Alike => {
+                Memo::keep(palette, identity(), Verdict::Alike);
+                return Verdict::Alike;
+            }
+            Drawn::Broken => return Verdict::Undecided(Why::Geometry),
+            Drawn::Differ => {}
+        }
+        // 6. A sequence no model gives a reliable width.
+        if uncovered(&old.text) || uncovered(&new.text) {
+            return Verdict::Undecided(Why::Width);
+        }
+        Memo::keep(palette, identity(), Verdict::Differ);
+        Verdict::Differ
+    }
+}
+
+/// The long frame warning (Vesper's answer 3, step 4) with its count: exact below
+/// [`SKIPPED_SHOWN_AT_MOST`], "9999 or more" from it on.
+pub(crate) fn long_summary(skipped: usize) -> String {
+    let count = if skipped >= SKIPPED_SHOWN_AT_MOST {
+        format!("{SKIPPED_SHOWN_AT_MOST} or more")
+    } else {
+        skipped.to_string()
+    };
+    format!("{FRAME_SUMMARY} (pairs given only the released reading: {count})")
+}
+
+/// The compact footer's first row (Vesper's answer 4, §3, verbatim).
+pub(crate) const COMPACT_HEAD: &str = "Width budget reached";
+/// The compact footer's second row, before its count (Vesper's answer 4, §3, verbatim).
+pub(crate) const COMPACT_COUNT: &str = "Base-only pairs: ";
+/// The resize state where at least 18 columns are left (Vesper's answer 4, §3, verbatim).
+pub(crate) const RESIZE_LONG: &str = "Resize pane (22x3)";
+/// The resize state in fewer columns (Vesper's answer 4, §3, verbatim).
+pub(crate) const RESIZE_SHORT: &str = "RESIZE";
+/// The smallest inner pane, in columns and rows, that shows a document row and the compact
+/// footer (Vesper's answer 4, §3).
+pub(crate) const FOOTER_MIN: (usize, usize) = (22, 3);
+
+/// The compact footer's two rows: the count exact from 1 to 9998, `9999+` (9999 or more) from
+/// [`SKIPPED_SHOWN_AT_MOST`] on.
+pub(crate) fn compact_summary(skipped: usize) -> Vec<String> {
+    let count = if skipped >= SKIPPED_SHOWN_AT_MOST {
+        format!("{SKIPPED_SHOWN_AT_MOST}+")
+    } else {
+        skipped.to_string()
+    };
+    vec![COMPACT_HEAD.to_string(), format!("{COMPACT_COUNT}{count}")]
+}
+
+/// The readings of [`FrameJudge::judge_with`].
+#[derive(Clone, Copy)]
+struct Readings {
+    base: fn(&str, &str, usize, bool) -> super::BaseAnswer,
+    quick: fn(&str, &str, super::BaseAnswer, usize, bool) -> bool,
+    drawn: fn((&PatchLine, &PatchLine), Language, &Palette, Mode) -> Drawn,
+}
+
+impl Readings {
+    /// The product's readings.
+    const RELEASED: Self = Self {
+        base: base_reading,
+        quick: quick_proof,
+        drawn: drawn_reading,
+    };
+}
+
+/// unicode-width 0.2.3's CJK reading of a grapheme: East-Asian ambiguous characters two cells,
+/// U+FF9E and U+FF9F as the crate reads them.
+pub(super) fn cjk_width(grapheme: &str) -> usize {
+    UnicodeWidthStr::width_cjk(grapheme)
+}
+
+/// The quick proof: the base's quick "no" answered (its witness `at`: printable ASCII through the
+/// first difference, a glyph on at least one side, inside the compared cells when rows do not
+/// wrap, some cell to compare at all), and the byte after the difference is printable ASCII or the
+/// line's end on both sides, so no mark joins the differing character. That cell then holds one
+/// display-safe ASCII character on each side, one cell wide in every declared model, at the same
+/// column of the same row in each (the prefix is the same ASCII), a glyph against another glyph
+/// or a blank: the rows differ in every model, wrapped or cut, inline or side by side.
+fn quick_proof(old: &str, new: &str, base: super::BaseAnswer, painted: usize, wrap: bool) -> bool {
+    let Some(at) = base.witness else {
+        return false;
+    };
+    let ends_or_printable = |line: &str| {
+        line.as_bytes()
+            .get(at + 1)
+            .is_none_or(|c| (0x20..0x7f).contains(c))
+    };
+    painted > 0 && (wrap || at < painted) && ends_or_printable(old) && ends_or_printable(new)
+}
+
+/// Whether displayed text holds a sequence no declared model gives a reliable width: a keycap, an
+/// emoji modifier, a regional indicator.
+fn uncovered(text: &str) -> bool {
+    display_safe(text).chars().any(|c| {
+        c == '\u{20E3}'
+            || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+            || ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+    })
+}
+
+/// The added readings' work for a pair, decided before either runs and counted only until it
+/// passes `most` (lane TUI-W fix round, row 1; Vesper's report, M1): the bytes the CJK reading
+/// reads (both lines after `display_safe` and tab expansion, [`displayed_len`]), then the cells the
+/// renderer's reading draws (its rows, each the drawn row's width). Exact up to `most`; past it,
+/// `most + 1`. The count reads each line's characters once, stops at the first that passes `most`,
+/// and builds no row text: a wrapped line's rows are counted from its display-safe text (built only
+/// once its bytes are admitted) and stop where the cells pass `most`.
+fn admitted_cost((old, new): (&PatchLine, &PatchLine), mode: Mode, most: usize) -> usize {
+    let over = most.saturating_add(1);
+    let mut spent = 0_usize;
+    for c in old.text.chars().chain(new.text.chars()) {
+        #[cfg(test)]
+        ADMIT_CHARS.with(|read| read.set(read.get() + 1));
+        spent += displayed_len(c);
+        if spent > most {
+            return over;
+        }
+    }
+    // The rows of a line, at most `rows_left`, or past it.
+    let rows_of = |line: &PatchLine, width: usize, wraps: bool, rows_left: usize| {
+        if wraps {
+            drawn_rows_at_most(&display_safe(&line.text), width, rows_left)
+        } else {
+            1
+        }
+    };
+    match mode {
+        Mode::Inline(o) => {
+            let wraps = o.wrap_lines && inline_text_cells(o) > 0;
+            let (w, row_cells) = (inline_text_width(o), o.width.max(1));
+            for line in [old, new] {
+                let rows = rows_of(line, w, wraps, (most - spent) / row_cells);
+                spent = spent.saturating_add(rows.saturating_mul(row_cells));
+                if spent > most {
+                    return over;
+                }
+            }
+        }
+        Mode::Side(col, wrap) => {
+            let wraps = wrap && side_text_cells(col) > 0;
+            let (w, row_cells) = (side_text_width(col), 2 * col.cells + 3);
+            let rows_left = (most - spent) / row_cells;
+            let rows = rows_of(old, w, wraps, rows_left);
+            let rows = if rows > rows_left {
+                rows
+            } else {
+                rows.max(rows_of(new, w, wraps, rows_left))
+            };
+            spent = spent.saturating_add(rows.saturating_mul(row_cells));
+            if spent > most {
+                return over;
+            }
+        }
+    }
+    spent
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The source characters the admission read on this thread.
+    pub(super) static ADMIT_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The pairs whose added readings were admitted to run on this thread.
+    pub(super) static ADDED_RAN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The cells the renderer's reading drew on this thread.
+    pub(super) static DRAWN_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// ===== the renderer's reading =====
+
+/// The answer of the renderer's reading.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Drawn {
+    Alike,
+    Differ,
+    /// A drawn row's marker or divider was not where the builder put it.
+    Broken,
+}
+
+/// The most cells one scratch batch draws.
+const BATCH_CELLS: usize = 1 << 16;
+
+fn batch_rows(width: usize) -> usize {
+    (BATCH_CELLS / width.max(1)).clamp(1, usize::from(u16::MAX))
+}
+
+/// `rows`, drawn as the pane draws its rows (one paragraph, unwrapped, left aligned), `width`
+/// cells wide.
+fn draw(rows: Vec<Line<'static>>, width: usize) -> Buffer {
+    let area = Rect::new(
+        0,
+        0,
+        u16::try_from(width).unwrap_or(u16::MAX),
+        u16::try_from(rows.len()).unwrap_or(u16::MAX),
+    );
+    #[cfg(test)]
+    DRAWN_CELLS.with(|cells| cells.set(cells.get() + area.area() as usize));
+    let mut buf = Buffer::empty(area);
+    Paragraph::new(rows).render(area, &mut buf);
+    buf
+}
+
+/// What a column of a drawn row paints, as compared: a blank (its style, the foreground left out
+/// unless a modifier paints it), a glyph, or the cell a wide glyph covers. The removed and the
+/// added background are one ("polarity").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unit {
+    Blank {
+        polarity: bool,
+        style: Style,
+    },
+    Glyph {
+        symbol: String,
+        polarity: bool,
+        style: Style,
+    },
+    Covered,
+}
+
+/// Whether a drawn symbol paints only blank: nothing, spaces or space separators.
+fn blank_symbol(symbol: &str) -> bool {
+    symbol.chars().all(|c| {
+        matches!(
+            c,
+            ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        )
+    })
+}
+
+/// The modifiers that paint a blank cell's foreground (Vesper, answer 3, §2).
+const PAINTS_A_BLANK: Modifier = Modifier::REVERSED
+    .union(Modifier::UNDERLINED)
+    .union(Modifier::CROSSED_OUT);
+
+/// The units of row `y` of `buf` in columns `cols`, each column read once: a wide symbol's covered
+/// columns are its own (a wide blank's are blanks of its style, a wide glyph's [`Unit::Covered`]).
+pub(super) fn units(buf: &Buffer, y: u16, cols: Range<usize>, palette: &Palette) -> Vec<Unit> {
+    let mut out = Vec::with_capacity(cols.len());
+    let mut cover: Option<(usize, Unit)> = None;
+    for x in cols {
+        if let Some((left, unit)) = cover.take() {
+            out.push(unit.clone());
+            if left > 1 {
+                cover = Some((left - 1, unit));
+            }
+            continue;
+        }
+        let Ok(at) = u16::try_from(x) else {
+            break;
+        };
+        let cell = &buf[(at, y)];
+        let mut style = cell.style();
+        let polarity = style.bg == Some(palette.added_bg) || style.bg == Some(palette.removed_bg);
+        if polarity {
+            style.bg = None;
+        }
+        let unit = if blank_symbol(cell.symbol()) {
+            if !style.add_modifier.intersects(PAINTS_A_BLANK) {
+                style.fg = None;
+            }
+            Unit::Blank { polarity, style }
+        } else {
+            Unit::Glyph {
+                symbol: cell.symbol().to_string(),
+                polarity,
+                style,
+            }
+        };
+        let width = usize::from(cell.cell_width()).max(1);
+        if width > 1 {
+            let covered = if matches!(unit, Unit::Blank { .. }) {
+                unit.clone()
+            } else {
+                Unit::Covered
+            };
+            cover = Some((width - 1, covered));
+        }
+        out.push(unit);
+    }
+    out
+}
+
+/// The renderer's reading of a pair: the rows the pane builds, drawn, each side's text cells
+/// compared column by column.
+pub(super) fn drawn_reading(
+    (old, new): (&PatchLine, &PatchLine),
+    lang: Language,
+    palette: &Palette,
+    mode: Mode,
+) -> Drawn {
+    match mode {
+        Mode::Inline(options) => drawn_inline((old, new), lang, palette, options),
+        Mode::Side(col, wrap) => drawn_side((old, new), lang, palette, (col, wrap)),
+    }
+}
+
+/// One inline line's rows as the pane builds them, made one at a time.
+fn inline_line_rows<'t>(
+    line: &'t PatchLine,
+    expanded: &'t str,
+    lang: Language,
+    palette: &'t Palette,
+    options: RowOptions,
+) -> Box<dyn Iterator<Item = Line<'static>> + 't> {
+    if !options.wrap_lines || inline_text_cells(options) == 0 {
+        return Box::new(std::iter::once_with(move || {
+            inline_row(line, lang, palette, options)
+        }));
+    }
+    let escaped = needs_escaping(&line.text);
+    Box::new(
+        DrawnChunks::new(expanded, inline_text_width(options))
+            .enumerate()
+            .map(move |(index, chunk)| {
+                inline_row_chunk(
+                    line,
+                    lang,
+                    palette,
+                    options,
+                    &chunk,
+                    (index > 0, escaped, false),
+                )
+            }),
+    )
+}
+
+/// A line's row text where the rows wrap; none where they do not (an unwrapped row reads only the
+/// start it shows).
+fn wrapped_text(line: &PatchLine, wraps: bool) -> std::borrow::Cow<'_, str> {
+    if wraps {
+        row_text(&line.text)
+    } else {
+        std::borrow::Cow::Borrowed("")
+    }
+}
+
+fn drawn_inline(
+    (old, new): (&PatchLine, &PatchLine),
+    lang: Language,
+    palette: &Palette,
+    options: RowOptions,
+) -> Drawn {
+    let width = options.width;
+    let marker = 1 + 2 * (options.inline_num() + 1);
+    let text = (marker + 2).min(width)..width;
+    // The whole row texts only where the rows wrap; an unwrapped row reads the start it shows.
+    let wraps = options.wrap_lines && inline_text_cells(options) > 0;
+    let (old_safe, new_safe) = (wrapped_text(old, wraps), wrapped_text(new, wraps));
+    let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
+    let old_rows = inline_line_rows(old, &old_text, lang, palette, options);
+    let new_rows = inline_line_rows(new, &new_text, lang, palette, options);
+    compare_inline((old_rows, new_rows), palette, width, (marker, text))
+}
+
+/// Draws inline rows a batch at a time, the removed line's against the added line's, and
+/// compares each row's text cells; each row's bar and marker must stand where the builder put
+/// them.
+fn compare_inline<'t>(
+    (mut old_rows, mut new_rows): (
+        Box<dyn Iterator<Item = Line<'static>> + 't>,
+        Box<dyn Iterator<Item = Line<'static>> + 't>,
+    ),
+    palette: &Palette,
+    width: usize,
+    (marker, text): (usize, Range<usize>),
+) -> Drawn {
+    let batch = batch_rows(width);
+    loop {
+        let a: Vec<Line<'static>> = old_rows.by_ref().take(batch).collect();
+        let b: Vec<Line<'static>> = new_rows.by_ref().take(batch).collect();
+        if a.is_empty() && b.is_empty() {
+            return Drawn::Alike;
+        }
+        if a.len() != b.len() {
+            return Drawn::Differ;
+        }
+        let rows = a.len();
+        let (a, b) = (draw(a, width), draw(b, width));
+        for y in 0..u16::try_from(rows).unwrap_or(u16::MAX) {
+            let placed = |buf: &Buffer, own: &str| {
+                let at = |x: usize| u16::try_from(x).ok().map(|x| buf[(x, y)].symbol());
+                at(0) == Some("▌") && matches!(at(marker), Some(s) if s == own || s == "↳")
+            };
+            if !placed(&a, "-") || !placed(&b, "+") {
+                return Drawn::Broken;
+            }
+            if units(&a, y, text.clone(), palette) != units(&b, y, text.clone(), palette) {
+                return Drawn::Differ;
+            }
+        }
+    }
+}
+
+fn drawn_side(
+    (old, new): (&PatchLine, &PatchLine),
+    lang: Language,
+    palette: &Palette,
+    (col, wrap): (Col, bool),
+) -> Drawn {
+    let width = 2 * col.cells + 3;
+    let left = (col.num + 4).min(col.cells)..col.cells;
+    let right = (col.cells + 3 + col.num + 4).min(width)..width;
+    if wrap && side_text_cells(col) > 0 {
+        return drawn_side_wrapped((old, new), lang, palette, col);
+    }
+    let row = std::iter::once_with(move || side_row((Some(old), Some(new)), lang, palette, col));
+    compare_side(
+        Box::new(row),
+        palette,
+        (width, col.cells + 1),
+        (left, right),
+    )
+}
+
+fn drawn_side_wrapped(
+    (old, new): (&PatchLine, &PatchLine),
+    lang: Language,
+    palette: &Palette,
+    col: Col,
+) -> Drawn {
+    let width = 2 * col.cells + 3;
+    let left = (col.num + 4).min(col.cells)..col.cells;
+    let right = (col.cells + 3 + col.num + 4).min(width)..width;
+    let text_width = side_text_width(col);
+    let (old_safe, new_safe) = (row_text(&old.text), row_text(&new.text));
+    let count = chunk_count(&old_safe, text_width).max(chunk_count(&new_safe, text_width));
+    let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
+    let mut old_pieces = DrawnChunks::new(&old_text, text_width);
+    let mut new_pieces = DrawnChunks::new(&new_text, text_width);
+    let escapes = (needs_escaping(&old.text), needs_escaping(&new.text));
+    let rows = (0..count).map(move |k| {
+        let (l, r) = (old_pieces.next(), new_pieces.next());
+        side_wrapped_row(
+            (Some(old), Some(new)),
+            (k, l.as_deref(), r.as_deref()),
+            escapes,
+            lang,
+            palette,
+            col,
+        )
+    });
+    compare_side(
+        Box::new(rows),
+        palette,
+        (width, col.cells + 1),
+        (left, right),
+    )
+}
+
+/// Draws side-by-side rows a batch at a time and compares each row's left text cells with its
+/// right ones; the divider must stand where the builder put it.
+fn compare_side<'t>(
+    mut rows: Box<dyn Iterator<Item = Line<'static>> + 't>,
+    palette: &Palette,
+    (width, divider): (usize, usize),
+    (left, right): (Range<usize>, Range<usize>),
+) -> Drawn {
+    let batch = batch_rows(width);
+    loop {
+        let some: Vec<Line<'static>> = rows.by_ref().take(batch).collect();
+        if some.is_empty() {
+            return Drawn::Alike;
+        }
+        let count = some.len();
+        let buf = draw(some, width);
+        for y in 0..u16::try_from(count).unwrap_or(u16::MAX) {
+            let at = |x: usize| u16::try_from(x).ok().map(|x| buf[(x, y)].symbol());
+            if at(divider) != Some("│")
+                || at(divider - 1) != Some(" ")
+                || at(divider + 1) != Some(" ")
+            {
+                return Drawn::Broken;
+            }
+            if units(&buf, y, left.clone(), palette) != units(&buf, y, right.clone(), palette) {
+                return Drawn::Differ;
+            }
+        }
+    }
+}
+
+// ===== the memo =====
+
+/// What a kept answer depends on.
+#[derive(Clone)]
+struct Identity {
+    old: Box<str>,
+    new: Box<str>,
+    lang: std::mem::Discriminant<Language>,
+    mode: ModeKey,
+    models: &'static str,
+}
+
+/// A pair's geometry as [`Mode::key`] gives it.
+type ModeKey = (bool, usize, usize, usize, bool);
+
+impl Identity {
+    fn of(old: &str, new: &str, lang: Language, mode: Mode) -> Self {
+        Self {
+            old: old.into(),
+            new: new.into(),
+            lang: std::mem::discriminant(&lang),
+            mode: mode.key(),
+            models: MODEL_SET,
+        }
+    }
+
+    /// What keeping it costs: both texts and a fixed allowance for the key, hash and entry.
+    fn cost(&self) -> usize {
+        self.old.len() + self.new.len() + 128
+    }
+}
+
+/// An identity with its texts borrowed, to look a kept answer up without copying them (lane
+/// TUI-W fix round, row 3; the Claude reviewer's M2: every lookup copied both texts).
+struct Probe<'t> {
+    old: &'t str,
+    new: &'t str,
+    lang: std::mem::Discriminant<Language>,
+    mode: ModeKey,
+}
+
+/// The parts an identity is hashed and compared by, owned or borrowed alike.
+trait Key {
+    fn parts(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        std::mem::Discriminant<Language>,
+        ModeKey,
+        &'static str,
+    );
+}
+
+impl Key for Identity {
+    fn parts(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        std::mem::Discriminant<Language>,
+        ModeKey,
+        &'static str,
+    ) {
+        (&self.old, &self.new, self.lang, self.mode, self.models)
+    }
+}
+
+impl Key for Probe<'_> {
+    fn parts(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        std::mem::Discriminant<Language>,
+        ModeKey,
+        &'static str,
+    ) {
+        (self.old, self.new, self.lang, self.mode, MODEL_SET)
+    }
+}
+
+impl std::hash::Hash for dyn Key + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn Key + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn Key + '_ {}
+
+impl std::hash::Hash for Identity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn Key).hash(state);
+    }
+}
+
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for Identity {}
+
+impl<'t> std::borrow::Borrow<dyn Key + 't> for Identity {
+    fn borrow(&self) -> &(dyn Key + 't) {
+        self
+    }
+}
+
+/// The complete answers made on this thread, for one palette, at most [`MEMO_BYTES`] of entries
+/// and [`MEMO_ENTRIES`] of them (emptied when either would pass).
+#[derive(Default)]
+struct Memo {
+    palette: Option<Palette>,
+    kept: HashMap<Identity, Verdict>,
+    bytes: usize,
+}
+
+const MEMO_BYTES: usize = 8 << 20;
+const MEMO_ENTRIES: usize = 1 << 17;
+
+thread_local! {
+    static MEMO: RefCell<Memo> = RefCell::new(Memo::default());
+}
+
+impl Memo {
+    fn get(palette: &Palette, probe: &Probe<'_>) -> Option<Verdict> {
+        MEMO.with_borrow(|memo| {
+            (memo.palette == Some(*palette))
+                .then(|| memo.kept.get(probe as &dyn Key).copied())
+                .flatten()
+        })
+    }
+
+    /// Keeps a complete answer (never a budget's or a geometry's).
+    fn keep(palette: &Palette, identity: Identity, verdict: Verdict) {
+        debug_assert!(matches!(verdict, Verdict::Alike | Verdict::Differ));
+        let cost = identity.cost();
+        if cost > MEMO_BYTES {
+            return;
+        }
+        MEMO.with_borrow_mut(|memo| {
+            if memo.palette != Some(*palette)
+                || memo.bytes + cost > MEMO_BYTES
+                || memo.kept.len() >= MEMO_ENTRIES
+            {
+                *memo = Memo {
+                    palette: Some(*palette),
+                    ..Memo::default()
+                };
+            }
+            memo.bytes += cost;
+            memo.kept.insert(identity, verdict);
+        });
+    }
+
+    /// Empties this thread's memo (tests).
+    #[cfg(test)]
+    pub(super) fn clear() {
+        MEMO.with_borrow_mut(|memo| *memo = Memo::default());
+    }
+
+    /// The answers this thread keeps (tests).
+    #[cfg(test)]
+    fn len() -> usize {
+        MEMO.with_borrow(|memo| memo.kept.len())
+    }
+}
+
+// ===== the document's kept answers =====
+
+/// The complete answers of one document's frames, by the places of each pair's two lines (lane
+/// TUI-W fix round, row 3; the Claude reviewer's M2, his first repair): a frame walks the whole
+/// document, so on a document with more pairs than the memo holds every frame emptied it and redid
+/// every reading (300,001 pairs: 223 CPU ticks a key press against the base's 30). Kept for one
+/// document, frame geometry and palette at a time (a frame of another empties it), only complete
+/// answers (alike, differ: never a budget's, a skipped pair's, a geometry's or a width's), at most
+/// [`KEPT_PAIRS`] of them (a pair past that is not kept). The lines' places identify the pairs
+/// because the app's content is never changed while it lives and a clone is another document
+/// ([`crate::state::DocumentId`]).
+#[derive(Default)]
+struct Kept {
+    of: Option<(Document, Palette)>,
+    verdicts: HashMap<(usize, usize), Verdict>,
+}
+
+/// The most pairs a document keeps: 524,288 (two bytes of answer and sixteen of key each).
+const KEPT_PAIRS: usize = 1 << 19;
+
+thread_local! {
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+impl Kept {
+    fn get(document: Document, palette: &Palette, pair: (usize, usize)) -> Option<Verdict> {
+        KEPT.with_borrow(|kept| {
+            (kept.of == Some((document, *palette)))
+                .then(|| kept.verdicts.get(&pair).copied())
+                .flatten()
+        })
+    }
+
+    fn keep(document: Document, palette: &Palette, pair: (usize, usize), verdict: Verdict) {
+        debug_assert!(matches!(verdict, Verdict::Alike | Verdict::Differ));
+        KEPT.with_borrow_mut(|kept| {
+            if kept.of != Some((document, *palette)) {
+                *kept = Kept {
+                    of: Some((document, *palette)),
+                    verdicts: HashMap::new(),
+                };
+            }
+            if kept.verdicts.len() < KEPT_PAIRS {
+                kept.verdicts.insert(pair, verdict);
+            }
+        });
+    }
+
+    /// The answers kept for the document (tests).
+    #[cfg(test)]
+    fn len() -> usize {
+        KEPT.with_borrow(|kept| kept.verdicts.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cells::grapheme_cells;
+    use crate::state::{AppEvent, LayoutMode, ReviewApp};
+    use crate::theme::ThemeKind;
+    use deep_diff_forge_core::PatchLineKind;
+    use deep_diff_forge_patch::parse;
+    use deep_diff_forge_projection::cell_width;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use std::fmt::Write as _;
+
+    fn line(kind: PatchLineKind, text: &str) -> PatchLine {
+        PatchLine {
+            no_newline: false,
+            lossy: false,
+            kind,
+            old_line: (kind == PatchLineKind::Removed).then_some(1),
+            new_line: (kind == PatchLineKind::Added).then_some(1),
+            text: text.to_string(),
+        }
+    }
+
+    fn palette() -> Palette {
+        ThemeKind::Dark.palette()
+    }
+
+    fn inline(width: usize, wrap: bool) -> Mode {
+        Mode::Inline(RowOptions {
+            fold: true,
+            side: false,
+            width,
+            wrap_lines: wrap,
+            gutter: 4,
+        })
+    }
+
+    fn side(width: usize, wrap: bool) -> Mode {
+        let options = RowOptions {
+            fold: true,
+            side: true,
+            width,
+            wrap_lines: wrap,
+            gutter: 4,
+        };
+        Mode::Side(options.col(), wrap)
+    }
+
+    fn judge(old: &str, new: &str, mode: Mode) -> Verdict {
+        let (old, new) = (
+            line(PatchLineKind::Removed, old),
+            line(PatchLineKind::Added, new),
+        );
+        FrameJudge::default().judge(&old, &new, Language::Unsupported, &palette(), mode)
+    }
+
+    fn modes() -> [Mode; 4] {
+        [
+            inline(100, false),
+            inline(100, true),
+            side(100, false),
+            side(100, true),
+        ]
+    }
+
+    /// Vesper, answer 1, §1: the base's reading runs before every shortcut; its "alike" stands
+    /// and the quick proof is not asked first. An injected base that says alike for a pair the
+    /// quick proof would answer "differ" gives the note, and the quick proof is never called.
+    #[test]
+    fn the_base_reading_is_asked_first_and_its_alike_stands() {
+        fn base_alike(_: &str, _: &str, _: usize, _: bool) -> super::super::BaseAnswer {
+            super::super::BaseAnswer {
+                alike: true,
+                witness: Some(1),
+            }
+        }
+        fn quick_never(_: &str, _: &str, _: super::super::BaseAnswer, _: usize, _: bool) -> bool {
+            panic!("the quick proof was asked before the base's reading");
+        }
+        let (old, new) = (
+            line(PatchLineKind::Removed, "ab"),
+            line(PatchLineKind::Added, "ac"),
+        );
+        assert!(quick_proof(
+            "ab",
+            "ac",
+            base_reading("ab", "ac", 51, false),
+            51,
+            false
+        ));
+        for mode in modes() {
+            let verdict = FrameJudge::default().judge_with(
+                (&old, &new),
+                Language::Unsupported,
+                &palette(),
+                mode,
+                Readings {
+                    base: base_alike,
+                    quick: quick_never,
+                    ..Readings::RELEASED
+                },
+            );
+            assert_eq!(
+                verdict,
+                Verdict::Alike,
+                "the base's alike was not the answer"
+            );
+        }
+    }
+
+    /// Lane TUI-W fix round, row 4, Vesper's two controls on the new wording: (1) every pair the
+    /// base reading finds alike still gets the cockpit's note (every pair of texts over an
+    /// alphabet of blanks, tabs, marks, wide, U+FF9E and look-alike characters, three widths, both
+    /// layouts, wrap off and on); (2) a pair only an added model finds alike can show different
+    /// cells (Astra's dots: the CJK reading alike, the renderer's reading "differ", the base
+    /// "differ") and its note stays true: it says a width model finds the bytes alike.
+    #[test]
+    fn every_base_look_alike_still_warns_and_an_added_one_says_what_it_found() {
+        let units = [
+            "a", " ", "\t", "\u{b7}", "\u{301}", "界", "\u{FF9E}", "\u{a0}", "x",
+        ];
+        let mut texts = vec![String::new()];
+        for a in units {
+            for b in units {
+                texts.push(format!("{a}{b}"));
+                texts.push(format!("q{a}{b}"));
+            }
+        }
+        let mut alike = 0;
+        for width in [44_usize, 47, 60] {
+            for mode in [
+                inline(width, false),
+                inline(width, true),
+                side(width, false),
+                side(width, true),
+            ] {
+                let (painted, wrap) = mode.painted();
+                for old in &texts {
+                    for new in &texts {
+                        if old == new || !base_reading(old, new, painted, wrap).alike {
+                            continue;
+                        }
+                        alike += 1;
+                        Memo::clear();
+                        assert_eq!(
+                            judge(old, new, mode).note(),
+                            Some(COCKPIT_ALIKE),
+                            "{old:?} {new:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(alike > 100, "only {alike} base look-alikes");
+        let dots = "\u{b7}".repeat(36);
+        let (old, new) = (format!("{dots}X"), format!("{dots}Y"));
+        let mode = inline(100 - 25, false);
+        let (painted, wrap) = mode.painted();
+        assert!(!base_reading(&old, &new, painted, wrap).alike);
+        assert!(reads_alike(&old, &new, painted, wrap, cjk_width));
+        let (o, n) = (
+            line(PatchLineKind::Removed, &old),
+            line(PatchLineKind::Added, &new),
+        );
+        assert_eq!(
+            drawn_reading((&o, &n), Language::Unsupported, &palette(), mode),
+            Drawn::Differ
+        );
+        Memo::clear();
+        assert_eq!(judge(&old, &new, mode).note(), Some(COCKPIT_ALIKE));
+    }
+
+    /// Vesper, answers 2 and 3: the quick proof answers only where the base, the CJK reading and
+    /// the renderer's reading all say "differ" (every pair over a small alphabet, three widths,
+    /// both layouts, wrap off and on).
+    #[test]
+    fn the_quick_proof_answers_only_where_every_model_differs() {
+        // U+1F3FB (an emoji modifier, which widens the character before it in the renderer) and
+        // U+FE0F (a selector, escaped by `display_safe`) since the fix round's row 11 (the Claude
+        // reviewer's L6: a byte-after check that refused only U+FF9E and U+FF9F passed the member).
+        let units = [
+            "a",
+            "b",
+            " ",
+            "\t",
+            "\u{b7}",
+            "e\u{301}",
+            "\u{301}",
+            "界",
+            "\u{FF9E}",
+            ";",
+            "\u{1F3FB}",
+            "\u{FE0F}",
+        ];
+        let mut texts = vec![String::new()];
+        for a in units {
+            texts.push(a.to_string());
+            for b in units {
+                texts.push(format!("{a}{b}"));
+                texts.push(format!("x{a}{b}"));
+            }
+        }
+        let mut proved = 0;
+        for width in [44_usize, 47, 60] {
+            for mode in [
+                inline(width, false),
+                inline(width, true),
+                side(width, false),
+                side(width, true),
+            ] {
+                let (painted, wrap) = mode.painted();
+                // The same pairs again with the difference at the last compared cells, where a
+                // character a mark widens is not drawn at all (plant P13: without the byte after
+                // the difference, "x…aﾞ" and "x…bﾞ" were proved different there).
+                let mut groups = vec![texts.clone()];
+                for pad in [painted.saturating_sub(1), painted.saturating_sub(2)] {
+                    let x = "x".repeat(pad);
+                    groups.push(
+                        units
+                            .iter()
+                            .flat_map(|a| units.iter().map(move |b| (a, b)))
+                            .map(|(a, b)| format!("{x}{a}{b}"))
+                            .collect(),
+                    );
+                }
+                for (old, new) in groups.iter().flat_map(|group| {
+                    group
+                        .iter()
+                        .flat_map(move |old| group.iter().map(move |new| (old, new)))
+                }) {
+                    {
+                        if old == new {
+                            continue;
+                        }
+                        let base = base_reading(old, new, painted, wrap);
+                        if !quick_proof(old, new, base, painted, wrap) {
+                            continue;
+                        }
+                        proved += 1;
+                        let what =
+                            format!("{old:?} / {new:?} at {width}, {painted} cells, wrap {wrap}");
+                        assert!(
+                            !base.alike,
+                            "the quick proof answered where the base said alike: {what}"
+                        );
+                        assert!(
+                            !reads_alike(old, new, painted, wrap, cjk_width),
+                            "the CJK reading says alike: {what}"
+                        );
+                        let (o, n) = (
+                            line(PatchLineKind::Removed, old),
+                            line(PatchLineKind::Added, new),
+                        );
+                        assert_eq!(
+                            drawn_reading((&o, &n), Language::Unsupported, &palette(), mode),
+                            Drawn::Differ,
+                            "the renderer's reading does not differ: {what}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(proved > 1000, "{proved}");
+    }
+
+    /// Vesper, answer 2: the truth table of the two independent axes, East-Asian ambiguous width
+    /// (one or two cells) and U+FF9E/U+FF9F (as unicode-width reads them or as the renderer does):
+    /// the base is (1, crate), the CJK reading (2, crate), the renderer (1, renderer). The API
+    /// and the widths are named here; a change of either fails.
+    #[test]
+    fn the_three_models_read_the_two_axes_as_declared() {
+        // (grapheme, base = unicode-width width, CJK = width_cjk, renderer = CellWidth)
+        let table = [
+            ("\u{b7}", 1, 2, 1),
+            ("\u{2014}", 1, 2, 1),
+            ("\u{2026}", 1, 2, 1),
+            ("\u{FF9E}", 1, 1, 2),
+            ("\u{FF9F}", 1, 1, 2),
+            ("\u{FF76}\u{FF9E}", 2, 2, 3),
+            ("a", 1, 1, 1),
+            ("界", 2, 2, 2),
+        ];
+        for (grapheme, base, cjk, renderer) in table {
+            assert_eq!(
+                (
+                    cell_width(grapheme),
+                    cjk_width(grapheme),
+                    grapheme_cells(grapheme)
+                ),
+                (base, cjk, renderer),
+                "{grapheme:?}: the declared models moved ({MODEL_SET}); run the corpus measurement again"
+            );
+        }
+    }
+
+    /// Lane TUI-W fix round, row 6 (Astra's report, A-M1): the two undecided notes say the
+    /// judgement is undecided, not that no comparison ran: a keycap pair (1, U+FE0F, U+20E3 against
+    /// 2 with the same marks) shows the width note in both layouts; the geometry and budget notes
+    /// are the texts as ruled.
+    #[test]
+    fn the_undecided_notes_say_the_judgement_is_undecided() {
+        assert_eq!(
+            Verdict::Undecided(Why::Width).note(),
+            Some(
+                "\\ look-alike judgement undecided because terminal cell width may differ from the renderer's model"
+            )
+        );
+        assert_eq!(
+            Verdict::Undecided(Why::Geometry).note(),
+            Some("\\ look-alike judgement undecided because drawn-cell geometry was inconsistent")
+        );
+        assert_eq!(
+            Verdict::Undecided(Why::Budget).note(),
+            Some(
+                "\\ cockpit did not compare this pair under every declared width model: comparison budget exceeded"
+            )
+        );
+        let patch =
+            "--- a/k.txt\n+++ b/k.txt\n@@ -1 +1 @@\n-1\u{fe0f}\u{20e3}\n+2\u{fe0f}\u{20e3}\n";
+        let mut app = ReviewApp::from_review(&parse(patch).unwrap());
+        for side in [false, true] {
+            if (app.layout() == LayoutMode::SideBySide) != side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let frame = crate::ui::render_to_lines(&app, 260, 30).join(" ");
+            let frame = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                frame.contains("look-alike judgement undecided because terminal cell width"),
+                "side {side}: {frame}"
+            );
+            assert!(!frame.contains("did not compare this pair"), "side {side}");
+        }
+    }
+
+    /// Vesper, answer 2: `display_safe` comes before every reading: a joiner, a selector and a
+    /// bidi control reach no reading raw (the drawn rows hold their escapes) and every reading
+    /// reads the raw character and its spelled escape alike.
+    #[test]
+    fn display_safe_comes_before_every_reading() {
+        for raw in ["\u{200d}", "\u{fe0f}", "\u{202e}"] {
+            let spelled = deep_diff_forge_core::display_safe(raw).into_owned();
+            assert_ne!(spelled, raw);
+            let (old, new) = (format!("a{raw}b"), format!("a{spelled}b"));
+            for mode in modes() {
+                let (painted, wrap) = mode.painted();
+                assert!(base_reading(&old, &new, painted, wrap).alike);
+                assert!(reads_alike(&old, &new, painted, wrap, cjk_width));
+                let (o, n) = (
+                    line(PatchLineKind::Removed, &old),
+                    line(PatchLineKind::Added, &new),
+                );
+                assert_eq!(
+                    drawn_reading((&o, &n), Language::Unsupported, &palette(), mode),
+                    Drawn::Alike
+                );
+            }
+        }
+    }
+
+    /// Vesper, answer 3, §1: under a spent added budget the base's look-alike note stands, the
+    /// same note: one31.patch's shape (a pair of 31 MiB lines differing in the last byte, wrap
+    /// off: the base reads the first row only and says alike).
+    #[test]
+    fn a_spent_budget_keeps_the_base_note_on_one31() {
+        let long = "x".repeat(31 << 20);
+        let (old, new) = (format!("{long}A"), format!("{long}B"));
+        for budgets in [None, Some((0, 0))] {
+            TEST_BUDGETS.with(|b| b.set(budgets));
+            Memo::clear();
+            for mode in [inline(40, false), side(80, false)] {
+                let verdict = judge(&old, &new, mode);
+                assert_eq!(verdict.note(), Some(COCKPIT_ALIKE), "budgets {budgets:?}");
+            }
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Vesper, answer 3: a pair over its added budget whose base says "differ" is undecided with
+    /// her text, and that answer is not kept.
+    #[test]
+    fn a_pair_over_its_budget_is_undecided_and_not_kept() {
+        TEST_BUDGETS.with(|b| b.set(Some((10, usize::MAX))));
+        Memo::clear();
+        let verdict = judge("\u{e9}abc", "\u{e9}abd", inline(100, false));
+        assert_eq!(verdict, Verdict::Undecided(Why::Budget));
+        assert_eq!(verdict.note(), Some(UNDECIDED_BUDGET));
+        assert_eq!(Memo::len(), 0, "a budget's answer was kept");
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Lines whose source bytes fit a pair budget of 4,000 and whose display-safe, tab-expanded
+    /// form does not (Vesper's report, M1): control characters (`\x01`, four bytes each), a bidi
+    /// override (`\u{202e}`, eight for three) and tabs (four spaces for one). Each pair differs in
+    /// its first character, so the base says "differ" with a witness the quick proof cannot use.
+    fn heavy_pairs() -> Vec<(String, String)> {
+        [
+            "\u{1}".repeat(600),
+            "\u{202e}".repeat(300),
+            "\t".repeat(600),
+        ]
+        .into_iter()
+        .map(|heavy| (format!("a{heavy}"), format!("b{heavy}")))
+        .collect()
+    }
+
+    fn reset_counters() {
+        ADMIT_CHARS.with(|c| c.set(0));
+        ADDED_RAN.with(|c| c.set(0));
+        DRAWN_CELLS.with(|c| c.set(0));
+        crate::cells::ROW_TEXT_CALLS.with(|c| c.set(0));
+    }
+
+    /// Vesper's report, M1, her members: wrap on and off, pairs of control, bidi and tab-heavy lines
+    /// whose source bytes fit the pair budget and whose displayed form passes it are undecided with
+    /// the budget's note; neither added reading runs (no CJK reading, no renderer cell drawn), no
+    /// row text is built, and the admission reads at most the budget and one of the lines'
+    /// characters. Control: lines of the same source length whose displayed form is their source
+    /// (`é`, two bytes shown as two) are admitted and read.
+    #[test]
+    fn a_pair_whose_displayed_form_passes_its_budget_is_undecided_before_any_added_reading() {
+        const BUDGET: usize = 4000;
+        TEST_BUDGETS.with(|b| b.set(Some((BUDGET, usize::MAX))));
+        let control = (
+            format!("a{}", "\u{e9}".repeat(300)),
+            format!("b{}", "\u{e9}".repeat(300)),
+        );
+        for mode in [
+            inline(100, false),
+            inline(100, true),
+            side(100, false),
+            side(100, true),
+        ] {
+            for (old, new) in heavy_pairs() {
+                assert!(
+                    old.len() + new.len() < BUDGET / 2,
+                    "the source fits the budget"
+                );
+                let shown = |t: &str| expand_tabs(&display_safe(t)).len();
+                assert!(
+                    shown(&old) + shown(&new) > BUDGET,
+                    "the shown form passes it"
+                );
+                Memo::clear();
+                reset_counters();
+                let verdict = judge(&old, &new, mode);
+                assert_eq!(verdict, Verdict::Undecided(Why::Budget), "{old:?}");
+                assert_eq!(
+                    ADDED_RAN.with(std::cell::Cell::get),
+                    0,
+                    "an added reading ran"
+                );
+                assert_eq!(
+                    DRAWN_CELLS.with(std::cell::Cell::get),
+                    0,
+                    "the renderer drew"
+                );
+                assert_eq!(
+                    crate::cells::ROW_TEXT_CALLS.with(std::cell::Cell::get),
+                    0,
+                    "the admission built a row text"
+                );
+                assert!(ADMIT_CHARS.with(std::cell::Cell::get) <= BUDGET + 1);
+            }
+            Memo::clear();
+            reset_counters();
+            let verdict = judge(&control.0, &control.1, mode);
+            assert_ne!(
+                verdict,
+                Verdict::Undecided(Why::Budget),
+                "the control was refused"
+            );
+            assert_eq!(
+                ADDED_RAN.with(std::cell::Cell::get),
+                1,
+                "the control did not run"
+            );
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Vesper's report, M1: the admission stops at the limit. A line of a million control
+    /// characters (four million shown bytes) against a pair budget of 4,000: the count reads at
+    /// most 4,001 characters, wrap on and off.
+    #[test]
+    fn the_admission_stops_once_the_limit_is_passed() {
+        TEST_BUDGETS.with(|b| b.set(Some((4000, usize::MAX))));
+        let heavy = "\u{1}".repeat(1_000_000);
+        let (old, new) = (format!("a{heavy}"), format!("b{heavy}"));
+        for mode in [
+            inline(100, false),
+            inline(100, true),
+            side(100, false),
+            side(100, true),
+        ] {
+            Memo::clear();
+            reset_counters();
+            assert_eq!(judge(&old, &new, mode), Verdict::Undecided(Why::Budget));
+            let read = ADMIT_CHARS.with(std::cell::Cell::get);
+            assert!(read <= 4001, "the admission read {read} characters");
+            assert_eq!(crate::cells::ROW_TEXT_CALLS.with(std::cell::Cell::get), 0);
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Vesper's report, M1: what is charged covers the work admitted: for every admitted pair the
+    /// charge (the frame's account less the base's bytes) is at least the bytes the CJK reading
+    /// reads (both lines after `display_safe` and tab expansion) plus the cells the renderer's
+    /// reading drew, wrap on and off, narrow and wide.
+    #[test]
+    fn the_charge_covers_the_work_it_admits() {
+        let lines = [
+            "a\u{301}\u{301}x\ty\u{202e}z",
+            "\u{1}\u{1}\t\u{600}a\u{FF9E}",
+            "界界界\u{1F1E6}\u{1F1E6}\u{1F3FB}",
+            "\u{1100}\u{1161}\u{e9}\u{b7}\u{b7}",
+        ];
+        let mut ran = 0;
+        for width in [24_usize, 41, 100] {
+            for mode in [
+                inline(width, false),
+                inline(width, true),
+                side(width, false),
+                side(width, true),
+            ] {
+                for old in lines {
+                    for new in lines {
+                        let new = format!("{new}q");
+                        let (o, n) = (
+                            line(PatchLineKind::Removed, old),
+                            line(PatchLineKind::Added, &new),
+                        );
+                        Memo::clear();
+                        reset_counters();
+                        let mut frame = FrameJudge::default();
+                        let _ = frame.judge(&o, &n, Language::Unsupported, &palette(), mode);
+                        if ADDED_RAN.with(std::cell::Cell::get) == 0 {
+                            continue;
+                        }
+                        ran += 1;
+                        let charge = frame.spent - (old.len() + new.len());
+                        let shown = |t: &str| expand_tabs(&display_safe(t)).len();
+                        let work =
+                            shown(old) + shown(&new) + DRAWN_CELLS.with(std::cell::Cell::get);
+                        assert!(
+                            charge >= work,
+                            "{old:?} {new:?}: charged {charge}, did {work}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(ran > 50, "only {ran} pairs ran the added readings");
+    }
+
+    /// Vesper's report, M1: frame exhaustion. With a frame budget that holds two pairs' added work
+    /// and not three, the third pair is skipped after the admission read at most what the frame
+    /// had left and one; the frame then shows its summary; every later pair is skipped with no
+    /// admission at all, a pair over its own budget too; a later base look-alike still gets its note.
+    #[test]
+    fn the_frame_runs_out_where_its_budget_does() {
+        let mode = inline(100, false);
+        // Every line lives to the test's end: the frame keeps its answers by the lines' addresses.
+        let mut pairs: Vec<(PatchLine, PatchLine)> = (0..4)
+            .map(|k| {
+                (
+                    line(PatchLineKind::Removed, &format!("a\u{e9}{k}")),
+                    line(PatchLineKind::Added, &format!("b\u{e9}{k}")),
+                )
+            })
+            .collect();
+        pairs.push((
+            line(
+                PatchLineKind::Removed,
+                &format!("a{}", "\u{1}".repeat(9000)),
+            ),
+            line(PatchLineKind::Added, &format!("b{}", "\u{1}".repeat(9000))),
+        ));
+        pairs.push((
+            line(PatchLineKind::Removed, "x "),
+            line(PatchLineKind::Added, "x"),
+        ));
+        let one = admitted_cost((&pairs[0].0, &pairs[0].1), mode, usize::MAX);
+        let base = pairs[0].0.text.len() + pairs[0].1.text.len();
+        let frame_budget = 3 * base + 2 * one + one / 2;
+        TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, frame_budget))));
+        Memo::clear();
+        let mut frame = FrameJudge::default();
+        let pal = palette();
+        let judge = |k: usize, frame: &mut FrameJudge| {
+            frame.judge(&pairs[k].0, &pairs[k].1, Language::Unsupported, &pal, mode)
+        };
+        for k in 0..2 {
+            let v = judge(k, &mut frame);
+            assert!(
+                matches!(v, Verdict::Differ | Verdict::Alike),
+                "pair {k}: {v:?}"
+            );
+        }
+        assert!(frame.summary().is_none());
+        let left = frame_budget - frame.spent - base;
+        assert!(left < one, "the third pair fits");
+        reset_counters();
+        assert_eq!(judge(2, &mut frame), Verdict::Skipped);
+        assert!(ADMIT_CHARS.with(std::cell::Cell::get) <= left + 1);
+        assert!(frame.summary().is_some(), "no summary");
+        reset_counters();
+        // A later pair, and a pair over its own budget, are skipped with no admission at all.
+        assert_eq!(judge(3, &mut frame), Verdict::Skipped);
+        assert_eq!(judge(4, &mut frame), Verdict::Skipped);
+        assert_eq!(
+            ADMIT_CHARS.with(std::cell::Cell::get),
+            0,
+            "an admission ran"
+        );
+        // A later base look-alike still gets its note.
+        assert_eq!(judge(5, &mut frame), Verdict::Alike);
+        assert_eq!(frame.skipped, 3);
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// A patch of `n` pairs `\u{e9}line K old` / `\u{e9}line K new` (the Claude reviewer's
+    /// `many300k` shape: every pair runs the added readings).
+    fn many_pairs(n: usize) -> String {
+        let mut patch = format!("--- a/x.txt\n+++ b/x.txt\n@@ -1,{n} +1,{n} @@\n");
+        for i in 0..n {
+            let _ = writeln!(patch, "-\u{e9}line {i} old");
+        }
+        for i in 0..n {
+            let _ = writeln!(patch, "+\u{e9}line {i} new");
+        }
+        patch
+    }
+
+    /// Lane TUI-W fix round, row 3 (the Claude reviewer's M2): a document's complete answers are
+    /// kept for its next frame, so a scrolled frame runs no added reading again, even with the memo
+    /// emptied between the frames; a clone of the app is another document, and another width
+    /// another geometry: both read again. A pair the frame budget skipped is not kept, so a later
+    /// frame reads it, and once every pair is answered the frame summary is gone.
+    #[test]
+    fn a_document_keeps_its_complete_answers_for_its_next_frame() {
+        let review = parse(&many_pairs(300)).unwrap();
+        let mut app = ReviewApp::from_review(&review);
+        app.handle(AppEvent::ToggleFold);
+        let pal = palette();
+        let frame = |app: &ReviewApp, width: usize| {
+            Memo::clear();
+            reset_counters();
+            let window = super::super::diff_window(app, &pal, width, 0, 40);
+            (
+                ADDED_RAN.with(std::cell::Cell::get),
+                window.footer.is_some(),
+            )
+        };
+        let (ran, _) = frame(&app, 100);
+        assert_eq!(ran, 300, "the first frame");
+        assert_eq!(Kept::len(), 300);
+        assert_eq!(frame(&app, 100), (0, false), "the next frame read again");
+        let other = app.clone();
+        assert_eq!(frame(&other, 100).0, 300, "a clone is another document");
+        assert_eq!(frame(&app, 101).0, 300, "another width is another geometry");
+        // A frame budget of about 100 pairs: the skipped pairs are not kept, and are read by later
+        // frames until every pair is answered.
+        let one = 2 * "\u{e9}line 100 old".len() + 2 * 102;
+        TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, 100 * (one + 40)))));
+        let fresh = app.clone();
+        let mut summaries = Vec::new();
+        for _ in 0..6 {
+            let (_, summary) = frame(&fresh, 102);
+            summaries.push(summary);
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+        assert!(summaries[0], "the first frame skipped no pair");
+        assert_eq!(summaries.last(), Some(&false), "{summaries:?}");
+        assert_eq!(Kept::len(), 300);
+    }
+
+    /// Lane TUI-W fix round, row 3: the document's kept answers are bounded: past [`KEPT_PAIRS`]
+    /// a pair is not kept; another document empties them.
+    #[test]
+    fn the_kept_answers_are_bounded() {
+        let doc = Document {
+            id: u64::MAX,
+            width: 80,
+            side: false,
+            wrap: false,
+        };
+        let pal = palette();
+        for k in 0..KEPT_PAIRS + 10 {
+            Kept::keep(doc, &pal, (k, k), Verdict::Differ);
+        }
+        assert_eq!(Kept::len(), KEPT_PAIRS);
+        assert_eq!(Kept::get(doc, &pal, (KEPT_PAIRS + 5, KEPT_PAIRS + 5)), None);
+        assert_eq!(Kept::get(doc, &pal, (7, 7)), Some(Verdict::Differ));
+        let other = Document {
+            id: u64::MAX - 1,
+            ..doc
+        };
+        Kept::keep(other, &pal, (1, 1), Verdict::Alike);
+        assert_eq!(Kept::len(), 1);
+        assert_eq!(Kept::get(doc, &pal, (7, 7)), None);
+    }
+
+    /// Vesper, answer 3: many pairs and a frame budget that runs out: ONE summary in the pane's
+    /// foot, no budget note per pair, and a later pair's base note still shown.
+    #[test]
+    fn a_spent_frame_budget_gives_one_summary_and_keeps_later_base_notes() {
+        let mut patch = String::from("--- a/x.txt\n+++ b/x.txt\n@@ -1,41 +1,41 @@\n");
+        for i in 0..40 {
+            let _ = writeln!(patch, "-\u{e9}line {i} old");
+        }
+        patch.push_str("-tail\tx\n");
+        for i in 0..40 {
+            let _ = writeln!(patch, "+\u{e9}line {i} new");
+        }
+        patch.push_str("+tail    x\n");
+        TEST_BUDGETS.with(|b| b.set(Some((usize::MAX, 400))));
+        Memo::clear();
+        for side in [false, true] {
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            app.handle(AppEvent::ToggleFold);
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            assert_eq!(app.layout() == LayoutMode::SideBySide, side);
+            let mut terminal = Terminal::new(TestBackend::new(120, 200)).unwrap();
+            terminal.draw(|out| crate::ui::render(out, &app)).unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            let summary_words = "comparison budget exceeded; the released unicode-width";
+            assert_eq!(
+                screen.matches(summary_words).count(),
+                1,
+                "side {side}: {screen}"
+            );
+            assert!(!screen.contains("did not compare this pair"), "side {side}");
+            assert!(
+                screen.contains("different bytes look alike"),
+                "side {side}: a later base note is gone"
+            );
+        }
+        TEST_BUDGETS.with(|b| b.set(None));
+    }
+
+    /// Vesper, answer 3, §2: a foreground is left out only on an ordinary blank whose modifiers
+    /// cannot paint it; reverse and underline paint it, and a glyph's is its colour.
+    #[test]
+    fn a_blank_s_foreground_counts_only_where_it_is_painted() {
+        let p = palette();
+        let compare = |a: Style, b: Style, symbol: &str| {
+            let mut x = Buffer::empty(Rect::new(0, 0, 1, 1));
+            let mut y = Buffer::empty(Rect::new(0, 0, 1, 1));
+            x[(0, 0)].set_symbol(symbol).set_style(a);
+            y[(0, 0)].set_symbol(symbol).set_style(b);
+            units(&x, 0, 0..1, &p) == units(&y, 0, 0..1, &p)
+        };
+        let (red, blue) = (
+            Style::default().fg(Color::Red),
+            Style::default().fg(Color::Blue),
+        );
+        // The comment-pad case of row 4b: a blank's foreground paints nothing.
+        assert!(compare(red.bg(p.removed_bg), blue.bg(p.added_bg), " "));
+        assert!(!compare(
+            red.add_modifier(Modifier::REVERSED),
+            blue.add_modifier(Modifier::REVERSED),
+            " "
+        ));
+        assert!(!compare(
+            red.add_modifier(Modifier::UNDERLINED),
+            blue.add_modifier(Modifier::UNDERLINED),
+            " "
+        ));
+        assert!(!compare(red, blue, "x"));
+        assert!(!compare(red, red.add_modifier(Modifier::UNDERLINED), " "));
+    }
+
+    /// Lane TUI-W fix round, row 9 (the Claude reviewer's L3): an inline drawn row whose bar or
+    /// marker is not where the builder put it is undecided ("Broken"), never "differ": rows with
+    /// no bar, and rows whose marker is the other side's.
+    #[test]
+    fn a_misplaced_inline_marker_is_never_differ() {
+        let rows = |text: &'static str| -> Box<dyn Iterator<Item = Line<'static>>> {
+            Box::new(std::iter::once(Line::from(text)))
+        };
+        let (marker, text) = (13, 15..60);
+        let no_bar = "this row holds no bar and no marker, anywhere at all";
+        assert_eq!(
+            compare_inline(
+                (rows(no_bar), rows(no_bar)),
+                &palette(),
+                60,
+                (marker, text.clone())
+            ),
+            Drawn::Broken
+        );
+        let plus = "▌            + same text";
+        assert_eq!(
+            compare_inline((rows(plus), rows(plus)), &palette(), 60, (marker, text)),
+            Drawn::Broken
+        );
+    }
+
+    /// Lane TUI-W fix round, row 9 (L3): only complete answers are kept, in the memo and in the
+    /// document's kept answers: a width-undecided pair (a keycap) and a geometry-undecided pair (a
+    /// renderer's reading given "Broken" through the readings) leave both empty; a complete one is
+    /// kept in both.
+    #[test]
+    fn geometry_and_width_answers_are_never_kept() {
+        fn broken(_: (&PatchLine, &PatchLine), _: Language, _: &Palette, _: Mode) -> Drawn {
+            Drawn::Broken
+        }
+        let doc = Document {
+            id: u64::MAX - 7,
+            width: 100,
+            side: false,
+            wrap: false,
+        };
+        let mode = inline(100, false);
+        let pal = palette();
+        let pair = |old: &str, new: &str| {
+            (
+                line(PatchLineKind::Removed, old),
+                line(PatchLineKind::Added, new),
+            )
+        };
+        let keycap = pair("1\u{20E3}", "2\u{20E3}");
+        let geometry = pair("\u{e9}x", "\u{e9}y");
+        let complete = pair("\u{e9}p", "\u{e9}q");
+        Memo::clear();
+        let mut frame = FrameJudge::of(doc);
+        Kept::keep(Document { id: 1, ..doc }, &pal, (0, 0), Verdict::Differ);
+        assert_eq!(
+            frame.judge(&keycap.0, &keycap.1, Language::Unsupported, &pal, mode),
+            Verdict::Undecided(Why::Width)
+        );
+        assert_eq!(
+            frame.judge_using(
+                (&geometry.0, &geometry.1),
+                Language::Unsupported,
+                &pal,
+                mode,
+                Readings {
+                    drawn: broken,
+                    ..Readings::RELEASED
+                }
+            ),
+            Verdict::Undecided(Why::Geometry)
+        );
+        assert_eq!(Memo::len(), 0, "an undecided answer was kept in the memo");
+        assert_eq!(
+            Kept::len(),
+            1,
+            "an undecided answer was kept for the document"
+        );
+        assert_eq!(
+            frame.judge(&complete.0, &complete.1, Language::Unsupported, &pal, mode),
+            Verdict::Differ
+        );
+        assert_eq!((Memo::len(), Kept::len()), (1, 1));
+    }
+
+    /// Lane TUI-W fix round, row 9 (L3): the memo's bounds. Its bytes: the texts and a 128-byte
+    /// allowance an answer, at most [`MEMO_BYTES`]; the answer that would pass them empties it
+    /// whole first (answers of 137 bytes: it holds 61,230 and the next empties it). Its entries:
+    /// at most [`MEMO_ENTRIES`], a bound the bytes reach first (8 MiB holds at most 65,536 answers
+    /// of 128 bytes or more), so it binds nothing. An answer larger than the whole memo is not
+    /// kept.
+    #[test]
+    fn the_memo_s_bounds() {
+        let pal = palette();
+        let mode = inline(100, false);
+        let keep = |old: &str, new: &str| {
+            Memo::keep(
+                &pal,
+                Identity::of(old, new, Language::Unsupported, mode),
+                Verdict::Differ,
+            );
+        };
+        Memo::clear();
+        let mut peak = 0;
+        for k in 0..100_000 {
+            keep(&format!("{k:08}"), "n");
+            let len = Memo::len();
+            if len < peak {
+                break;
+            }
+            peak = len;
+        }
+        let cost = 8 + 1 + 128;
+        assert_eq!(
+            peak,
+            MEMO_BYTES / cost,
+            "the memo held {peak} answers of {cost} bytes"
+        );
+        assert_eq!(Memo::len(), 1, "full by bytes, not emptied whole");
+        const { assert!(MEMO_BYTES / 128 < MEMO_ENTRIES) };
+        Memo::clear();
+        let big = "x".repeat(1 << 20);
+        for k in 0..3 {
+            keep(&format!("{k}{big}"), &big);
+        }
+        assert_eq!(Memo::len(), 3);
+        keep(&format!("3{big}"), &big);
+        assert_eq!(Memo::len(), 1, "full by bytes, not emptied");
+        let huge = "y".repeat(5 << 20);
+        keep(&huge, &huge);
+        assert_eq!(Memo::len(), 1, "an answer larger than the memo was kept");
+    }
+
+    /// Lane TUI-W fix round, row 9 (L3): the memo's key holds the language: an answer kept for one
+    /// language does not answer for another. (A planted contrary answer for Unsupported answers
+    /// for Unsupported and not for Rust.)
+    #[test]
+    fn the_memo_s_key_holds_the_language() {
+        let pal = palette();
+        let mode = inline(100, false);
+        let (old, new) = ("\u{e9}let a = 1;", "\u{e9}let b = 1;");
+        Memo::clear();
+        Memo::keep(
+            &pal,
+            Identity::of(old, new, Language::Unsupported, mode),
+            Verdict::Alike,
+        );
+        let (o, n) = (
+            line(PatchLineKind::Removed, old),
+            line(PatchLineKind::Added, new),
+        );
+        let judge = |lang| FrameJudge::default().judge(&o, &n, lang, &pal, mode);
+        assert_eq!(judge(Language::Unsupported), Verdict::Alike, "the plant");
+        assert_eq!(judge(Language::Rust), Verdict::Differ);
+    }
+
+    /// Vesper, answer 1, rows 2 and 4: a drawn row whose divider is not where the builder put it
+    /// is undecided ("Broken"), never "differ".
+    #[test]
+    fn a_misplaced_divider_is_never_differ() {
+        let rows = Box::new(std::iter::once(Line::from(
+            "this row holds no divider at all, anywhere",
+        )));
+        let drawn = compare_side(rows, &palette(), (43, 21), (8..20, 32..43));
+        assert_eq!(drawn, Drawn::Broken);
+    }
+
+    /// KI-299 and KI-300 in the renderer's reading: a mark the renderer paints in no cell, a
+    /// Hangul vowel after a letter, and the halfwidth kana with a trailing blank paint alike:
+    /// the note, in every mode.
+    #[test]
+    fn pairs_the_renderer_paints_alike_carry_the_note() {
+        Memo::clear();
+        for (old, new) in [
+            ("\u{FF76}\u{FF9E}X", "\u{FF76}\u{FF9E}X "),
+            ("\u{FF8A}\u{FF9F}X", "\u{FF8A}\u{FF9F}X "),
+        ] {
+            for mode in modes() {
+                assert_eq!(
+                    judge(old, new, mode).note(),
+                    Some(COCKPIT_ALIKE),
+                    "{old:?} / {new:?}"
+                );
+            }
+        }
+        // KI-299's pairs (a mark the renderer paints in no cell, a Hangul vowel after a letter):
+        // since row 6 the cockpit shows the character as its code point, so the rows differ.
+        for (old, new) in [("X", "\u{301}X"), ("aX", "a\u{1161}X")] {
+            for mode in modes() {
+                assert_eq!(judge(old, new, mode), Verdict::Differ, "{old:?} / {new:?}");
+            }
+        }
+        // KI-300 at an unwrapped inline row's end: the base reads the cells the projection
+        // counts (the difference in the row's last cell), the renderer cuts `A` and `B` both.
+        let mode = inline(100, false);
+        let (painted, _) = mode.painted();
+        let pre = format!("\u{FF76}\u{FF9E}{}", "a".repeat(painted - 3));
+        assert!(!base_reading(&format!("{pre}A"), &format!("{pre}B"), painted, false).alike);
+        assert_eq!(
+            judge(&format!("{pre}A"), &format!("{pre}B"), mode).note(),
+            Some(COCKPIT_ALIKE)
+        );
+        // Controls: different glyphs differ.
+        for mode in modes() {
+            assert_eq!(judge("\u{e9}X", "\u{e8}X", mode), Verdict::Differ);
+        }
+    }
+
+    /// The notes the CJK reading adds on the lane's corpus: one pair, in the corpus three times
+    /// (its patch at three context sizes), whose difference the 23-cell side-by-side cut hides when
+    /// `·` takes two cells; and a pair the 51-cell inline cut hides the same way. The base says
+    /// "differ", the CJK reading "alike", the note is given.
+    #[test]
+    fn the_cjk_reading_adds_its_measured_notes() {
+        Memo::clear();
+        let cases = [
+            (
+                "        \"{} \u{b7} {}/{} \u{b7} {} \u{b7} fold:{} \u{b7} notes:{}\",",
+                "        \"{} \u{b7} {}/{} \u{b7} viewed:{}/{} \u{b7} {} \u{b7} fold:{} \u{b7} notes:{}\",",
+                23,
+            ),
+            (
+                "[evidence](../EVIDENCE.md) \u{b7} [roadmap](ROADMAP.md).",
+                "[evidence](../EVIDENCE.md) \u{b7} [roadmap](ROADMAP.md) \u{b7} [deployment framework](DEPLOYMENT_FRAMEWORK.md).",
+                51,
+            ),
+        ];
+        for (old, new, painted) in cases {
+            assert!(!base_reading(old, new, painted, false).alike, "{old}");
+            assert!(reads_alike(old, new, painted, false, cjk_width), "{old}");
+            let mode = if painted == 23 {
+                side(65, false)
+            } else {
+                inline(66, false)
+            };
+            assert_eq!(mode.painted().0, painted);
+            assert_eq!(
+                judge(old, new, mode).note(),
+                Some(COCKPIT_ALIKE),
+                "the CJK reading's note: {old}"
+            );
+        }
+    }
+
+    /// Keycaps, emoji modifiers and regional indicators no model said alike: undecided, never
+    /// silent.
+    #[test]
+    fn an_uncovered_emoji_sequence_is_undecided() {
+        Memo::clear();
+        for (old, new) in [
+            ("1\u{20E3}", "2\u{20E3}"),
+            ("\u{1F44D}\u{1F3FB}", "\u{1F44D}\u{1F3FF}"),
+            ("\u{1F1E6}\u{1F1FA}", "\u{1F1E6}\u{1F1F9}"),
+        ] {
+            assert_eq!(
+                judge(old, new, inline(100, false)),
+                Verdict::Undecided(Why::Width),
+                "{old:?}"
+            );
+        }
+    }
+
+    /// Vesper, additional row 1: a width change misses the memo: the same pair alike when the cut
+    /// hides its difference and different when it shows it.
+    #[test]
+    fn the_memo_answers_only_for_its_own_geometry() {
+        Memo::clear();
+        let old = format!("\u{e9}{}A", "a".repeat(60));
+        let new = format!("\u{e9}{}B", "a".repeat(60));
+        assert_eq!(judge(&old, &new, inline(60, false)), Verdict::Alike);
+        assert_eq!(judge(&old, &new, inline(140, false)), Verdict::Differ);
+        assert_eq!(judge(&old, &new, inline(60, false)), Verdict::Alike);
+    }
+}
+
+/// The floor on a corpus (lane TUI-W, ruling 1): for every paired line of every patch in the
+/// list `DDF_TUIW_CORPUS` names (one path a line, relative to the list's directory or absolute),
+/// in four modes, a pair the base's reading finds alike gets the look-alike note; the pairs that
+/// get a note the base's reading does not give are counted and the first named. Run it in release:
+/// `DDF_TUIW_CORPUS=… cargo test --release -p deep-diff-forge-tui -- --ignored the_floor_on_a_corpus --nocapture`.
+#[cfg(test)]
+mod corpus {
+    use super::*;
+    use deep_diff_forge_core::PatchLineKind;
+
+    #[test]
+    #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
+    #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
+    fn the_floor_on_a_corpus() {
+        let Ok(corpus_list) = std::env::var("DDF_TUIW_CORPUS") else {
+            return;
+        };
+        let root = std::path::Path::new(&corpus_list)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let palette = crate::theme::ThemeKind::Dark.palette();
+        let opts = |width: usize, side: bool, wrap: bool, gutter: usize| RowOptions {
+            fold: true,
+            side,
+            width,
+            wrap_lines: wrap,
+            gutter,
+        };
+        // Each file's own number width, as the pane takes it.
+        let modes = |gutter: usize| {
+            [
+                (
+                    "inline 66 columns",
+                    Mode::Inline(opts(66, false, false, gutter)),
+                ),
+                (
+                    "inline 66 columns wrap",
+                    Mode::Inline(opts(66, false, true, gutter)),
+                ),
+                (
+                    "side 65 columns",
+                    Mode::Side(opts(65, true, false, gutter).col(), false),
+                ),
+                (
+                    "side 65 columns wrap",
+                    Mode::Side(opts(65, true, true, gutter).col(), true),
+                ),
+            ]
+        };
+        let (mut pairs, mut lost, mut added) =
+            (0_usize, 0_usize, std::collections::BTreeMap::new());
+        let mut named: Vec<String> = Vec::new();
+        for rel in std::fs::read_to_string(&corpus_list).unwrap().lines() {
+            let Ok(bytes) = std::fs::read(root.join(rel)) else {
+                continue;
+            };
+            let decoded = deep_diff_forge_patch::decode(&bytes);
+            let Ok(files) = deep_diff_forge_patch::parse_decoded(
+                &decoded,
+                deep_diff_forge_patch::ParseOptions::default(),
+            ) else {
+                continue;
+            };
+            for file in &files {
+                let lang = deep_diff_forge_syntax::detect_language(&file.path);
+                let modes = modes(deep_diff_forge_projection::gutter_width(file));
+                for hunk in &file.patch_twin.hunks {
+                    let partner = super::super::partners(&hunk.lines);
+                    for (new, old) in hunk.lines.iter().zip(partner) {
+                        let Some(old) = old.map(|k| &hunk.lines[k]) else {
+                            continue;
+                        };
+                        debug_assert_eq!(new.kind, PatchLineKind::Added);
+                        pairs += 1;
+                        for (name, mode) in modes {
+                            let (painted, wrap) = mode.painted();
+                            let base =
+                                super::super::paints_alike(&old.text, &new.text, painted, wrap);
+                            let verdict =
+                                FrameJudge::default().judge(old, new, lang, &palette, mode);
+                            if base && verdict != Verdict::Alike {
+                                lost += 1;
+                                named.push(format!(
+                                    "LOST {name}: {rel}: {:?} / {:?} -> {verdict:?}",
+                                    old.text, new.text
+                                ));
+                            }
+                            if !base && verdict.note().is_some() {
+                                *added
+                                    .entry(format!("{name}: {verdict:?}"))
+                                    .or_insert(0_usize) += 1;
+                                if named.len() < 40 {
+                                    named.push(format!(
+                                        "ADDED {name} {verdict:?}: {rel}: {:?} / {:?}",
+                                        old.text, new.text
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("pairs {pairs}; lost {lost}; added {added:?}");
+        for n in &named {
+            println!("{}", n.chars().take(400).collect::<String>());
+        }
+        assert_eq!(lost, 0);
+    }
+}

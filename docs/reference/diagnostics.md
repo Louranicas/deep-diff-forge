@@ -157,9 +157,10 @@ next input has another `input_sha256`.
 ## Byte form
 
 The document is written in the canonical form of `rank.v0`: `schema` first, members in the
-orders above, the same bytes on every surface. Strings are escaped as `rank.v0` escapes them and,
-in addition, every bidi control and invisible character is written as `\uXXXX`, so a path cannot
-reorder or hide text where it is shown. The value of `path` equals the value in `rank.v0`.
+orders above, the same bytes on every surface. Strings are escaped as `rank.v0` escapes them:
+every bidi control and invisible character is written as `\uXXXX`, so a path cannot reorder or
+hide text where it is shown (since 0.11.2 the one rule of every JSON surface,
+[output](output-and-exit-codes.md#output-formats-and-schemas); `rank.v0` wrote them raw before). The value of `path` equals the value in `rank.v0`.
 `address` and `body_sha256` are not carried: both are hashes of the change's text.
 
 Exactly, so that a reader can write the same bytes from the parsed document:
@@ -220,7 +221,7 @@ judge, so `judge` is `{"state": "unknown", "ranker_sha256": null}`. On Git input
 as binary carries `diff_suppressed@file` with its cause in `cases` (`attribute`, `content`,
 `encoding` or `unread`, as in `rank.v0`) and the repairs of that cause. The three inputs give
 one document for one change, except `input_sha256` and the keys, which hash the patch bytes
-each input makes, and, for `<old> <new>`, the paths, which are the two paths as given.
+each input makes, and, for `<old> <new>`, the paths, which are the canonical paths of the two files without their leading `/` (commands.md, Compare two files).
 
 Without `--json` it prints a text form for agents. First one line per diagnostic whose
 `audience` is `agent`, in document order, then for each file the count of its `floor_only`
@@ -320,11 +321,22 @@ stderr (see [Exit codes](output-and-exit-codes.md#exit-codes)). A reader that cl
 `signals[]`, not the rows, so a label with no row, such as `hazardous_text`, or one whose rows
 were pushed out of the list, still refuses.
 
-On a patch read from stdin, a file given as binary is judged by its shape only, even when the
-same patch adds the `.gitattributes` line that made Git print it so: it ranks `binary_change` and
-no code label, and `--fail-on security` passes it. Use `--git-*`, which reads Git's attributes,
-raises `diff_suppressed` (class security) and reads the file as text, or add `binary_change` to
-the list.
+A file whose content the product did not read carries no label read from content, so since
+0.11.2 a list that names a class, or a label of class security or integrity, also refuses it
+(`fail_on_unread`): a binary section no text of which was read (on stdin every binary section,
+even when the same patch adds the `.gitattributes` line that made Git print it so; from Git one
+whose binary block still stands, because its text could not be read again or was read only as
+bytes that are not text, such as an image, an image under a `binary` attribute, or a script
+drowned in bytes that are not text, under a `diff` attribute or not), a submodule pointer (the commit it names is not read), and a rename or copy at 100 %, or
+with no hunks and no similarity line (the patch holds none of the content it brings under the new
+path). A deleted file adds nothing
+and is not counted. The refusal names the files with their kind (`binary: not read`, `submodule:
+not read`, `renamed whole: not read`), up to 32 paths per reason or acceptance note, followed by the omitted count, and closes with what makes the product read them:
+for a binary, a Git selection, which reads a binary again as text when it is text. For a text move, generate the patch between the same revisions with git diff --no-renames BASE HEAD. An expanded binary may still need binary review. Review a submodule range in its own repository, then explicitly accept the pointer in the parent if appropriate.
+`--accept-unread KINDS` (comma-separated: `binary`, `submodule`, `renamed`; no bare form) accepts
+the kinds it names. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. A list of shape
+labels alone (`new_file`, `binary_change`) does not refuse an unread file. 0.11.1 had no unread
+refusal; a selected label could already refuse the file.
 
 ## Stability
 
@@ -342,4 +354,8 @@ changing the key, the order, the completeness rule or a code's meaning, makes `v
 - `key` does not follow a finding across edits.
 - A substitute that no label raises passes every gate on this page; it is listed for people.
 - A `floor_only` reading still refuses under `--fail-on`, because the ranking keeps it.
-- On stdin, a file given as binary has no code labels (see Gates).
+- An unread file has no label derived from its content. A class or a security/integrity label in
+  LIST enables the unread refusal unless its kind is accepted. A list containing only shape labels
+  gates on those labels. An unread note is emitted only when LIST includes a class or a security/integrity label. Accepting a kind suppresses only its unread refusal. Other selected labels still decide the exit. The daemon's and MCP's answers
+  carry no mark of it (register KI-351).
+- The hooks use the same reading of which files were not read (from 0.11.3, register KI-353), not this rule: a stop's judge still receives an unread binary as a complete `GIT binary patch`, and a pass of the judge's for a patch with such a file is a HOLD of deep-diff-forge's for a person; a hold or a fail of the judge's stays its answer, with the files named beside it ([agent-hooks.md](agent-hooks.md)). There is no `--accept-unread` in the hooks.

@@ -276,6 +276,7 @@ pub(crate) fn git_bytes(repository: &Path, args: &[&str], cap: u64) -> Result<Ve
 fn git_command(repository: &Path) -> Command {
     let mut command = Command::new("git");
     command
+        .env_remove(crate::cli::RESTARTED_BY)
         .args(deep_diff_forge_core::git::ARGS)
         .envs(deep_diff_forge_core::git::ENV_SET.iter().copied())
         .current_dir(repository);
@@ -283,6 +284,13 @@ fn git_command(repository: &Path) -> Command {
         command.env_remove(name);
     }
     command
+}
+/// Why council storage starts no Git from this process's environment: its `GIT_CONFIG_COUNT` set
+/// is not well formed (`deep_diff_forge_core::git::inherited_config_refusal`); `None` where it is
+/// well formed or absent (lane C2.9 of 0.11.3).
+fn inherited_config_refusal() -> Option<String> {
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    deep_diff_forge_core::git::inherited_config_refusal(&vars)
 }
 /// How long one council Git command may run: Git acquisition's limit
 /// (`deep_diff_forge_patch::GitAcquireOptions`). Before, `council status`, `prepare` and `import`
@@ -297,6 +305,11 @@ pub(crate) fn git_input(
     cap: u64,
 ) -> Result<Vec<u8>> {
     use deep_diff_forge_core::process::{Limits, Stopped, run_bounded};
+    // (lane C2.9 of 0.11.3, Vesper's answer 1, item 1: a malformed inherited `GIT_CONFIG_COUNT`
+    // set starts no Git, as in the hooks; `GIT_CONFIG_PARAMETERS` is among `ENV_REMOVED`)
+    if let Some(words) = inherited_config_refusal() {
+        return Err(ReviewFailure(words));
+    }
     let limits = Limits {
         time: GIT_TIME_LIMIT,
         stdout_bytes: cap,
@@ -649,11 +662,21 @@ fn verify_analysis(analysis: &serde_json::Value, request: &Request) -> Result<St
     )?;
     Ok(review_id)
 }
+/// Every gate mounts paths under the run directory, and Podman's `--volume` splits its value at
+/// `:` and its options at `,`: such a run would pass every review round and then have each gate
+/// refused after the vendoring slot is spent (KI-087). `prepare` refuses it before anything exists.
+fn mountable_run_path(directory: &Path) -> Result<()> {
+    require(
+        directory.to_str().is_some_and(|p| !p.contains([':', ','])),
+        "run directory path is not UTF-8 or holds ':' or ','; council gates mount paths under it and Podman's --volume splits at ':' and ','; choose another run directory",
+    )
+}
 /// Capture a validated analysis, decision and caller-selected context into a new private run.
 /// # Errors
 /// Refuses pre-existing output, incomplete analysis, invalid roster or oversized/changed inputs.
 pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
     validate_request(&request)?;
+    crate::execution::operator_names()?; // the operator's names (KI-022), before any run
     let repository = fs::canonicalize(&request.repository)?;
     require(repository.is_dir(), "repository must be a directory")?;
     request.repository = repository.display().to_string();
@@ -681,6 +704,7 @@ pub fn prepare(mut request: Request, directory: &Path) -> Result<Manifest> {
             .file_name()
             .ok_or_else(|| ReviewFailure("run directory must end in a new name".into()))?,
     );
+    mountable_run_path(directory)?;
     let inventory = inventory(&repository)?;
     let tree_before = fingerprint_tree(&repository, &inventory)?;
     let policy_bytes = POLICY.iter().map(|(_, text)| text.len()).sum::<usize>();
@@ -1100,6 +1124,14 @@ mod tests {
             command
                 .get_envs()
                 .any(|(name, value)| name == "GIT_NO_LAZY_FETCH" && value == Some("1".as_ref()))
+        );
+        // KI-322: the system attributes file is not read, and the value is set on the command,
+        // so an inherited `GIT_ATTR_NOSYSTEM=0` is replaced.
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "GIT_ATTR_NOSYSTEM" && value == Some("1".as_ref())),
+            "council storage's Git reads the system attributes file"
         );
     }
 }

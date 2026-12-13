@@ -16,6 +16,7 @@
 //! ([`engine_annotations`]). Every attacker-controlled string passes through
 //! `display_safe` before it reaches a cell.
 
+mod cells;
 mod chrome;
 mod command;
 mod diffview;

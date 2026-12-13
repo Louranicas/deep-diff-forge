@@ -3,7 +3,7 @@
 // Module index: docs/REVIEW_COUNCIL.md#cratesdeep-diff-forge-reviewsrcexecutionrs
 //! Controller-owned subprocesses. No model-produced command text is executed.
 use crate::model::Qualification;
-use crate::sandbox::{self, Sandbox, Spec, WORK};
+use crate::sandbox::{self, Image, Sandbox, Spec, WORK};
 use crate::storage::{INVENTORY_FILE, Inventory, MUTATION_DIFF, MUTATION_WITNESS, SNAPSHOT_DIR};
 use crate::{
     Execution, Gate, Manifest, Outcome, Provider, Report, Result, ReviewFailure, Reviewer, Round,
@@ -14,6 +14,7 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
@@ -48,7 +49,9 @@ fn require_fresh(manifest: &Manifest) -> Result<()> {
 /// How a gate job runs: inside the sandbox, against its private copy of the sealed snapshot.
 struct GateLaunch<'a> {
     sandbox: &'a Sandbox,
-    image_id: &'a str,
+    image: &'a Image,
+    /// What [`Sandbox::rootless`] measured before this gate command's first slot.
+    rootless: &'a serde_json::Value,
     vendor: Option<(&'a Path, &'a str)>,
     network: bool,
     mutation: bool,
@@ -64,9 +67,9 @@ fn run(
     manifest: &Manifest,
     job: &str,
     argv: &[String],
-    cwd: &Path,
-    input: &[u8],
+    (cwd, input): (&Path, &[u8]),
     gate: Option<&GateLaunch<'_>>,
+    provider_env: &[(OsString, OsString)],
 ) -> Result<Execution> {
     let repository = Path::new(&manifest.request.repository);
     let jobdir = storage::job_dir(directory, job)?;
@@ -99,23 +102,30 @@ fn run(
         .create_new(true)
         .mode(0o600)
         .open(&stderr)?;
+    // Opened before a gate's container exists, so no early return leaves one behind (lane
+    // GATE-MOUNTS; ruling 1, row 1).
+    let stdin_file = File::open(jobdir.join("stdin.txt"))?;
     let (launched, name) = launch_argv(manifest, &jobdir, job, argv, gate)?;
     let start = Instant::now();
-    let mut command = Command::new(&launched[0]);
-    command
-        .args(&launched[1..])
-        .current_dir(cwd)
-        .stdin(File::open(jobdir.join("stdin.txt"))?)
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::from(errors))
-        .process_group(0);
-    let supervised = supervise(
-        &mut command,
-        &stdout,
-        &stderr,
-        start,
-        manifest.request.timeout_seconds,
-    );
+    let supervised = match job_command(&launched[0], gate.is_some(), provider_env, &stderr)? {
+        Some(mut command) => {
+            command
+                .args(&launched[1..])
+                .current_dir(cwd)
+                .stdin(stdin_file)
+                .stdout(Stdio::from(output))
+                .stderr(Stdio::from(errors))
+                .process_group(0);
+            supervise(
+                &mut command,
+                &stdout,
+                &stderr,
+                start,
+                manifest.request.timeout_seconds,
+            )
+        }
+        None => Ok((Outcome::Unavailable, None)),
+    };
     // conmon can keep a container running after its client is killed; remove it by name and
     // prove it gone before anything it could still write is read.
     let removal = match (gate, &name) {
@@ -154,10 +164,43 @@ fn run(
         argv: argv.to_vec(),
         stdout_sha256: sha256_hex(&storage::read_bytes(&stdout, LOG_CAP * 2)?),
         stderr_sha256: sha256_hex(&storage::read_bytes(&stderr, LOG_CAP * 2)?),
-        image_id: gate.map(|g| g.image_id.to_owned()),
+        image_id: gate.map(|g| g.image.id.clone()),
     };
     storage::write_json(&jobdir.join("execution.json"), &receipt)?;
     Ok(receipt)
+}
+/// The command a job starts. A gate's runtime was resolved to an absolute path by the sandbox; a
+/// provider's program is looked up here, in absolute PATH entries only (KI-023), and it gets the
+/// allow-listed environment only (KI-022); a gate's runtime keeps the controller's environment,
+/// and the container gets none of it (see `sandbox`). `None`, said in the job's stderr, when the
+/// provider's program is not found.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the council execution door: names the program a job starts"
+)]
+fn job_command(
+    program: &str,
+    gate: bool,
+    provider_env: &[(OsString, OsString)],
+    stderr: &Path,
+) -> Result<Option<Command>> {
+    if gate {
+        let mut command = Command::new(program);
+        command.env_remove(crate::cli::RESTARTED_BY);
+        return Ok(Some(command));
+    }
+    if let Some(path) = crate::program(program) {
+        let mut command = Command::new(path);
+        command.env_clear().envs(provider_env.iter().cloned());
+        return Ok(Some(command));
+    }
+    let mut log = OpenOptions::new().append(true).open(stderr)?;
+    writeln!(
+        log,
+        "could not start command: {} is neither an absolute path to an executable nor found in an absolute PATH entry (a relative PATH entry is never searched)",
+        deep_diff_forge_core::display_safe(program)
+    )?;
+    Ok(None)
 }
 /// Full command line: a gate is wrapped in the sandbox and its environment recorded; a provider runs as given.
 /// Also returns the gate's container name.
@@ -175,7 +218,8 @@ fn launch_argv(
     let cargo_home = jobdir.join("cargo-home");
     let spec = Spec {
         name: &name,
-        image_id: gate.image_id,
+        image: gate.image,
+        rootless: gate.rootless,
         work: &jobdir.join("work"),
         source: &jobdir.join("src"),
         cargo_home: gate.vendor.map(|_| cargo_home.as_path()),
@@ -186,12 +230,25 @@ fn launch_argv(
         mutation: gate.mutation,
         fuzz: gate.fuzz,
     };
-    storage::write_json(
-        &jobdir.join("environment.json"),
-        &gate.sandbox.record(&spec),
-    )?;
-    Ok((gate.sandbox.argv(&spec)?, Some(name)))
+    // The job slot already exists. A failed check prevents the job command from starting. Its
+    // cause is said in the job (lane GATE-MOUNTS).
+    let (start, container) = gate.sandbox.launch(&spec).inspect_err(|error| {
+        let _ = storage::write_new(
+            &jobdir.join(SANDBOX_REFUSAL),
+            format!("{error}\n").as_bytes(),
+        );
+    })?;
+    let mut record = gate.sandbox.record(&spec);
+    record["container"] = container;
+    // A record that cannot be written: the container is removed, and both causes are kept when
+    // its removal is not proved (ruling 1, row 1).
+    storage::write_json(&jobdir.join("environment.json"), &record)
+        .map_err(|error| gate.sandbox.removed_after(&name, error))?;
+    Ok((start, Some(name)))
 }
+/// A gate's own container refused after its slot exists (lane GATE-MOUNTS), relative to its job
+/// directory: the refusal's words; the gated command never started.
+const SANDBOX_REFUSAL: &str = "sandbox-refusal.txt";
 /// Truncate oversized transcripts and record that they are incomplete; returns whether the limit was hit.
 fn limit_transcripts(jobdir: &Path, stdout: &Path, stderr: &Path) -> Result<bool> {
     let output_bytes = fs::metadata(stdout)?.len();
@@ -342,16 +399,31 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
     let job = format!("review-{}-{}", reviewer.id, round.label());
     let candidate = storage::job_dir(directory, &job)?.join("candidate.json");
     let argv = provider_argv(directory, reviewer, &candidate)?;
+    let environment = provider_environment(reviewer.provider)?;
     let _lock = admit(directory, &manifest)?;
     let mut receipt = run(
         directory,
         &manifest,
         &job,
         &argv,
-        &directory.join("workspace"),
-        text.as_bytes(),
+        (&directory.join("workspace"), text.as_bytes()),
         None,
+        &environment,
     )?;
+    // The record is written after the job, best effort: a failure to write it is kept beside the
+    // job where it can be and never stops the qualification below (lane CN round 2, row 12).
+    let jobdir = storage::job_dir(directory, &job)?;
+    if let Err(error) = record_provider(
+        &jobdir,
+        &argv[0],
+        &directory.join("workspace"),
+        &environment,
+    ) {
+        let _ = storage::write_new(
+            &jobdir.join("provider-environment-error.txt"),
+            error.to_string().as_bytes(),
+        );
+    }
     if receipt.outcome != Outcome::Passed {
         return Ok(receipt);
     }
@@ -390,6 +462,212 @@ pub fn run_reviewer(directory: &Path, id: &str, round: Round) -> Result<Executio
         },
     )?;
     Ok(receipt)
+}
+/// Variables a provider is started with, by exact name (KI-022): what a command-line program needs
+/// to find its home, configuration, locale and temporary directory, and the proxy variables, which
+/// are passed only because a provider reaches its model over the network. `PATH` keeps only its
+/// absolute entries.
+const PROVIDER_ENV: [&str; 26] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_COLLATE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_MONETARY",
+    "TZ",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+];
+/// Each provider's own variables by default: exact names only, no prefix (lane CN round 2, row 2),
+/// each one a credential or configuration variable the installed CLI itself names. Verified on
+/// codex-cli 0.172.0 and Claude Code 2.1.333:
+/// - `OPENAI_API_KEY`, `CODEX_API_KEY`: codex's API-key authentication (its binary: "`OPENAI_API_KEY`
+///   `CODEX_API_KEY` API key auth is missing an API key", "run `codex login` or set
+///   `CODEX_API_KEY`");
+/// - `OPENAI_BASE_URL`: codex's HTTP client reads it (named in its binary beside its upstream
+///   request handling);
+/// - `CODEX_HOME`: codex's configuration and authentication directory (`codex exec --help`:
+///   "Do not load `$CODEX_HOME/config.toml`; auth still uses `CODEX_HOME`");
+/// - `ANTHROPIC_API_KEY`: `claude --help` ("Anthropic auth is strictly `ANTHROPIC_API_KEY` or
+///   apiKeyHelper");
+/// - `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`: credential and model-endpoint settings the
+///   claude binary names ("from `ANTHROPIC_AUTH_TOKEN`"; "credential or model settings … such as
+///   `ANTHROPIC_BASE_URL`");
+/// - `CLAUDE_CONFIG_DIR`: claude's configuration directory ("the Claude Code config directory
+///   (`$CLAUDE_CONFIG_DIR` or `~/.claude`)").
+///
+/// None names a session, a thread, a tool call, a sandbox state or a messaging channel, so no
+/// variable of a calling agent's session (`CODEX_SESSION_ID`, `CODEX_THREAD_ID`,
+/// `CLAUDE_CODE_*`, `CLAUDECODE`, …) reaches a reviewer by default, and neither provider gets the
+/// other's. Anything further is the operator's, by [`PROVIDER_ENV_VARIABLE`], to both.
+const CODEX_ENV: [&str; 4] = [
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "CODEX_HOME",
+];
+const CLAUDE_ENV: [&str; 4] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CONFIG_DIR",
+];
+/// The operator's closed list of further exact names a provider gets (comma or space separated);
+/// each is passed to both providers, whatever it is.
+pub(crate) const PROVIDER_ENV_VARIABLE: &str = "DDF_COUNCIL_PROVIDER_ENV";
+/// The job record of what a provider was started with.
+const PROVIDER_RECORD: &str = "provider-environment.json";
+fn provider_passes(provider: Provider, name: &str, operator: &[String]) -> bool {
+    let own = match provider {
+        Provider::Codex => CODEX_ENV.contains(&name),
+        Provider::ClaudeCode => CLAUDE_ENV.contains(&name),
+    };
+    own || PROVIDER_ENV.contains(&name) || operator.iter().any(|extra| extra == name)
+}
+/// The operator's names, read from the controller's environment (at `prepare`, so that a name
+/// that is not a variable name is refused before any run exists, and before every review).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the provider-environment door: reads the operator's list"
+)]
+pub(crate) fn operator_names() -> Result<Vec<String>> {
+    operator_provider_names(std::env::var_os(PROVIDER_ENV_VARIABLE).as_deref())
+}
+/// The operator's names from [`PROVIDER_ENV_VARIABLE`], each an exact variable name; refused with
+/// words otherwise (at `prepare` and before every review).
+pub(crate) fn operator_provider_names(value: Option<&std::ffi::OsStr>) -> Result<Vec<String>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let value = value
+        .to_str()
+        .ok_or_else(|| ReviewFailure(format!("{PROVIDER_ENV_VARIABLE} is not UTF-8")))?;
+    value
+        .split([',', ' ', '\t', '\n'])
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if sandbox::variable_name(name) {
+                Ok(name.to_owned())
+            } else {
+                Err(ReviewFailure(format!(
+                    "{PROVIDER_ENV_VARIABLE} holds {}, which is not a variable name (a letter or _, then letters, digits or _; exact names only, no patterns)",
+                    deep_diff_forge_core::display_safe(name)
+                )))
+            }
+        })
+        .collect()
+}
+/// The environment `provider` is started with: the controller's variables that pass
+/// [`provider_passes`] for it, `PATH` cut to its absolute entries; nothing else (KI-022).
+pub(crate) fn provider_environment(provider: Provider) -> Result<Vec<(OsString, OsString)>> {
+    let operator = operator_names()?;
+    Ok(std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let name = key.to_str()?;
+            if !provider_passes(provider, name, &operator) {
+                return None;
+            }
+            if name == "PATH" {
+                let absolute = std::env::split_paths(&value).filter(|dir| dir.is_absolute());
+                return Some((key, std::env::join_paths(absolute).ok()?));
+            }
+            Some((key, value))
+        })
+        .collect())
+}
+/// Record, beside the job, the names a provider was started with (never a value) and what its
+/// `--version` printed under the same environment, within ten seconds and 4 KiB.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the provider door: runs the provider's `--version` under a deadline"
+)]
+fn record_provider(
+    jobdir: &Path,
+    name: &str,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+) -> Result<()> {
+    use deep_diff_forge_core::process::{Limits, run_bounded};
+    let mut names = environment
+        .iter()
+        .map(|(key, _)| key.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    let (version, status) = match crate::program(name) {
+        None => (None, "not found in an absolute PATH entry".to_owned()),
+        Some(program) => {
+            let mut command = Command::new(program);
+            command
+                .arg("--version")
+                .current_dir(cwd)
+                .env_clear()
+                .envs(environment.iter().cloned());
+            let limits = Limits {
+                time: Duration::from_secs(10),
+                stdout_bytes: 4096,
+                stderr_bytes: 4096,
+            };
+            match run_bounded(&mut command, b"", limits) {
+                Ok(done) => (
+                    Some(deep_diff_forge_core::display_safe_bounded(
+                        String::from_utf8_lossy(&done.stdout).trim(),
+                        256,
+                    )),
+                    done.status
+                        .code()
+                        .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit {c}")),
+                ),
+                Err(stopped) => (None, stopped.to_string()),
+            }
+        }
+    };
+    storage::write_json(
+        &jobdir.join(PROVIDER_RECORD),
+        &serde_json::json!({
+            "environment_names": names,
+            "operator_names_variable": PROVIDER_ENV_VARIABLE,
+            "cli_version": version,
+            "cli_version_status": status,
+        }),
+    )
+}
+/// For a provider that did not pass: the names it was started with and how to add one, read from
+/// the job's record (a provider that authenticates through `AWS_*` or `GOOGLE_*` needs them named).
+pub(crate) fn provider_remedy(directory: &Path, job: &str) -> Option<String> {
+    let jobdir = storage::job_dir(directory, job).ok()?;
+    // A protocol failure is the report's, not the environment's.
+    if jobdir.join("protocol-error.txt").exists() {
+        return None;
+    }
+    let record: serde_json::Value =
+        storage::read_json(&jobdir.join(PROVIDER_RECORD), storage::REPORT_CAP).ok()?;
+    let names = record["environment_names"]
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "the provider ran with only these environment variables: {}; a provider that needs another (its authentication through AWS_* or GOOGLE_*, for example) gets it when its exact name is listed in {PROVIDER_ENV_VARIABLE}",
+        deep_diff_forge_core::display_safe(&names)
+    ))
 }
 fn provider_report(
     directory: &Path,
@@ -798,7 +1076,7 @@ fn vendored_dependencies(
     directory: &Path,
     manifest: &Manifest,
     sandbox: &Sandbox,
-    image_id: &str,
+    (image, rootless): (&Image, &serde_json::Value),
 ) -> Result<(PathBuf, String)> {
     let jobdir = directory.join("jobs").join(VENDOR_JOB);
     let sealed = directory.join(VENDOR_DIR);
@@ -815,7 +1093,8 @@ fn vendored_dependencies(
         argv.push(format!("{WORK}/vendor"));
         let launch = GateLaunch {
             sandbox,
-            image_id,
+            image,
+            rootless,
             vendor: None,
             network: true,
             mutation: false,
@@ -826,9 +1105,9 @@ fn vendored_dependencies(
             manifest,
             VENDOR_JOB,
             &argv,
-            &jobdir,
-            b"",
+            (&jobdir, b""),
             Some(&launch),
+            &[],
         )?;
         let mut outcome = receipt.outcome;
         if outcome == Outcome::Passed {
@@ -914,6 +1193,20 @@ fn oracle_passed(verdict: &serde_json::Value) -> bool {
                 }))
 }
 
+/// The oracle's witness, read only when its container was proved gone. A container that was not
+/// could still write it: `run` has then recorded that (`qualification-error.txt`), and the
+/// witness is never read (KI-086). Returns whether it was proved gone, and the verdict read.
+fn oracle_verdict(jobdir: &Path) -> (bool, serde_json::Value) {
+    if jobdir.join("qualification-error.txt").exists() {
+        return (false, serde_json::Value::Null);
+    }
+    let verdict = storage::read_untrusted(jobdir, Path::new(ORACLE_WITNESS), 1 << 20)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_default();
+    (true, verdict)
+}
+
 /// Refuse, before the mutation gate's job slot exists, a candidate whose shipped code cargo-mutants
 /// would skip. The embedded oracle lists the mutation scope with the gate's cargo-mutants and with
 /// the image's strict and no-exclusion builds. A function hidden by anything but `#[cfg(test)]`
@@ -925,18 +1218,9 @@ fn oracle_passed(verdict: &serde_json::Value) -> bool {
 fn refuse_hidden_exemptions(
     directory: &Path,
     manifest: &Manifest,
-    (sandbox, image_id, vendor): (&Sandbox, &str, Option<&(PathBuf, String)>),
+    launch: &GateLaunch<'_>,
     mutation_diff: Option<&[u8]>,
 ) -> Result<()> {
-    let launch = GateLaunch {
-        sandbox,
-        image_id,
-        vendor: vendor.map(|(path, digest)| (path.as_path(), digest.as_str())),
-        network: false,
-        // The mutation gate's environment (no `CARGO_TARGET_DIR`), so builds are the gate's own.
-        mutation: true,
-        fuzz: false,
-    };
     let jobdir = directory.join("jobs").join(ORACLE_JOB);
     if !jobdir.exists() {
         require_fresh(manifest)?;
@@ -969,18 +1253,15 @@ fn refuse_hidden_exemptions(
             manifest,
             ORACLE_JOB,
             &argv,
-            &jobdir,
-            b"",
-            Some(&launch),
+            (&jobdir, b""),
+            Some(launch),
+            &[],
         )?;
-        let verdict = storage::read_untrusted(&jobdir, Path::new(ORACLE_WITNESS), 1 << 20)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .unwrap_or_default();
+        let (removed, verdict) = oracle_verdict(&jobdir);
         // A pass needs no hidden functions, or a reproducible comparison whose positive control saw
         // a change (council r14: both are checked here, not taken from the oracle's state).
-        let passed = receipt.outcome == Outcome::Passed && oracle_passed(&verdict);
-        if !passed {
+        let passed = removed && receipt.outcome == Outcome::Passed && oracle_passed(&verdict);
+        if !passed && removed {
             let refused = verdict["refused"]
                 .as_array()
                 .into_iter()
@@ -1026,9 +1307,16 @@ fn refuse_hidden_exemptions(
     let detail = storage::read_bytes(&jobdir.join("qualification-error.txt"), storage::REPORT_CAP)
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
         .unwrap_or_default();
-    Err(ReviewFailure(format!(
-        "candidate code cannot exempt itself from the mutation gate: {detail}; inspect jobs/{ORACLE_JOB} and prepare a new run"
-    )))
+    // The marker is the controller's own words (`run` wrote it), never the candidate's.
+    Err(ReviewFailure(if detail.starts_with(sandbox::NOT_REMOVED) {
+        format!(
+            "the exemption oracle's container was not provably removed, so its witness was not read: {detail}; inspect jobs/{ORACLE_JOB} and prepare a new run"
+        )
+    } else {
+        format!(
+            "candidate code cannot exempt itself from the mutation gate: {detail}; inspect jobs/{ORACLE_JOB} and prepare a new run"
+        )
+    }))
 }
 
 /// Place a gate's controller-supplied inputs in its scratch directory; returns whether the job gets
@@ -1072,6 +1360,33 @@ fn stage_inputs(
     }
 }
 
+/// Refuse, under the lock and before any job slot, a gate command whose image is not the one every
+/// earlier job of the run ran (KI-088): the tag is resolved per command, so a re-pointed tag would
+/// otherwise measure one run's gates on different toolchains.
+fn refuse_another_image(directory: &Path, image_id: &str) -> Result<()> {
+    for entry in fs::read_dir(directory.join("jobs"))? {
+        let receipt = entry?.path().join("execution.json");
+        if !receipt.exists() {
+            continue;
+        }
+        let earlier: Execution =
+            storage::read_json(&receipt, storage::REPORT_CAP).map_err(|error| {
+                // The receipt's path on a line of its own, which the CLI prints whole (row 4).
+                ReviewFailure(format!(
+                    "gate image check refused: a receipt of this run could not be read (the line above); every gate of one run is compared with the image its earlier jobs ran\n{}: {}",
+                    deep_diff_forge_core::display_safe(&receipt.display().to_string()),
+                    error
+                ))
+            })?;
+        if let Some(earlier) = earlier.image_id.filter(|id| id != image_id) {
+            return Err(ReviewFailure(format!(
+                "gate image changed within this run: its earlier jobs ran image {earlier}, DDF_COUNCIL_GATE_IMAGE now resolves to {image_id}; every gate of one run uses one image, so point the tag back or prepare a new run"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Execute a fixed, admitted quality check. Models can request a check but cannot write its receipt.
 /// # Errors
 /// Refuses stale sources, duplicate jobs and malformed mutation coverage results.
@@ -1082,31 +1397,46 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
     // Refuse before creating any job: an unavailable sandbox, candidate toolchain configuration, a
     // held lock, a changed workspace or a tampered snapshot must not burn an immutable job slot.
     let sandbox = Sandbox::from_env()?;
-    let image_id = sandbox.image_id()?;
+    let image = sandbox.image()?;
+    let rootless = sandbox.rootless(&manifest.run_id, &image)?;
     let inventory: Inventory =
         storage::read_json(&directory.join(INVENTORY_FILE), storage::INVENTORY_CAP)?;
     refuse_snapshot_paths(&inventory, &directory.join(SNAPSHOT_DIR))?;
     let _lock = admit(directory, &manifest)?;
+    refuse_another_image(directory, &image.id)?;
     require(
         storage::fingerprint_tree(&directory.join(SNAPSHOT_DIR), &inventory)?
             == manifest.source_tree,
         "gate snapshot does not match the sealed source tree",
     )?;
-    let mutation_diff = if gate == Gate::Mutation {
-        sealed_mutation_diff(directory, &manifest)?
-    } else {
-        None
-    };
+    let mutation_diff = (gate == Gate::Mutation)
+        .then(|| sealed_mutation_diff(directory, &manifest))
+        .transpose()?
+        .flatten();
     let vendor = if gate == Gate::Antipatterns {
         None
     } else {
         Some(vendored_dependencies(
-            directory, &manifest, &sandbox, &image_id,
+            directory,
+            &manifest,
+            &sandbox,
+            (&image, &rootless),
         )?)
     };
+    let base = GateLaunch {
+        sandbox: &sandbox,
+        image: &image,
+        rootless: &rootless,
+        vendor: vendor
+            .as_ref()
+            .map(|(path, digest)| (path.as_path(), digest.as_str())),
+        network: false,
+        // The mutation gate's environment (no `CARGO_TARGET_DIR`), so builds are the gate's own.
+        mutation: gate == Gate::Mutation,
+        fuzz: false,
+    };
     if gate == Gate::Mutation {
-        let launch = (&sandbox, image_id.as_str(), vendor.as_ref());
-        refuse_hidden_exemptions(directory, &manifest, launch, mutation_diff.as_deref())?;
+        refuse_hidden_exemptions(directory, &manifest, &base, mutation_diff.as_deref())?;
     }
     let commands = gate_argv(&manifest, gate);
     let mut receipts = Vec::new();
@@ -1126,23 +1456,17 @@ pub fn run_gate(directory: &Path, gate: Gate) -> Result<Vec<Execution>> {
             storage::write_new(&jobdir.join("cargo-home").join(MUTATION_DIFF), diff)?;
         }
         let launch = GateLaunch {
-            sandbox: &sandbox,
-            image_id: &image_id,
-            vendor: vendor
-                .as_ref()
-                .map(|(path, digest)| (path.as_path(), digest.as_str())),
-            network: false,
-            mutation: gate == Gate::Mutation,
             fuzz: fuzz_mount,
+            ..base
         };
         let mut receipt = run(
             directory,
             &manifest,
             &job,
             argv,
-            &jobdir,
-            b"",
+            (&jobdir, b""),
             Some(&launch),
+            &[],
         )?;
         let witness_sha256 = qualify_gate(directory, &job, gate, &mut receipt)?;
         storage::write_json(

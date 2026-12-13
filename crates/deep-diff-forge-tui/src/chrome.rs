@@ -4,6 +4,7 @@
 //! keyboard bindings and the command palette. Totals (`+A -B`, file count) are
 //! derived from the live model so the header always reflects what is on screen.
 
+use crate::cells::drawn_width;
 use crate::command::Command;
 use crate::state::ReviewApp;
 use crate::theme::Palette;
@@ -33,7 +34,7 @@ pub(crate) fn menu_bar(app: &ReviewApp, palette: &Palette, width: usize) -> Line
         "deep-diff-forge · review · {} file(s) · +{add} -{del}",
         app.file_count()
     );
-    let gap = spacer(width, MENUS.chars().count(), title.chars().count());
+    let gap = spacer(width, drawn_width(MENUS), drawn_width(&title));
     Line::from(vec![
         Span::styled(
             MENUS,
@@ -81,7 +82,7 @@ pub(crate) fn status_bar(app: &ReviewApp, palette: &Palette, width: usize) -> Li
         on_off(app.wrap_lines()),
         on_off(app.show_notes()),
     );
-    let (hints, state) = if hints.chars().count() + state.chars().count() < width {
+    let (hints, state) = if drawn_width(&hints) + drawn_width(&state) < width {
         (hints, state)
     } else {
         (
@@ -101,7 +102,7 @@ pub(crate) fn status_bar(app: &ReviewApp, palette: &Palette, width: usize) -> Li
             ),
         )
     };
-    let gap = spacer(width, hints.chars().count(), state.chars().count());
+    let gap = spacer(width, drawn_width(&hints), drawn_width(&state));
     Line::from(vec![
         Span::styled(hints, Style::default().fg(palette.dim)),
         Span::raw(gap),

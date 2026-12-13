@@ -52,6 +52,16 @@ impl std::fmt::Display for EvalError {
     }
 }
 
+impl EvalError {
+    /// Whether the corpus's manifest itself could not be read (it is absent or unreadable, or
+    /// the corpus path is no directory): what `eval` without `--corpus` meets outside a clone.
+    /// A missing case file of a manifest that was read is not this (lane CLI-2, ruling 2 row 5).
+    #[must_use]
+    pub fn manifest_unread(&self) -> bool {
+        matches!(self, Self::Read(m) if m.starts_with("MANIFEST.json: "))
+    }
+}
+
 /// A case's id, for messages (`?` when it has none).
 fn id(case: &Value) -> &str {
     case["id"].as_str().unwrap_or("?")
