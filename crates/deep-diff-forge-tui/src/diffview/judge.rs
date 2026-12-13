@@ -1861,8 +1861,8 @@ mod tests {
     /// Lane TUI-W4, Vesper's answer 2 (iii), corroboration only: two parser-maximum views kept
     /// through their last growth raise this process's resident high-water mark by at least
     /// 48 MiB (the two views' arrays are 50 MiB; anything less means the arrangement did not
-    /// run as stated, and the run is inconclusive, not green) and by at most 72 MiB (64 MiB and
-    /// 8 MiB of allocator and page slack). Resident memory is the whole process's and the
+    /// run as stated, and the run is inconclusive, not green). It prints the rise and asserts no
+    /// upper bound (Vesper's answer 3, A). Resident memory is the whole process's and the
     /// allocator's, so this proves no part of the kept answers' byte formula; that is the
     /// external counting-allocator receipt's, and `the_growth_rule_is_the_standard_librarys`
     /// fails when the formula drifts. Linux only, as Vesper asks: it reads `/proc/self/status`
@@ -1878,7 +1878,6 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             const MIN_RISE_KIB: usize = 48 << 10;
-            const MAX_RISE_KIB: usize = 72 << 10;
             let pal = palette();
             let views = [100, 101].map(|width| Document {
                 id: u64::MAX - 60,
@@ -1906,10 +1905,6 @@ mod tests {
             assert!(
                 rise >= MIN_RISE_KIB,
                 "INCONCLUSIVE: the high-water mark rose {rise} kB, under the stated {MIN_RISE_KIB}"
-            );
-            assert!(
-                rise <= MAX_RISE_KIB,
-                "the high-water mark rose {rise} kB, over {MAX_RISE_KIB}"
             );
         }
     }
@@ -2299,7 +2294,11 @@ mod tests {
     /// frame skip leaves no cached answer for this pair. The memo stays empty and the kept answers
     /// hold none (another review's one entry goes at the frame's begin, lane TUI-W4). With normal
     /// readings and budgets the pair is read again. A completed
-    /// `Differ` result can enter both stores.
+    /// `Differ` result can enter both stores. Since lane TUI-W4 the seeded entry is another
+    /// review's, which the frame's door drops, so two things are shown apart: no kept entry after
+    /// the contextual result proves that result was not inserted (admitting every `Undecided`
+    /// makes that assertion fail), and the door's drop of another review's answers is proven by
+    /// `another_review_drops_every_view_before_its_frame_asks` and the plant that removes the door.
     #[test]
     fn contextual_undecided_results_are_never_kept() {
         fn broken(_: (&PatchLine, &PatchLine), _: Language, _: &Palette, _: Mode) -> Drawn {
@@ -2333,7 +2332,8 @@ mod tests {
         ];
         for (name, drawn, budgets, expected) in stopped {
             Memo::clear();
-            // Another review's one kept answer: this frame's begin drops it (lane TUI-W4).
+            // Another review's one kept answer: this frame's begin drops it (lane TUI-W4), so the
+            // kept answers' emptiness below is about the contextual result alone.
             Kept::keep(
                 Document { id: 1, ..doc },
                 &pal,
