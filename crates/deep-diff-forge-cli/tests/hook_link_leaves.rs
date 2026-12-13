@@ -304,6 +304,10 @@ fn nothing_else_in_hooks_or_named_hooks_is_tolerated() {
 /// walks): a link at each directory's `hooks` is answered; a link at its `objects` still refuses
 /// (each read with the working tree and the index).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the three layouts of Vesper's 8.3, each with its control"
+)]
 fn the_one_root_choice_holds_with_hook_links() {
     // (a) the Git directory under the common directory
     let main = two_commits("r-main");
