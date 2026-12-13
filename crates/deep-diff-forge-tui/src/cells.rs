@@ -165,11 +165,104 @@ impl Iterator for DrawnChunks<'_> {
 #[must_use]
 pub(crate) fn drawn_row_count(text: &str, width: usize) -> usize {
     if text.is_ascii() {
-        let tabs = text.bytes().filter(|&b| b == b'\t').count();
-        let cells = text.len() + 3 * tabs;
+        // A byte is a cell, a tab four, a control character (a token's mark) none.
+        let cells: usize = text
+            .bytes()
+            .map(|b| match b {
+                b'\t' => 4,
+                b if b.is_ascii_control() => 0,
+                _ => 1,
+            })
+            .sum();
         return cells.div_ceil(width.max(1)).max(1);
     }
     DrawnChunks::new(&expand_tabs(text), width).count()
+}
+
+/// Opens a token in a row's text: a character the renderer would paint in no cell, shown by the
+/// cockpit as its code point (lane TUI-W row 6; Vesper's answer 4). `display_safe` leaves no
+/// control character but the tab in a line, so these two cannot come from the source; the
+/// renderer paints neither, and [`crate::paint::row_spans`] takes them out and gives the text
+/// between them the token style.
+pub(crate) const TOKEN_OPEN: char = '\u{1}';
+/// Closes a token (see [`TOKEN_OPEN`]).
+pub(crate) const TOKEN_CLOSE: char = '\u{2}';
+
+/// The `Prepend` code points of unicode-segmentation 1.13.3: each is joined to the character
+/// after it, in one cell (lane TUI-W step 1's sweep: 27 code points; held by a member against
+/// the library).
+const PREPEND: [(char, char); 15] = [
+    ('\u{600}', '\u{605}'),
+    ('\u{6DD}', '\u{6DD}'),
+    ('\u{70F}', '\u{70F}'),
+    ('\u{890}', '\u{891}'),
+    ('\u{8E2}', '\u{8E2}'),
+    ('\u{D4E}', '\u{D4E}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{111C2}', '\u{111C3}'),
+    ('\u{113D1}', '\u{113D1}'),
+    ('\u{1193F}', '\u{1193F}'),
+    ('\u{11941}', '\u{11941}'),
+    ('\u{11A84}', '\u{11A89}'),
+    ('\u{11D46}', '\u{11D46}'),
+    ('\u{11F02}', '\u{11F02}'),
+];
+
+fn is_prepend(c: char) -> bool {
+    PREPEND.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+}
+
+/// Whether `safe` holds a character the renderer would paint in no cell or join to the next.
+fn needs_tokens(safe: &str) -> bool {
+    !safe.is_ascii()
+        && safe.graphemes(true).any(|g| {
+            !g.contains(char::is_control)
+                && (grapheme_cells(g) == 0
+                    || g.chars().next().is_some_and(is_prepend) && g.chars().count() > 1)
+        })
+}
+
+fn push_token(out: &mut String, c: char) {
+    use std::fmt::Write as _;
+    out.push(TOKEN_OPEN);
+    let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
+    out.push(TOKEN_CLOSE);
+}
+
+/// A line's text as the cockpit shows it (lane TUI-W row 6; Vesper's answer 4): `display_safe`'s,
+/// with every grapheme the renderer would paint in no cell (a combining mark with no base before
+/// it, a Hangul vowel or final with no initial, a scalar of zero width that is a grapheme of its
+/// own) and every `Prepend` code point at a grapheme's start (joined to the next character's
+/// cell) written as its code point, `\u{0301}`, between [`TOKEN_OPEN`] and [`TOKEN_CLOSE`].
+/// A mark on a base that paints is left as it is. Width, cutting, wrapping, the rows and the
+/// drawn comparison all read this text.
+pub(crate) fn row_text(raw: &str) -> std::borrow::Cow<'_, str> {
+    let safe = deep_diff_forge_core::display_safe(raw);
+    if !needs_tokens(&safe) {
+        return safe;
+    }
+    let mut out = String::with_capacity(safe.len() + 16);
+    for grapheme in safe.graphemes(true) {
+        if grapheme.contains(char::is_control) {
+            out.push_str(grapheme);
+            continue;
+        }
+        if grapheme_cells(grapheme) == 0 {
+            grapheme.chars().for_each(|c| push_token(&mut out, c));
+            continue;
+        }
+        let mut rest = grapheme;
+        while let Some(c) = rest.chars().next().filter(|&c| is_prepend(c)) {
+            if rest.len() == c.len_utf8() {
+                break;
+            }
+            push_token(&mut out, c);
+            rest = &rest[c.len_utf8()..];
+        }
+        out.push_str(rest);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -179,6 +272,7 @@ mod tests {
     use deep_diff_forge_patch::parse;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
 
     /// The library versions the one width was measured on (lane TUI-W, the full sweep of every
     /// scalar value): a change of any of them changes what the renderer paints, so the reference, the
@@ -491,5 +585,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The `Prepend` list is the library's: a scalar before `X` makes one grapheme with it
+    /// exactly when it is in the list (every scalar value; a version move fails here).
+    #[test]
+    fn the_prepend_list_is_the_librarys() {
+        let mut found = Vec::new();
+        for c in (0u32..=0x0010_FFFF).filter_map(char::from_u32) {
+            if c.is_control() {
+                continue;
+            }
+            let text = format!("{c}X");
+            let joined = text.graphemes(true).count() == 1;
+            assert_eq!(joined, is_prepend(c), "U+{:04X}", u32::from(c));
+            if joined {
+                found.push(c);
+            }
+        }
+        assert_eq!(found.len(), 27, "{found:?}");
+    }
+
+    /// The cells of a one-pair patch's frame, with each cell's modifiers.
+    fn cells_of(old: &str, new: &str, file: &str, side: bool) -> Vec<(String, Modifier)> {
+        let patch = format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-{old}\n+{new}\n");
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+        if side {
+            app.handle(AppEvent::ToggleLayout);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|out| crate::ui::render(out, &app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| (c.symbol().to_string(), c.modifier))
+            .collect()
+    }
+
+    /// Whether the frame shows `token` in token-style cells (reversed), in a row of its own.
+    fn shows_token(cells: &[(String, Modifier)], token: &str) -> bool {
+        let text: String = cells.iter().map(|(s, _)| s.as_str()).collect();
+        let reversed: String = cells
+            .iter()
+            .map(|(s, m)| {
+                if m.contains(Modifier::REVERSED) {
+                    s.as_str()
+                } else {
+                    "~"
+                }
+            })
+            .collect();
+        text.contains(token) && reversed.contains(token)
+    }
+
+    /// Lane TUI-W row 6 (Vesper's answer 4): a character the renderer would paint in no cell is
+    /// drawn as its code point in the cockpit's token style: a mark at a row's start, a Hangul
+    /// vowel after a letter (the 269 class), each of the 27 Prepend code points, in both layouts;
+    /// a mark on a base is left as it is; the literal source spelling `\u{0301}` is not drawn in
+    /// the token style.
+    #[test]
+    fn characters_painted_in_no_cell_are_shown_as_tokens() {
+        for side in [false, true] {
+            let cells = cells_of("X", "\u{301}X", "x.txt", side);
+            assert!(
+                shows_token(&cells, "\\u{0301}"),
+                "side {side}: leading mark"
+            );
+            let cells = cells_of("aX", "a\u{1161}X", "x.txt", side);
+            assert!(
+                shows_token(&cells, "\\u{1161}"),
+                "side {side}: Hangul vowel"
+            );
+            let cells = cells_of("ab", "e\u{301}b", "x.rs", side);
+            assert!(
+                !cells.iter().any(|(_, m)| m.contains(Modifier::REVERSED)),
+                "side {side}: an attached mark is shown as it is"
+            );
+            // The literal spelling in the source: same text, no token style.
+            let cells = cells_of("ab", "\\u{0301}b", "x.txt", side);
+            let text: String = cells.iter().map(|(s, _)| s.as_str()).collect();
+            assert!(
+                text.contains("\\u{0301}b") && !shows_token(&cells, "\\u{0301}"),
+                "side {side}: the literal spelling"
+            );
+        }
+        for (lo, hi) in PREPEND {
+            for c in (u32::from(lo)..=u32::from(hi)).filter_map(char::from_u32) {
+                let token = format!("\\u{{{:04x}}}", u32::from(c));
+                for side in [false, true] {
+                    let cells = cells_of("X", &format!("{c}X"), "x.txt", side);
+                    assert!(
+                        shows_token(&cells, &token),
+                        "U+{:04X}, side {side}",
+                        u32::from(c)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The token marks never reach a cell and count no width.
+    #[test]
+    fn token_marks_are_no_cells() {
+        let text = row_text("\u{301}X");
+        assert!(text.contains(TOKEN_OPEN) && text.contains(TOKEN_CLOSE));
+        assert_eq!(drawn_width(&text), "\\u{0301}X".len());
+        assert_eq!(drawn_row_count(&text, 3), "\\u{0301}X".len().div_ceil(3));
+        assert_eq!(drawn_wrap(&text, 100).len(), 1);
     }
 }

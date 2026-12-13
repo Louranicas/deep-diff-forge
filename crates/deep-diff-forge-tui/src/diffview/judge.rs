@@ -31,7 +31,7 @@ use super::{
     inline_text_width, needs_escaping, reads_alike, side_row, side_text_cells, side_text_width,
     side_wrapped_row,
 };
-use crate::cells::DrawnChunks;
+use crate::cells::{DrawnChunks, row_text};
 use crate::theme::Palette;
 use deep_diff_forge_core::{PatchLine, display_safe};
 use deep_diff_forge_projection::{RENDERS_ALIKE, expand_tabs};
@@ -322,7 +322,7 @@ fn added_cost((old, new): (&PatchLine, &PatchLine), mode: Mode) -> usize {
     let bytes = old.text.len() + new.text.len();
     let rows_of = |line: &PatchLine, width: usize, wraps: bool| {
         if wraps {
-            chunk_count(&display_safe(&line.text), width)
+            chunk_count(&row_text(&line.text), width)
         } else {
             1
         }
@@ -501,7 +501,7 @@ fn drawn_inline(
     let width = options.width;
     let marker = 1 + 2 * (options.inline_num() + 1);
     let text = (marker + 2).min(width)..width;
-    let (old_safe, new_safe) = (display_safe(&old.text), display_safe(&new.text));
+    let (old_safe, new_safe) = (row_text(&old.text), row_text(&new.text));
     let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
     let mut old_rows = inline_line_rows(old, &old_text, lang, palette, options);
     let mut new_rows = inline_line_rows(new, &new_text, lang, palette, options);
@@ -563,7 +563,7 @@ fn drawn_side_wrapped(
     let left = (col.num + 4).min(col.cells)..col.cells;
     let right = (col.cells + 3 + col.num + 4).min(width)..width;
     let text_width = side_text_width(col);
-    let (old_safe, new_safe) = (display_safe(&old.text), display_safe(&new.text));
+    let (old_safe, new_safe) = (row_text(&old.text), row_text(&new.text));
     let count = chunk_count(&old_safe, text_width).max(chunk_count(&new_safe, text_width));
     let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
     let mut old_pieces = DrawnChunks::new(&old_text, text_width);
@@ -1062,8 +1062,6 @@ mod tests {
     fn pairs_the_renderer_paints_alike_carry_the_note() {
         Memo::clear();
         for (old, new) in [
-            ("X", "\u{301}X"),
-            ("aX", "a\u{1161}X"),
             ("\u{FF76}\u{FF9E}X", "\u{FF76}\u{FF9E}X "),
             ("\u{FF8A}\u{FF9F}X", "\u{FF8A}\u{FF9F}X "),
         ] {
@@ -1073,6 +1071,13 @@ mod tests {
                     Some(RENDERS_ALIKE),
                     "{old:?} / {new:?}"
                 );
+            }
+        }
+        // KI-299's pairs (a mark the renderer paints in no cell, a Hangul vowel after a letter):
+        // since row 6 the cockpit shows the character as its code point, so the rows differ.
+        for (old, new) in [("X", "\u{301}X"), ("aX", "a\u{1161}X")] {
+            for mode in modes() {
+                assert_eq!(judge(old, new, mode), Verdict::Differ, "{old:?} / {new:?}");
             }
         }
         // KI-300 at an unwrapped inline row's end: the base reads the cells the projection

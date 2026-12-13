@@ -17,6 +17,7 @@
 
 use crate::cells::{
     DrawnChunks, drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_width_past, drawn_wrap,
+    row_text,
 };
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
@@ -851,9 +852,8 @@ fn push_side_row(
         return;
     }
     let width = side_text_width(col);
-    let count_of = |cell: Option<&PatchLine>| {
-        cell.map_or(1, |line| chunk_count(&display_safe(&line.text), width))
-    };
+    let count_of =
+        |cell: Option<&PatchLine>| cell.map_or(1, |line| chunk_count(&row_text(&line.text), width));
     let count = count_of(pair.0).max(count_of(pair.1));
     if !rows.wants(count) {
         rows.next += count;
@@ -862,8 +862,8 @@ fn push_side_row(
     // Each side's rows one at a time (lane TUI-W row 4): only the rows up to the window's end are
     // made, and only those inside it are built; the per-line facts once per line.
     let (left_safe, right_safe) = (
-        pair.0.map(|line| display_safe(&line.text)),
-        pair.1.map(|line| display_safe(&line.text)),
+        pair.0.map(|line| row_text(&line.text)),
+        pair.1.map(|line| row_text(&line.text)),
     );
     let (left_text, right_text) = (
         left_safe.as_deref().map(expand_tabs),
@@ -941,7 +941,7 @@ fn inline_row(
     palette: &Palette,
     options: RowOptions,
 ) -> Line<'static> {
-    let safe = display_safe(&line.text);
+    let safe = row_text(&line.text);
     let escaped = needs_escaping(&line.text);
     inline_row_chunk(
         line,
@@ -968,7 +968,7 @@ fn inline_rows(
         return;
     }
     let text_width = inline_text_width(options);
-    let safe = display_safe(&line.text);
+    let safe = row_text(&line.text);
     let count = chunk_count(&safe, text_width);
     if !rows.wants(count) {
         rows.next += count;
@@ -1077,7 +1077,7 @@ fn side_cell(
     let numstr = number.map(|n| n.to_string()).unwrap_or_default();
     let field = format!("{numstr:>w$} ", w = col.num);
     let text_width = side_text_width(col);
-    let shown = drawn_clip(&display_safe(&line.text), text_width);
+    let shown = drawn_clip(&row_text(&line.text), text_width);
     let escaped = needs_escaping(&line.text);
     clip_spans(
         side_cell_spans(
@@ -3033,13 +3033,13 @@ mod tests {
         }
     }
 
-    /// Register KI-299, closed by lane TUI-W row 5: a character the terminal library paints in no
-    /// cell (a combining mark with no base before it) is seen by the look-alike judgement, which
-    /// reads the renderer's own cells: the removed `U+0301 X` and the added `U+0300 X` both paint
-    /// `X` and carry the note, inline and side by side, wrap off and on (0.11.1 and 0.11.2 gave
-    /// none).
+    /// Register KI-299, closed by lane TUI-W rows 5 and 6: a character the terminal library paints
+    /// in no cell (a combining mark with no base before it) is shown as its code point, so the
+    /// removed `U+0301 X` and the added `U+0300 X` no longer both paint `X`: the rows show
+    /// `\u{0301}X` and `\u{0300}X`, inline and side by side, wrap off and on (0.11.1 and 0.11.2
+    /// showed `X` twice, with no note).
     #[test]
-    fn a_mark_with_no_base_is_seen_by_the_look_alike_note() {
+    fn a_mark_with_no_base_is_shown_as_its_code_point() {
         let patch = "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n c0\n-\u{301}X\n+\u{300}X\n";
         let mut app = ReviewApp::from_review(&parse(patch).unwrap());
         for side in [false, true] {
@@ -3052,9 +3052,9 @@ mod tests {
                 }
                 let pane = pane_rows(&app, 100, 30);
                 let what = format!("side {side}, wrap {wrap}: {pane:#?}");
-                assert!(pane.iter().any(|r| r.contains("- X")), "{what}");
-                assert!(pane.iter().any(|r| r.contains("+ X")), "{what}");
-                assert!(pane.iter().any(|r| r.contains("\\ differs")), "{what}");
+                assert!(pane.iter().any(|r| r.contains("- \\u{0301}X")), "{what}");
+                assert!(pane.iter().any(|r| r.contains("+ \\u{0300}X")), "{what}");
+                assert!(!pane.iter().any(|r| r.contains("\\ differs")), "{what}");
             }
         }
     }

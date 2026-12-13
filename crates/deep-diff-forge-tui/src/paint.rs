@@ -12,11 +12,12 @@
 //! Both doors also expand tabs ([`expand_tabs`]): `display_safe` keeps a tab, and ratatui
 //! drops it as a control character, which hid tab indentation in the inline view.
 
+use crate::cells::{TOKEN_CLOSE, TOKEN_OPEN};
 use crate::theme::Palette;
 use deep_diff_forge_core::display_safe;
 use deep_diff_forge_projection::expand_tabs;
 use deep_diff_forge_syntax::{HighlightClass, Language, highlight};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -42,11 +43,61 @@ pub fn row_spans(
     palette: &Palette,
     base: Style,
 ) -> Vec<Span<'static>> {
-    if escaped {
+    if shown.contains([TOKEN_OPEN, TOKEN_CLOSE]) {
+        token_spans(shown, palette, base)
+    } else if escaped {
         vec![Span::styled(expand_tabs(shown).into_owned(), base)]
     } else {
         themed_spans(language, shown, palette, base)
     }
+}
+
+/// The style of a token (lane TUI-W row 6): the cockpit's own, reversed, which no source text
+/// takes, so a source line that spells `\u{0301}` is not drawn as one.
+#[must_use]
+pub fn token_style(palette: &Palette) -> Style {
+    Style::default()
+        .fg(palette.accent)
+        .add_modifier(Modifier::REVERSED)
+}
+
+/// The spans of a row that holds a token or part of one (a wrapped row can begin inside a token
+/// or end inside one): the text between [`TOKEN_OPEN`] and [`TOKEN_CLOSE`] in the token style,
+/// the rest unhighlighted in `base` (as an escaped row), the two marks taken out.
+fn token_spans(shown: &str, palette: &Palette, base: Style) -> Vec<Span<'static>> {
+    let shown = expand_tabs(shown);
+    // A row that closes a token before it opens one begins inside it.
+    let mut inside = match (shown.find(TOKEN_CLOSE), shown.find(TOKEN_OPEN)) {
+        (Some(close), Some(open)) => close < open,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let mut out = Vec::new();
+    let mut piece = String::new();
+    let flush = |piece: &mut String, out: &mut Vec<Span<'static>>, inside: bool| {
+        if !piece.is_empty() {
+            let style = if inside { token_style(palette) } else { base };
+            out.push(Span::styled(std::mem::take(piece), style));
+        }
+    };
+    for c in shown.chars() {
+        match c {
+            TOKEN_OPEN => {
+                flush(&mut piece, &mut out, inside);
+                inside = true;
+            }
+            TOKEN_CLOSE => {
+                flush(&mut piece, &mut out, inside);
+                inside = false;
+            }
+            c => piece.push(c),
+        }
+    }
+    flush(&mut piece, &mut out, inside);
+    if out.is_empty() {
+        out.push(Span::styled(String::new(), base));
+    }
+    out
 }
 
 /// Whether [`display_safe`] changes `raw`: it holds a terminal-unsafe or a Trojan-Source
