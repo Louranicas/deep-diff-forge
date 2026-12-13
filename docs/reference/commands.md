@@ -218,11 +218,18 @@ reads source · grounding word · file, and every body row of an agent's note bo
 
 Large patches can still be expensive to redraw. In two tmux runs at 80×20 with 300,000 keycap pairs
 inline, the first `j` press used 114 CPU ticks and the next five used 30–34 each, compared with 1–2
-per press before TUI-W. With 20,000 flag pairs, `j` used 2–3 ticks inline at 80×20 and 15–16 side by
-side at 100×20, compared with 1–2 in either view before TUI-W. On a separate 300,001-pair patch at
-80×20, toggling wrap used 232–301 ticks per press and switching layouts used 233–240, compared with
-30–56 and 27–34 respectively before TUI-W. These figures measure the cockpit's CPU use per key
-press. Elapsed response time depends on the machine and its load.
+per press on the earlier development build (commit `d8acb3f7`). With 20,000 flag pairs, `j` used 2–3
+ticks inline at 80×20 and 15–16 side by side at 100×20, compared with 1–2 in either view on that
+earlier build. On a separate 300,001-pair patch at 80×20, toggling wrap used 232–301 ticks per press
+and switching layouts used 233–240, compared with 30–56 and 27–34 respectively on that earlier
+build. These figures measure the cockpit's CPU use per key press. Elapsed response time depends on
+the machine and its load.
+
+In side-by-side view, unchanged context lines can fill the document cache because each counts as a
+pair of equal lines. The cache holds up to 524,288 pairs. Later pairs may need to be compared again
+on each redraw. At 100×20, each `j` press used 154–175 CPU ticks on a 986,435-line patch that filled
+the cache before the last 100,000 keycap pairs. A shorter 800,003-line patch with the same final
+100,000 pairs stayed within the limit and used 79–83 ticks per press.
 
 ## Source files
 
