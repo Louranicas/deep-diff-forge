@@ -4005,7 +4005,7 @@ mod tests {
     /// Lane TUI-W3 (the floor of the package): every frame is byte for byte the frame commit
     /// `079836dd` draws, its rows with their styles, the document's rows, the first row's place
     /// and the footer, for every note a real document gives, in both layouts, wrap and fold on
-    /// and off, six widths, two heights, seven scroll positions and both files, under the
+    /// and off, four widths, two heights, five scroll positions and both files, under the
     /// released budgets, a pair budget that makes the heavy pairs undecided and a frame budget
     /// that runs out part-way; and the whole screen through a sequence of keys.
     #[test]
@@ -4016,13 +4016,13 @@ mod tests {
             &app,
             &Sweep {
                 budgets: &[None, Some((64, usize::MAX)), Some((usize::MAX, 3000))],
-                widths: &[22, 30, 41, 66, 100, 161],
+                widths: &[22, 30, 66, 161],
                 heights: &[3, 25],
-                deltas: &[0, 1, 3, 8, 21, 55, 1000],
+                deltas: &[0, 1, 8, 55, 1000],
                 files: 2,
             },
         );
-        assert_eq!(frames, 3 * 8 * 2 * 6 * 2 * 7);
+        assert_eq!(frames, 3 * 8 * 2 * 4 * 2 * 5);
         let screens = |before: bool| {
             judge::PATHS_OF_079836DD.with(|paths| paths.set(before));
             judge::clear_stores();

@@ -224,6 +224,20 @@ impl FrameJudge {
         mode: Mode,
         readings: Readings,
     ) -> Verdict {
+        // Lane TUI-W3 row 2 (KI-427): a pair of equal texts differs, as `judge_with` answers it
+        // before any reading, budget or count, and is kept nowhere; side by side every unchanged
+        // context line is such a pair, and they filled the document's kept answers. Its keep
+        // replaced the kept answers of another document or palette; the claim still does.
+        #[cfg(test)]
+        let before = PATHS_OF_079836DD.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let before = false;
+        if !before && (std::ptr::eq(old, new) || old.text == new.text) {
+            if let Some(doc) = self.document {
+                Kept::claim(doc, palette);
+            }
+            return Verdict::Differ;
+        }
         let key = (
             std::ptr::from_ref(old) as usize,
             std::ptr::from_ref(new) as usize,
@@ -1067,16 +1081,27 @@ impl Kept {
 
     fn keep(document: Document, palette: &Palette, pair: (usize, usize), verdict: StableVerdict) {
         KEPT.with_borrow_mut(|kept| {
-            if kept.of != Some((document, *palette)) {
-                *kept = Kept {
-                    of: Some((document, *palette)),
-                    verdicts: HashMap::new(),
-                };
-            }
+            kept.take_for(document, palette);
             if kept.verdicts.len() < KEPT_PAIRS {
                 kept.verdicts.insert(pair, verdict);
             }
         });
+    }
+
+    /// Makes the kept answers `document`'s with `palette`, as a keep does, keeping none (lane
+    /// TUI-W3 row 2: a pair of equal texts).
+    fn claim(document: Document, palette: &Palette) {
+        KEPT.with_borrow_mut(|kept| kept.take_for(document, palette));
+    }
+
+    /// Replaces the kept answers when they are another document's or palette's.
+    fn take_for(&mut self, document: Document, palette: &Palette) {
+        if self.of != Some((document, *palette)) {
+            *self = Kept {
+                of: Some((document, *palette)),
+                verdicts: HashMap::new(),
+            };
+        }
     }
 
     /// The answers kept for the document (tests).
@@ -2341,6 +2366,135 @@ mod tests {
             (0, 1, footer),
             "the next frame: the kept width answer's note, no added reading, the same warning"
         );
+    }
+
+    /// Lane TUI-W3 row 2 (KI-427): side by side, a pair of equal texts (every unchanged context
+    /// line, and a removed and an added line that differ only in their final newline) differs and
+    /// is kept nowhere: after one frame the document's kept answers hold only its pairs of
+    /// different texts, among them a keycap pair whose texts have the same length, still
+    /// width-undecided.
+    #[test]
+    fn equal_texts_differ_and_are_kept_nowhere() {
+        let (old, new) = WIDTH_PAIRS[0];
+        let mut src = String::from("--- a/x.txt\n+++ b/x.txt\n@@ -1,42 +1,42 @@\n");
+        for i in 0..20 {
+            let _ = write!(src, "-a{i} x\n+a{i} y\n c{i}\n");
+        }
+        let _ = write!(
+            src,
+            "-{old}\n+{new}\n-e\n\\ No newline at end of file\n+e\n"
+        );
+        let mut app = ReviewApp::from_review(&parse(&src).unwrap());
+        app.handle(AppEvent::ToggleLayout);
+        assert_eq!(app.layout(), LayoutMode::SideBySide);
+        clear_stores();
+        let w = super::super::diff_window(&app, &palette(), 100, 0, 80);
+        let notes = w
+            .lines
+            .iter()
+            .filter(|row| {
+                row.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .contains("look-alike judgement undecided")
+            })
+            .count();
+        assert_eq!(
+            notes, 1,
+            "a pair of different texts was answered as a pair of equal texts"
+        );
+        assert_eq!(
+            Kept::len(),
+            21,
+            "a pair of equal texts was kept, or a pair of different texts was not"
+        );
+        let same = pair("same", "same");
+        let doc = Document {
+            id: u64::MAX - 17,
+            width: 100,
+            side: true,
+            wrap: false,
+        };
+        for (old, new) in [(&same.0, &same.1), (&same.0, &same.0)] {
+            let mut frame = FrameJudge::of(doc);
+            reset_counters();
+            let verdict = frame.judge(
+                old,
+                new,
+                Language::Unsupported,
+                &palette(),
+                side(100, false),
+            );
+            assert_eq!(verdict, Verdict::Differ);
+            assert_eq!(
+                (
+                    frame.spent,
+                    frame.skipped,
+                    frame.exhausted,
+                    ADMIT_CHARS.with(std::cell::Cell::get)
+                ),
+                (0, 0, false, 0),
+                "a pair of equal texts was counted"
+            );
+            assert!(
+                Kept::get(
+                    doc,
+                    &palette(),
+                    (
+                        std::ptr::from_ref(old) as usize,
+                        std::ptr::from_ref(new) as usize
+                    )
+                )
+                .is_none()
+            );
+        }
+    }
+
+    /// Lane TUI-W3 row 2: a pair of equal texts, kept nowhere, still makes the kept answers its
+    /// document's, as its keep did before: another document's answers are not read again after a
+    /// frame of the first.
+    #[test]
+    fn an_equal_text_pair_claims_the_kept_answers_as_its_keep_did() {
+        let pal = palette();
+        let mode = inline(100, false);
+        let (a, b) = (
+            Document {
+                id: u64::MAX - 18,
+                width: 100,
+                side: false,
+                wrap: false,
+            },
+            Document {
+                id: u64::MAX - 19,
+                width: 100,
+                side: false,
+                wrap: false,
+            },
+        );
+        let (old, new) = WIDTH_PAIRS[0];
+        let keycap = pair(old, new);
+        let same = pair("same", "same");
+        let key = (
+            std::ptr::from_ref(&keycap.0) as usize,
+            std::ptr::from_ref(&keycap.1) as usize,
+        );
+        for before in [true, false] {
+            PATHS_OF_079836DD.with(|paths| paths.set(before));
+            clear_stores();
+            FrameJudge::of(a).judge(&keycap.0, &keycap.1, Language::Unsupported, &pal, mode);
+            assert_eq!(
+                Kept::get(a, &pal, key),
+                Some(Verdict::Undecided(Why::Width))
+            );
+            FrameJudge::of(b).judge(&same.0, &same.1, Language::Unsupported, &pal, mode);
+            PATHS_OF_079836DD.with(|paths| paths.set(false));
+            assert_eq!(
+                Kept::get(a, &pal, key),
+                None,
+                "before {before}: a frame of another document left the first one's kept answers"
+            );
+        }
     }
 
     /// Lane TUI-W fix round, row 9 (L3): the memo's bounds. Its bytes: the texts and a 128-byte
