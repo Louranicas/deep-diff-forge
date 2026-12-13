@@ -1162,3 +1162,105 @@ mod tests {
         assert_eq!(judge(&old, &new, inline(60, false)), Verdict::Alike);
     }
 }
+
+/// The floor on a corpus (lane TUI-W, ruling 1): for every paired line of every patch in the
+/// list `DDF_TUIW_CORPUS` names (one path a line, relative to the list's directory or absolute),
+/// in four modes, a pair the base's reading finds alike gets the look-alike note; the pairs that
+/// get a note the base's reading does not give are counted and the first named. Run it in release:
+/// `DDF_TUIW_CORPUS=… cargo test --release -p deep-diff-forge-tui -- --ignored the_floor_on_a_corpus --nocapture`.
+#[cfg(test)]
+mod corpus {
+    use super::*;
+    use deep_diff_forge_core::PatchLineKind;
+
+    #[test]
+    #[ignore = "reads a corpus named by DDF_TUIW_CORPUS"]
+    #[expect(clippy::disallowed_methods, reason = "test: the corpus list's path")]
+    fn the_floor_on_a_corpus() {
+        let Ok(corpus_list) = std::env::var("DDF_TUIW_CORPUS") else {
+            return;
+        };
+        let root = std::path::Path::new(&corpus_list)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let palette = crate::theme::ThemeKind::Dark.palette();
+        let opts = |width: usize, side: bool, wrap: bool| RowOptions {
+            fold: true,
+            side,
+            width,
+            wrap_lines: wrap,
+            gutter: 4,
+        };
+        let modes = [
+            ("inline 51 cells", Mode::Inline(opts(66, false, false))),
+            ("inline 51 cells wrap", Mode::Inline(opts(66, false, true))),
+            (
+                "side 23 cells",
+                Mode::Side(opts(65, true, false).col(), false),
+            ),
+            (
+                "side 23 cells wrap",
+                Mode::Side(opts(65, true, true).col(), true),
+            ),
+        ];
+        let (mut pairs, mut lost, mut added) =
+            (0_usize, 0_usize, std::collections::BTreeMap::new());
+        let mut named: Vec<String> = Vec::new();
+        for rel in std::fs::read_to_string(&corpus_list).unwrap().lines() {
+            let Ok(bytes) = std::fs::read(root.join(rel)) else {
+                continue;
+            };
+            let decoded = deep_diff_forge_patch::decode(&bytes);
+            let Ok(files) = deep_diff_forge_patch::parse_decoded(
+                &decoded,
+                deep_diff_forge_patch::ParseOptions::default(),
+            ) else {
+                continue;
+            };
+            for file in &files {
+                let lang = deep_diff_forge_syntax::detect_language(&file.path);
+                for hunk in &file.patch_twin.hunks {
+                    let partner = super::super::partners(&hunk.lines);
+                    for (new, old) in hunk.lines.iter().zip(partner) {
+                        let Some(old) = old.map(|k| &hunk.lines[k]) else {
+                            continue;
+                        };
+                        debug_assert_eq!(new.kind, PatchLineKind::Added);
+                        pairs += 1;
+                        for (name, mode) in modes {
+                            let (painted, wrap) = mode.painted();
+                            let base =
+                                super::super::paints_alike(&old.text, &new.text, painted, wrap);
+                            let verdict =
+                                FrameJudge::default().judge(old, new, lang, &palette, mode);
+                            if base && verdict != Verdict::Alike {
+                                lost += 1;
+                                named.push(format!(
+                                    "LOST {name}: {rel}: {:?} / {:?} -> {verdict:?}",
+                                    old.text, new.text
+                                ));
+                            }
+                            if !base && verdict.note().is_some() {
+                                *added
+                                    .entry(format!("{name}: {verdict:?}"))
+                                    .or_insert(0_usize) += 1;
+                                if named.len() < 40 {
+                                    named.push(format!(
+                                        "ADDED {name} {verdict:?}: {rel}: {:?} / {:?}",
+                                        old.text, new.text
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("pairs {pairs}; lost {lost}; added {added:?}");
+        for n in &named {
+            println!("{}", n.chars().take(400).collect::<String>());
+        }
+        assert_eq!(lost, 0);
+    }
+}
