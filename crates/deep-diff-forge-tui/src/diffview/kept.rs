@@ -187,6 +187,21 @@ impl<K: PartialEq + Copy, V: Copy> Tables<K, V> {
             if self.views[at].answers.try_reserve(1).is_err() {
                 return;
             }
+            // The steady sum again, from the capacities the tables now have.
+            loop {
+                match self.array_bytes() {
+                    Some(steady) if steady <= limits.table_bytes => break,
+                    Some(_) if self.drop_least_recent(Some(key)) => {}
+                    _ => {
+                        self.views.retain(|view| view.key != *key);
+                        return;
+                    }
+                }
+            }
+            let Some(now_at) = self.position(key) else {
+                return;
+            };
+            at = now_at;
         }
         self.views[at].answers.insert(pair, answer);
     }
@@ -324,9 +339,12 @@ mod tests {
     }
 
     /// Vesper's answer 1, layer 2: the growth rule this file predicts is the standard library's.
-    /// Every growth of a table to [`KEPT_PAIRS`] entries is predicted exactly, and the steady and
-    /// growing sums follow from it; a toolchain whose hash table grows otherwise fails here, and
-    /// then needs a new counting-allocator receipt and reviewed constants.
+    /// Every growth of a table to [`KEPT_PAIRS`] entries is predicted exactly, and at every growth
+    /// of two parser-maximum views kept under the released limits the steady sum is the sum of the
+    /// tables' actual capacities and the transient sum (the steady sum and the replacement array)
+    /// is under the byte ceiling, so both views stay whole. When this member fails, the formula no
+    /// longer holds for the toolchain: a new external counting-allocator receipt is owed, and the
+    /// constants are reviewed again.
     #[test]
     fn the_growth_rule_is_the_standard_librarys() {
         let mut map: HashMap<Pair, A> = HashMap::new();
@@ -365,6 +383,45 @@ mod tests {
             full + half + full <= KEPT_TABLE_BYTES,
             "two parser-maximum views cannot grow under the byte ceiling"
         );
+        let mut tables: Tables<u8, A> = Tables::default();
+        let mut boundaries = 0;
+        for view in [1, 2] {
+            for k in 0..KEPT_PAIRS {
+                let before = tables.capacity_of(&view).unwrap_or(0);
+                let full = tables.entries_of(&view).unwrap_or(0) == before;
+                let steady = tables.array_bytes().unwrap();
+                let sum: usize = [1, 2]
+                    .iter()
+                    .filter_map(|key| tables.capacity_of(key))
+                    .map(|capacity| array_bytes_of::<A>(capacity).unwrap())
+                    .sum();
+                assert_eq!(
+                    steady, sum,
+                    "the steady sum is not the tables' actual capacities"
+                );
+                tables.keep(7, &view, (k, k), A::Yes, Limits::RELEASED);
+                if full && before > 0 {
+                    let predicted = next_capacity(before).unwrap();
+                    let transient = steady + array_bytes_of::<A>(predicted).unwrap();
+                    assert!(
+                        transient <= KEPT_TABLE_BYTES,
+                        "a growth from {before} needs {transient} bytes, over the ceiling"
+                    );
+                    assert_eq!(
+                        tables.capacity_of(&view),
+                        Some(predicted),
+                        "the kept table grew from {before} to a capacity this file does not predict"
+                    );
+                    boundaries += 1;
+                }
+            }
+        }
+        assert_eq!(
+            (tables.entries_of(&1), tables.entries_of(&2), boundaries),
+            (Some(KEPT_PAIRS), Some(KEPT_PAIRS), 36),
+            "two parser-maximum views are not both kept whole"
+        );
+        assert_eq!(tables.array_bytes(), Some(2 * 26_214_416));
     }
 
     /// Vesper's member 5: the least recently used view goes whole, by a fifth view, by the
