@@ -6,6 +6,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (lane TUI-W3: the cockpit's per-key cost on large patches)
+
+- **Note rows and context pairs cost less per key** (registers KI-428, KI-427). Each frame wraps
+  a note once for its indent and width and builds note rows only inside the window; a pair of
+  equal texts, such as an unchanged context line side by side, is answered without being stored,
+  so context lines no longer fill the document's 524,288-pair cache. The frames are unchanged. In
+  tmux at 80×20 with 300,000 keycap pairs inline, a `j` or Ctrl-d press after the first used 6–8
+  CPU ticks, against 31–60 on the previous development build (commit `079836dd`) and 1–2 on the
+  earlier one (commit `d8acb3f7`). Side by side at 100×20, on a 986,435-line patch whose context
+  lines filled the cache before its last 100,000 keycap pairs, a press used 10–12 ticks, against
+  154–261 and 2–4. Toggling wrap, layout or theme still recomputes every pair.
+
 ### Changed (lane TUI-W: the cockpit's one width and its look-alike judgement)
 
 - **One width: the renderer's** (register KI-300). The cockpit measured its rows with
