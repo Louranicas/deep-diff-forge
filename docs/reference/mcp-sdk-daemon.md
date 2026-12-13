@@ -23,7 +23,13 @@ acquisition. Git can refresh cached stat data for a `working_tree` read of `revi
 (the index, when a tracked file's time changed and its content did not, as a plain `git diff`
 does; a Git command of the user's at the same instant can fail on `index.lock`). With a split
 index, staged reads and untracked listings can also update the shared index file's
-modification time, and a refresh then also writes `sharedindex.*` files. The server checks a
+modification time, and a refresh then also writes `sharedindex.*` files.
+With a sparse index, a `working_tree` read of `review_change` over RPC, MCP or the daemon socket
+can update existing tree objects' modification times and write a new tree object into the
+repository's object store. The new object was observed in the changed fixture with Git 2.56.1 on
+Linux at the lane base and on the 0.11.2 candidate. This sparse-index effect was not measured on
+0.11.1, on macOS or with another Git version (`SECURITY.md`, L2d).
+The server checks a
 repository once, before Git reads it (where it lies, and which filters its configuration
 defines): a process that can write under an allowed root while a call runs can have a filter
 written into the configuration after that run, or a checked path replaced by a link read (a

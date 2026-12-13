@@ -15,6 +15,10 @@
 //! runs to a `··· N unchanged lines ···` marker. Rows are syntax-coloured via
 //! [`crate::paint`] (terminal-safe), tinted by change kind.
 
+use crate::cells::{
+    DrawnChunks, drawn_clip, drawn_fit, drawn_row_count, drawn_width, drawn_width_past, drawn_wrap,
+    row_text, row_text_head,
+};
 use crate::paint::{needs_escaping, row_spans, safe_span};
 use crate::state::{LayoutMode, ReviewApp};
 use crate::theme::Palette;
@@ -24,13 +28,16 @@ use deep_diff_forge_core::{
 };
 use deep_diff_forge_graph::change_counts;
 use deep_diff_forge_projection::{
-    LOSSY, NO_NEWLINE, RENDERS_ALIKE, cell_width, clip_cells, expand_tabs, fit_cells, gutter_width,
-    line_notes, renders_alike, wrap_cells,
+    LOSSY, NO_NEWLINE, cell_width, expand_tabs, gutter_width, line_notes, renders_alike,
 };
 use deep_diff_forge_syntax::{Language, detect_language};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::ops::Range;
+
+mod judge;
+
+use judge::{FrameJudge, Mode};
 
 /// Context runs strictly longer than this collapse to one fold marker.
 const FOLD_CONTEXT: usize = 6;
@@ -43,6 +50,50 @@ pub(crate) struct DocumentWindow {
     pub(crate) total: usize,
     /// The document row shown first (`lines[0]`).
     pub(crate) offset: usize,
+    /// The frame's footer, when its added width-model work was cut short (lane TUI-W row 5 and fix
+    /// round row 5; Vesper's answers 3 and 4).
+    pub(crate) footer: Option<Footer>,
+}
+
+/// Sets this thread's look-alike budgets (tests of other modules).
+#[cfg(test)]
+pub(crate) fn set_test_budgets(budgets: Option<(usize, usize)>) {
+    judge::TEST_BUDGETS.with(|b| b.set(budgets));
+}
+
+/// The frame's budget footer (Vesper's answer 4, §3): the long warning whenever its whole wrapped
+/// text and at least one document row fit; else the compact two rows; below 22 by 3 inner cells,
+/// a resize state and no document. Never a prefix of either form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Footer {
+    /// Rows of their own at the pane's foot, whole; `lines` holds that many rows fewer than the
+    /// height asked for, at least one.
+    Rows(Vec<String>),
+    /// The pane is too small for a document row and the compact footer: the resize text, where it
+    /// fits whole (`RESIZE` from 6 columns, `Resize pane (22x3)` from 18), and no document row.
+    Resize(Option<&'static str>),
+}
+
+/// The footer for `skipped` base-only pairs in an inner pane of `width` by `height` cells.
+fn footer_for(skipped: usize, width: usize, height: usize) -> Footer {
+    let (min_width, min_height) = judge::FOOTER_MIN;
+    if width < min_width || height < min_height {
+        return Footer::Resize(if height == 0 {
+            None
+        } else if width >= judge::RESIZE_LONG.len() {
+            Some(judge::RESIZE_LONG)
+        } else if width >= judge::RESIZE_SHORT.len() {
+            Some(judge::RESIZE_SHORT)
+        } else {
+            None
+        });
+    }
+    let long = wrap(&judge::long_summary(skipped), width);
+    if long.len() < height {
+        Footer::Rows(long)
+    } else {
+        Footer::Rows(judge::compact_summary(skipped))
+    }
 }
 
 /// The document rows from the selected file's section start plus `delta`, at most `height`
@@ -56,18 +107,37 @@ pub(crate) fn diff_window(
     height: usize,
 ) -> DocumentWindow {
     let mut count = Rows::new(0..0, false);
+    count.judge = FrameJudge::of(judge::Document {
+        id: app.document_id(),
+        width,
+        side: app.layout() == LayoutMode::SideBySide,
+        wrap: app.wrap_lines(),
+    });
     let sections = document(&mut count, app, palette, width, None);
     let total = count.next;
     let base = sections
         .get(app.selected_index())
         .map_or(0, |section| section.start);
     let offset = base.saturating_add(delta).min(total.saturating_sub(1));
+    // The frame's judgements are made once, by the count walk, in document order; the window walk
+    // reads them (its walk skips the sections before the window).
+    let footer = count
+        .judge
+        .skipped_when_spent()
+        .map(|skipped| footer_for(skipped, width, height));
+    let height = match &footer {
+        Some(Footer::Rows(rows)) => height - rows.len(),
+        Some(Footer::Resize(_)) => 0,
+        None => height,
+    };
     let mut rows = Rows::new(offset..offset.saturating_add(height), true);
+    rows.judge = std::mem::take(&mut count.judge);
     document(&mut rows, app, palette, width, Some(&sections));
     DocumentWindow {
         lines: rows.lines,
         total,
         offset,
+        footer,
     }
 }
 
@@ -93,6 +163,8 @@ struct Rows {
     window: Range<usize>,
     stop: bool,
     lines: Vec<Line<'static>>,
+    /// The frame's look-alike judgements and its added-work budget (lane TUI-W row 5).
+    judge: FrameJudge,
 }
 
 impl Rows {
@@ -102,6 +174,7 @@ impl Rows {
             window,
             stop,
             lines: Vec::new(),
+            judge: FrameJudge::default(),
         }
     }
 
@@ -302,7 +375,14 @@ fn push_inline(
         }
         flush_inline_ctx(rows, &mut ctx, lang, palette, options);
         inline_rows(rows, line, lang, palette, options);
-        inline_notes(rows, line, pair.map(|r| &hunk.lines[r]), palette, options);
+        inline_notes(
+            rows,
+            line,
+            pair.map(|r| &hunk.lines[r]),
+            lang,
+            palette,
+            options,
+        );
     }
     flush_inline_ctx(rows, &mut ctx, lang, palette, options);
 }
@@ -335,48 +415,187 @@ fn partners(lines: &[PatchLine]) -> Vec<Option<usize>> {
     paired
 }
 
-/// The payload rows a line paints with `painted` text cells: none when there is no cell; with
-/// wrap on, the rows `wrap_cells` gives at that width (a grapheme wider than it painted as `?`,
-/// tabs as four spaces); else the one row cut at the edge. Trailing rows that paint only blanks
-/// are left out.
-fn painted_rows(text: &str, painted: usize, wrap_lines: bool) -> Vec<String> {
-    if painted == 0 {
-        return Vec::new();
+/// One line's payload rows as the base's look-alike reading counts them, one at a time (lane
+/// TUI-W row 3; Vesper's answer 8): with wrap on, the rows `projection::wrap_cells` gives at
+/// `painted` cells (a grapheme wider than that as `?`); else the one row `projection::clip_cells`
+/// gives. Built on the line's safe text with its tabs expanded, as those functions expand them, and
+/// measured as they measure (`projection::cell_width` of each grapheme): the base's reading is
+/// kept as it was, and only its rows are no longer built all at once (a 31 MiB pair, wrapped side
+/// by side at 40 columns, held 1.25 GB). `painted` is at least one.
+struct BaseRows<'a> {
+    graphemes: unicode_segmentation::Graphemes<'a>,
+    /// The declared width model the rows are measured in (lane TUI-W row 5): the base's
+    /// `projection::cell_width`, or unicode-width's CJK reading.
+    width_of: fn(&str) -> usize,
+    width: usize,
+    wrap: bool,
+    pending: Option<&'a str>,
+    given: usize,
+    done: bool,
+}
+
+impl<'a> BaseRows<'a> {
+    fn new(expanded: &'a str, painted: usize, wrap: bool, width_of: fn(&str) -> usize) -> Self {
+        use unicode_segmentation::UnicodeSegmentation;
+        Self {
+            graphemes: expanded.graphemes(true),
+            width_of,
+            width: painted.max(1),
+            wrap,
+            pending: None,
+            given: 0,
+            done: false,
+        }
     }
-    let safe = display_safe(text);
-    let mut rows = if wrap_lines {
-        wrap_cells(&safe, painted)
-    } else {
-        vec![clip_cells(&safe, painted)]
-    };
-    while rows
-        .last()
-        .is_some_and(|row| row.is_empty() || renders_alike(row, "", str::to_owned))
-    {
-        rows.pop();
+}
+
+// The largest row capacity a `BaseRows` gave on this thread (lane TUI-W row 3: the retained
+// state of the streamed reading, measured by its member).
+#[cfg(test)]
+thread_local! {
+    static BASE_ROW_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Iterator for BaseRows<'_> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        let row = self.next_row();
+        #[cfg(test)]
+        if let Some(row) = &row {
+            BASE_ROW_PEAK.with(|peak| peak.set(peak.get().max(row.capacity())));
+        }
+        row
     }
-    rows
+}
+
+impl BaseRows<'_> {
+    fn next_row(&mut self) -> Option<String> {
+        if self.done {
+            return None;
+        }
+        let mut row = String::new();
+        let mut used = 0;
+        if !self.wrap {
+            self.done = true;
+            for grapheme in self.graphemes.by_ref() {
+                let cells = (self.width_of)(grapheme);
+                if used + cells > self.width {
+                    break;
+                }
+                row.push_str(grapheme);
+                used += cells;
+            }
+            return Some(row);
+        }
+        loop {
+            let Some(grapheme) = self.pending.take().or_else(|| self.graphemes.next()) else {
+                self.done = true;
+                return (!row.is_empty() || self.given == 0).then(|| {
+                    self.given += 1;
+                    row
+                });
+            };
+            let cells = (self.width_of)(grapheme);
+            if used + cells > self.width && !row.is_empty() {
+                self.pending = Some(grapheme);
+                self.given += 1;
+                return Some(row);
+            }
+            if cells > self.width {
+                row.push('?');
+                used += 1;
+            } else {
+                row.push_str(grapheme);
+                used += cells;
+            }
+        }
+    }
+}
+
+/// Whether a payload row paints only blanks (nothing, spaces or space separators).
+fn blank_row(row: &str) -> bool {
+    row.is_empty() || renders_alike(row, "", str::to_owned)
 }
 
 /// Whether two different lines paint the same payload rows in this mode: the look-alike
 /// judgement on the rows as they will be painted (after tab expansion, cutting or wrapping, and
 /// the `?` for a grapheme wider than the cells left), old against new, row for row, each row's
-/// trailing blanks and space separators read as blanks (lane TUI, TUI-04c: with wrap on and one
-/// text cell, `界` against `国` painted `?` twice with no note, because the judgement read the
-/// text before wrapping). The quick "no" of [`surely_differs`] holds in every mode: an ASCII
-/// glyph in a painted cell is painted as itself.
+/// trailing blanks and space separators read as blanks, rows that paint only blanks at the end of
+/// either line left out (lane TUI, TUI-04c: with wrap on and one text cell, `界` against `国`
+/// painted `?` twice with no note, because the judgement read the text before wrapping). The quick
+/// "no" of [`quick_witness`] holds in every mode: an ASCII glyph in a painted cell is painted as
+/// itself. The rows are read a pair at a time ([`BaseRows`]): two rows are alike when their seen
+/// cells are the same, and a row with no partner must be blank; the answer is the one the whole
+/// rows gave (`paints_alike_whole`, kept under test as the oracle; lane TUI-W row 3).
+#[cfg(test)]
 fn paints_alike(old: &str, new: &str, painted: usize, wrap_lines: bool) -> bool {
-    if old == new || surely_differs(old, new, judged_limit(painted, wrap_lines)) {
-        return false;
+    base_reading(old, new, painted, wrap_lines).alike
+}
+
+/// The base's reading's answer, and where its quick "no" found the lines' first difference (lane
+/// TUI-W row 5: the quick proof of the added readings reuses that witness and scans no prefix
+/// again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BaseAnswer {
+    alike: bool,
+    /// The byte where the lines first differ, when the base's quick "no" answered.
+    witness: Option<usize>,
+}
+
+/// The base's look-alike reading (`paints_alike`), with its quick "no"'s witness.
+fn base_reading(old: &str, new: &str, painted: usize, wrap_lines: bool) -> BaseAnswer {
+    let differ = |witness| BaseAnswer {
+        alike: false,
+        witness,
+    };
+    if old == new {
+        return differ(None);
     }
-    let (a, b) = (
-        painted_rows(old, painted, wrap_lines),
-        painted_rows(new, painted, wrap_lines),
-    );
-    a.len() == b.len()
-        && a.iter()
-            .zip(&b)
-            .all(|(x, y)| x == y || renders_alike(x, y, str::to_owned))
+    if let Some(at) = quick_witness(old, new, judged_limit(painted, wrap_lines)) {
+        return differ(Some(at));
+    }
+    if painted == 0 {
+        return BaseAnswer {
+            alike: true,
+            witness: None,
+        };
+    }
+    BaseAnswer {
+        alike: reads_alike(old, new, painted, wrap_lines, cell_width),
+        witness: None,
+    }
+}
+
+/// The string reading of the declared width model `width_of`: both lines' rows (cut, or wrapped
+/// at `painted` cells, `?` for a grapheme wider than a row), read a pair at a time; rows alike when
+/// their seen cells are the same, a row with no partner blank. `painted` is at least one.
+fn reads_alike(
+    old: &str,
+    new: &str,
+    painted: usize,
+    wrap_lines: bool,
+    width_of: fn(&str) -> usize,
+) -> bool {
+    let (old_safe, new_safe) = (display_safe(old), display_safe(new));
+    let (old_text, new_text) = (expand_tabs(&old_safe), expand_tabs(&new_safe));
+    let mut old_rows = BaseRows::new(&old_text, painted, wrap_lines, width_of);
+    let mut new_rows = BaseRows::new(&new_text, painted, wrap_lines, width_of);
+    loop {
+        match (old_rows.next(), new_rows.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if x != y && !renders_alike(&x, &y, str::to_owned) {
+                    return false;
+                }
+            }
+            (Some(row), None) | (None, Some(row)) => {
+                if !blank_row(&row) {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 /// The limit of the look-alike judgement: the text cells really painted, none included, and no
@@ -391,7 +610,7 @@ fn judged_limit(painted: usize, wrap_lines: bool) -> Option<usize> {
 /// readable inside the pane, on its own side (lane TUI closing, row 1: at 40 columns a nine-digit
 /// gutter pushed a side-by-side warning past the pane's edge).
 fn note_indent(indent: usize, cells: usize, note: &str) -> usize {
-    let longest = note.split_whitespace().map(cell_width).max().unwrap_or(0);
+    let longest = note.split_whitespace().map(drawn_width).max().unwrap_or(0);
     if cells.saturating_sub(indent) >= longest {
         indent
     } else {
@@ -407,18 +626,18 @@ fn inline_notes(
     rows: &mut Rows,
     line: &PatchLine,
     pair: Option<&PatchLine>,
+    lang: Language,
     palette: &Palette,
     options: RowOptions,
 ) {
-    let alike = pair.is_some_and(|old| {
-        paints_alike(
-            &old.text,
-            &line.text,
-            inline_text_cells(options),
-            options.wrap_lines,
-        )
+    // The look-alike judgement (lane TUI-W row 5): the base's reading first, then the declared
+    // width models; its note, if any, after the flags'.
+    let judged = pair.and_then(|old| {
+        rows.judge
+            .judge(old, line, lang, palette, Mode::Inline(options))
+            .note()
     });
-    for note in line_notes(line.lossy, line.no_newline).chain(alike.then_some(RENDERS_ALIKE)) {
+    for note in line_notes(line.lossy, line.no_newline).chain(judged) {
         let indent = note_indent(inline_note_indent(options), options.width, note);
         let room = options.width.saturating_sub(indent).max(1);
         for piece in wrap(note, room) {
@@ -432,14 +651,20 @@ fn inline_notes(
     }
 }
 
+/// The base reading's quick "no" (tests).
+#[cfg(test)]
+fn surely_differs(old: &str, new: &str, limit: Option<usize>) -> bool {
+    quick_witness(old, new, limit).is_some()
+}
+
 /// The quick "no" of the look-alike judgement, for the common pair: the first byte where the
 /// lines differ follows printable ASCII (one cell each, unchanged by escaping), lies inside the
 /// `limit` cells shown, is printable ASCII in both lines and a visible glyph in at least one, so
 /// the two rows differ in that cell (a glyph against another glyph or a blank), cut or wrapped.
-/// The count walk judges every pair on every frame.
-fn surely_differs(old: &str, new: &str, limit: Option<usize>) -> bool {
+/// Its answer is that byte (the witness), or none. The count walk judges every pair on every frame.
+fn quick_witness(old: &str, new: &str, limit: Option<usize>) -> Option<usize> {
     let (a, b) = (old.as_bytes(), new.as_bytes());
-    a.iter().zip(b).position(|(x, y)| x != y).is_some_and(|at| {
+    a.iter().zip(b).position(|(x, y)| x != y).filter(|&at| {
         limit.is_none_or(|limit| at < limit)
             && a[..at].iter().all(|c| (0x20..0x7f).contains(c))
             && (0x20..0x7f).contains(&a[at])
@@ -478,12 +703,12 @@ fn flush_inline_ctx(
         } else {
             for line in plain {
                 inline_rows(rows, line, lang, palette, options);
-                inline_notes(rows, line, None, palette, options);
+                inline_notes(rows, line, None, lang, palette, options);
             }
         }
         if let Some(line) = flag {
             inline_rows(rows, line, lang, palette, options);
-            inline_notes(rows, line, None, palette, options);
+            inline_notes(rows, line, None, lang, palette, options);
         }
     }
     ctx.clear();
@@ -510,7 +735,7 @@ fn push_side(
         }
         flush_side_ctx(rows, &mut ctx, lang, palette, col, options);
         push_side_row(rows, pair, lang, palette, col, options.wrap_lines);
-        side_notes(rows, pair, palette, col, options.wrap_lines);
+        side_notes(rows, pair, lang, palette, (col, options.wrap_lines));
     }
     flush_side_ctx(rows, &mut ctx, lang, palette, col, options);
 }
@@ -538,12 +763,12 @@ fn flush_side_ctx<'a>(
         } else {
             for pair in plain {
                 push_side_row(rows, *pair, lang, palette, col, options.wrap_lines);
-                side_notes(rows, *pair, palette, col, options.wrap_lines);
+                side_notes(rows, *pair, lang, palette, (col, options.wrap_lines));
             }
         }
         if let Some(pair) = flag {
             push_side_row(rows, pair, lang, palette, col, options.wrap_lines);
-            side_notes(rows, pair, palette, col, options.wrap_lines);
+            side_notes(rows, pair, lang, palette, (col, options.wrap_lines));
         }
     }
     ctx.clear();
@@ -561,26 +786,29 @@ fn side_text_width(col: Col) -> usize {
     side_text_cells(col).max(1)
 }
 
-/// Spans cut to `cells` terminal cells (whole graphemes) and padded to exactly that: a
-/// side-by-side cell keeps its column when its number field is wider than the column (lane TUI
-/// closing, row 1: the cell pushed the divider and the other side out of the pane).
-fn clip_spans(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
+/// Spans cut to `cells` terminal cells (whole graphemes) and padded to exactly that with blanks of
+/// style `pad`: a side-by-side cell keeps its column when its number field is wider than the
+/// column (lane TUI closing, row 1: the cell pushed the divider and the other side out of the
+/// pane). It is the one place a side's cell is cut and padded to its column, in the renderer's
+/// cells (lane TUI-W row 4b: the text's own pad before it, a second count with no effect on any
+/// frame, is gone).
+fn clip_spans(spans: Vec<Span<'static>>, cells: usize, pad: Style) -> Vec<Span<'static>> {
     let mut out = Vec::with_capacity(spans.len() + 1);
     let mut used = 0;
     for span in spans {
-        let width = cell_width(&span.content);
+        let width = drawn_width(&span.content);
         if used + width <= cells {
             used += width;
             out.push(span);
             continue;
         }
-        let cut = clip_cells(&span.content, cells - used);
-        used += cell_width(&cut);
+        let cut = drawn_clip(&span.content, cells - used);
+        used += drawn_width(&cut);
         out.push(Span::styled(cut, span.style));
         break;
     }
     if used < cells {
-        out.push(Span::raw(" ".repeat(cells - used)));
+        out.push(Span::styled(" ".repeat(cells - used), pad));
     }
     out
 }
@@ -592,9 +820,9 @@ fn clip_spans(spans: Vec<Span<'static>>, cells: usize) -> Vec<Span<'static>> {
 fn side_notes(
     rows: &mut Rows,
     pair: (Option<&PatchLine>, Option<&PatchLine>),
+    lang: Language,
     palette: &Palette,
-    col: Col,
-    wrap_lines: bool,
+    (col, wrap_lines): (Col, bool),
 ) {
     let (left, right) = pair;
     let mut notes: Vec<(Option<&'static str>, Option<&'static str>)> = Vec::new();
@@ -610,9 +838,12 @@ fn side_notes(
     // What the column prints: nothing when no text cell is painted, all of it with wrap on, else
     // cut at its edge.
     if let (Some(l), Some(r)) = pair
-        && paints_alike(&l.text, &r.text, side_text_cells(col), wrap_lines)
+        && let Some(note) = rows
+            .judge
+            .judge(l, r, lang, palette, Mode::Side(col, wrap_lines))
+            .note()
     {
-        notes.push((Some(RENDERS_ALIKE), Some(RENDERS_ALIKE)));
+        notes.push((Some(note), Some(note)));
     }
     for (l, r) in notes {
         // A note starts at the marker column of its cell, after the bar and the number field,
@@ -629,7 +860,7 @@ fn side_notes(
             let cell = |pieces: &[String]| {
                 let text = pieces.get(k).map_or("", String::as_str);
                 Span::styled(
-                    format!("{}{}", " ".repeat(indent), fit_cells(text, room)),
+                    format!("{}{}", " ".repeat(indent), drawn_fit(text, room)),
                     note_style(palette),
                 )
             };
@@ -674,35 +905,81 @@ fn push_side_row(
         return;
     }
     let width = side_text_width(col);
-    let count_of = |cell: Option<&PatchLine>| {
-        cell.map_or(1, |line| chunk_count(&display_safe(&line.text), width))
-    };
+    let count_of =
+        |cell: Option<&PatchLine>| cell.map_or(1, |line| chunk_count(&row_text(&line.text), width));
     let count = count_of(pair.0).max(count_of(pair.1));
     if !rows.wants(count) {
         rows.next += count;
         return;
     }
-    let pieces = |cell: Option<&PatchLine>| {
-        cell.map_or_else(Vec::new, |line| chunks(&display_safe(&line.text), width))
-    };
-    let (left, right) = (pieces(pair.0), pieces(pair.1));
+    // Each side's rows one at a time (lane TUI-W row 4): only the rows up to the window's end are
+    // made, and only those inside it are built; the per-line facts once per line.
+    let (left_safe, right_safe) = (
+        pair.0.map(|line| row_text(&line.text)),
+        pair.1.map(|line| row_text(&line.text)),
+    );
+    let (left_text, right_text) = (
+        left_safe.as_deref().map(expand_tabs),
+        right_safe.as_deref().map(expand_tabs),
+    );
+    let mut left = left_text
+        .as_deref()
+        .map(|text| DrawnChunks::new(text, width));
+    let mut right = right_text
+        .as_deref()
+        .map(|text| DrawnChunks::new(text, width));
+    let escaped = |cell: Option<&PatchLine>| cell.is_some_and(|line| needs_escaping(&line.text));
+    let (left_escaped, right_escaped) = (escaped(pair.0), escaped(pair.1));
     for k in 0..count {
+        if rows.next >= rows.window.end {
+            rows.next += count - k;
+            return;
+        }
+        let (left_piece, right_piece) = (
+            left.as_mut().and_then(Iterator::next),
+            right.as_mut().and_then(Iterator::next),
+        );
         rows.push(|| {
-            let cell = |line: Option<&PatchLine>, pieces: &[String], right_side: bool| match (
-                line,
-                pieces.get(k),
-            ) {
-                (Some(line), Some(piece)) => {
-                    side_cell_text(line, right_side, lang, palette, col, piece, k > 0)
-                }
-                _ => vec![Span::raw(" ".repeat(col.cells))],
-            };
-            let mut spans = cell(pair.0, &left, false);
-            spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
-            spans.extend(cell(pair.1, &right, true));
-            Line::from(spans)
+            side_wrapped_row(
+                pair,
+                (k, left_piece.as_deref(), right_piece.as_deref()),
+                (left_escaped, right_escaped),
+                lang,
+                palette,
+                col,
+            )
         });
     }
+}
+
+/// The `k`th row of a wrapped side-by-side pair from each side's `k`th piece (none past a side's
+/// last row): the pane's row and the judgement's (lane TUI-W row 5).
+fn side_wrapped_row(
+    pair: (Option<&PatchLine>, Option<&PatchLine>),
+    (k, left_piece, right_piece): (usize, Option<&str>, Option<&str>),
+    (left_escaped, right_escaped): (bool, bool),
+    lang: Language,
+    palette: &Palette,
+    col: Col,
+) -> Line<'static> {
+    let cell =
+        |line: Option<&PatchLine>, piece: Option<&str>, right_side: bool, escaped: bool| match (
+            line, piece,
+        ) {
+            (Some(line), Some(piece)) => side_cell_text(
+                line,
+                right_side,
+                lang,
+                palette,
+                col,
+                (piece, k > 0, escaped),
+            ),
+            _ => vec![Span::raw(" ".repeat(col.cells))],
+        };
+    let mut spans = cell(pair.0, left_piece, false, left_escaped);
+    spans.push(Span::styled(" │ ", Style::default().fg(palette.border)));
+    spans.extend(cell(pair.1, right_piece, true, right_escaped));
+    Line::from(spans)
 }
 
 // ===== inline cell =====
@@ -717,8 +994,34 @@ fn inline_row(
     palette: &Palette,
     options: RowOptions,
 ) -> Line<'static> {
-    let safe = display_safe(&line.text);
-    inline_row_chunk(line, lang, palette, options, &expand_tabs(&safe), false)
+    let width = inline_text_width(options);
+    let safe = row_text_head(&line.text, width);
+    let escaped = needs_escaping(&line.text);
+    // The row is cut to the cells it paints before its spans are made (lane TUI-W fix round,
+    // row 2; the Claude reviewer's M1): the whole line's spans, one per code-point token, took
+    // 1.88 GB for one line of 15 million U+0301 where the renderer shows a few dozen cells. A row
+    // whose text fills its cells or runs past them gets no pad, as before the cut: a wide
+    // character the last cell cannot hold leaves that cell as the renderer leaves it.
+    let expanded = expand_tabs(&safe);
+    let fills = drawn_width_past(&expanded, width) >= width;
+    let shown = drawn_clip(&expanded, inline_text_cells(options));
+    #[cfg(test)]
+    INLINE_SHOWN_PEAK.with(|peak| peak.set(peak.get().max(shown.len())));
+    inline_row_chunk(
+        line,
+        lang,
+        palette,
+        options,
+        &shown,
+        (false, escaped, fills),
+    )
+}
+
+// The longest text an unwrapped inline row gave its spans on this thread (lane TUI-W fix round,
+// row 2: its member bounds it).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INLINE_SHOWN_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn inline_rows(
@@ -736,27 +1039,39 @@ fn inline_rows(
         return;
     }
     let text_width = inline_text_width(options);
-    let safe = display_safe(&line.text);
+    let safe = row_text(&line.text);
     let count = chunk_count(&safe, text_width);
     if !rows.wants(count) {
         rows.next += count;
         return;
     }
-    for (index, chunk) in chunks(&safe, text_width).into_iter().enumerate() {
-        rows.push(|| inline_row_chunk(line, lang, palette, options, &chunk, index > 0));
+    // The line's rows one at a time (lane TUI-W row 4): made up to the window's end, built only
+    // inside it; before, every row of a line that met the window was made at once.
+    let expanded = expand_tabs(&safe);
+    let escaped = needs_escaping(&line.text);
+    let mut pieces = DrawnChunks::new(&expanded, text_width);
+    for index in 0..count {
+        if rows.next >= rows.window.end {
+            rows.next += count - index;
+            return;
+        }
+        let chunk = pieces.next().unwrap_or_default();
+        rows.push(|| {
+            inline_row_chunk(
+                line,
+                lang,
+                palette,
+                options,
+                &chunk,
+                (index > 0, escaped, false),
+            )
+        });
     }
 }
 
-/// How many rows [`chunks`] splits already-safe text into. ASCII text is counted without
-/// segmenting it: after `display_safe` every ASCII character but the tab is one cell wide, and
-/// a tab is four.
+/// How many rows [`chunks`] splits already-safe text into ([`drawn_row_count`]).
 fn chunk_count(safe: &str, width: usize) -> usize {
-    if safe.is_ascii() {
-        let tabs = safe.bytes().filter(|&b| b == b'\t').count();
-        let cells = safe.len() + 3 * tabs;
-        return cells.div_ceil(width.max(1)).max(1);
-    }
-    chunks(safe, width).len()
+    drawn_row_count(safe, width)
 }
 
 fn inline_row_chunk(
@@ -765,7 +1080,7 @@ fn inline_row_chunk(
     palette: &Palette,
     options: RowOptions,
     text: &str,
-    continuation: bool,
+    (continuation, escaped, fills): (bool, bool, bool),
 ) -> Line<'static> {
     let num = options.inline_num();
     let (marker, fg, bg) = kind_style(line.kind, palette);
@@ -785,16 +1100,10 @@ fn inline_row_chunk(
         Span::styled(format!("{new:>num$} "), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
-    spans.extend(row_spans(
-        lang,
-        text,
-        needs_escaping(&line.text),
-        palette,
-        base,
-    ));
-    if bg.is_some() {
+    spans.extend(row_spans(lang, text, escaped, palette, base));
+    if bg.is_some() && !fills {
         let text_width = inline_text_width(options);
-        let used = cell_width(text);
+        let used = drawn_width_past(text, text_width);
         if used < text_width {
             spans.push(Span::styled(" ".repeat(text_width - used), base));
         }
@@ -818,10 +1127,12 @@ fn inline_text_width(options: RowOptions) -> usize {
     inline_text_cells(options).max(1)
 }
 
-/// Hard-split already-safe text into fixed-width character chunks.
+/// Hard-split already-safe text into rows of `width` painted cells ([`drawn_wrap`]: the
+/// renderer's cells, lane TUI-W).
+#[cfg(test)]
 #[must_use]
 fn chunks(text: &str, width: usize) -> Vec<String> {
-    wrap_cells(text, width)
+    drawn_wrap(text, width)
 }
 
 // ===== side-by-side cell =====
@@ -846,10 +1157,20 @@ fn side_cell(
     let numstr = number.map(|n| n.to_string()).unwrap_or_default();
     let field = format!("{numstr:>w$} ", w = col.num);
     let text_width = side_text_width(col);
-    let shown = truncate_pad(&display_safe(&line.text), text_width);
+    let shown = drawn_clip(&row_text_head(&line.text, text_width), text_width);
+    let escaped = needs_escaping(&line.text);
     clip_spans(
-        side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown),
+        side_cell_spans(
+            line,
+            &field,
+            marker,
+            (fg, base, escaped),
+            lang,
+            palette,
+            &shown,
+        ),
         col.cells,
+        base,
     )
 }
 
@@ -861,8 +1182,7 @@ fn side_cell_text(
     lang: Language,
     palette: &Palette,
     col: Col,
-    piece: &str,
-    continuation: bool,
+    (piece, continuation, escaped): (&str, bool, bool),
 ) -> Vec<Span<'static>> {
     let (marker, fg, bg) = kind_style(line.kind, palette);
     let base = bg.map_or_else(Style::default, |b| Style::default().bg(b));
@@ -877,10 +1197,19 @@ fn side_cell_text(
         (number.map(|n| n.to_string()).unwrap_or_default(), marker)
     };
     let field = format!("{numstr:>w$} ", w = col.num);
-    let shown = truncate_pad(piece, side_text_width(col));
+    let shown = drawn_clip(piece, side_text_width(col));
     clip_spans(
-        side_cell_spans(line, &field, marker, (fg, base), lang, palette, &shown),
+        side_cell_spans(
+            line,
+            &field,
+            marker,
+            (fg, base, escaped),
+            lang,
+            palette,
+            &shown,
+        ),
         col.cells,
+        base,
     )
 }
 
@@ -888,7 +1217,7 @@ fn side_cell_spans(
     line: &PatchLine,
     field: &str,
     marker: char,
-    (fg, base): (Color, Style),
+    (fg, base, escaped): (Color, Style, bool),
     lang: Language,
     palette: &Palette,
     shown: &str,
@@ -898,13 +1227,7 @@ fn side_cell_spans(
         Span::styled(field.to_string(), Style::default().fg(palette.dim)),
         Span::styled(format!("{marker} "), base.fg(fg)),
     ];
-    spans.extend(row_spans(
-        lang,
-        shown,
-        needs_escaping(&line.text),
-        palette,
-        base,
-    ));
+    spans.extend(row_spans(lang, shown, escaped, palette, base));
     spans
 }
 
@@ -997,7 +1320,7 @@ fn hunk_header(hunk: &PatchHunk, palette: &Palette, width: usize) -> Vec<Line<'s
     let mut header = format!("@@ -{old} +{new} @@");
     let mut below = Vec::new();
     match hunk.git_anchor().map(|a| format!("({a})")) {
-        Some(a) if cell_width(&header) + 1 + cell_width(&a) <= width => {
+        Some(a) if drawn_width(&header) + 1 + drawn_width(&a) <= width => {
             header = format!("{header} {a}");
         }
         Some(a) => below = wrap(&a, width),
@@ -1051,7 +1374,7 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
         w,
     );
     // Fixed cells besides the dashes: the space before them and the closing `╮`.
-    let used = cell_width(&prefix) + cell_width(&label) + cell_width(&suffix) + 2;
+    let used = drawn_width(&prefix) + drawn_width(&label) + drawn_width(&suffix) + 2;
     let dashes = w.saturating_sub(used);
     let mut lines = vec![Line::from(vec![
         Span::styled(prefix, note_style),
@@ -1064,9 +1387,9 @@ fn note_box(note: &AgentAnnotation, palette: &Palette, width: usize) -> Vec<Line
     // whose text it is (lane TUI closing, row 3: frame-like characters outside U+2500 to U+259F
     // drew a note box inside an agent's note). The engine's own notes have no lead-in.
     let lead_in = (source_of(note) != AnnotationSource::System).then_some(AGENT_LEAD_IN);
-    let text_width = inner.saturating_sub(lead_in.map_or(0, cell_width)).max(1);
+    let text_width = inner.saturating_sub(lead_in.map_or(0, drawn_width)).max(1);
     for body in wrap(&display_safe(&crate::notes::shown_body(note)), text_width) {
-        let pad = text_width.saturating_sub(cell_width(&body));
+        let pad = text_width.saturating_sub(drawn_width(&body));
         let mut row = vec![Span::styled("│ ", note_style)];
         if let Some(lead_in) = lead_in {
             row.push(Span::styled(lead_in, note_style));
@@ -1095,22 +1418,22 @@ const AGENT_LEAD_IN: &str = "agent │ ";
 fn note_title(source: &str, anchor: &str, label: &str, w: usize) -> (String, String, String) {
     let tail = 2;
     let head = format!("╭─ {source} note · ");
-    if cell_width(&head) + cell_width(label) + tail <= w {
+    if drawn_width(&head) + drawn_width(label) + tail <= w {
         // The anchor after the label, whole or clipped with `…`, or left out when not even one
         // of its cells fits.
-        let room = w - cell_width(&head) - cell_width(label) - tail;
+        let room = w - drawn_width(&head) - drawn_width(label) - tail;
         let full = format!(" · {anchor}");
-        let suffix = if cell_width(&full) <= room {
+        let suffix = if drawn_width(&full) <= room {
             full
         } else if room > 4 {
-            format!(" · {}…", clip_cells(anchor, room - 4))
+            format!(" · {}…", drawn_clip(anchor, room - 4))
         } else {
             String::new()
         };
         return (head, label.to_string(), suffix);
     }
     let corner = "╭─ ";
-    let label = clip_cells(label, w.saturating_sub(cell_width(corner) + tail));
+    let label = drawn_clip(label, w.saturating_sub(drawn_width(corner) + tail));
     (corner.to_string(), label, String::new())
 }
 
@@ -1122,12 +1445,6 @@ fn kind_style(kind: PatchLineKind, palette: &Palette) -> (char, Color, Option<Co
     }
 }
 
-/// Truncate `safe` (already terminal-safe) to `width` chars, padding with
-/// spaces so every cell is exactly `width` columns wide.
-fn truncate_pad(safe: &str, width: usize) -> String {
-    deep_diff_forge_projection::fit_cells(safe, width)
-}
-
 /// Greedy word-wrap to `width` terminal cells, hard-splitting over-long words. Always
 /// returns at least one (possibly empty) line.
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -1135,7 +1452,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace() {
-        if !cur.is_empty() && cell_width(&cur) + 1 + cell_width(word) <= width {
+        if !cur.is_empty() && drawn_width(&cur) + 1 + drawn_width(word) <= width {
             cur.push(' ');
             cur.push_str(word);
             continue;
@@ -1144,7 +1461,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             lines.push(std::mem::take(&mut cur));
         }
         // A word that fits is one piece; a longer one is split at cell boundaries.
-        let mut pieces = wrap_cells(word, width);
+        let mut pieces = drawn_wrap(word, width);
         cur = pieces.pop().unwrap_or_default();
         lines.extend(pieces);
     }
@@ -1159,10 +1476,259 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::judge::COCKPIT_ALIKE;
     use super::*;
     use crate::state::{AppEvent, ReviewApp};
     use crate::theme::ThemeKind;
     use deep_diff_forge_patch::parse;
+    use deep_diff_forge_projection::{RENDERS_ALIKE, clip_cells, fit_cells, wrap_cells};
+
+    /// The oracle of lane TUI-W row 3 (Vesper's answer 8): the base's reading as it was before it
+    /// was streamed, whole rows at once. The payload rows a line paints with `painted` text cells:
+    /// none when there is no cell; with wrap on, the rows `wrap_cells` gives at that width (a
+    /// grapheme wider than it painted as `?`, tabs as four spaces); else the one row cut at the
+    /// edge. Trailing rows that paint only blanks are left out.
+    fn painted_rows(text: &str, painted: usize, wrap_lines: bool) -> Vec<String> {
+        if painted == 0 {
+            return Vec::new();
+        }
+        let safe = display_safe(text);
+        let mut rows = if wrap_lines {
+            wrap_cells(&safe, painted)
+        } else {
+            vec![clip_cells(&safe, painted)]
+        };
+        while rows
+            .last()
+            .is_some_and(|row| row.is_empty() || renders_alike(row, "", str::to_owned))
+        {
+            rows.pop();
+        }
+        rows
+    }
+
+    /// Whether two different lines paint the same payload rows in this mode: the look-alike
+    /// judgement on the rows as they will be painted (after tab expansion, cutting or wrapping, and
+    /// the `?` for a grapheme wider than the cells left), old against new, row for row, each row's
+    /// trailing blanks and space separators read as blanks (lane TUI, TUI-04c: with wrap on and one
+    /// text cell, `界` against `国` painted `?` twice with no note, because the judgement read the
+    /// text before wrapping). The quick "no" of [`surely_differs`] holds in every mode: an ASCII
+    /// glyph in a painted cell is painted as itself.
+    /// (The oracle of row 3, as it was.)
+    fn paints_alike_whole(old: &str, new: &str, painted: usize, wrap_lines: bool) -> bool {
+        if old == new || surely_differs(old, new, judged_limit(painted, wrap_lines)) {
+            return false;
+        }
+        let (a, b) = (
+            painted_rows(old, painted, wrap_lines),
+            painted_rows(new, painted, wrap_lines),
+        );
+        a.len() == b.len()
+            && a.iter()
+                .zip(&b)
+                .all(|(x, y)| x == y || renders_alike(x, y, str::to_owned))
+    }
+
+    /// Lane TUI-W row 3 (Vesper's answer 8): the streamed base reading gives the answer the whole
+    /// rows gave, for `old`/`new` at every painted width of a set and both wrap modes.
+    fn same_answer(old: &str, new: &str, what: &str) {
+        same_answer_at(old, new, what, &[0, 1, 2, 3, 4, 5, 7, 10, 23, 51]);
+    }
+
+    fn same_answer_at(old: &str, new: &str, what: &str, widths: &[usize]) {
+        for &painted in widths {
+            for wrap in [false, true] {
+                assert_eq!(
+                    paints_alike(old, new, painted, wrap),
+                    paints_alike_whole(old, new, painted, wrap),
+                    "the streamed base reading answers as the whole one: {what}: {old:?} / \
+                     {new:?}, {painted} cells, wrap {wrap}"
+                );
+            }
+        }
+    }
+
+    /// The units the equivalence members build lines of: every class the base reading treats
+    /// apart (ASCII, blanks of each kind, a tab, two-cell, combining, a lone mark, the halfwidth
+    /// sound mark, lam with alef, an escape, its literal spelling, a Prepend character).
+    const UNITS: [&str; 22] = [
+        "a",
+        "b",
+        "X",
+        " ",
+        "  ",
+        "\u{a0}",
+        "\u{2003}",
+        "\u{3000}",
+        "\t",
+        "界",
+        "国",
+        "e\u{301}",
+        "o\u{301}",
+        "\u{301}",
+        "\u{300}",
+        "\u{FF76}\u{FF9E}",
+        "\u{644}\u{627}",
+        "\u{1b}",
+        "\\x1b",
+        "\u{600}",
+        "\u{200b}",
+        "?",
+    ];
+
+    /// Every pair of units, alone and inside text, and 20,000 random pairs made by the edits the
+    /// note is about (a separator for spaces, a tab for spaces, trailing blanks, one unit changed).
+    #[test]
+    fn the_streamed_base_reading_answers_as_the_whole_one() {
+        for u in UNITS {
+            for v in UNITS {
+                same_answer(u, v, "unit pair");
+                same_answer(&format!("x{u}y{u}"), &format!("x{v}y{u}"), "inside");
+                same_answer(
+                    &format!("{u}{u}{u}{u}"),
+                    &format!("{u}{u}{u}{v}"),
+                    "at the end",
+                );
+                same_answer(u, &format!("{u}{v}"), "appended");
+            }
+        }
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (n as u64)).unwrap()
+        };
+        for _ in 0..20_000 {
+            let old: Vec<&str> = (0..next(14)).map(|_| UNITS[next(UNITS.len())]).collect();
+            let mut new = old.clone();
+            match next(5) {
+                0 if !new.is_empty() => {
+                    let at = next(new.len());
+                    new[at] = UNITS[next(UNITS.len())];
+                }
+                1 => new.extend([" "; 3].iter().take(1 + next(3))),
+                2 => new
+                    .iter_mut()
+                    .filter(|u| **u == "  ")
+                    .for_each(|u| *u = "\u{3000}"),
+                3 => new
+                    .iter_mut()
+                    .filter(|u| **u == "\t")
+                    .for_each(|u| *u = "    "),
+                _ => new.insert(next(new.len() + 1), UNITS[next(UNITS.len())]),
+            }
+            same_answer(&old.concat(), &new.concat(), "random");
+        }
+    }
+
+    /// Long lines: alike over a long prefix, different only at the end, blanks only at the end,
+    /// and rows of one cell (Vesper's adversarial long lines).
+    #[test]
+    fn the_streamed_base_reading_answers_as_the_whole_one_on_long_lines() {
+        let a = "a".repeat(100_000);
+        let wide = "界".repeat(30_000);
+        for (old, new) in [
+            (format!("{a}X"), format!("{a}Y")),
+            (format!("{a}X"), format!("{a}X   ")),
+            (format!("{a}X"), format!("{a}X\u{3000}")),
+            (format!("{wide}a"), format!("{wide}b")),
+            (format!("{wide}  "), format!("{wide}\u{3000}")),
+            (" ".repeat(50_000), "\u{3000}".repeat(25_000)),
+        ] {
+            same_answer(&old, &new, "long");
+        }
+    }
+
+    /// The sweep pairs of the lane's step 1 (every 211th scalar value here; every value in the
+    /// ignored member below): the scalar against nothing before a letter, against a lone mark,
+    /// after a letter, after a number, with a trailing blank, two letters after it, a separator.
+    fn sweep_pairs(c: char) -> [(String, String); 7] {
+        [
+            ("X".into(), format!("{c}X")),
+            ("\u{301}X".into(), format!("{c}X")),
+            ("aX".into(), format!("a{c}X")),
+            ("1;".into(), format!("1{c};")),
+            (format!("{c}"), format!("{c} ")),
+            (format!("{c}A"), format!("{c}B")),
+            (format!("{c}  "), format!("{c}\u{3000}")),
+        ]
+    }
+
+    #[test]
+    fn the_streamed_base_reading_answers_as_the_whole_one_on_sweep_pairs() {
+        for c in (0u32..=0x0010_FFFF).step_by(211).filter_map(char::from_u32) {
+            for (old, new) in sweep_pairs(c) {
+                same_answer_at(&old, &new, "sweep pair", &[0, 1, 2, 3, 51]);
+            }
+        }
+    }
+
+    /// Every scalar value's sweep pairs (run in release: `cargo test --release -p
+    /// deep-diff-forge-tui -- --ignored streamed`).
+    #[test]
+    #[ignore = "every scalar value: run in release"]
+    fn the_streamed_base_reading_answers_as_the_whole_one_on_every_scalar() {
+        for c in (0u32..=0x0010_FFFF).filter_map(char::from_u32) {
+            for (old, new) in sweep_pairs(c) {
+                same_answer_at(&old, &new, "sweep pair", &[0, 1, 2, 3, 51]);
+            }
+        }
+    }
+
+    /// The streamed reading's retained rows do not grow with the number of rows: a line of four
+    /// million one-cell rows is read with no row larger than a few cells' bytes (before, the
+    /// whole rows of both lines were held at once).
+    #[test]
+    fn the_streamed_base_reading_holds_one_row_a_side() {
+        // (`é` first: the quick "no" answers only after printable ASCII.)
+        let long = format!("é{}", "ab".repeat(2_000_000));
+        for painted in [1, 3, 51] {
+            BASE_ROW_PEAK.with(|peak| peak.set(0));
+            assert!(!paints_alike(
+                &format!("{long}X"),
+                &format!("{long}Y"),
+                painted,
+                true
+            ));
+            let peak = BASE_ROW_PEAK.with(std::cell::Cell::get);
+            assert!(peak > 0 && peak <= 16 + 8 * painted, "{painted}: {peak}");
+        }
+    }
+
+    /// Lane TUI-W row 4: the pane makes a wrapped line's rows one at a time, up to the window's
+    /// end; a line of two million one-cell rows costs a window of ten rows ten rows (plus the
+    /// rows before the window's start), inline and side by side, and the window is the
+    /// document's.
+    #[test]
+    fn the_pane_makes_no_line_s_rows_whole() {
+        let long = "ab".repeat(1_000_000);
+        let patch = format!("--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-{long}X\n+{long}Y\n");
+        let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+        app.handle(AppEvent::ToggleWrap);
+        let palette = ThemeKind::Dark.palette();
+        for side in [false, true] {
+            if (app.layout() == LayoutMode::SideBySide) != side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            // At 30 cells a side or less every row holds very few cells.
+            for (width, delta) in [(30, 0), (30, 25), (44, 7)] {
+                crate::cells::CHUNKS_MADE.with(|made| made.set(0));
+                let window = diff_window(&app, &palette, width, delta, 10);
+                let made = crate::cells::CHUNKS_MADE.with(std::cell::Cell::get);
+                assert_eq!(window.lines.len(), 10, "side {side}, {width}");
+                assert!(
+                    window.total > 100_000,
+                    "side {side}, {width}: {}",
+                    window.total
+                );
+                assert!(
+                    made <= 2 * (delta + 10 + 8),
+                    "side {side}, {width}: {made} rows made"
+                );
+            }
+        }
+    }
     use std::fmt::Write as _;
 
     const DIFF: &str = "\
@@ -1650,19 +2216,38 @@ mod tests {
             .unwrap();
             let mut app = ReviewApp::from_review(&files);
             // Wide enough that no note wraps (a wrapped note's later rows are not `\` rows).
-            let inline = render(&app, 160);
-            let printed = note_texts(&render_inline(&files));
+            let inline = render(&app, 200);
+            // The cockpit's look-alike note is its own text (lane TUI-W fix round, row 4); the
+            // printers' is theirs: each surface is read with its own.
+            let cockpit = |notes: Vec<String>| -> Vec<String> {
+                notes
+                    .into_iter()
+                    .map(|n| {
+                        if n == RENDERS_ALIKE {
+                            COCKPIT_ALIKE.to_string()
+                        } else {
+                            n
+                        }
+                    })
+                    .collect()
+            };
+            let printed = cockpit(note_texts(&render_inline(&files)));
             assert_eq!(note_texts(&inline), printed, "{name}, inline:\n{inline}");
             app.handle(AppEvent::ToggleLayout);
-            let side = render(&app, 160);
-            let printed_side = note_texts(&render_side_by_side(&files, 60));
+            let side = render(&app, 200);
+            let printed_side = cockpit(note_texts(&render_side_by_side(&files, 60)));
             assert_eq!(
                 note_texts(&side),
                 printed_side,
                 "{name}, side by side:\n{side}"
             );
             // Each case shows the notes it is about, so a layout that lost one cannot pass.
-            for note in expected {
+            for &note in expected {
+                let note = if note == RENDERS_ALIKE {
+                    COCKPIT_ALIKE
+                } else {
+                    note
+                };
                 assert!(
                     note_texts(&inline).iter().any(|n| n == note),
                     "{name}: {inline}"
@@ -1681,11 +2266,11 @@ mod tests {
         // so prints no note there; side by side it shows four spaces and notes it too).
         let files = parse("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-\tx\n+    x\n").unwrap();
         let mut app = ReviewApp::from_review(&files);
-        assert_eq!(note_texts(&render(&app, 160)), [RENDERS_ALIKE]);
+        assert_eq!(note_texts(&render(&app, 200)), [COCKPIT_ALIKE]);
         app.handle(AppEvent::ToggleLayout);
         assert_eq!(
-            note_texts(&render(&app, 160)),
-            [RENDERS_ALIKE, RENDERS_ALIKE]
+            note_texts(&render(&app, 200)),
+            [COCKPIT_ALIKE, COCKPIT_ALIKE]
         );
         assert_eq!(
             note_texts(&render_side_by_side(&files, 60)),
@@ -1702,15 +2287,15 @@ mod tests {
         let patch = format!("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-{long}a\n+{long}b\n");
         let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
         for side in [false, true] {
-            let notes = note_texts(&render(&app, 160));
+            let notes = note_texts(&render(&app, 200));
             assert_eq!(
                 notes,
-                [RENDERS_ALIKE].repeat(1 + usize::from(side)),
+                [COCKPIT_ALIKE].repeat(1 + usize::from(side)),
                 "side {side}"
             );
             app.handle(AppEvent::ToggleWrap);
             assert_eq!(
-                note_texts(&render(&app, 160)).len(),
+                note_texts(&render(&app, 200)).len(),
                 0,
                 "side {side}, wrapped"
             );
@@ -2015,7 +2600,7 @@ mod tests {
             // wrap in the narrow column).
             let notes = lines
                 .iter()
-                .filter(|l| text(l).contains("\\ differs from its pair"))
+                .filter(|l| text(l).contains("\\ different bytes"))
                 .count();
             (lines, notes)
         };
@@ -2114,13 +2699,15 @@ mod tests {
     fn the_look_alike_note_is_judged_by_each_surfaces_own_cells() {
         use deep_diff_forge_projection::{render_inline, render_side_by_side};
         // Notes started (a side-by-side note can wrap in the cockpit's narrow column).
+        // Each surface's own note (lane TUI-W fix round, row 4).
         let count = |out: &str| out.matches("\\ differs from its pair").count();
+        let count_cockpit = |out: &str| out.matches("\\ different bytes").count();
         let surfaces = |patch: &str| {
             let files = parse(patch).unwrap();
             let mut app = ReviewApp::from_review(&files);
-            let cockpit_inline = count(&render(&app, 100));
+            let cockpit_inline = count_cockpit(&render(&app, 100));
             app.handle(AppEvent::ToggleLayout);
-            let cockpit_side = count(&render(&app, 100));
+            let cockpit_side = count_cockpit(&render(&app, 100));
             (
                 count(&render_inline(&files)),
                 cockpit_inline,
@@ -2193,6 +2780,152 @@ mod tests {
             .join(" ")
     }
 
+    /// Lane TUI-W fix round, row 4 (Astra's report, A-H1, her two fixtures): a pair the CJK reading
+    /// finds alike while the renderer shows its differing letters gets the cockpit's own note,
+    /// which says that a width model finds the bytes alike, and both letters stay visible: 36
+    /// U+00B7 then X against Y, inline at 100 by 42; 16 U+00B7, side by side.
+    #[test]
+    fn astra_s_dots_get_the_cockpit_s_note_and_both_letters_show() {
+        let normal = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (dots, side) in [(36, false), (16, true)] {
+            let dots = "\u{b7}".repeat(dots);
+            let patch = format!("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-{dots}X\n+{dots}Y\n");
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            if side {
+                app.handle(AppEvent::ToggleLayout);
+            }
+            let pane = pane_rows(&app, 100, 42);
+            let what = format!("side {side}: {pane:#?}");
+            assert!(
+                pane.iter().any(|r| r.contains(&format!("{dots}X"))),
+                "{what}"
+            );
+            assert!(
+                pane.iter().any(|r| r.contains(&format!("{dots}Y"))),
+                "{what}"
+            );
+            if side {
+                assert!(side_text(&pane, false).contains(COCKPIT_ALIKE), "{what}");
+                assert!(side_text(&pane, true).contains(COCKPIT_ALIKE), "{what}");
+            } else {
+                assert!(normal(&pane.join(" ")).contains(COCKPIT_ALIKE), "{what}");
+            }
+            assert!(!pane.join(" ").contains("differs from its pair"), "{what}");
+        }
+    }
+
+    /// Lane TUI-W fix round, row 5 (Vesper's answer 4, §3): the footer's form by the inner pane's
+    /// size: the long warning where its whole wrapped text and one document row fit, else the
+    /// compact two rows (exactly 22 by 3 included), and below 22 columns or 3 rows the resize state
+    /// (`Resize pane (22x3)` from 18 columns, `RESIZE` from 6, nothing below); one column and one
+    /// row below each boundary.
+    #[test]
+    fn the_footer_s_form_follows_the_pane_s_size() {
+        use judge::{COMPACT_HEAD, RESIZE_LONG, RESIZE_SHORT, compact_summary, long_summary};
+        for width in [22_usize, 30, 40, 100] {
+            let long = wrap(&long_summary(5), width);
+            let rows = long.len();
+            assert_eq!(
+                footer_for(5, width, rows + 1),
+                Footer::Rows(long.clone()),
+                "{width}"
+            );
+            assert_eq!(
+                footer_for(5, width, rows + 7),
+                Footer::Rows(long),
+                "{width}"
+            );
+            if rows >= 3 {
+                assert_eq!(
+                    footer_for(5, width, rows),
+                    Footer::Rows(compact_summary(5)),
+                    "{width}"
+                );
+            }
+            assert_eq!(
+                footer_for(5, width, 2),
+                Footer::Resize(Some(RESIZE_LONG)),
+                "{width}"
+            );
+        }
+        assert_eq!(footer_for(5, 22, 3), Footer::Rows(compact_summary(5)));
+        assert_eq!(footer_for(5, 21, 3), Footer::Resize(Some(RESIZE_LONG)));
+        assert_eq!(footer_for(5, 21, 50), Footer::Resize(Some(RESIZE_LONG)));
+        assert_eq!(footer_for(5, 18, 1), Footer::Resize(Some(RESIZE_LONG)));
+        assert_eq!(footer_for(5, 17, 3), Footer::Resize(Some(RESIZE_SHORT)));
+        assert_eq!(footer_for(5, 6, 1), Footer::Resize(Some(RESIZE_SHORT)));
+        assert_eq!(footer_for(5, 5, 3), Footer::Resize(None));
+        assert_eq!(footer_for(5, 6, 0), Footer::Resize(None));
+        assert_eq!(compact_summary(1), [COMPACT_HEAD, "Base-only pairs: 1"]);
+        assert_eq!(
+            compact_summary(9998),
+            [COMPACT_HEAD, "Base-only pairs: 9998"]
+        );
+        assert_eq!(
+            compact_summary(9999),
+            [COMPACT_HEAD, "Base-only pairs: 9999+"]
+        );
+        assert!(long_summary(9998).ends_with("released reading: 9998)"));
+        assert!(long_summary(9999).ends_with("released reading: 9999 or more)"));
+        // Every footer row fits the narrowest pane whole.
+        for row in compact_summary(9999)
+            .iter()
+            .chain([&RESIZE_LONG.to_string()])
+        {
+            assert!(row.len() <= 22, "{row}");
+        }
+    }
+
+    /// Lane TUI-W fix round, row 5: 9998, 9999 and 10000 pairs given only the released reading,
+    /// counted by real frames (a frame budget of nothing), inline and side by side: the long form's
+    /// count and the compact form's (`9999+` from 9999 on); the document keeps its rows above.
+    #[test]
+    fn the_footer_counts_9998_9999_and_10000_base_only_pairs() {
+        let palette = ThemeKind::Dark.palette();
+        set_test_budgets(Some((usize::MAX, 0)));
+        for (pairs, long, compact) in [
+            (9998, "9998)", "Base-only pairs: 9998"),
+            (9999, "9999 or more)", "Base-only pairs: 9999+"),
+            (10000, "9999 or more)", "Base-only pairs: 9999+"),
+        ] {
+            let mut patch = format!("--- a/x.txt\n+++ b/x.txt\n@@ -1,{pairs} +1,{pairs} @@\n");
+            for i in 0..pairs {
+                let _ = writeln!(patch, "-\u{e9}{i}");
+            }
+            for i in 0..pairs {
+                let _ = writeln!(patch, "+\u{e8}{i}");
+            }
+            let mut app = ReviewApp::from_review(&parse(&patch).unwrap());
+            for side in [false, true] {
+                if (app.layout() == LayoutMode::SideBySide) != side {
+                    app.handle(AppEvent::ToggleLayout);
+                }
+                let roomy = diff_window(&app, &palette, 120, 0, 40);
+                match roomy.footer {
+                    Some(Footer::Rows(rows)) => {
+                        assert!(
+                            rows.join(" ").ends_with(long),
+                            "{pairs}, side {side}: {rows:?}"
+                        );
+                    }
+                    other => panic!("{pairs}, side {side}: {other:?}"),
+                }
+                assert_eq!(roomy.lines.len(), 40 - 2, "{pairs}, side {side}");
+                let small = diff_window(&app, &palette, 24, 0, 4);
+                assert_eq!(
+                    small.footer,
+                    Some(Footer::Rows(vec![
+                        "Width budget reached".into(),
+                        compact.into()
+                    ])),
+                    "{pairs}, side {side}"
+                );
+                assert_eq!(small.lines.len(), 2, "{pairs}, side {side}");
+            }
+        }
+        set_test_budgets(None);
+    }
+
     /// Lane TUI closing, row 1 (A-H2, TUI-CL-M2): at the narrowest panes, with line numbers so
     /// wide that the gutter leaves no text cell, the look-alike judgement uses the cells really
     /// painted (none), and a per-line note gets a row readable inside the pane. Members, read
@@ -2232,7 +2965,7 @@ mod tests {
         let shows = |pane: &[String], marks: [&str; 2]| {
             let all = normal(&pane.join(" "));
             marks.iter().all(|m| pane.iter().any(|row| row.contains(m)))
-                || all.contains(RENDERS_ALIKE)
+                || all.contains(COCKPIT_ALIKE)
         };
         let inline_min = "--- a/x.txt\n+++ b/x.txt\n@@ -1000000000,3 +1000000000,3 @@\n before\n-u\n+v\n after\n";
         let base = "x".repeat(90);
@@ -2271,7 +3004,7 @@ mod tests {
                 let (left, right) = (side_text(&pane, false), side_text(&pane, true));
                 assert!(
                     right.contains('Y')
-                        || (left.contains(RENDERS_ALIKE) && right.contains(RENDERS_ALIKE)),
+                        || (left.contains(COCKPIT_ALIKE) && right.contains(COCKPIT_ALIKE)),
                     "side, {digits} digits at {cols}: {pane:#?}"
                 );
             }
@@ -2442,8 +3175,8 @@ mod tests {
                     (
                         painted_payload(&pane, '-', marker_at, lead, Some((0, col))),
                         painted_payload(&pane, '+', marker_at, lead, Some((col + 3, col))),
-                        side_text(&pane, false).contains(RENDERS_ALIKE)
-                            && side_text(&pane, true).contains(RENDERS_ALIKE),
+                        side_text(&pane, false).contains(COCKPIT_ALIKE)
+                            && side_text(&pane, true).contains(COCKPIT_ALIKE),
                     )
                 } else {
                     let num = gutter.max(5);
@@ -2451,7 +3184,7 @@ mod tests {
                     (
                         painted_payload(&pane, '-', marker_at, lead, None),
                         painted_payload(&pane, '+', marker_at, lead, None),
-                        normal(&pane.join(" ")).contains(RENDERS_ALIKE),
+                        normal(&pane.join(" ")).contains(COCKPIT_ALIKE),
                     )
                 };
                 if old_rows == new_rows {
@@ -2536,10 +3269,10 @@ mod tests {
             }
             let pane = pane_rows(&app, cols, 40);
             let readable = if side {
-                side_text(&pane, false).contains(RENDERS_ALIKE)
-                    && side_text(&pane, true).contains(RENDERS_ALIKE)
+                side_text(&pane, false).contains(COCKPIT_ALIKE)
+                    && side_text(&pane, true).contains(COCKPIT_ALIKE)
             } else {
-                normal(&pane.join(" ")).contains(RENDERS_ALIKE)
+                normal(&pane.join(" ")).contains(COCKPIT_ALIKE)
             };
             assert!(
                 readable,
@@ -2548,15 +3281,13 @@ mod tests {
         }
     }
 
-    /// Stated limit (register KI-299; package TUI-W owes it): the look-alike judgement compares
-    /// each line's text as the cockpit lays it out, and a character the terminal library paints
-    /// in no cell (a combining mark with no base before it) is not seen by it. So the removed
-    /// `U+0301 X` and the added `U+0300 X` both paint `X` and carry no note, inline and side by
-    /// side, wrap off and on, as in 0.11.1. It asserts today's behaviour: the sentence in the
-    /// CHANGELOG and `docs/reference/commands.md` and this test change together; when TUI-W
-    /// lands, this is the test to turn around.
+    /// Register KI-299, closed by lane TUI-W rows 5 and 6: a character the terminal library paints
+    /// in no cell (a combining mark with no base before it) is shown as its code point, so the
+    /// removed `U+0301 X` and the added `U+0300 X` no longer both paint `X`: the rows show
+    /// `\u{0301}X` and `\u{0300}X`, inline and side by side, wrap off and on (0.11.1 and 0.11.2
+    /// showed `X` twice, with no note).
     #[test]
-    fn stated_limit_ki299_a_mark_with_no_base_is_not_seen_by_the_look_alike_note() {
+    fn a_mark_with_no_base_is_shown_as_its_code_point() {
         let patch = "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n c0\n-\u{301}X\n+\u{300}X\n";
         let mut app = ReviewApp::from_review(&parse(patch).unwrap());
         for side in [false, true] {
@@ -2569,9 +3300,108 @@ mod tests {
                 }
                 let pane = pane_rows(&app, 100, 30);
                 let what = format!("side {side}, wrap {wrap}: {pane:#?}");
-                assert!(pane.iter().any(|r| r.contains("- X")), "{what}");
-                assert!(pane.iter().any(|r| r.contains("+ X")), "{what}");
-                assert!(!pane.iter().any(|r| r.contains("\\ differs")), "{what}");
+                assert!(pane.iter().any(|r| r.contains("- \\u{0301}X")), "{what}");
+                assert!(pane.iter().any(|r| r.contains("+ \\u{0300}X")), "{what}");
+                assert!(
+                    !pane.iter().any(|r| r.contains("\\ different bytes")),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// Lane TUI-W fix round, row 2 (the Claude reviewer's M1): an unwrapped inline row is cut to the
+    /// cells it paints before its spans are made. Its member: (1) a line of a million U+0301 (each
+    /// a code-point token) gives its spans at most a few dozen bytes, not the line's ten million;
+    /// (2) the cut row paints what the uncut row painted, cell for cell, on lines of tokens,
+    /// escapes, tabs, wide characters at the last cell and U+FF9E, at three widths and two gutters,
+    /// for removed, added and context lines (no syntax highlighting: a highlighted language
+    /// colours the words of the cut text, so a word the last cell cuts can lose its colour, by
+    /// reading `paint::themed_spans`).
+    #[test]
+    fn an_unwrapped_inline_row_is_cut_to_its_cells_before_its_spans() {
+        let palette = ThemeKind::Dark.palette();
+        let marks = PatchLine {
+            no_newline: false,
+            lossy: false,
+            kind: PatchLineKind::Added,
+            old_line: None,
+            new_line: Some(1),
+            text: "\u{301}".repeat(1_000_000),
+        };
+        let options = RowOptions {
+            fold: true,
+            side: false,
+            width: 100,
+            wrap_lines: false,
+            gutter: 4,
+        };
+        INLINE_SHOWN_PEAK.with(|peak| peak.set(0));
+        let _ = inline_row(&marks, Language::Unsupported, &palette, options);
+        let peak = INLINE_SHOWN_PEAK.with(std::cell::Cell::get);
+        assert!(
+            peak <= 2 * inline_text_cells(options),
+            "the spans got {peak} bytes"
+        );
+        let texts = [
+            "\u{301}\u{301}abc".to_string(),
+            "x\u{1}y\u{202e}z\tw".to_string(),
+            "界".repeat(60),
+            format!("{}界界", "a".repeat(84)),
+            format!("{}界界", "a".repeat(85)),
+            "a\u{FF9E}".repeat(40),
+            "\t".repeat(30),
+            "\u{600}a".repeat(30),
+            String::new(),
+            "short".to_string(),
+        ];
+        for width in [40_usize, 99, 100] {
+            for gutter in [4, 9] {
+                let options = RowOptions {
+                    width,
+                    gutter,
+                    ..options
+                };
+                for kind in [
+                    PatchLineKind::Removed,
+                    PatchLineKind::Added,
+                    PatchLineKind::Context,
+                ] {
+                    for text in &texts {
+                        let line = PatchLine {
+                            kind,
+                            old_line: Some(7),
+                            new_line: Some(7),
+                            text: text.clone(),
+                            ..marks.clone()
+                        };
+                        let uncut = inline_row_chunk(
+                            &line,
+                            Language::Unsupported,
+                            &palette,
+                            options,
+                            &expand_tabs(&row_text(text)),
+                            (false, needs_escaping(text), false),
+                        );
+                        let cut = inline_row(&line, Language::Unsupported, &palette, options);
+                        let draw = |row: Line<'static>| {
+                            let area =
+                                ratatui::layout::Rect::new(0, 0, u16::try_from(width).unwrap(), 1);
+                            let mut buf = ratatui::buffer::Buffer::empty(area);
+                            ratatui::widgets::Widget::render(
+                                ratatui::widgets::Paragraph::new(vec![row]),
+                                area,
+                                &mut buf,
+                            );
+                            buf
+                        };
+                        assert_eq!(
+                            draw(cut),
+                            draw(uncut),
+                            "{text:?} at {width}, gutter {gutter}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -2602,7 +3432,10 @@ mod tests {
             );
             let first = pane.iter().take(15).cloned().collect::<Vec<_>>().join(" ");
             let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(first.contains("\\ differs"), "side {side}: {pane:#?}");
+            assert!(
+                first.contains("\\ different bytes"),
+                "side {side}: {pane:#?}"
+            );
         }
     }
 
@@ -2803,8 +3636,8 @@ mod tests {
         );
         assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(chunks("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
-        assert_eq!(truncate_pad("hi", 5).chars().count(), 5);
-        assert_eq!(truncate_pad("hello world", 5), "hello");
+        assert_eq!(drawn_clip("hi", 5), "hi");
+        assert_eq!(drawn_clip("hello world", 5), "hello");
     }
 
     #[test]

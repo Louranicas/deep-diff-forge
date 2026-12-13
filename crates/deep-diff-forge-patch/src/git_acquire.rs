@@ -1894,9 +1894,16 @@ pub const LOOK_DEPTH: usize = 24;
 /// own Git directory is looked at by [`look_at_submodules`], before a working-tree read. `SECURITY.md`'s threat table states them (L2a, L2b, L2c,
 /// L3b).
 ///
+/// It keeps what a later read must be bound to ([`Looked`], lane PIDX, C1): the worktree's Git
+/// directory held open, and the identity of its `index` and of each `sharedindex.*` entry as the
+/// walk found them.
+///
 /// # Errors
 /// [`Indirection`], why the repository is refused.
-pub fn look_inside(dirs: &RepositoryDirs, options: &GitAcquireOptions) -> Result<(), Indirection> {
+pub fn look_inside(
+    dirs: &RepositoryDirs,
+    options: &GitAcquireOptions,
+) -> Result<Looked, Indirection> {
     look_within(
         dirs,
         deadline_after(options.time_limit),
@@ -1911,7 +1918,7 @@ fn look_within(
     deadline: std::time::Instant,
     entries: usize,
     depth: usize,
-) -> Result<(), Indirection> {
+) -> Result<Looked, Indirection> {
     // (the deadline is checked here, every 1,024 entries and before the answer: a look refuses
     // at a checkpoint past its deadline; one file-system call can itself outlast it. Review of
     // C2 part one, Astra M3)
@@ -1941,25 +1948,140 @@ fn look_within(
             return Err(Indirection::RefStorage);
         }
     }
+    // Lane PIDX, C1 (ruling 3 on row 1; Vesper's answers 1 and 2): the worktree's Git directory
+    // is opened here, as a directory and without following its final component, and held; the
+    // walk must walk that very directory (its identity by name before and after the walk is the
+    // handle's), and it records the identity of `index` and of each `sharedindex.*` there.
+    let (held, git_dir_id) = held_directory(&dirs.git_dir).ok_or(Indirection::Unlooked)?;
+    let named = || {
+        std::fs::symlink_metadata(&dirs.git_dir)
+            .ok()
+            .map(|found| identity(&found))
+    };
+    if named() != Some(git_dir_id) {
+        return Err(Indirection::Unlooked);
+    }
     let mut look = Look {
         left: entries,
         deepest: depth,
         deadline,
+        record: Some(Record {
+            git_dir: dirs.git_dir.clone(),
+            seen: false,
+            index: None,
+            shared: Vec::new(),
+        }),
     };
     for dir in looked {
         look.dir(dir, 0)?;
     }
-    if passed() {
+    if passed() || named() != Some(git_dir_id) {
         return Err(Indirection::Unlooked);
     }
-    Ok(())
+    let record = look
+        .record
+        .filter(|record| record.seen)
+        .ok_or(Indirection::Unlooked)?;
+    Ok(Looked {
+        git_dir: held,
+        git_dir_id,
+        index: record.index,
+        shared: record.shared,
+    })
 }
 
-/// What is left of [`look_within`]'s bounds.
+/// The device, inode and type of a file, as `lstat` or `fstat` gave them (lane PIDX, C1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    /// `st_dev`.
+    pub dev: u64,
+    /// `st_ino`.
+    pub ino: u64,
+    /// The file's type.
+    pub kind: std::fs::FileType,
+}
+
+/// The identity of what `found` describes.
+fn identity(found: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+    FileIdentity {
+        dev: found.dev(),
+        ino: found.ino(),
+        kind: found.file_type(),
+    }
+}
+
+/// The directory `dir`, opened read-only as a directory without following its final component,
+/// and its identity by `fstat`; `None` where it cannot be opened so.
+fn held_directory(dir: &Path) -> Option<(rustix::fd::OwnedFd, FileIdentity)> {
+    use rustix::fs::OFlags;
+    let held = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(held);
+    let id = identity(&file.metadata().ok()?);
+    Some((rustix::fd::OwnedFd::from(file), id))
+}
+
+/// What [`look_inside`] keeps of the repository it looked at (lane PIDX, C1; ruling 3 on row 1,
+/// Vesper's answers 1 and 2): the worktree's Git directory, held open as the walk found it, and
+/// the identity the walk found for its `index` ("absent" where there is none) and for each
+/// `sharedindex.*` entry there. A later read binds the index it uses to these, and opens it
+/// through the held directory, never by a name resolved again.
+#[derive(Debug)]
+pub struct Looked {
+    git_dir: rustix::fd::OwnedFd,
+    git_dir_id: FileIdentity,
+    index: Option<FileIdentity>,
+    shared: Vec<(OsString, FileIdentity)>,
+}
+
+impl Looked {
+    /// The worktree's Git directory, held open.
+    #[must_use]
+    pub fn git_dir(&self) -> rustix::fd::BorrowedFd<'_> {
+        use rustix::fd::AsFd as _;
+        self.git_dir.as_fd()
+    }
+
+    /// The held Git directory's identity, by `fstat` when it was opened.
+    #[must_use]
+    pub fn git_dir_identity(&self) -> FileIdentity {
+        self.git_dir_id
+    }
+
+    /// The identity the walk found for the Git directory's `index`, or `None`: there was none.
+    #[must_use]
+    pub fn index(&self) -> Option<FileIdentity> {
+        self.index
+    }
+
+    /// Each `sharedindex.*` entry of the Git directory the walk found, by name and identity.
+    #[must_use]
+    pub fn shared_indexes(&self) -> &[(OsString, FileIdentity)] {
+        &self.shared
+    }
+}
+
+/// What [`Look::dir`] records of the worktree's Git directory, the one named `git_dir`.
+struct Record {
+    git_dir: PathBuf,
+    /// The walk went through `git_dir`.
+    seen: bool,
+    index: Option<FileIdentity>,
+    shared: Vec<(OsString, FileIdentity)>,
+}
+
+/// What is left of [`look_within`]'s bounds, and what it records of the worktree's Git directory
+/// (`None` for a submodule's: [`look_at_submodules`]).
 struct Look {
     left: usize,
     deepest: usize,
     deadline: std::time::Instant,
+    record: Option<Record>,
 }
 
 impl Look {
@@ -1967,8 +2089,28 @@ impl Look {
         if depth > self.deepest {
             return Err(Indirection::Unlooked);
         }
+        let recording = self
+            .record
+            .as_ref()
+            .is_some_and(|record| record.git_dir == dir);
+        if let (true, Some(record)) = (recording, self.record.as_mut()) {
+            record.seen = true;
+        }
         for entry in std::fs::read_dir(dir).map_err(|_| Indirection::Unlooked)? {
             let entry = entry.map_err(|_| Indirection::Unlooked)?;
+            if let (true, Some(record)) = (recording, self.record.as_mut()) {
+                let name = entry.file_name();
+                let shared = name.as_encoded_bytes().starts_with(b"sharedindex.");
+                if name == "index" || shared {
+                    // (`DirEntry::metadata` is an `lstat`: it does not follow a link)
+                    let found = identity(&entry.metadata().map_err(|_| Indirection::Unlooked)?);
+                    if shared {
+                        record.shared.push((name, found));
+                    } else {
+                        record.index = Some(found);
+                    }
+                }
+            }
             // (nothing is passed by name: round 2 passed `hooks` at the top, and a common
             // directory set under `hooks` by `commondir` was skipped whole, its links to another
             // repository followed; review of C2 round 2, C2-CL-R2-H1, closing ruling row 1)
@@ -2143,6 +2285,7 @@ pub fn look_at_submodules(
                 left: LOOK_ENTRIES,
                 deepest: LOOK_DEPTH,
                 deadline,
+                record: None,
             };
             if look.dir(&dir, 0).is_err() || passed() {
                 return Ok(Err(Indirection::Submodule));
@@ -2980,13 +3123,18 @@ fn search_refused(
 /// fallback where the kernel lacks `faccessat2` (Linux before 5.8): ENOSYS there, and the
 /// directory stays refused.
 fn search_of(dir: &Path) -> std::io::Result<()> {
-    search_through(
-        dir,
-        |parent, name, flags| {
-            rustix::fs::accessat(parent, name, rustix::fs::Access::EXEC_OK, flags)
-        },
-        || {},
-    )
+    search_through(dir, real_access, || {})
+}
+
+/// [`search_of`]'s access call: `faccessat(parent, name, X_OK, flags)`, the flags as
+/// [`search_through`] gives them (register KI-408, the Claude reviewer of lane PIDX's row 0: a
+/// named function, so that a member can hold that both flags reach the kernel).
+fn real_access(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    flags: rustix::fs::AtFlags,
+) -> rustix::io::Result<()> {
+    rustix::fs::accessat(parent, name, rustix::fs::Access::EXEC_OK, flags)
 }
 
 /// [`search_of`]'s steps, with its two seams passed in (ruling 2 on row 0 of lane PIDX, Vesper's
@@ -4551,6 +4699,16 @@ mod runner_tests {
         deadline_after(std::time::Duration::from_secs(60))
     }
 
+    /// [`look_within`]'s refusal or its passing, without what it keeps.
+    fn look_ok(
+        dirs: &RepositoryDirs,
+        deadline: std::time::Instant,
+        entries: usize,
+        depth: usize,
+    ) -> Result<(), Indirection> {
+        look_within(dirs, deadline, entries, depth).map(drop)
+    }
+
     /// One case of [`the_search_decision_takes_eacces_only_from_each_of_the_three_results`]: its
     /// name, the three results, whether the directory is passed.
     type Case = (
@@ -5106,6 +5264,108 @@ mod runner_tests {
         );
     }
 
+    /// Lane PIDX, C1 (ruling 3 on row 1; Vesper's answers 1 and 2): the look keeps the worktree's
+    /// Git directory open, the one it walked, and the identity it found for its `index` and for
+    /// each `sharedindex.*`: absent, present, and in a linked worktree's own Git directory rather
+    /// than the common one's (plant: nothing recorded: the index reads as absent).
+    #[test]
+    fn the_look_keeps_the_git_directory_handle_and_the_index_identity() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (_dir, dirs) = layout("keeps");
+        let at = |path: &Path| identity(&std::fs::symlink_metadata(path).unwrap());
+        let mut got = Vec::new();
+        let looked = look_within(&dirs, ample(), LOOK_ENTRIES, LOOK_DEPTH).unwrap();
+        if looked.index().is_some() {
+            got.push(format!("no index: one was recorded ({:?})", looked.index()));
+        }
+        std::fs::write(dirs.git_dir.join("index"), "DIRC").unwrap();
+        let shared = format!("sharedindex.{}", "a".repeat(40));
+        std::fs::write(dirs.git_dir.join(&shared), "x").unwrap();
+        let looked = look_within(&dirs, ample(), LOOK_ENTRIES, LOOK_DEPTH).unwrap();
+        if looked.git_dir_identity() != at(&dirs.git_dir) {
+            got.push("the held Git directory is not the one at its name".to_owned());
+        }
+        let held = std::fs::File::from(looked.git_dir().try_clone_to_owned().unwrap())
+            .metadata()
+            .unwrap();
+        if (held.dev(), held.ino()) != (at(&dirs.git_dir).dev, at(&dirs.git_dir).ino) {
+            got.push("the handle kept is not the Git directory".to_owned());
+        }
+        if looked.index() != Some(at(&dirs.git_dir.join("index"))) {
+            got.push(format!(
+                "an index: the identity recorded is {:?}",
+                looked.index()
+            ));
+        }
+        let expected = vec![(OsString::from(&shared), at(&dirs.git_dir.join(&shared)))];
+        if looked.shared_indexes().to_vec() != expected {
+            got.push(format!(
+                "a shared index: recorded {:?}",
+                looked.shared_indexes()
+            ));
+        }
+        let own = dirs.common_dir.join("worktrees/w");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(own.join("index"), "DIRC-w").unwrap();
+        let linked = RepositoryDirs {
+            top: dirs.top.clone(),
+            git_dir: own.clone(),
+            common_dir: dirs.common_dir.clone(),
+            has_alternates: false,
+        };
+        let looked = look_within(&linked, ample(), LOOK_ENTRIES, LOOK_DEPTH).unwrap();
+        if looked.git_dir_identity() != at(&own) || looked.index() != Some(at(&own.join("index"))) {
+            got.push(format!(
+                "a linked worktree: recorded {:?} and {:?}, not its own Git directory's",
+                looked.git_dir_identity(),
+                looked.index()
+            ));
+        }
+        if !looked.shared_indexes().is_empty() {
+            got.push(
+                "a linked worktree: the common directory's shared index was recorded".to_owned(),
+            );
+        }
+        assert!(got.is_empty(), "{}", got.join("\n"));
+    }
+
+    /// Register KI-408 (the Claude reviewer of lane PIDX's row 0): [`search_of`]'s access call,
+    /// [`real_access`], gives the kernel both flags it is given: a link to a mode-000 directory is
+    /// granted through it with `AT_EACCESS | AT_SYMLINK_NOFOLLOW` (the link's own search), and
+    /// refused with `AT_EACCESS` alone (the control: the directory's search). Plant: `real_access`
+    /// passing `AT_EACCESS` alone: red.
+    #[test]
+    fn the_real_access_call_forwards_both_flags() {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        let dir = Scratch::new("pidx-real-access");
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let shut = top.join("shut000");
+        std::fs::create_dir(&shut).unwrap();
+        std::os::unix::fs::symlink(&shut, top.join("link")).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let parent = rustix::fs::open(
+            &top,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let link = OsStr::new("link");
+        let both = real_access(&parent, link, AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW);
+        let alone = real_access(&parent, link, AtFlags::EACCESS);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            alone,
+            Err(rustix::io::Errno::ACCESS),
+            "(control) through the link, the mode-000 directory's search"
+        );
+        assert_eq!(
+            both,
+            Ok(()),
+            "the link's own search with both flags was not granted"
+        );
+    }
+
     /// Lane PIDX, ruling 1 on row 0 (Vesper's M1), macOS only, where a link's own mode is
     /// honoured: a link at `D` whose own mode is made 000 (`fchmodat` with `AT_SYMLINK_NOFOLLOW`,
     /// the call behind `lchmod`), decided with `kind` a directory (the stale type): not passed.
@@ -5165,12 +5425,12 @@ mod runner_tests {
         let (_dir, dirs) = layout("edge");
         // HEAD, objects, objects/ab, refs, refs/heads, refs/heads/main
         assert_eq!(
-            look_within(&dirs, ample(), 6, LOOK_DEPTH),
+            look_ok(&dirs, ample(), 6, LOOK_DEPTH),
             Ok(()),
             "at the bound"
         );
         assert_eq!(
-            look_within(&dirs, ample(), 5, LOOK_DEPTH),
+            look_ok(&dirs, ample(), 5, LOOK_DEPTH),
             Err(Indirection::Unlooked),
             "past the bound"
         );
@@ -5292,14 +5552,14 @@ mod runner_tests {
         // socket below)
         let socket =
             std::os::unix::net::UnixListener::bind(dirs.git_dir.join("fsmonitor.ipc")).unwrap();
-        assert_eq!(look_within(&dirs, ample(), 7, 4), Ok(()), "(control)");
+        assert_eq!(look_ok(&dirs, ample(), 7, 4), Ok(()), "(control)");
         assert_eq!(
-            look_within(&dirs, ample(), 5, 4),
+            look_ok(&dirs, ample(), 5, 4),
             Err(Indirection::Unlooked),
             "more entries than the look takes were passed"
         );
         assert_eq!(
-            look_within(&dirs, ample(), 7, 1),
+            look_ok(&dirs, ample(), 7, 1),
             Err(Indirection::Unlooked),
             "a directory deeper than the look goes was passed"
         );
@@ -5309,11 +5569,11 @@ mod runner_tests {
             std::fs::write(many.join(format!("{n:038x}")), "").unwrap();
         }
         assert_eq!(
-            look_within(&dirs, spent, LOOK_ENTRIES, 4),
+            look_ok(&dirs, spent, LOOK_ENTRIES, 4),
             Err(Indirection::Unlooked),
             "a look past its time was passed"
         );
-        assert_eq!(look_within(&dirs, ample(), LOOK_ENTRIES, 4), Ok(()));
+        assert_eq!(look_ok(&dirs, ample(), LOOK_ENTRIES, 4), Ok(()));
         drop(socket);
         let fifo = many.join("fifo");
         assert!(
@@ -5323,27 +5583,27 @@ mod runner_tests {
                 .is_ok_and(|done| done.success())
         );
         assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            look_ok(&dirs, ample(), LOOK_ENTRIES, 4),
             Err(Indirection::Link),
             "a FIFO deep in the objects was passed"
         );
         std::fs::remove_file(&fifo).unwrap();
         std::os::unix::fs::symlink("/", many.join("deep-link")).unwrap();
         assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            look_ok(&dirs, ample(), LOOK_ENTRIES, 4),
             Err(Indirection::Link),
             "a link deep in the objects was passed"
         );
         std::fs::remove_file(many.join("deep-link")).unwrap();
         std::fs::create_dir(dirs.git_dir.join("reftable")).unwrap();
         assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            look_ok(&dirs, ample(), LOOK_ENTRIES, 4),
             Ok(()),
             "an empty directory named reftable was taken for the ref storage"
         );
         std::fs::write(dirs.git_dir.join("reftable/tables.list"), "").unwrap();
         assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            look_ok(&dirs, ample(), LOOK_ENTRIES, 4),
             Err(Indirection::RefStorage),
             "a reftable repository was passed"
         );
@@ -5360,18 +5620,18 @@ mod runner_tests {
         let (_dir, dirs) = layout("deadline");
         let spent = deadline_after(std::time::Duration::ZERO);
         assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            look_ok(&dirs, ample(), LOOK_ENTRIES, 4),
             Ok(()),
             "(control)"
         );
         assert_eq!(
-            look_within(&dirs, spent, LOOK_ENTRIES, 4),
+            look_ok(&dirs, spent, LOOK_ENTRIES, 4),
             Err(Indirection::Unlooked),
             "a small look past its deadline was passed"
         );
         std::os::unix::fs::symlink("/", dirs.git_dir.join("hooks")).unwrap();
         assert_eq!(
-            look_within(&dirs, ample(), LOOK_ENTRIES, 4),
+            look_ok(&dirs, ample(), LOOK_ENTRIES, 4),
             Err(Indirection::Link),
             "a link at hooks was passed"
         );

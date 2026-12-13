@@ -161,12 +161,55 @@ no effect and say so in one `note:` line on stderr.
 
 SIGTERM, SIGHUP and SIGINT give the terminal back as `q` does and exit with 128 plus the signal's
 number. The cockpit shows the `\ No newline at end of file` and `\ non-UTF-8 line, shown lossily`
-notes wherever the layouts print them (a context line that carries one is never folded); the
-look-alike note (`\ differs from its pair only in bytes shown alike`) is judged by the cells each
-surface shows, so `--layout` and the cockpit can differ on it in either direction. The judgement
-compares each line's text as the cockpit lays it out; a character the terminal library paints in
-no cell (a combining mark with no base before it) is not seen by it, so two lines that differ only
-in such characters carry no note, as in 0.11.1. A note's title
+notes wherever the layouts print them (a context line that carries one is never folded). The layout
+printers and the cockpit can warn on different pairs. The cockpit's note reads `\ different bytes
+look alike under at least one width model for this view`. The longer note can wrap onto more rows
+and push later notes below the visible area. Scroll in the cockpit or increase `--rows` with
+`review --probe` to see more of the document. For changed pairs with different text,
+the cockpit warns if any completed reading finds the rows alike at this view's width and wrap
+setting. It uses unicode-width 0.2.3, its CJK reading and the renderer's CellWidth. The first two
+compare display-safe strings. The renderer compares drawn cells, including the cockpit's
+code-point tokens. A visible ASCII difference can settle all three readings at once. An
+unresolved pair gets a note or is counted in the frame warning. These models cover common
+terminal-width conventions, not every terminal and font. A terminal whose width table or glyph
+rendering matches none of them can still make rows look alike without this warning, so absence of
+the note is not proof that every terminal will distinguish the source. The cockpit reuses
+completed decisions. For a fresh comparison it applies the released reading first and keeps every
+look-alike result from it. TUI-W budgets only the CJK and renderer-model comparisons it adds. Its
+bounded admission counter charges the display-safe, tab-expanded bytes and renderer cells it
+admits and stops once a pair or frame limit is known to be exceeded. If the admission counter
+finds that a pair exceeds its own limit, that pair gets a budget note. When the frame limit stops
+the added comparisons first, the frame warning counts that pair and later pairs that still need
+those comparisons. A quick proof, a cached result or a match on
+the released reading can still settle a later pair. An undecided pair carries one of three notes:
+`\ look-alike judgement undecided because drawn-cell geometry was inconsistent`, `\ look-alike
+judgement undecided because terminal cell width may differ from the renderer's model` (a keycap,
+emoji modifier or regional indicator reached the width check after the three readings differed),
+or `\ cockpit did not compare this pair under every declared width model: comparison budget
+exceeded`; the frame's warning, `\ cockpit did not run every added width-model comparison in this
+frame: comparison budget exceeded; the released unicode-width reading still ran`, stands in
+reversed rows at the foot of the diff pane, below the document, in both layouts. The warning
+includes the number of pairs given only the released reading, shown as '9999 or more' from 9999
+onward. Where that warning and one document row do not fit, the foot holds a compact warning
+instead, two reversed rows: `Width budget reached` and `Base-only pairs: N`, where `9999+` means
+9999 or more. When the warning is due and the inner pane has fewer than 22 columns or fewer than
+3 rows, the cockpit hides the document. With at least one row it shows `Resize pane (22x3)` at 18
+or more columns and `RESIZE` at 6 to 17 columns. Below six columns or with no rows it shows no
+text. The warning is never shown in part. The pane measures every row in the renderer's own cells, so a
+halfwidth kana with its sound mark or an Arabic lam with alef no longer moves the side-by-side
+divider or hides a row's last cell. After display escaping, the cockpit shows zero-cell graphemes
+and leading Prepend characters joined to another character as code-point tokens such as
+`\u{0301}`. The interactive view reverses their style. A plain-text probe omits styling, so a
+literal spelling can look identical. The cockpit does not normalize source spellings and does not
+compare font glyphs. Byte-different source that is NFC-equivalent can therefore render alike
+without a canonical-equivalence warning. A font can also draw a one-cell character such as U+2800
+BRAILLE PATTERN BLANK like whitespace without a warning; DDF still treats that character as
+source, not as a space. Which other characters look blank or alike depends on the terminal and
+font and has not been measured here. The readings are pinned to unicode-width 0.2.3,
+unicode-segmentation 1.13.3, ratatui-core 0.1.2 and ratatui-widgets 0.3.2. A lockfile version
+mismatch fails the reference test. Rerun the scalar sweep before updating its expected versions.
+The rendering checks used cockpit frames and `review --probe`. The tmux run measured key response
+time. Terminal font and glyph rendering were not tested. A note's title
 reads source · grounding word · file, and every body row of an agent's note box begins with `agent │ `.
 
 ## Source files
