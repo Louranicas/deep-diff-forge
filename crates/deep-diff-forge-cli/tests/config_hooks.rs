@@ -567,6 +567,13 @@ fn every_door_lists_first_and_around_every_command_that_can_run_a_hook() {
             );
         }
         // every request: discovery, then the listing, before anything else
+        // The admission comes first (lane CFGHOOK of 0.11.2, commit 4): `git version` before any
+        // other Git of the door.
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("version"),
+            "{door}: the first Git was not `git version`: {names:?}"
+        );
         let mut seen_listing = false;
         for (call, name) in calls.iter().zip(&names) {
             if call.args.contains("--show-toplevel") && !door.contains("council") {
@@ -576,6 +583,8 @@ fn every_door_lists_first_and_around_every_command_that_can_run_a_hook() {
             }
             match name.as_str() {
                 "config" => seen_listing = true,
+                // (the admission's question, from `/`: no repository is read)
+                "version" => {}
                 other => assert!(
                     seen_listing,
                     "{door}: `{other}` ran before the first listing: {names:?}"

@@ -851,6 +851,22 @@ fn scratch_base(place: &Place, cwd: Option<&Path>) -> Result<PathBuf, String> {
     scratch_base_at(place, cwd, &named, nix::unistd::geteuid().as_raw())
 }
 
+/// Where Apple's Git capability probe makes its scratch repositories (lane CFGHOOK of 0.11.2:
+/// `deep_diff_forge_core::git_admission::apple_probe`): the hooks' scratch directory, made as
+/// [`scratch_base`] makes it (mode 0700, the user's alone), whatever command runs. The probe
+/// refuses it where it lies inside an allowed root or the current directory
+/// (`deep_diff_forge_core::git_admission`).
+pub(crate) fn probe_scratch() -> Result<PathBuf, String> {
+    let named = sessions_dir()?.with_file_name(SCRATCH_DIR);
+    let base = match state_dir_at(Ok(named), true) {
+        StateDir::Own(dir) => dir,
+        StateDir::NotOwn { dir, .. } => return Err(not_own_words(&dir)),
+        StateDir::None(why) => return Err(why.kept_words()),
+    };
+    existing_scratch_alone(&base, nix::unistd::geteuid().as_raw())?;
+    Ok(base)
+}
+
 /// [`scratch_base`] for the scratch directory `named` (in the user's state directory) and the
 /// effective user `euid`: the whole of it but where those two come from, so that a test can give
 /// it a directory of its own that looks like another account's (ruling 2 of lane C2.4: the order,

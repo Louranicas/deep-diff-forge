@@ -662,6 +662,9 @@ pub fn dispatch(request: &Request, engine: &Engine) -> Result<Value, RpcError> {
         return Err(RpcError::method_not_found(&request.method));
     };
     refuse_unknown_params(spec, &request.params)?;
+    // Each request asks `git version` again before its first Git command (lane CFGHOOK of
+    // 0.11.2, Vesper's answer 1: admission per request at a long-running server).
+    deep_diff_forge_core::git_admission::begin_request();
     // A request that waited out its client's deadline for admission is not started (C9).
     crate::deadline::check()?;
     let wording = engine.wording_of(spec.name);
@@ -1166,6 +1169,9 @@ fn acquire_change(
             "the repository borrows objects from another (objects/info/alternates), which this server does not read",
         ),
         Foreign::Inside(why) => inside_refusal(&sent, why),
+        Foreign::NotAdmitted(refusal) => {
+            RpcError::new(crate::protocol::GIT_FAILED, refusal.to_string())
+        }
         // (Git's words, and a path Git named with the system's error, are not repeated)
         Foreign::Undiscovered => RpcError::new(
             crate::protocol::GIT_FAILED,
@@ -1265,6 +1271,8 @@ enum Foreign {
     Borrows,
     /// Git could not name its directories (Git's words are not repeated: review of C1).
     Undiscovered,
+    /// The Git version is not admitted (lane CFGHOOK of 0.11.2): no repository command ran.
+    NotAdmitted(deep_diff_forge_core::git_admission::Refusal),
     /// The look inside its Git directories refused it ([`deep_diff_forge_patch::look_inside`]).
     Inside(deep_diff_forge_patch::Indirection),
 }
@@ -1295,8 +1303,12 @@ fn refuse_foreign_git_dirs(
     allowed: &[std::path::PathBuf],
     options: &deep_diff_forge_patch::GitAcquireOptions,
 ) -> Result<deep_diff_forge_patch::RepositoryDirs, Foreign> {
-    let dirs =
-        deep_diff_forge_patch::repository_dirs(repo, options).map_err(|_| Foreign::Undiscovered)?;
+    let dirs = deep_diff_forge_patch::repository_dirs(repo, options).map_err(|e| match e {
+        deep_diff_forge_patch::GitAcquireError::GitNotAdmitted(refusal) => {
+            Foreign::NotAdmitted(refusal)
+        }
+        _ => Foreign::Undiscovered,
+    })?;
     for (what, dir) in [
         ("top level", &dirs.top),
         ("Git directory", &dirs.git_dir),

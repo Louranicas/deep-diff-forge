@@ -53,7 +53,9 @@ pub(crate) fn exit_code(err: &GitAcquireError) -> i32 {
         // a hook the configuration defines, or a listing that cannot be read for one (lane
         // CFGHOOK of 0.11.2): the repository cannot be read as it stands, as for a Git failure
         | GitAcquireError::ConfigurationHook { .. }
-        | GitAcquireError::ConfigurationUnreadable => exit::IO,
+        | GitAcquireError::ConfigurationUnreadable
+        // a Git version not admitted for hook-free reads: as Git that cannot be run
+        | GitAcquireError::GitNotAdmitted(_) => exit::IO,
         // A header Git wrote that is not UTF-8 (a file name) is the change's own: retrying
         // never helps, so it is not `io` (S3.27.f).
         GitAcquireError::Parse(PatchParseError::LossyHeader { .. }) => exit::INVALID_INPUT,

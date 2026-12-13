@@ -584,6 +584,9 @@ fn exit_tools() -> Vec<Value> {
 /// failure, a broken input contract, an undocumented code) is a tool execution error the model
 /// can act on.
 fn call_tool_held(mut params: Value, allowed: &AllowedRoots) -> Result<Value, (i64, String)> {
+    // Each tool call asks `git version` again before its first Git command (lane CFGHOOK of
+    // 0.11.2, Vesper's answer 1: admission per request at a long-running server).
+    deep_diff_forge_core::git_admission::begin_request();
     let name = params
         .get("name")
         .and_then(Value::as_str)

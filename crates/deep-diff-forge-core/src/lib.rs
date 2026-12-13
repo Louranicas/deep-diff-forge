@@ -5,6 +5,7 @@ mod deploy;
 pub mod exit;
 pub mod file;
 pub mod git;
+pub mod git_admission;
 pub mod process;
 mod release;
 mod seal;

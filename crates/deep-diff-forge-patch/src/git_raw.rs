@@ -178,6 +178,9 @@ pub enum GitAcquireError {
         /// Human-readable reason.
         detail: String,
     },
+    /// The Git version is not admitted for hook-free repository reads (lane CFGHOOK of 0.11.2):
+    /// no repository command ran.
+    GitNotAdmitted(deep_diff_forge_core::git_admission::Refusal),
     /// Git could not be started.
     Spawn {
         /// The Git subcommand that was being run.
@@ -338,6 +341,7 @@ impl std::fmt::Display for GitAcquireError {
             Self::ConfigurationHook { after: false } => f.write_str(CONFIGURATION_HOOK_BEFORE),
             Self::ConfigurationHook { after: true } => f.write_str(CONFIGURATION_HOOK_AFTER),
             Self::ConfigurationUnreadable => f.write_str(CONFIGURATION_UNREADABLE),
+            Self::GitNotAdmitted(refusal) => write!(f, "{refusal}"),
             Self::FileUnreadable { side, detail } => {
                 write!(f, "cannot read the {side} file: {detail}")
             }

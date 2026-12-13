@@ -457,6 +457,15 @@ pub(crate) fn deadline_after(limit: std::time::Duration) -> std::time::Instant {
     std::time::Instant::now() + limit
 }
 
+/// The time left before `deadline`, none past it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the git-acquisition clock door: the admission's `git version` is bounded by the time left"
+)]
+fn time_left(deadline: std::time::Instant) -> std::time::Duration {
+    deadline.saturating_duration_since(std::time::Instant::now())
+}
+
 /// What an accepted Git run left behind.
 struct GitOutput {
     code: i32,
@@ -549,6 +558,11 @@ impl Runner<'_> {
         budget: usize,
         input: Option<&Path>,
     ) -> Result<GitOutput, GitAcquireError> {
+        // `git version` is the admission's own question; every other command waits for the
+        // admission of this request (lane CFGHOOK of 0.11.2: `deep_diff_forge_core::git_admission`).
+        if args.first().is_none_or(|first| *first != "version") {
+            self.admitted(command)?;
+        }
         if !able_to_run_a_hook(args) {
             return self.output_spawned(command, args, ok_codes, budget, input);
         }
@@ -574,6 +588,28 @@ impl Runner<'_> {
         }
         self.refuse_hooks(true).map_err(named)?;
         done
+    }
+
+    /// The admission of this runner's Git for the current request
+    /// ([`deep_diff_forge_core::git_admission::require`]): refused as
+    /// [`GitAcquireError::GitNotAdmitted`]; `git version` that cannot be run or read is that
+    /// command's failure, named as `command`, the command it was asked before.
+    fn admitted(&self, command: &'static str) -> Result<(), GitAcquireError> {
+        use deep_diff_forge_core::git_admission::{NotAdmitted, require_within};
+        let left = time_left(self.deadline);
+        match require_within(&self.options.git_program, &self.options.env, left) {
+            Ok(_) => Ok(()),
+            Err(NotAdmitted::Refused(refusal)) => Err(GitAcquireError::GitNotAdmitted(refusal)),
+            Err(NotAdmitted::Launch {
+                timed_out: true, ..
+            }) => Err(GitAcquireError::TimedOut {
+                command,
+                limit_ms: self.options.time_limit.as_millis(),
+            }),
+            Err(NotAdmitted::Launch { detail, .. }) => {
+                Err(GitAcquireError::Spawn { command, detail })
+            }
+        }
     }
 
     /// The configuration listing ([`LISTING_CONFIG`]) as this runner runs Git, refused where it
@@ -771,6 +807,8 @@ impl Runner<'_> {
     where
         K: KeepRecords + Send + 'static,
     {
+        // (the admission of this request's Git first, as every command but `version` waits for it)
+        self.admitted("git ls-files")?;
         self.index_listing_within(keep, INDEX_RECORD_MOST)
     }
 
@@ -2516,6 +2554,7 @@ impl CheckIgnore {
         reason = "the git-acquisition door: the walk's one check-ignore, hardened by core::git, is reaped when it cannot be used"
     )]
     fn start(runner: &Runner<'_>) -> Result<Self, GitAcquireError> {
+        runner.admitted("git check-ignore")?;
         let mut child = runner
             .command(&[
                 OsStr::new("check-ignore"),
@@ -3912,11 +3951,17 @@ mod runner_tests {
         stub(name, &format!("head -c {bytes} /dev/zero | tr '\\0' x\n"))
     }
 
-    /// A stand-in Git that runs the shell `script` and ignores its arguments.
+    /// A stand-in Git's answers, before its own script, to `git version` (an admitted line) and to
+    /// the configuration listing (one key, of the command scope, no hook): lane CFGHOOK of 0.11.2, every command but
+    /// `version` waits for the admission, and one that can run a hook is listed around.
+    pub(super) const ADMITTED_VERSION: &str = "for a in \"$@\"; do case $a in version) echo 'git version 2.56.1'; exit 0;; config) printf 'command\\0core.hookspath\\0'; exit 0;; esac; done\n";
+
+    /// A stand-in Git that answers `git version` with an admitted line, otherwise runs the shell
+    /// `script` and ignores its arguments.
     fn stub(name: &str, script: &str) -> (Scratch, GitAcquireOptions) {
         let dir = Scratch::new(&format!("runner-{name}"));
         let stub = dir.join("git");
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}")).unwrap();
+        std::fs::write(&stub, format!("#!/bin/sh\n{ADMITTED_VERSION}{script}")).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),
@@ -5249,7 +5294,14 @@ mod index_listing_tests {
     fn stub(name: &str, script: &str) -> (Scratch, GitAcquireOptions) {
         let dir = Scratch::new(&format!("listing-{name}"));
         let stub = dir.join("git");
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}")).unwrap();
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n{}{script}",
+                super::runner_tests::ADMITTED_VERSION
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let options = GitAcquireOptions {
             git_program: stub.into_os_string(),

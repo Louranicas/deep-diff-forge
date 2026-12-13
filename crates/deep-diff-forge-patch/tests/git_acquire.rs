@@ -114,6 +114,12 @@ fn acquire_stub(
     acquire_git(root, selection, options)
 }
 
+/// A stand-in Git's answer to `git version`, an admitted line (lane CFGHOOK of 0.11.2: every
+/// command but `version` waits for the admission); a stub that answers no version is refused or
+/// stopped before its own script runs.
+const ADMITTED_VERSION: &str =
+    "for a in \"$@\"; do [ \"$a\" = version ] && { echo 'git version 2.56.1'; exit 0; }; done\n";
+
 /// `git_version` with a freshly written stub Git, retried on ETXTBSY as [`acquire_stub`] is.
 fn git_version_stub(root: &Path, options: &GitAcquireOptions) -> Result<String, GitAcquireError> {
     for _ in 0..100 {
@@ -1553,7 +1559,7 @@ fn diff_files_refuses_any_git_answer_but_silence_or_a_clean_patch() {
     std::fs::write(&new, "b\n").unwrap();
     let diff_with = |name: &str, script: &str| {
         let stub = fx.root.join(name);
-        std::fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::write(&stub, format!("#!/bin/sh\n{ADMITTED_VERSION}{script}\n")).unwrap();
         chmod(&stub, 0o755);
         let opts = GitAcquireOptions {
             git_program: stub.into_os_string(),
@@ -1639,10 +1645,11 @@ fn a_git_helper_that_outlives_git_cannot_stretch_the_acquisition() {
     let made = Command::new("sh")
         .args([
             "-c",
-            "printf '#!/bin/sh\\nsleep 8 &\\nexit 0\\n' > \"$1\" && chmod 755 \"$1\"",
+            "printf '#!/bin/sh\\n%ssleep 8 &\\nexit 0\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
             "sh",
         ])
         .arg(&stub)
+        .arg(ADMITTED_VERSION)
         .status()
         .unwrap();
     assert!(made.success());

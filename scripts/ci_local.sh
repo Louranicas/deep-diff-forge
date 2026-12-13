@@ -280,6 +280,8 @@ step "lint" cargo clippy --workspace --all-targets --locked -- -D warnings
 step "pedantic" cargo clippy --workspace --all-targets --locked -- -D warnings -W clippy::pedantic
 step "pedantic (feature and fuzz coverage) :: patch" cargo clippy -p deep-diff-forge-patch --no-default-features --all-targets --locked -- -D warnings -W clippy::pedantic
 step "pedantic (feature and fuzz coverage) :: fuzz" cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings -W clippy::pedantic
+step "Git admission (audited Git for the hook-security members; runner-native sentinel) :: audited" scripts/git_admission_check.sh audited
+step "Git admission (audited Git for the hook-security members; runner-native sentinel) :: sentinel" scripts/git_admission_check.sh sentinel
 # The test step's temp directory: a link of 49 characters to a directory of 57, as macOS's is (longer
 # by as much as the scratch directory's own path needs, when that is long already); removed with the
 # scratch directory. The gate's own TMPDIR comes back after the step.

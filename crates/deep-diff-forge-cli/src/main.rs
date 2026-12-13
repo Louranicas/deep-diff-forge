@@ -115,7 +115,8 @@ fn read_capped_bytes_or_exit(reader: impl std::io::Read, what: &str) -> Vec<u8> 
 }
 
 fn main() {
-    let args = argv_or_exit();
+    let args = admit_unaudited_git_or_exit(argv_or_exit());
+    deep_diff_forge_core::git_admission::set_probe_scratch(hook_run::probe_scratch);
     let command = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or_default();
     if command.is_some_and(|command| command_help(command, rest)) {
@@ -190,6 +191,49 @@ fn main() {
             std::process::exit(exit::USAGE);
         }
     }
+}
+
+/// The start-up option `--allow-unaudited-git-minor MAJOR.MINOR` (lane CFGHOOK of 0.11.2,
+/// Vesper's answers 1 and 2): taken out of `args` and set for the process, for the commands that
+/// take it: a one-shot Git read (`--git-working-tree`, `--git-staged`, `--git-range`), `rpc`,
+/// `mcp`, `daemon start` and `council`. Any other command (the hooks and `agent check` among
+/// them) leaves it in place, and its own reading refuses it as an unknown option. Given twice, or
+/// a value that is not one exact minor newer than the audited table: exit 2.
+fn admit_unaudited_git_or_exit(mut args: Vec<String>) -> Vec<String> {
+    const OPTION: &str = "--allow-unaudited-git-minor";
+    let takes = match args.first().map(String::as_str) {
+        Some("--git-working-tree" | "--git-staged" | "--git-range" | "rpc" | "mcp" | "council") => {
+            true
+        }
+        Some("daemon") => args.iter().skip(1).any(|arg| arg == "start"),
+        _ => false,
+    };
+    if !takes {
+        return args;
+    }
+    let mut kept = Vec::with_capacity(args.len());
+    let mut given = 0usize;
+    let mut drained = args.drain(..);
+    while let Some(arg) = drained.next() {
+        if arg != OPTION {
+            kept.push(arg);
+            continue;
+        }
+        given += 1;
+        let Some(value) = drained.next() else {
+            eprintln!("error: {OPTION} needs a value (one exact MAJOR.MINOR, such as 2.57)");
+            std::process::exit(exit::USAGE);
+        };
+        if given > 1 {
+            eprintln!("error: {OPTION} is given once");
+            std::process::exit(exit::USAGE);
+        }
+        if let Err(words) = deep_diff_forge_core::git_admission::admit_unaudited_minor(&value) {
+            eprintln!("error: {words}");
+            std::process::exit(exit::USAGE);
+        }
+    }
+    kept
 }
 
 /// Decode process arguments without `std::env::args`' non-UTF-8 panic. Paths remain UTF-8 at the
@@ -694,6 +738,7 @@ fn daemon_cmd(opts: &[String]) {
                 .into_iter()
                 .map(std::path::PathBuf::from)
                 .collect();
+            deep_diff_forge_core::git_admission::note_roots(&roots);
             let engine = engine_allowing_or_exit(&roots).with_log_format(log_format);
             if let Err(err) = deep_diff_forge_daemon::run_server_with(&location, engine) {
                 eprintln!("error: daemon failed: {err}");
@@ -2468,6 +2513,7 @@ fn engine_allowing_or_exit(roots: &[std::path::PathBuf]) -> deep_diff_forge_daem
 /// `rpc`: the daemon's JSON-RPC over stdio, in-process.
 fn run_rpc(args: &[String]) {
     let roots = allowed_repos_or_exit(args, "deep-diff-forge rpc [--allow-repo PATH]...");
+    deep_diff_forge_core::git_admission::note_roots(&roots);
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     let served = if roots.is_empty() {
         rpc::serve(&mut input, &mut output)
@@ -2487,6 +2533,7 @@ fn run_rpc(args: &[String]) {
 /// `mcp`: serve the read-only MCP tools over stdio until stdin closes.
 fn run_mcp(args: &[String]) {
     let roots = allowed_repos_or_exit(args, "deep-diff-forge mcp [--allow-repo PATH]...");
+    deep_diff_forge_core::git_admission::note_roots(&roots);
     // Hold every root now, so a typo fails at start rather than at the first call, and a root
     // removed, renamed or replaced while the server runs is refused, not read again (KI-027).
     let held = deep_diff_forge_daemon::AllowedRoots::hold(&roots).unwrap_or_else(|(root, e)| {

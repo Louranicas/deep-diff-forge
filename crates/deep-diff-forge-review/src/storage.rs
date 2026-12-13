@@ -302,12 +302,25 @@ pub(crate) fn git_input(
     input: &[u8],
     cap: u64,
 ) -> Result<Vec<u8>> {
+    admitted()?;
     refuse_configuration_hooks(repository, false)?;
     let done = git_input_unlisted(repository, args, input, cap);
     if deep_diff_forge_core::git::able_to_run_a_hook(args) {
         refuse_configuration_hooks(repository, true)?;
     }
     done
+}
+/// The admission of the Git [`git_command`] runs, for this process's request (lane CFGHOOK of
+/// 0.11.2: `deep_diff_forge_core::git_admission`): a council command is one request.
+fn admitted() -> Result<()> {
+    use deep_diff_forge_core::git_admission::{NotAdmitted, require};
+    match require(std::ffi::OsStr::new("git"), &[]) {
+        Ok(_) => Ok(()),
+        Err(NotAdmitted::Refused(refusal)) => Err(ReviewFailure(refusal.to_string())),
+        Err(NotAdmitted::Launch { detail, .. }) => Err(ReviewFailure(format!(
+            "Git acquisition command failed: {detail}"
+        ))),
+    }
 }
 /// The configuration listing for `repository`, run as [`git_input`] runs Git, refused where it
 /// defines a hook or is not in Git's form (`after`: it follows a command that can run one).
