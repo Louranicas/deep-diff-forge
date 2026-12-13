@@ -18,6 +18,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   metadata, page rounding, unrelated process pages and memory retained by the allocator can make the
   resident high-water rise larger. The release receipt records the isolated requested-byte peak and
   the allocator-specific RSS corroboration separately.
+
 ### Fixed (KI-424, collecting a judge's output after exit)
 
 - Previously a delayed hook could discard a complete FAIL after the judge exited 7 and report UNJUDGED. DDF now checks once more for exit before stopping a judge at its runtime limit. When it observes exit, it starts a separate collection allowance of up to 250 ms. A complete, accepted FAIL can then block the stop even if the previous deadline has passed.
