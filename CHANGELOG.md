@@ -6,6 +6,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed (`highlight`: a note when a cut parse leaves the text uncoloured)
+
+- **`highlight` now says on stderr when colour was on and the parse was cut by its time budget**
+  (KI-425). Before, `highlight FILE --color` (or `highlight FILE` with a terminal on stdout) printed
+  the file uncoloured, exit 0, with no word. The output and the exit status are unchanged; stderr now
+  gets one line, `note: syntax highlighting was unavailable (parse time budget exceeded); showing
+  terminal-safe uncoloured text`, which names no path and no source text. A script that treats any
+  stderr output from an exit-0 run as a failure will see this line. `--no-color` neither parses
+  nor prints the note. Every other reason for uncoloured output (an unsupported language, the byte,
+  node and depth bounds) prints what it printed before, with no note.
+
 ### Changed (cockpit redraws on large patches)
 
 - **Note rows and context pairs** (KI-428, KI-427). Within a frame the cockpit reuses wrapping

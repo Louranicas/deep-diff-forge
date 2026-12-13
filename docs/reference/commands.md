@@ -253,6 +253,10 @@ Rust is supported today. Other extensions degrade explicitly to `fallback:Unsupp
 never to a guess. Parsing is byte- and node-budgeted, and a malformed file reports
 `parsed_with_errors:N` instead of failing. Highlighting is **terminal-injection-safe**: source
 text passes through a control-character sanitiser, so the only raw escapes are fixed colour codes.
+With colour on (`--color`, or a terminal on stdout and no `--no-color`), a file whose parse exceeds
+its time budget is printed uncoloured, still exit 0, and stderr gets one line that names no path and
+no source text: `note: syntax highlighting was unavailable (parse time budget exceeded); showing
+terminal-safe uncoloured text`.
 
 ## Machine surfaces
 
