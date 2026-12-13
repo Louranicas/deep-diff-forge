@@ -1266,16 +1266,18 @@ the stop. A step 3 whose `agent setup` could not be found exited 127 and left no
   run of the judge, for every tree and every commit) shares 45 seconds, inside the 60 its client waits;
   advice has 4 of 5 and a start 8 of 10. A step gets the time that is left and never more. Two
   steps also have a shorter limit of their own inside it: one run of the judge has at most 30
-  seconds, and the helper that lists and hashes the rankers at most 8 seconds. A judge that
-  exited in time while a process outside its process group still held its output at the end of
-  its run's time is said to have had that time, as a judge stopped by it is: the bounded run
-  gives the two one answer, and the hook cannot tell them apart.
+  seconds, and the helper that lists and hashes the rankers at most 8 seconds.
+
+  Since 0.11.3 (KI-424), each of these runs reserves up to 250 ms of its allocation for collection. A 30-second allocation gives the judge 29.75 seconds of runtime. DDF checks for exit again before stopping a judge that appears to have run out of time. For a runtime timeout, the full message begins “the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded”. A displayed run allocation includes the reserve. When DDF observes exit it starts the collection clock and signals the remaining process group. While collection is unfinished, each poll charges at most 10 ms of the time since the previous poll. A delay can extend elapsed time without resetting the allowance. A reader or writer can run out of this allowance even when no other process holds a pipe open. The full collection-timeout message begins with “the judge exited, but its bounded output could not be completely collected within the 250 ms allowed after its exit was observed” for a full reserve. At a stop, exit 7 then counts as a failure without a verdict document or known failed rules. Other statuses give UNJUDGED.
+
+  For a single-policy commit, the line listing commits without a verdict can show a compact runtime or collection reason. A commit being retried in its turn or judged under two policies can have a shortened reason. A compact reason can omit an earlier bound-mode refusal. The compact exit-7 message appears with the failure details. The number of commits named and the overall message length remain bounded.
+
+  When exit 7 without an accepted verdict is the sole reason for blocking a stop, DDF says “The judge exited 7. DDF could not record a verdict document, so it cannot say which rules failed. Tell a person and run the check again.” A collection timeout gets “DDF could not collect the judge's output.” If collection finished but DDF could not accept the verdict for these inputs, the detail begins “DDF could not read a verdict document from the judge's output.” DDF keeps failed rules established by another run. In `agent check`, the cause appears beside FAIL in text and in the unit's `reason` in JSON. The cause itself adds no judge note. If DDF retries without bound mode, any allocation shown for the retry is the retry's own.
+
   When the shared monotonic clock can be read, the helper stops hashing up to half a second before
-  the parent's kill (immediately when less than half a second remains); otherwise the parent's
-  unchanged kill is the bound. The helper records each candidate it could not hash in time. The
+  the parent's child-running limit (immediately when less than half a second remains); otherwise the parent's child-running limit is the bound. The helper records each candidate it could not hash in time. The
   judge receives only hashed candidates. If the stop gets no verdict, its reason can name the last
-  candidate refusal it reached. If the helper fails to return a usable list, the stop is UNJUDGED
-  ("the rankers could not be listed and hashed in the time a hook has (…)"). A blocked filesystem
+  candidate refusal it reached. If the helper command fails, the hook reports ‘the rankers could not be listed and hashed (…)’ with the subprocess cause. If the collected output is not a list, the message can end after ‘hashed’. A blocked filesystem
   read can outlast the requested hashing deadline. The subprocess steps share the hook's deadline. The exclude-file read rejects nonregular entries and accepts at most 1 MiB; its synchronous filesystem operations have no separate wall-clock cutoff. At normal exit the hook attempts to remove its scratch directory. Interruption or cleanup failure can leave the patch in the hooks' scratch directory. A later scratch allocation examines up to 4,096 entries in each applicable directory and attempts to remove eligible stale scratch. The applicable directories: the hooks' scratch directory, shared by any repository's hooks since 0.11.2, and what a build before 0.11.2 left under the Git common directory of its own repository. A hook holds a lock (`flock`) on its scratch directory while it
   works, and a directory whose lock can be taken has no owner. (Until 0.11.0 the owner was
   told by a process id read in `/proc`, and a check run in another PID namespace removed a
@@ -1732,9 +1734,7 @@ Stated limits, which the judge on the pull request covers:
   into a group of its own) is not killed by the hook and runs on after the stop. Claude Code
   2.1.330 ends a timed-out hook's descendants, those in their own group or session too
   (measured 2026-11-22); one that detaches from them is ended by no one. The judge is the
-  program the person who installed the hooks named. A judge that exits while a process it
-  detached from its group still holds its output is not read: the stop is UNJUDGED when the
-  limit passes, whatever the judge's exit code was; forge-warden starts no such process.
+  program the person who installed the hooks named. A process outside the group can delay collection by keeping a pipe open after the judge exits. If collection times out, a stop treats exit 7 as a failure without known rules and other statuses as UNJUDGED. Before 0.11.3, exhausting the shared deadline during collection gave UNJUDGED even for exit 7.
 - **Under a policy that requires verified claims only a commit with one parent can pass**
   (S3.25.b, above), and only with a judge that takes bound mode: an uncommitted or staged
   change, a root commit and a merge commit still hold, and with a judge that does not take
@@ -1958,11 +1958,8 @@ a stop that judged nothing), it writes the code now. The commits a stop says "fr
 recorded with the class their kept words say; a reason kept with no words this build wrote is
 `chain.judge_exit`.
 
-`time.judge_stopped` is the code of every run of the judge that gave no exit code. The ledger
-does not preserve which no-exit-code cause occurred: timeout, output limit, spawn/I/O failure
-and signal share `time.judge_stopped`; only the contemporaneous stop message distinguishes them
-(since 0.11.3), and consumers must not infer a cause from the ledger. Each such commit is
-UNJUDGED, and `agent verify-branch` refuses it (exit 7). The ledger is same-user-writable
+Runtime timeout, output overflow, launch or I/O failure and termination by signal share `time.judge_stopped` when they leave a unit UNJUDGED. Older records also used this code for collection timeouts. Since 0.11.3 an UNJUDGED post-exit collection timeout has its own code, `time.judge_output_collection`. A collection timeout after exit 7 is recorded as a failure. A live diagnostic can distinguish causes that share a ledger code. For a commit recorded as UNJUDGED with either time code, `agent verify-branch` exits 7.
+The ledger is same-user-writable
 evidence, not an authenticated authority: its records carry no binding of their own (the
 project's frontier, above; register KI-397, a stated limit).
 
@@ -1992,6 +1989,7 @@ project's frontier, above; register KI-397, a stated limit).
 | `chain.not_a_verdict` | UNJUDGED | never |
 | `chain.patch_too_large` | UNJUDGED | never |
 | `time.judge_stopped` | UNJUDGED | never |
+| `time.judge_output_collection` | UNJUDGED | never |
 | `time.no_time_left` | UNJUDGED | never |
 | `time.not_asked` | UNJUDGED | never |
 | `time.git` | UNJUDGED | never |

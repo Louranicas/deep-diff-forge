@@ -18,6 +18,20 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   metadata, page rounding, unrelated process pages and memory retained by the allocator can make the
   resident high-water rise larger. The release receipt records the isolated requested-byte peak and
   the allocator-specific RSS corroboration separately.
+### Fixed (KI-424, collecting a judge's output after exit)
+
+- Previously a delayed hook could discard a complete FAIL after the judge exited 7 and report UNJUDGED. DDF now checks once more for exit before stopping a judge at its runtime limit. When it observes exit, it starts a separate collection allowance of up to 250 ms. A complete, accepted FAIL can then block the stop even if the previous deadline has passed.
+- A running judge that times out is reported as “the judge did not exit within the child-running time allotted to this run; it was stopped and no verdict was recorded”. A judge that exits early can now run out of collection time while the old deadline would still have allowed more waiting. On a collection timeout the stop uses no verdict document. Exit 7 counts as a failure with unknown rules. Other statuses give UNJUDGED with ledger class `time.judge_output_collection`. The stop can show compact commit reasons. The ranker helper now includes the subprocess cause when its command fails.
+
+### Changed behaviour (lane DRAIN, KI-424)
+
+- **Exit 7 without an accepted verdict.** In a check with incomplete JSON, the 0.11.2 candidate (`4c044fa1`) blocked the stop but said “No rule of the change failed” and presented DDF's explanation as the judge's own words. When this failure alone blocks the stop, DDF now says “The judge exited 7. DDF could not record a verdict document, so it cannot say which rules failed. Tell a person and run the check again.” DDF distinguishes output it could not collect in time from output it collected but could not accept as a verdict. Failed rules established by another run remain visible.
+- **`agent check` explains the failure.** For the same incomplete JSON, the candidate reported FAIL with `reason` set to `null`, `judge_notes` set to 1 and `judge_note_codes` set to `["note"]`. This build reports FAIL with the cause beside it in text and in `reason` in JSON. In this check `judge_notes` is 0 and `judge_note_codes` is `[]`. An exit-7 collection timeout also gives a reason of its own.
+- **Time shown for a retry.** After a judge refused bound mode, a timeout on the retry could show the first run's allocation. Both compact and full timeout messages now use the retry's allocation, including its output-collection reserve. The full message distinguishes the per-run cap, a share that leaves time for later work and the entire remaining allowance.
+
+### Changed (API of `deep-diff-forge-core`)
+
+- `process::Limits` adds `post_exit_drain`, charged from observation of the child's exit at up to 10 ms per collection poll. Update existing literals that specify every field. `Limits::within(outer, stdout_bytes, stderr_bytes)` reserves the smaller of `outer` and `process::POST_EXIT_DRAIN` (250 ms) for collection and assigns the remainder to `time`. Exhaustive matches on `process::Stopped` must handle `PostExitDrainTimedOut { grace, status }`. `process::Finished` adds `pub input_written: bool`. Update struct literals that supply every field and patterns that destructure every field without `..`. The field is true for empty input or a completed write and false when the write ended with `BrokenPipe`. A completed write does not establish how much the child read. `Limits::within` is a `const fn`. The display text for `Stopped::TimedOut` uses seconds for whole-second limits and whole milliseconds for other limits.
 
 ### Changed (cockpit redraws on large patches)
 
